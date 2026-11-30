@@ -109,6 +109,7 @@ impl Project {
             .env_remove("JATO_OBSERVED")
             .env_remove("JATO_PATH")
             .env_remove("JATO_CACHE_TESTS")
+            .env_remove("JATO_TEST_EVENT_LIMIT")
             .env_remove("JATO_PARALLEL_TESTS")
             .env_remove("JATO_TEST_THREADS")
             .env_remove("RUST_TEST_THREADS")
@@ -5852,6 +5853,8 @@ fn par_ok_{i}() {{
     success(p.command().args(["test", "--test", "side_effect"]));
     assert_eq!(p.count("test_miss"), m2 + 1, "{}", p.stats());
 
+    assert_eq!(p.count("test_side_effect"), 1);
+    assert_eq!(p.count("test_unobserved"), 2); // repeated network and side-effect runs
     // Parallel binaries: all 4 run, pass, store, and then all 4 hit on repeat.
     let out = success(p.command().args([
         "test", "--test", "par_1", "--test", "par_2", "--test", "par_3", "--test", "par_4",
@@ -5871,6 +5874,71 @@ fn par_ok_{i}() {{
     }
     assert_eq!(p.count("test_miss"), misses_before, "{}", p.stats());
     assert_eq!(p.count("test_hit"), hits_before + 4, "{}", p.stats());
+}
+
+#[test]
+fn expensive_tests_run_once_and_an_unobserved_repeat_still_reports_failure() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("tests/prefix.rs"),
+        r#"#[test]
+fn heavy() {
+    for _ in 0..40000 {
+        assert!(std::fs::metadata("Cargo.toml").unwrap().is_file());
+    }
+    check_tail();
+}
+#[test]
+fn processes() {
+    assert!(std::fs::read_dir("/proc").unwrap().next().is_some());
+    check_tail();
+}
+#[test]
+fn light() {}
+fn check_tail() {
+    // Detect a restart of the first run as well as replay of the second.
+    let path = std::path::Path::new("runs");
+    let n = std::fs::read_to_string(path).unwrap_or_default().len();
+    std::fs::write(path, "x".repeat(n + 1)).unwrap();
+    assert_eq!(n, 0, "test ran again");
+}
+"#,
+    );
+    for (filter, reason) in [
+        ("heavy", "test_event_limit"),
+        ("processes", "test_process_table"),
+    ] {
+        let args = ["test", "--test", "prefix", filter];
+        success(p.command().args(args));
+        assert_eq!(p.count(reason), 1, "{}", p.stats());
+        let again = p.command().args(args).output().unwrap();
+        assert!(!again.status.success());
+        assert!(String::from_utf8_lossy(&again.stdout).contains("test ran again"));
+        assert_eq!(fs::read(p.root.join("runs")).unwrap(), b"xx");
+        fs::remove_file(p.root.join("runs")).unwrap();
+    }
+    assert_eq!(p.count("test_unobserved"), 2, "{}", p.stats());
+    assert_eq!(p.count("test_failed"), 2);
+    assert_eq!(p.count("test_hit"), 0);
+    success(p.command().args(["test", "--test", "prefix", "light"]));
+    success(p.command().args(["test", "--test", "prefix", "light"]));
+    assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+
+    // The limit controls recording on a miss. Forced runs still execute.
+    let args = ["test", "--test", "prefix", "light"];
+    success(p.command().env("JATO_TEST_EVENT_LIMIT", "0").args(args));
+    assert_eq!(p.count("test_hit"), 2);
+    success(
+        p.command()
+            .env("JATO_TEST_EVENT_LIMIT", "0")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(args),
+    );
+    assert_eq!(p.count("test_unobserved"), 3);
+    assert_eq!(p.count("test_stored"), 1);
 }
 
 /// `JATO_CACHE_TESTS=0` runs every test binary and replays no cached pass,

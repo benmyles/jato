@@ -180,6 +180,7 @@ Environment
                       Pull from remote cache without pushing local results
   JATO_REMOTE_TOKEN   Bearer token for HTTP remote cache Authorization header
   JATO_CACHE_TESTS=0  Run every test binary, replaying no cached pass
+  JATO_TEST_EVENT_LIMIT  Observer events per test miss (default 32768, 0 runs misses directly)
   JATO_CACHE_SCRIPTS=0
                       Run build scripts without caching their executions
   JATO_PARALLEL_TESTS Max test binaries run at once (0 or 1 runs serially;
@@ -856,9 +857,10 @@ fn report(stats: &cas::Stats) -> String {
     if count("queued") > 0 {
         let _ = writeln!(
             out,
-            "Waiting    {} compilers waited {:.1} s in all for other builds",
+            "Waiting    {} compiler waits across this cache, {:.1} s total ({:.0} ms per counted wait)",
             count("queued"),
-            count("queued_ms") as f64 / 1000.0
+            count("queued_ms") as f64 / 1000.0,
+            count("queued_ms") as f64 / count("queued") as f64
         );
     }
     let _ = writeln!(

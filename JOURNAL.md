@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-11-30 — Olo DEVLOOP-1 test observation and queue measurements
+
+- Jato examines up to 32,768 observer events per test miss, including reports from descendants and preload notes. A live process-table scan or exhausted budget discards the record. The current test finishes, and an identical miss runs directly for ten minutes. Jato also remembers network, external socket, and surviving filesystem side effects. Raising `JATO_TEST_EVENT_LIMIT` permits larger records. Setting it to zero with `JATO_CACHE_TESTS=0` measures a forced parallel suite with no test observer.
+- Olo's third forced phase-1 run logged 224 binaries. Jato stored 152, and five failed. The 67 remaining runs comprised 24 network connections, 19 external sockets, 15 filesystem side effects, five filesystem-view changes, three incomplete observations, and one changing input. New counters include failures and intentional executions. Debug logs give the first changed input when a previous test manifest fails validation.
+- Olo's saved stats showed 23,063 compiler waits totaling 6,755.3 seconds across the shared cache, or 293 ms per counted wait. The displayed mean and total cover waits of at least 20 ms. The third forced run spent 15.1 seconds checking a prior build before it ran any tests.
+- Alternated direct execution, the release binary from `1a4c03d`, the new release binary, and the new binary with a zero event limit on the Olo build server (EPYC 9354, 64 logical CPUs, Btrfs, one-minute load 24.7–31.4). A small Cargo harness used `exec` to invoke copies of Olo's already-built debug test binaries with exact filters. Each Jato variant had its own cache. After one initial run, the median of five forced runs of Rex's `put_back_checks_remaining_execstart_and_reconciles_absent_file` was 0.588 s direct, 1.077 s before, 0.647 s after and 0.657 s with a zero limit. Preferences' `ui_lint_themes_customize` measured 0.715, 0.889, 0.893 and 0.817 s respectively. In a separate ordinary run Preferences stored 2,192 inputs and hit twice (43–47 ms to the hit). These timings cover individual filters. Olo's full-suite wall time was not remeasured.
+- Formatting, Clippy, and all 172 tests passed in default, kernel-only, and packed runs with pinned nightly rustc and upstream mold 3.0.0. Test projects used Btrfs for default and packed runs and tmpfs for the kernel-only run.
+
 ## 2026-11-28 — cache-backed `jato rust-analyzer` and instant CLI semantic queries (`diag`, `def`, `refs`, `hover`, `symbols`)
 
 - Bridged `jato rust-analyzer` with Jato's build cache (`src/ra.rs`, `src/command.rs`, `src/cas.rs`) and exposed sub-5 ms CLI semantic queries over the warm shared daemon (`src/ra_cli.rs`, `src/main.rs`):

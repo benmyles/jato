@@ -482,8 +482,14 @@ impl Report {
     }
 }
 
+pub const TEST_LIMIT_REACHED: &str = "test observation reached its event limit";
+pub const TEST_PROC_SCAN: &str = "it examined the live process table";
+pub const NEEDS_LISTENER: &str = "a program needs a system call listener of its own";
+
 #[derive(Default, Clone)]
 pub struct Config {
+    /// Limit work spent on a test that can always run directly on a later miss.
+    pub test_event_limit: Option<u64>,
     /// Nothing at or beneath these paths is recorded.
     pub ignore: Vec<PathBuf>,
     /// Directories whose enumeration is not an input.
@@ -1236,6 +1242,17 @@ mod imp {
             } else {
                 path
             };
+            if self.config.test_event_limit.is_some()
+                && let Ok(rest) = path.strip_prefix("/proc")
+                && (rest.as_os_str().is_empty() && matches!(how, Use::Read | Use::List)
+                    || rest
+                        .iter()
+                        .next()
+                        .is_some_and(|pid| pid.as_bytes().iter().all(u8::is_ascii_digit)))
+            {
+                self.incomplete(TEST_PROC_SCAN);
+                return;
+            }
             if self.ignored(path) {
                 if let Some(dir) = &self.config.state
                     && let Ok(rest) = path.strip_prefix(dir)
@@ -1577,12 +1594,14 @@ mod imp {
                             } else {
                                 memchr::memchr(0, name).unwrap_or(name.len())
                             };
-                            let caller = command_line(tid);
-                            if self.report.sockets.len() < 64 {
-                                self.report.sockets.push((
-                                    PathBuf::from(OsString::from_vec(name[..end].to_vec())),
-                                    caller,
-                                ));
+                            let path = Path::new(OsStr::from_bytes(&name[..end]));
+                            if self.report.sockets.len() < 64
+                                && (self.config.test_event_limit.is_none()
+                                    || !crate::command::harmless_socket(path))
+                            {
+                                self.report
+                                    .sockets
+                                    .push((path.to_owned(), command_line(tid)));
                             }
                         }
                         libc::AF_UNSPEC => (),
@@ -1593,7 +1612,7 @@ mod imp {
                     // Another listener cannot be added beneath this one, so
                     // that program will fail where it otherwise would not.
                     if a[0] == SECCOMP_SET_MODE_FILTER && a[1] & FLAG_NEW_LISTENER != 0 {
-                        self.incomplete("a program needs a system call listener of its own");
+                        self.incomplete(NEEDS_LISTENER);
                     }
                 }
                 nr::IO_URING_SETUP | nr::NAME_TO_HANDLE_AT | nr::OPEN_BY_HANDLE_AT => {
@@ -1839,6 +1858,81 @@ mod imp {
     }
 
     impl State {
+        // Count both kernel reports and preload notes against the same budget.
+        // Only the test runner uses a prefix. A partial report can never be stored.
+        fn skip_test_event(&mut self) -> bool {
+            let Some(limit) = self.whole.config.test_event_limit else {
+                return false;
+            };
+            if self.events >= limit {
+                self.whole.incomplete(TEST_LIMIT_REACHED);
+            }
+            let report = &self.whole.report;
+            report.incomplete.is_some() || report.network || !report.sockets.is_empty()
+        }
+
+        fn record_call(&mut self, data: &Data, tid: u32) {
+            if self.skip_test_event() {
+                // The kernel filter stays installed. A test requesting its own
+                // listener still needs the runner's existing direct-run fallback.
+                if data.nr as u32 == nr::SECCOMP
+                    && data.args[0] == SECCOMP_SET_MODE_FILTER
+                    && data.args[1] & FLAG_NEW_LISTENER != 0
+                {
+                    self.whole.report.incomplete = Some(NEEDS_LISTENER.to_owned());
+                }
+                return;
+            }
+            self.events += 1;
+            let now = self.events;
+            self.leader.get_or_insert(tid);
+            let scope = self.scope_of(tid);
+            let others = scope.is_some() || !self.own_program(tid);
+            let under = match scope {
+                None if others => self.under_program(tid),
+                _ => 0,
+            };
+            let tracker = match scope {
+                Some(scope) => &mut self.scopes.get_mut(&scope).unwrap().1,
+                None => &mut self.whole,
+            };
+            tracker.now = now;
+            tracker.others = others;
+            tracker.under = under;
+            tracker.starting = None;
+            // Recording must never keep the command from continuing.
+            let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tracker.handle(data, tid)
+            }));
+            if recorded.is_err() {
+                tracker.incomplete("the observer failed");
+            }
+            let starting = tracker.starting.take();
+            if matches!(data.nr as u32, nr::EXECVE | nr::EXECVEAT) {
+                // The command's own program starting another.
+                if scope.is_none()
+                    && !others
+                    && let Some(program) = starting
+                {
+                    self.starts(tid, program);
+                } else if let Some(program) = starting
+                    && let Some(jato) = own_jato()
+                    && fs::metadata(&program).is_ok_and(|m| (m.dev(), m.ino()) == jato)
+                {
+                    // `libjato_script.so` handing a Cargo-started build script
+                    // off to `jato __script` in the same process: preserve
+                    // build-script attribution across the exec into `jato`.
+                    let process = ids(tid).map_or(tid, |(p, _)| p);
+                    if let Some((_, exe)) = self.started.get_mut(&process) {
+                        *exe = jato;
+                        self.under.remove(&tid);
+                        self.under.remove(&process);
+                    }
+                }
+                self.becomes_another(tid);
+            }
+        }
+
         /// Take in every note that has arrived. A program writes its note
         /// before it makes the call, and a call that changes anything is
         /// held until this process has looked, so taking the notes in
@@ -1896,6 +1990,9 @@ mod imp {
         /// One note: a program is about to open a file for reading, or to
         /// ask about a path.
         fn noted(&mut self, note: &[u8], scratch: &mut Vec<u8>) {
+            if self.skip_test_event() {
+                return;
+            }
             let field = |at: usize| u16::from_le_bytes([note[at], note[at + 1]]) as usize;
             if note.len() < abi::HEADER
                 || field(0) != note.len()
@@ -2142,56 +2239,7 @@ mod imp {
         if let Some(state) = state {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             state.take_notes();
-            state.events += 1;
-            let (data, tid) = (notif.data, notif.pid);
-            let state = &mut *state;
-            let now = state.events;
-            state.leader.get_or_insert(tid);
-            let scope = state.scope_of(tid);
-            let others = scope.is_some() || !state.own_program(tid);
-            let under = match scope {
-                None if others => state.under_program(tid),
-                _ => 0,
-            };
-            let tracker = match scope {
-                Some(scope) => &mut state.scopes.get_mut(&scope).unwrap().1,
-                None => &mut state.whole,
-            };
-            tracker.now = now;
-            tracker.others = others;
-            tracker.under = under;
-            tracker.starting = None;
-            // Recording must never keep the command from continuing.
-            let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tracker.handle(&data, tid)
-            }));
-            if recorded.is_err() {
-                tracker.incomplete("the observer failed");
-            }
-            let starting = tracker.starting.take();
-            if matches!(data.nr as u32, nr::EXECVE | nr::EXECVEAT) {
-                // The command's own program starting another.
-                if scope.is_none()
-                    && !others
-                    && let Some(program) = starting
-                {
-                    state.starts(tid, program);
-                } else if let Some(program) = starting
-                    && let Some(jato) = own_jato()
-                    && fs::metadata(&program).is_ok_and(|m| (m.dev(), m.ino()) == jato)
-                {
-                    // `libjato_script.so` handing a Cargo-started build script
-                    // off to `jato __script` in the same process: preserve
-                    // build-script attribution across the exec into `jato`.
-                    let process = ids(tid).map_or(tid, |(p, _)| p);
-                    if let Some((_, exe)) = state.started.get_mut(&process) {
-                        *exe = jato;
-                        state.under.remove(&tid);
-                        state.under.remove(&process);
-                    }
-                }
-                state.becomes_another(tid);
-            }
+            state.record_call(&notif.data, notif.pid);
         }
         let resp = Resp {
             id: notif.id,

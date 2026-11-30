@@ -968,6 +968,7 @@ impl Job {
                 .filter_map(|said| crate::jobs::named_pipe(said)),
         );
         observe::Config {
+            test_event_limit: None,
             fast: observe::fast_library(&store.dir),
             ignore,
             // rustc enumerates every search directory to find crates by

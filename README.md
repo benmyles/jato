@@ -127,11 +127,13 @@ Checking and building all 121 packages of **Olo** (1,502 Rust compilations, 113 
    - Hermetic `build.rs` executions are cached via a separate preload shim (`libjato_script.so`) that replays `OUT_DIR` files and relocated Cargo directives.
    - C/C++/asm compilers invoked by build scripts (`cc`, `c++`, `gcc`, `g++`, `clang`, `clang++`, `nasm`, `yasm`) are transparently cached via `PATH` wrappers with `-ffile-prefix-map`.
    - `jato test` intercepts test binaries via `CARGO_TARGET_<TRIPLE>_RUNNER`, caches passing, network-free, side-effect-free test runs (including observed fixture files), and executes workspace test binaries concurrently.
+   - A test miss gets up to 32,768 observer events across the binary and its children. If it exceeds that budget, enumerates `/proc`, or accesses a numeric process directory, Jato discards the partial record. The test finishes in place. The kernel still needs replies to trapped calls on this first execution. For ten minutes, a matching miss runs directly. Network connections, external Unix services, and tests that leave filesystem changes also trigger this backoff.
+   - `jato stats --json` counts each test binary executed as a `test_miss`, including forced executions (`test_forced`). Compare `test_stored` and `test_uncacheable` to see how many misses produced a reusable result. Counters such as `test_failed`, `test_network`, `test_socket`, `test_side_effect`, `test_event_limit`, `test_process_table`, and `test_unobserved` explain the rest. `JATO_LOG=debug` gives per-binary details.
 5. **Storage & concurrency**:
    - Content-addressed BLAKE3 store with an SQLite index and transactional commits.
    - **Btrfs / XFS**: zero-copy reflinks (`FICLONE`) — multiple worktrees share the exact same disk blocks.
    - **ext4 / non-cloning filesystems**: Zstandard compression, hardlink deduplication for identical large binaries, atomic fresh-target renames, and an optional uncompressed hot tier (`jato memory 64GiB`) served at page-cache speed.
-   - **Shared jobserver & coalescing**: File-locked compile slots + a shared machine-wide named-FIFO jobserver keep concurrent builds from oversubscribing cores; simultaneous identical compilations coalesce and run once.
+   - **Shared jobserver & coalescing**: File-locked compile slots + a shared machine-wide named-FIFO jobserver keep concurrent builds from oversubscribing cores; simultaneous identical compilations coalesce and run once. `queued_ms` sums compiler slot waits of at least 20 ms across all processes sharing the cache. Concurrent waits overlap.
 
 ---
 
@@ -236,7 +238,8 @@ test-threads = 4     # default RUST_TEST_THREADS per binary (overridden by CLI -
 | `JATO_SEED=0` | Disable cross-command seeding of empty target directories. |
 | `JATO_CACHE_SCRIPTS=0` | Disable `build.rs` execution caching. |
 | `JATO_TOOLS=0` | Disable caching C/C++/asm compilers invoked by build scripts. |
-| `JATO_CACHE_TESTS=0` | Run every test binary: no cached pass is replayed (the run stays parallel; results are still recorded). |
+| `JATO_CACHE_TESTS=0` | Run every test binary, retaining parallel execution and recording eligible passes. |
+| `JATO_TEST_EVENT_LIMIT` | Maximum kernel reports and preload notes to examine per test miss (default 32768). Increase it to record larger hermetic tests. Set it to 0 to run misses directly. Combine with `JATO_CACHE_TESTS=0` to run the entire suite in parallel without observing the test binaries. |
 | `JATO_PARALLEL_TESTS=<N>` | Cap concurrent workspace test binaries at `N` (`0` or `1` runs serially; overrides `[workspace.metadata.jato] parallel-tests`). |
 | `JATO_TEST_THREADS=<N>` | Set default `RUST_TEST_THREADS=N` per test binary (`0` unsets `[workspace.metadata.jato] test-threads`). |
 | `JATO_SAVED_STATE=0` | Do not save or hand on `rustc` incremental state across checkouts. |

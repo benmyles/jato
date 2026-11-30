@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-const TEST_EPOCH: &str = "jato test result v1";
+const TEST_EPOCH: &str = "jato test result v2";
 const DONE: u8 = 0;
 const DECLINE: u8 = 1;
 const QUEUED: u8 = 2;
@@ -768,6 +768,7 @@ fn lookup_test(
         let mut here = Here::new(roots, &req.env, &path, None, false);
         let mut forget = Vec::new();
         let mut matched = None;
+        let mut mismatch = None;
         for candidate in &candidates {
             let stored = store.record(candidate).unwrap_or_default();
             let manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key) {
@@ -777,7 +778,8 @@ fn lookup_test(
                     continue;
                 }
             };
-            if manifest.holds(&mut here, store).is_err() {
+            if let Err(why) = manifest.holds(&mut here, store) {
+                mismatch.get_or_insert(why);
                 continue;
             }
             let mut damaged = false;
@@ -813,6 +815,14 @@ fn lookup_test(
         store.end_read();
         for key in forget {
             store.forget(&key);
+        }
+        if matched.is_none()
+            && let Some(why) = mismatch
+        {
+            log(
+                &test_label(&req.binary),
+                format_args!("cached inputs changed: {why}"),
+            );
         }
         if matched.is_some() || attempt > 0 || !store.has_remote() {
             return Ok(matched);
@@ -852,28 +862,29 @@ fn test_command(req: &TestRequest, runner_var: &str) -> Command {
     cmd
 }
 
-/// Execute a test binary under observation. When `stream` is true, stdout and
-/// stderr are streamed live to this process's stdout/stderr as well as captured.
-fn execute_observed(
+fn execute(
     req: &TestRequest,
-    store: &Store,
+    observe_with: Option<(&Store, u64)>,
     runner_var: &str,
     stream: bool,
-) -> Result<(Ran, Report)> {
+) -> Result<(Ran, Option<Report>)> {
     let begun = Instant::now();
     let mut cmd = test_command(req, runner_var);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let config = observe::Config {
-        fast: observe::fast_library(&store.dir),
-        ignore: vec![store.dir.clone()],
-        unlisted: Vec::new(),
-        state: None,
-        programs_in: None,
-        mount: None,
+    let (mut child, session) = if let Some((store, limit)) = observe_with {
+        let config = observe::Config {
+            test_event_limit: Some(limit),
+            fast: observe::fast_library(&store.dir),
+            ignore: vec![store.dir.clone()],
+            ..Default::default()
+        };
+        let (child, session) = observe::spawn(&mut cmd, config)?;
+        (child, Some(session))
+    } else {
+        (cmd.spawn()?, None)
     };
-    let (mut child, session) = observe::spawn(&mut cmd, config)?;
     drop(cmd);
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
@@ -896,7 +907,7 @@ fn execute_observed(
         let _ = child.kill();
     }
     let status = child.wait()?;
-    let report = session.finish();
+    let report = session.map(observe::Session::finish);
     Ok((
         Ran {
             code: exit_code(status),
@@ -909,46 +920,6 @@ fn execute_observed(
     ))
 }
 
-/// Execute a test binary directly without seccomp observation (used as a
-/// fallback when a test binary or its child requires its own seccomp user
-/// notification listener).
-fn execute_direct(req: &TestRequest, runner_var: &str, stream: bool) -> Result<Ran> {
-    let begun = Instant::now();
-    let mut cmd = test_command(req, runner_var);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let out = child.stdout.take().unwrap();
-    let err = child.stderr.take().unwrap();
-    let copy_out = std::thread::spawn(move || {
-        if stream {
-            tee(out, io::stdout())
-        } else {
-            tee(out, io::sink())
-        }
-    });
-    let (stderr, streamed_err) = if stream {
-        tee(err, io::stderr())
-    } else {
-        tee(err, io::sink())
-    };
-    let (stdout, streamed_out) = copy_out
-        .join()
-        .unwrap_or((None, Err(io::Error::other("output thread failed"))));
-    if streamed_err.and(streamed_out).is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    Ok(Ran {
-        code: exit_code(status),
-        success: status.success(),
-        stdout,
-        stderr,
-        millis: begun.elapsed().as_millis() as u64,
-    })
-}
-
 /// Record a passing, hermetic, side-effect-free test execution.
 fn record_test(
     req: &TestRequest,
@@ -957,27 +928,32 @@ fn record_test(
     ran: &Ran,
     report: &Report,
     store: &mut Store,
-) -> Result<(), String> {
-    if !ran.success {
-        return Err(format!("exited with status {}", ran.code));
-    }
+) -> Result<(), (&'static str, String)> {
     if let Some(why) = &report.incomplete {
-        return Err(why.clone());
+        let counter = match why.as_str() {
+            observe::TEST_LIMIT_REACHED => "test_event_limit",
+            observe::TEST_PROC_SCAN => "test_process_table",
+            _ => "test_incomplete",
+        };
+        return Err((counter, why.clone()));
     }
     if report.network {
-        return Err("it used the network".into());
+        return Err(("test_network", "it used the network".into()));
     }
     if report.survivors {
-        return Err("a child process outlived the test".into());
+        return Err(("test_survivor", "a child process outlived the test".into()));
     }
     if let Some((socket, caller)) = report.sockets.iter().find(|(s, _)| !harmless_socket(s)) {
-        return Err(format!(
-            "`{caller}` talked to a service at {}",
-            socket.display()
+        return Err((
+            "test_socket",
+            format!("`{caller}` talked to a service at {}", socket.display()),
         ));
     }
     let (Some(stdout), Some(stderr)) = (&ran.stdout, &ran.stderr) else {
-        return Err("it printed more than can be kept".into());
+        return Err((
+            "test_output_limit",
+            "it printed more than can be kept".into(),
+        ));
     };
     let mut manifest = Manifest::default();
     let mut executed = Vec::new();
@@ -1002,16 +978,22 @@ fn record_test(
             // Temporary files created and removed before exit are harmless;
             // any file still on disk is a persistent side effect.
             if now.is_ok() {
-                return Err(format!("it left {} on disk", path.display()));
+                return Err((
+                    "test_side_effect",
+                    format!("it left {} on disk", path.display()),
+                ));
             }
             if access.updated && !access.created {
-                return Err(format!("it modified {}", path.display()));
+                return Err((
+                    "test_side_effect",
+                    format!("it modified {}", path.display()),
+                ));
             }
             continue;
         }
         if access.removed {
             if !access.created && access.kind != Kind::Absent {
-                return Err(format!("it removed {}", path.display()));
+                return Err(("test_side_effect", format!("it removed {}", path.display())));
             }
             continue;
         }
@@ -1025,7 +1007,10 @@ fn record_test(
         let (root, rel) = roots.split(path);
         let state = match access.kind {
             Kind::Absent if access.appeared || (now.is_ok() && fs::metadata(path).is_ok()) => {
-                return Err(format!("{} appeared while it ran", path.display()));
+                return Err((
+                    "test_input",
+                    format!("{} appeared while it ran", path.display()),
+                ));
             }
             Kind::Absent => State::Absent,
             Kind::Dir => {
@@ -1041,7 +1026,10 @@ fn record_test(
                 }
                 let first = access.stamp.unwrap();
                 let Ok(meta) = fs::metadata(path) else {
-                    return Err(format!("{} went away while it ran", path.display()));
+                    return Err((
+                        "test_input",
+                        format!("{} went away while it ran", path.display()),
+                    ));
                 };
                 let stamp = Stamp::of(&meta);
                 let renamed = Stamp {
@@ -1050,7 +1038,10 @@ fn record_test(
                 } == first
                     && std::os::unix::fs::MetadataExt::nlink(&meta) != access.links;
                 if stamp != first && !renamed {
-                    return Err(format!("{} changed while it ran", path.display()));
+                    return Err((
+                        "test_input",
+                        format!("{} changed while it ran", path.display()),
+                    ));
                 }
                 let digest = if access.executed {
                     store.digest_known(path, stamp)
@@ -1059,14 +1050,17 @@ fn record_test(
                 } else {
                     store.digest_seen(path, stamp)
                 }
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                .map_err(|e| ("test_input", format!("{}: {e}", path.display())))?;
                 if access.executed {
                     executed.push(path.clone());
                 }
                 State::File(digest)
             }
             Kind::Other if access.read => {
-                return Err(format!("it read {}, not a file", path.display()));
+                return Err((
+                    "test_input",
+                    format!("it read {}, not a file", path.display()),
+                ));
             }
             Kind::Other => continue,
         };
@@ -1137,7 +1131,7 @@ fn record_test(
         };
         let digest = store
             .digest_known(&loader, Stamp::of(&meta))
-            .map_err(|e| format!("{}: {e}", loader.display()))?;
+            .map_err(|e| ("test_input", format!("{}: {e}", loader.display())))?;
         let link = fs::symlink_metadata(&loader)
             .ok()
             .filter(|m| m.file_type().is_symlink())
@@ -1196,8 +1190,8 @@ fn record_test(
             );
             Ok(())
         }
-        Ok(None) => Err("larger than half the cache".into()),
-        Err(e) => Err(format!("{e:#}")),
+        Ok(None) => Err(("test_storage", "larger than half the cache".into())),
+        Err(e) => Err(("test_storage", format!("{e:#}"))),
     }
 }
 
@@ -1208,48 +1202,118 @@ fn run_one(
     stream: bool,
 ) -> Result<Outcome> {
     let label = test_label(&req.binary);
+    let replay = replays();
+    let limit = env::var("JATO_TEST_EVENT_LIMIT")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(32_768);
+    if !replay {
+        store.count("test_forced", 1);
+        if limit == 0 {
+            return run_direct(req, runner_var, stream, store, "test observation disabled");
+        }
+    }
     let roots = test_roots(req);
     let meta = fs::metadata(&req.binary)
         .with_context(|| format!("examining test binary {}", req.binary.display()))?;
     let binary_digest = store.digest_known(&req.binary, Stamp::of(&meta))?;
     let recipe = test_recipe(req, &roots, &binary_digest);
-    if replays()
-        && let Ok(Some(hit)) = lookup_test(req, &roots, &recipe, store)
-    {
+    if replay && let Ok(Some(hit)) = lookup_test(req, &roots, &recipe, store) {
         if stream {
             let _ = io::stdout().write_all(&hit.stdout);
             let _ = io::stderr().write_all(&hit.stderr);
         }
         return Ok(hit);
     }
-    store.count("test_miss", 1);
-    let (mut ran, report) = execute_observed(req, store, runner_var, stream)?;
-    // (How long it took, whether or not it is stored: what a forced run is
-    // measured by, `JATO_LOG` its file.)
-    log(&label, format_args!("ran {} ms", ran.millis));
-    if !ran.success
-        && report
-            .incomplete
-            .as_deref()
-            .is_some_and(|why| why.contains("system call listener"))
+    if limit == 0 {
+        return run_direct(req, runner_var, stream, store, "test observation disabled");
+    }
+    // A hint only saves the cost of watching another miss. It never serves
+    // output or extends itself, and the next binary or test filter starts fresh.
+    let mut key = blake3::Hasher::new_derive_key("jato costly test observation v1");
+    key.update(&recipe);
+    key.update(&limit.to_le_bytes());
+    let hint = key.finalize();
+    if store
+        .seconds_since_note(hint.as_bytes())
+        .is_some_and(|s| s < 600)
+    {
+        return run_direct(
+            req,
+            runner_var,
+            stream,
+            store,
+            "recent uncacheable observation",
+        );
+    }
+    let (mut ran, report) = execute(req, Some((&*store, limit)), runner_var, stream)?;
+    let report = report.expect("observed execution returns its report");
+    let rejected = if !ran.success && report.incomplete.as_deref() == Some(observe::NEEDS_LISTENER)
     {
         log(
             &label,
             "re-running unobserved: test requires a seccomp listener of its own",
         );
-        store.count("test_uncacheable", 1);
-        ran = execute_direct(req, runner_var, stream)?;
-    } else if ran.success
-        && let Err(why) = record_test(req, &roots, &recipe, &ran, &report, store)
+        ran = execute(req, None, runner_var, stream)?.0;
+        Some(("test_incomplete", observe::NEEDS_LISTENER.into()))
+    } else if ran.success {
+        record_test(req, &roots, &recipe, &ran, &report, store).err()
+    } else {
+        None
+    };
+    if matches!(rejected, Some(("test_side_effect", _)))
+        || report.network
+        || !report.sockets.is_empty()
+        || matches!(
+            report.incomplete.as_deref(),
+            Some(observe::TEST_LIMIT_REACHED | observe::TEST_PROC_SCAN | observe::NEEDS_LISTENER)
+        )
     {
-        store.count("test_uncacheable", 1);
-        log(&label, format_args!("not stored: {why}"));
+        store.note_now(hint.as_bytes());
     }
-    Ok(Outcome {
+    Ok(finish_run(store, &label, ran, rejected))
+}
+
+fn run_direct(
+    req: &TestRequest,
+    runner_var: &str,
+    stream: bool,
+    store: &mut Store,
+    why: &str,
+) -> Result<Outcome> {
+    let (ran, _) = execute(req, None, runner_var, stream)?;
+    Ok(finish_run(
+        store,
+        &test_label(&req.binary),
+        ran,
+        Some(("test_unobserved", why.into())),
+    ))
+}
+
+fn finish_run(
+    store: &mut Store,
+    label: &str,
+    ran: Ran,
+    rejected: Option<(&str, String)>,
+) -> Outcome {
+    store.count("test_miss", 1);
+    if !ran.success {
+        store.count("test_failed", 1);
+        log(label, format_args!("test exited with status {}", ran.code));
+    }
+    if rejected.is_some() || !ran.success {
+        store.count("test_uncacheable", 1);
+    }
+    if let Some((counter, why)) = rejected {
+        store.count(counter, 1);
+        log(label, format_args!("not stored: {why}"));
+    }
+    log(label, format_args!("ran {} ms", ran.millis));
+    Outcome {
         code: ran.code,
         stdout: ran.stdout.unwrap_or_default(),
         stderr: ran.stderr.unwrap_or_default(),
-    })
+    }
 }
 
 // ---- wrapper side (`jato __test <binary> [args...]`) ----------------------
@@ -1527,15 +1591,15 @@ pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
                 let Ok(req) = read_request(&mut stream) else {
                     continue;
                 };
-                if let Some(store) = store.as_mut() {
+                if replays()
+                    && let Some(store) = store.as_mut()
+                {
                     let roots = test_roots(&req);
                     if let Ok(meta) = fs::metadata(&req.binary)
                         && let Ok(digest) = store.digest_known(&req.binary, Stamp::of(&meta))
                     {
                         let recipe = test_recipe(&req, &roots, &digest);
-                        if replays()
-                            && let Ok(Some(hit)) = lookup_test(&req, &roots, &recipe, store)
-                        {
+                        if let Ok(Some(hit)) = lookup_test(&req, &roots, &recipe, store) {
                             store.flush();
                             let mut w = Writer(vec![DONE]);
                             w.number(hit.code as u32 as u64);

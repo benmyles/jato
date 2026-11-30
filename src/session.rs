@@ -230,6 +230,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             }
             let state = r.optional()?.map(|p| PathBuf::from(os(p)));
             let config = observe::Config {
+                test_event_limit: None,
                 fast: observe::fast_library(&store_dir),
                 ignore,
                 unlisted,
@@ -521,6 +522,7 @@ impl Server {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(pid, crate::scripts_cache::ScriptChildren::default());
                 let obs = observe::Config {
+                    test_event_limit: None,
                     fast: observe::fast_library(&store.dir),
                     ignore,
                     unlisted: Vec::new(),
@@ -1710,6 +1712,7 @@ fn supervise(
             .filter_map(|said| crate::jobs::named_pipe(&said)),
     );
     let config = observe::Config {
+        test_event_limit: None,
         fast: observe::fast_library(&store.dir),
         ignore,
         unlisted: Vec::new(),

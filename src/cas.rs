@@ -2119,13 +2119,22 @@ impl Store {
 
     /// How long ago `key` was last noted, in seconds, and note it now.
     pub fn since_noted(&mut self, key: &Digest) -> Option<u64> {
+        let since = self.seconds_since_note(key);
+        self.note_now(key);
+        since
+    }
+
+    pub fn seconds_since_note(&self, key: &Digest) -> Option<u64> {
         let at: Option<i64> = self
             .conn
             .prepare_cached("SELECT at FROM ran WHERE key=?1")
             .and_then(|mut s| s.query_row([key], |r| r.get(0)).optional())
             .unwrap_or(None);
-        self.noted.push(*key);
         at.map(|at| (now() - at).max(0) as u64 / 1_000_000)
+    }
+
+    pub fn note_now(&mut self, key: &Digest) {
+        self.noted.push(*key);
     }
 
     /// Changes whenever another process commits to the index.

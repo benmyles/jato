@@ -955,6 +955,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 ignore.push(PathBuf::from(os(r.bytes()?)));
             }
             let config = observe::Config {
+                test_event_limit: None,
                 fast: observe::fast_library(&store_dir),
                 ignore,
                 unlisted: Vec::new(),

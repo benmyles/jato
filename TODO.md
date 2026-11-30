@@ -109,6 +109,8 @@
 
 - [x] Bridge `jato rust-analyzer` with Jato's build cache and expose instant CLI semantic queries (`src/ra.rs`, `src/ra_cli.rs`, `src/command.rs`, `src/cas.rs`, `src/main.rs`): wire `RUSTC_WRAPPER=jato` and `JATO_CACHE_DIR` into spawned backends (`JATO_RA_CACHE`), asynchronously pre-seed empty shared `cargo.targetDir`s from compatible recorded whole builds via direct `TARGET` roots and non-blocking target locking (`JATO_RA_SEED`), route default `checkOnSave` through `jato check --workspace --all-targets --message-format=json` in an isolated sibling `-check` target dir (`JATO_RA_CHECK_JATO`), isolate incompatible client settings via `settings_hash`, keep push diagnostics intact for push-only editors, enforce mutual client/server `SO_PEERCRED` auth, guarantee `ManagedChild` process-group reaping across shutdown races, and expose `jato diag` (plus `--check`), `jato def` (`--type`/`--impl`), `jato refs`, `jato hover`, and `jato symbols` over the warm shared daemon.
 
+- [x] Bound observation of test binaries, run repeat misses directly after a costly observation, and report why test runs could not be stored.
+
 ## Open
 
 - [ ] A procedural macro that reads its crate's `Cargo.toml` to look a dependency up has the crate compiled again for any change to that file, a note included. Cargo compiles it again only where the dependencies changed, which is all such a macro reads.
