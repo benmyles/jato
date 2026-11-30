@@ -179,7 +179,7 @@ Environment
   JATO_REMOTE_READONLY=1
                       Pull from remote cache without pushing local results
   JATO_REMOTE_TOKEN   Bearer token for HTTP remote cache Authorization header
-  JATO_CACHE_TESTS=0  Run tests without caching their results
+  JATO_CACHE_TESTS=0  Run every test binary, replaying no cached pass
   JATO_CACHE_SCRIPTS=0
                       Run build scripts without caching their executions
   JATO_PARALLEL_TESTS Max test binaries run at once (0 or 1 runs serially;

@@ -236,7 +236,7 @@ test-threads = 4     # default RUST_TEST_THREADS per binary (overridden by CLI -
 | `JATO_SEED=0` | Disable cross-command seeding of empty target directories. |
 | `JATO_CACHE_SCRIPTS=0` | Disable `build.rs` execution caching. |
 | `JATO_TOOLS=0` | Disable caching C/C++/asm compilers invoked by build scripts. |
-| `JATO_CACHE_TESTS=0` | Disable `jato test` binary result caching. |
+| `JATO_CACHE_TESTS=0` | Run every test binary: no cached pass is replayed (the run stays parallel; results are still recorded). |
 | `JATO_PARALLEL_TESTS=<N>` | Cap concurrent workspace test binaries at `N` (`0` or `1` runs serially; overrides `[workspace.metadata.jato] parallel-tests`). |
 | `JATO_TEST_THREADS=<N>` | Set default `RUST_TEST_THREADS=N` per test binary (`0` unsets `[workspace.metadata.jato] test-threads`). |
 | `JATO_SAVED_STATE=0` | Do not save or hand on `rustc` incremental state across checkouts. |

@@ -745,6 +745,15 @@ fn test_label(binary: &Path) -> String {
     format!("test:{name}")
 }
 
+/// Whether a cached pass may stand in for this run. `JATO_CACHE_TESTS=0`
+/// says no — every test binary runs — and it keeps the parallel runner:
+/// it was handed to Cargo whole, which ran the binaries one after another,
+/// so a forced run (a measurement, a fail-first) cost the suite its
+/// parallelism as well as its cache.
+fn replays() -> bool {
+    !env::var_os("JATO_CACHE_TESTS").is_some_and(|v| v == "0")
+}
+
 /// Look up a cached passing test run.
 fn lookup_test(
     req: &TestRequest,
@@ -1204,7 +1213,9 @@ fn run_one(
         .with_context(|| format!("examining test binary {}", req.binary.display()))?;
     let binary_digest = store.digest_known(&req.binary, Stamp::of(&meta))?;
     let recipe = test_recipe(req, &roots, &binary_digest);
-    if let Ok(Some(hit)) = lookup_test(req, &roots, &recipe, store) {
+    if replays()
+        && let Ok(Some(hit)) = lookup_test(req, &roots, &recipe, store)
+    {
         if stream {
             let _ = io::stdout().write_all(&hit.stdout);
             let _ = io::stderr().write_all(&hit.stderr);
@@ -1213,6 +1224,9 @@ fn run_one(
     }
     store.count("test_miss", 1);
     let (mut ran, report) = execute_observed(req, store, runner_var, stream)?;
+    // (How long it took, whether or not it is stored: what a forced run is
+    // measured by, `JATO_LOG` its file.)
+    log(&label, format_args!("ran {} ms", ran.millis));
     if !ran.success
         && report
             .incomplete
@@ -1460,8 +1474,7 @@ pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
     );
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let is_doc = args[..end].iter().any(|a| a == "--doc");
-    if is_doc || env::var_os("JATO_CACHE_TESTS").is_some_and(|v| v == "0") || !observe::available()
-    {
+    if is_doc || !observe::available() {
         return command::passthrough(cmd);
     }
     let exe = env::current_exe()?;
@@ -1520,7 +1533,9 @@ pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
                         && let Ok(digest) = store.digest_known(&req.binary, Stamp::of(&meta))
                     {
                         let recipe = test_recipe(&req, &roots, &digest);
-                        if let Ok(Some(hit)) = lookup_test(&req, &roots, &recipe, store) {
+                        if replays()
+                            && let Ok(Some(hit)) = lookup_test(&req, &roots, &recipe, store)
+                        {
                             store.flush();
                             let mut w = Writer(vec![DONE]);
                             w.number(hit.code as u32 as u64);

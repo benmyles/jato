@@ -5873,6 +5873,71 @@ fn par_ok_{i}() {{
     assert_eq!(p.count("test_hit"), hits_before + 4, "{}", p.stats());
 }
 
+/// `JATO_CACHE_TESTS=0` runs every test binary and replays no cached pass,
+/// and it keeps the parallel runner: the switch was handed to Cargo whole,
+/// which ran the binaries one after another — a forced run (a measurement,
+/// a fail-first) lost the suite's parallelism with its cache.
+#[test]
+fn forcing_a_test_run_replays_nothing_and_keeps_the_parallel_runner() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    for i in 1..=3 {
+        write(
+            p.root.join(format!("tests/forced_{i}.rs")),
+            &format!(
+                r#"#[test]
+fn forced_ok_{i}() {{
+    assert_eq!({i} + 1, {});
+}}
+"#,
+                i + 1
+            ),
+        );
+    }
+    let args = [
+        "test", "--test", "forced_1", "--test", "forced_2", "--test", "forced_3",
+    ];
+    // (Built, run and stored once.)
+    success(p.command().args(args));
+    let hits = p.count("test_hit");
+    let misses = p.count("test_miss");
+    let out = success(
+        p.command()
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_LOG", "debug")
+            .args(args),
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    for i in 1..=3 {
+        assert!(text.contains(&format!("forced_ok_{i} ... ok")), "{text}");
+    }
+    assert_eq!(
+        p.count("test_hit"),
+        hits,
+        "a forced run replayed a cached pass: {}",
+        p.stats()
+    );
+    assert!(
+        p.count("test_miss") >= misses + 3,
+        "a forced run didn't run every test binary: {}",
+        p.stats()
+    );
+    // (The runner, not Cargo, ran them, and it had more than one worker.)
+    let said = String::from_utf8_lossy(&out.stderr);
+    let binaries = said
+        .lines()
+        .find_map(|line| line.split("concurrency: binaries=").nth(1))
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("a forced run went to Cargo instead of the runner: {said}"));
+    assert!(
+        binaries > 1,
+        "a forced run was serial ({binaries} binary at a time): {said}"
+    );
+}
+
 #[test]
 fn memory_hot_tier_parallel_verification_and_why_command_work() {
     if !observes() {
