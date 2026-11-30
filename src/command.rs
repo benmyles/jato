@@ -27,7 +27,9 @@ use std::time::Instant;
 
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
-const EPOCH: &str = "jato command v11";
+const EPOCH: &str = "jato whole build v12";
+/// Single compiler results already record their own observed inputs.
+const UNIT_EPOCH: &str = "jato command v11";
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
 const WORK_ALIAS: &str = "/proc/self/cwd";
@@ -613,6 +615,15 @@ impl Job {
         }
     }
 
+    /// A test build must establish which sources produced its executables.
+    pub fn test_build(&self) -> bool {
+        self.scope == Scope::Build
+            && matches!(
+                crate::subcommand(&self.request.args),
+                Some((_, "test" | "t"))
+            )
+    }
+
     pub fn recipe(&self) -> Digest {
         self.recipe_and(None)
     }
@@ -627,7 +638,11 @@ impl Job {
     }
 
     fn recipe_and(&self, mut said: Option<&mut Vec<u8>>) -> Digest {
-        let mut hash = blake3::Hasher::new_derive_key(EPOCH);
+        let mut hash = blake3::Hasher::new_derive_key(if self.scope == Scope::Build {
+            EPOCH
+        } else {
+            UNIT_EPOCH
+        });
         let roots = &self.roots;
         let mut field = |hash: &mut blake3::Hasher, bytes: &[u8]| {
             field(hash, bytes);
@@ -1042,6 +1057,22 @@ pub struct LookupCache {
     candidates: Option<Vec<crate::cas::Candidate>>,
     manifests: HashMap<Digest, CachedManifest>,
     seen: crate::manifest::SeenCache,
+    before: Option<libc::timespec>,
+}
+
+impl LookupCache {
+    pub fn new(roots: &Roots) -> Self {
+        Self {
+            before: time_before(roots),
+            ..Self::default()
+        }
+    }
+}
+
+/// A near restore can reuse source observations from the earlier exact
+/// lookup. Its outputs must predate those observations as well.
+fn restore_time(roots: &Roots, cache: Option<&LookupCache>) -> Option<libc::timespec> {
+    cache.map_or_else(|| time_before(roots), |c| c.before)
 }
 
 /// Look for a recorded result that holds here and put its files in place.
@@ -1171,7 +1202,14 @@ fn search(
     let mut nearest = None;
     // Taken before anything is looked at: a source edited while a build
     // is being put back is newer than the build.
-    let time = if tree { time_before(&job.roots) } else { None };
+    let time = if tree {
+        let Some(time) = restore_time(&job.roots, cache.as_deref()) else {
+            return Ok(None);
+        };
+        Some(time)
+    } else {
+        None
+    };
     for (idx, candidate) in candidates.iter().enumerate() {
         let (mut manifest, tail) = if let Some(cached) = cache
             .as_deref_mut()
@@ -1866,6 +1904,122 @@ pub struct Start {
     cost_ms: u64,
 }
 
+/// Cargo's per-unit source-freshness record, in both its target layouts.
+fn cargo_dep_marker(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !path
+        .file_name()
+        .is_some_and(|n| n.as_bytes().starts_with(b"dep-"))
+    {
+        return false;
+    }
+    let Some(grand) = parent.parent() else {
+        return false;
+    };
+    let hash = |bytes: &[u8]| bytes.len() == 16 && bytes.iter().all(u8::is_ascii_hexdigit);
+    if grand.file_name().is_some_and(|n| n == ".fingerprint") {
+        return parent
+            .file_name()
+            .and_then(|n| n.as_bytes().rsplit(|b| *b == b'-').next())
+            .is_some_and(hash);
+    }
+    parent.file_name().is_some_and(|n| n == "fingerprint")
+        && grand.file_name().is_some_and(|n| hash(n.as_bytes()))
+        && grand
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "build")
+}
+
+/// Cargo can declare a pre-existing test (or its library dependency) fresh
+/// by mtime alone. Only markers from a verified start carry evidence for
+/// such a decision. On the first encounter with an unverified marker, have
+/// Cargo redo the selected units. Include markers Cargo just wrote so the
+/// retry can stand alone and will record the actual compiler inputs.
+pub fn recheck_test_units(job: &Job, report: &Report, start: Option<&Start>) -> Result<bool> {
+    let Some(target) = job.roots.path(roots::TARGET) else {
+        return Ok(false);
+    };
+    // A build from a populated target can have inherited some of Cargo's
+    // freshness decisions without observing the corresponding compilers.
+    let trusted: HashSet<_> = start
+        .filter(|s| {
+            !s.manifest
+                .inputs
+                .iter()
+                .any(|i| i.root == roots::TARGET && cargo_dep_marker(&i.path))
+        })
+        .into_iter()
+        .flat_map(|s| {
+            s.manifest
+                .outputs
+                .iter()
+                .zip(&s.placed)
+                .filter(|(o, placed)| {
+                    **placed && o.root == roots::TARGET && cargo_dep_marker(&o.path)
+                })
+                .map(|(o, _)| o.path.as_path())
+        })
+        .collect();
+    let mut markers = Vec::new();
+    let mut unknown = None;
+    for (path, access) in &report.paths {
+        if !(access.own_read || access.own_wrote) || !cargo_dep_marker(path) {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(target) else {
+            anyhow::ensure!(
+                !access.own_read || access.own_wrote || access.kind != Kind::File,
+                "cannot verify Cargo's pre-existing freshness record outside {}: {}",
+                target.display(),
+                path.display()
+            );
+            continue;
+        };
+        if access.kind == Kind::File
+            && access.own_read
+            && !access.own_wrote
+            && !trusted.contains(rel)
+        {
+            unknown.get_or_insert(path);
+        }
+        markers.push(path);
+    }
+    let Some(unknown) = unknown else {
+        return Ok(false);
+    };
+    log(
+        job.name(),
+        format_args!(
+            "Cargo used a pre-existing freshness record at {} without a verified compilation; rechecking the selected units",
+            unknown.display()
+        ),
+    );
+    let root = target.canonicalize()?;
+    for path in markers {
+        let parent = match path.parent().unwrap().canonicalize() {
+            Ok(parent) => parent,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let dest = parent.join(path.file_name().unwrap());
+        anyhow::ensure!(
+            dest.strip_prefix(&root).is_ok_and(cargo_dep_marker),
+            "freshness record outside Cargo's target layout: {}",
+            dest.display()
+        );
+        match fs::remove_file(&dest) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e).with_context(|| format!("invalidating {}", dest.display())),
+        }
+    }
+    Ok(true)
+}
+
 impl Start {
     fn place(&self, output: u32) -> Place {
         let output = &self.manifest.outputs[output as usize];
@@ -2015,6 +2169,7 @@ pub fn start_from_cached(
     if env::var_os("JATO_NEAR").is_some_and(|v| v == "0") {
         return None;
     }
+    let time = Some(restore_time(&job.roots, cache.as_deref())?);
     let begun = Instant::now();
     store.begin_read();
     let candidates = match cache.as_ref().and_then(|c| c.candidates.as_ref()) {
@@ -2046,7 +2201,6 @@ pub fn start_from_cached(
     }
     let mut best: Option<Near> = None;
     let mut why = None;
-    let time = time_before(&job.roots);
     let limit = candidates.len().min(NEAR);
     for (at, candidate) in candidates.iter().enumerate().take(limit) {
         let manifest = if let Some(cached) = cache
@@ -2551,7 +2705,7 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// The name of the file in a target directory in which Jato notes the
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
-const BUILDS: &str = ".jato-builds";
+const BUILDS: &str = ".jato-builds-v12";
 
 /// The builds noted in this target directory.
 fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
@@ -2641,7 +2795,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
             })
             .collect();
         let there = placed.iter().filter(|placed| **placed).count();
-        if there * 2 < placed.len() {
+        if there * 2 < placed.len() || (job.test_build() && there != placed.len()) {
             continue;
         }
         log(
@@ -2674,6 +2828,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
 /// 0 = check, 1 = clippy, 2 = build/run, 3 = test/bench.
 fn build_profile_tag(job: &Job) -> (Digest, u8) {
     let mut hash = blake3::Hasher::new_derive_key("jato build profile v1");
+    field(&mut hash, EPOCH.as_bytes());
     field(&mut hash, &job.roots.mark_os(&job.request.program));
     let end = job
         .request
@@ -2770,7 +2925,7 @@ fn build_profile_tag(job: &Job) -> (Digest, u8) {
 
 /// Whether the target directory does not yet exist or holds nothing beyond
 /// Jato/Cargo marker files.
-fn target_is_empty(roots: &Roots) -> bool {
+pub(crate) fn target_is_empty(roots: &Roots) -> bool {
     let Some(target) = roots.path(roots::TARGET) else {
         return false;
     };

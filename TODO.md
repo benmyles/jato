@@ -111,6 +111,8 @@
 
 - [x] Bound observation of test binaries, run repeat misses directly after a costly observation, and report why test runs could not be stored.
 
+- [x] Verify prepared test builds in populated targets, including Cargo-fresh libraries from earlier checkouts and backdated source edits.
+
 ## Open
 
 - [ ] A procedural macro that reads its crate's `Cargo.toml` to look a dependency up has the crate compiled again for any change to that file, a note included. Cargo compiles it again only where the dependencies changed, which is all such a macro reads.

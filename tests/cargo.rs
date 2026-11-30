@@ -5641,6 +5641,128 @@ fn a_build_script_writing_a_pinned_output_still_lets_another_checkout_start_from
 }
 
 #[test]
+fn a_populated_target_never_decides_a_changed_test_by_source_mtime() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let source = "tests/verdict.rs";
+    write(
+        p.root.join(source),
+        "#[test] fn current() { assert!(true); }",
+    );
+    let other = p.temp.path().join("other");
+    populate(&other);
+    write(
+        other.join(source),
+        "#[test] fn current() { panic!(\"current-source\"); }",
+    );
+    make_old(&other.join(source));
+    let target = p.temp.path().join("shared-target");
+    let run = |root: &Path, args: &[&str]| {
+        p.command_in(root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("JATO_EDIT_WINDOW", "600")
+            .env("JATO_BUSY", "0.00001")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let args = ["test", "--test", "verdict"];
+    assert!(run(&p.root, &args).status.success());
+    let fail = run(&other, &args);
+    assert!(
+        !fail.status.success(),
+        "stale passing test: {}",
+        String::from_utf8_lossy(&fail.stdout)
+    );
+    assert!(String::from_utf8_lossy(&fail.stdout).contains("current-source"));
+    // Cargo also considers an older edit to the same checkout fresh.
+    write(
+        other.join(source),
+        "#[test] fn current() { assert!(true); }",
+    );
+    make_old(&other.join(source));
+    let pass = run(&other, &args);
+    assert!(
+        pass.status.success(),
+        "stale failing test: {}",
+        String::from_utf8_lossy(&pass.stdout)
+    );
+    write(
+        other.join(source),
+        "compile_error!(\"current compile error\");",
+    );
+    make_old(&other.join(source));
+    let broken = run(&other, &args);
+    assert!(!broken.status.success());
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("current compile error"));
+    assert!(!String::from_utf8_lossy(&broken.stdout).contains("running 1 test"));
+}
+
+/// Cargo has already compiled an old library into a target Jato has never
+/// seen. Even a newly compiled test would link that old library by mtime.
+#[test]
+fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_rebuild() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let fixture = p.root.join("leaf/src/text file");
+    write(&fixture, "old");
+    write(
+        p.root.join("tests/content.rs"),
+        r#"#[test] fn content() { assert_eq!(leaf::value(), "new:none"); }"#,
+    );
+    success(
+        p.command()
+            .env("JATO_DISABLE", "1")
+            .args(["test", "--test", "content", "--no-run"]),
+    );
+    write(&fixture, "new");
+    make_old(&fixture);
+    // Recompile the integration test itself. Its pre-existing dependency
+    // still looks fresh to Cargo.
+    write(
+        p.root.join("tests/content.rs"),
+        r#"#[test] fn changed_test() { assert_eq!(leaf::value(), "new:none"); }"#,
+    );
+    let args = [
+        "test",
+        "--test",
+        "content",
+        "--no-run",
+        "--message-format=json",
+    ];
+    let built = success(p.command().args(args));
+    let messages: Vec<Value> = String::from_utf8(built.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|v| v["reason"] == "build-finished")
+            .count(),
+        1
+    );
+    assert_eq!(p.count("test_build_rechecked"), 1, "{}", p.stats());
+    // Exercise the prepared executable itself, before another Cargo run
+    // gets a chance to repair anything.
+    let exe = messages
+        .iter()
+        .find(|v| v["target"]["name"] == "content")
+        .unwrap()["executable"]
+        .as_str()
+        .unwrap();
+    success(&mut Command::new(exe));
+    success(p.command().args(args));
+    assert_eq!(p.count("test_build_rechecked"), 1, "{}", p.stats());
+}
+
+#[test]
 fn tests_are_cached_across_checkouts_and_invalidated_by_fixtures_and_env() {
     if !observes() {
         return;

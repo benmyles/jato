@@ -667,6 +667,11 @@ fn build_only(args: &[OsString], at: usize) -> Option<Vec<OsString>> {
     while i < end {
         let arg = &args[i];
         let text = arg.to_str()?;
+        if text == "--no-fail-fast" && matches!(args[at].to_str(), Some("test" | "t")) {
+            // Only the execution phase decides whether to run the next binary.
+            i += 1;
+            continue;
+        }
         if text == "--doc" {
             // Documentation tests compile against the package library:
             // build/restore the library and build scripts ahead of Cargo.
@@ -719,14 +724,18 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
         Some((_, "build" | "b" | "check" | "c" | "clippy")) => session::build(cmd, "cargo"),
         Some((_, "test" | "t" | "bench")) if flag("--no-run") => session::build(cmd, "cargo"),
         Some((at, "test" | "t")) => {
-            if let Some(build) = build_only(args, at) {
-                session::ready(cargo_command(&build, options)?, "cargo");
+            if let Some(build) = build_only(args, at)
+                && let Some(code) = session::ready(cargo_command(&build, options)?, "cargo")?
+            {
+                return Ok(code);
             }
             tests_cache::run(cmd, args)
         }
         Some((at, "bench" | "run" | "r")) => {
-            if let Some(build) = build_only(args, at) {
-                session::ready(cargo_command(&build, options)?, "cargo");
+            if let Some(build) = build_only(args, at)
+                && let Some(code) = session::ready(cargo_command(&build, options)?, "cargo")?
+            {
+                return Ok(code);
             }
             command::passthrough(cmd)
         }
@@ -1145,6 +1154,10 @@ mod tests {
         };
         let is = |text: &str| Some(text.to_owned());
         assert_eq!(build("test"), is("test --no-run"));
+        assert_eq!(
+            build("test --workspace --no-fail-fast"),
+            is("test --workspace --no-run")
+        );
         assert_eq!(
             build("test -p leaf parses_ --release -- --nocapture x"),
             is("test -p leaf --release --no-run")

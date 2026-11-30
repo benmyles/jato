@@ -1,5 +1,12 @@
 # Work journal
 
+## 2026-11-30 — stale test binaries in populated targets
+
+- The six Olo runs at 20:37–20:50 UTC logged whole-build misses and executed the failing agent-screen binary. Plain Cargo’s earlier phase-1 run already produced the same panic at line 2638 and the same keys. The second checkout’s reflog begins at 21:03 and it contains the same committed source blob. The available artifacts establish that the earlier target was stale, but do not identify who first put the binary there.
+- Reproduced a false green with two source trees using one populated target. Jato detected the changed source, then deferred to Cargo because the host was busy. Cargo accepted the newer timestamp of the previous test build. A second fixture compiled a new test against an unverified, stale library. The regressions check the executable itself, both verdicts, build failure propagation, and a single accepted Cargo JSON result.
+- Test preparation now verifies the build on a whole-build miss. If Cargo uses previously built units with no verified basis, Jato invalidates the per-unit freshness records observed under the target and retries before publishing the result. Whole builds, cross-command seeds, and target history use a new epoch. Individual compiler results keep their existing keys. Exact lookup and near restore share the timestamp taken before their first source observation.
+- Validated in an isolated clone of Olo at `840341313` with the pinned nightly and a private cache and target. After planting a failing binary and restoring the committed source with an older mtime, bare Cargo still ran the failing executable. Jato recompiled the crate at the reported artifact path and passed the exact test. In reverse, the stale passing binary returned 0 under bare Cargo after introducing a failing assertion. The release Jato returned 101 for that source and 0 after restoring the committed file.
+
 ## 2026-11-30 — share test threads across parallel binaries
 
 - With no explicit test thread setting, each binary in Jato’s parallel runner receives the available logical CPU count divided by its configured number of binary slots, rounded down to at least one. The runner fills the missing environment value after Cargo dispatches the binary and before computing its test recipe. This preserves Cargo-supplied settings and keys replay on the effective thread count.

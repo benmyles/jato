@@ -1369,7 +1369,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         return command::passthrough(cmd);
     };
     let target_lock = lock_target(&mut store, &job, name);
-    let mut cache = LookupCache::default();
+    let mut cache = LookupCache::new(&job.roots);
     match command::reuse_cached(&job, &mut store, &recipe, true, Some(&mut cache)) {
         Ok(Some((outcome, _))) => {
             // Cargo reports each artifact it did not have to rebuild.
@@ -1390,7 +1390,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     // lightweight supervisor sharing pooled SQLite stores, an in-memory stamp
     // cache with per-inode singleflight deduplication, and bounded background
     // recording.
-    if command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
+    if !job.test_build() && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
         if let Some(start) =
             command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache))
         {
@@ -1554,7 +1554,7 @@ fn make(
     let start = command::start_from_cached(&job, &mut store, &recipe, cache)
         .or_else(|| command::rest_on(&job, &mut store, &recipe))
         .or_else(|| command::seed_from(&job, &mut store, &recipe));
-    let again = start.is_some().then(|| copy_of(&cmd));
+    let again = (start.is_some() || job.test_build()).then(|| copy_of(&cmd));
     let prepared = Prepared { job, store, recipe };
     match supervise(cmd, prepared, name, begun, whole, start)? {
         Supervised::Doubted => {
@@ -1591,24 +1591,24 @@ fn copy_of(cmd: &Command) -> Command {
 /// in without a word. One that has to be made is made here, where it can be
 /// recorded as a whole, showing only what is being compiled; the command
 /// itself then finds it done and reports on it as it always does.
-pub fn ready(cmd: Command, name: &str) {
+pub fn ready(cmd: Command, name: &str) -> Result<Option<i32>> {
     let begun = Instant::now();
-    let Ok(Some(Prepared {
+    let Some(Prepared {
         job,
         mut store,
         recipe,
-    })) = prepare(&cmd, name)
+    }) = prepare(&cmd, name)?
     else {
-        return;
+        return Ok(None);
     };
     let _target_lock = lock_target(&mut store, &job, name);
-    let mut cache = LookupCache::default();
+    let mut cache = LookupCache::new(&job.roots);
     match command::reuse_cached(&job, &mut store, &recipe, true, Some(&mut cache)) {
-        Ok(Some(_)) => return,
+        Ok(Some(_)) => return Ok(None),
         Ok(None) => (),
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
     }
-    if command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
+    if !job.test_build() && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
         if let Some(start) =
             command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache))
         {
@@ -1631,19 +1631,33 @@ pub fn ready(cmd: Command, name: &str) {
                 std::process::exit(130);
             }
         }
-        return;
+        return Ok(None);
     }
+    let verify_tests = job.test_build();
     let prepared = Prepared { job, store, recipe };
-    if let Err(e) = make(cmd, prepared, name, begun, false, Some(&mut cache)) {
-        log(
-            name,
-            format_args!("the build ahead of the command failed: {e:#}"),
-        );
-    }
+    let code = match make(cmd, prepared, name, begun, false, Some(&mut cache)) {
+        Err(e) if verify_tests => return Err(e),
+        Ok(Supervised::Doubted) if verify_tests => {
+            bail!("Cargo could not verify the prepared test artifacts")
+        }
+        Ok(Supervised::Unwatched(_)) if verify_tests => {
+            bail!("could not observe Cargo to verify the test build")
+        }
+        Ok(Supervised::Ran(code)) if verify_tests && code != 0 => Some(code),
+        Err(e) => {
+            log(
+                name,
+                format_args!("the build ahead of the command failed: {e:#}"),
+            );
+            None
+        }
+        Ok(_) => None,
+    };
     // Whoever stopped the build did not mean for the command to start.
     if STOPPED.load(Ordering::Acquire) {
         std::process::exit(130);
     }
+    Ok(code)
 }
 
 /// Set when this process was asked to stop while a build it supervises ran.
@@ -1729,8 +1743,18 @@ fn supervise(
     // And the tokens for this build's own compilers, kept in the cache
     // directory until Cargo has gone.
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
+    // A discarded verification pass must not publish stale --message-format=json
+    // artifacts. Keep arbitrary stdout on disk until this pass is accepted.
+    let verify_existing = job.test_build() && !command::target_is_empty(&job.roots);
+    let mut pending = (whole && job.test_build())
+        .then(|| tempfile::tempfile_in(&store.dir))
+        .transpose()?;
+    let spool = pending.as_ref().map(std::fs::File::try_clone).transpose()?;
     let (mut child, session) = match observe::spawn(&mut cmd, config) {
         Ok(started) => started,
+        Err(e) if verify_existing => {
+            return Err(e).context("could not observe Cargo to verify the existing test build");
+        }
         Err(e) => {
             log(name, format_args!("not observed: {e:#}"));
             drop(tokens);
@@ -1793,7 +1817,9 @@ fn supervise(
     });
     let out = child.stdout.take().unwrap();
     let copy_out = std::thread::spawn(move || {
-        if whole {
+        if let Some(spool) = spool {
+            command::tee(out, spool)
+        } else if whole {
             command::tee(out, io::stdout())
         } else {
             command::tee(out, io::sink())
@@ -1887,6 +1913,31 @@ fn supervise(
         store.count("build_doubted", 1);
         store.settle();
         return Ok(Supervised::Doubted);
+    }
+    if ran.success
+        && verify_existing
+        && let Some(why) = &report.incomplete
+    {
+        bail!("could not verify the existing test build: {why}");
+    }
+    if job.test_build()
+        && ran.success
+        && command::recheck_test_units(&job, &report, parts.start.as_ref())?
+    {
+        store.count("test_build_rechecked", 1);
+        store.settle();
+        return Ok(Supervised::Doubted);
+    }
+    if job.test_build() && !whole && !ran.success {
+        // The execution phase must not attempt to run an old binary after
+        // a failed verification build. Show the diagnostics captured here.
+        io::stdout().write_all(ran.stdout.as_deref().unwrap_or_default())?;
+        io::stderr().write_all(ran.stderr.as_deref().unwrap_or_default())?;
+    }
+    if let Some(file) = &mut pending {
+        use std::io::Seek;
+        file.rewind()?;
+        io::copy(file, &mut io::stdout())?;
     }
     // Flush all pooled compiler stores before recording the whole build so
     // their learned stamps and counters are committed and visible.
