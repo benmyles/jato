@@ -6611,6 +6611,52 @@ fn remote_cache_shares_whole_builds_over_file_and_http_and_rejects_corruption() 
 }
 
 #[test]
+fn parallel_test_binaries_share_cpus_unless_cargo_sets_threads() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let source = r#"#[test]
+fn threads() {
+    println!("threads={}", std::env::var("RUST_TEST_THREADS").unwrap_or_else(|_| "unset".into()));
+}
+"#;
+    for name in ["one", "two"] {
+        write(p.root.join(format!("tests/{name}.rs")), source);
+    }
+    let run = |workers: &str, expected: &str| {
+        let output = success(p.command().env("JATO_PARALLEL_TESTS", workers).args([
+            "test",
+            "--test",
+            "one",
+            "--test",
+            "two",
+            "--",
+            "--show-output",
+        ]));
+        let output = String::from_utf8_lossy(&output.stdout);
+        let expected = format!("threads={expected}");
+        assert_eq!(
+            output.lines().filter(|line| *line == expected).count(),
+            2,
+            "{output}"
+        );
+    };
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let shared = ((cpus / 2).max(1)).to_string();
+    run("2", &shared);
+    let hits = p.count("test_hit");
+    run("2", &shared);
+    assert_eq!(p.count("test_hit"), hits + 2);
+    run("1", "unset");
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[env]\nRUST_TEST_THREADS='7'\n",
+    );
+    run("2", "7");
+}
+
+#[test]
 fn test_concurrency_can_be_configured_per_project_and_per_run() {
     if !observes() {
         return;

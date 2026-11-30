@@ -185,8 +185,8 @@ Environment
                       Run build scripts without caching their executions
   JATO_PARALLEL_TESTS Max test binaries run at once (0 or 1 runs serially;
                       overrides [workspace.metadata.jato] parallel-tests)
-  JATO_TEST_THREADS   Default RUST_TEST_THREADS per test binary (0 unsets;
-                      overrides [workspace.metadata.jato] test-threads)
+  JATO_TEST_THREADS   Set RUST_TEST_THREADS per test binary (0 leaves it unset).
+                      By default parallel binaries share available CPUs.
   JATO_DISABLE=1      Run Cargo and the compiler directly
 ";
 

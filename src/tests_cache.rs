@@ -212,9 +212,15 @@ struct TestConcurrency {
     /// `Some(n)` (`n >= 2`) runs up to `n` test binaries concurrently;
     /// `None` runs test binaries synchronously one at a time.
     parallel_workers: Option<usize>,
-    /// `Some(n)` (`n >= 1`) sets `RUST_TEST_THREADS=n` for test execution;
-    /// `None` leaves `RUST_TEST_THREADS` untouched.
-    rust_test_threads: Option<usize>,
+    rust_test_threads: TestThreads,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestThreads {
+    Inherit,
+    Set(usize),
+    /// Used only in a pool worker and only if Cargo supplied no value.
+    ParallelDefault(usize),
 }
 
 const MAX_EXPLICIT_PARALLEL_TESTS: usize = 64;
@@ -623,10 +629,10 @@ fn cli_test_flags(args: &[OsString]) -> (bool, bool, bool) {
     (nocapture, has_test_threads, single_thread)
 }
 
-fn default_test_workers() -> usize {
+fn default_test_workers(available_cpus: usize) -> usize {
     let workers = crate::jobs::limit();
     if workers == 0 {
-        std::thread::available_parallelism().map_or(8, |n| n.get())
+        available_cpus
     } else {
         workers
     }
@@ -642,19 +648,9 @@ fn resolve_test_concurrency(
     env_threads: Option<&OsStr>,
     env_rust_test_threads: Option<&OsStr>,
     default_workers: usize,
+    available_cpus: usize,
 ) -> TestConcurrency {
     let (nocapture, cli_has_threads, cli_single_thread) = cli_test_flags(args);
-
-    let parsed_env_threads = parse_env_usize("JATO_TEST_THREADS", env_threads);
-    let rust_test_threads = if cli_has_threads {
-        None
-    } else if let Some(n) = parsed_env_threads {
-        (n > 0).then_some(n)
-    } else if env_rust_test_threads.is_some_and(|v| !v.to_string_lossy().trim().is_empty()) {
-        None
-    } else {
-        project.test_threads.filter(|&n| n > 0)
-    };
 
     let parsed_env_parallel = parse_env_usize("JATO_PARALLEL_TESTS", env_parallel);
     let parallel_workers = if nocapture {
@@ -672,6 +668,17 @@ fn resolve_test_concurrency(
         (w > 1).then_some(w)
     } else {
         (default_workers > 1).then_some(default_workers)
+    };
+
+    let configured = parse_env_usize("JATO_TEST_THREADS", env_threads);
+    let inherited = env_rust_test_threads.is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let rust_test_threads = match configured.or(project.test_threads) {
+        _ if cli_has_threads || (configured.is_none() && inherited) => TestThreads::Inherit,
+        Some(0) => TestThreads::Inherit,
+        Some(n) => TestThreads::Set(n),
+        None => parallel_workers.map_or(TestThreads::Inherit, |workers| {
+            TestThreads::ParallelDefault((available_cpus / workers).max(1))
+        }),
     };
 
     TestConcurrency {
@@ -1515,27 +1522,19 @@ pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
     }
     let cwd = env::current_dir()?;
     let project_cfg = load_project_test_config(args, &cwd);
+    let available_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let concurrency = resolve_test_concurrency(
         args,
         project_cfg,
         env::var_os("JATO_PARALLEL_TESTS").as_deref(),
         env::var_os("JATO_TEST_THREADS").as_deref(),
         env::var_os("RUST_TEST_THREADS").as_deref(),
-        default_test_workers(),
+        default_test_workers(available_cpus),
+        available_cpus,
     );
-    if let Some(threads) = concurrency.rust_test_threads {
+    if let TestThreads::Set(threads) = concurrency.rust_test_threads {
         cmd.env("RUST_TEST_THREADS", threads.to_string());
     }
-    log(
-        "test",
-        format_args!(
-            "concurrency: binaries={}, test_threads={}",
-            concurrency.parallel_workers.unwrap_or(1),
-            concurrency
-                .rust_test_threads
-                .map_or_else(|| "default".to_owned(), |n| n.to_string()),
-        ),
-    );
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let is_doc = args[..end].iter().any(|a| a == "--doc");
     if is_doc || !observe::available() {
@@ -1558,6 +1557,18 @@ pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
         return command::passthrough(cmd);
     }
 
+    log(
+        "test",
+        format_args!(
+            "concurrency: binaries={}, test_threads={}",
+            concurrency.parallel_workers.unwrap_or(1),
+            match concurrency.rust_test_threads {
+                TestThreads::Inherit => "default".to_owned(),
+                TestThreads::Set(n) => n.to_string(),
+                TestThreads::ParallelDefault(n) => format!("{n} (parallel default)"),
+            },
+        ),
+    );
     let fail_fast = !args[..end].iter().any(|a| a == "--no-fail-fast");
     let socket = format!(
         "jato-test-{}-{:x}",
@@ -1657,10 +1668,17 @@ pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
             if !wire::same_user(&stream) {
                 continue;
             }
-            let Ok(req) = read_request(&mut stream) else {
+            let Ok(mut req) = read_request(&mut stream) else {
                 let _ = wire::send(&mut stream, &[DECLINE]);
                 continue;
             };
+            // Cargo can set [env] values when it starts its runner. Apply the
+            // default here so both the test recipe and the child see that value.
+            if let TestThreads::ParallelDefault(n) = concurrency.rust_test_threads {
+                req.env
+                    .entry("RUST_TEST_THREADS".into())
+                    .or_insert_with(|| n.to_string().into());
+            }
             let seq = disp_accept.fetch_add(1, Ordering::AcqRel);
             {
                 let mut state = pool_accept.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1931,7 +1949,7 @@ test-threads = 3
         };
         let os = OsStr::new;
 
-        // Default with no config preserves full machine workers.
+        // A 64-CPU host shares its CPUs across the default 32 binary slots.
         assert_eq!(
             resolve_test_concurrency(
                 &words("test --workspace"),
@@ -1940,26 +1958,43 @@ test-threads = 3
                 None,
                 None,
                 32,
+                64,
             ),
             TestConcurrency {
                 parallel_workers: Some(32),
-                rust_test_threads: None,
+                rust_test_threads: TestThreads::ParallelDefault(2),
             }
         );
 
+        for (cpus, workers, expected) in [(10, "3", 3), (4, "8", 1)] {
+            let result = resolve_test_concurrency(
+                &words("test"),
+                ProjectTestConfig::default(),
+                Some(os(workers)),
+                None,
+                None,
+                32,
+                cpus,
+            );
+            assert_eq!(
+                result.rust_test_threads,
+                TestThreads::ParallelDefault(expected)
+            );
+        }
+
         // Project cap bounds workers on larger machines and respects smaller machines.
         assert_eq!(
-            resolve_test_concurrency(&words("test"), project, None, None, None, 32),
+            resolve_test_concurrency(&words("test"), project, None, None, None, 32, 64),
             TestConcurrency {
                 parallel_workers: Some(4),
-                rust_test_threads: Some(3),
+                rust_test_threads: TestThreads::Set(3),
             }
         );
         assert_eq!(
-            resolve_test_concurrency(&words("test"), project, None, None, None, 2),
+            resolve_test_concurrency(&words("test"), project, None, None, None, 2, 64),
             TestConcurrency {
                 parallel_workers: Some(2),
-                rust_test_threads: Some(3),
+                rust_test_threads: TestThreads::Set(3),
             }
         );
 
@@ -1971,11 +2006,12 @@ test-threads = 3
                 Some(os("1")),
                 Some(os("0")),
                 None,
-                32
+                32,
+                64,
             ),
             TestConcurrency {
                 parallel_workers: None,
-                rust_test_threads: None,
+                rust_test_threads: TestThreads::Inherit,
             }
         );
         assert_eq!(
@@ -1985,11 +2021,12 @@ test-threads = 3
                 Some(os("0")),
                 Some(os("2")),
                 None,
-                32
+                32,
+                64,
             ),
             TestConcurrency {
                 parallel_workers: None,
-                rust_test_threads: Some(2),
+                rust_test_threads: TestThreads::Set(2),
             }
         );
         assert_eq!(
@@ -2000,19 +2037,20 @@ test-threads = 3
                 Some(os("2")),
                 Some(os("6")),
                 32,
+                64,
             ),
             TestConcurrency {
                 parallel_workers: Some(8),
-                rust_test_threads: Some(2),
+                rust_test_threads: TestThreads::Set(2),
             }
         );
 
         // RUST_TEST_THREADS overrides Cargo.toml when JATO_TEST_THREADS is unset.
         assert_eq!(
-            resolve_test_concurrency(&words("test"), project, None, None, Some(os("6")), 32),
+            resolve_test_concurrency(&words("test"), project, None, None, Some(os("6")), 32, 64),
             TestConcurrency {
                 parallel_workers: Some(4),
-                rust_test_threads: None,
+                rust_test_threads: TestThreads::Inherit,
             }
         );
 
@@ -2025,10 +2063,11 @@ test-threads = 3
                 None,
                 None,
                 32,
+                64,
             ),
             TestConcurrency {
                 parallel_workers: None,
-                rust_test_threads: Some(3),
+                rust_test_threads: TestThreads::Set(3),
             }
         );
         assert_eq!(
@@ -2039,10 +2078,11 @@ test-threads = 3
                 None,
                 None,
                 32,
+                64,
             ),
             TestConcurrency {
                 parallel_workers: None,
-                rust_test_threads: None,
+                rust_test_threads: TestThreads::Inherit,
             }
         );
         assert_eq!(
@@ -2053,10 +2093,11 @@ test-threads = 3
                 None,
                 None,
                 32,
+                64,
             ),
             TestConcurrency {
                 parallel_workers: Some(4),
-                rust_test_threads: None,
+                rust_test_threads: TestThreads::Inherit,
             }
         );
     }

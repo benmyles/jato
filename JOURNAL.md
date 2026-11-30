@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-11-30 — share test threads across parallel binaries
+
+- With no explicit test thread setting, each binary in Jato’s parallel runner receives the available logical CPU count divided by its configured number of binary slots, rounded down to at least one. The runner fills the missing environment value after Cargo dispatches the binary and before computing its test recipe. This preserves Cargo-supplied settings and keys replay on the effective thread count.
+- On the Olo build server (64 logical CPUs), ran an isolated Cargo project with 32 test binaries and six sleeping tests per binary, using forced parallel execution with the observer disabled. The same 192 tests reached 192 simultaneous test bodies with the previous release and 64 with the new default. Each binary received two libtest threads.
+
 ## 2026-11-30 — Olo DEVLOOP-1 test observation and queue measurements
 
 - Jato examines up to 32,768 observer events per test miss, including reports from descendants and preload notes. A live process-table scan or exhausted budget discards the record. The current test finishes, and an identical miss runs directly for ten minutes. Jato also remembers network, external socket, and surviving filesystem side effects. Raising `JATO_TEST_EVENT_LIMIT` permits larger records. Setting it to zero with `JATO_CACHE_TESTS=0` measures a forced parallel suite with no test observer.

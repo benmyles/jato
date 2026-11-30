@@ -212,12 +212,14 @@ Remote fetches verify manifest keys, local inputs *before* downloading blobs, an
 | `JATO_CACHE_DIR` | Cache directory (`$XDG_CACHE_HOME/jato` or `~/.cache/jato`). Builds sharing it share results and CPU slots. |
 | `JATO_JOBS` | Max concurrent compilers / default parallel test binaries across builds sharing the cache (default: CPU count; `0` disables). |
 | `JATO_PARALLEL_TESTS` | Max test binaries `jato test` runs at once (`0` or `1` runs serially; overrides `Cargo.toml`). |
-| `JATO_TEST_THREADS` | Default `RUST_TEST_THREADS` per test binary (`0` unsets `Cargo.toml`'s value). |
+| `JATO_TEST_THREADS` | Override the per-binary thread count. Set to `0` to leave `RUST_TEST_THREADS` as supplied by Cargo. |
 | `JATO_KEY_ENV=A,B` | Extra environment variables read by procedural macros via `std::env::var`. |
 | `JATO_REMOTE` / `JATO_REMOTE_READONLY=1` / `JATO_REMOTE_TOKEN` | Override configured remote cache URL (`0` disables), pull-only mode, or HTTP Bearer token. |
 | `JATO_MEMORY` / `JATO_MAX_SIZE` | Per-process override for `jato memory` / `jato limit`. |
 | `JATO_LOG=debug` | Print hit/miss reasons, changed inputs, and restore timings (or pass an absolute file path to append). |
 | `JATO_DISABLE=1` | Bypass Jato completely and invoke Cargo / compilers directly. |
+
+With parallel execution, Jato divides the available logical CPUs by the number of binary slots, rounds down, and gives each test binary at least one libtest thread. On a 64-CPU host the default is 32 slots with two threads each. The calculation uses the configured slots even when Cargo dispatches fewer binaries. Serial execution keeps libtest’s own default.
 
 Per-project test concurrency (for suites sharing a database or external service) can be set in `[workspace.metadata.jato]` (or `[package.metadata.jato]`) in `Cargo.toml`:
 
