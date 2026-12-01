@@ -1244,6 +1244,13 @@ impl Store {
                 ))?;
             }
         }
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='reasons')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS reasons(bucket INTEGER PRIMARY KEY, recipe BLOB NOT NULL, at INTEGER NOT NULL, reason TEXT NOT NULL)")?;
+        }
         // Btrfs checksums every block it returns. Elsewhere a damaged
         // object would go unnoticed unless its bytes are read back.
         const BTRFS: i64 = 0x9123_683e;
@@ -2132,6 +2139,33 @@ impl Store {
             .and_then(|mut s| s.query_row([key], |r| r.get(0)).optional())
             .unwrap_or(None);
         at.map(|at| (now() - at).max(0) as u64 / 1_000_000)
+    }
+
+    pub fn last_reason(&self, recipe: &Digest) -> Option<(u64, String)> {
+        self.conn
+            .prepare_cached("SELECT at,reason FROM reasons WHERE bucket=?1 AND recipe=?2")
+            .ok()?
+            .query_row(rusqlite::params![reason_bucket(recipe), recipe], |r| {
+                Ok((
+                    (now() - r.get::<_, i64>(0)?).max(0) as u64 / 1_000_000,
+                    r.get(1)?,
+                ))
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn remember_reason(&self, recipe: &Digest, why: &str) {
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO reasons VALUES(?1,?2,?3,?4)",
+            rusqlite::params![
+                reason_bucket(recipe),
+                recipe,
+                now(),
+                crate::why::bounded(why, 512)
+            ],
+        );
     }
 
     pub fn note_now(&mut self, key: &Digest) {
@@ -3787,6 +3821,12 @@ fn usage(tx: &Transaction<'_>) -> Result<u64> {
         .max(0) as u64)
 }
 
+// Bound the diagnostic history to 65,536 entries. A lookup also compares
+// the full recipe, so a collision can only discard an old explanation.
+fn reason_bucket(recipe: &Digest) -> i64 {
+    u16::from_le_bytes([recipe[0], recipe[1]]) as i64
+}
+
 /// When more than `limit` is stored, remove the least valuable older entries
 /// until no more than `target` is. Entries used within the last minute follow
 /// strict recency; older entries receive up to one hour of protection scaled
@@ -3799,19 +3839,21 @@ fn evict(tx: &Transaction<'_>, dir: &Path, limit: u64, target: u64) -> Result<()
     let mut evicted = 0i64;
     let cutoff = now() - 60_000_000;
     while used > target {
-        let batch: Vec<i64> = tx
+        let batch: Vec<(i64, Digest)> = tx
             .prepare_cached(
-                "SELECT id FROM entries
+                "SELECT id,recipe FROM entries
                  ORDER BY CASE WHEN used >= ?1 THEN used
                                ELSE used + MIN(cost_ms * 10000, 3600000000) END
                  LIMIT 32",
             )?
-            .query_map([cutoff], |r| r.get(0))?
+            .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         if batch.is_empty() {
             break;
         }
-        for id in batch {
+        for (id, recipe) in batch {
+            tx.execute("INSERT OR REPLACE INTO reasons VALUES(?1,?2,?3,'a prior result was evicted for cache capacity')",
+                rusqlite::params![reason_bucket(&recipe), &recipe, now()])?;
             remove_entry(tx, dir, id)?;
             evicted += 1;
             used = usage(tx)?;

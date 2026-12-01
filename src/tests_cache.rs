@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-const TEST_EPOCH: &str = "jato test result v2";
+const TEST_EPOCH: &str = "jato test result v3";
 const DONE: u8 = 0;
 const DECLINE: u8 = 1;
 const QUEUED: u8 = 2;
@@ -708,7 +708,6 @@ fn excluded_env(name: &[u8]) -> bool {
         || name == b"MFLAGS"
         || name == b"RUSTC_WRAPPER"
         || name == crate::manifest::LIBRARY_PATH
-        || (name.starts_with(b"CARGO_TARGET_") && name.ends_with(b"_RUNNER"))
 }
 
 fn test_roots(req: &TestRequest) -> Roots {
@@ -811,6 +810,7 @@ fn lookup_test(
             };
             store.count("test_hit", 1);
             store.count("saved_ms", restored.cost_ms);
+            crate::why::event(&test_label(&req.binary), "reused a passing run");
             log(&test_label(&req.binary), "hit");
             matched = Some(Outcome {
                 code,
@@ -826,6 +826,10 @@ fn lookup_test(
         if matched.is_none()
             && let Some(why) = mismatch
         {
+            crate::why::event(
+                &test_label(&req.binary),
+                &format!("cached inputs changed: {why}"),
+            );
             log(
                 &test_label(&req.binary),
                 format_args!("cached inputs changed: {why}"),
@@ -848,23 +852,15 @@ fn lookup_test(
 fn test_command(req: &TestRequest, runner_var: &str) -> Command {
     let mut cmd = Command::new(&req.binary);
     cmd.args(&req.args).current_dir(&req.cwd).env_clear();
-    let stand_ins = req.env.get(OsStr::new(crate::tools::DIRECTORY));
     for (k, v) in &req.env {
-        let kb = k.as_bytes();
-        if kb == b"JATO_TEST_SESSION"
-            || kb == b"JATO_TEST_PARALLEL"
-            || kb == runner_var.as_bytes()
-            || kb == crate::tools::DIRECTORY.as_bytes()
+        if k != "JATO_TEST_SESSION"
+            && k != "JATO_TEST_PARALLEL"
+            && k != "JATO_WHY_RUN"
+            && k != "JATO_BUILD_GROUP"
+            && k != runner_var
         {
-            continue;
+            cmd.env(k, v);
         }
-        if kb == b"PATH"
-            && let Some(dir) = stand_ins
-        {
-            cmd.env(k, crate::tools::without(v, dir));
-            continue;
-        }
-        cmd.env(k, v);
     }
     cmd
 }
@@ -1216,6 +1212,7 @@ fn run_one(
         .unwrap_or(32_768);
     if !replay {
         store.count("test_forced", 1);
+        crate::why::event(&label, "forced by JATO_CACHE_TESTS=0");
         if limit == 0 {
             return run_direct(req, runner_var, stream, store, "test observation disabled");
         }
@@ -1241,16 +1238,15 @@ fn run_one(
     key.update(&recipe);
     key.update(&limit.to_le_bytes());
     let hint = key.finalize();
-    if store
-        .seconds_since_note(hint.as_bytes())
-        .is_some_and(|s| s < 600)
+    if let Some((age, reason)) = store.last_reason(hint.as_bytes())
+        && age < 600
     {
         return run_direct(
             req,
             runner_var,
             stream,
             store,
-            "recent uncacheable observation",
+            &format!("recent uncacheable observation: {reason}"),
         );
     }
     let (mut ran, report) = execute(req, Some((&*store, limit)), runner_var, stream)?;
@@ -1276,7 +1272,11 @@ fn run_one(
             Some(observe::TEST_LIMIT_REACHED | observe::TEST_PROC_SCAN | observe::NEEDS_LISTENER)
         )
     {
-        store.note_now(hint.as_bytes());
+        let reason = rejected
+            .as_ref()
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| format!("test exited with status {}", ran.code));
+        store.remember_reason(hint.as_bytes(), &reason);
     }
     Ok(finish_run(store, &label, ran, rejected))
 }
@@ -1306,6 +1306,10 @@ fn finish_run(
     store.count("test_miss", 1);
     if !ran.success {
         store.count("test_failed", 1);
+        crate::why::event(
+            label,
+            &format!("not stored: test exited with status {}", ran.code),
+        );
         log(label, format_args!("test exited with status {}", ran.code));
     }
     if rejected.is_some() || !ran.success {
@@ -1313,7 +1317,10 @@ fn finish_run(
     }
     if let Some((counter, why)) = rejected {
         store.count(counter, 1);
+        crate::why::event(label, &format!("not stored: {why}"));
         log(label, format_args!("not stored: {why}"));
+    } else if ran.success {
+        crate::why::event(label, "stored a passing run");
     }
     log(label, format_args!("ran {} ms", ran.millis));
     Outcome {
@@ -1326,12 +1333,29 @@ fn finish_run(
 // ---- wrapper side (`jato __test <binary> [args...]`) ----------------------
 
 pub fn runner(args: &[OsString]) -> Result<i32> {
+    let configured = args
+        .first()
+        .and_then(|arg| arg.to_str()?.strip_prefix("--jato-test-threads="))
+        .and_then(|value| value.parse::<usize>().ok());
+    let args = if configured.is_some() {
+        &args[1..]
+    } else {
+        args
+    };
+    let threads = configured
+        .filter(|_| {
+            env::var_os("RUST_TEST_THREADS").is_none() || env::var_os("JATO_TEST_THREADS").is_some()
+        })
+        .map(|n| n.to_string());
     let Some((binary, rest)) = args.split_first() else {
         anyhow::bail!("missing test binary");
     };
     let direct = || {
         let mut cmd = Command::new(binary);
         cmd.args(rest);
+        if let Some(value) = &threads {
+            cmd.env("RUST_TEST_THREADS", value);
+        }
         command::passthrough(cmd)
     };
     let Some(session) = env::var_os("JATO_TEST_SESSION") else {
@@ -1347,7 +1371,16 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
     for arg in rest {
         w.bytes(arg.as_bytes());
     }
-    let vars: Vec<_> = own_environment().collect();
+    let mut vars: Env = own_environment().collect();
+    if let Some(value) = &threads {
+        vars.insert("RUST_TEST_THREADS".into(), value.into());
+    }
+    // Hash and resolve subprocesses on exactly the PATH the test will use.
+    if let Some(dir) = vars.remove(OsStr::new(crate::tools::DIRECTORY))
+        && let Some(path) = vars.get_mut(OsStr::new("PATH"))
+    {
+        *path = crate::tools::without(path, &dir);
+    }
     w.number(vars.len() as u64);
     for (k, v) in &vars {
         w.bytes(k.as_bytes());
@@ -1374,7 +1407,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 cwd: env::current_dir()?,
                 binary: PathBuf::from(binary),
                 args: rest.to_vec(),
-                env: vars.into_iter().collect(),
+                env: vars,
             };
             let mut store = Store::open()?;
             let outcome = run_one(&req, &mut store, &runner_var, true)?;
@@ -1515,7 +1548,7 @@ fn plain_trimmed(line: &[u8]) -> String {
 
 /// Run `cargo test` with observed test caching and (when appropriate)
 /// parallel workspace test binary execution.
-pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
+pub fn run(cmd: Command, args: &[OsString]) -> Result<i32> {
     command::started();
     if env::var_os("JATO_DISABLE").is_some_and(|v| v == "1") || has_list_flag(args) {
         return command::passthrough(cmd);
@@ -1532,13 +1565,16 @@ pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
         default_test_workers(available_cpus),
         available_cpus,
     );
-    if let TestThreads::Set(threads) = concurrency.rust_test_threads {
-        cmd.env("RUST_TEST_THREADS", threads.to_string());
-    }
+    let native = |mut cmd: Command| {
+        if let TestThreads::Set(threads) = concurrency.rust_test_threads {
+            cmd.env("RUST_TEST_THREADS", threads.to_string());
+        }
+        command::passthrough(cmd)
+    };
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let is_doc = args[..end].iter().any(|a| a == "--doc");
     if is_doc || !observe::available() {
-        return command::passthrough(cmd);
+        return native(cmd);
     }
     let exe = env::current_exe()?;
     if exe
@@ -1547,14 +1583,17 @@ pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
         .iter()
         .any(u8::is_ascii_whitespace)
     {
-        return command::passthrough(cmd);
+        return native(cmd);
     }
+    let Some(exe_text) = exe.to_str() else {
+        return native(cmd);
+    };
     let Some(triple) = target_triple(args) else {
-        return command::passthrough(cmd);
+        return native(cmd);
     };
     let runner_var = runner_env_name(&triple);
     if has_custom_runner(&triple, &runner_var, &cwd) {
-        return command::passthrough(cmd);
+        return native(cmd);
     }
 
     log(
@@ -1579,10 +1618,38 @@ pub fn run(mut cmd: Command, args: &[OsString]) -> Result<i32> {
             .as_nanos()
     );
     let listener = UnixListener::bind_addr(&address(OsStr::new(&socket))?)?;
-    let mut runner_val = exe.as_os_str().to_owned();
-    runner_val.push(" __test");
-    cmd.env(&runner_var, runner_val)
-        .env("JATO_TEST_SESSION", &socket);
+    // Supply our runner as Cargo configuration. An injected CARGO_TARGET_*_RUNNER
+    // would otherwise be visible to every build script and rustc compilation.
+    let mut runner_command = format!("{exe_text} __test");
+    if let TestThreads::Set(n) = concurrency.rust_test_threads {
+        runner_command.push_str(&format!(" --jato-test-threads={n}"));
+    }
+    let runner = format!(
+        "target.{}.runner={}",
+        serde_json::to_string(&triple)?,
+        serde_json::to_string(&runner_command)?
+    );
+    let original = cmd;
+    let mut cmd = Command::new(original.get_program());
+    let mut args = original.get_args().peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| arg.as_bytes().starts_with(b"+"))
+    {
+        cmd.arg(args.next().unwrap());
+    }
+    cmd.arg("--config").arg(runner).args(args);
+    for (k, v) in original.get_envs() {
+        if let Some(v) = v {
+            cmd.env(k, v);
+        } else {
+            cmd.env_remove(k);
+        }
+    }
+    if let Some(dir) = original.get_current_dir() {
+        cmd.current_dir(dir);
+    }
+    cmd.env("JATO_TEST_SESSION", &socket);
 
     let Some(workers) = concurrency.parallel_workers else {
         // Synchronous mode: Cargo owns stdout/stderr directly; supervisor

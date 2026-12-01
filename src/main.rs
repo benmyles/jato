@@ -8,6 +8,7 @@ mod mount;
 mod observe;
 #[cfg(target_os = "linux")]
 mod ra;
+mod why;
 #[cfg(not(target_os = "linux"))]
 mod ra {
     use anyhow::{Result, bail};
@@ -120,7 +121,7 @@ Usage
   jato hover <FILE:LINE:COL>       Show type signature and docs via warm rust-analyzer (Linux)
   jato symbols [FILE|--query Q]    List file or workspace symbols via warm rust-analyzer (Linux)
   jato stats [--json]              Show cache contents and counters
-  jato why                         Explain why the last build was not cached or relocated
+  jato why                         Explain compiler and test decisions in this workspace
   jato limit [SIZE|--unset]         Read or set this cache directory's budget
   jato memory [SIZE|--unset]       Set RAM budget for hot uncompressed tier & index cache
   jato remote [URL|--unset]        Read or set shared/remote cache (file:// or http://)
@@ -153,10 +154,9 @@ Environment
   JATO_KEY_ENV        Comma-separated variables a proc macro reads from the
                       environment
   JATO_EDIT_WINDOW    Seconds within which a crate compiled again counts as
-                      being edited and is not recorded; default 600, 0 never
-  JATO_BUSY           Load average from which compilations in a target that
-                      is already built are not watched; default the number
-                      of processors, 0 always watches
+                      being edited and is not recorded; default 0 records every edit
+  JATO_BUSY           When JATO_EDIT_WINDOW is positive, the load at which
+                      edited compilations run unwatched (default CPU count)
   JATO_WHOLE_BUILDS=0 Reuse single compilations only
   JATO_NEAR=0         Never start a build from an earlier one whose sources
                       differ; have Cargo carry out the whole of it
@@ -555,6 +555,8 @@ fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
         cmd.args(args);
     }
     cmd.env("RUSTC_WRAPPER", env::current_exe()?);
+    why::pass(&mut cmd);
+    cmd.env("JATO_BUILD_GROUP", std::process::id().to_string());
     if env::var_os("JATO_CACHE_DIR").is_some() {
         cmd.env("JATO_CACHE_DIR", cache_dir()?);
     }
@@ -717,10 +719,18 @@ fn build_only(args: &[OsString], at: usize) -> Option<Vec<OsString>> {
 /// that goes on to run what it built has its build filled in or made first,
 /// so that it too is recorded as a whole, and is then left to Cargo.
 fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
+    let sub = subcommand(args);
+    if let Some((
+        _,
+        name @ ("build" | "b" | "test" | "t" | "clippy" | "check" | "c" | "bench" | "run" | "r"),
+    )) = sub
+    {
+        why::begin(name);
+    }
     let cmd = cargo_command(args, options)?;
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let flag = |name: &str| args[..end].iter().any(|a| a == name);
-    match subcommand(args) {
+    match sub {
         Some((_, "build" | "b" | "check" | "c" | "clippy")) => session::build(cmd, "cargo"),
         Some((_, "test" | "t" | "bench")) if flag("--no-run") => session::build(cmd, "cargo"),
         Some((at, "test" | "t")) => {
@@ -862,8 +872,12 @@ fn report(stats: &cas::Stats) -> String {
     } else if let (Some(held), Some(free)) = (permits.held, permits.available) {
         let _ = writeln!(
             out,
-            "Permits    {} configured, {} in shared pipe, {held} held, {free} available",
-            permits.minted, permits.in_pipe
+            "Permits    {} configured, {} in shared pipe, {held} held, {free} available, {} waiting",
+            permits.minted,
+            permits.in_pipe,
+            permits
+                .waiting
+                .map_or_else(|| "unknown".into(), |n| n.to_string())
         );
     } else {
         let _ = writeln!(
@@ -1034,6 +1048,10 @@ fn run() -> Result<i32> {
             let mut out = String::new();
             use std::fmt::Write;
             let _ = writeln!(out, "Cache: {}", stats.directory.display());
+            if let Some(last) = why::last(&stats.directory) {
+                out.push_str(&last);
+                out.push_str("\nCache-wide build history\n");
+            }
             match &stats.unrecorded {
                 Some((ago, why)) => {
                     let _ = writeln!(out, "Last build not recorded ({ago} s ago): {why}");

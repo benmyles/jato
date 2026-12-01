@@ -35,7 +35,7 @@ jato test -p parser -- --nocapture
 jato run
 jato cargo +nightly build   # any other Cargo subcommand
 jato stats                  # hit rates, cache size, remote stats
-jato why                    # explain why the last build missed or stayed local
+jato why                    # show compiler and test decisions for the last command here
 ```
 
 > **Tip**: Make a project's first Jato build in an empty `target/` (after `cargo clean` or in a fresh worktree). If Cargo finds everything already up to date, Jato only records the build for that local directory.
@@ -122,19 +122,21 @@ Checking and building all 121 packages of **Olo** (1,502 Rust compilations, 113 
    - **Whole builds** (`build`, `check`, `clippy`, `test --no-run`, `bench --no-run`) restore the entire `target/` in one shot, preserving terminal/non-terminal diagnostic color rules.
    - **Near builds** start from the closest cached build when only compiler inputs, manifests/lockfiles, or specific build scripts changed: stale outputs are omitted, Cargo compiles only the delta, and obsolete outputs are pruned.
    - **Cross-command seeding** seeds an empty `target/` (e.g., `jato test -p foo` or `jato clippy` after `jato check`) from a compatible workspace build and prunes unused outputs afterward.
-   - **In-place edit recording** records edited states in already-built targets once you pause editing (`JATO_EDIT_WINDOW`) and machine load allows (`JATO_BUSY`), while handing on relocated `rustc` incremental state across checkouts (using `--remap-path-prefix`, descriptor paths, or an optional unprivileged mount namespace that canonicalizes `--out-dir`, `--extern`, `-L`, and `-C incremental=` onto one mountpoint for zero-copy CGU hardlinking).
+   - **In-place edit recording** records edited states in already-built targets by default, including consecutive edits, while handing on relocated `rustc` incremental state across checkouts (using `--remap-path-prefix`, descriptor paths, or an optional unprivileged mount namespace that canonicalizes `--out-dir`, `--extern`, `-L`, and `-C incremental=` onto one mountpoint for zero-copy CGU hardlinking).
 4. **Build scripts, C/C++, and tests**:
    - Hermetic `build.rs` executions are cached via a separate preload shim (`libjato_script.so`) that replays `OUT_DIR` files and relocated Cargo directives.
    - C/C++/asm compilers invoked by build scripts (`cc`, `c++`, `gcc`, `g++`, `clang`, `clang++`, `nasm`, `yasm`) are transparently cached via `PATH` wrappers with `-ffile-prefix-map`.
-   - `jato test` intercepts test binaries via `CARGO_TARGET_<TRIPLE>_RUNNER`, caches passing, network-free, side-effect-free test runs (including observed fixture files), and executes workspace test binaries concurrently.
+   - `jato test` registers its test runner through Cargo’s command-line target configuration, caches passing, network-free, side-effect-free test runs (including observed fixture files), and executes workspace test binaries concurrently.
+   - Check and Clippy can reuse verified dependency metadata in either direction. Test builds also need linkable libraries. Jato passes its libtest thread setting to the runner so it can reuse compiler results from test preparation. Compatible build-script and proc-macro binaries can already be present after a check. Changing the selected packages after editing can reuse a recorded build in the same target when its surviving outputs and inputs verify.
    - Before running test binaries, Jato verifies their build even during a rapid edit or on a busy host. If Cargo accepts pre-existing per-unit freshness records with no verified build behind them, Jato invalidates the affected command’s Cargo freshness records and repeats the build. Existing targets can therefore need one rebuild when adopted. `JATO_LOG=debug` names the record and `jato stats --json` counts `test_build_rechecked`. Forced tests use the same build verification.
+   - Run `jato why` in the workspace after a build or test to see which crates ran, what changed, and why individual test binaries ran again. The most recent command has its own report. Cache-capacity evictions and rejected recordings leave a bounded history keyed by recipe.
    - A test miss gets up to 32,768 observer events across the binary and its children. If it exceeds that budget, enumerates `/proc`, or accesses a numeric process directory, Jato discards the partial record. The test finishes in place. The kernel still needs replies to trapped calls on this first execution. For ten minutes, a matching miss runs directly. Network connections, external Unix services, and tests that leave filesystem changes also trigger this backoff.
    - `jato stats --json` counts each test binary executed as a `test_miss`, including forced executions (`test_forced`). Compare `test_stored` and `test_uncacheable` to see how many misses produced a reusable result. Counters such as `test_failed`, `test_network`, `test_socket`, `test_side_effect`, `test_event_limit`, `test_process_table`, and `test_unobserved` explain the rest. `JATO_LOG=debug` gives per-binary details.
 5. **Storage & concurrency**:
    - Content-addressed BLAKE3 store with an SQLite index and transactional commits.
    - **Btrfs / XFS**: zero-copy reflinks (`FICLONE`) — multiple worktrees share the exact same disk blocks.
    - **ext4 / non-cloning filesystems**: Zstandard compression, hardlink deduplication for identical large binaries, atomic fresh-target renames, and an optional uncompressed hot tier (`jato memory 64GiB`) served at page-cache speed.
-   - **Shared jobserver & coalescing**: Each admitted compiler PID owns a numbered POSIX lock across exec. The kernel frees it on exit, including SIGKILL, even if a forked helper keeps the descriptor. Cargo uses a private named FIFO for scheduling within each build. Cargo and running test binaries reserve zero global compiler slots. Simultaneous identical compilations coalesce and run once. `queued_ms` sums compiler slot waits of at least 20 ms across all processes sharing the cache. Concurrent waits overlap.
+   - **Shared jobserver & coalescing**: Each admitted compiler PID owns a numbered POSIX lock across exec. The kernel frees it on exit, including SIGKILL, even if a forked helper keeps the descriptor. Cargo uses a private named FIFO for scheduling within each build. Cargo and running test binaries reserve zero global compiler slots. Simultaneous identical compilations coalesce and run once. `queued_ms` sums compiler slot waits of at least 20 ms across all processes sharing the cache. Concurrent waits overlap. Under contention the next slot goes to the waiting build with the fewest live compilers. Ties go to the oldest waiting request. As running compilers finish, builds with enough work approach an equal share. Use `jato stats --json` to see `permits.minted`, `held`, `available` and `waiting`.
 
 ---
 
@@ -251,8 +253,8 @@ test-threads = 4     # default RUST_TEST_THREADS per binary (overridden by CLI -
 | `JATO_JOBSERVER=0` / `1` | `0`: let Cargo create its own pipe; `1`: force named FIFO without checking `make` version. |
 | `JATO_COALESCE=0` | Disable coalescing identical concurrent compilations. |
 | `JATO_ASYNC_RECORD=0` | Wait for linked compiler output staging before waking Cargo. |
-| `JATO_EDIT_WINDOW=<sec>` | Seconds before re-recording an edited crate (default `600`; `0` records every edit). |
-| `JATO_BUSY=<load>` | Load average above which edits in a built target run unwatched (default: CPU count; `0` always watches). |
+| `JATO_EDIT_WINDOW=<sec>` | Seconds before re-recording an edited crate. The default of `0` records every edit. Set `600` to opt into the ten-minute editing window. |
+| `JATO_BUSY=<load>` | With a positive `JATO_EDIT_WINDOW`, the load average above which edits run unwatched. Defaults to the CPU count. |
 | `JATO_NOTES=0` | Disable preload read notes; route every file syscall through the kernel (`seccomp_unotify`). |
 | `JATO_STORAGE=packed` | Store zstd-compressed blobs even on reflink-capable filesystems. |
 | `JATO_VERIFY=1` | Verify BLAKE3 digests on restore even on checksumming filesystems (Btrfs). |

@@ -1,5 +1,12 @@
 # Work journal
 
+## 2026-12-01 — repeated edits and concurrent builds
+
+- In two private Olo checkouts of `cbaef90c`, check followed by Clippy ran zero third-party compilers for `olo-app --all-targets`. A subsequent `test --lib` required linked libraries. After editing the second checkout only `olo_app` compiled. Starting with both `olo-app` and `olo-sync` selected, narrowing to `olo-app` after another source edit compiled only `olo_app`, with zero freshness retries. A clean-target comparison of 270 files had byte-identical libraries and executables. The 28 differing dep-info files matched after normalizing the bind-mount and real-target spellings. With the bind mount disabled, all 270 files matched byte for byte. A repeat ran zero compilers. The Olo test binary itself read the live process table and ran on each invocation.
+- Olo’s unit recipes showed that Jato’s configured libtest thread count leaked into the compiler environment during test dispatch. Passing the count to the runner restored all 35 compiler and probe hits in the individual-unit audit of `olo-app`, with zero compiler runs.
+- Added offline registry regressions for check to Clippy, Clippy to check, and test to test across a checkout and leaf edit. A separate test switches selected packages after a backdated dependency edit and executes both consumers. Validated a passing test cache hit when toggling Jato’s compiler stand-ins on PATH.
+- Consecutive edits are recorded by default. Workspaces have a last-command report for `jato why`. The compiler scheduler counts current holders by build and admits the least-served waiting build first. A saturated four-slot test gives the next two released slots to the second build.
+
 ## 2026-12-01 — recover compiler capacity on process death
 
 - A reader killed after taking bytes from a continuously open shared FIFO lost those credits indefinitely. The global capacity now consists of numbered compiler slots. A wrapper reserves a slot until the actual compiler takes a process-owned record lock. Cargo and test bodies own no global permit. Private Cargo jobservers isolate GNU scheduling credits within one build.

@@ -5,7 +5,7 @@
 - [x] Replace admission rules and compiler-specific keys with observed command results: what a command examined is recorded as it runs, and a result is reused when all of it is unchanged.
 - [x] Store results relative to the workspace and target directory, so another target directory or checkout finds them. Keep output that names a real location where it was made.
 - [x] Record and restore whole Cargo commands. `jato build`, `check` and `clippy` are looked up as one result; `jato test`, `bench` and `run` have the build they need looked up or made first.
-- [x] Keep edit builds at Cargo's speed: a crate compiled again within minutes is left to rustc's incremental compilation, unwatched and unrecorded.
+- [x] Record rapid edits by default. A positive `JATO_EDIT_WINDOW` opts into unwatched incremental compilations.
 - [x] Share the machine among builds: compilers started through Jato queue for as many places as there are processors.
 - [x] Make the first edit in a restored target incremental: keep the state rustc saves, once for each crate, and hand it to a compilation that has none, in any checkout, and for libraries in any target directory.
 - [x] Step around another compiler cache that is set up on the machine: its directory of stand-ins on PATH, C compilers named behind it, rustdoc and rustc named as links to it.
@@ -17,7 +17,7 @@
 - [x] Look at what a build takes from beside its checkout beside each checkout, and at what a search above it finds above each.
 - [x] Give restored files a time that an edit made right afterwards is certain to be newer than, and leave a lock file that is already right alone.
 - [x] Say which program and which file kept a build from being recorded or with one checkout.
-- [x] Leave compilations in a built target unwatched while every processor is in use.
+- [x] Respect the busy-host cutoff when the user enables the unwatched editing window.
 
 ## 0.14
 
@@ -129,3 +129,5 @@
 - [ ] Recording on macOS and Windows. Commands there run as they would without Jato.
 - [ ] Record builds of a target directory set only in a Cargo configuration file, relative to that directory.
 - [ ] The names `cc`, `gcc` and the others stand for Jato only where a build script finds its compiler along `PATH`. One named by its full path, in `CC` or by CMake's own search, is run as it is and its work is the build script's. A compiler other than gcc and clang is not told the workspace's other names.
+
+- [x] Give competing builds fair access to each freed compiler slot. Explain per-crate misses and individual test outcomes in the workspace’s last-command report. Verify registry reuse across checkouts, leaf edits and changes in target selection.

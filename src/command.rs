@@ -590,6 +590,25 @@ impl Job {
         &self.facts.name
     }
 
+    fn explain(&self, decision: &str) {
+        // Cargo gives every package's build script the same crate name.
+        if self.scope == Scope::Unit
+            && let Some(package) = self.request.env.get(OsStr::new("CARGO_PKG_NAME"))
+            && let Some(version) = self.request.env.get(OsStr::new("CARGO_PKG_VERSION"))
+        {
+            crate::why::event(
+                self.name(),
+                &format!(
+                    "{decision} ({} {})",
+                    package.to_string_lossy(),
+                    version.to_string_lossy()
+                ),
+            );
+        } else {
+            crate::why::event(self.name(), decision);
+        }
+    }
+
     fn keyed(&self, name: &[u8]) -> bool {
         match self.scope {
             Scope::Unit => keyed(name),
@@ -1168,7 +1187,12 @@ fn search(
         let _ = fs::write(file, job.recipe_said());
     }
     if candidates.is_empty() {
-        log(job.name(), "miss: this command has not been recorded");
+        let why = store
+            .last_reason(recipe)
+            .map(|(_, r)| r)
+            .unwrap_or_else(|| "no matching result in this cache".into());
+        job.explain(&format!("miss: {why}"));
+        log(job.name(), format_args!("miss: {why}"));
         if job.tool && env::var_os("JATO_LOG").is_some() {
             // Which command, with the roots as the record would have them:
             // what still names a place is what keeps it from being found.
@@ -1321,6 +1345,7 @@ fn search(
         store.count("saved_ms", restored.cost_ms);
         store.count("restored_bytes", restored.bytes);
         if tree {
+            job.explain("restored the complete build");
             note_build(&job.roots, recipe, &candidate.key);
             let [looked, written, placed] = restored.took.map(|took| took.as_millis());
             log(
@@ -1350,13 +1375,11 @@ fn search(
     if let Some(c) = cache {
         c.seen = here.into_seen();
     }
+    let why = nearest.unwrap_or_else(|| "recorded output unavailable".into());
+    job.explain(&format!("miss: {why}"));
     log(
         job.name(),
-        format_args!(
-            "miss: {} (of {} recorded)",
-            nearest.unwrap_or_default(),
-            candidates.len()
-        ),
+        format_args!("miss: {} (of {} recorded)", why, candidates.len()),
     );
     Ok(None)
 }
@@ -1884,8 +1907,8 @@ pub struct Start {
     /// The build is another command's, found in the target directory or
     /// seeded into an empty one.
     other: bool,
-    /// The build was seeded into an empty target from another command, so
-    /// parts of it that Cargo never asked about are pruned after the build.
+    /// Exclude parts of another command that Cargo never asked about.
+    /// Only remove unused files from disk when we seeded them into an empty target.
     prune_unused: bool,
     /// What the files hold now that Cargo had asked about and that have
     /// changed since, by their positions among the inputs.
@@ -2463,7 +2486,7 @@ pub fn continue_from_cached(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    mut cache: Option<&mut LookupCache>,
+    cache: Option<&mut LookupCache>,
 ) -> Option<Start> {
     if env::var_os("JATO_NEAR").is_some_and(|v| v == "0")
         || env::var_os("JATO_RECORD_EDITS").is_some_and(|v| v == "0")
@@ -2474,10 +2497,7 @@ pub fn continue_from_cached(
     if !target.is_dir() {
         return None;
     }
-    let window = env::var("JATO_EDIT_WINDOW")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(EDIT_WINDOW);
+    let window = edit_window();
     if window > 0 && busy() {
         return None;
     }
@@ -2498,9 +2518,24 @@ pub fn continue_from_cached(
         .into_iter()
         .rev()
         .find_map(|(r, k)| (r == *recipe).then_some(k))?;
+    continue_in_target(job, store, recipe, &key, cache, false)
+}
+
+/// For a different Cargo selection, borrow a recorded build only when every
+/// retained output verifies and the differences belong solely to compilers.
+/// An unselected stale compilation owes the new selection no outputs.
+fn continue_in_target(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    key: &Digest,
+    mut cache: Option<&mut LookupCache>,
+    other: bool,
+) -> Option<Start> {
+    let target = job.roots.path(roots::TARGET)?;
     let begun = Instant::now();
     store.begin_read();
-    let manifest = if let Some(cached) = cache.as_deref_mut().and_then(|c| c.manifests.remove(&key))
+    let manifest = if let Some(cached) = cache.as_deref_mut().and_then(|c| c.manifests.remove(key))
     {
         match cached.into_full() {
             Ok(m) => m,
@@ -2510,12 +2545,12 @@ pub fn continue_from_cached(
             }
         }
     } else {
-        let Some(entry) = store.entry(&key).ok().flatten() else {
+        let Some(entry) = store.entry(key).ok().flatten() else {
             store.end_read();
             return None;
         };
         let stored = store.record(&entry).unwrap_or_default();
-        match Manifest::decode_verified(&stored, recipe, &key) {
+        match Manifest::decode_verified(&stored, recipe, key) {
             Ok(m) => m,
             Err(_) => {
                 store.end_read();
@@ -2543,19 +2578,76 @@ pub fn continue_from_cached(
         job.facts.ansi,
         seen,
     );
-    let Ok(differences) = manifest.differences_with_seen(&mut here, store, MOST, false) else {
-        store.end_read();
-        return None;
+    let differences = match manifest.differences_with_seen(&mut here, store, MOST, false) {
+        Ok(d) => d,
+        Err(why) => {
+            if other {
+                log(
+                    job.name(),
+                    format_args!("another build cannot supply this target: {why:?}"),
+                );
+            }
+            store.end_read();
+            return None;
+        }
     };
-    let Ok(Stale {
+    let Stale {
         mut again,
         scripts,
         replanned,
-    }) = manifest.stale_parts(&differences)
-    else {
+    } = match manifest.stale_parts(&differences) {
+        Ok(s) => s,
+        Err((at, why)) => {
+            if other {
+                log(
+                    job.name(),
+                    format_args!(
+                        "another build cannot supply this target: {} {why}",
+                        manifest.inputs[at as usize].path.display()
+                    ),
+                );
+            }
+            store.end_read();
+            return None;
+        }
+    };
+    let still_absent = |(root, rel): &(u8, PathBuf)| {
+        job.roots.join(*root, rel).is_some_and(
+            |p| matches!(fs::symlink_metadata(p), Err(e) if e.kind()==io::ErrorKind::NotFound),
+        )
+    };
+    if other
+        && (elsewhere.is_some()
+            || !replanned.is_empty()
+            || scripts.iter().any(|s| *s)
+            || differences.is_empty()
+            || !manifest.removed.iter().all(still_absent))
+    {
+        log(
+            job.name(),
+            format_args!(
+                "cannot continue from another selection: placement={elsewhere:?}, {} replans, {} stale scripts, {} differences, {} removed",
+                replanned.len(),
+                scripts.iter().filter(|v| **v).count(),
+                differences.len(),
+                manifest.removed.len()
+            ),
+        );
         store.end_read();
         return None;
-    };
+    }
+    if other
+        && manifest.outputs.iter().any(|output| {
+            output.root == roots::TARGET
+                && output
+                    .path
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        })
+    {
+        store.end_read();
+        return None;
+    }
     if !replanned.is_empty() && manifest.replans >= REPLANS {
         store.end_read();
         return None;
@@ -2609,9 +2701,26 @@ pub fn continue_from_cached(
             }
         }
     }
+    if other
+        && (!rerun.is_empty()
+            || manifest
+                .outputs
+                .iter()
+                .zip(&leave)
+                .any(|(o, left)| *left && o.root != roots::TARGET))
+    {
+        store.end_read();
+        return None;
+    }
     // Every kept output must still match what the recorded build left on disk;
     // otherwise an earlier unwatched edit diverged the target and we fall back.
     if !store.holds_all_parallel(&manifest.outputs, &leave, &job.roots) {
+        if other {
+            log(
+                job.name(),
+                "another selection's retained targets have changed",
+            );
+        }
         store.end_read();
         return None;
     }
@@ -2620,13 +2729,25 @@ pub fn continue_from_cached(
     // Unlink stale outputs inside TARGET (leaving rustc's `incremental/` dir
     // completely intact so edits compile incrementally at full speed) so Cargo
     // is guaranteed to recompile hidden inputs and rerun stale build scripts.
+    let canonical = target.canonicalize().ok()?;
     let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
     for (output, left) in manifest.outputs.iter().zip(&leave) {
         if *left
             && output.root == roots::TARGET
             && let Some(path) = job.roots.join(output.root, &output.path)
-            && fs::remove_file(&path).is_ok()
         {
+            if other {
+                match path.parent()?.canonicalize() {
+                    Ok(parent) if parent.starts_with(&canonical) => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    _ => return None,
+                }
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
             emptied.extend(
                 path.ancestors()
                     .skip(1)
@@ -2638,9 +2759,11 @@ pub fn continue_from_cached(
     for directory in emptied.iter().rev() {
         let _ = fs::remove_dir(directory);
     }
-    for (root, path) in &manifest.removed {
-        if let Some(path) = job.roots.join(*root, path) {
-            let _ = fs::remove_file(path);
+    if !other {
+        for (root, path) in &manifest.removed {
+            if let Some(path) = job.roots.join(*root, path) {
+                let _ = fs::remove_file(path);
+            }
         }
     }
     let now = differences
@@ -2662,11 +2785,14 @@ pub fn continue_from_cached(
             manifest.parts.len(),
         ),
     );
+    if other {
+        owed.fill(false);
+    }
     Some(Start {
         placed: leave.iter().map(|left| !left).collect(),
         owed,
-        other: false,
-        prune_unused: false,
+        other,
+        prune_unused: other,
         manifest,
         again,
         now,
@@ -2785,6 +2911,12 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
             job.facts.ansi,
         );
         if manifest.holds(&mut here, store).is_err() {
+            if edit_window() == 0
+                && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0")
+                && let Some(start) = continue_in_target(job, store, &theirs, &key, None, true)
+            {
+                return Some(start);
+            }
             continue;
         }
         // What is still there of it as it was made.
@@ -3785,7 +3917,7 @@ pub fn record(
             log(
                 job.name(),
                 format_args!(
-                    "taking away {} files of the earlier build that are no part of this one: of {} compilations Cargo did not ask about, and what build scripts wrote that have gone or ran again",
+                    "excluding {} files of the earlier build that are no part of this one: of {} compilations Cargo did not ask about, and what build scripts wrote that have gone or ran again",
                     gone.len(),
                     dropped.iter().filter(|dropped| **dropped).count(),
                 ),
@@ -3796,6 +3928,7 @@ pub fn record(
         let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
         for (output, placed) in base.outputs.iter().zip(&start.placed) {
             if *placed
+                && !(start.other && start.in_place)
                 && output.root == roots::TARGET
                 && gone.contains(&(output.root, output.path.clone()))
                 && let Some(path) = roots.join(output.root, &output.path)
@@ -6101,7 +6234,12 @@ pub fn before_running(
 
 /// How long after a compilation another of the same crate in the same
 /// target directory counts as part of the same spell of editing.
-const EDIT_WINDOW: u64 = 600;
+fn edit_window() -> u64 {
+    env::var("JATO_EDIT_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
 
 /// How a compilation that has to run is run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -6154,19 +6292,10 @@ pub fn choose(
     } else {
         has_saved_work(directory, job.name())
     };
-    if building {
-        if note_edit {
-            let mut hash = blake3::Hasher::new_derive_key("jato compiled here v1");
-            hash.update(recipe);
-            hash.update(directory.as_os_str().as_bytes());
-            let _ = store.since_noted(hash.finalize().as_bytes());
-        }
+    let window = edit_window();
+    if window == 0 || (building && !note_edit) {
         return Run::Recorded;
     }
-    let window = env::var("JATO_EDIT_WINDOW")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(EDIT_WINDOW);
     let mut hash = blake3::Hasher::new_derive_key("jato compiled here v1");
     hash.update(recipe);
     hash.update(directory.as_os_str().as_bytes());
@@ -6178,7 +6307,19 @@ pub fn choose(
     // one in use it can double the time of a short compilation, and
     // whoever edited is waiting. Asked to record every compilation, Jato
     // does.
-    let dear = window > 0 && !recent && busy();
+    if building {
+        return Run::Recorded;
+    }
+    let dear = !recent && busy();
+    if recent || dear {
+        let why = if recent {
+            "not stored during the configured edit window"
+        } else {
+            "not stored at the configured busy threshold"
+        };
+        job.explain(why);
+        store.remember_reason(recipe, why);
+    }
     if dear {
         log(job.name(), "every processor is in use");
     } else if recent {
@@ -6242,6 +6383,7 @@ pub fn finish(
     parts: Option<&Parts>,
 ) -> Result<Manifest, String> {
     if !ran.success {
+        job.explain(&format!("failed with exit status {}", ran.code));
         return Err("it failed".into());
     }
     let begun = Instant::now();
@@ -6252,6 +6394,7 @@ pub fn finish(
     store.count("reported", report.reported.values().sum());
     match &recorded {
         Ok(manifest) => {
+            job.explain(&format!("stored after {} ms", ran.millis));
             store.count(job.counter("stored"), 1);
             log(
                 job.name(),
@@ -6297,7 +6440,10 @@ pub fn finish(
         }
         Err(why) => {
             store.count(job.counter("uncacheable"), 1);
-            log(job.name(), format_args!("not stored: {why}"));
+            let reason = format!("not stored: {why}");
+            job.explain(&reason);
+            store.remember_reason(recipe, &reason);
+            log(job.name(), &reason);
         }
     }
     if job.scope == Scope::Build {

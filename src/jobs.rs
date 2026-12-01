@@ -9,14 +9,15 @@
 //! machine instead of dividing it.
 //!
 //! A place is a lock on a file, which the kernel gives up when its holder
-//! ends in any way. A free place is taken without ceremony. When there is
-//! none, those waiting line up behind a second lock, the turn, and the one
-//! holding it looks for a place every few milliseconds.
+//! ends in any way. Waiting compilers register kernel-leased tickets. Each newly freed
+//! place goes to the waiting build with the fewest occupied places, with
+//! the oldest waiter breaking ties. One wrapper per waiting build polls.
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,51 +76,143 @@ pub fn take(cache: &Path) -> io::Result<Place> {
 }
 
 fn take_one_of(cache: &Path, limit: usize) -> io::Result<Place> {
+    let group = std::env::var("JATO_BUILD_GROUP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| unsafe { libc::getppid() as u32 });
+    take_for_group(cache, limit, group)
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+// Under the admission lock, an unlocked ticket belongs to a dead waiter.
+// The oldest live ticket breaks ties between equally served builds.
+fn waiters(dir: &Path) -> io::Result<BTreeMap<u32, (u128, usize)>> {
+    let mut groups = BTreeMap::new();
+    let mut expired = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((group, time)) = name.to_str().and_then(|s| {
+            let mut f = s.split('-');
+            Some((
+                f.next()?.parse::<u32>().ok()?,
+                f.next()?.parse::<u128>().ok()?,
+            ))
+        }) else {
+            continue;
+        };
+        let file = File::open(entry.path())?;
+        match file.try_lock() {
+            Ok(()) => {
+                fs::remove_file(entry.path())?;
+                expired.push(group);
+            }
+            Err(TryLockError::WouldBlock) => {
+                let (oldest, count) = groups.entry(group).or_insert((time, 0));
+                *oldest = (*oldest).min(time);
+                *count += 1;
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    for group in expired {
+        if !groups.contains_key(&group) {
+            let _ = fs::remove_file(dir.join(format!("group-{group}")));
+        }
+    }
+    Ok(groups)
+}
+
+fn take_for_group(cache: &Path, limit: usize, group: u32) -> io::Result<Place> {
     if limit == 0 {
         return Ok(Place::free());
     }
-    let dir = cache.join("locks/jobs");
-    let open = |name: &str| {
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(name))
-    };
     let begun = Instant::now();
-    fs::create_dir_all(&dir)?;
-    let first = std::process::id() as usize % limit;
-    let look = || -> io::Result<Option<Place>> {
+    let dir = cache.join("locks/jobs");
+    let queue = dir.join("waiting");
+    fs::create_dir_all(&queue)?;
+    let admission = open_lock(&dir.join("admission.lock"))?;
+    lock(&admission)?;
+    let mut ticket = None;
+    let mut gate = None;
+    let gate_path = queue.join(format!("group-{group}"));
+    loop {
+        let mut demand = waiters(&queue)?;
+        // On the uncontended path we can stop at the first free slot.
+        // Under contention count actual kernel holders, including reservations.
+        let mut free = None;
+        let mut held = BTreeMap::<u32, usize>::new();
+        let first = std::process::id() as usize % limit;
         for i in (first..limit).chain(0..first) {
-            let mut file = open(&i.to_string())?;
+            let mut file = open_lock(&dir.join(i.to_string()))?;
             if file.as_raw_fd() == crate::command::HELD_FD {
                 file = file.try_clone()?;
             }
-            match file.try_lock() {
-                Ok(()) => (),
-                Err(TryLockError::WouldBlock) => continue,
+            let occupied = match file.try_lock() {
+                Ok(()) => {
+                    slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16
+                }
+                Err(TryLockError::WouldBlock) => true,
                 Err(TryLockError::Error(e)) => return Err(e),
-            }
-            if slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type == libc::F_UNLCK as libc::c_short
-            {
-                return Ok(Some(Place {
-                    slot: Some((i, file.into())),
-                    waited: begun.elapsed(),
-                }));
+            };
+            if occupied {
+                let mut owner = [0; 4];
+                if !demand.is_empty() && file.read_at(&mut owner, 0)? == owner.len() {
+                    *held.entry(u32::from_le_bytes(owner)).or_default() += 1;
+                }
+            } else if free.is_none() {
+                free = Some((i, file));
+                if demand.is_empty() {
+                    break;
+                }
             }
         }
-        Ok(None)
-    };
-    if let Some(slot) = look()? {
-        return Ok(slot);
-    }
-    let turn = open("turn")?;
-    lock(&turn)?;
-    loop {
-        if let Some(slot) = look()? {
-            return Ok(slot);
+        // New arrivals count too, but cannot leapfrog a queued build on a tie.
+        demand.entry(group).or_insert((u128::MAX, 0));
+        let next = demand
+            .iter()
+            .min_by_key(|(g, (time, _))| (held.get(g).copied().unwrap_or(0), *time));
+        if let Some((i, file)) = free.filter(|_| next.is_some_and(|(&g, _)| g == group)) {
+            file.write_all_at(&group.to_le_bytes(), 0)?;
+            if let Some(ticket) = ticket {
+                drop(ticket);
+            }
+            if demand[&group].1 == 1 && gate.is_some() {
+                fs::remove_file(&gate_path)?;
+            }
+            return Ok(Place {
+                slot: Some((i, file.into())),
+                waited: begun.elapsed(),
+            });
         }
-        std::thread::sleep(Duration::from_millis(2));
+        if ticket.is_none() {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let f = tempfile::Builder::new()
+                .prefix(&format!("{group}-{time}-"))
+                .tempfile_in(&queue)?;
+            lock(f.as_file())?;
+            ticket = Some(f);
+            let file = open_lock(&gate_path)?;
+            admission.unlock()?;
+            // One poller per waiting build. Followers sleep in the kernel.
+            lock(&file)?;
+            gate = Some(file);
+        } else {
+            admission.unlock()?;
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        lock(&admission)?;
     }
 }
 
@@ -266,13 +359,27 @@ pub struct PermitStats {
     pub in_pipe: usize,
     pub held: Option<usize>,
     pub available: Option<usize>,
+    pub waiting: Option<usize>,
     pub legacy_pipe_bytes: Option<usize>,
 }
 
 pub fn stats(cache: &Path) -> PermitStats {
     let dir = cache.join("locks/jobs");
     let minted = limit();
-    let held = held_slots(&dir, minted).ok();
+    let sample = || -> io::Result<(usize, usize)> {
+        if !dir.join("waiting").is_dir() {
+            return Ok((held_slots(&dir, minted)?, 0));
+        }
+        let guard = open_lock(&dir.join("admission.lock"))?;
+        lock(&guard)?;
+        let held = held_slots(&dir, minted)?;
+        let waiting = waiters(&dir.join("waiting"))?
+            .values()
+            .map(|(_, n)| n)
+            .sum();
+        Ok((held, waiting))
+    };
+    let (held, waiting) = sample().ok().unzip();
     let legacy_pipe_bytes = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -287,6 +394,7 @@ pub fn stats(cache: &Path) -> PermitStats {
     PermitStats {
         minted,
         in_pipe: 0,
+        waiting,
         held,
         available: held.map(|n| minted - n),
         legacy_pipe_bytes,
@@ -670,6 +778,43 @@ mod tests {
         child.wait().unwrap();
         assert_eq!(held_slots(&jobs, 1).unwrap(), 0);
         assert!(take_one_of(dir.path(), 1).unwrap().slot.is_some());
+    }
+
+    #[test]
+    fn waiting_builds_receive_their_share_as_running_compilers_finish() {
+        let cache = tempfile::tempdir().unwrap();
+        let cache = cache.path();
+        let mut large: Vec<_> = (0..4)
+            .map(|_| take_for_group(cache, 4, 11).unwrap())
+            .collect();
+        std::thread::scope(|scope| {
+            let (send, recv) = mpsc::channel();
+            for group in [11, 11, 22, 22] {
+                let send = send.clone();
+                scope.spawn(move || {
+                    send.send((group, take_for_group(cache, 4, group).unwrap()))
+                        .unwrap()
+                });
+            }
+            let start = Instant::now();
+            while stats(cache).waiting != Some(4) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut small = Vec::new();
+            for _ in 0..2 {
+                large.pop();
+                let (group, slot) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(group, 22);
+                small.push(slot);
+            }
+            drop(large);
+            for _ in 0..2 {
+                assert_eq!(recv.recv_timeout(Duration::from_secs(5)).unwrap().0, 11);
+            }
+            drop(small);
+        });
+        assert_eq!(stats(cache).waiting, Some(0));
     }
 
     #[test]

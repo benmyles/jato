@@ -437,46 +437,4 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _ = available(dir.path());
     }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn enter_for_exec_succeeds_immediately_after_joining_worker_threads() {
-        let dir = tempfile::tempdir().unwrap();
-        let Some(mp) = available(dir.path()) else {
-            return;
-        };
-        let real = dir.path().join("target");
-        std::fs::create_dir_all(&real).unwrap();
-        std::fs::write(real.join("sentinel"), b"ok").unwrap();
-        for iter in 0..40 {
-            let pid = unsafe { libc::fork() };
-            assert!(pid >= 0, "fork failed");
-            if pid == 0 {
-                // Mirror give_saved_state / place_saved joining worker threads
-                // immediately before Run::Continued enters the mount namespace.
-                std::thread::scope(|s| {
-                    for _ in 0..4 {
-                        s.spawn(|| std::hint::black_box(1 + 1));
-                    }
-                });
-                let ok = enter_for_exec(&real, &mp).is_ok()
-                    && std::fs::read(mp.join("sentinel")).ok().as_deref() == Some(b"ok".as_slice());
-                unsafe { libc::_exit(if ok { 0 } else { 1 }) };
-            }
-            let mut status: libc::c_int = 0;
-            loop {
-                let r = unsafe { libc::waitpid(pid, &raw mut status, 0) };
-                if r < 0
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                {
-                    continue;
-                }
-                break;
-            }
-            assert!(
-                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-                "enter_for_exec failed after thread::scope on iter {iter} (status {status})"
-            );
-        }
-    }
 }

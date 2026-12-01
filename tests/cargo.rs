@@ -2062,7 +2062,7 @@ fn an_edit_right_after_a_build_is_put_back_is_compiled() {
         edit_leaf(&p.root, &text);
         let out = success(
             p.command()
-                .env_remove("JATO_EDIT_WINDOW")
+                .env("JATO_EDIT_WINDOW", "600")
                 .args(["run", "-q"]),
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{text}\n"));
@@ -2470,7 +2470,7 @@ fn a_run_of_edits_is_left_to_rustc_and_a_pause_ends_it() {
     // As a person would have it: results of edits made minutes apart.
     let spell = || {
         let mut cmd = p.command();
-        cmd.env_remove("JATO_EDIT_WINDOW");
+        cmd.env("JATO_EDIT_WINDOW", "600");
         cmd
     };
     let run = |cmd: &mut Command| String::from_utf8(success(cmd.args(["run", "-q"])).stdout);
@@ -2527,7 +2527,7 @@ fn on_a_busy_machine_compilations_in_a_built_target_are_not_watched() {
     // A build made from nothing is recorded however busy the machine is.
     let busy = || {
         let mut cmd = p.command();
-        cmd.env_remove("JATO_EDIT_WINDOW").env("JATO_BUSY", "0.001");
+        cmd.env("JATO_EDIT_WINDOW", "600").env("JATO_BUSY", "0.001");
         cmd
     };
     success(busy().args(["build"]));
@@ -3466,7 +3466,7 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
     // With the pauses a person leaves between edits.
     let command = |root: &Path| {
         let mut cmd = p.command_in(root);
-        cmd.env_remove("JATO_EDIT_WINDOW");
+        cmd.env("JATO_EDIT_WINDOW", "600");
         cmd
     };
     let run = |root: &Path| String::from_utf8(success(command(root).args(["run", "-q"])).stdout);
@@ -3564,7 +3564,7 @@ fn saved_state_follows_a_library_into_a_target_directory_elsewhere() {
     // inside it, exercising the descriptor-alias fallback (JATO_MOUNT=0).
     let command = |root: &Path, target: &Path| {
         let mut cmd = p.command_in(root);
-        cmd.env_remove("JATO_EDIT_WINDOW")
+        cmd.env("JATO_EDIT_WINDOW", "600")
             .env("JATO_MOUNT", "0")
             .env("CARGO_TARGET_DIR", target);
         cmd
@@ -3612,7 +3612,7 @@ fn a_compiler_that_gives_up_what_it_inherits_is_told_its_real_directory() {
     fs::set_permissions(&closing, fs::Permissions::from_mode(0o755)).unwrap();
     let command = |root: &Path, target: &Path| {
         let mut cmd = p.command_in(root);
-        cmd.env_remove("JATO_EDIT_WINDOW")
+        cmd.env("JATO_EDIT_WINDOW", "600")
             .env("JATO_MOUNT", "0")
             .env("CARGO_TARGET_DIR", target)
             .env("RUSTC", &closing);
@@ -3771,7 +3771,7 @@ fn rustc_accepts_and_verifies_saved_state_from_another_checkout() {
             .env("RUSTC", &rustc)
             .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich")
             .env_remove("RUSTUP_TOOLCHAIN")
-            .env_remove("JATO_EDIT_WINDOW");
+            .env("JATO_EDIT_WINDOW", "600");
         cmd
     };
     // Two modules, which rustc compiles to separate object files.
@@ -6052,6 +6052,12 @@ fn check_tail() {
         assert_eq!(p.count(reason), 1, "{}", p.stats());
         let again = p.command().args(args).output().unwrap();
         assert!(!again.status.success());
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(
+            why.lines().any(|line| line.contains("[test:prefix-")
+                && line.contains("recent uncacheable observation:")),
+            "{why}"
+        );
         assert!(String::from_utf8_lossy(&again.stdout).contains("test ran again"));
         assert_eq!(fs::read(p.root.join("runs")).unwrap(), b"xx");
         fs::remove_file(p.root.join("runs")).unwrap();
@@ -8802,4 +8808,192 @@ pub fn run_calc(n: i32) -> i32 {
         status2["cache_hits"].as_u64().unwrap_or(0) >= 1,
         "repeat documentSymbol should hit syntax cache: {status2}"
     );
+}
+
+#[test]
+fn edited_checkouts_reuse_registry_dependencies_between_check_clippy_and_test_builds() {
+    if !observes()
+        || !Command::new("cargo")
+            .args(["clippy", "--version"])
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        return;
+    }
+    let p = Project::whole();
+    // A registry dependency vendored for a completely offline build.
+    let vendor = p.temp.path().join("vendor");
+    write(
+        vendor.join("registry-dep/Cargo.toml"),
+        "[package]\nname='registry-dep'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    write(
+        vendor.join("registry-dep/src/lib.rs"),
+        "pub fn answer() -> i32 { 7 }",
+    );
+    write(
+        vendor.join("registry-dep/.cargo-checksum.json"),
+        r#"{"files":{},"package":null}"#,
+    );
+    let setup = |root: &Path, value: i32| {
+        write(
+            root.join(".cargo/config.toml"),
+            &format!(
+                "[source.crates-io]\nreplace-with='vendor'\n[source.vendor]\ndirectory={vendor:?}\n"
+            ),
+        );
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='consumer'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nregistry-dep='=1.0.0'\n[profile.dev.package.'*']\nopt-level=3\n",
+        );
+        write(
+            root.join("src/main.rs"),
+            &format!(
+                "fn main() {{ assert_eq!(registry_dep::answer()+{value}, {}); }}",
+                value + 7
+            ),
+        );
+    };
+    for (case, first, second) in [
+        ("check-clippy", "check", "clippy"),
+        ("clippy-check", "clippy", "check"),
+        ("test-test", "test", "test"),
+        ("individual-test", "test", "test"),
+    ] {
+        let cache = p.temp.path().join(case);
+        let build = |root: &Path, kind: &str, individual: bool| {
+            let mut cmd = p.command_in(root);
+            cmd.env("JATO_CACHE_DIR", &cache)
+                .env("JATO_LOG", "debug")
+                .env_remove("JATO_EDIT_WINDOW")
+                .arg(kind);
+            if individual {
+                cmd.env("JATO_WHOLE_BUILDS", "0")
+                    .env("JATO_TEST_THREADS", "4");
+            } else if kind == "test" {
+                cmd.arg("--no-run");
+            }
+            success(&mut cmd)
+        };
+        let a = p.temp.path().join(case.to_owned() + "-a");
+        let b = p.temp.path().join(case.to_owned() + "-b");
+        setup(&a, 1);
+        let cold = build(&a, first, false);
+        assert!(
+            decisions(&cold, "registry_dep")
+                .iter()
+                .any(|s| s.starts_with("stored:")),
+            "{}",
+            String::from_utf8_lossy(&cold.stderr)
+        );
+        setup(&b, 2);
+        fs::copy(a.join("Cargo.lock"), b.join("Cargo.lock")).unwrap();
+        let warm = build(&b, second, case == "individual-test");
+        let dep = decisions(&warm, "registry_dep");
+        assert!(
+            dep.iter().all(|s| s == "hit") && (case != "individual-test" || !dep.is_empty()),
+            "{case}: {dep:?}\n{}",
+            String::from_utf8_lossy(&warm.stderr)
+        );
+        assert!(
+            decisions(&warm, "consumer")
+                .iter()
+                .any(|s| s.starts_with("stored:")),
+            "{case}\n{}",
+            String::from_utf8_lossy(&warm.stderr)
+        );
+    }
+}
+
+#[test]
+fn consecutive_edits_are_recorded_by_default_and_why_names_the_changed_input() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    for state in ["one", "two", "three"] {
+        write(p.root.join("leaf/src/text file"), state);
+        success(p.command().env_remove("JATO_EDIT_WINDOW").arg("build"));
+    }
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(
+        why.contains("[leaf] miss:") && why.contains("text file changed"),
+        "{why}"
+    );
+    assert_eq!(p.count("continued"), 0);
+    let before = p.count("miss");
+    p.clean();
+    write(p.root.join("leaf/src/text file"), "two");
+    success(p.command().env_remove("JATO_EDIT_WINDOW").arg("build"));
+    assert_eq!(before, p.count("miss"), "{}", p.stats());
+    p.run(&["gc", "0"]);
+    p.clean();
+    success(p.command().env_remove("JATO_EDIT_WINDOW").arg("build"));
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(
+        why.contains("[leaf] miss: a prior result was evicted"),
+        "{why}"
+    );
+}
+
+#[test]
+fn changing_test_selection_after_a_backdated_edit_preserves_unselected_dependency_correctness() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let manifest = p.root.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[workspace]\nmembers=['leaf', 'sibling']\n");
+    write(&manifest, &text);
+    write(
+        p.root.join("sibling/Cargo.toml"),
+        "[package]\nname='sibling'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nleaf={path='../leaf'}",
+    );
+    let test = r#"#[test] fn current() { let want = std::fs::read_to_string(std::env::var("FIXTURE").unwrap()).unwrap(); assert_eq!(leaf::value(), format!("{want}:none")); }"#;
+    write(p.root.join("sibling/src/lib.rs"), test);
+    write(p.root.join("tests/current.rs"), test);
+    let fixture = p.root.join("leaf/src/text file");
+    let run = |args: &[&str]| {
+        success(
+            p.command()
+                .env("FIXTURE", &fixture)
+                .env("JATO_CACHE_TESTS", "0")
+                .args(args),
+        )
+    };
+    run(&["test", "--workspace"]);
+    write(&fixture, "new value");
+    make_old(&fixture);
+    run(&["test", "-p", "app", "--test", "current"]);
+    run(&["test", "-p", "sibling", "--lib"]);
+    p.clean();
+    run(&["test", "-p", "app", "--test", "current"]);
+    run(&["test", "--workspace"]);
+}
+
+#[test]
+fn a_passing_test_replays_after_removing_jatos_own_compiler_directory_from_path() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("tests/env.rs"),
+        "#[test] fn pass() { assert!(std::env::var_os(\"PATH\").is_some()); }",
+    );
+    let run = |tools: &str| {
+        success(
+            p.command()
+                .env("JATO_TOOLS", tools)
+                .args(["test", "--test", "env"]),
+        )
+    };
+    run("1");
+    let stored = p.count("test_stored");
+    let hits = p.count("test_hit");
+    assert!(stored > 0, "{}", p.stats());
+    run("0");
+    assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+    assert_eq!(p.count("test_stored"), stored);
 }

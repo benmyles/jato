@@ -159,6 +159,12 @@ try:
     proc = start(p, ["build", "--workspace"], GATES=str(gates), RUSTFLAGS=f"-Clinker={linker}")
     until(lambda: len(list(gates.iterdir())) == pool, "all compiler slots concurrently", proc)
     assert capacity(pool) and anchor.poll() is None
+    waiter = package("waiting")
+    blocked = start(waiter, ["build"])
+    until(lambda: snapshot()["waiting"] == 1, "another build waiting for a slot", blocked)
+    stop(blocked)
+    until(lambda: snapshot()["waiting"] == 0, "killed waiting build removed from queue")
+    assert capacity(pool)
     stop(proc)
     until(lambda: capacity(0), "all slots returned with anchor still active")
     os.close(fd)
