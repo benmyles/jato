@@ -35,7 +35,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-const SCRIPT_EPOCH: &str = "jato build script v3";
+const SCRIPT_EPOCH: &str = "jato build script v4";
 
 pub const REQ_SCRIPT: u8 = 1;
 pub const HIT: u8 = 0;
@@ -912,6 +912,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 ignore.push(PathBuf::from(os(r.bytes()?)));
             }
             let config = observe::Config {
+                roots: Roots::read_target_alias(&mut r)?,
                 test_event_limit: None,
                 fast: observe::fast_library(&store_dir),
                 ignore,

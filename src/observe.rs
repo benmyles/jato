@@ -488,6 +488,7 @@ pub const NEEDS_LISTENER: &str = "a program needs a system call listener of its 
 
 #[derive(Default, Clone)]
 pub struct Config {
+    pub roots: crate::roots::Roots,
     /// Limit work spent on a test that can always run directly on a later miss.
     pub test_event_limit: Option<u64>,
     /// Nothing at or beneath these paths is recorded.
@@ -1209,12 +1210,16 @@ mod imp {
                 }
             };
             let resolved = joined(base.as_os_str().as_bytes(), name);
+            Some(self.recorded_path(&resolved).unwrap_or(resolved))
+        }
+
+        fn recorded_path(&self, path: &Path) -> Option<PathBuf> {
             if let Some((mp, real)) = &self.config.mount
-                && let Ok(rest) = resolved.strip_prefix(mp)
+                && let Ok(rest) = path.strip_prefix(mp)
             {
                 return Some(real.join(rest));
             }
-            Some(resolved)
+            self.config.roots.target_spelling(path)
         }
 
         /// The kernel opens an interpreter before the new program makes its
@@ -1276,15 +1281,8 @@ mod imp {
         }
 
         fn touch_ref(&mut self, path: &Path, how: Use) {
-            let mapped;
-            let path = if let Some((mp, real)) = &self.config.mount
-                && let Ok(rest) = path.strip_prefix(mp)
-            {
-                mapped = real.join(rest);
-                mapped.as_path()
-            } else {
-                path
-            };
+            let mapped = self.recorded_path(path);
+            let path = mapped.as_deref().unwrap_or(path);
             if self.config.test_event_limit.is_some()
                 && let Ok(rest) = path.strip_prefix("/proc")
                 && (rest.as_os_str().is_empty() && matches!(how, Use::List)

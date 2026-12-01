@@ -35,7 +35,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 // Earlier records could omit the test binary’s ELF interpreter.
-const TEST_EPOCH: &str = "jato test result v5";
+const TEST_EPOCH: &str = "jato test result v6";
 const DONE: u8 = 0;
 const DECLINE: u8 = 1;
 const QUEUED: u8 = 2;
@@ -881,6 +881,7 @@ fn execute(
         .stderr(Stdio::piped());
     let (child, session) = if let Some((store, limit)) = observe_with {
         let config = observe::Config {
+            roots: test_roots(req),
             test_event_limit: Some(limit),
             fast: observe::fast_library(&store.dir),
             ignore: vec![store.dir.clone()],

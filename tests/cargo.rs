@@ -1633,7 +1633,9 @@ fn whole_builds_restore_into_cargos_configured_target_directory() {
         );
         let run = |extra: &[&str], build_env: Option<&str>| {
             let mut cmd = p.command_in(&ws.join("src"));
-            cmd.env_remove("CARGO_TARGET_DIR")
+            cmd.env("JATO_MOUNT", "0")
+                .env("JATO_LOG", "debug")
+                .env_remove("CARGO_TARGET_DIR")
                 .env_remove("CARGO_BUILD_TARGET_DIR");
             if let Some(value) = build_env {
                 cmd.env("CARGO_BUILD_TARGET_DIR", value);
@@ -1647,19 +1649,23 @@ fn whole_builds_restore_into_cargos_configured_target_directory() {
             )
             .unwrap();
         }
-        run(&[], None);
+        let run_log = run(&[], None);
+        let trace = String::from_utf8_lossy(&run_log.stderr);
         assert_eq!(
             success(&mut Command::new(parent.join("artifacts/debug/app"))).stdout,
             b"one:none\n"
         );
-        assert_eq!(p.count("build_hit"), build_hits, "{}", p.stats());
+        assert_eq!(p.count("build_hit"), build_hits, "{trace}");
         assert!(!ws.join("target").exists());
-        assert!(fs::read_dir(parent.join("artifacts")).unwrap().any(|e| {
-            e.unwrap()
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(b".jato-builds-")
-        }));
+        assert!(
+            fs::read_dir(parent.join("artifacts")).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".jato-builds-")
+            }),
+            "{trace}"
+        );
         if name == "second" {
             run(
                 &["--config", "build.target-dir='from-cli'"],

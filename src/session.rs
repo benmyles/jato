@@ -225,6 +225,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             }
             let state = r.optional()?.map(|p| PathBuf::from(os(p)));
             let config = observe::Config {
+                roots: Roots::read_target_alias(&mut r)?,
                 test_event_limit: None,
                 fast: observe::fast_library(&store_dir),
                 ignore,
@@ -550,6 +551,7 @@ impl Server {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(pid, crate::scripts_cache::ScriptChildren::default());
                 let obs = observe::Config {
+                    roots: script_roots.clone(),
                     test_event_limit: None,
                     fast: observe::fast_library(&store.dir),
                     ignore,
@@ -606,6 +608,7 @@ impl Server {
                 for p in &ignore {
                     w.bytes(p.as_os_str().as_bytes());
                 }
+                script_roots.write_target_alias(&mut w);
                 let done = wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
                 let Ok(done) = done else {
                     self.return_store(store);
@@ -966,6 +969,7 @@ impl Server {
                             w.bytes(p.as_os_str().as_bytes());
                         }
                         w.optional(obs.state.as_deref().map(|p| p.as_os_str().as_bytes()));
+                        obs.roots.write_target_alias(&mut w);
                         let done =
                             wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
                         let Ok(done) = done else {
@@ -1789,6 +1793,7 @@ fn supervise(
             .filter_map(|said| crate::jobs::named_pipe(&said)),
     );
     let config = observe::Config {
+        roots: job.roots.clone(),
         test_event_limit: None,
         fast: observe::fast_library(&store.dir),
         ignore,

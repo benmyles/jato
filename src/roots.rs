@@ -336,6 +336,38 @@ impl Roots {
             .filter_map(|(id, root)| Some((id, root?)))
     }
 
+    /// A directory fd names the physical target. Cargo and its children
+    /// also use the configured spelling. Track both under the same name
+    /// before combining reads, writes, renames and directory listings.
+    pub fn target_spelling(&self, path: &Path) -> Option<PathBuf> {
+        let target = self.target.as_ref()?;
+        let real = target.real.as_deref()?;
+        let rest = path.strip_prefix(real).ok()?;
+        if path.starts_with(&target.path) || self.split(path).0 != TARGET {
+            return None;
+        }
+        Some(target.path.join(rest))
+    }
+
+    /// Trailing optional fields for an observer started by a wrapper.
+    pub fn write_target_alias(&self, w: &mut crate::wire::Writer) {
+        if let Some(target) = self.target.as_ref().filter(|r| r.real.is_some()) {
+            w.bytes(target.path.as_os_str().as_bytes());
+            w.optional(self.path(WORK).map(|p| p.as_os_str().as_bytes()));
+        }
+    }
+
+    pub fn read_target_alias(r: &mut crate::wire::Reader<'_>) -> anyhow::Result<Self> {
+        if r.0.is_empty() {
+            return Ok(Self::default());
+        }
+        let target = Root::target(Path::new(OsStr::from_bytes(r.bytes()?)));
+        let work = r
+            .optional()?
+            .and_then(|p| Root::new(Path::new(OsStr::from_bytes(p))));
+        Ok(Self { work, target })
+    }
+
     pub fn split<'a>(&self, path: &'a Path) -> (u8, &'a Path) {
         // The longest matching spelling owns the path. Resolving symlinks
         // or `..` can change which of two nested roots is more specific.
