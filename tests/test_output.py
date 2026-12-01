@@ -67,8 +67,10 @@ fn main() {
     }
     println!("before test exit: stdout");
     eprintln!("before test exit: stderr");
-    fs::write(marker.with_extension("parent"), process::id().to_string()).unwrap();
-    fs::write(marker, child.id().to_string()).unwrap();
+    if env::var_os("PIPE_CASE").is_some() || env::var_os("NEXT_GATE").is_some() {
+        fs::write(marker.with_extension("parent"), process::id().to_string()).unwrap();
+        fs::write(marker, child.id().to_string()).unwrap();
+    }
     process::exit(env::var("TEST_EXIT").unwrap().parse().unwrap());
 }
 """)
@@ -110,16 +112,32 @@ def wait_for(what, predicate, timeout=3):
     return value
 
 
+def adopted_sleep(group):
+    # Test runs get their own process group. Adoption signals the test's
+    # exit without a file write that would independently prevent caching.
+    for child in Path(f"/proc/self/task/{os.getpid()}/children").read_text().split():
+        pid = int(child)
+        try:
+            if os.getpgid(pid) == group and Path(f"/proc/{pid}/comm").read_text().strip() == "sleep":
+                return pid
+        except (ProcessLookupError, FileNotFoundError):
+            pass
+
+
 @contextmanager
-def run_test(name, workers="2", limit="32768", exit_code=1, **extra):
+def run_test(name, workers="2", limit="32768", exit_code=1, cmd=args, **extra):
     marker = base / name
     settings = dict(env, JATO_PARALLEL_TESTS=workers, JATO_TEST_EVENT_LIMIT=limit,
                     HOLDER_PID=str(marker), TEST_EXIT=str(exit_code), **extra)
-    proc = subprocess.Popen(args, cwd=root, env=settings, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, cwd=root, env=settings, start_new_session=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     holder = None
     try:
-        value = wait_for("test never reached its exit", lambda: marker.is_file() and marker.read_text(), 30)
-        holder = int(value)
+        if "PIPE_CASE" in extra or "NEXT_GATE" in extra:
+            value = wait_for("test never reached its exit", lambda: marker.is_file() and marker.read_text(), 30)
+            holder = int(value)
+        else:
+            holder = wait_for("test did not leave a live sleep", lambda: adopted_sleep(proc.pid), 5)
         yield proc, holder, marker
     finally:
         if "NEXT_GATE" in extra:
@@ -132,7 +150,7 @@ def run_test(name, workers="2", limit="32768", exit_code=1, **extra):
         try:
             proc.communicate(timeout=5)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate(timeout=5)
         if holder is not None:
             try:
@@ -154,8 +172,21 @@ for i, (workers, limit, exit_code) in enumerate(cases):
         os.kill(holder, 0)
         print(f"parallel={workers} observe={limit} test_exit={exit_code} elapsed_after_exit={elapsed:.3f}s", flush=True)
 
-stats = json.loads(subprocess.check_output([jato, "stats", "--json"], cwd=root, env=env))
-assert stats["counters"].get("test_survivor", 0) >= 1, stats["counters"]
+def counters():
+    return json.loads(subprocess.check_output([jato, "stats", "--json"], cwd=root, env=env))["counters"]
+
+
+# The observer may also report an incomplete trace of the exiting process.
+# Verify admission and replay directly, for the same single passing binary.
+before = counters()
+for _ in range(2):
+    with run_test("cache-probe", exit_code=0, cmd=[jato, "test", "--test", "a_orphan"],
+                  JATO_CACHE_TESTS="1") as (proc, holder, marker):
+        out, err = proc.communicate(timeout=2)
+        assert proc.returncode == 0 and f"sleep (pid {holder})".encode() in err, (out, err)
+after = counters()
+for name, delta in [("test_miss", 2), ("test_uncacheable", 2), ("test_hit", 0), ("test_stored", 0)]:
+    assert after.get(name, 0) - before.get(name, 0) == delta, (name, before, after)
 
 
 def helper_pid(proc):

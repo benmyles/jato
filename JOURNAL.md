@@ -4,6 +4,7 @@
 
 - Reproduced the split-debug test failure with `CI=true`. The fixture now explicitly enables Cargo incremental compilation and Jato saved state, and still checks the debugger IDs and the actual handoff.
 - Reproduced the lock-test failure with Cargo 1.89 after plain Cargo used the shared target. The retry phase now keeps the original lock files and moves the disposable artifacts aside, so the verified retry is exercised on every run.
+- The first remote verification also caught a passing orphan test that was correctly rejected with an incomplete trace. The fixture now identifies its sleeper by process-group adoption and runs the same single binary twice with replay enabled. Both runs must leave a live sleeper, with two cache misses and zero stored passes. Both toolchain jobs now finish even when one fails.
 
 ## 2026-12-01 — test output held open after exit
 
