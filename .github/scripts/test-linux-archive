@@ -11,6 +11,7 @@ test "$("$work/jato" --version)" = "jato $version"
 
 export CARGO_NET_OFFLINE=true
 export CARGO_TARGET_DIR="$work/target" JATO_CACHE_DIR="$work/cache"
+export JATO_LOG=debug
 cargo new --quiet --lib --vcs none --name release_smoke "$work/project"
 cd "$work/project"
 cat > build.rs <<'EOF'
@@ -23,6 +24,11 @@ cat > src/lib.rs <<'EOF'
 #[test]
 fn built_with_script() {
     assert_eq!(env!("JATO_SMOKE"), "hello");
+    let names: Vec<_> = std::fs::read_dir("src")
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(names.iter().any(|name| name == "lib.rs"));
 }
 EOF
 

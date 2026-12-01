@@ -16,6 +16,14 @@ pub const STUB_RETURN: u64 = STUB as u64 + 2;
 #[cfg(target_arch = "aarch64")]
 pub const STUB_RETURN: u64 = STUB as u64 + 4;
 
+// Linux arm64 uses the ARM open flags for compatibility. The x86_64
+// O_DIRECTORY bit requests direct I/O there, which fails on directories.
+#[cfg(target_arch = "x86_64")]
+pub const O_DIRECTORY: i32 = 1 << 16;
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: i32 = 1 << 14;
+pub const O_TMPFILE: i32 = (1 << 22) | O_DIRECTORY;
+
 /// Names the socket to Jato in a watched program's environment, as
 /// `descriptor:inode`.
 pub const SOCKET: &str = "JATO_NOTES_TO";

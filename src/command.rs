@@ -27,9 +27,17 @@ use std::time::Instant;
 
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
-const EPOCH: &str = "jato whole build v16";
+const EPOCH: &str = if cfg!(target_arch = "aarch64") {
+    "jato whole build v16 arm64 open flags"
+} else {
+    "jato whole build v16"
+};
 /// Single compiler results already record their own observed inputs.
-const UNIT_EPOCH: &str = "jato command v13";
+const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
+    "jato command v13 arm64 open flags"
+} else {
+    "jato command v13"
+};
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
 const WORK_ALIAS: &str = "/proc/self/cwd";
@@ -2988,7 +2996,11 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// The name of the file in a target directory in which Jato notes the
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
-const BUILDS: &str = ".jato-builds-v16";
+const BUILDS: &str = if cfg!(target_arch = "aarch64") {
+    ".jato-builds-v16-arm64"
+} else {
+    ".jato-builds-v16"
+};
 
 /// The builds noted in this target directory.
 fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {

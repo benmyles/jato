@@ -35,7 +35,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 // Earlier records could omit the test binary’s ELF interpreter.
-const TEST_EPOCH: &str = "jato test result v6";
+const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
+    "jato test result v6 arm64 open flags"
+} else {
+    "jato test result v6"
+};
 const DONE: u8 = 0;
 const DECLINE: u8 = 1;
 const QUEUED: u8 = 2;

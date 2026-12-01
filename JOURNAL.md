@@ -3,6 +3,7 @@
 ## 2026-12-01 — Linux binary releases
 
 - For each new package version on main, GitHub Actions builds the Linux x86_64 and aarch64 executables on native Ubuntu 22.04 runners. Each archived binary runs a Cargo project with a build script, restores it into an empty target, and reuses a passing test. Publication waits for both architectures and the full Rust CI matrix.
+- The first native ARM64 release test caught an `EINVAL` compiling its build script. The preload library used the x86_64 directory-open bit, which asks for direct I/O on ARM64. Version 0.20.8 uses each architecture’s directory and temporary-file flags, checks both against libc at compile time, and gives ARM64 fresh cache keys.
 - The README includes binary installation and checksum verification, and compares cold builds, restores and edits using the recorded three-way ripgrep benchmark.
 
 ## 2026-12-01 — executable loaders, configured targets and directory inputs

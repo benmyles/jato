@@ -133,6 +133,10 @@
 - [x] Keep sibling worktrees and their documents attached while a shared rust-analyzer request is pending.
 - [x] Keep rustdoc alive through the execution of merged doctests during a parallel Cargo suite.
 
+## 0.20.8
+
+- [x] Use the ARM64 directory and temporary-file open flags in the read observer. Exercise directory enumeration, build-script execution, whole-build restoration and test replay with the archived program on both supported Linux architectures.
+
 ## Planned enhancements and measurements
 
 - [ ] What a compiler writes is still reported by the kernel one call at a time, and rustc writes hundreds of files into the directory of its saved state, which Jato does not record. A check of `olo-system` is down from about 2,600 reported calls to 160; a full build of a crate has many more. The library in watched programs could make those calls unreported for directories Jato names to it, if the filter let more than reads through from its address.

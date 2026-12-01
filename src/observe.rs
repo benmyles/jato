@@ -702,6 +702,10 @@ mod imp {
         #![allow(dead_code)]
         include!("fast/abi.rs");
     }
+    const _: () = {
+        assert!(abi::O_DIRECTORY == libc::O_DIRECTORY);
+        assert!(abi::O_TMPFILE == libc::O_TMPFILE);
+    };
     /// The descriptor a watched program is given the socket for its notes
     /// on.
     const NOTES_FD: RawFd = 217;

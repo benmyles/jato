@@ -35,7 +35,11 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-const SCRIPT_EPOCH: &str = "jato build script v4";
+const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
+    "jato build script v4 arm64 open flags"
+} else {
+    "jato build script v4"
+};
 
 pub const REQ_SCRIPT: u8 = 1;
 pub const HIT: u8 = 0;
