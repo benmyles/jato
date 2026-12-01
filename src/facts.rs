@@ -28,6 +28,7 @@ pub struct Facts {
     pub emits_link: bool,
     /// rustc was asked to compile a test harness. Used for storage reporting.
     pub test_harness: bool,
+    pub unpacked_debug: bool,
     /// Arguments left out of the command's identity, and the one whose
     /// colour setting is.
     pub skipped: Vec<usize>,
@@ -146,6 +147,8 @@ impl Facts {
                         facts.incremental = Some(cwd.join(dir));
                         facts.incremental_at = tokens.last().copied();
                         facts.skipped.extend(tokens);
+                    } else if let Some(kind) = value.strip_prefix("split-debuginfo=") {
+                        facts.unpacked_debug = kind == "unpacked";
                     } else if value == "target-cpu=native" {
                         facts.native_cpu = true;
                     } else if value.starts_with("instrument-coverage") {

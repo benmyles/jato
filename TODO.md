@@ -98,6 +98,8 @@
 
 ## 0.20
 
+- [x] Match regenerated split-DWARF companions to a fully observed compiler unit and carry the original debug files through whole restores, compiler hits and incremental handoffs.
+
 - [x] Preserve native Cargo locks and external build-script inputs during restores and retries. Queue index publication across concurrent writers and drain recorders at Cargo exit.
 
 - [x] Enforce same-UID `SO_PEERCRED` peer authentication on all abstract Unix domain session sockets (`src/wire.rs`, `src/session.rs`, `src/tests_cache.rs`), fix `supervise` fallback command cloning and nested-seccomp test fallback, and search `PATH` after `JATO_STAND_INS` in `tools::after()` to prevent wrapper loops.

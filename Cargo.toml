@@ -1,6 +1,6 @@
 [package]
 name = "jato"
-version = "0.20.3"
+version = "0.20.4"
 edition = "2024"
 rust-version = "1.89"
 description = "Remembers Rust builds: whole Cargo commands and single compilations, across checkouts and target directories"
@@ -17,6 +17,8 @@ ctrlc = { version = "3.5", features = ["termination"] }
 ignore = "0.4"
 libc = "0.2"
 memchr = "2"
+gimli = { version = "0.32.3", default-features = false, features = ["read", "std"] }
+object = { version = "0.37.3", default-features = false, features = ["read_core", "elf", "std"] }
 rusqlite = { version = "0.38", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -122,6 +122,7 @@ Checking and building all 121 packages of **Olo** (1,502 Rust compilations, 113 
    - **Whole builds** (`build`, `check`, `clippy`, `test --no-run`, `bench --no-run`) restore the entire `target/` in one shot, preserving terminal/non-terminal diagnostic color rules.
    - Jato takes Cargo’s profile lock while changing a shared target. A plain Cargo build can finish reading its dependencies before a restore or retry touches them. Cache writers queue independently of compiler permits.
    - **Near builds** start from the closest cached build when only compiler inputs, manifests/lockfiles, or specific build scripts changed: stale outputs are omitted, Cargo compiles only the delta, and obsolete outputs are pruned.
+   - With `split-debuginfo = "unpacked"`, Jato verifies the split DWARF companions referenced by incremental Rust objects. Compiler and whole-build hits restore their original names for the debugger.
    - **Cross-command seeding** seeds an empty `target/` (e.g., `jato test -p foo` or `jato clippy` after `jato check`) from a compatible workspace build and prunes unused outputs afterward.
    - **In-place edit recording** records edited states in already-built targets by default, including consecutive edits, while handing on relocated `rustc` incremental state across checkouts (using `--remap-path-prefix`, descriptor paths, or an optional unprivileged mount namespace that canonicalizes `--out-dir`, `--extern`, `-L`, and `-C incremental=` onto one mountpoint for zero-copy CGU hardlinking).
 4. **Build scripts, C/C++, and tests**:

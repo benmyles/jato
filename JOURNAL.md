@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-01 — split DWARF after edits
+
+- The ShiftUp builder 5 debug trace showed a verified retry after a single old-session .rcgu.dwo went missing. Reproduced with two crates, two checkouts and unpacked split DWARF. After two edits on 0.20.2, nine of ten companion names in the executable were missing. The retry compiled the graph twice and did not restore them.
+- Version 0.20.4 reads the compilation unit’s DWARF name and ID from the observed ELF. A compiler record includes the original sibling filename when rustc copies a reused codegen unit. A saved incremental session travels only with matching verified external outputs. An older filename can be superseded only when one successful observed compiler owns the same primary outputs and the same crate’s split debug group.
+- The fixture validates IDs from the linked program in the cold build, a checkout edit, a local edit, a whole restore and a restore from individual compiler entries. A conflicting pre-existing companion declines a saved-state handoff. An isolated copy of ShiftUp at 89dbcb021 built shiftup-evalstats with its development profile. A leaf edit in another checkout started from a 46-unit build and the added test passed.
+
 ## 2026-12-01 — shared targets and concurrent index writers
 
 - Paused a plain Cargo consumer with its dependency metadata ready. A concurrent 0.20.2 whole-build restore changed that metadata underneath Cargo. On 0.20.3 the bytes remained identical and Cargo completed. A forced retry preserved the inodes of all three native Cargo lock files.

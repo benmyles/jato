@@ -27,7 +27,7 @@ use std::time::Instant;
 
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
-const EPOCH: &str = "jato whole build v13";
+const EPOCH: &str = "jato whole build v14";
 /// Single compiler results already record their own observed inputs.
 const UNIT_EPOCH: &str = "jato command v11";
 /// Where the workspace and target directory appear to be in compiled output.
@@ -674,6 +674,14 @@ impl Job {
                 said.push(b'\n');
             }
         };
+        // Earlier unpacked incremental unit records can lack companions
+        // referenced under a previous rustc session's name.
+        if self.scope == Scope::Unit
+            && self.facts.incremental.is_some()
+            && self.facts.unpacked_debug
+        {
+            field(&mut hash, b"verified split DWARF companions v1");
+        }
         field(&mut hash, &roots.mark_os(&self.request.program));
         field(&mut hash, &roots.mark_os(self.request.cwd.as_os_str()));
         for (i, arg) in self.request.args.iter().enumerate() {
@@ -1749,6 +1757,74 @@ pub struct Parts {
 }
 
 impl Parts {
+    /// Session-named companions superseded by one completely observed rustc
+    /// compilation of the same primary artifacts. A partial compilation, an
+    /// unrelated .dwo, or a missing primary never satisfies this check.
+    pub fn replaced_companions(&self) -> HashSet<u32> {
+        let Some(start) = &self.start else {
+            return HashSet::new();
+        };
+        let base = &start.manifest;
+        if !base
+            .outputs
+            .iter()
+            .any(|o| crate::split_debug::unit_name(&o.path).is_some())
+        {
+            return HashSet::new();
+        }
+        let mut owners = HashMap::new();
+        for (id, (_, outputs, _)) in self.units.iter().enumerate() {
+            for place in outputs {
+                owners.insert(place, id);
+            }
+        }
+        let mut replaced = HashSet::new();
+        for part in &base.parts {
+            if !part
+                .outputs
+                .iter()
+                .any(|&i| crate::split_debug::unit_name(&base.outputs[i as usize].path).is_some())
+            {
+                continue;
+            }
+            let mut owning_unit = None;
+            let mut companions = Vec::new();
+            let complete = part.outputs.iter().all(|&i| {
+                let o = &base.outputs[i as usize];
+                if o.root == roots::TARGET && crate::split_debug::unit_name(&o.path).is_some() {
+                    companions.push(i);
+                    true
+                } else if let Some(&unit) = owners.get(&start.place(i)) {
+                    *owning_unit.get_or_insert(unit) == unit
+                } else {
+                    false
+                }
+            });
+            if complete
+                && !companions.is_empty()
+                && let Some(unit) = owning_unit
+            {
+                let groups: HashSet<_> = self.units[unit]
+                    .1
+                    .iter()
+                    .filter(|(root, _)| *root == roots::TARGET)
+                    .filter_map(|(_, p)| Some((p.parent()?, crate::split_debug::unit_name(p)?.0)))
+                    .collect();
+                replaced.extend(companions.into_iter().filter(|i| {
+                    let o = &base.outputs[*i as usize];
+                    if self.outputs.contains_key(&start.place(*i)) {
+                        return false;
+                    }
+                    o.path
+                        .parent()
+                        .zip(crate::split_debug::unit_name(&o.path).map(|(name, _)| name))
+                        .is_some_and(|group| groups.contains(&group))
+                }));
+            }
+        }
+        replaced
+    }
+
     pub fn target_outputs(&self) -> impl Iterator<Item = &Path> {
         self.outputs
             .keys()
@@ -2083,9 +2159,16 @@ impl Start {
     /// gone. Cargo asks about what each compilation of a build wrote
     /// before it decides anything, so a file it never asked about is one
     /// it did not have to make.
-    pub fn unmade(&self, roots: &Roots, report: &Report) -> Option<PathBuf> {
+    pub fn unmade(
+        &self,
+        roots: &Roots,
+        report: &Report,
+        replaced: &HashSet<u32>,
+    ) -> Option<PathBuf> {
         let owed = self.manifest.outputs.iter().zip(&self.owed);
-        owed.filter(|(_, owed)| **owed)
+        owed.enumerate()
+            .filter(|(i, (_, owed))| **owed && !replaced.contains(&(*i as u32)))
+            .map(|(_, pair)| pair)
             .filter_map(|(output, _)| roots.join(output.root, &output.path))
             .filter(|path| self.replanned.is_empty() || report.paths.contains_key(path))
             .find(|path| !path.exists())
@@ -2776,6 +2859,9 @@ fn continue_in_target(
                     _ => return None,
                 }
             }
+            if crate::split_debug::unit_name(&output.path).is_some() {
+                continue;
+            }
             match fs::remove_file(&path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -2867,7 +2953,7 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// The name of the file in a target directory in which Jato notes the
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
-const BUILDS: &str = ".jato-builds-v13";
+const BUILDS: &str = ".jato-builds-v14";
 
 /// The builds noted in this target directory.
 fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
@@ -3879,6 +3965,15 @@ pub fn record(
     let dropped: Vec<bool> =
         start.map_or_else(Vec::new, |start| start.dropped(roots, report, parts));
     let mut gone: HashSet<Place> = HashSet::new();
+    let replaced = parts.map(Parts::replaced_companions).unwrap_or_default();
+    if let (Some(start), Some(parts)) = (start, parts) {
+        gone.extend(
+            replaced
+                .iter()
+                .map(|&i| start.place(i))
+                .filter(|place| !parts.outputs.contains_key(place)),
+        );
+    }
     let mut dropped_scripts: Vec<bool> = Vec::new();
     if let Some(start) = start {
         let base = &start.manifest;
@@ -3964,6 +4059,7 @@ pub fn record(
                 && !(start.other && start.in_place)
                 && output.root == roots::TARGET
                 && gone.contains(&(output.root, output.path.clone()))
+                && crate::split_debug::unit_name(&output.path).is_none()
                 && let Some(path) = roots.join(output.root, &output.path)
                 && fs::remove_file(&path).is_ok()
                 && let Some(target) = roots.path(roots::TARGET)
@@ -4634,6 +4730,49 @@ pub fn record(
             manifest.ansi = Some(job.facts.ansi);
         }
     }
+    // rustc may have copied a reused split codegen unit under a fresh
+    // session name. Preserve the companion its actual DWARF identifies on
+    // both the running filesystem and an eventual empty-target cache hit.
+    if job.scope == Scope::Unit && job.facts.compiles() {
+        let mut companions = BTreeSet::new();
+        for (root, rel, path) in &outputs {
+            if *root == roots::TARGET
+                && let Some((krate, _)) = crate::split_debug::unit_name(rel)
+            {
+                if !job.facts.unpacked_debug
+                    || job.facts.incremental.is_none()
+                    || krate.rsplit_once('-').map(|(name, _)| name) != Some(job.name())
+                    || path.parent() != job.facts.hint.as_deref()
+                {
+                    return Err(format!(
+                        "unidentified split debug output {}",
+                        path.display()
+                    ));
+                }
+                let target = roots.path(roots::TARGET).ok_or("missing target root")?;
+                if !path
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .zip(target.canonicalize().ok())
+                    .is_some_and(|(dir, target)| dir.starts_with(target))
+                {
+                    return Err(format!(
+                        "split debug output outside target: {}",
+                        path.display()
+                    ));
+                }
+                if let Some(old) = crate::split_debug::companion(path, rel)
+                    .map_err(|e| format!("{}: {e:#}", path.display()))?
+                {
+                    let (root, rel) = roots.split(&old);
+                    if !made.contains(&(root, rel.to_owned())) {
+                        companions.insert((root, rel.to_owned(), old));
+                    }
+                }
+            }
+        }
+        outputs.extend(companions);
+    }
     // Everything the parts wrote is this command's output too, and what
     // they depended on from outside is its input.
     let mut known: HashMap<Digest, &Output> = HashMap::new();
@@ -4742,7 +4881,9 @@ pub fn record(
             };
             let mut apart = vec![false; base.inputs.len()];
             for (at, (part, again)) in base.parts.iter().zip(&start.again).enumerate() {
-                let made_again = |output: &&u32| parts.outputs.contains_key(&start.place(**output));
+                let made_again = |output: &&u32| {
+                    replaced.contains(*output) || parts.outputs.contains_key(&start.place(**output))
+                };
                 let remade = part.outputs.iter().filter(made_again).count();
                 for &position in &part.inputs {
                     apart[position as usize] = true;
@@ -5756,7 +5897,7 @@ const KEEP_FOR: u64 = 3600;
 pub enum Left<'a> {
     /// The compilation was watched: these are the names it used directly
     /// inside the directory rustc keeps state in.
-    Seen(&'a std::collections::BTreeSet<OsString>),
+    Seen(&'a std::collections::BTreeSet<OsString>, &'a Manifest),
     /// It was not: the session is the one finished since this moment.
     Since(std::time::SystemTime),
 }
@@ -5800,7 +5941,7 @@ pub fn keep_state(job: &Job, store: &mut Store, recipe: &Digest, left: Left<'_>)
         let prefix = format!("{}-", job.name());
         let named = |name: &OsStr| name.to_string_lossy().starts_with(&prefix);
         let mut sessions: Vec<PathBuf> = match left {
-            Left::Seen(names) => names
+            Left::Seen(names, _) => names
                 .iter()
                 .filter(|name| named(name))
                 .filter_map(|name| finished_session(&directory.join(name)))
@@ -5893,6 +6034,21 @@ pub fn keep_state(job: &Job, store: &mut Store, recipe: &Digest, left: Left<'_>)
         record
             .saved
             .sort_by(|a, b| (a.root, &a.path).cmp(&(b.root, &b.path)));
+        if record
+            .saved
+            .iter()
+            .any(|o| o.path.extension() == Some(OsStr::new("dwo")))
+        {
+            // The files inside rustc's session remain opaque. Obtain every
+            // external name from a compilation we actually observed.
+            let Left::Seen(_, unit) = left else {
+                return Ok(());
+            };
+            let Some(pairs) = crate::split_debug::pairs(job, &record.saved, &unit.outputs) else {
+                return Ok(());
+            };
+            record.outputs = pairs.into_iter().map(|(_, out)| out.clone()).collect();
+        }
         record.saved_in = whereabouts(&job.roots);
         record.saved_for = job.out_dir_given();
         record.saved_at = now;
@@ -6174,6 +6330,25 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
             return SavedState::Own;
         }
         let need_mark = manifest.saved_in != here_where;
+        let Some(companions) = crate::split_debug::pairs(job, &manifest.saved, &manifest.outputs)
+        else {
+            continue;
+        };
+        if !companions.is_empty()
+            && !job
+                .facts
+                .hint
+                .as_ref()
+                .and_then(|dir| dir.canonicalize().ok())
+                .zip(
+                    job.roots
+                        .path(roots::TARGET)
+                        .and_then(|p| p.canonicalize().ok()),
+                )
+                .is_some_and(|(dir, target)| dir.starts_with(target))
+        {
+            continue;
+        }
         let (placed, mark) = if need_mark {
             let key = options_mark_key(job);
             let cached = key
@@ -6223,7 +6398,7 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
             }
             graph.write_all_at(&mark, header.len() as u64).ok()
         })();
-        if ready.is_none() {
+        if ready.is_none() || !crate::split_debug::install_saved(job, store, &companions) {
             let _ = fs::remove_dir_all(&session);
             if let Some(lock) = lock {
                 let _ = fs::remove_file(lock);
@@ -6708,8 +6883,13 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         }
     };
     drop(place);
-    if finish(&job, &mut store, &recipe, &ran, &report, None).is_ok() {
-        keep_state(&job, &mut store, &recipe, Left::Seen(&report.state));
+    if let Ok(manifest) = finish(&job, &mut store, &recipe, &ran, &report, None) {
+        keep_state(
+            &job,
+            &mut store,
+            &recipe,
+            Left::Seen(&report.state, &manifest),
+        );
     }
     drop(lock);
     Ok(ran.code)

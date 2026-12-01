@@ -1,0 +1,106 @@
+"""Check real rustc output and the DWARF IDs in its installed companions."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+base, jato = map(Path, sys.argv[1:3])
+env = dict(os.environ, CARGO_HOME=str(base / "cargo-home"), CARGO=sys.argv[3],
+           JATO_CACHE_DIR=str(base / "cache"), CARGO_NET_OFFLINE="true",
+           JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_WHOLE_BUILDS="1")
+for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+             "CARGO_INCREMENTAL", "JATO_SESSION", "JATO_LOG", "JATO_WHY_RUN", "RUST_TEST_THREADS"):
+    env.pop(name, None)
+
+
+def dump(file):
+    return subprocess.check_output(["readelf", "--debug-dump=no-follow-links", "--debug-dump=info",
+                                    "--dwarf-depth=1", file], stderr=subprocess.DEVNULL, text=True)
+
+
+def verify_debug_info(root, binary):
+    if not shutil.which("readelf"):
+        return
+    matched = 0
+    id_pattern = r"(?:DW_AT_GNU_dwo_id\s*:|DWO ID:)\s*(0x[0-9a-f]+)"
+    for unit in dump(binary).split("Compilation Unit @ offset"):
+        name = re.search(r"DW_AT_(?:GNU_)?dwo_name\s*:.*?(/proc/self/cwd/target/[^\n]+)", unit)
+        if not name:
+            continue
+        path = root / name[1].removeprefix("/proc/self/cwd/")
+        assert path.is_file(), path
+        skeleton_id = re.search(id_pattern, unit)
+        split_id = re.search(id_pattern, dump(path))
+        assert skeleton_id and split_id and skeleton_id[1] == split_id[1], path
+        matched += 1
+    assert matched >= 2, f"expected referenced codegen units in {binary}, found {matched}"
+
+
+def build(root, label, whole=True):
+    log = base / (label + ".log")
+    opts = dict(env, JATO_WHOLE_BUILDS=str(int(whole)), JATO_LOG=str(log),
+                CARGO_TARGET_DIR=str(root / "target"))
+    p = subprocess.run([jato, "test", "--lib", "--no-run", "--message-format=json"],
+                       cwd=root, env=opts, capture_output=True, text=True, timeout=90)
+    assert p.returncode == 0, p.stderr
+    artifacts = [json.loads(line) for line in p.stdout.splitlines()]
+    binary, = {a["executable"] for a in artifacts if a.get("executable") and a["target"]["name"] == "outer"}
+    assert subprocess.run([binary], cwd=root, capture_output=True).returncode == 0, binary
+    verify_debug_info(root, binary)
+    events = log.read_text()
+    assert "building from nothing" not in events, events
+    for crate in ("leaf", "outer"):
+        assert events.count(f"[{crate}] stored:") <= 1, events
+    return events
+
+
+a, b = base / "a", base / "b"
+(a / "src").mkdir(parents=True)
+(a / "leaf/src").mkdir(parents=True)
+(a / "Cargo.toml").write_text("""[package]
+name='outer'
+version='0.1.0'
+edition='2021'
+[dependencies]
+leaf={path='leaf'}
+[profile.dev]
+debug=1
+split-debuginfo='unpacked'
+codegen-units=8
+""")
+(a / "leaf/Cargo.toml").write_text("[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n")
+(a / "src/lib.rs").write_text("pub fn n()->u32 {leaf::n()}\n#[test] fn number(){assert_eq!(n(), 78)}")
+(a / "leaf/src/lib.rs").write_text("pub mod one; pub fn n()->u32 {one::f()+1}")
+(a / "leaf/src/one.rs").write_text("#[inline(never)] pub fn f()->u32 {77}")
+
+assert "[cargo] stored:" in build(a, "cold")
+shutil.copytree(a, b, ignore=shutil.ignore_patterns("target"))
+(b / "leaf/src/lib.rs").write_text("pub mod one; pub fn n()->u32 {one::f()+1+0}")
+first = build(b, "checkout-edit")
+assert "[leaf] given the compiler" in first, first
+assert "starting from an earlier build" in first and "[cargo] stored:" in first, first
+(b / "leaf/src/one.rs").write_text("#[inline(never)] pub fn f()->u32 {79-2}")
+second = build(b, "local-edit")
+assert "[cargo] stored:" in second and "[leaf] stored:" in second, second
+shutil.rmtree(b / "target")
+assert "[cargo] hit:" in build(b, "whole-restore")
+c = base / "c"
+shutil.copytree(b, c, ignore=shutil.ignore_patterns("target"))
+individual = build(c, "unit-restore", whole=False)
+assert "[leaf] hit" in individual and "[outer] hit" in individual, individual
+
+# A newer target may already own a different file under one of the saved
+# names. Decline that handoff without replacing the file.
+d = base / "collision"
+shutil.copytree(a, d, ignore=shutil.ignore_patterns("target"))
+old_dwo = next(p for p in (a / "target").rglob("leaf-*.rcgu.dwo"))
+sentinel = d / old_dwo.relative_to(a)
+sentinel.parent.mkdir(parents=True)
+sentinel.write_bytes(b"preexisting different debug file")
+(d / "leaf/src/lib.rs").write_text("pub mod one; pub fn n()->u32 { (one::f() + 2) - 1 }")
+collision = build(d, "declined-handoff", whole=False)
+assert "[leaf] stored:" in collision and "[leaf] given the compiler" not in collision, collision
+assert sentinel.read_bytes() == b"preexisting different debug file"

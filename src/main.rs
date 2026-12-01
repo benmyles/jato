@@ -97,6 +97,7 @@ mod tests_cache {
         crate::command::passthrough(cmd)
     }
 }
+mod split_debug;
 mod storage;
 mod target_lock;
 mod tools;

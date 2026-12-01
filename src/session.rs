@@ -815,7 +815,7 @@ impl Server {
                                     );
                                 }
                                 self.used(&job.roots, &manifest, cargo, under);
-                                Some(report)
+                                Some((report, manifest))
                             }
                             Err(why) => {
                                 self.unusable(&format!("{}: {why}", job.name()));
@@ -823,8 +823,8 @@ impl Server {
                             }
                         };
                     drop(lock);
-                    if let Some(report) = recorded {
-                        let left = command::Left::Seen(&report.state);
+                    if let Some((report, manifest)) = recorded {
+                        let left = command::Left::Seen(&report.state, &manifest);
                         command::keep_state(&job, &mut store, &recipe, left);
                     }
                 } else {
@@ -839,7 +839,7 @@ impl Server {
                                     );
                                 }
                                 self.used(&job.roots, &manifest, cargo, under);
-                                Some(report)
+                                Some((report, manifest))
                             }
                             // A build goes on after a command that failed where
                             // the failure was an answer: a build script asking
@@ -867,8 +867,8 @@ impl Server {
                     let _ = wire::send(&mut stream, &[0]);
                     // Cargo has its answer and goes on. What the compiler
                     // saved for a next time is kept meanwhile.
-                    if let Some(report) = recorded {
-                        let left = command::Left::Seen(&report.state);
+                    if let Some((report, manifest)) = recorded {
+                        let left = command::Left::Seen(&report.state, &manifest);
                         command::keep_state(&job, &mut store, &recipe, left);
                     }
                 }
@@ -997,31 +997,30 @@ impl Server {
                             let _ = wire::send(&mut stream, &[0]);
                             let _ = stream.shutdown(std::net::Shutdown::Both);
                             let _slot = self.acquire_recorder();
-                            if command::finish(&job, &mut store, &recipe, &ran, &report, None)
-                                .is_ok()
+                            if let Ok(manifest) =
+                                command::finish(&job, &mut store, &recipe, &ran, &report, None)
                             {
                                 command::keep_state(
                                     &job,
                                     &mut store,
                                     &recipe,
-                                    command::Left::Seen(&report.state),
+                                    command::Left::Seen(&report.state, &manifest),
                                 );
                             }
                             drop(lock);
                         } else {
-                            let ok =
-                                command::finish(&job, &mut store, &recipe, &ran, &report, None)
-                                    .is_ok();
+                            let recorded =
+                                command::finish(&job, &mut store, &recipe, &ran, &report, None);
                             drop(lock);
                             let _ = wire::send(&mut stream, &[0]);
                             let _ = stream.shutdown(std::net::Shutdown::Both);
-                            if ok {
+                            if let Ok(manifest) = recorded {
                                 let _slot = self.acquire_recorder();
                                 command::keep_state(
                                     &job,
                                     &mut store,
                                     &recipe,
-                                    command::Left::Seen(&report.state),
+                                    command::Left::Seen(&report.state, &manifest),
                                 );
                             }
                         }
@@ -1912,7 +1911,7 @@ fn supervise(
             // The tests name a file here to go through what follows.
             let pretended = || std::env::var_os("JATO_TEST_DOUBT").map(PathBuf::from);
             start
-                .unmade(&job.roots, &report)
+                .unmade(&job.roots, &report, &parts.replaced_companions())
                 .or_else(|| start.unrun(&job.roots, &report))
                 .or_else(pretended)
         });

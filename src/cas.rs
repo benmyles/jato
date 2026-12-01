@@ -2762,6 +2762,7 @@ impl Store {
                 // Cargo to find missing. A file anywhere else is the person's.
                 if left(i)
                     && manifest.outputs[i].root == crate::roots::TARGET
+                    && crate::split_debug::unit_name(&manifest.outputs[i].path).is_none()
                     && let Err(e) = fs::remove_file(dest)
                     && e.kind() != io::ErrorKind::NotFound
                 {
