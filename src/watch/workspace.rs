@@ -2,7 +2,7 @@ use crate::{cargo_command, cas};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -44,51 +44,10 @@ pub fn configuration(path: &Path) -> bool {
         )
 }
 
-/// Carry location-changing options over to Cargo metadata. The program's
-/// own arguments following a second `--` are opaque to the watcher.
-fn metadata_command(
-    job: &[OsString],
-    cargo: crate::CargoOptions,
-) -> Result<(std::process::Command, Vec<PathBuf>)> {
-    let mut cmd = cargo_command(&[], cargo)?;
-    if let Some(toolchain) = job
-        .first()
-        .filter(|s| s.as_encoded_bytes().starts_with(b"+"))
-    {
-        cmd.arg(toolchain);
-    }
-    cmd.args(["metadata", "--format-version", "1", "--no-deps"]);
-    let mut excluded = Vec::new();
-    let mut args = job.iter().take_while(|a| *a != "--");
-    while let Some(arg) = args.next() {
-        let (option, inline) = arg
-            .to_str()
-            .and_then(|a| a.split_once('='))
-            .map_or((arg.as_os_str(), None), |(k, v)| {
-                (OsStr::new(k), Some(OsStr::new(v)))
-            });
-        if matches!(
-            option.to_str(),
-            Some("--manifest-path" | "--config" | "--target-dir")
-        ) {
-            let value = inline
-                .or_else(|| args.next().map(OsString::as_os_str))
-                .context("missing Cargo option value")?;
-            if option == "--target-dir" {
-                excluded.push(std::path::absolute(value)?);
-            } else {
-                cmd.arg(option).arg(value);
-            }
-        } else if matches!(option.to_str(), Some("--offline" | "--locked" | "--frozen")) {
-            cmd.arg(option);
-        }
-    }
-    Ok((cmd, excluded))
-}
-
 impl Workspace {
     pub fn load(options: &super::Options) -> Result<Self> {
-        let (mut cmd, mut excluded) = metadata_command(&options.job, options.cargo)?;
+        let (mut cmd, mut excluded) =
+            crate::cargo_metadata(cargo_command(&[], options.cargo)?, &options.job)?;
         let out = cmd.output()?;
         ensure!(
             out.status.success(),

@@ -584,6 +584,54 @@ fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
     Ok(cmd)
 }
 
+/// Carry location-changing options over to Cargo metadata. The program's
+/// own arguments following a second `--` belong to the invoked program.
+fn cargo_metadata(
+    mut cmd: Command,
+    job: &[OsString],
+) -> Result<(std::process::Command, Vec<std::path::PathBuf>)> {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(toolchain) = job.first().filter(|s| s.as_bytes().starts_with(b"+")) {
+        cmd.arg(toolchain);
+    }
+    let mut excluded = Vec::new();
+    let mut manifests = Vec::new();
+    let mut args = job.iter().take_while(|a| *a != "--");
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_bytes();
+        let (option, inline) = match bytes.iter().position(|b| *b == b'=') {
+            Some(at) => (&bytes[..at], Some(OsStr::from_bytes(&bytes[at + 1..]))),
+            None => (bytes, None),
+        };
+        match option {
+            b"--manifest-path" | b"--config" | b"--target-dir" | b"-Z" | b"-C" => {
+                let value = inline
+                    .or_else(|| args.next().map(OsString::as_os_str))
+                    .context("missing Cargo option value")?;
+                if option == b"--target-dir" {
+                    excluded.push(std::path::absolute(value)?);
+                } else if option == b"--manifest-path" {
+                    manifests.push(value);
+                } else {
+                    cmd.arg(OsStr::from_bytes(option)).arg(value);
+                }
+            }
+            b"--offline" | b"--locked" | b"--frozen" => {
+                cmd.arg(arg);
+            }
+            _ if option.starts_with(b"-Z") || option.starts_with(b"-C") => {
+                cmd.arg(arg);
+            }
+            _ => (),
+        }
+    }
+    cmd.args(["metadata", "--format-version", "1", "--no-deps"]);
+    for manifest in manifests {
+        cmd.arg("--manifest-path").arg(manifest);
+    }
+    Ok((cmd, excluded))
+}
+
 /// The Cargo subcommand among `args`, and where it stands.
 fn subcommand(args: &[OsString]) -> Option<(usize, &str)> {
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());

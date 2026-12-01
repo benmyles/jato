@@ -27,9 +27,9 @@ use std::time::Instant;
 
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
-const EPOCH: &str = "jato whole build v14";
+const EPOCH: &str = "jato whole build v15";
 /// Single compiler results already record their own observed inputs.
-const UNIT_EPOCH: &str = "jato command v11";
+const UNIT_EPOCH: &str = "jato command v12";
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
 const WORK_ALIAS: &str = "/proc/self/cwd";
@@ -1606,6 +1606,36 @@ pub(crate) fn harmless_socket(path: &Path) -> bool {
         || path.as_os_str().as_bytes().starts_with(b"\0jato-")
 }
 
+/// Match Cargo's Make rule by its target. Only the prefix is needed,
+/// however many source files appear on the right of the colon.
+fn cargo_depfile_names(depfile: &Path, artifacts: &[PathBuf]) -> bool {
+    let max = artifacts
+        .iter()
+        .map(|p| p.as_os_str().len())
+        .max()
+        .unwrap_or(0);
+    let mut prefix = Vec::new();
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(depfile)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    if file.take(max as u64 + 2).read_to_end(&mut prefix).is_err() {
+        return false;
+    }
+    artifacts.iter().any(|artifact| {
+        prefix
+            .strip_prefix(artifact.as_os_str().as_bytes())
+            .is_some_and(|rest| rest.starts_with(b": "))
+    })
+}
+
 /// Environment variables the compiler says the crate reads.
 fn env_deps(dep_info: &[u8]) -> Vec<Vec<u8>> {
     dep_info
@@ -2957,7 +2987,7 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// The name of the file in a target directory in which Jato notes the
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
-const BUILDS: &str = ".jato-builds-v14";
+const BUILDS: &str = ".jato-builds-v15";
 
 /// The builds noted in this target directory.
 fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
@@ -3417,34 +3447,6 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
     })
 }
 
-/// Resolve `target` to a stable canonical path even if it does not exist yet
-/// (matching `session::canonical_target` so both share the same target lock).
-#[cfg(target_os = "linux")]
-fn canonical_target_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let mut missing = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut out = canon;
-            for part in missing.into_iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        let Some(name) = cur.file_name() else {
-            return path.to_path_buf();
-        };
-        missing.push(name.to_os_string());
-        match cur.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
-            _ => return path.to_path_buf(),
-        }
-    }
-}
-
 /// Pre-seed an empty target directory (such as `rust-analyzer`'s shared
 /// `cargo.targetDir`) from the best compatible recorded whole build of
 /// `workspace_root` in `cache_dir`.
@@ -3488,7 +3490,7 @@ pub fn seed_target_for_workspace(
     } else {
         canon_ws.join(target_dir)
     };
-    let canon_target = canonical_target_path(&resolved_target);
+    let canon_target = roots::canonical_target(&resolved_target);
     let (Some(work_root), Some(target_root)) =
         (roots::Root::new(&canon_ws), roots::Root::new(&canon_target))
     else {
@@ -3934,7 +3936,6 @@ pub fn record(
     let roots = &job.roots;
     let mut manifest = Manifest::default();
     let mut outputs: Vec<(u8, PathBuf, PathBuf)> = Vec::new();
-    let mut executed = Vec::new();
     // A compiler and its linker rewrite their outputs completely. Some
     // do so in the file an earlier build left, or after moving it aside.
     // What that file held does not change what they write.
@@ -4010,11 +4011,34 @@ pub fn record(
                 .keys()
                 .filter_map(|path| path.parent())
                 .collect();
+            // Cargo writes a Make depfile beside each final artifact. A
+            // shared profile directory can survive the removal of one bin.
+            // Match the recorded Cargo output and the target in its rule
+            // before dropping it. A freshly written depfile belongs here.
+            let mut dep_targets: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+            for (root, artifact) in &gone {
+                if *root == roots::TARGET
+                    && artifact.extension() != Some(OsStr::new("d"))
+                    && let Some(path) = roots.join(*root, artifact)
+                {
+                    dep_targets
+                        .entry(artifact.with_extension("d"))
+                        .or_default()
+                        .push(path);
+                }
+            }
             for &at in &base.ours {
                 let output = &base.outputs[at as usize];
                 if output.root == roots::TARGET
                     && let Some(path) = roots.join(output.root, &output.path)
-                    && path.parent().is_some_and(|dir| !touched.contains(dir))
+                    && (path.parent().is_some_and(|dir| !touched.contains(dir))
+                        || (!report.paths.contains_key(&path)
+                            && !parts.is_some_and(|p| {
+                                p.outputs.contains_key(&(output.root, output.path.clone()))
+                            })
+                            && dep_targets
+                                .get(&output.path)
+                                .is_some_and(|artifacts| cargo_depfile_names(&path, artifacts))))
                 {
                     gone.insert((output.root, output.path.clone()));
                 }
@@ -4548,9 +4572,6 @@ pub fn record(
                     }
                     .map_err(|e| format!("{}: {e}", path.display()))?
                 };
-                if access.executed {
-                    executed.push(path.clone());
-                }
                 State::File(digest)
             }
             Kind::Other if access.read => {
@@ -4636,40 +4657,6 @@ pub fn record(
                 State::Absent
             },
         });
-    }
-    // The kernel loads these itself, so no call of the command named them.
-    let mut depth = 0;
-    while let Some(program) = executed.pop() {
-        let Some(loader) = crate::scan::interpreter(&program) else {
-            continue;
-        };
-        let (root, rel) = roots.split(&loader);
-        let place = (root, rel.to_owned());
-        if !examined_now.insert(place.clone()) {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&loader) else {
-            continue;
-        };
-        let digest = store
-            .digest_known(&loader, Stamp::of(&meta))
-            .map_err(|e| format!("{}: {e}", loader.display()))?;
-        let link = fs::symlink_metadata(&loader)
-            .ok()
-            .filter(|m| m.file_type().is_symlink())
-            .and_then(|_| fs::read_link(&loader).ok())
-            .map(|target| roots.mark_os(target.as_os_str()).into_owned());
-        own.insert(place);
-        manifest.inputs.push(Input {
-            root,
-            path: rel.to_owned(),
-            link,
-            state: State::File(digest),
-        });
-        depth += 1;
-        if depth < 64 {
-            executed.push(loader);
-        }
     }
     // A name looked up on PATH can be found somewhere else under another
     // PATH, even while everything recorded above stays as it is.

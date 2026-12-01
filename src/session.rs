@@ -12,7 +12,7 @@ use crate::cas::{SharedStamps, Store};
 use crate::command::{self, Job, LookupCache, Outcome, Parts, Ran, Request, Run, log};
 use crate::manifest::Env;
 use crate::observe::{self, Report, Scopes};
-use crate::roots::{Root, Roots};
+use crate::roots::{Root, Roots, canonical_target};
 use crate::wire::{self, Reader, Writer};
 use anyhow::{Context, Result, bail};
 use std::ffi::{OsStr, OsString};
@@ -1033,16 +1033,57 @@ impl Server {
     }
 }
 
-/// Where this Cargo command works: the workspace, and the target directory
-/// as far as the command line and environment say. A target directory set
-/// only in a configuration file is not found; results are then kept at the
-/// paths they were written to.
-fn locate(request: &Request) -> (Roots, Vec<usize>) {
+/// Fast path for the usual workspace target. Cargo resolves settings that
+/// might move it, including config includes, quoted keys and CLI overrides.
+fn may_configure_target(request: &Request) -> bool {
+    if request
+        .args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a.as_bytes().starts_with(b"--config"))
+    {
+        return true;
+    }
+    let home = request
+        .env
+        .get(OsStr::new("CARGO_HOME"))
+        .map(|p| request.cwd.join(p))
+        .or_else(|| {
+            request
+                .env
+                .get(OsStr::new("HOME"))
+                .map(|p| Path::new(p).join(".cargo"))
+        });
+    let dirs = request
+        .cwd
+        .ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(home);
+    for dir in dirs {
+        for name in ["config", "config.toml"] {
+            match std::fs::read(dir.join(name)) {
+                Ok(bytes)
+                    if [b"target-dir".as_slice(), b"include", b"\\"]
+                        .iter()
+                        .any(|key| memchr::memmem::find(&bytes, key).is_some()) =>
+                {
+                    return true;
+                }
+                Ok(_) => (),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => (),
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the target before checking its cache or acquiring its build lock.
+fn locate(request: &Request) -> Result<(Roots, Vec<usize>)> {
     let args = &request.args;
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let mut target = None;
     let mut manifest = None;
-    let mut skipped = Vec::new();
     let mut i = 0;
     while i < end {
         let arg = args[i].as_bytes();
@@ -1058,28 +1099,59 @@ fn locate(request: &Request) -> (Roots, Vec<usize>) {
         }
         i += 1;
     }
-    let start = match &manifest {
-        Some((path, _)) => request.cwd.join(path).parent().map(Path::to_owned),
-        None => Some(request.cwd.clone()),
-    };
-    let work = start.as_deref().and_then(crate::roots::workspace_above);
-    let target = match target {
-        // Where the target directory is does not change what is built.
-        Some((path, at)) => {
-            skipped = at;
-            Some(request.cwd.join(path))
+    let (target, skipped) = target.map_or((None, Vec::new()), |(path, at)| (Some(path), at));
+    let short_env = request.env.get(OsStr::new("CARGO_TARGET_DIR"));
+    let changes_cwd = args[..end].iter().any(|a| a.as_bytes().starts_with(b"-C"));
+    let (work, target) = if changes_cwd
+        || (target.is_none() && short_env.is_none() && may_configure_target(request))
+    {
+        let mut cmd = Command::new(&request.program);
+        cmd.current_dir(&request.cwd).env_clear().envs(&request.env);
+        // Metadata has no --target-dir. Cargo gives its short environment
+        // spelling the same precedence and resolves it from the effective cwd.
+        if let Some(path) = target {
+            cmd.env("CARGO_TARGET_DIR", path);
         }
-        None => ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
-            .iter()
-            .find_map(|name| request.env.get(OsStr::new(name)))
-            .map(|path| request.cwd.join(path))
-            .or_else(|| work.as_ref().map(|w| w.join("target"))),
+        let (mut cmd, _) = crate::cargo_metadata(cmd, args)?;
+        let out = cmd.output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "cargo metadata could not locate the target directory"
+        );
+        #[derive(serde::Deserialize)]
+        struct Location {
+            workspace_root: PathBuf,
+            target_directory: PathBuf,
+        }
+        let location: Location = serde_json::from_slice(&out.stdout)?;
+        (
+            Some(location.workspace_root),
+            Some(location.target_directory),
+        )
+    } else {
+        let start = match &manifest {
+            Some((path, _)) => request.cwd.join(path).parent().map(Path::to_owned),
+            None => Some(request.cwd.clone()),
+        };
+        let work = start.as_deref().and_then(crate::roots::workspace_above);
+        let target = target
+            .as_deref()
+            .or_else(|| short_env.map(Path::new))
+            .or_else(|| {
+                request
+                    .env
+                    .get(OsStr::new("CARGO_BUILD_TARGET_DIR"))
+                    .map(Path::new)
+            })
+            .map(|p| request.cwd.join(p))
+            .or_else(|| work.as_ref().map(|w| w.join("target")));
+        (work, target)
     };
     let roots = Roots {
         work: work.as_deref().and_then(Root::new),
-        target: target.as_deref().and_then(Root::new),
+        target: target.as_deref().and_then(Root::target),
     };
-    (roots, skipped)
+    Ok((roots, skipped))
 }
 
 /// A terminal pair for a child's diagnostics, so Cargo behaves as it does
@@ -1285,7 +1357,13 @@ fn prepare(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
         env,
         spare: false,
     };
-    let (roots, skipped) = locate(&request);
+    let (roots, skipped) = match locate(&request) {
+        Ok(location) => location,
+        Err(e) => {
+            log(name, format_args!("leaving the target to Cargo: {e:#}"));
+            return Ok(None);
+        }
+    };
     // Where a build is shown is no part of which build it is. Cargo has
     // the compilers colour their diagnostics whether or not it will show
     // them in colour, and shows those of a crate it finds up to date as
@@ -1320,30 +1398,6 @@ fn prepare(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
     };
     let recipe = job.recipe();
     Ok(Some(Prepared { job, store, recipe }))
-}
-
-/// Canonicalize a target directory path even before it exists by resolving
-/// its longest existing ancestor and re-appending remaining components.
-fn canonical_target(path: &Path) -> PathBuf {
-    if let Ok(real) = std::fs::canonicalize(path) {
-        return real;
-    }
-    let mut tail = Vec::new();
-    let mut cur = path;
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_owned());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
-        if let Ok(mut real) = std::fs::canonicalize(cur) {
-            for part in tail.into_iter().rev() {
-                real.push(part);
-            }
-            return real;
-        }
-    }
-    path.to_owned()
 }
 
 /// Serialize concurrent whole-build operations targeting the exact same
@@ -2057,7 +2111,7 @@ mod tests {
                 .collect(),
             spare: false,
         };
-        let (roots, skipped) = locate(&request(&["build"], &[]));
+        let (roots, skipped) = locate(&request(&["build"], &[])).unwrap();
         assert_eq!(roots.path(crate::roots::WORK), Some(root.as_path()));
         assert_eq!(
             roots.path(crate::roots::TARGET),
@@ -2067,7 +2121,8 @@ mod tests {
         let (roots, _) = locate(&request(
             &["build"],
             &[("CARGO_TARGET_DIR", "/elsewhere/t")],
-        ));
+        ))
+        .unwrap();
         assert_eq!(
             roots.path(crate::roots::TARGET),
             Some(Path::new("/elsewhere/t"))
@@ -2075,13 +2130,14 @@ mod tests {
         let (roots, skipped) = locate(&request(
             &["build", "--target-dir", "out", "--", "--target-dir", "x"],
             &[("CARGO_TARGET_DIR", "/elsewhere/t")],
-        ));
+        ))
+        .unwrap();
         assert_eq!(
             roots.path(crate::roots::TARGET),
             Some(root.join("crates/a/out").as_path())
         );
         assert_eq!(skipped, [1, 2]);
-        let (roots, skipped) = locate(&request(&["build", "--target-dir=/abs/out"], &[]));
+        let (roots, skipped) = locate(&request(&["build", "--target-dir=/abs/out"], &[])).unwrap();
         assert_eq!(
             roots.path(crate::roots::TARGET),
             Some(Path::new("/abs/out"))

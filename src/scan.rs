@@ -122,48 +122,91 @@ pub fn digest_file(path: &Path, needles: &[&[u8]]) -> io::Result<(Digest, Stamp,
 
 /// The program the kernel loads to run this file, which no system call of
 /// the command names: a script's interpreter or an executable's loader.
-pub fn interpreter(path: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut head = [0u8; 4096];
-    let mut file = File::open(path).ok()?;
+#[derive(Debug, PartialEq)]
+pub enum Interpreter {
+    Script(PathBuf),
+    Loader(PathBuf),
+}
+
+pub fn interpreter(path: &Path) -> anyhow::Result<Option<Interpreter>> {
+    use object::{Endianness, elf};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "expected an executable file");
+    let mut buf = [0; 4096];
     let mut filled = 0;
-    while filled < head.len() {
-        match file.read(&mut head[filled..]) {
-            Ok(0) | Err(_) => break,
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
             Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) => return Err(e.into()),
         }
     }
-    let head = &head[..filled];
+    let head = &buf[..filled];
     if let Some(line) = head.strip_prefix(b"#!") {
-        let line = &line[..memchr::memchr(b'\n', line).unwrap_or(line.len())];
+        let line = line
+            .split(|b| matches!(b, b'\n' | 0))
+            .next()
+            .unwrap_or_default();
         let name = line
-            .split(|b| *b == b' ' || *b == b'\t')
-            .find(|part| !part.is_empty())?;
-        return Some(PathBuf::from(std::ffi::OsStr::from_bytes(name)));
+            .split(|b| matches!(b, b' ' | b'\t'))
+            .find(|part| !part.is_empty());
+        return Ok(name.map(|name| Interpreter::Script(std::ffi::OsStr::from_bytes(name).into())));
     }
-    // A 64-bit little-endian ELF image with its program headers in the
-    // first block, which is where every linker puts them.
-    if head.len() < 64 || &head[..4] != b"\x7fELF" || head[4] != 2 || head[5] != 1 {
-        return None;
+    if !head.starts_with(&elf::ELFMAG) {
+        return Ok(None);
     }
-    let word = |at: usize, len: usize| -> Option<usize> {
-        let bytes = head.get(at..at + len)?;
-        let mut value = [0u8; 8];
-        value[..len].copy_from_slice(bytes);
-        usize::try_from(u64::from_le_bytes(value)).ok()
-    };
-    let (table, size, count) = (word(32, 8)?, word(54, 2)?, word(56, 2)?);
-    for i in 0..count {
-        let at = table.checked_add(i.checked_mul(size)?)?;
-        // PT_INTERP
-        if word(at, 4)? == 3 {
-            let (offset, length) = (word(at + 8, 8)?, word(at + 32, 8)?);
-            let name = head.get(offset..offset.checked_add(length)?)?;
-            let name = &name[..memchr::memchr(0, name).unwrap_or(name.len())];
-            return Some(PathBuf::from(std::ffi::OsStr::from_bytes(name)));
+    match head.get(4) {
+        Some(&elf::ELFCLASS32) => elf_interpreter::<elf::FileHeader32<Endianness>>(head, file),
+        Some(&elf::ELFCLASS64) => elf_interpreter::<elf::FileHeader64<Endianness>>(head, file),
+        _ => anyhow::bail!("unknown ELF class"),
+    }
+}
+
+/// Linux reads the program headers and PT_INTERP by file offset. Most fit
+/// in the initial block, but either may be several MiB into an executable.
+fn elf_interpreter<Elf: object::read::elf::FileHeader>(
+    head: &[u8],
+    file: File,
+) -> anyhow::Result<Option<Interpreter>> {
+    use object::read::{ReadCache, elf::ProgramHeader};
+    use std::os::unix::ffi::OsStrExt;
+    let header = Elf::parse(head)?;
+    let endian = header.endian()?;
+    let size = usize::from(header.e_phnum(endian)) * size_of::<Elf::ProgramHeader>();
+    anyhow::ensure!(
+        (1..=65536).contains(&size) && header.e_phoff(endian).into() != 0,
+        "invalid ELF program header table"
+    );
+    let rest = ReadCache::new(file);
+    let headers = header
+        .program_headers(endian, head)
+        .or_else(|_| header.program_headers(endian, &rest))?;
+    for segment in headers {
+        if segment.p_type(endian) == object::elf::PT_INTERP {
+            anyhow::ensure!(
+                (2..=libc::PATH_MAX as u64).contains(&segment.p_filesz(endian).into()),
+                "invalid ELF interpreter length"
+            );
+            let bytes = segment
+                .data(endian, head)
+                .or_else(|_| segment.data(endian, &rest))
+                .map_err(|_| anyhow::anyhow!("truncated ELF interpreter"))?;
+            anyhow::ensure!(
+                bytes.last() == Some(&0) && bytes[0] != 0,
+                "invalid ELF interpreter name"
+            );
+            let name = std::ffi::CStr::from_bytes_until_nul(bytes)?;
+            return Ok(Some(Interpreter::Loader(
+                std::ffi::OsStr::from_bytes(name.to_bytes()).into(),
+            )));
         }
     }
-    None
+    Ok(None)
 }
 
 /// If `name` is an incremental rustc CGU object inside an `.rlib`
@@ -488,13 +531,74 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("s");
         std::fs::write(&script, "#! /bin/sh -e\necho\n").unwrap();
-        assert_eq!(interpreter(&script), Some("/bin/sh".into()));
+        assert_eq!(
+            interpreter(&script).unwrap(),
+            Some(Interpreter::Script("/bin/sh".into()))
+        );
         std::fs::write(&script, "plain").unwrap();
-        assert_eq!(interpreter(&script), None);
+        assert_eq!(interpreter(&script).unwrap(), None);
         if cfg!(target_os = "linux") {
-            let loader = interpreter(&std::env::current_exe().unwrap()).unwrap();
+            let Some(Interpreter::Loader(loader)) =
+                interpreter(&std::env::current_exe().unwrap()).unwrap()
+            else {
+                panic!("expected a dynamic ELF executable");
+            };
             assert!(loader.to_string_lossy().contains("ld-"), "{loader:?}");
         }
+    }
+
+    #[test]
+    fn elf_loader_offsets_do_not_limit_or_extend_the_amount_read() {
+        use std::os::unix::{ffi::OsStrExt, fs::FileExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("program");
+        let file = File::create(&path).unwrap();
+        // ELF64 little-endian. Neither the table nor the name is in the
+        // first block. A sparse hole keeps the distant offsets inexpensive.
+        let mut head = [0; 64];
+        head[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        head[32..40].copy_from_slice(&8192u64.to_le_bytes());
+        head[54..56].copy_from_slice(&56u16.to_le_bytes());
+        head[56..58].copy_from_slice(&1u16.to_le_bytes());
+        file.write_all_at(&head, 0).unwrap();
+        let name = b"/lib/ld-\xff.so\0";
+        let offset = 1u64 << 30;
+        let mut ph = [0; 56];
+        ph[..4].copy_from_slice(&object::elf::PT_INTERP.to_le_bytes());
+        ph[8..16].copy_from_slice(&offset.to_le_bytes());
+        ph[32..40].copy_from_slice(&(name.len() as u64).to_le_bytes());
+        file.write_all_at(&ph, 8192).unwrap();
+        assert!(interpreter(&path).is_err());
+        file.write_all_at(name, offset).unwrap();
+        let Some(Interpreter::Loader(loader)) = interpreter(&path).unwrap() else {
+            panic!("missing ELF loader");
+        };
+        assert_eq!(loader.as_os_str().as_bytes(), &name[..name.len() - 1]);
+        file.write_all_at(b"x", offset + name.len() as u64 - 1)
+            .unwrap();
+        assert!(interpreter(&path).is_err());
+        file.write_all_at(&u64::MAX.to_le_bytes(), 8192 + 32)
+            .unwrap();
+        assert!(interpreter(&path).is_err());
+        file.write_all_at(&object::elf::PT_LOAD.to_le_bytes(), 8192)
+            .unwrap();
+        assert_eq!(interpreter(&path).unwrap(), None);
+
+        // ELF32 big-endian, with both reads in the initial block.
+        let mut image = [0; 128];
+        image[..7].copy_from_slice(b"\x7fELF\x01\x02\x01");
+        image[28..32].copy_from_slice(&52u32.to_be_bytes());
+        image[42..44].copy_from_slice(&32u16.to_be_bytes());
+        image[44..46].copy_from_slice(&1u16.to_be_bytes());
+        image[52..56].copy_from_slice(&object::elf::PT_INTERP.to_be_bytes());
+        image[56..60].copy_from_slice(&96u32.to_be_bytes());
+        image[68..72].copy_from_slice(&4u32.to_be_bytes());
+        image[96..100].copy_from_slice(b"/ld\0");
+        std::fs::write(&path, image).unwrap();
+        assert_eq!(
+            interpreter(&path).unwrap(),
+            Some(Interpreter::Loader("/ld".into()))
+        );
     }
 
     #[test]

@@ -788,16 +788,9 @@ mod imp {
         nr::SECCOMP,
     ];
 
-    /// The filter. `listing` has the calls that read a directory's entries
-    /// reported as well, for a command that is started with a directory
-    /// already open: any other has to open one first, and that is seen.
-    fn filter(listing: bool) -> Vec<Insn> {
-        let simple: Vec<u32> = ALWAYS
-            .iter()
-            .chain(nr::LEGACY)
-            .copied()
-            .filter(|call| listing || !matches!(*call, nr::GETDENTS64 | nr::GETDENTS))
-            .collect();
+    /// Trap directory enumeration even when the descriptor was inherited.
+    fn filter() -> Vec<Insn> {
+        let simple = ALWAYS.iter().chain(nr::LEGACY);
         let insn = |code, jt, jf, k| Insn { code, jt, jf, k };
         let mut prog = vec![
             insn(LD_ABS, 0, 0, 4), // architecture
@@ -859,9 +852,9 @@ mod imp {
         let tests = prog.len();
         // After the tests: 0 allow, 1-2 fstatat flags, 3-4 statx flags,
         // 5 notify, 6 allow.
-        let tail = tests + simple.len() + 2;
+        let tail = tests + ALWAYS.len() + nr::LEGACY.len() + 2;
         let notify = tail + 5;
-        for (i, call) in simple.iter().enumerate() {
+        for (i, call) in simple.enumerate() {
             let here = tests + i;
             prog.push(insn(JEQ, (notify - here - 1) as u8, 0, *call));
         }
@@ -1224,6 +1217,56 @@ mod imp {
             Some(resolved)
         }
 
+        /// The kernel opens an interpreter before the new program makes its
+        /// first syscall. Capture its stamp while exec is still stopped, so
+        /// an update during the run invalidates the observation.
+        fn interpreters(&mut self, tid: u32, program: &Path) {
+            use crate::scan::Interpreter;
+            let mut program = program.to_owned();
+            for _ in 0..8 {
+                let (name, script) = match crate::scan::interpreter(&program) {
+                    Ok(Some(Interpreter::Script(path))) => (path, true),
+                    Ok(Some(Interpreter::Loader(path))) => (path, false),
+                    Ok(None) => return,
+                    // exec also reports unsuccessful PATH searches. The
+                    // missing executable has already been observed.
+                    Err(e)
+                        if e.downcast_ref::<io::Error>().is_some_and(|e| {
+                            matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+                        }) =>
+                    {
+                        return;
+                    }
+                    Err(e) => {
+                        self.incomplete(&format!("interpreter of {}: {e}", program.display()));
+                        return;
+                    }
+                };
+                let Some(path) = self.resolve(tid, libc::AT_FDCWD, name.as_os_str().as_bytes())
+                else {
+                    self.lost(tid, "an interpreter path could not be resolved");
+                    return;
+                };
+                if self.ignored(&path) {
+                    self.incomplete(&format!(
+                        "{} uses an unobserved interpreter {}",
+                        program.display(),
+                        path.display()
+                    ));
+                    return;
+                }
+                self.touch_ref(&path, Use::Execute);
+                if !script {
+                    return;
+                }
+                program = path;
+            }
+            self.incomplete(&format!(
+                "interpreter chain too long at {}",
+                program.display()
+            ));
+        }
+
         fn ignored(&self, path: &Path) -> bool {
             ephemeral(path) || self.config.ignore.iter().any(|p| path.starts_with(p))
         }
@@ -1232,7 +1275,7 @@ mod imp {
             self.touch_ref(&path, how);
         }
 
-        fn touch_ref(&mut self, path: &Path, mut how: Use) {
+        fn touch_ref(&mut self, path: &Path, how: Use) {
             let mapped;
             let path = if let Some((mp, real)) = &self.config.mount
                 && let Ok(rest) = path.strip_prefix(mp)
@@ -1244,7 +1287,7 @@ mod imp {
             };
             if self.config.test_event_limit.is_some()
                 && let Ok(rest) = path.strip_prefix("/proc")
-                && (rest.as_os_str().is_empty() && matches!(how, Use::Read | Use::List)
+                && (rest.as_os_str().is_empty() && matches!(how, Use::List)
                     || rest
                         .iter()
                         .next()
@@ -1267,9 +1310,6 @@ mod imp {
             // HashMap lookup, zero PathBuf allocations, zero metadata syscalls.
             let mut need_listing = false;
             if let Some(access) = self.report.paths.get_mut(path) {
-                if matches!(how, Use::Read) && access.kind == Kind::Dir {
-                    how = Use::List;
-                }
                 if matches!(how, Use::List)
                     && access.listing.is_none()
                     && !access.created
@@ -1314,8 +1354,7 @@ mod imp {
                 return;
             }
             // lstat tells a link from what it leads to. Only links cost a
-            // second call. Also derive Use::List for a read of a directory
-            // from the metadata just obtained instead of calling stat twice.
+            // second call. Opening a directory does not examine its entries.
             let (kind, stamp, links, link) = match fs::symlink_metadata(path) {
                 Ok(m) if m.file_type().is_symlink() => {
                     let link = fs::read_link(path).ok();
@@ -1327,9 +1366,6 @@ mod imp {
                 Ok(m) => (kind_of(&m), Some(Stamp::of(&m)), m.nlink(), None),
                 Err(_) => (Kind::Absent, None, 0, None),
             };
-            if matches!(how, Use::Read) && kind == Kind::Dir {
-                how = Use::List;
-            }
             let listing = if matches!(how, Use::List)
                 && kind == Kind::Dir
                 && !self.config.unlisted.iter().any(|p| p == path)
@@ -1452,20 +1488,31 @@ mod imp {
         }
 
         fn snapshot(&mut self, dir: &Path) -> Option<Vec<OsString>> {
-            let mut names = Vec::new();
-            for entry in fs::read_dir(dir).ok()? {
-                let name = entry.ok()?.file_name();
-                if self
-                    .report
-                    .paths
-                    .get(&dir.join(&name))
-                    .is_some_and(|a| a.written)
-                {
-                    continue;
+            let read = || -> io::Result<Vec<OsString>> {
+                let mut names = Vec::new();
+                for entry in fs::read_dir(dir)? {
+                    let name = entry?.file_name();
+                    if !self
+                        .report
+                        .paths
+                        .get(&dir.join(&name))
+                        .is_some_and(|a| a.written)
+                    {
+                        names.push(name);
+                    }
                 }
-                names.push(name);
+                Ok(names)
+            };
+            match read() {
+                Ok(names) => Some(names),
+                Err(e) => {
+                    self.incomplete(&format!(
+                        "could not observe entries of {}: {e}",
+                        dir.display()
+                    ));
+                    None
+                }
             }
-            Some(names)
         }
 
         fn at(&mut self, tid: u32, dirfd: i32, name: u64, how: Use) {
@@ -1724,31 +1771,6 @@ mod imp {
         }
     }
 
-    /// Whether a command started by this process would find a directory
-    /// already open on one of its descriptors, to list without opening.
-    fn inherits_a_directory() -> bool {
-        let Ok(open) = fs::read_dir("/proc/self/fd") else {
-            return true;
-        };
-        open.flatten().any(|entry| {
-            let Some(fd) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<RawFd>().ok())
-            else {
-                return false;
-            };
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            // One that is closed when a program starts is not passed on,
-            // and one that only names a place cannot be read.
-            flags >= 0
-                && flags & libc::FD_CLOEXEC == 0
-                && status & libc::O_PATH == 0
-                && fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir())
-        })
-    }
-
     /// Wait for a report, for the command to end, or for a note. `notes`
     /// is -1 where there is no socket for notes, and is then left out.
     fn readable(fd: RawFd, wake: RawFd, notes: RawFd, block: bool) -> (bool, bool, bool, bool) {
@@ -1902,7 +1924,11 @@ mod imp {
             tracker.starting = None;
             // Recording must never keep the command from continuing.
             let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tracker.handle(data, tid)
+                tracker.handle(data, tid);
+                if let Some(program) = tracker.starting.take() {
+                    tracker.interpreters(tid, &program);
+                    tracker.starting = Some(program);
+                }
             }));
             if recorded.is_err() {
                 tracker.incomplete("the observer failed");
@@ -2423,10 +2449,8 @@ mod imp {
     }
 
     pub fn spawn(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> {
-        static FILTERS: [std::sync::OnceLock<Vec<Insn>>; 2] =
-            [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
-        let listing = inherits_a_directory();
-        let insns: &'static [Insn] = FILTERS[usize::from(listing)].get_or_init(|| filter(listing));
+        static FILTER: std::sync::OnceLock<Vec<Insn>> = std::sync::OnceLock::new();
+        let insns = FILTER.get_or_init(filter);
         let (ours, theirs) = pair(libc::SOCK_SEQPACKET)?;
         let (wake_read, wake) = pair(0)?;
         let child_sock = theirs.as_raw_fd();

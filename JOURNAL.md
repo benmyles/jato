@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-01 — executable loaders, configured targets and directory inputs
+
+- Fedora's GNU linker placed the interpreter at `0x41000` in a Rust 1.89 hello-world executable. Jato 0.20.6 replayed a test pass after only its private loader changed. With the same cache, 0.20.7 ran the build script and test again and reused the next pass. Replacing a loader between exec and test exit also prevents publication. Sparse ELF fixtures exercise distant headers, truncated data, both word sizes and both byte orders.
+- Two Cargo checkouts restored the same build into their separately configured relative target directories. Removing a binary target also removed its Cargo depfile. The replanned target and its subsequent restore matched the files in an independent build.
+- Opening a directory for fsync alone produced two test misses after an unrelated entry was added. Observing actual enumeration produced a hit and still reran a listing test when a newly added name made it fail.
+- A real rust-analyzer trace showed the idle timer unloading a sibling worktree during a definition request. A delayed two-worktree response lost the sibling’s open buffer before the change. Idle maintenance now waits for shared requests, including retries and workspace-ready queues.
+- Reproduced Olo’s missing `rust_out` on nightly-2026-11-14 with both workers occupied until rustdoc exited. The runner now hands control directly to rustdoc’s test process. The seven-ignored case prints its summary, and a deliberately failing doctest returns its own output and status.
+
 ## 2026-12-01 — CI on stable and Rust 1.89
 
 - Reproduced the split-debug test failure with `CI=true`. The fixture now explicitly enables Cargo incremental compilation and Jato saved state, and still checks the debugger IDs and the actual handoff.

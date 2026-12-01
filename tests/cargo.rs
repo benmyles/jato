@@ -1584,6 +1584,95 @@ fn files_of(target: &Path) -> std::collections::BTreeSet<PathBuf> {
     all
 }
 
+#[test]
+fn a_replanned_build_removes_the_depfile_of_a_removed_program() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_side(&p.root);
+    write(p.root.join("src/bin/retired.rs"), "fn main() {}");
+    p.run(&["build"]);
+    assert!(p.root.join("target/debug/retired.d").is_file());
+    let copy = checkout(&p, "without-retired");
+    success(p.command_in(&copy).arg("build"));
+    assert_eq!(p.count("build_replanned"), 1, "{}", p.stats());
+    let target = copy.join("target");
+    assert!(!target.join("debug/retired").exists());
+    assert!(!target.join("debug/retired.d").exists());
+    assert!(target.join("debug/app.d").is_file());
+    let clean = p.temp.path().join("from-scratch");
+    success(
+        p.command_in(&copy)
+            .env("CARGO_TARGET_DIR", &clean)
+            .env("JATO_CACHE_DIR", p.temp.path().join("separate-cache"))
+            .arg("build"),
+    );
+    assert_eq!(p.stale_for_cargo(&copy, &target), 0);
+    assert_eq!(files_of(&target), files_of(&clean));
+    fs::remove_dir_all(&target).unwrap();
+    success(p.command_in(&copy).arg("build"));
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    assert_eq!(p.stale_for_cargo(&copy, &target), 0);
+    assert_eq!(files_of(&target), files_of(&clean));
+}
+
+#[test]
+fn whole_builds_restore_into_cargos_configured_target_directory() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    for (build_hits, name) in [(0, "first"), (1, "second")] {
+        let parent = p.temp.path().join(name);
+        let ws = parent.join("workspace");
+        populate(&ws);
+        write(
+            ws.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = '../artifacts'\n",
+        );
+        let run = |extra: &[&str], build_env: Option<&str>| {
+            let mut cmd = p.command_in(&ws.join("src"));
+            cmd.env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET_DIR");
+            if let Some(value) = build_env {
+                cmd.env("CARGO_BUILD_TARGET_DIR", value);
+            }
+            success(cmd.arg("build").args(extra))
+        };
+        if name == "second" {
+            fs::copy(
+                p.temp.path().join("first/workspace/Cargo.lock"),
+                ws.join("Cargo.lock"),
+            )
+            .unwrap();
+        }
+        run(&[], None);
+        assert_eq!(
+            success(&mut Command::new(parent.join("artifacts/debug/app"))).stdout,
+            b"one:none\n"
+        );
+        assert_eq!(p.count("build_hit"), build_hits, "{}", p.stats());
+        assert!(!ws.join("target").exists());
+        assert!(fs::read_dir(parent.join("artifacts")).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".jato-builds-")
+        }));
+        if name == "second" {
+            run(
+                &["--config", "build.target-dir='from-cli'"],
+                Some("from-env"),
+            );
+            assert!(ws.join("src/from-cli/debug/app").is_file());
+            assert!(!ws.join("src/from-env").exists());
+            run(&["--target-dir", "explicit"], None);
+            assert!(ws.join("src/explicit/debug/app").is_file());
+        }
+    }
+}
+
 /// Cargo reads its manifests and lock file whenever it runs and plans the
 /// build by them. A build whose manifests differ from a recorded one's
 /// starts from that one, and Cargo is left to see what follows: which
@@ -5777,6 +5866,245 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
 }
 
 #[test]
+fn merged_doctests_finish_before_rustdoc_removes_their_binaries() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    // Keep both parallel slots occupied until rustdoc returns. If rustdoc's
+    // runner acknowledges a queued test, its temporary binary is gone by
+    // the time a worker can start it.
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='doclife'\nversion='0.1.0'\nedition='2024'\nautobins=false\n[lib]\ntest=false\n",
+    );
+    let waits = r#"#[test] fn waits_for_docs() {
+        let gate = std::path::PathBuf::from(std::env::var_os("DOC_FINISHED").unwrap());
+        let start = std::time::Instant::now();
+        while !gate.is_file() {
+            assert!(start.elapsed().as_secs() < 30, "rustdoc never finished");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }"#;
+    write(p.root.join("tests/first.rs"), waits);
+    write(p.root.join("tests/second.rs"), waits);
+    let wrapper = p.temp.path().join("rustdoc-wrapper");
+    write(
+        &wrapper,
+        r#"#!/bin/sh
+case " $* " in
+    *" --test "*) "$REAL_RUSTDOC" "$@"; code=$?; touch "$DOC_FINISHED"; exit "$code" ;;
+    *) exec "$REAL_RUSTDOC" "$@" ;;
+esac
+"#,
+    );
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let selected = std::env::var_os("JATO_TEST_NIGHTLY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO")).with_file_name("rustc"));
+    let gate = p.temp.path().join("doc-finished");
+    let tests = p.root.join("src/lib.rs");
+    let ignored = "//! ```ignore\n//! assert!(false);\n//! ```\n//!\n".repeat(7);
+    write(&tests, &ignored);
+    let run = || {
+        p.command()
+            .env("CARGO", selected.with_file_name("cargo"))
+            .env("RUSTC", &selected)
+            .env("RUSTDOC", &wrapper)
+            .env("REAL_RUSTDOC", selected.with_file_name("rustdoc"))
+            .env("DOC_FINISHED", &gate)
+            .env("JATO_PARALLEL_TESTS", "2")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "--no-fail-fast"])
+            .output()
+            .unwrap()
+    };
+    let passed = run();
+    let stdout = String::from_utf8_lossy(&passed.stdout);
+    assert!(
+        passed.status.success() && stdout.contains("7 ignored"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&passed.stderr)
+    );
+    fs::remove_file(&gate).unwrap();
+    write(
+        &tests,
+        &format!("{ignored}//! ```\n//! panic!(\"intentional doctest failure\");\n//! ```\n"),
+    );
+    let failed = run();
+    let stdout = String::from_utf8_lossy(&failed.stdout);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success() && stdout.contains("intentional doctest failure"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(!stderr.contains("No such file or directory"), "{stderr}");
+}
+
+#[test]
+fn only_reading_directory_entries_makes_their_names_test_inputs() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let dir = p.root.join("fixtures");
+    fs::create_dir(&dir).unwrap();
+    write(
+        p.root.join("tests/names.rs"),
+        r#"
+        #[test] fn sync_or_list() {
+            if std::env::var_os("READ_NAMES").is_some() {
+                let names: Vec<_> = std::fs::read_dir("fixtures").unwrap()
+                    .map(|entry| entry.unwrap().file_name()).collect();
+                assert!(!names.iter().any(|name| name == "reject"));
+            } else {
+                std::fs::File::open("fixtures").unwrap().sync_all().unwrap();
+            }
+        }"#,
+    );
+    let run = |list: bool| {
+        let mut cmd = p.command();
+        cmd.env_remove("READ_NAMES")
+            .args(["test", "--test", "names"]);
+        if list {
+            cmd.env("READ_NAMES", "1");
+        }
+        cmd.output().unwrap()
+    };
+    assert!(run(false).status.success());
+    write(dir.join("added"), "");
+    assert!(run(false).status.success());
+    assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+    assert!(run(true).status.success());
+    assert!(run(true).status.success());
+    assert_eq!(p.count("test_hit"), 2, "{}", p.stats());
+    write(dir.join("reject"), "");
+    assert!(!run(true).status.success());
+}
+
+#[test]
+fn changing_only_the_elf_loader_invalidates_scripts_builds_and_test_passes() {
+    use std::io::Write;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let headers = success(
+        Command::new("readelf")
+            .args(["-lW", "/bin/sh"])
+            .env("LC_ALL", "C"),
+    );
+    let headers = String::from_utf8(headers.stdout).unwrap();
+    let system_loader = headers
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("[Requesting program interpreter: ")?
+                .strip_suffix(']')
+        })
+        .expect("dynamic /bin/sh");
+    let loader = p.temp.path().join("loader.so");
+    fs::copy(system_loader, &loader).unwrap();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[test] fn uses_its_own_loader() {
+            if let Some(dir) = std::env::var_os("LOADER_GATE") {
+                let dir = std::path::Path::new(&dir);
+                std::fs::write(dir.join("started"), "").unwrap();
+                std::fs::File::open(dir.join("gate")).unwrap().lock_shared().unwrap();
+                std::fs::remove_file(dir.join("started")).unwrap();
+            }
+        }"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }",
+    );
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env(
+            "RUSTFLAGS",
+            format!("-C link-arg=-Wl,--dynamic-linker,{}", loader.display()),
+        )
+        .env("JATO_NEAR", "0")
+        .env("JATO_SEED", "0")
+        .env_remove("LOADER_GATE")
+        .args(["test", "--lib"]);
+        cmd
+    };
+    let run = || success(&mut command());
+    run();
+    assert_eq!(p.count("test_stored"), 1, "{}", p.stats());
+    assert_eq!(p.count("script_stored"), 1, "{}", p.stats());
+    run();
+    assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+
+    // Leave every source and the executable bytes alone. Its interpreter
+    // still runs normally after this edit, but the old pass is invalid.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&loader)
+        .unwrap()
+        .write_all(b"updated")
+        .unwrap();
+    fs::remove_dir_all(p.root.join("target")).unwrap();
+    let before = p.count("build_hit");
+    run();
+    assert_eq!(p.count("build_hit"), before, "{}", p.stats());
+    assert_eq!(p.count("script_miss"), 2, "{}", p.stats());
+    assert_eq!(p.count("test_miss"), 2, "{}", p.stats());
+    run();
+    assert_eq!(p.count("test_hit"), 2, "{}", p.stats());
+    // Replace the loader after the test started but before it exits.
+    // Its successful run saw the old loader and cannot publish a new pass.
+    let dir = p.temp.path();
+    let gate = fs::File::create(dir.join("gate")).unwrap();
+    gate.lock().unwrap();
+    let mut child = command()
+        .env("LOADER_GATE", dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let begun = std::time::Instant::now();
+    while !dir.join("started").exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "test exited before opening the gate"
+        );
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(60),
+            "test did not reach the gate"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let next = dir.join("next.so");
+    fs::copy(&loader, &next).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&next)
+        .unwrap()
+        .write_all(b"new")
+        .unwrap();
+    fs::rename(next, &loader).unwrap();
+    drop(gate);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(p.count("test_stored"), 2, "{}", p.stats());
+    success(command().env("LOADER_GATE", dir));
+    assert_eq!(p.count("test_stored"), 3, "{}", p.stats());
+}
+
+#[test]
 fn tests_are_cached_across_checkouts_and_invalidated_by_fixtures_and_env() {
     if !observes() {
         return;
@@ -8202,6 +8530,21 @@ while True:
     }));
     let before_hib = ch.req(json!(1), "chaos/stats", json!({}));
     assert_eq!(before_hib["result"]["docs"][&shared_uri], "fn main() {}\n");
+    // Let another worktree's request cross the idle deadline. Detaching ch
+    // or removing its folder here changes the crate graph during that query.
+    let mut sibling = Client::spawn(jato, &wt2, &cache_hib, &chaos_bin, &log_file, "2");
+    sibling.init(&wt2);
+    let during = sibling.req(json!(2), "chaos/stats", json!({"delay_ms": 3500}));
+    assert_eq!(
+        during["result"]["docs"][&shared_uri], "fn main() {}\n",
+        "{during}"
+    );
+    assert_eq!(
+        during["result"]["folders"].as_array().unwrap().len(),
+        2,
+        "{during}"
+    );
+    sibling.close();
     std::thread::sleep(Duration::from_secs(4));
     let st_h = ra_status(&cache_hib);
     assert_eq!(st_h["backends"].as_array().unwrap().len(), 0, "{st_h}");

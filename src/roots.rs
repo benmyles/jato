@@ -32,7 +32,7 @@ pub struct Roots {
 
 /// Paths are found in text by their bytes. One that needs escaping in JSON
 /// or in a Makefile would not be found, so it is not treated as a root.
-fn plain(path: &Path) -> bool {
+fn plain_spelling(path: &Path) -> bool {
     let bytes = path.as_os_str().as_bytes();
     bytes.len() > 1
         && bytes[0] == b'/'
@@ -40,9 +40,29 @@ fn plain(path: &Path) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b"/._-+@,=~".contains(b))
+}
+
+fn plain(path: &Path) -> bool {
+    plain_spelling(path)
         && !path
             .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+            .any(|c| c == std::path::Component::ParentDir)
+}
+
+/// Resolve the existing prefix of a target before the first build creates it.
+/// Leave an unresolved component intact if its meaning depends on a symlink.
+pub fn canonical_target(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(ancestor) {
+            let suffix = path.strip_prefix(ancestor).expect("ancestor of this path");
+            return if suffix.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(suffix)
+            };
+        }
+    }
+    path.to_owned()
 }
 
 impl Root {
@@ -56,6 +76,25 @@ impl Root {
         Some(Self {
             path: path.to_owned(),
             real,
+        })
+    }
+
+    /// Cargo preserves `..` in configured target paths, including in its
+    /// emitted depfiles. Record that spelling and the kernel-resolved one.
+    pub fn target(path: &Path) -> Option<Self> {
+        if plain(path) {
+            return Self::new(path);
+        }
+        if !plain_spelling(path) {
+            return None;
+        }
+        let real = canonical_target(path);
+        if !plain(&real) {
+            return None;
+        }
+        Some(Self {
+            path: path.to_owned(),
+            real: (real != path).then_some(real),
         })
     }
 
@@ -254,7 +293,7 @@ impl Roots {
             .and_then(|hint| {
                 target_above(hint).or_else(|| known.filter(|known| hint.starts_with(known)))
             })
-            .and_then(Root::new);
+            .and_then(Root::target);
         // A workspace that is a whole filesystem or a home directory would
         // claim every path on the machine.
         let work = Root::new(cwd).filter(|_| cwd.components().count() > 2);
@@ -291,26 +330,19 @@ impl Roots {
         }
     }
 
-    /// Roots with the more specific first, so a target directory inside the
-    /// workspace is not taken for part of the workspace.
-    fn ordered(&self) -> impl Iterator<Item = (u8, &Root)> {
-        let mut both = [
-            self.work.as_ref().map(|r| (WORK, r)),
-            self.target.as_ref().map(|r| (TARGET, r)),
-        ];
-        both.sort_by_key(|r| {
-            std::cmp::Reverse(r.map_or(0, |(_, root)| root.path.as_os_str().len()))
-        });
-        both.into_iter().flatten()
+    fn roots(&self) -> impl Iterator<Item = (u8, &Root)> {
+        [(WORK, self.work.as_ref()), (TARGET, self.target.as_ref())]
+            .into_iter()
+            .filter_map(|(id, root)| Some((id, root?)))
     }
 
     pub fn split<'a>(&self, path: &'a Path) -> (u8, &'a Path) {
-        for (id, root) in self.ordered() {
-            if let Some(rest) = root.strip(path) {
-                return (id, rest);
-            }
-        }
-        (ABSOLUTE, path)
+        // The longest matching spelling owns the path. Resolving symlinks
+        // or `..` can change which of two nested roots is more specific.
+        self.roots()
+            .filter_map(|(id, root)| Some((id, root.strip(path)?)))
+            .min_by_key(|(_, rest)| rest.as_os_str().len())
+            .unwrap_or((ABSOLUTE, path))
     }
 
     pub fn join(&self, id: u8, rest: &Path) -> Option<PathBuf> {
@@ -350,12 +382,13 @@ impl Roots {
     /// Every spelling of each root, to look for in a command's output.
     pub fn spellings(&self) -> Vec<(u8, &[u8])> {
         let mut all = Vec::new();
-        for (id, root) in self.ordered() {
+        for (id, root) in self.roots() {
             all.push((id, root.path.as_os_str().as_bytes()));
             if let Some(real) = &root.real {
                 all.push((id, real.as_os_str().as_bytes()));
             }
         }
+        all.sort_by_key(|(_, spelling)| std::cmp::Reverse(spelling.len()));
         all
     }
 
@@ -689,6 +722,26 @@ mod tests {
             Path::new("/w/target/debug/a")
         );
         assert_eq!(r.join(WORK, Path::new("")).unwrap(), Path::new("/w"));
+        let alias = Roots {
+            work: Some(Root::at("/tree/ws".into())),
+            target: Some(Root {
+                path: "/tree/ws/../out/..".into(),
+                real: Some("/tree".into()),
+            }),
+        };
+        let source = Path::new("/tree/ws/file");
+        assert_eq!(alias.split(source), (WORK, Path::new("file")));
+        assert_eq!(
+            alias
+                .unmark(&alias.mark(b"/tree/ws/file"))
+                .unwrap()
+                .as_ref(),
+            b"/tree/ws/file"
+        );
+        assert_eq!(
+            alias.split(Path::new("/tree/ws/../out/../debug/app")),
+            (TARGET, Path::new("debug/app"))
+        );
         let inside = roots("/t/tests/trybuild/x", "/t");
         assert_eq!(
             inside.split(Path::new("/t/tests/trybuild/x/src/a.rs")),

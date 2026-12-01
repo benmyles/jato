@@ -121,24 +121,30 @@
 
 - [x] Verify prepared test builds in populated targets, including Cargo-fresh libraries from earlier checkouts and backdated source edits.
 
-## Open
+- [x] Give competing builds fair access to each freed compiler slot. Explain per-crate misses and individual test outcomes in the workspace’s last-command report. Verify registry reuse across checkouts, leaf edits and changes in target selection.
+- [x] Report recent unique-object and record charges by invoking checkout, producer and artifact, the bytes removed on eviction, and dated filesystem measurements alongside the logical budget.
 
-- [ ] Read the ELF loader name at the offset given by `PT_INTERP` when it lies beyond the first 4 KiB. On Fedora 44, Rust 1.89 with the system GNU linker puts it at `0x41000` in a hello-world binary. Cover this layout in the loader test and account for older cache entries that may lack the loader input.
-- [ ] A procedural macro that reads its crate's `Cargo.toml` to look a dependency up has the crate compiled again for any change to that file, a note included. Cargo compiles it again only where the dependencies changed, which is all such a macro reads.
-- [ ] Changed settings of Cargo's or a changed `rust-toolchain.toml` leave nothing to start from, and Cargo carries the build out with every compiler and build script answered from the cache.
-- [ ] A list of a program's sources that Cargo writes beside the program stays behind when the program is removed from a workspace and the build starts from an earlier one: Cargo shares that directory among all programs.
-- [ ] A build rests on another command's build only while that build's inputs are all as they were. Made after an edit, in a target directory the other command had used, it is recorded with what it found there as a condition, and is put back only where the same was done before it.
+## 0.20.7
+
+- [x] Record script interpreters and ELF loaders at exec, including a loader outside the first page. Retire records that could omit this input.
+- [x] Restore builds and coordinate target locks at Cargo's configured target directory, including settings with relative paths.
+- [x] Remove a retired program's Cargo depfile when replanning a recorded build.
+- [x] Track directory entries on enumeration. A program that opens a directory only to sync it can reuse its result when an unrelated entry changes.
+- [x] Keep sibling worktrees and their documents attached while a shared rust-analyzer request is pending.
+- [x] Keep rustdoc alive through the execution of merged doctests during a parallel Cargo suite.
+
+## Planned enhancements and measurements
+
 - [ ] What a compiler writes is still reported by the kernel one call at a time, and rustc writes hundreds of files into the directory of its saved state, which Jato does not record. A check of `olo-system` is down from about 2,600 reported calls to 160; a full build of a crate has many more. The library in watched programs could make those calls unreported for directories Jato names to it, if the filter let more than reads through from its address.
 - [ ] With programs telling of their own reads, a compilation of `olo-system` watched and unwatched in alternation at a load of 38 to 46 took the same time within what runs differ by (8 to 17 s for 7 processor-seconds). Whether compilations in a built target still need to go unwatched on a busy machine wants the same comparison for the edits of the whole workspace, side by side.
-- [ ] A build script that names no inputs is run again by Cargo after a whole build is put back in another checkout, when Cargo is started at all: Cargo remembers the package by the time and path of its newest file.
-- [ ] A search through the directories above a workspace that finds something is taken to have found that very file: a workspace is given the result only if its own search finds the same one. A copy of a whole tree somewhere else, with a file of the same contents in the same place above it, compiles again. Comparing what is found by how far up it is, and by what it holds, would let such copies share, and has to cope with a file that is found from different depths.
-- [ ] A directory opened for reading counts as listed, since the calls that read its entries are not reported. A program that opens one only to make its contents durable, as a database does, makes what the directory holds an input all the same. Cargo's own such files are left out of listings by name.
 - [ ] A crate from beside the workspace gets a different name from Cargo in every checkout, so its compilations and those of its dependents are not shared between checkouts, only whole builds are.
 - [ ] rustc's incremental state doubles the size of a build made from scratch, in the target directory and in the cache. Leaving it out of such builds would need another source for the state handed on at the first edit: on Olo, compiling a crate without it was no cheaper than compiling it incrementally from nothing (116 to 127 against about 110 processor-seconds), so nothing is gained by leaving it out of first edits.
 - [ ] Recording on macOS and Windows. Commands there run as they would without Jato.
-- [ ] Record builds of a target directory set only in a Cargo configuration file, relative to that directory.
 - [ ] The names `cc`, `gcc` and the others stand for Jato only where a build script finds its compiler along `PATH`. One named by its full path, in `CC` or by CMake's own search, is run as it is and its work is the build script's. A compiler other than gcc and clang is not told the workspace's other names.
 
-- [x] Give competing builds fair access to each freed compiler slot. Explain per-crate misses and individual test outcomes in the workspace’s last-command report. Verify registry reuse across checkouts, leaf edits and changes in target selection.
+## Cache behavior
 
-- [x] Report recent unique-object and record charges by invoking checkout, producer and artifact, the bytes removed on eviction, and dated filesystem measurements alongside the logical budget.
+- A procedural macro that opens a manifest can read any of its bytes. Jato verifies the whole file, including comments. A change to Cargo settings or the toolchain file returns planning to Cargo, with each compiler result verified separately.
+- Cross-command builds in an edited target can continue from a recorded build when its surviving inputs and outputs verify. Unrecorded files already present in a target remain conditions for reuse.
+- Cargo may ask to run a build script with no declared inputs in a new checkout. Jato can replay the script after verifying its observed inputs.
+- A search above a workspace verifies the file reached from that checkout and its original location. Identical bytes at a different absolute location can require a fresh run.

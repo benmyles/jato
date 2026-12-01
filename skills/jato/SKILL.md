@@ -20,6 +20,10 @@ Keep the project's toolchain, features, target, profile, package selections, loc
 
 Run through `jato`, a build that was made before with the same sources, settings and toolchain is put back whole without starting Cargo: in a new worktree, in another target directory, or after `cargo clean`. A build that has to be made is recorded as it runs. Use the same command each time; `jato build -p a` and `jato build -p b` are different builds.
 
+Keep the project’s `[build] target-dir` setting in its Cargo config. Jato uses Cargo’s resolved directory for restores and locking. After upgrading to 0.20.7, run the usual build or test command. Earlier records could omit the executable’s loader, so the first run records fresh results and can reuse existing object data.
+
+A normal `jato test -p PACKAGE` runs the package’s doctests within rustdoc’s lifetime. Its unit and integration tests still use the parallel runner.
+
 For a tool that starts Cargo itself, prefix its command with `RUSTC_WRAPPER="$(command -v jato)"`. Single compilations are then reused, which is slower for a large restored build than `jato build` but needs no other change. If the task calls for persistent project integration, merge `rustc-wrapper = "jato"` into `[build]` in `.cargo/config.toml`. Check the role of any existing wrapper before replacing it. Every developer and CI runner using that config needs `jato` on `PATH`.
 
 ## What to expect

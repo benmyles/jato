@@ -34,8 +34,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-// Older recordings checked for survivors only after the output pipes closed.
-const TEST_EPOCH: &str = "jato test result v4";
+// Earlier records could omit the test binary’s ELF interpreter.
+const TEST_EPOCH: &str = "jato test result v5";
 const DONE: u8 = 0;
 const DECLINE: u8 = 1;
 const QUEUED: u8 = 2;
@@ -956,7 +956,6 @@ fn record_test(
         ));
     };
     let mut manifest = Manifest::default();
-    let mut executed = Vec::new();
     let homes: Vec<PathBuf> = [roots::WORK, roots::TARGET]
         .iter()
         .filter_map(|root| roots.path(*root).map(Path::to_owned))
@@ -1051,9 +1050,6 @@ fn record_test(
                     store.digest_seen(path, stamp)
                 }
                 .map_err(|e| ("test_input", format!("{}: {e}", path.display())))?;
-                if access.executed {
-                    executed.push(path.clone());
-                }
                 State::File(digest)
             }
             Kind::Other if access.read => {
@@ -1111,42 +1107,6 @@ fn record_test(
                 State::Absent
             },
         });
-    }
-    // Track ELF dynamic loaders / script interpreters of executed binaries.
-    let mut depth = 0;
-    while let Some(program) = executed.pop() {
-        let Some(loader) = crate::scan::interpreter(&program) else {
-            continue;
-        };
-        let (root, rel) = roots.split(&loader);
-        if manifest
-            .inputs
-            .iter()
-            .any(|i| i.root == root && i.path == rel)
-        {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&loader) else {
-            continue;
-        };
-        let digest = store
-            .digest_known(&loader, Stamp::of(&meta))
-            .map_err(|e| ("test_input", format!("{}: {e}", loader.display())))?;
-        let link = fs::symlink_metadata(&loader)
-            .ok()
-            .filter(|m| m.file_type().is_symlink())
-            .and_then(|_| fs::read_link(&loader).ok())
-            .map(|target| roots.mark_os(target.as_os_str()).into_owned());
-        manifest.inputs.push(Input {
-            root,
-            path: rel.to_owned(),
-            link,
-            state: State::File(digest),
-        });
-        depth += 1;
-        if depth < 64 {
-            executed.push(loader);
-        }
     }
     // Record PATH lookups.
     let path_list = path_dirs(&req.cwd, &req.env);
@@ -1336,6 +1296,16 @@ fn finish_run(
 
 // ---- wrapper side (`jato __test <binary> [args...]`) ----------------------
 
+/// Only Cargo can release its runner early for a lasting test artifact.
+fn started_by_cargo() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let parent = format!("/proc/{}/exe", std::os::unix::process::parent_id());
+    let Some(cargo) = env::var_os("CARGO").and_then(|path| fs::metadata(path).ok()) else {
+        return false;
+    };
+    fs::metadata(parent).is_ok_and(|exe| (exe.dev(), exe.ino()) == (cargo.dev(), cargo.ino()))
+}
+
 pub fn runner(args: &[OsString]) -> Result<i32> {
     let configured = args
         .first()
@@ -1356,7 +1326,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
     };
     let direct = || {
         let mut cmd = Command::new(binary);
-        cmd.args(rest);
+        cmd.args(rest).env_remove("JATO_TEST_SESSION");
         if let Some(value) = &threads {
             cmd.env("RUST_TEST_THREADS", value);
         }
@@ -1365,6 +1335,12 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
     let Some(session) = env::var_os("JATO_TEST_SESSION") else {
         return direct();
     };
+    // rustdoc inherits Cargo's runner for doctests. It consumes the status
+    // and output itself, then removes its temporary executable. Keep that
+    // lifetime intact even when the ordinary test pool is full.
+    if !started_by_cargo() {
+        return direct();
+    }
     let Ok(mut stream) = address(&session).and_then(|addr| UnixStream::connect_addr(&addr)) else {
         return direct();
     };

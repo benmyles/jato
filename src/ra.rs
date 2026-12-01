@@ -2278,12 +2278,6 @@ impl InFlightRequest {
     fn all_cancelled(&self) -> bool {
         self.waiters.iter().all(|w| w.cancelled)
     }
-
-    fn has_active_client(&self, cid: ClientId) -> bool {
-        self.waiters
-            .iter()
-            .any(|w| w.client_id == cid && !w.cancelled)
-    }
 }
 
 struct QueuedReadyMsg {
@@ -2364,6 +2358,17 @@ impl FolderState {
 }
 
 impl BackendState {
+    /// Changing any attached document or workspace can cancel queries
+    /// from every client on this backend. Idle maintenance waits for all.
+    fn has_pending_work(&self) -> bool {
+        !self.ready
+            || !self.in_flight.is_empty()
+            || !self.retrying.is_empty()
+            || !self.pending_folder_ready.is_empty()
+            || !self.pending_init.is_empty()
+            || !self.pending_added_folders.is_empty()
+    }
+
     fn send(&self, msg: &Value) {
         let _ = self.tx.send(encode_lsp_message(msg));
     }
@@ -4781,15 +4786,7 @@ impl Daemon {
         // then oldest last_activity.
         self.backends
             .values()
-            .filter(|b| {
-                b.pid != 0
-                    && b.ready
-                    && b.in_flight.is_empty()
-                    && b.retrying.is_empty()
-                    && b.pending_folder_ready.is_empty()
-                    && b.pending_init.is_empty()
-                    && b.pending_added_folders.is_empty()
-            })
+            .filter(|b| b.pid != 0 && !b.has_pending_work())
             .min_by_key(|b| {
                 let active = self
                     .clients
@@ -4799,19 +4796,6 @@ impl Daemon {
                 (active > 0, b.last_activity)
             })
             .map(|b| b.id)
-    }
-
-    fn client_has_pending_work(&self, cid: ClientId) -> bool {
-        let Some(bid) = self.clients.get(&cid).and_then(|c| c.backend_id) else {
-            return false;
-        };
-        let Some(b) = self.backends.get(&bid) else {
-            return false;
-        };
-        b.in_flight.values().any(|r| r.has_active_client(cid))
-            || b.retrying.values().any(|r| r.has_active_client(cid))
-            || b.pending_init.iter().any(|(c, _)| *c == cid)
-            || b.pending_folder_ready.iter().any(|q| q.client_id == cid)
     }
 
     fn on_tick(&mut self) {
@@ -4825,14 +4809,16 @@ impl Daemon {
         }
 
         // 2. Hibernate idle clients (keeping their sockets and open_docs alive!),
-        //    never detaching a client with an active/queued request.
+        //    leave the shared workspace intact while any client has pending work.
         if !self.cfg.idle_timeout.is_zero() {
             let idle_clients: Vec<ClientId> = self
                 .clients
                 .values()
                 .filter(|c| {
                     c.active
-                        && !self.client_has_pending_work(c.id)
+                        && c.backend_id
+                            .and_then(|bid| self.backends.get(&bid))
+                            .is_none_or(|b| !b.has_pending_work())
                         && now.saturating_duration_since(c.last_activity) >= self.cfg.idle_timeout
                 })
                 .map(|c| c.id)
@@ -4846,6 +4832,9 @@ impl Daemon {
         //    hibernate backends with zero active clients past idle grace.
         let mut to_stop = Vec::new();
         for (&bid, b) in &mut self.backends {
+            if b.has_pending_work() {
+                continue;
+            }
             let mut active_ws: HashSet<&Path> = HashSet::new();
             for c in self
                 .clients
@@ -4880,13 +4869,7 @@ impl Daemon {
                 } else {
                     self.cfg.idle_timeout.min(ORPHAN_BACKEND_GRACE)
                 };
-                if b.in_flight.is_empty()
-                    && b.retrying.is_empty()
-                    && b.pending_init.is_empty()
-                    && b.pending_folder_ready.is_empty()
-                    && b.pending_added_folders.is_empty()
-                    && now.saturating_duration_since(b.last_activity) >= grace
-                {
+                if now.saturating_duration_since(b.last_activity) >= grace {
                     to_stop.push(bid);
                 }
                 continue;

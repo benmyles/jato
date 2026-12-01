@@ -35,7 +35,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-const SCRIPT_EPOCH: &str = "jato build script v2";
+const SCRIPT_EPOCH: &str = "jato build script v3";
 
 pub const REQ_SCRIPT: u8 = 1;
 pub const HIT: u8 = 0;
@@ -444,7 +444,6 @@ pub fn record(
         }
     }
 
-    let mut executed = Vec::new();
     let mut listings: HashMap<Place, Vec<OsString>> = HashMap::new();
     let homes: Vec<PathBuf> = [roots::WORK, roots::TARGET]
         .iter()
@@ -579,9 +578,6 @@ pub fn record(
                     store.digest_seen(path, stamp)
                 }
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-                if access.executed {
-                    executed.push(path.clone());
-                }
                 State::File(digest)
             }
             Kind::Other if access.read => {
@@ -650,40 +646,6 @@ pub fn record(
                     State::Absent
                 },
             });
-        }
-    }
-
-    // Track ELF dynamic loaders / script interpreters of executed binaries.
-    let mut depth = 0;
-    while let Some(program) = executed.pop() {
-        let Some(loader) = crate::scan::interpreter(&program) else {
-            continue;
-        };
-        let (root, rel) = roots.split(&loader);
-        let place = (root, rel.to_owned());
-        if !have.insert(place) {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&loader) else {
-            continue;
-        };
-        let digest = store
-            .digest_known(&loader, Stamp::of(&meta))
-            .map_err(|e| format!("{}: {e}", loader.display()))?;
-        let link = fs::symlink_metadata(&loader)
-            .ok()
-            .filter(|m| m.file_type().is_symlink())
-            .and_then(|_| fs::read_link(&loader).ok())
-            .map(|target| roots.mark_os(target.as_os_str()).into_owned());
-        manifest.inputs.push(Input {
-            root,
-            path: rel.to_owned(),
-            link,
-            state: State::File(digest),
-        });
-        depth += 1;
-        if depth < 64 {
-            executed.push(loader);
         }
     }
 
