@@ -105,19 +105,29 @@ os.execvp(sys.argv[1], sys.argv[1:])
                 log = base / "project-during-native.log"
                 wait_until(lambda: second.done() or (log.exists() and "Cargo target lock unavailable" in log.read_text()),
                            "restore did not attempt to acquire the native lock")
+                assert "Cargo target lock unavailable" in log.read_text(), log.read_text()
                 assert dep.is_file() and original == hashlib.sha256(dep.read_bytes()).digest(), dep
             finally:
                 (base / "release").touch()
             _, stderr = native.communicate(timeout=60)
             assert native.returncode == 0, stderr
             second.result()
-    # A cleanup after a doubted head start must never unlink Cargo's locks.
+    # The concurrent builds can leave a populated target that Jato correctly
+    # hands straight to Cargo. Move the artifacts aside so the retry starts
+    # from the recorded build, keeping the original native locks in place.
+    artifacts = base / "after-contention"
+    artifacts.mkdir()
+    for path in (p / "target/debug").iterdir():
+        if path not in old_locks:
+            path.rename(artifacts / path.name)
+
     other = base / "second"
     shutil.copytree(p, other, ignore=shutil.ignore_patterns("target"))
     (other / "leaf/src/lib.rs").write_text("pub const N: u32 = 3;")
     cmd_env = dict(env, CARGO_TARGET_DIR=str(p / "target"), JATO_TEST_DOUBT="forced", JATO_LOG=str(base/"doubt.log"))
     subprocess.run([jato, "check", "--lib"], cwd=other, env=cmd_env, check=True, capture_output=True)
-    assert "building from nothing" in (base / "doubt.log").read_text()
+    retry_log = (base / "doubt.log").read_text()
+    assert retry_log.count("Cargo did not make or run forced again") == 1, retry_log
     assert old_locks and all(f.stat().st_ino == ino for f, ino in old_locks.items()), old_locks
 
 

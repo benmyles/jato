@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-01 — CI on stable and Rust 1.89
+
+- Reproduced the split-debug test failure with `CI=true`. The fixture now explicitly enables Cargo incremental compilation and Jato saved state, and still checks the debugger IDs and the actual handoff.
+- Reproduced the lock-test failure with Cargo 1.89 after plain Cargo used the shared target. The retry phase now keeps the original lock files and moves the disposable artifacts aside, so the verified retry is exercised on every run.
+
 ## 2026-12-01 — test output held open after exit
 
 - A real Cargo test spawning `sleep 600`, printing to both pipes and exiting 1 reproduced the hang in 0.20.4. Reaping the direct process now starts a 100 ms output grace. A final snapshot drains already queued bytes, including when another process is writing continuously. Writer identification is bounded, and the test keeps responsibility for its descendants.

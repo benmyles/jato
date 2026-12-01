@@ -8,11 +8,13 @@ import subprocess
 import sys
 
 base, jato = map(Path, sys.argv[1:3])
-env = dict(os.environ, CARGO_HOME=str(base / "cargo-home"), CARGO=sys.argv[3],
+# This fixture exercises handoff of incremental state, which Cargo can
+# disable by default when CI is set.
+env = dict(os.environ, CARGO_HOME=str(base / "cargo-home"), CARGO=sys.argv[3], CARGO_INCREMENTAL="1",
            JATO_CACHE_DIR=str(base / "cache"), CARGO_NET_OFFLINE="true",
-           JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_WHOLE_BUILDS="1")
+           JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_WHOLE_BUILDS="1", JATO_SAVED_STATE="1")
 for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
-             "CARGO_INCREMENTAL", "JATO_SESSION", "JATO_LOG", "JATO_WHY_RUN", "RUST_TEST_THREADS"):
+             "JATO_SESSION", "JATO_LOG", "JATO_WHY_RUN", "RUST_TEST_THREADS"):
     env.pop(name, None)
 
 
