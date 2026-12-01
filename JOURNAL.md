@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-01 — measuring cache growth on a shared build host
+
+- At 07:42 UTC the live CAS held 415.58 GiB of distinct payload and 0.27 GiB of charged records. The surviving records referenced 633.97 GiB before cross-record deduplication. Of 271.92 GiB of surviving objects born in the preceding hour, about 105 GiB was saved rustc state, 75 GiB executable output and 67 GiB Rust archives. Only 28.36 GiB was born after the rapid-edit default went live. Older portable records did not retain their writer.
+- A separate 07:47 UTC Btrfs scan measured 252.36 GiB of compressed data extents for 431.81 GiB referenced in the object tree. At 08:06 UTC the 500 GiB limit triggered a trim. Samples twenty seconds apart went from 498.92 to 448.00 GiB charged and 1,732 entries were evicted.
+- Version 0.20.2 accounts for new objects and records in the inserting transaction, including remote adoption. Recent counts survive eviction. Fast stats distinguish the logical budget, filesystem headroom and the last explicit physical scan. Disk scans run outside index transactions and a failed scan preserves the previous result.
+
 ## 2026-12-01 — repeated edits and concurrent builds
 
 - In two private Olo checkouts of `cbaef90c`, check followed by Clippy ran zero third-party compilers for `olo-app --all-targets`. A subsequent `test --lib` required linked libraries. After editing the second checkout only `olo_app` compiled. Starting with both `olo-app` and `olo-sync` selected, narrowing to `olo-app` after another source edit compiled only `olo_app`, with zero freshness retries. A clean-target comparison of 270 files had byte-identical libraries and executables. The 28 differing dep-info files matched after normalizing the bind-mount and real-target spellings. With the bind mount disabled, all 270 files matched byte for byte. A repeat ran zero compilers. The Olo test binary itself read the live process table and ran on each invocation.

@@ -95,6 +95,7 @@ mod tests_cache {
         crate::command::passthrough(cmd)
     }
 }
+mod storage;
 mod tools;
 mod watch;
 mod wire;
@@ -120,7 +121,8 @@ Usage
   jato refs <FILE:LINE:COL>        Find references via warm rust-analyzer (Linux)
   jato hover <FILE:LINE:COL>       Show type signature and docs via warm rust-analyzer (Linux)
   jato symbols [FILE|--query Q]    List file or workspace symbols via warm rust-analyzer (Linux)
-  jato stats [--json]              Show cache contents and counters
+  jato stats [--json] [--storage]  Show cache counters and recent admissions by kind and checkout
+  jato stats --disk [-- COMMAND]   Update the object disk sample (Btrfs uses compsize)
   jato why                         Explain compiler and test decisions in this workspace
   jato limit [SIZE|--unset]         Read or set this cache directory's budget
   jato memory [SIZE|--unset]       Set RAM budget for hot uncompressed tier & index cache
@@ -912,11 +914,71 @@ fn report(stats: &cas::Stats) -> String {
     );
     let _ = writeln!(
         out,
-        "Disk       {} of {} budget, holding {} of outputs",
+        "Budget     {} charged of {} ({} object files, {} records and overhead)",
         mib(stats.stored_bytes),
         mib(stats.limit_bytes),
-        mib(stats.artifact_bytes)
+        mib(stats.object_stored_bytes),
+        mib(stats.stored_bytes.saturating_sub(stats.object_stored_bytes))
     );
+    if stats.artifact_bytes != stats.object_stored_bytes {
+        let _ = writeln!(
+            out,
+            "           {} of distinct output content before cache packing",
+            mib(stats.artifact_bytes)
+        );
+    }
+    if let Some(sample) = &stats.disk_sample {
+        let age = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(sample.at_unix_seconds);
+        let _ = writeln!(
+            out,
+            "Disk       {} object data, {} referenced ({}; sampled {age} s ago; includes data shared with targets)",
+            mib(sample.object_data_bytes),
+            mib(sample.referenced_bytes),
+            sample.method
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Disk       object data not yet measured (jato stats --disk)"
+        );
+    }
+    if let Some(free) = stats.filesystem_available_bytes {
+        let _ = writeln!(out, "Filesystem {} available", mib(free));
+    }
+    if let Some(recent) = &stats.recent_storage {
+        use std::collections::BTreeMap;
+        let _ = writeln!(
+            out,
+            "New charges {} over the last {} s, by checkout and artifact (reporting writers)",
+            mib(recent.admissions.iter().map(|r| r.bytes).sum()),
+            recent
+                .through_unix_seconds
+                .saturating_sub(recent.since_unix_seconds)
+        );
+        let mut checkouts = BTreeMap::<&str, u64>::new();
+        let mut kinds = BTreeMap::<(&str, &str), u64>::new();
+        for row in &recent.admissions {
+            *checkouts.entry(&row.checkout).or_default() += row.bytes;
+            *kinds.entry((&row.producer, &row.artifact)).or_default() += row.bytes;
+        }
+        let mut checkouts: Vec<_> = checkouts.into_iter().collect();
+        checkouts.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+        for (checkout, bytes) in checkouts {
+            let _ = writeln!(
+                out,
+                "           {}  {}",
+                mib(bytes),
+                checkout.escape_debug()
+            );
+        }
+        for ((producer, artifact), bytes) in kinds {
+            let _ = writeln!(out, "           {}  {producer} / {artifact}", mib(bytes));
+        }
+    }
     if stats.memory_bytes > 0 {
         let _ = writeln!(
             out,
@@ -1036,15 +1098,37 @@ fn run() -> Result<i32> {
         Some("__script") if args.len() >= 2 => {
             return scripts_cache::runner(&args[1..]);
         }
-        Some("stats") if args.len() == 1 || args[1..] == ["--json"] => {
-            let stats = Store::open()?.stats()?;
-            if args.len() == 2 {
+        Some("stats") => {
+            let options = &args[1..];
+            let end = options
+                .iter()
+                .position(|s| s == "--")
+                .unwrap_or(options.len());
+            let flags = &options[..end];
+            anyhow::ensure!(
+                flags
+                    .iter()
+                    .all(|s| matches!(s.to_str(), Some("--json" | "--storage" | "--disk"))),
+                "usage: jato stats [--json] [--storage] [--disk [-- COMMAND...]]"
+            );
+            let disk = flags.iter().any(|s| s == "--disk");
+            let helper = options.get(end + 1..).unwrap_or_default();
+            anyhow::ensure!(
+                end == options.len() || (disk && !helper.is_empty()),
+                "a measurement command follows --disk --"
+            );
+            let store = Store::open()?;
+            if disk {
+                store.measure_disk(helper)?;
+            }
+            let stats = store.stats(flags.iter().any(|s| s == "--storage"))?;
+            if flags.iter().any(|s| s == "--json") {
                 return say(&format!("{}\n", serde_json::to_string_pretty(&stats)?));
             }
             return say(&report(&stats));
         }
         Some("why") if args.len() == 1 => {
-            let stats = Store::open()?.stats()?;
+            let stats = Store::open()?.stats(false)?;
             let mut out = String::new();
             use std::fmt::Write;
             let _ = writeln!(out, "Cache: {}", stats.directory.display());

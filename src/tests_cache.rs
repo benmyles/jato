@@ -1180,7 +1180,14 @@ fn record_test(
     manifest.detail = *blake3::hash(&detail).as_bytes();
     manifest.normalize();
     let mut staged = Vec::new();
-    match store.commit(recipe, &manifest, &detail, ran.millis, &mut staged) {
+    match store.commit(
+        "test run",
+        recipe,
+        &manifest,
+        &detail,
+        ran.millis,
+        &mut staged,
+    ) {
         Ok(Some(_)) => {
             store.count("test_stored", 1);
             log(

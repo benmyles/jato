@@ -131,3 +131,5 @@
 - [ ] The names `cc`, `gcc` and the others stand for Jato only where a build script finds its compiler along `PATH`. One named by its full path, in `CC` or by CMake's own search, is run as it is and its work is the build script's. A compiler other than gcc and clang is not told the workspace's other names.
 
 - [x] Give competing builds fair access to each freed compiler slot. Explain per-crate misses and individual test outcomes in the workspace’s last-command report. Verify registry reuse across checkouts, leaf edits and changes in target selection.
+
+- [x] Report recent unique-object and record charges by invoking checkout, producer and artifact, the bytes removed on eviction, and dated filesystem measurements alongside the logical budget.

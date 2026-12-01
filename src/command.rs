@@ -5598,7 +5598,14 @@ pub fn record(
         }
     });
     let cost = ran.millis + carried_cost;
-    let stored = store.commit(recipe, &manifest, &detail, cost, &mut staged);
+    let producer = match (job.scope, job.tool, job.facts.compiles()) {
+        (Scope::Build, _, _) => "whole build",
+        (_, true, _) => "native tool",
+        (_, _, true) if job.facts.test_harness => "Rust test harness",
+        (_, _, true) => "Rust compiler",
+        _ => "compiler probe",
+    };
+    let stored = store.commit(producer, recipe, &manifest, &detail, cost, &mut staged);
     match stored {
         Ok(Some(key)) => {
             if !manifest.pins.is_empty() {
@@ -5824,7 +5831,7 @@ pub fn keep_state(job: &Job, store: &mut Store, recipe: &Digest, left: Left<'_>)
         let detail = encode_detail(0, b"", b"");
         record.detail = *blake3::hash(&detail).as_bytes();
         let Some(new) = store
-            .commit(&kept, &record, &detail, 0, &mut staged)
+            .commit("saved state", &kept, &record, &detail, 0, &mut staged)
             .map_err(|e| format!("commit: {e:#}"))?
         else {
             return Err("exceeded half the cache budget".into());

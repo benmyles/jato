@@ -806,7 +806,14 @@ pub fn record(
     let detail = encode_detail(0, &roots.mark(stdout), &roots.mark(stderr));
     manifest.detail = *blake3::hash(&detail).as_bytes();
     manifest.normalize();
-    match store.commit(recipe, &manifest, &detail, ran.millis, &mut staged) {
+    match store.commit(
+        "build script",
+        recipe,
+        &manifest,
+        &detail,
+        ran.millis,
+        &mut staged,
+    ) {
         Ok(Some(_)) => {
             store.count("script_stored", 1);
             log(

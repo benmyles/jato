@@ -12,12 +12,65 @@ const RUN: &str = "JATO_WHY_RUN";
 const MAX: u64 = 8 << 20;
 static REPORT: OnceLock<Option<(String, File)>> = OnceLock::new();
 
-fn workspace() -> io::Result<String> {
+fn workspace() -> io::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
-    let root = crate::roots::workspace_above(&cwd).unwrap_or(cwd);
-    Ok(blake3::hash(root.as_os_str().as_bytes())
+    Ok(crate::roots::workspace_above(&cwd).unwrap_or(cwd))
+}
+
+fn key(path: &Path) -> String {
+    blake3::hash(path.as_os_str().as_bytes())
         .to_hex()
-        .to_string())
+        .to_string()
+}
+
+// The workspace key is already propagated to children. Look up the name
+// once, even if a newer run in the same workspace replaced the report.
+pub fn admission_checkout(cache: &Path) -> &str {
+    static CHECKOUT: OnceLock<String> = OnceLock::new();
+    CHECKOUT.get_or_init(|| {
+        let token = REPORT
+            .get()
+            .and_then(Option::as_ref)
+            .map(|(token, _)| token.clone())
+            .or_else(|| std::env::var(RUN).ok());
+        if let Some((id, _)) = token.as_deref().and_then(|s| s.split_once('.'))
+            && id.len() == 64
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let read = || -> Option<String> {
+                let mut data = Vec::new();
+                File::open(cache.join("why").join(id))
+                    .ok()?
+                    .take(32768)
+                    .read_to_end(&mut data)
+                    .ok()?;
+                let line = data
+                    .split(|c| *c == b'\n')
+                    .nth(2)?
+                    .strip_prefix(b"Workspace ")?;
+                let value: String = serde_json::from_slice(line).ok()?;
+                (key(Path::new(&value)) == id).then_some(value)
+            };
+            return read().unwrap_or_else(|| format!("workspace {id}"));
+        }
+        // Cargo used jato as RUSTC_WRAPPER without a top-level jato.
+        // A registry compiler runs inside the registry; its Cargo parent's
+        // invocation directory identifies the build requesting it.
+        #[cfg(target_os = "linux")]
+        {
+            let parent = PathBuf::from(format!("/proc/{}", unsafe { libc::getppid() }));
+            if std::fs::read_link(parent.join("exe"))
+                .is_ok_and(|p| p.file_name().is_some_and(|n| n == "cargo"))
+                && let Ok(cwd) = std::fs::read_link(parent.join("cwd"))
+            {
+                return crate::roots::workspace_above(&cwd)
+                    .unwrap_or(cwd)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+        "(unattributed)".into()
+    })
 }
 
 fn dir() -> Option<PathBuf> {
@@ -48,7 +101,8 @@ pub fn begin(subcommand: &str) {
         if std::env::var_os("JATO_SESSION").is_some() {
             return open(std::env::var(RUN).ok()?);
         }
-        let workspace = workspace().ok()?;
+        let root = workspace().ok()?;
+        let workspace = key(&root);
         let token = format!(
             "{}.{:x}{:x}",
             workspace,
@@ -65,7 +119,12 @@ pub fn begin(subcommand: &str) {
             .create(&dir)
             .ok()?;
         let mut file = tempfile::NamedTempFile::new_in(&dir).ok()?;
-        writeln!(file, "{token}\nCargo {subcommand}").ok()?;
+        writeln!(
+            file,
+            "{token}\nCargo {subcommand}\nWorkspace {}",
+            serde_json::to_string(&root.to_string_lossy()).ok()?
+        )
+        .ok()?;
         file.persist(dir.join(workspace)).ok()?;
         open(token)
     });
@@ -101,7 +160,7 @@ pub fn event(name: &str, message: &str) {
 
 pub fn last(cache: &Path) -> Option<String> {
     let mut bytes = Vec::new();
-    File::open(cache.join("why").join(workspace().ok()?))
+    File::open(cache.join("why").join(key(&workspace().ok()?)))
         .ok()?
         .take(MAX + 2049)
         .read_to_end(&mut bytes)

@@ -12,6 +12,7 @@ use crate::manifest::{Encoding, Manifest};
 use crate::observe::Stamp;
 use crate::roots::Roots;
 use crate::scan::{self, Digest};
+use crate::storage;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
@@ -322,6 +323,11 @@ pub struct Stats {
     pub hot_bytes: u64,
     pub stored_bytes: u64,
     pub artifact_bytes: u64,
+    pub object_stored_bytes: u64,
+    pub filesystem_available_bytes: Option<u64>,
+    pub disk_sample: Option<storage::DiskSample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_storage: Option<storage::Recent>,
     pub database_bytes: u64,
     pub entries: u64,
     pub objects: u64,
@@ -1251,6 +1257,13 @@ impl Store {
         )? {
             conn.execute_batch("CREATE TABLE IF NOT EXISTS reasons(bucket INTEGER PRIMARY KEY, recipe BLOB NOT NULL, at INTEGER NOT NULL, reason TEXT NOT NULL)")?;
         }
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='storage_minutes')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch(storage::SCHEMA)?;
+        }
         // Btrfs checksums every block it returns. Elsewhere a damaged
         // object would go unnoticed unless its bytes are read back.
         const BTRFS: i64 = 0x9123_683e;
@@ -1532,6 +1545,7 @@ impl Store {
             return Ok(false);
         }
         let dir = self.dir.clone();
+        let checkout = crate::why::admission_checkout(&dir);
         let time = now();
         let tx = self
             .conn
@@ -1549,7 +1563,9 @@ impl Store {
             return Ok(true);
         }
         let entry_id = tx.last_insert_rowid();
-        let mut charge = ENTRY_OVERHEAD + (manifest_bytes.len() + detail.len()) as u64;
+        let metadata = ENTRY_OVERHEAD + (manifest_bytes.len() + detail.len()) as u64;
+        let mut charge = metadata;
+        let mut inserted = HashMap::new();
         for (digest, tmp, size, stored, packed) in fetched.drain(..) {
             let known: bool = tx
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE digest=?1)")?
@@ -1571,6 +1587,7 @@ impl Store {
                     params![digest, size, stored, packed],
                 )?;
                 charge += stored;
+                inserted.insert(digest, stored);
             } else {
                 let _ = fs::remove_file(&tmp);
             }
@@ -1584,6 +1601,15 @@ impl Store {
                 .execute(params![entry_id, output.digest])?;
         }
         add(&tx, "bytes", charge as i64)?;
+        storage::note(
+            &tx,
+            time,
+            checkout,
+            "remote fetch",
+            metadata,
+            record,
+            inserted,
+        )?;
         evict(&tx, &dir, limit, limit - limit / 10)?;
         tx.commit()?;
         Ok(true)
@@ -3376,6 +3402,7 @@ impl Store {
     /// or `None` if the entry does not fit in half the cache budget.
     pub fn commit(
         &mut self,
+        producer: &str,
         recipe: &Digest,
         record: &Manifest,
         detail: &[u8],
@@ -3396,6 +3423,7 @@ impl Store {
             return Ok(None);
         }
         let dir = self.dir.clone();
+        let checkout = crate::why::admission_checkout(&dir);
         let time = now();
         let tx = self
             .conn
@@ -3426,7 +3454,9 @@ impl Store {
             return Ok(Some(key));
         }
         let entry = tx.last_insert_rowid();
-        let mut charge = ENTRY_OVERHEAD + (manifest.len() + detail.len()) as u64;
+        let metadata = ENTRY_OVERHEAD + (manifest.len() + detail.len()) as u64;
+        let mut charge = metadata;
+        let mut inserted = HashMap::new();
         let mut verified_objs: HashSet<Digest> = HashSet::with_capacity(staged.len());
         for output in staged.iter_mut() {
             let known: bool = verified_objs.contains(&output.digest)
@@ -3456,6 +3486,7 @@ impl Store {
                     params![output.digest, output.size, output.stored, output.packed],
                 )?;
                 charge += output.stored;
+                inserted.insert(output.digest, output.stored);
             }
             verified_objs.insert(output.digest);
         }
@@ -3477,6 +3508,7 @@ impl Store {
                 .execute(params![entry, output.digest])?;
         }
         add(&tx, "bytes", charge as i64)?;
+        storage::note(&tx, time, checkout, producer, metadata, record, inserted)?;
         // Keep a bounded history for each command line.
         let surplus: Vec<i64> = tx
             .prepare_cached(
@@ -3578,7 +3610,19 @@ impl Store {
         Ok((before - after, remove_earlier_formats(&dir)))
     }
 
-    pub fn stats(&self) -> Result<Stats> {
+    pub fn measure_disk(&self, helper: &[std::ffi::OsString]) -> Result<()> {
+        #[allow(clippy::unnecessary_cast)]
+        let btrfs = filesystem(&self.dir).is_some_and(|info| info.f_type as i64 == 0x9123_683e);
+        let sample = storage::sample(&self.dir, btrfs, helper)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings(name,value) VALUES('disk_sample',?1)",
+            [serde_json::to_string(&sample)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn stats(&self, recent: bool) -> Result<Stats> {
+        let tx = self.conn.unchecked_transaction()?;
         let mut counters = BTreeMap::new();
         let mut stmt = self.conn.prepare("SELECT name,value FROM counters")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
@@ -3597,24 +3641,45 @@ impl Store {
             .filter_map(|n| fs::metadata(self.dir.join(n)).ok())
             .map(|m| m.len())
             .sum();
-        Ok(Stats {
+        let disk_sample: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE name='disk_sample'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let (object_stored_bytes, artifact_bytes, hot_bytes, objects) = self.conn.query_row(
+            "SELECT coalesce(sum(stored),0),coalesce(sum(size),0),coalesce(sum(CASE WHEN packed=0 THEN stored ELSE 0 END),0),count(*) FROM objects",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let stats = Stats {
             permits: crate::jobs::stats(&self.dir),
             directory: self.dir.clone(),
             limit_bytes: self.budget()?,
             memory_bytes: self.memory_budget()?,
-            hot_bytes: one("SELECT sum(stored) FROM objects WHERE packed=0")?,
+            hot_bytes,
+            object_stored_bytes,
+            disk_sample: disk_sample.and_then(|s| serde_json::from_str(&s).ok()),
+            recent_storage: recent
+                .then(|| storage::recent(&self.conn, now()))
+                .transpose()?,
+            #[allow(clippy::unnecessary_cast)]
+            filesystem_available_bytes: filesystem(&self.dir)
+                .map(|s| (s.f_bavail as u64).saturating_mul(s.f_bsize as u64)),
             stored_bytes: counters.remove("bytes").unwrap_or(0),
-            artifact_bytes: one("SELECT sum(size) FROM objects")?,
+            artifact_bytes,
             database_bytes,
             entries: one("SELECT count(*) FROM entries")?,
-            objects: one("SELECT count(*) FROM objects")?,
+            objects,
             remembered_files: one("SELECT count(*) FROM stamps")?,
             counters,
             unrecorded: self.noted("unrecorded"),
             only_there: self.noted("only_there"),
             clones: self.clone && clones(&self.dir.join("objects")),
             remote: self.remote.as_ref().map(|r| r.url.clone()),
-        })
+        };
+        tx.commit()?;
+        Ok(stats)
     }
 
     /// What was last noted under `name`, and how many seconds ago.
@@ -3836,6 +3901,7 @@ fn evict(tx: &Transaction<'_>, dir: &Path, limit: u64, target: u64) -> Result<()
     if used <= limit {
         return Ok(());
     }
+    let before = used;
     let mut evicted = 0i64;
     let cutoff = now() - 60_000_000;
     while used > target {
@@ -3864,6 +3930,7 @@ fn evict(tx: &Transaction<'_>, dir: &Path, limit: u64, target: u64) -> Result<()
     }
     if evicted > 0 {
         add(tx, "evicted", evicted)?;
+        add(tx, "evicted_bytes", (before - used) as i64)?;
     }
     Ok(())
 }
@@ -4038,7 +4105,7 @@ mod tests {
         let recipe = [7u8; 32];
         assert!(
             store
-                .commit(&recipe, &manifest, &detail, 1, &mut staged)
+                .commit("compiler", &recipe, &manifest, &detail, 1, &mut staged)
                 .unwrap()
                 .is_some()
         );
@@ -4082,7 +4149,7 @@ mod tests {
         let recipe = [9u8; 32];
         assert!(
             store
-                .commit(&recipe, &manifest, &detail, 1, &mut staged)
+                .commit("compiler", &recipe, &manifest, &detail, 1, &mut staged)
                 .unwrap()
                 .is_some()
         );
@@ -4148,7 +4215,7 @@ mod tests {
         let recipe = [11u8; 32];
         assert!(
             store
-                .commit(&recipe, &manifest, &detail, 1, &mut staged)
+                .commit("compiler", &recipe, &manifest, &detail, 1, &mut staged)
                 .unwrap()
                 .is_some()
         );

@@ -6600,6 +6600,26 @@ fn remote_cache_shares_whole_builds_over_file_and_http_and_rejects_corruption() 
     assert_eq!(p2.count("remote_push"), 0, "{}", p2.stats());
     assert_eq!(p2.count("miss"), 0, "{}", p2.stats());
 
+    let remote_space: Value =
+        serde_json::from_slice(&p2.run(&["stats", "--storage", "--json"]).stdout).unwrap();
+    let writes = remote_space["recent_storage"]["admissions"]
+        .as_array()
+        .unwrap();
+    assert!(
+        writes
+            .iter()
+            .all(|row| row["producer"] == "remote fetch"
+                && row["checkout"] == p2.root.to_str().unwrap()),
+        "{writes:?}"
+    );
+    assert_eq!(
+        writes
+            .iter()
+            .map(|r| r["bytes"].as_u64().unwrap())
+            .sum::<u64>(),
+        remote_space["stored_bytes"].as_u64().unwrap()
+    );
+
     // `jato remote --unset` clears the stored URL.
     let unset_out = success(p1.command().args(["remote", "--unset"]));
     assert_eq!(String::from_utf8_lossy(&unset_out.stdout).trim(), "none");
@@ -8996,4 +9016,90 @@ fn a_passing_test_replays_after_removing_jatos_own_compiler_directory_from_path(
     run("0");
     assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
     assert_eq!(p.count("test_stored"), stored);
+}
+
+#[test]
+fn storage_admissions_charge_new_content_once_and_survive_eviction() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let breakdown = || -> Value {
+        serde_json::from_slice(&p.run(&["stats", "--storage", "--json"]).stdout).unwrap()
+    };
+    p.run(&["build"]);
+    let before = breakdown();
+    let rows = before["recent_storage"]["admissions"].as_array().unwrap();
+    let sum = |objects_only: bool| {
+        rows.iter()
+            .filter(|r| !objects_only || r["artifact"] != "record")
+            .map(|r| r["bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(before["stored_bytes"], sum(false), "{before}");
+    assert_eq!(before["object_stored_bytes"], sum(true), "{before}");
+    assert!(
+        rows.iter()
+            .all(|r| r["checkout"] == p.root.to_str().unwrap()),
+        "{rows:?}"
+    );
+    for producer in ["whole build", "Rust compiler"] {
+        assert!(
+            rows.iter()
+                .any(|r| r["producer"] == producer && r["artifact"] == "record"),
+            "{rows:?}"
+        );
+    }
+    p.clean();
+    p.run(&["build"]);
+    let hit = breakdown();
+    assert_eq!(hit["counters"]["build_hit"], 1, "{hit}");
+    assert_eq!(
+        hit["recent_storage"]["admissions"],
+        before["recent_storage"]["admissions"]
+    );
+    p.run(&["gc", "0"]);
+    let after = breakdown();
+    assert_eq!(after["stored_bytes"], 0);
+    assert_eq!(after["counters"]["evicted_bytes"], before["stored_bytes"]);
+    assert_eq!(
+        after["recent_storage"]["admissions"],
+        before["recent_storage"]["admissions"]
+    );
+    assert!(after["filesystem_available_bytes"].is_u64());
+    assert!(after["disk_sample"].is_null());
+    let copy = p.temp.path().join("another");
+    populate(&copy);
+    write(
+        copy.join("tests/current.rs"),
+        "#[test] fn current() { assert!(leaf::value().starts_with(\"one\")); }",
+    );
+    success(p.command_in(&copy).args(["test", "--test", "current"]));
+    let second = breakdown();
+    let added: Vec<_> = second["recent_storage"]["admissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["checkout"] == copy.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        added
+            .iter()
+            .map(|r| r["bytes"].as_u64().unwrap())
+            .sum::<u64>(),
+        second["stored_bytes"].as_u64().unwrap(),
+        "{second}"
+    );
+    assert!(
+        added
+            .iter()
+            .any(|r| r["producer"] == "Rust test harness" && r["artifact"] == "executable"),
+        "{second}"
+    );
+    assert!(
+        added
+            .iter()
+            .any(|r| r["producer"] == "test run" && r["artifact"] == "record"),
+        "{second}"
+    );
 }

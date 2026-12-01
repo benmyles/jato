@@ -26,6 +26,8 @@ pub struct Facts {
     /// Whether `--emit` includes `link` (code generation / archive / binary)
     /// rather than metadata-only `cargo check` / `clippy`.
     pub emits_link: bool,
+    /// rustc was asked to compile a test harness. Used for storage reporting.
+    pub test_harness: bool,
     /// Arguments left out of the command's identity, and the one whose
     /// colour setting is.
     pub skipped: Vec<usize>,
@@ -106,6 +108,7 @@ impl Facts {
                     facts.reads_stdin = true;
                 } else if arg == "--test" {
                     facts.links = true;
+                    facts.test_harness = true;
                 } else if !arg.starts_with('-') && arg.ends_with(".rs") && facts.source.is_none() {
                     facts.source = Some(cwd.join(arg));
                     facts.source_at = Some(at);
