@@ -47,6 +47,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+#[path = "ra_view.rs"]
+mod view;
+
 #[path = "ra_cli.rs"]
 mod cli;
 
@@ -55,7 +58,7 @@ pub use cli::{cli_def, cli_diag, cli_hover, cli_refs, cli_symbols};
 pub const HELP: &str = "\
 Usage
   jato rust-analyzer [LSP_FLAGS...]           Run as an LSP proxy sharing backends
-  jato rust-analyzer status [--json]          Show daemon, shared backends, and RSS
+  jato rust-analyzer status [--json]          Show shared backends and RSS (--json lists clients and held files)
   jato rust-analyzer stop                     Stop the shared daemon and all backends
   jato rust-analyzer shim install [--dir DIR] Install a transparent rust-analyzer shim
   jato rust-analyzer shim uninstall [--dir DIR]
@@ -695,7 +698,28 @@ struct DaemonStatus {
     seeded_files_total: u64,
     #[serde(default)]
     cli_queries: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clients: Option<Vec<ClientStatus>>,
     backends: Vec<BackendStatus>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ClientStatus {
+    id: ClientId,
+    pid: u32,
+    kind: String,
+    cwd: PathBuf,
+    active: bool,
+    backend_id: Option<BackendId>,
+    workspace_root: Option<PathBuf>,
+    documents: Vec<DocumentStatus>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DocumentStatus {
+    uri: String,
+    path: Option<PathBuf>,
+    dirty: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2046,8 +2070,10 @@ impl Drop for ManagedChild {
 
 #[derive(Clone, Debug)]
 struct ClientDoc {
+    disk_stamp: Option<crate::observe::Stamp>,
     language_id: String,
-    text: String,
+    text: Arc<String>,
+    dirty: bool,
 }
 
 struct ClientOutQueue {
@@ -2152,6 +2178,7 @@ impl Drop for ClientWriter {
 
 struct ClientState {
     id: ClientId,
+    pid: u32,
     cwd: PathBuf,
     overrides: ClientEnvOverrides,
     is_cli: bool,
@@ -2198,7 +2225,7 @@ impl ClientState {
 struct BackendDoc {
     holders: HashSet<ClientId>,
     version: i64,
-    text: String,
+    text: Arc<String>,
     digest: [u8; 32],
 }
 
@@ -2230,6 +2257,8 @@ struct SyntaxCacheKey {
 }
 
 struct RequestWaiter {
+    buffers: view::Buffers,
+    char_col: Option<u32>,
     client_id: ClientId,
     client_req_id: Value,
     cancelled: bool,
@@ -2420,6 +2449,7 @@ fn is_coalesceable_read_method(method: &str) -> bool {
 
 enum DaemonEvent {
     NewLspClient {
+        pid: u32,
         cwd: PathBuf,
         overrides: ClientEnvOverrides,
         cli: bool,
@@ -2538,11 +2568,12 @@ impl Daemon {
     fn handle(&mut self, ev: DaemonEvent) {
         match ev {
             DaemonEvent::NewLspClient {
+                pid,
                 cwd,
                 overrides,
                 cli,
                 stream,
-            } => self.on_new_client(cwd, overrides, cli, stream),
+            } => self.on_new_client(pid, cwd, overrides, cli, stream),
             DaemonEvent::StatusRequest(stream) => self.on_status(stream),
             DaemonEvent::StopRequest(stream) => {
                 self.stop_reply = Some(stream);
@@ -2605,13 +2636,14 @@ impl Daemon {
 
     fn on_new_client(
         &mut self,
+        pid: u32,
         cwd: PathBuf,
         overrides: ClientEnvOverrides,
         cli: bool,
         mut stream: UnixStream,
     ) {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        if wire::send(&mut stream, br#"{"ok":true}"#).is_err() {
+        if wire::send(&mut stream, br#"{"ok":true,"document_views":1}"#).is_err() {
             return;
         }
         let _ = stream.set_write_timeout(None);
@@ -2639,6 +2671,7 @@ impl Daemon {
             id,
             ClientState {
                 id,
+                pid,
                 cwd,
                 overrides,
                 is_cli: cli,
@@ -2692,6 +2725,33 @@ impl Daemon {
             });
         }
         backends.sort_by_key(|b| b.id);
+        let mut clients: Vec<_> = self
+            .clients
+            .values()
+            .map(|c| {
+                let mut documents: Vec<_> = c
+                    .open_docs
+                    .iter()
+                    .map(|(uri, d)| DocumentStatus {
+                        uri: uri.clone(),
+                        path: uri_to_path(uri),
+                        dirty: d.dirty,
+                    })
+                    .collect();
+                documents.sort_by(|a, b| a.uri.cmp(&b.uri));
+                ClientStatus {
+                    id: c.id,
+                    pid: c.pid,
+                    kind: if c.is_cli { "cli" } else { "editor" }.into(),
+                    cwd: c.cwd.clone(),
+                    active: c.active,
+                    backend_id: c.backend_id,
+                    workspace_root: c.workspace_root.clone(),
+                    documents,
+                }
+            })
+            .collect();
+        clients.sort_by_key(|c| c.id);
         let status = DaemonStatus {
             pid: std::process::id(),
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -2699,6 +2759,7 @@ impl Daemon {
             max_backends: self.cfg.max_backends,
             idle_secs: self.cfg.idle_timeout.as_secs(),
             total_rss_bytes: total_rss,
+            clients: Some(clients),
             clients_connected: self.clients.len(),
             clients_active: active_clients,
             clients_dormant: self.clients.len().saturating_sub(active_clients),
@@ -2739,12 +2800,12 @@ impl Daemon {
                 return;
             }
             Some("shutdown") => {
-                if let Some(req_id) = msg.get("id").cloned()
+                self.detach_client_from_backend(cid, false);
+                if let Some(req_id) = msg.get("id")
                     && let Some(c) = self.clients.get(&cid)
                 {
-                    c.send(&json!({ "jsonrpc": "2.0", "id": req_id, "result": null }));
+                    c.send(&json!({"jsonrpc":"2.0","id":req_id,"result":null}));
                 }
-                self.detach_client_from_backend(cid);
                 return;
             }
             Some("exit") => {
@@ -3051,11 +3112,16 @@ impl Daemon {
                         .and_then(Value::as_str)
                         .unwrap_or("rust")
                         .to_owned();
+                    let disk_stamp = (!c.is_cli)
+                        .then(|| view::matching_stamp(uri, text))
+                        .flatten();
                     c.open_docs.insert(
                         uri.to_owned(),
                         ClientDoc {
+                            disk_stamp,
                             language_id,
-                            text: text.to_owned(),
+                            dirty: !c.is_cli && disk_stamp.is_none(),
+                            text: Arc::new(text.to_owned()),
                         },
                     );
                 }
@@ -3068,7 +3134,22 @@ impl Daemon {
                         .and_then(Value::as_array),
                 ) && let Some(doc) = c.open_docs.get_mut(uri)
                 {
-                    apply_content_changes(&mut doc.text, changes);
+                    apply_content_changes(Arc::make_mut(&mut doc.text), changes);
+                    doc.disk_stamp = view::matching_stamp(uri, &doc.text);
+                    doc.dirty = !c.is_cli && doc.disk_stamp.is_none();
+                }
+            }
+            Some("textDocument/didSave") => {
+                if let Some(doc) = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .and_then(|u| c.open_docs.get_mut(u))
+                {
+                    if let Some(text) = msg.pointer("/params/text").and_then(Value::as_str) {
+                        doc.text = Arc::new(text.to_owned());
+                    }
+                    doc.disk_stamp = None;
+                    doc.dirty = false;
                 }
             }
             Some("textDocument/didClose") => {
@@ -3519,50 +3600,46 @@ impl Daemon {
     }
 
     fn replay_client_docs(&mut self, bid: BackendId, cid: ClientId) {
-        let docs: Vec<(String, ClientDoc)> = self
-            .clients
-            .get(&cid)
-            .map(|c| {
-                c.open_docs
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (uri, doc) in docs {
-            self.sync_doc_open_to_backend(bid, cid, &uri, &doc.language_id, &doc.text);
+        let uris: Vec<_> = self.clients[&cid].open_docs.keys().cloned().collect();
+        for uri in uris {
+            self.sync_doc_open_to_backend(bid, cid, &uri);
         }
     }
 
-    fn sync_doc_open_to_backend(
-        &mut self,
-        bid: BackendId,
-        cid: ClientId,
-        uri: &str,
-        language_id: &str,
-        text: &str,
-    ) {
-        let caller_is_cli = self.clients.get(&cid).is_some_and(|c| c.is_cli);
-        let has_editor_holder = self
-            .backends
-            .get(&bid)
-            .and_then(|b| b.open_docs.get(uri))
-            .is_some_and(|existing| {
-                existing
-                    .holders
-                    .iter()
-                    .any(|&h| h != cid && self.clients.get(&h).is_some_and(|c| !c.is_cli))
-            });
+    fn dirty_editor(&self, bid: BackendId, uri: &str) -> Option<&ClientDoc> {
+        let b = self.backends.get(&bid)?;
+        let current = b.open_docs.get(uri);
+        self.clients
+            .values()
+            .filter(|c| !c.is_cli && c.backend_key.as_ref() == Some(&b.key))
+            .filter_map(|c| Some((c, c.open_docs.get(uri)?)))
+            .filter(|(_, doc)| doc.dirty)
+            .min_by_key(|(c, d)| (!c.active, !current.is_some_and(|v| v.text == d.text), c.id))
+            .map(|(_, doc)| doc)
+    }
+
+    fn sync_doc_open_to_backend(&mut self, bid: BackendId, cid: ClientId, uri: &str) {
+        let Some(c) = self.clients.get(&cid) else {
+            return;
+        };
+        let Some(own) = c.open_docs.get(uri) else {
+            return;
+        };
+        let chosen = if c.is_cli {
+            self.dirty_editor(bid, uri).unwrap_or(own)
+        } else {
+            own
+        };
+        let text = Arc::clone(&chosen.text);
+        let language_id = chosen.language_id.clone();
         let Some(b) = self.backends.get_mut(&bid) else {
             return;
         };
         if let Some(existing) = b.open_docs.get_mut(uri) {
             existing.holders.insert(cid);
-            // Never let a transient CLI query overwrite an active editor's
-            // unsaved buffer in the shared backend.
-            if existing.text != text && !(caller_is_cli && has_editor_holder) {
+            if existing.text != text {
                 existing.version += 1;
-                existing.text = text.to_owned();
+                existing.text = Arc::clone(&text);
                 existing.digest = *blake3::hash(text.as_bytes()).as_bytes();
                 b.generation += 1;
                 let change = json!({
@@ -3570,7 +3647,7 @@ impl Daemon {
                     "method": "textDocument/didChange",
                     "params": {
                         "textDocument": { "uri": uri, "version": existing.version },
-                        "contentChanges": [{ "text": text }]
+                        "contentChanges": [{ "text": text.as_str() }]
                     }
                 });
                 if b.ready {
@@ -3589,7 +3666,7 @@ impl Daemon {
             BackendDoc {
                 holders,
                 version: 1,
-                text: text.to_owned(),
+                text: Arc::clone(&text),
                 digest: *blake3::hash(text.as_bytes()).as_bytes(),
             },
         );
@@ -3601,7 +3678,7 @@ impl Daemon {
                     "uri": uri,
                     "languageId": language_id,
                     "version": 1,
-                    "text": text
+                    "text": text.as_str()
                 }
             }
         });
@@ -3622,20 +3699,11 @@ impl Daemon {
         // Document lifecycle messages use backend-side refcounting & monotonic versions.
         match method.as_deref() {
             Some("textDocument/didOpen") => {
-                if let (Some(uri), Some(text)) = (
-                    msg.pointer("/params/textDocument/uri")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    msg.pointer("/params/textDocument/text")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                ) {
-                    let lang = msg
-                        .pointer("/params/textDocument/languageId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("rust")
-                        .to_owned();
-                    self.sync_doc_open_to_backend(bid, cid, &uri, &lang, &text);
+                if let Some(uri) = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                {
+                    self.sync_doc_open_to_backend(bid, cid, uri);
                 }
                 return;
             }
@@ -3664,7 +3732,7 @@ impl Daemon {
                         .pointer("/params/contentChanges")
                         .and_then(Value::as_array)
                     {
-                        apply_content_changes(&mut doc.text, changes);
+                        apply_content_changes(Arc::make_mut(&mut doc.text), changes);
                     }
                     doc.digest = *blake3::hash(doc.text.as_bytes()).as_bytes();
                     let forward = if shared {
@@ -3673,7 +3741,7 @@ impl Daemon {
                             "method": "textDocument/didChange",
                             "params": {
                                 "textDocument": { "uri": uri, "version": doc.version },
-                                "contentChanges": [{ "text": doc.text }]
+                                "contentChanges": [{ "text": doc.text.as_str() }]
                             }
                         })
                     } else {
@@ -3737,11 +3805,18 @@ impl Daemon {
                 }
                 return;
             }
-            Some(
-                "textDocument/didSave"
-                | "workspace/didChangeWatchedFiles"
-                | "workspace/didChangeConfiguration",
-            ) => {
+            Some("textDocument/didSave") => {
+                if let Some(uri) = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                {
+                    self.sync_doc_open_to_backend(bid, cid, uri);
+                }
+                if let Some(b) = self.backends.get_mut(&bid) {
+                    b.generation += 1;
+                }
+            }
+            Some("workspace/didChangeWatchedFiles" | "workspace/didChangeConfiguration") => {
                 if let Some(b) = self.backends.get_mut(&bid) {
                     b.generation += 1;
                 }
@@ -3804,7 +3879,84 @@ impl Daemon {
         self.send_request_or_notif(bid, cid, msg);
     }
 
-    fn send_request_or_notif(&mut self, bid: BackendId, cid: ClientId, mut msg: Value) {
+    /// A CLI invocation temporarily holds disk snapshots for editor-open
+    /// files in its workspace. Keep dirty editor text even across hibernation.
+    /// The editor's own copy is restored when the CLI releases its lease.
+    fn cli_buffers(&mut self, bid: BackendId, cid: ClientId) -> view::Buffers {
+        let cli = &self.clients[&cid];
+        let key = cli.backend_key.as_ref();
+        let mut siblings = BTreeMap::new();
+        for editor in self
+            .clients
+            .values()
+            .filter(|c| !c.is_cli && c.backend_key.as_ref() == key)
+        {
+            for (uri, doc) in &editor.open_docs {
+                if (editor.active || doc.dirty)
+                    && cli.matches_uri(uri)
+                    && !cli.open_docs.contains_key(uri)
+                {
+                    siblings.entry(uri.clone()).or_insert_with(|| doc.clone());
+                }
+            }
+        }
+        for (uri, editor) in siblings {
+            let dirty = self.dirty_editor(bid, &uri);
+            if dirty.is_none()
+                && editor.disk_stamp.is_some()
+                && self.backends[&bid]
+                    .open_docs
+                    .get(&uri)
+                    .is_some_and(|d| d.text == editor.text)
+                && uri_to_path(&uri)
+                    .and_then(|p| fs::metadata(p).ok())
+                    .map(|m| crate::observe::Stamp::of(&m))
+                    == editor.disk_stamp
+            {
+                continue;
+            }
+            let disk = view::disk_text(&uri);
+            if dirty.is_none()
+                && self.backends[&bid]
+                    .open_docs
+                    .get(&uri)
+                    .is_none_or(|d| Some(d.text.as_str()) == disk.as_deref())
+            {
+                continue;
+            }
+            // An unsaved new file may exist only in its editor.
+            if disk.is_none() && dirty.is_none() {
+                continue;
+            }
+            self.clients.get_mut(&cid).unwrap().open_docs.insert(
+                uri,
+                ClientDoc {
+                    language_id: editor.language_id,
+                    disk_stamp: None,
+                    text: Arc::new(disk.unwrap_or_default()),
+                    dirty: false,
+                },
+            );
+        }
+        let mut selected = view::Buffers::new();
+        let docs: Vec<_> = self.clients[&cid].open_docs.keys().cloned().collect();
+        for uri in docs {
+            self.sync_doc_open_to_backend(bid, cid, &uri);
+            let own = &self.clients[&cid].open_docs[&uri];
+            if let Some(d) = self.backends[&bid].open_docs.get(&uri)
+                && d.text != own.text
+            {
+                selected.insert(uri, Arc::clone(&d.text));
+            }
+        }
+        selected
+    }
+
+    fn send_request_or_notif(&mut self, bid: BackendId, cid: ClientId, msg: Value) {
+        self.send_request(bid, cid, msg, MAX_CONTENT_MODIFIED_RETRIES);
+    }
+
+    fn send_request(&mut self, bid: BackendId, cid: ClientId, mut msg: Value, retries_left: u8) {
         let Some(client_req_id) = msg.get("id").cloned() else {
             if let Some(b) = self.backends.get(&bid) {
                 b.send(&msg);
@@ -3821,6 +3973,46 @@ impl Daemon {
             .get(&cid)
             .and_then(|c| c.workspace_root.clone());
 
+        let is_cli = self.clients[&cid].is_cli;
+        if !is_cli
+            && let Some(uri) = msg
+                .pointer("/params/textDocument/uri")
+                .and_then(Value::as_str)
+            && self.backends[&bid].open_docs.get(uri).is_some_and(|d| {
+                d.holders
+                    .iter()
+                    .any(|h| self.clients.get(h).is_some_and(|c| c.is_cli))
+            })
+        {
+            self.sync_doc_open_to_backend(bid, cid, uri);
+        }
+
+        let buffers = if is_cli && is_coalesceable_read_method(&method) {
+            self.cli_buffers(bid, cid)
+        } else {
+            view::Buffers::new()
+        };
+        // CLI columns count Unicode characters. Translate using the exact
+        // text selected for this dispatch, including on ContentModified retries.
+        let char_col = msg
+            .as_object_mut()
+            .and_then(|m| m.remove("jatoCharacterColumn"))
+            .and_then(|n| n.as_u64())
+            .and_then(|n| u32::try_from(n).ok());
+        let uri = msg
+            .pointer("/params/textDocument/uri")
+            .and_then(Value::as_str);
+        if is_cli
+            && let Some(col) = char_col
+            && let Some(doc) = uri.and_then(|u| self.backends[&bid].open_docs.get(u))
+            && let Some(line) = msg
+                .pointer("/params/position/line")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+        {
+            let (_, utf16) = cli::char_pos_to_lsp(&doc.text, line.saturating_add(1), col);
+            msg["params"]["position"]["character"] = json!(utf16);
+        }
         // Fast path 1: 100%-sound single-file syntax cache (keyed by content
         // digest for open buffers or mtime/ctime/len/ino for on-disk files).
         let syntax_key = self
@@ -3841,11 +4033,14 @@ impl Daemon {
             }
             if let Some(c) = self.clients.get_mut(&cid) {
                 c.last_activity = now;
-                c.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": client_req_id,
-                    "result": cached
-                }));
+                let mut reply = json!({"jsonrpc":"2.0","id":client_req_id,"result":cached});
+                view::annotate(
+                    &mut reply,
+                    msg.pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str),
+                    &buffers,
+                );
+                c.send(&reply);
             }
             return;
         }
@@ -3881,6 +4076,8 @@ impl Daemon {
                 });
             if let Some(existing) = attached {
                 existing.waiters.push(RequestWaiter {
+                    buffers,
+                    char_col,
                     client_id: cid,
                     client_req_id,
                     cancelled: false,
@@ -3903,11 +4100,13 @@ impl Daemon {
             InFlightRequest {
                 method,
                 original_msg,
-                retries_left: MAX_CONTENT_MODIFIED_RETRIES,
+                retries_left,
                 generation,
                 coalesce_key,
                 syntax_key,
                 waiters: vec![RequestWaiter {
+                    buffers,
+                    char_col,
                     client_id: cid,
                     client_req_id,
                     cancelled: false,
@@ -3940,44 +4139,23 @@ impl Daemon {
                         }
                         return;
                     }
-                    // Prefer non-CLI editor holders deterministically when restoring.
-                    doc.holders
-                        .iter()
-                        .copied()
-                        .min_by_key(|h| (self.clients.get(h).is_some_and(|c| c.is_cli), *h))
+                    doc.holders.iter().copied().min_by_key(|h| {
+                        let c = &self.clients[h];
+                        let priority = if c.open_docs.get(uri).is_some_and(|d| d.dirty) {
+                            0
+                        } else if c.is_cli {
+                            1
+                        } else {
+                            2
+                        };
+                        (priority, *h)
+                    })
                 }
                 None => return,
             }
         };
-        // If another client still holds this document open with different buffer
-        // text, restore that remaining client's buffer to the backend.
-        if let Some(other_cid) = remaining_holder
-            && let Some(other_text) = self
-                .clients
-                .get(&other_cid)
-                .and_then(|c| c.open_docs.get(uri))
-                .map(|d| d.text.clone())
-            && let Some(b) = self.backends.get_mut(&bid)
-            && let Some(doc) = b.open_docs.get_mut(uri)
-            && doc.text != other_text
-        {
-            doc.version += 1;
-            doc.text = other_text.clone();
-            doc.digest = *blake3::hash(other_text.as_bytes()).as_bytes();
-            b.generation += 1;
-            let restore = json!({
-                "jsonrpc": "2.0",
-                "method": "textDocument/didChange",
-                "params": {
-                    "textDocument": { "uri": uri, "version": doc.version },
-                    "contentChanges": [{ "text": other_text }]
-                }
-            });
-            if b.ready {
-                b.send(&restore);
-            } else {
-                b.pending_raw.push_back(restore);
-            }
+        if let Some(other) = remaining_holder {
+            self.sync_doc_open_to_backend(bid, other, uri);
         }
     }
 
@@ -4021,12 +4199,15 @@ impl Daemon {
         }
     }
 
-    fn detach_client_from_backend(&mut self, cid: ClientId) {
+    fn detach_client_from_backend(&mut self, cid: ClientId, keep_docs: bool) {
         let (bid, uris): (Option<BackendId>, Vec<String>) = match self.clients.get_mut(&cid) {
             Some(c) => {
                 c.active = false;
                 let bid = c.backend_id;
                 let uris = c.open_docs.keys().cloned().collect();
+                if !keep_docs {
+                    c.open_docs.clear();
+                }
                 (bid, uris)
             }
             None => return,
@@ -4050,14 +4231,14 @@ impl Daemon {
     }
 
     fn on_client_disconnected(&mut self, cid: ClientId) {
-        self.detach_client_from_backend(cid);
+        self.detach_client_from_backend(cid, false);
         self.clients.remove(&cid);
         if self.clients.is_empty() && self.backends.is_empty() {
             self.empty_since.get_or_insert_with(Instant::now);
         }
     }
 
-    fn on_backend_message(&mut self, bid: BackendId, msg: Value) {
+    fn on_backend_message(&mut self, bid: BackendId, mut msg: Value) {
         let has_id = msg.get("id").is_some();
         let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
 
@@ -4081,6 +4262,35 @@ impl Daemon {
                 .retain(|w| !w.cancelled && self.clients.contains_key(&w.client_id));
             if req.waiters.is_empty() {
                 return;
+            }
+            // A CLI reply must describe the same text used to translate its
+            // positions, including when an editor changed while RA answered.
+            if msg.get("result").is_some()
+                && let Some(b) = self.backends.get(&bid)
+                && b.generation != req.generation
+                && req
+                    .waiters
+                    .iter()
+                    .any(|w| self.clients.get(&w.client_id).is_some_and(|c| c.is_cli))
+            {
+                let changed_origin = req
+                    .coalesce_key
+                    .as_ref()
+                    .and_then(|k| k.target_fp.as_ref())
+                    .zip(
+                        req.original_msg
+                            .pointer("/params/textDocument/uri")
+                            .and_then(Value::as_str),
+                    )
+                    .is_some_and(|(fp, u)| b.file_fingerprint(u).as_ref() != Some(fp));
+                let changed_buffer = req.waiters.iter().any(|w| {
+                    w.buffers
+                        .iter()
+                        .any(|(u, text)| b.open_docs.get(u).is_none_or(|d| d.text != *text))
+                });
+                if changed_origin || changed_buffer || req.method == "workspace/symbol" {
+                    msg = json!({"jsonrpc":"2.0","id":backend_req_id,"error":{"code":-32801,"message":"document changed during the query"}});
+                }
             }
             // Retry transient `ContentModified` (-32801) or retriggerable LSP 3.17
             // `ServerCancelled` (-32802 with `data.retriggerRequest == true`).
@@ -4128,6 +4338,13 @@ impl Daemon {
                 if let Some(res) = reply.get_mut("result") {
                     filter_response_for_workspace(&req.method, res, &other_roots);
                 }
+                view::annotate(
+                    &mut reply,
+                    req.original_msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str),
+                    &w.buffers,
+                );
                 reply["id"] = w.client_req_id;
                 if let Some(c) = self.clients.get_mut(&w.client_id) {
                     c.last_activity = now;
@@ -4373,16 +4590,14 @@ impl Daemon {
         if req.waiters.is_empty() {
             return;
         }
-        let Some(b) = self.backends.get_mut(&bid) else {
-            return;
-        };
-        let backend_id = b.next_req_id;
-        b.next_req_id += 1;
-        req.generation = b.generation;
-        let mut msg = req.original_msg.clone();
-        msg["id"] = json!(backend_id);
-        b.in_flight.insert(backend_id, req);
-        b.send(&msg);
+        for waiter in req.waiters {
+            let mut msg = req.original_msg.clone();
+            msg["id"] = waiter.client_req_id;
+            if let Some(col) = waiter.char_col {
+                msg["jatoCharacterColumn"] = json!(col);
+            }
+            self.send_request(bid, waiter.client_id, msg, req.retries_left);
+        }
     }
 
     fn on_backend_exited(&mut self, bid: BackendId) {
@@ -4623,7 +4838,7 @@ impl Daemon {
                 .map(|c| c.id)
                 .collect();
             for cid in idle_clients {
-                self.detach_client_from_backend(cid);
+                self.detach_client_from_backend(cid, true);
             }
         }
 
@@ -4774,9 +4989,9 @@ fn run_daemon() -> Result<i32> {
     let accept_tx = tx.clone();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            if !wire::same_user(&stream) {
+            let Some(pid) = wire::same_user_pid(&stream) else {
                 continue;
-            }
+            };
             let ev_tx = accept_tx.clone();
             thread::spawn(move || {
                 let mut stream = stream;
@@ -4797,6 +5012,7 @@ fn run_daemon() -> Result<i32> {
                         cli,
                         ..
                     } => DaemonEvent::NewLspClient {
+                        pid,
                         cwd,
                         overrides,
                         cli,

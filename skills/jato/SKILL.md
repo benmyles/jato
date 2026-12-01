@@ -69,6 +69,7 @@ To stop dozens of agent sessions or worktrees from spawning separate 4–6 GiB `
 | Type signature & docs at position | `jato hover <FILE:LINE:COL> [--json]` | Prints resolved type signature and doc comments |
 | File outline or workspace symbol search | `jato symbols <FILE>` or `jato symbols --query <Q> [--json]` | File outline hits the daemon's <3 ms syntax cache |
 
+- An external rewrite takes effect in CLI queries when the open editor copy is clean. If the editor has unsaved changes, text output names the buffer and JSON includes its path in `editor_buffers`. Positions and previews follow that text. Affected `def`, `refs` and `symbols` JSON results use an object with `results` and `editor_buffers`, including for an empty result. Use `jato diag --check FILE` for compiler diagnostics on saved files. `jato rust-analyzer status --json` lists each client's PID, cwd, kind and documents with dirty flags.
 - Inspect live sharing, seeding, CLI queries, cache hits, coalescing, and RSS with `jato rust-analyzer status` (or `--json`), stop all shared backends cleanly with `jato rust-analyzer stop`, and tune or disable pieces with `JATO_RA_CACHE=0`, `JATO_RA_SEED=0`, `JATO_RA_CHECK_JATO=0`, `JATO_RA_MEMORY`, `JATO_RA_MAX_BACKENDS`, `JATO_RA_IDLE_SECS`, `JATO_RA_SHARE_WORKTREES=0`, `JATO_RA_LAZY=0`, `JATO_RUST_ANALYZER`, or `JATO_RA_PASSTHROUGH=1`.
 
 ## Choose an edit loop

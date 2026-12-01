@@ -15,7 +15,7 @@ use crate::wire;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -44,7 +44,7 @@ Options:
   --severity LEVEL            Minimum severity: error, warning (default), info, hint
   --manifest-path PATH        Locate workspace from PATH instead of current directory
   --timeout SECS              Max seconds to wait (1..=86400; default: 120)
-  --json                      Emit structured JSON output
+  --json                      Emit JSON, including editor_buffers when the query uses unsaved text
   -h, --help                  Show this help
 
 When no FILE is given and neither --workspace nor --check is passed, checks
@@ -61,7 +61,7 @@ Options:
   --type                      Go to type definition instead
   --impl                      Go to implementations instead
   --timeout SECS              Max seconds to wait (1..=86400; default: 120)
-  --json                      Emit structured JSON output
+  --json                      Emit JSON, including editor_buffers when the query uses unsaved text
   -h, --help                  Show this help
 ";
 
@@ -74,7 +74,7 @@ Options:
   --no-decl                   Exclude the declaration site itself
   --limit N                   Max results to print (0 = unlimited; default: 200 text, 0 --json)
   --timeout SECS              Max seconds to wait (1..=86400; default: 120)
-  --json                      Emit structured JSON output
+  --json                      Emit JSON, including editor_buffers when the query uses unsaved text
   -h, --help                  Show this help
 ";
 
@@ -85,7 +85,7 @@ Show type signature and documentation at a position (1-based line and column).
 
 Options:
   --timeout SECS              Max seconds to wait (1..=86400; default: 120)
-  --json                      Emit structured JSON output
+  --json                      Emit JSON, including editor_buffers when the query uses unsaved text
   -h, --help                  Show this help
 ";
 
@@ -101,7 +101,7 @@ Options:
   --manifest-path PATH        Locate workspace from PATH for workspace symbol search
   --limit N                   Max workspace symbols to print (0 = unlimited; default: 200 text, 0 --json)
   --timeout SECS              Max seconds to wait (1..=86400; default: 120)
-  --json                      Emit structured JSON output
+  --json                      Emit JSON, including editor_buffers when the query uses unsaved text
   -h, --help                  Show this help
 ";
 
@@ -139,7 +139,9 @@ struct CliLspSession {
     next_id: u64,
     deadline: Instant,
     timeout_secs: u64,
-    opened: HashMap<String, String>,
+    opened: HashSet<String>,
+    lines: LineCache,
+    editor_buffers: BTreeSet<PathBuf>,
     closed: bool,
 }
 
@@ -170,7 +172,15 @@ impl CliLspSession {
                         .max(Duration::from_millis(50));
                     let _ = s.set_read_timeout(Some(io_t));
                     let _ = s.set_write_timeout(Some(io_t));
-                    if wire::send(&mut s, &hs_bytes).is_ok() && wire::receive(&mut s).is_ok() {
+                    if wire::send(&mut s, &hs_bytes).is_ok()
+                        && let Ok(reply) = wire::receive(&mut s)
+                    {
+                        let ack: Value = serde_json::from_slice(&reply)?;
+                        if ack["document_views"].as_u64() != Some(1) {
+                            bail!(
+                                "the running jato rust-analyzer daemon predates editor-buffer reporting. Restart it with `jato rust-analyzer stop` and reconnect editors, or use `jato diag --check` for saved files"
+                            );
+                        }
                         stream = Some(s);
                         break;
                     }
@@ -194,7 +204,9 @@ impl CliLspSession {
             next_id: 1,
             deadline,
             timeout_secs,
-            opened: HashMap::new(),
+            opened: HashSet::new(),
+            lines: LineCache::new(),
+            editor_buffers: BTreeSet::new(),
             closed: false,
         };
 
@@ -254,31 +266,44 @@ impl CliLspSession {
         }))
     }
 
-    fn open_file(&mut self, path: &Path) -> Result<(String, String)> {
+    fn open_file(&mut self, path: &Path) -> Result<String> {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let uri = path_to_uri(&canon);
-        if let Some(text) = self.opened.get(&uri) {
-            return Ok((uri, text.clone()));
+        if self.opened.contains(&uri) {
+            return Ok(uri);
         }
         let text =
-            fs::read_to_string(&canon).with_context(|| format!("reading {}", canon.display()))?;
+            super::view::disk_text(&uri).with_context(|| format!("reading {}", canon.display()))?;
         self.notify(
             "textDocument/didOpen",
-            json!({
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": "rust",
-                    "version": 1,
-                    "text": text
-                }
-            }),
+            json!({"textDocument":{"uri":uri,"languageId":"rust","version":1,"text":text}}),
         )?;
-        self.opened.insert(uri.clone(), text.clone());
-        Ok((uri, text))
+        self.lines.remember(canon, &text);
+        self.opened.insert(uri.clone());
+        Ok(uri)
+    }
+
+    fn buffer_notes(&self, base: &Path, json_out: bool) -> Vec<String> {
+        let names: Vec<_> = self
+            .editor_buffers
+            .iter()
+            .map(|p| display_path(p, base))
+            .collect();
+        if !json_out {
+            for file in &names {
+                eprintln!(
+                    "note: {file} has unsaved editor changes. Query positions for this file refer to the editor buffer."
+                );
+            }
+        }
+        names
     }
 
     fn close_file(&mut self, uri: &str) {
-        if self.opened.remove(uri).is_some() {
+        if self.opened.remove(uri) {
+            if let Some(path) = uri_to_path(uri) {
+                self.lines.files.remove(&path);
+            }
             let _ = self.notify(
                 "textDocument/didClose",
                 json!({ "textDocument": { "uri": uri } }),
@@ -289,13 +314,14 @@ impl CliLspSession {
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        self.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        }))?;
-
+        let char_col = params
+            .pointer("/position/character")
+            .and_then(Value::as_u64);
+        let mut frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        if let Some(col) = char_col {
+            frame["jatoCharacterColumn"] = json!(col + 1);
+        }
+        self.send_raw(&frame)?;
         loop {
             let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
                 bail!(
@@ -335,6 +361,20 @@ impl CliLspSession {
                         .unwrap_or("unknown LSP error");
                     bail!("rust-analyzer `{method}` failed ({code}): {m}");
                 }
+                if method == "shutdown" {
+                    return Ok(Value::Null);
+                }
+                self.lines.editor_lines.clear();
+                if let Some(snapshots) = msg.get("jatoEditorBuffers") {
+                    let buffers: BTreeMap<String, BTreeMap<u32, String>> =
+                        serde_json::from_value(snapshots.clone())?;
+                    for (uri, lines) in buffers {
+                        if let Some(path) = uri_to_path(&uri) {
+                            self.editor_buffers.insert(path.clone());
+                            self.lines.editor_lines.insert(path, lines);
+                        }
+                    }
+                }
                 return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
             }
             // Answer any server-to-client request cleanly so nothing stalls.
@@ -355,21 +395,14 @@ impl CliLspSession {
             return;
         }
         self.closed = true;
-        let uris: Vec<String> = self.opened.drain().map(|(u, _)| u).collect();
+        let uris: Vec<String> = self.opened.drain().collect();
         for uri in uris {
             let _ = self.notify(
                 "textDocument/didClose",
                 json!({ "textDocument": { "uri": uri } }),
             );
         }
-        let id = self.next_id;
-        self.next_id += 1;
-        let _ = self.send_raw(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "shutdown",
-            "params": null
-        }));
+        let _ = self.request("shutdown", Value::Null);
         let _ = self.notify("exit", Value::Null);
     }
 }
@@ -455,7 +488,7 @@ fn parse_location_spec(spec: &str) -> Result<ParsedLocation> {
 }
 
 /// Convert a 1-based `(line, char_col)` in `text` to LSP 0-based `(line, utf16_col)`.
-fn char_pos_to_lsp(text: &str, line_1: u32, col_1: u32) -> (u32, u32) {
+pub(super) fn char_pos_to_lsp(text: &str, line_1: u32, col_1: u32) -> (u32, u32) {
     let target_line = line_1.saturating_sub(1);
     let target_char = col_1.saturating_sub(1) as usize;
     let Some(raw_line) = text.split('\n').nth(target_line as usize) else {
@@ -487,17 +520,31 @@ fn lsp_utf16_to_col_1(line_str: &str, utf16_col: u32) -> u32 {
 }
 
 struct LineCache {
+    editor_lines: HashMap<PathBuf, BTreeMap<u32, String>>,
     files: HashMap<PathBuf, Vec<String>>,
 }
 
 impl LineCache {
     fn new() -> Self {
         Self {
+            editor_lines: HashMap::new(),
             files: HashMap::new(),
         }
     }
 
+    fn remember(&mut self, path: PathBuf, text: &str) {
+        self.files.insert(
+            path,
+            text.split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
+                .collect(),
+        );
+    }
+
     fn line(&mut self, path: &Path, line_0: u32) -> Option<&str> {
+        if let Some(lines) = self.editor_lines.get(path) {
+            return lines.get(&line_0).map(String::as_str);
+        }
         if !self.files.contains_key(path) {
             let lines = fs::read_to_string(path)
                 .ok()
@@ -525,6 +572,19 @@ impl LineCache {
     fn preview(&mut self, path: &Path, line_0: u32) -> Option<String> {
         self.line(path, line_0).map(|l| l.trim().to_owned())
     }
+}
+
+/// Attach provenance even to empty searches, preserving ordinary JSON arrays.
+fn print_query_json(value: impl Serialize, buffers: &[String]) -> Result<()> {
+    let mut value = serde_json::to_value(value)?;
+    if !buffers.is_empty() {
+        if !value.is_object() {
+            value = json!({ "results": value });
+        }
+        value["editor_buffers"] = json!(buffers);
+    }
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
 }
 
 fn display_path(path: &Path, base: &Path) -> String {
@@ -1279,6 +1339,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     target_files.sort();
     target_files.dedup();
 
+    let mut buffers = Vec::new();
     let (diags, check_failed, other_files_failed) = if use_check {
         run_cargo_check_diags(
             &workspace_root,
@@ -1308,7 +1369,6 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         let mut collected = Vec::new();
         if !target_files.is_empty() {
             let mut sess = CliLspSession::connect(&workspace_root, deadline, timeout_secs)?;
-            let mut lines = LineCache::new();
 
             // Notify rust-analyzer synchronously of any sibling git-modified
             // `.rs` files outside `target_files` so inter-file diagnostics
@@ -1331,7 +1391,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 // are visible before pulling diagnostics on any single file.
                 let mut uris = Vec::with_capacity(target_files.len());
                 for file in &target_files {
-                    let (uri, _) = sess.open_file(file)?;
+                    let uri = sess.open_file(file)?;
                     uris.push((file, uri));
                 }
                 for (file, uri) in uris {
@@ -1345,14 +1405,14 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                             file,
                             &canon_cwd,
                             max_sev,
-                            &mut lines,
+                            &mut sess.lines,
                             &mut collected,
                         );
                     }
                 }
             } else {
                 for file in &target_files {
-                    let (uri, _) = sess.open_file(file)?;
+                    let uri = sess.open_file(file)?;
                     let res = sess.request(
                         "textDocument/diagnostic",
                         json!({ "textDocument": { "uri": uri } }),
@@ -1363,13 +1423,14 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                             file,
                             &canon_cwd,
                             max_sev,
-                            &mut lines,
+                            &mut sess.lines,
                             &mut collected,
                         );
                     }
                     sess.close_file(&uri);
                 }
             }
+            buffers = sess.buffer_notes(&canon_cwd, json_out);
             sess.close();
         }
         collected.sort();
@@ -1382,9 +1443,8 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
+        print_query_json(
+            json!({
                 "workspace": workspace_root,
                 "mode": if use_check { "check" } else { "rust-analyzer" },
                 "files_checked": if use_check && target_files.is_empty() { Value::Null } else { json!(target_files.len()) },
@@ -1393,8 +1453,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 "other_files_failed": other_files_failed,
                 "elapsed_ms": elapsed_ms,
                 "diagnostics": diags,
-            }))?
-        );
+            }),
+            &buffers,
+        )?;
     } else {
         for d in &diags {
             let loc = if d.file.is_empty() {
@@ -1477,21 +1538,20 @@ pub fn cli_def(args: &[OsString]) -> Result<i32> {
     let workspace_root = resolve_workspace_root(Some(&file_path))?;
 
     let mut sess = CliLspSession::connect(&workspace_root, deadline, timeout_secs)?;
-    let (uri, text) = sess.open_file(&file_path)?;
-    let (line_0, utf16_col) = char_pos_to_lsp(&text, loc.line, loc.col);
+    let uri = sess.open_file(&file_path)?;
     let res = sess.request(
         method,
         json!({
             "textDocument": { "uri": uri },
-            "position": { "line": line_0, "character": utf16_col }
+            "position": { "line": loc.line.saturating_sub(1), "character": loc.col.saturating_sub(1) }
         }),
     )?;
+    let buffers = sess.buffer_notes(&canon_cwd, json_out);
     sess.close();
 
-    let mut lines = LineCache::new();
-    let locations = parse_lsp_locations(&res, &canon_cwd, &mut lines);
+    let locations = parse_lsp_locations(&res, &canon_cwd, &mut sess.lines);
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&locations)?);
+        print_query_json(&locations, &buffers)?;
     } else if locations.is_empty() {
         println!("No definition found.");
     } else {
@@ -1576,27 +1636,26 @@ pub fn cli_refs(args: &[OsString]) -> Result<i32> {
     let workspace_root = resolve_workspace_root(Some(&file_path))?;
 
     let mut sess = CliLspSession::connect(&workspace_root, deadline, timeout_secs)?;
-    let (uri, text) = sess.open_file(&file_path)?;
-    let (line_0, utf16_col) = char_pos_to_lsp(&text, loc.line, loc.col);
+    let uri = sess.open_file(&file_path)?;
     let res = sess.request(
         "textDocument/references",
         json!({
             "textDocument": { "uri": uri },
-            "position": { "line": line_0, "character": utf16_col },
+            "position": { "line": loc.line.saturating_sub(1), "character": loc.col.saturating_sub(1) },
             "context": { "includeDeclaration": include_decl }
         }),
     )?;
+    let buffers = sess.buffer_notes(&canon_cwd, json_out);
     sess.close();
 
-    let mut lines = LineCache::new();
-    let mut locations = parse_lsp_locations(&res, &canon_cwd, &mut lines);
+    let mut locations = parse_lsp_locations(&res, &canon_cwd, &mut sess.lines);
     locations.sort_by(|a, b| (&a.file, a.line, a.col).cmp(&(&b.file, b.line, b.col)));
     let total = locations.len();
     if limit > 0 && locations.len() > limit {
         locations.truncate(limit);
     }
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&locations)?);
+        print_query_json(&locations, &buffers)?;
     } else if locations.is_empty() {
         println!("No references found.");
     } else {
@@ -1655,6 +1714,7 @@ pub fn cli_hover(args: &[OsString]) -> Result<i32> {
     let deadline = make_deadline(started, timeout_secs);
     let loc = parse_location_args(&positional)?;
     let cwd = env::current_dir()?;
+    let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
     let file_path = if loc.path.is_absolute() {
         loc.path
     } else {
@@ -1666,26 +1726,26 @@ pub fn cli_hover(args: &[OsString]) -> Result<i32> {
     let workspace_root = resolve_workspace_root(Some(&file_path))?;
 
     let mut sess = CliLspSession::connect(&workspace_root, deadline, timeout_secs)?;
-    let (uri, text) = sess.open_file(&file_path)?;
-    let (line_0, utf16_col) = char_pos_to_lsp(&text, loc.line, loc.col);
+    let uri = sess.open_file(&file_path)?;
     let res = sess.request(
         "textDocument/hover",
         json!({
             "textDocument": { "uri": uri },
-            "position": { "line": line_0, "character": utf16_col }
+            "position": { "line": loc.line.saturating_sub(1), "character": loc.col.saturating_sub(1) }
         }),
     )?;
+    let buffers = sess.buffer_notes(&canon_cwd, json_out);
     sess.close();
 
     let markdown = extract_hover_markdown(&res);
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
+        print_query_json(
+            json!({
                 "contents": markdown,
                 "raw": res
-            }))?
-        );
+            }),
+            &buffers,
+        )?;
     } else if let Some(md) = markdown {
         println!("{md}");
     } else {
@@ -1809,25 +1869,25 @@ pub fn cli_symbols(args: &[OsString]) -> Result<i32> {
         bail!("expected a FILE path or `--query QUERY` (run `jato symbols --help`)");
     };
 
-    let mut lines = LineCache::new();
     if let Some(file_path) = file_mode {
         let canon = fs::canonicalize(&file_path).unwrap_or(file_path);
         let workspace_root = resolve_workspace_root(Some(&canon))?;
         let mut sess = CliLspSession::connect(&workspace_root, deadline, timeout_secs)?;
-        let (uri, _) = sess.open_file(&canon)?;
+        let uri = sess.open_file(&canon)?;
         let res = sess.request(
             "textDocument/documentSymbol",
             json!({ "textDocument": { "uri": uri } }),
         )?;
+        let buffers = sess.buffer_notes(&canon_cwd, json_out);
         sess.close();
 
         let disp = display_path(&canon, &canon_cwd);
         let items = res
             .as_array()
-            .map(|a| parse_document_symbols(a, &canon, &disp, &mut lines))
+            .map(|a| parse_document_symbols(a, &canon, &disp, &mut sess.lines))
             .unwrap_or_default();
         if json_out {
-            println!("{}", serde_json::to_string_pretty(&items)?);
+            print_query_json(&items, &buffers)?;
         } else if items.is_empty() {
             println!("No symbols found.");
         } else {
@@ -1840,6 +1900,7 @@ pub fn cli_symbols(args: &[OsString]) -> Result<i32> {
     let workspace_root = resolve_workspace_root(manifest_path.as_deref())?;
     let mut sess = CliLspSession::connect(&workspace_root, deadline, timeout_secs)?;
     let res = sess.request("workspace/symbol", json!({ "query": q }))?;
+    let buffers = sess.buffer_notes(&canon_cwd, json_out);
     sess.close();
 
     let mut symbols = Vec::new();
@@ -1862,7 +1923,7 @@ pub fn cli_symbols(args: &[OsString]) -> Result<i32> {
                 .pointer("/location/range/start/character")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as u32;
-            let col = lines.col_1(&path, sl, sc);
+            let col = sess.lines.col_1(&path, sl, sc);
             let kind = lsp_symbol_kind(item.get("kind").and_then(Value::as_u64).unwrap_or(0));
             let container = item
                 .get("containerName")
@@ -1887,7 +1948,7 @@ pub fn cli_symbols(args: &[OsString]) -> Result<i32> {
         symbols.truncate(limit);
     }
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&symbols)?);
+        print_query_json(&symbols, &buffers)?;
     } else if symbols.is_empty() {
         println!("No matching workspace symbols.");
     } else {

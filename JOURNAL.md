@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-01 — editor buffers and externally edited Rust files
+
+- Reproduced Olo’s report with a real editor and rust-analyzer. The 0.20.4 CLI returned the old line-one type error after the saved file moved the error to line three and reversed its types.
+- Track whether each editor’s text matched disk at open/change, and acknowledge saves. CLI queries temporarily use the saved file for clean holders and preserve dirty editor text, including through deferred requests and retries. Diagnostics, navigation columns and previews use the queried text. Status JSON lists the authenticated peer PID and each client’s held documents.
+
 ## 2026-12-01 — split DWARF after edits
 
 - The ShiftUp builder 5 debug trace showed a verified retry after a single old-session .rcgu.dwo went missing. Reproduced with two crates, two checkouts and unpacked split DWARF. After two edits on 0.20.2, nine of ten companion names in the executable were missing. The retry compiled the graph twice and did not restore them.

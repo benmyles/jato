@@ -60,7 +60,7 @@ Running many coding-agent sessions or editors across worktrees normally spawns o
 
 ```sh
 jato rust-analyzer shim install    # transparently intercept `rust-analyzer` on PATH
-jato rust-analyzer status          # inspect shared backends, seeding, CLI queries, and RSS
+jato rust-analyzer status --json   # backend, client PID and cwd, held documents, unsaved flags
 jato rust-analyzer stop            # stop the shared daemon and all backends
 
 # Millisecond CLI diagnostics & semantic navigation over the warm daemon (1-based LINE:COL):
@@ -73,6 +73,9 @@ jato hover src/lib.rs:42:9         # type signature and doc comments
 jato symbols src/lib.rs            # file symbol outline (syntax-cached)
 jato symbols --query MyStruct      # workspace symbol search (--json)
 ```
+
+CLI queries read the saved file when an editor holds a clean copy, including after an external rewrite. If an editor has unsaved changes, the CLI uses that buffer and identifies its file on stderr. Positions and previews use the selected text. In JSON, `editor_buffers` lists the affected paths. A definition, references or symbols query with affected paths returns `{"results": [...], "editor_buffers": [...]}`. Other location and symbol results retain their array format. `jato diag --check FILE` runs the compiler on saved files. `jato rust-analyzer status --json` lists clients with their shim or CLI PID, cwd, backend and open documents, including each document’s dirty flag.
+
 
 Non-LSP invocations (`rust-analyzer --version`, `analysis-stats`, `parse`, etc.) pass straight through to the real binary. You can also point an editor/LSP client directly at `jato rust-analyzer` without installing the shim, or remove it anytime with `jato rust-analyzer shim uninstall`.
 

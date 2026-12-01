@@ -120,6 +120,11 @@ pub fn receive(stream: &mut impl Read) -> io::Result<Vec<u8>> {
 /// so supervisors verify peer credentials before accepting any request.
 #[cfg(target_os = "linux")]
 pub fn same_user(stream: &std::os::unix::net::UnixStream) -> bool {
+    same_user_pid(stream).is_some()
+}
+
+#[cfg(target_os = "linux")]
+pub fn same_user_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
     use std::os::fd::AsRawFd;
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -132,9 +137,10 @@ pub fn same_user(stream: &std::os::unix::net::UnixStream) -> bool {
             &raw mut len,
         )
     };
-    ok == 0
+    (ok == 0
         && len as usize == std::mem::size_of::<libc::ucred>()
-        && cred.uid == unsafe { libc::geteuid() }
+        && cred.uid == unsafe { libc::geteuid() })
+    .then_some(cred.pid as u32)
 }
 
 #[cfg(all(test, target_os = "linux"))]

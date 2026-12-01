@@ -98,6 +98,8 @@
 
 ## 0.20
 
+- [x] Use the saved file for CLI queries over clean editor copies, label unsaved sources and list per-client document holders in daemon status.
+
 - [x] Match regenerated split-DWARF companions to a fully observed compiler unit and carry the original debug files through whole restores, compiler hits and incremental handoffs.
 
 - [x] Preserve native Cargo locks and external build-script inputs during restores and retries. Queue index publication across concurrent writers and drain recorders at Cargo exit.

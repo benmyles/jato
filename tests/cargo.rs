@@ -9194,3 +9194,23 @@ fn edited_split_debug_units_keep_the_companions_referenced_by_the_linked_program
             .arg(env!("CARGO")),
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_queries_distinguish_clean_and_unsaved_editor_buffers() {
+    let jato = env!("CARGO_BIN_EXE_jato");
+    if !Command::new(jato)
+        .args(["rust-analyzer", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let dir = scratch();
+    success(
+        Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ra_buffers.py"))
+            .arg(jato)
+            .arg(dir.path()),
+    );
+}
