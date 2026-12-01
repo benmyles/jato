@@ -1,0 +1,297 @@
+//! Capture a test (or its Cargo dispatcher) until the direct child exits.
+//! Descendants can inherit either pipe, even after reparenting or setsid.
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
+use std::time::{Duration, Instant};
+
+const EXIT_GRACE: Duration = Duration::from_millis(100);
+
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: Option<Vec<u8>>,
+    pub stderr: Option<Vec<u8>>,
+    pub inherited: bool,
+}
+
+struct Pipe {
+    file: File,
+    copy: Box<dyn Write>,
+    kept: Option<Vec<u8>>,
+    eof: bool,
+}
+
+impl Pipe {
+    fn new(input: impl Into<OwnedFd>, copy: Box<dyn Write>) -> io::Result<Self> {
+        let file = File::from(input.into());
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file,
+            copy,
+            kept: Some(Vec::new()),
+            eof: false,
+        })
+    }
+
+    fn read_ready(&mut self, mut count: usize, limit: usize) -> io::Result<()> {
+        let mut buf = [0; 32 * 1024];
+        while count > 0 {
+            let n = count.min(buf.len());
+            match self.file.read(&mut buf[..n]) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.copy.write_all(&buf[..n])?;
+                    self.copy.flush()?;
+                    crate::command::keep_bytes(&mut self.kept, &buf[..n], limit);
+                    count -= n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Snapshot the queue length once at the deadline. A steady writer
+    /// cannot keep extending it. POLLHUP distinguishes an empty live pipe
+    /// from one whose last writer closed during the final drain.
+    fn finish(&mut self, limit: usize) -> io::Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        let fd = self.file.as_raw_fd();
+        let mut pending: libc::c_int = 0;
+        if unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut pending) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.read_ready(pending.max(0) as usize, limit)?;
+        let mut p = pollfd(fd);
+        poll(std::slice::from_mut(&mut p), 0)?;
+        Ok(!self.eof && p.revents & libc::POLLHUP == 0)
+    }
+}
+
+fn pollfd(fd: RawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+
+fn poll(fds: &mut [libc::pollfd], millis: i32) -> io::Result<()> {
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, millis) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn pidfd(pid: u32) -> Option<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as RawFd;
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub fn capture(
+    mut child: Child,
+    label: &str,
+    stream: bool,
+    limit: usize,
+    on_exit: impl FnOnce(),
+) -> io::Result<Output> {
+    let mut exited = Some(on_exit);
+    let result = (|| {
+        let mut pipes = [
+            Pipe::new(
+                child.stdout.take().unwrap(),
+                if stream {
+                    Box::new(io::stdout())
+                } else {
+                    Box::new(io::sink())
+                },
+            )?,
+            Pipe::new(
+                child.stderr.take().unwrap(),
+                if stream {
+                    Box::new(io::stderr())
+                } else {
+                    Box::new(io::sink())
+                },
+            )?,
+        ];
+        let process = pidfd(child.id());
+        let mut end = None;
+        let mut status = None;
+        let mut inherited = false;
+        loop {
+            let closed = pipes.iter().all(|p| p.eof);
+            if status.is_none() {
+                status = if closed {
+                    Some(child.wait()?)
+                } else {
+                    child.try_wait()?
+                };
+                if status.is_some() {
+                    end = Some(Instant::now() + EXIT_GRACE);
+                    if let Some(f) = exited.take() {
+                        f();
+                    }
+                }
+            }
+            if closed {
+                break;
+            }
+            let timeout = if let Some(deadline) = end {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    let mut writers = HashSet::new();
+                    for pipe in &mut pipes {
+                        if pipe.finish(limit)? {
+                            inherited = true;
+                            if let Ok(m) = pipe.file.metadata() {
+                                writers.insert(PathBuf::from(format!("pipe:[{}]", m.ino())));
+                            }
+                        }
+                    }
+                    if inherited {
+                        report_holders(label, &writers);
+                    }
+                    break;
+                }
+                left.as_millis().max(1) as i32
+            } else if process.is_none() {
+                25 // pidfd_open unavailable: still check waitpid without waiting for pipe EOF.
+            } else {
+                -1
+            };
+            let read_fd = |p: &Pipe| if p.eof { -1 } else { p.file.as_raw_fd() };
+            let mut fds = [
+                pollfd(read_fd(&pipes[0])),
+                pollfd(read_fd(&pipes[1])),
+                pollfd(
+                    process
+                        .as_ref()
+                        .filter(|_| status.is_none())
+                        .map_or(-1, AsRawFd::as_raw_fd),
+                ),
+            ];
+            poll(&mut fds, timeout)?;
+            for (pipe, fd) in pipes.iter_mut().zip(fds) {
+                if fd.revents != 0 {
+                    pipe.read_ready(64 * 1024, limit)?;
+                }
+            }
+        }
+        let [out, err] = pipes;
+        Ok(Output {
+            status: status.expect("capture ends after child exit"),
+            stdout: out.kept,
+            stderr: err.kept,
+            inherited,
+        })
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(f) = exited {
+            f();
+        }
+    }
+    result
+}
+
+/// Only a pipe still open after the grace needs a procfs lookup. Check
+/// stdout/stderr first so large descriptor tables cannot hide common holders.
+fn report_holders(label: &str, pipes: &HashSet<PathBuf>) {
+    let until = Instant::now() + Duration::from_millis(200);
+    let mut holders = BTreeMap::new();
+    let mut pids = Vec::new();
+    let holds = |proc: &Path, fd: &std::ffi::OsStr| {
+        fs::read_link(proc.join("fd").join(fd)).is_ok_and(|target| pipes.contains(&target))
+            && fs::read_to_string(proc.join("fdinfo").join(fd)).is_ok_and(|info| {
+                info.lines()
+                    .find_map(|l| {
+                        l.strip_prefix("flags:")
+                            .and_then(|s| i32::from_str_radix(s.trim(), 8).ok())
+                    })
+                    .is_some_and(|flags| flags & libc::O_ACCMODE != libc::O_RDONLY)
+            })
+    };
+    let name = |p: &Path| {
+        fs::read_to_string(p.join("comm"))
+            .unwrap_or_default()
+            .trim()
+            .replace(char::is_control, "?")
+    };
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            if Instant::now() >= until {
+                break;
+            }
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == std::process::id() {
+                continue;
+            }
+            let p = entry.path();
+            if holds(&p, "1".as_ref()) || holds(&p, "2".as_ref()) {
+                holders.insert(pid, name(&p));
+            } else {
+                pids.push((pid, p));
+            }
+        }
+    }
+    'pids: for (pid, p) in pids {
+        if Instant::now() >= until {
+            break;
+        }
+        if let Ok(fds) = fs::read_dir(p.join("fd")) {
+            for fd in fds.flatten() {
+                if Instant::now() >= until {
+                    break 'pids;
+                }
+                let n = fd.file_name();
+                if n != "1" && n != "2" && holds(&p, &n) {
+                    holders.insert(pid, name(&p));
+                    break;
+                }
+            }
+        }
+    }
+    let names: Vec<_> = holders
+        .iter()
+        .take(12)
+        .map(|(pid, n)| format!("{n} (pid {pid})"))
+        .collect();
+    let mut msg = format!("{label} exited with output pipes still open");
+    if !names.is_empty() {
+        let count = holders.len();
+        let kind = if count == 1 { "process" } else { "processes" };
+        msg.push_str(&format!(
+            ", held by {count} observed {kind} [{}]",
+            names.join(", ")
+        ));
+    }
+    let _ = writeln!(io::stderr(), "jato: {msg}");
+    crate::command::log(label, &msg);
+    crate::why::event(label, &msg);
+}

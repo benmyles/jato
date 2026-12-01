@@ -98,6 +98,8 @@
 
 ## 0.20
 
+- [x] Reap test binaries independently of inherited output pipes, give final writes a bounded drain and reap surviving-process observer helpers.
+
 - [x] Use the saved file for CLI queries over clean editor copies, label unsaved sources and list per-client document holders in daemon status.
 
 - [x] Match regenerated split-DWARF companions to a fully observed compiler unit and carry the original debug files through whole restores, compiler hits and incremental handoffs.

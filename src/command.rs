@@ -43,7 +43,7 @@ const HELD_ALIAS: &str = "/proc/self/fd/219";
 /// another's: in debugging information, and where the source names its
 /// own file.
 const C_MAP: &str = "-ffile-prefix-map=";
-const CAPTURE_LIMIT: usize = 4 << 20;
+pub(crate) const CAPTURE_LIMIT: usize = 4 << 20;
 /// The file Cargo puts in a target directory it creates.
 const TARGET_TAG: &str = "CACHEDIR.TAG";
 
@@ -1487,12 +1487,16 @@ pub fn tee(mut from: impl Read, mut to: impl Write) -> (Option<Vec<u8>>, io::Res
         if let Err(e) = to.write_all(&buffer[..n]).and_then(|()| to.flush()) {
             return (None, Err(e));
         }
-        if let Some(bytes) = &mut kept {
-            if bytes.len() + n <= CAPTURE_LIMIT {
-                bytes.extend_from_slice(&buffer[..n]);
-            } else {
-                kept = None;
-            }
+        keep_bytes(&mut kept, &buffer[..n], CAPTURE_LIMIT);
+    }
+}
+
+pub(crate) fn keep_bytes(kept: &mut Option<Vec<u8>>, chunk: &[u8], limit: usize) {
+    if let Some(bytes) = kept {
+        if chunk.len() <= limit.saturating_sub(bytes.len()) {
+            bytes.extend_from_slice(chunk);
+        } else {
+            *kept = None;
         }
     }
 }

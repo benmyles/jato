@@ -80,6 +80,8 @@ mod session {
     }
 }
 #[cfg(target_os = "linux")]
+mod test_output;
+#[cfg(target_os = "linux")]
 mod tests_cache;
 #[cfg(not(target_os = "linux"))]
 mod tests_cache {

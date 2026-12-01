@@ -12,7 +12,7 @@
 use crate::cas::Store;
 use crate::command::{
     self, Outcome, Ran, decode_detail, encode_detail, exit_code, field, harmless_socket, log,
-    own_environment, tee, umask,
+    own_environment, umask,
 };
 use crate::manifest::{Env, Here, Input, Manifest, Place, State, path_dirs, which};
 use crate::observe::{self, Kind, Report, Stamp};
@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
@@ -34,7 +34,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-const TEST_EPOCH: &str = "jato test result v3";
+// Older recordings checked for survivors only after the output pipes closed.
+const TEST_EPOCH: &str = "jato test result v4";
 const DONE: u8 = 0;
 const DECLINE: u8 = 1;
 const QUEUED: u8 = 2;
@@ -878,7 +879,7 @@ fn execute(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (mut child, session) = if let Some((store, limit)) = observe_with {
+    let (child, session) = if let Some((store, limit)) = observe_with {
         let config = observe::Config {
             test_event_limit: Some(limit),
             fast: observe::fast_library(&store.dir),
@@ -891,34 +892,28 @@ fn execute(
         (cmd.spawn()?, None)
     };
     drop(cmd);
-    let out = child.stdout.take().unwrap();
-    let err = child.stderr.take().unwrap();
-    let copy_out = std::thread::spawn(move || {
-        if stream {
-            tee(out, io::stdout())
-        } else {
-            tee(out, io::sink())
-        }
-    });
-    let (stderr, streamed_err) = if stream {
-        tee(err, io::stderr())
-    } else {
-        tee(err, io::sink())
-    };
-    let (stdout, streamed_out) = copy_out
-        .join()
-        .unwrap_or((None, Err(io::Error::other("output thread failed"))));
-    if streamed_err.and(streamed_out).is_err() {
-        let _ = child.kill();
+    let mut report = None;
+    let captured = crate::test_output::capture(
+        child,
+        &test_label(&req.binary),
+        stream,
+        command::CAPTURE_LIMIT,
+        || {
+            report = session.map(observe::Session::finish);
+        },
+    )?;
+    if captured.inherited
+        && let Some(report) = &mut report
+    {
+        report.survivors = true;
     }
-    let status = child.wait()?;
-    let report = session.map(observe::Session::finish);
+    let status = captured.status;
     Ok((
         Ran {
             code: exit_code(status),
             success: status.success(),
-            stdout,
-            stderr,
+            stdout: captured.stdout,
+            stderr: captured.stderr,
             millis: begun.elapsed().as_millis() as u64,
         },
         report,
@@ -1486,14 +1481,28 @@ impl Pool {
             let outcome = if self.fail_fast && self.aborted.load(Ordering::Acquire) {
                 None
             } else {
-                match self.open_store() {
+                let run = match self.open_store() {
                     Ok(mut store) => {
-                        let res = run_one(&req, &mut store, &self.runner_var, false).ok();
+                        let result = run_one(&req, &mut store, &self.runner_var, false);
                         self.return_store(store);
-                        res
+                        result
                     }
-                    Err(_) => None,
-                }
+                    Err(_) => {
+                        execute(&req, None, &self.runner_var, false).map(|(ran, _)| Outcome {
+                            code: ran.code,
+                            stdout: ran.stdout.unwrap_or_default(),
+                            stderr: ran.stderr.unwrap_or_default(),
+                        })
+                    }
+                };
+                Some(run.unwrap_or_else(|e| {
+                    Outcome {
+                        code: 101,
+                        stdout: Vec::new(),
+                        stderr: format!("jato: error running {}: {e:#}\n", req.binary.display())
+                            .into_bytes(),
+                    }
+                }))
             };
             if let Some(out) = &outcome
                 && out.code != 0
@@ -1766,24 +1775,11 @@ pub fn run(cmd: Command, args: &[OsString]) -> Result<i32> {
     });
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("running cargo test")?;
-    let out_pipe = child.stdout.take().unwrap();
-    let err_pipe = child.stderr.take().unwrap();
-    let read_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut r = out_pipe;
-        let _ = r.read_to_end(&mut buf);
-        buf
-    });
-    let read_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut r = err_pipe;
-        let _ = r.read_to_end(&mut buf);
-        buf
-    });
-    let status = child.wait().context("waiting for cargo test")?;
-    let cargo_out = read_out.join().unwrap_or_default();
-    let cargo_err = read_err.join().unwrap_or_default();
+    let child = cmd.spawn().context("running cargo test")?;
+    let captured = crate::test_output::capture(child, "cargo test", false, usize::MAX, || {})?;
+    let status = captured.status;
+    let cargo_out = captured.stdout.unwrap_or_default();
+    let cargo_err = captured.stderr.unwrap_or_default();
 
     stop.store(true, Ordering::Release);
     let _ = UnixStream::connect_addr(&address(OsStr::new(&socket))?);

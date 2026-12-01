@@ -9214,3 +9214,19 @@ fn cli_queries_distinguish_clean_and_unsaved_editor_buffers() {
             .arg(dir.path()),
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn orphaned_test_output_never_blocks_the_next_binary() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    success(
+        Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/test_output.py"))
+            .arg(env!("CARGO_BIN_EXE_jato"))
+            .arg(dir.path())
+            .arg(env!("CARGO")),
+    );
+}

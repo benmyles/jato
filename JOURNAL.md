@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-01 — test output held open after exit
+
+- A real Cargo test spawning `sleep 600`, printing to both pipes and exiting 1 reproduced the hang in 0.20.4. Reaping the direct process now starts a 100 ms output grace. A final snapshot drains already queued bytes, including when another process is writing continuously. Writer identification is bounded, and the test keeps responsibility for its descendants.
+- On this host the failing run returned in about 0.2 s after the fixture signaled its exit in sequential, parallel and observation-disabled modes. The next binary ran and the service survived. Additional cases exercise payloads larger than the pipe capacity, a write after the test was reaped, a continuous writer and reaping the observer helper while the suite is still active. Older cached test passes lack the exit-time survivor check and warm again under a new test key.
+
 ## 2026-12-01 — editor buffers and externally edited Rust files
 
 - Reproduced Olo’s report with a real editor and rust-analyzer. The 0.20.4 CLI returned the old line-one type error after the saved file moved the error to line three and reversed its types.

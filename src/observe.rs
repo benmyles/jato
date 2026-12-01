@@ -1979,7 +1979,9 @@ mod imp {
                     let len = (hdrs[i].msg_len as usize).min(abi::LONGEST);
                     self.noted(&bufs[i][..len], &mut scratch);
                 }
-                if count < BATCH {
+                // Once the test is already uncacheable, return to poll so
+                // a continuously active survivor cannot starve the exit wake.
+                if count < BATCH || self.skip_test_event() {
                     break;
                 }
             }
@@ -2494,6 +2496,7 @@ mod imp {
         // The command's own exec is reported, and the spawn below waits for
         // that exec, so the listener has to be served from another thread
         // before the spawn returns.
+        let watching_test = config.test_event_limit.is_some();
         let state = Arc::new(Mutex::new(State {
             whole: Tracker {
                 report: Report::default(),
@@ -2546,6 +2549,11 @@ mod imp {
                 loop {
                     let (ready, closed, woken, notes) =
                         readable(fd, wake_read.as_raw_fd(), noted, true);
+                    // The test has been reaped. Only surviving tasks can
+                    // make further calls; let the helper answer even a busy writer.
+                    if woken && watching_test {
+                        return (!closed).then_some(listener);
+                    }
                     if ready {
                         serve_one(fd, Some(state));
                     } else if closed {
@@ -2599,6 +2607,11 @@ mod imp {
             let _ = unsafe { libc::write(self.wake.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
             let survivors = self.thread.join();
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // A live test descendant may keep sending notes indefinitely.
+            // Its run is uncacheable and the finished test needs no more input.
+            if state.whole.config.test_event_limit.is_some() && matches!(survivors, Ok(Some(_))) {
+                state.notes = None;
+            }
             state.take_notes();
             // Whatever is still running finds nobody listening, and has
             // its calls reported again.
@@ -2646,7 +2659,39 @@ mod imp {
                 Ok(())
             });
         }
-        let _ = cmd.spawn();
+        if let Ok(child) = cmd.spawn() {
+            reap_helper(child);
+        }
+    }
+
+    /// A suite can keep running after a detached listener has finished. Reap
+    /// each helper independently, even if an earlier test left a long-lived service.
+    fn reap_helper(child: Child) {
+        use std::sync::OnceLock;
+        use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+        static REAPER: OnceLock<Sender<Child>> = OnceLock::new();
+        let tx = REAPER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Child>();
+            std::thread::spawn(move || {
+                while let Ok(child) = rx.recv() {
+                    let mut live = vec![child];
+                    while !live.is_empty() {
+                        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                            Ok(child) => live.push(child),
+                            Err(RecvTimeoutError::Timeout) => (),
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                        live.retain_mut(|c| match c.try_wait() {
+                            Ok(None) => true,
+                            Err(e) => e.kind() == io::ErrorKind::Interrupted,
+                            Ok(Some(_)) => false,
+                        });
+                    }
+                }
+            });
+            tx
+        });
+        let _ = tx.send(child);
     }
 
     pub fn answer(fd: RawFd) -> i32 {
