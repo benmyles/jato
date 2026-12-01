@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-01 — Linux binary releases
+
+- For each new package version on main, GitHub Actions builds the Linux x86_64 and aarch64 executables on native Ubuntu 22.04 runners. Each archived binary runs a Cargo project with a build script, restores it into an empty target, and reuses a passing test. Publication waits for both architectures and the full Rust CI matrix.
+- The README includes binary installation and checksum verification, and compares cold builds, restores and edits using the recorded three-way ripgrep benchmark.
+
 ## 2026-12-01 — executable loaders, configured targets and directory inputs
 
 - Fedora's GNU linker placed the interpreter at `0x41000` in a Rust 1.89 hello-world executable. Jato 0.20.6 replayed a test pass after only its private loader changed. With the same cache, 0.20.7 ran the build script and test again and reused the next pass. Replacing a loader between exec and test exit also prevents publication. Sparse ELF fixtures exercise distant headers, truncated data, both word sizes and both byte orders.

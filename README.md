@@ -2,9 +2,42 @@
 
 Jato is a build and test cache for Rust projects that use Cargo. If you built a branch yesterday and open a second checkout of the same code today, Jato can restore the compiled files directly into the new `target/` directory.
 
+## Why choose Jato over kache or sccache?
+
+With kache or sccache, you run Cargo as usual and it asks the cache for each compilation. Both support Linux, macOS, and Windows. Kache can also reuse eligible build-script runs. [Kache guide](https://github.com/kunobi-ninja/kache#why-use-kache) · [sccache guide](https://github.com/mozilla/sccache#usage)
+
+Choose Jato if you often repeat a whole build or test suite on Linux. When the inputs match, `jato build` can restore the finished build without starting Cargo. If a test reads a fixture file, `jato test` can reuse its passing result and run it again when that file changes.
+
+Here's one comparison for ripgrep 14.1.1. Times are seconds, measured on a 16-CPU Linux machine with Btrfs using Rust 1.100's default development profile. Each value is the median of three runs at load averages of 21–30. [Benchmark and raw samples](bench/README.md#ripgrep)
+
+| Build | Jato 0.12.0 | kache 2.3.0 | sccache 0.19.0 |
+| --- | ---: | ---: | ---: |
+| First build with an empty cache | 10.93 | 7.33 | 8.53 |
+| Same sources in an unused target directory | 0.34 | 0.61 | 8.09 |
+| Further edits to one source file | 0.52 | 0.53 | 0.47 |
+
 ## Install
 
-On Linux (`x86_64` or `aarch64`, kernel 5.5 or newer), install Jato with Cargo. You'll need Rust 1.89 or newer and a C compiler.
+### Download the Linux binary
+
+Run `uname -m` and download the matching archive (`x86_64` or `aarch64`) and `SHA256SUMS` from the [latest GitHub release](https://github.com/benmyles/jato/releases/latest). The binaries are built on Ubuntu 22.04 for systems with glibc 2.35 or newer. Jato's build cache requires Linux kernel 5.5 or newer.
+
+From the directory containing the downloads, verify the archive, install Jato for your user, and check the version.
+
+```sh
+archive="jato-linux-$(uname -m).tar.gz"
+dest=$(mktemp -d)
+grep -F "  $archive" SHA256SUMS | sha256sum --check - &&
+  tar -xzf "$archive" -C "$dest" jato &&
+  install -Dm755 "$dest/jato" "$HOME/.local/bin/jato" &&
+  "$HOME/.local/bin/jato" --version
+```
+
+Add `$HOME/.local/bin` to your `PATH` to run `jato` by name.
+
+### Build from source
+
+With Rust 1.89 or newer and a C compiler installed, you can also build Jato with Cargo.
 
 ```sh
 cargo install --locked --git https://github.com/benmyles/jato

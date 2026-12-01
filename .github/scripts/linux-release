@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+    plan|publish) ;;
+    *) echo "Usage: $0 plan | publish ARCHIVE_DIRECTORY" >&2; exit 2 ;;
+esac
+
+version=$(cargo metadata --locked --no-deps --format-version 1 |
+    jq -er '.packages[] | select(.name == "jato") | .version')
+tag="v$version"
+state=$(gh api graphql -F owner='{owner}' -F repo='{repo}' -f tag="$tag" -f query='
+    query($owner: String!, $repo: String!, $tag: String!) {
+      repository(owner: $owner, name: $repo) { release(tagName: $tag) { isDraft } }
+    }' --jq '.data.repository.release | if . == null then "missing" elif .isDraft then "draft" else "published" end')
+
+# A second green build can finish packaging the same version while the first
+# publishes. Check again here under the publish job's per-version lock.
+if [[ $state == published ]]; then
+    echo "$tag is already published."
+    exit 0
+fi
+if [[ $1 == plan ]]; then
+    echo "version=$version" >> "$GITHUB_OUTPUT"
+    exit 0
+fi
+
+dist=${2:?expected a directory containing both Linux archives}
+intel=jato-linux-x86_64.tar.gz
+arm=jato-linux-aarch64.tar.gz
+(cd "$dist" && sha256sum "$intel" "$arm" > SHA256SUMS)
+
+# Tag the exact commit that produced the artifacts. Never move an existing
+# tag, including when retrying a job that stopped after pushing it.
+ref="refs/tags/$tag"
+existing=$(git ls-remote --refs origin "$ref")
+if [[ -z $existing ]]; then
+    git push origin "$GITHUB_SHA:$ref"
+else
+    git fetch --no-tags origin "$ref"
+    if [[ $(git rev-parse 'FETCH_HEAD^{commit}') != "$GITHUB_SHA" ]]; then
+        echo "$tag already points to another commit. Retry the run for the tagged commit." >&2
+        exit 1
+    fi
+fi
+
+if [[ $state == missing ]]; then
+    readme="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/README.md#install"
+    journal="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/JOURNAL.md"
+    notes="$RUNNER_TEMP/linux-release-notes.md"
+    cat > "$notes" <<EOF
+Linux binaries for x86_64 and ARM64, built on Ubuntu 22.04 for glibc 2.35 or newer. Download the archive matching \`uname -m\` and verify it against \`SHA256SUMS\`. [Installation instructions]($readme) · [Work journal]($journal)
+EOF
+    flags=()
+    if [[ ${version%%+*} == *-* ]]; then flags+=(--prerelease); fi
+    gh release create "$tag" --verify-tag --target "$GITHUB_SHA" --draft \
+        --title "Jato $version" --notes-file "$notes" --generate-notes "${flags[@]}"
+fi
+
+# Only drafts reach this point. A retry replaces partially uploaded assets
+# before publishing, so the public release always starts with both binaries.
+gh release upload "$tag" "$dist/$intel" "$dist/$arm" "$dist/SHA256SUMS" --clobber
+gh release edit "$tag" --draft=false

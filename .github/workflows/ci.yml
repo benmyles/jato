@@ -41,3 +41,73 @@ jobs:
           JATO_TEST_MOLD="$RUNNER_TEMP/mold-3.0.0-x86_64-linux/bin/mold" \
             JATO_TEST_NIGHTLY="$(rustup which --toolchain nightly-2026-11-14 rustc)" \
             cargo +stable test --locked --test cargo -- mold nightly saved_state
+
+  release-version:
+    name: Check for a new release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/linux-release plan
+
+  linux-package:
+    name: Build and test Linux (${{ matrix.arch }})
+    needs: release-version
+    if: needs.release-version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.release-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build the native executable
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          rustup toolchain install stable --profile minimal
+          cargo build --locked --release --target-dir "$RUNNER_TEMP/target"
+      - name: Package and test the archived executable
+        run: |
+          archive="$RUNNER_TEMP/jato-linux-$ARCH.tar.gz"
+          tar -czf "$archive" -C "$RUNNER_TEMP/target/release" jato -C "$GITHUB_WORKSPACE" LICENSE
+          bash .github/scripts/test-linux-archive "$archive" "$VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jato-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/jato-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish Linux release
+    needs: [test, release-version, linux-package]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-version.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: linux-release-${{ needs.release-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: jato-linux-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - name: Publish both archives and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/linux-release publish "$RUNNER_TEMP/dist"

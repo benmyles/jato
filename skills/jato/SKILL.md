@@ -5,7 +5,7 @@ description: Use Jato in Rust Cargo projects to restore builds that were made be
 
 # Use Jato in a Cargo project
 
-Start in the directory where the project runs Cargo. Check `jato --version` when first setting up. To install Jato on Linux, run `cargo install --locked --path /path/to/jato` with the path to the **Jato source checkout**. Building it requires Rust 1.89+ and a C toolchain. If Jato is unavailable and the task is to check or test code, run the project's original Cargo command.
+Start in the directory where the project runs Cargo. Check `jato --version` when first setting up. For Linux with glibc 2.35 or newer, download the archive matching `uname -m` from the [GitHub releases](https://github.com/benmyles/jato/releases/latest) and verify it against `SHA256SUMS`. To build from source, run `cargo install --locked --path /path/to/jato` with the path to the **Jato source checkout**. Building it requires Rust 1.89+ and a C toolchain. If Jato is unavailable and the task is to check or test code, run the project's original Cargo command.
 
 ## Run the project's command
 

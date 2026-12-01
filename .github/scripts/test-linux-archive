@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+archive=${1:?expected a Linux release archive}
+version=${2:?expected the package version}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+tar -xzf "$archive" -C "$work"
+test -s "$work/LICENSE"
+test "$("$work/jato" --version)" = "jato $version"
+
+export CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR="$work/target" JATO_CACHE_DIR="$work/cache"
+cargo new --quiet --lib --vcs none --name release_smoke "$work/project"
+cd "$work/project"
+cat > build.rs <<'EOF'
+fn main() {
+    println!("cargo:rustc-env=JATO_SMOKE=hello");
+    println!("cargo:rerun-if-changed=build.rs");
+}
+EOF
+cat > src/lib.rs <<'EOF'
+#[test]
+fn built_with_script() {
+    assert_eq!(env!("JATO_SMOKE"), "hello");
+}
+EOF
+
+"$work/jato" test --lib
+mv "$CARGO_TARGET_DIR" "$work/first-target"
+"$work/jato" test --lib
+"$work/jato" stats --json | jq -e '
+    .counters | .build_hit > 0 and .test_hit > 0 and .script_stored > 0 and .noted > 0'
