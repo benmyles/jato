@@ -123,6 +123,7 @@
 
 ## Open
 
+- [ ] Read the ELF loader name at the offset given by `PT_INTERP` when it lies beyond the first 4 KiB. On Fedora 44, Rust 1.89 with the system GNU linker puts it at `0x41000` in a hello-world binary. Cover this layout in the loader test and account for older cache entries that may lack the loader input.
 - [ ] A procedural macro that reads its crate's `Cargo.toml` to look a dependency up has the crate compiled again for any change to that file, a note included. Cargo compiles it again only where the dependencies changed, which is all such a macro reads.
 - [ ] Changed settings of Cargo's or a changed `rust-toolchain.toml` leave nothing to start from, and Cargo carries the build out with every compiler and build script answered from the cache.
 - [ ] A list of a program's sources that Cargo writes beside the program stays behind when the program is removed from a workspace and the build starts from an earlier one: Cargo shares that directory among all programs.
