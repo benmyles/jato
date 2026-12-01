@@ -98,6 +98,8 @@
 
 ## 0.20
 
+- [x] Preserve native Cargo locks and external build-script inputs during restores and retries. Queue index publication across concurrent writers and drain recorders at Cargo exit.
+
 - [x] Enforce same-UID `SO_PEERCRED` peer authentication on all abstract Unix domain session sockets (`src/wire.rs`, `src/session.rs`, `src/tests_cache.rs`), fix `supervise` fallback command cloning and nested-seccomp test fallback, and search `PATH` after `JATO_STAND_INS` in `tools::after()` to prevent wrapper loops.
 - [x] Add optional unprivileged Linux user+mount namespace target canonicalization (`src/mount.rs`, `JATO_MOUNT=0` opt-out, automatic fallback when userns is restricted) rewriting `--out-dir`, `--extern`, `-L`, and `-C incremental=` onto one canonical mountpoint so `rustc` preserves zero-copy CGU hardlinking and shares incremental state across checkouts and out-of-tree target directories, translating mountpoint paths in `observe.rs`, `reported_artifacts()`, and stored output details, and retrying `unshare(CLONE_NEWUSER)` across Linux `pthread_join` teardown in `enter_for_exec()` with safe unmounted fallback.
 - [x] Record whole builds after edits in already-built targets (`continue_from_cached` + `Store::holds_all_parallel`, `build_continued`, `JATO_RECORD_EDITS=0`): verifies unchanged outputs in parallel, removes only stale outputs while keeping `incremental/` intact, catches hidden inputs (proc-macro files, older mtimes), and records the edited build whole for other worktrees.

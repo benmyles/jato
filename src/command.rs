@@ -27,7 +27,7 @@ use std::time::Instant;
 
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
-const EPOCH: &str = "jato whole build v12";
+const EPOCH: &str = "jato whole build v13";
 /// Single compiler results already record their own observed inputs.
 const UNIT_EPOCH: &str = "jato command v11";
 /// Where the workspace and target directory appear to be in compiled output.
@@ -1113,10 +1113,8 @@ pub fn reuse_cached(
     tree: bool,
     mut cache: Option<&mut LookupCache>,
 ) -> Result<Option<(Outcome, Manifest)>> {
-    store.begin_read();
     let mut forget = Vec::new();
-    let mut found = search(job, store, recipe, tree, &mut forget, cache.as_deref_mut());
-    store.end_read();
+    let mut found = store.read(|s| search(job, s, recipe, tree, &mut forget, cache.as_deref_mut()));
     for key in forget {
         store.forget(&key);
     }
@@ -1133,10 +1131,8 @@ pub fn reuse_cached(
                 c.candidates = None;
                 c.manifests.clear();
             }
-            store.begin_read();
             let mut forget_remote = Vec::new();
-            found = search(job, store, recipe, tree, &mut forget_remote, cache);
-            store.end_read();
+            found = store.read(|s| search(job, s, recipe, tree, &mut forget_remote, cache));
             for key in forget_remote {
                 store.forget(&key);
             }
@@ -1723,6 +1719,7 @@ pub struct Parts {
     pins: BTreeSet<Place>,
     outputs: HashMap<Place, Output>,
     removed: BTreeSet<Place>,
+    conditional_outputs: HashSet<Place>,
     /// Places two commands found in different states. That is expected of
     /// what the build itself wrote in between, and nothing else.
     differing: BTreeSet<Place>,
@@ -1752,6 +1749,13 @@ pub struct Parts {
 }
 
 impl Parts {
+    pub fn target_outputs(&self) -> impl Iterator<Item = &Path> {
+        self.outputs
+            .keys()
+            .filter(|(root, _)| *root == roots::TARGET)
+            .map(|(_, p)| p.as_path())
+    }
+
     /// The parts of a build that starts from `start`, if from any.
     pub fn starting_from(start: Option<Start>) -> Self {
         Self {
@@ -1771,6 +1775,22 @@ impl Parts {
             let (root, rest) = to.split(&absolute);
             Some((root, rest.to_owned()))
         };
+        if !cargo && under != 0 {
+            let absent: HashSet<_> = manifest
+                .inputs
+                .iter()
+                .filter(|i| i.state == State::Absent)
+                .map(|i| (i.root, &i.path))
+                .collect();
+            self.conditional_outputs.extend(
+                manifest
+                    .outputs
+                    .iter()
+                    .filter(|o| absent.contains(&(o.root, &o.path)))
+                    .filter_map(|o| place(o.root, &o.path)),
+            );
+        }
+
         let text = |marked: &[u8]| -> Option<Vec<u8>> {
             Some(to.mark(&from.unmark(marked)?).into_owned())
         };
@@ -2153,6 +2173,9 @@ impl Start {
             .filter(|path| path.starts_with(target));
         let mut directories: BTreeSet<PathBuf> = BTreeSet::new();
         for path in placed.chain(made).chain(written) {
+            if crate::target_lock::cargo_lock(&path) {
+                continue;
+            }
             if fs::remove_file(&path).is_ok() {
                 directories.extend(
                     path.ancestors()
@@ -2712,9 +2735,19 @@ fn continue_in_target(
         store.end_read();
         return None;
     }
+    let _cargo_locks = match crate::target_lock::Profiles::manifest(&manifest).lock(target) {
+        Ok(locks) => locks,
+        Err(e) => {
+            log(job.name(), format_args!("leaving the target to Cargo: {e}"));
+            store.end_read();
+            return None;
+        }
+    };
     // Every kept output must still match what the recorded build left on disk;
     // otherwise an earlier unwatched edit diverged the target and we fall back.
-    if !store.holds_all_parallel(&manifest.outputs, &leave, &job.roots) {
+    if !manifest.target_holds(&job.roots, store)
+        || !store.holds_all_parallel(&manifest.outputs, &leave, &job.roots)
+    {
         if other {
             log(
                 job.name(),
@@ -2834,7 +2867,7 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// The name of the file in a target directory in which Jato notes the
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
-const BUILDS: &str = ".jato-builds-v12";
+const BUILDS: &str = ".jato-builds-v13";
 
 /// The builds noted in this target directory.
 fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
@@ -3964,6 +3997,9 @@ pub fn record(
     // Who examined each input, for a build that will start from this one.
     // The inputs something other than a compiler of Cargo's examined, and
     // among them the files Cargo itself only asked about.
+    let mut conditional_outputs = parts
+        .map(|p| p.conditional_outputs.clone())
+        .unwrap_or_default();
     let mut own: HashSet<Place> = HashSet::new();
     let mut asked: HashSet<Place> = HashSet::new();
     // Among the build's own inputs, those only its own program examined;
@@ -4228,6 +4264,31 @@ pub fn record(
             started.push(((root, rel.to_owned()), path.clone()));
         }
         if access.written {
+            if access.wrote != 0
+                && access.probed
+                && access.first < access.made
+                && now.as_ref().is_ok_and(|m| m.is_file())
+            {
+                if access.kind != Kind::Absent || access.link.is_some() {
+                    return Err(format!(
+                        "{} examined {} before writing it",
+                        named(access.writer.as_deref()),
+                        path.display()
+                    ));
+                }
+                let place = (root, rel.to_owned());
+                conditional_outputs.insert(place.clone());
+                own.insert(place.clone());
+                if let Some(did) = scripts_did.get_mut(usize::from(access.wrote) - 1) {
+                    did.0.push(place);
+                }
+                manifest.inputs.push(Input {
+                    root,
+                    path: rel.to_owned(),
+                    link: None,
+                    state: State::Absent,
+                });
+            }
             // Cargo compares what it is about to write with what is there,
             // and rewrites. What was there does not change what it writes.
             let stale = artifacts.contains(access.origin.as_ref().unwrap_or(path))
@@ -4627,16 +4688,19 @@ pub fn record(
                             cr == roots::TARGET && made.contains(&(cr, crel.to_owned()))
                         }))
         };
-        manifest
-            .inputs
-            .retain(|i| !was_made(&(i.root, i.path.clone())));
+        manifest.inputs.retain(|i| {
+            let p = (i.root, i.path.clone());
+            conditional_outputs.contains(&p) || !was_made(&p)
+        });
         let mut have: HashSet<Place> = manifest
             .inputs
             .iter()
             .map(|i| (i.root, i.path.clone()))
             .collect();
         for (place, (link, state)) in &parts.inputs {
-            if !was_made(place) && have.insert(place.clone()) {
+            if (conditional_outputs.contains(place) || !was_made(place))
+                && have.insert(place.clone())
+            {
                 manifest.inputs.push(Input {
                     root: place.0,
                     path: place.1.clone(),
@@ -4660,7 +4724,11 @@ pub fn record(
                 // this build found it, or not at all if it was not looked
                 // at this time.
                 let planned = replanned_set.contains(&position);
-                if !planned && !made.contains(&place) && have.insert(place.clone()) {
+                if !planned
+                    && (!made.contains(&place)
+                        || (input.state == State::Absent && carried.contains_key(&place)))
+                    && have.insert(place.clone())
+                {
                     let mut input = input.clone();
                     if let Some(state) = start.now.get(&position) {
                         input.state = state.clone();

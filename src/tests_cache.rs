@@ -769,57 +769,59 @@ fn lookup_test(
 ) -> Result<Option<Outcome>> {
     let path = path_dirs(&req.cwd, &req.env);
     for attempt in 0..2 {
-        store.begin_read();
-        let candidates = store.candidates(recipe)?;
-        let mut here = Here::new(roots, &req.env, &path, None, false);
         let mut forget = Vec::new();
         let mut matched = None;
         let mut mismatch = None;
-        for candidate in &candidates {
-            let stored = store.record(candidate).unwrap_or_default();
-            let manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key) {
-                Ok(m) => m,
-                _ => {
-                    forget.push(candidate.key);
+        store.read(|store| {
+            let candidates = store.candidates(recipe)?;
+            let mut here = Here::new(roots, &req.env, &path, None, false);
+            for candidate in &candidates {
+                let stored = store.record(candidate).unwrap_or_default();
+                let manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key) {
+                    Ok(m) => m,
+                    _ => {
+                        forget.push(candidate.key);
+                        continue;
+                    }
+                };
+                if let Err(why) = manifest.holds(&mut here, store) {
+                    mismatch.get_or_insert(why);
                     continue;
                 }
-            };
-            if let Err(why) = manifest.holds(&mut here, store) {
-                mismatch.get_or_insert(why);
-                continue;
+                let mut damaged = false;
+                let restored = store.restore(
+                    candidate,
+                    &manifest,
+                    roots,
+                    crate::cas::Placing::default(),
+                    &mut damaged,
+                )?;
+                let Some(restored) = restored else {
+                    if damaged {
+                        forget.push(candidate.key);
+                    }
+                    continue;
+                };
+                let Some((code, stdout, stderr)) = decode_detail(&restored.detail) else {
+                    continue;
+                };
+                let (Some(stdout), Some(stderr)) = (roots.unmark(stdout), roots.unmark(stderr))
+                else {
+                    continue;
+                };
+                store.count("test_hit", 1);
+                store.count("saved_ms", restored.cost_ms);
+                crate::why::event(&test_label(&req.binary), "reused a passing run");
+                log(&test_label(&req.binary), "hit");
+                matched = Some(Outcome {
+                    code,
+                    stdout: stdout.into_owned(),
+                    stderr: stderr.into_owned(),
+                });
+                break;
             }
-            let mut damaged = false;
-            let restored = store.restore(
-                candidate,
-                &manifest,
-                roots,
-                crate::cas::Placing::default(),
-                &mut damaged,
-            )?;
-            let Some(restored) = restored else {
-                if damaged {
-                    forget.push(candidate.key);
-                }
-                continue;
-            };
-            let Some((code, stdout, stderr)) = decode_detail(&restored.detail) else {
-                continue;
-            };
-            let (Some(stdout), Some(stderr)) = (roots.unmark(stdout), roots.unmark(stderr)) else {
-                continue;
-            };
-            store.count("test_hit", 1);
-            store.count("saved_ms", restored.cost_ms);
-            crate::why::event(&test_label(&req.binary), "reused a passing run");
-            log(&test_label(&req.binary), "hit");
-            matched = Some(Outcome {
-                code,
-                stdout: stdout.into_owned(),
-                stderr: stderr.into_owned(),
-            });
-            break;
-        }
-        store.end_read();
+            Ok(())
+        })?;
         for key in forget {
             store.forget(&key);
         }

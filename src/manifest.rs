@@ -978,6 +978,18 @@ impl Manifest {
         Ok(())
     }
 
+    /// A plain Cargo may have acquired the target while a candidate was
+    /// being selected. Recheck its external target inputs under Cargo's lock
+    /// using fresh filesystem observations.
+    pub fn target_holds(&self, roots: &Roots, store: &mut Store) -> bool {
+        let env = Env::new();
+        let mut here = Here::new(roots, &env, &[], None, false);
+        self.inputs
+            .iter()
+            .filter(|i| i.root == crate::roots::TARGET)
+            .all(|i| self.as_recorded(i, &mut here, store).is_ok())
+    }
+
     /// Pre-index output child names per parent directory once so parallel
     /// `State::Dir(Some(_))` checks never scan all 14k outputs per directory.
     fn index_dir_own(&self) -> HashMap<(u8, &Path), Vec<OsString>> {

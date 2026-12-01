@@ -9103,3 +9103,78 @@ fn storage_admissions_charge_new_content_once_and_survive_eviction() {
         "{second}"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn cargo_contention(case: &str) {
+    let temp = scratch();
+    success(
+        Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/contention.py"))
+            .arg(case)
+            .arg(temp.path())
+            .arg(env!("CARGO_BIN_EXE_jato"))
+            .arg(env!("CARGO")),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_cache_writers_eventually_publish_and_restore() {
+    cargo_contention("writers");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plain_cargo_consumer_keeps_its_externs_during_a_restore_and_retry() {
+    cargo_contention("targets");
+}
+
+#[test]
+fn a_replayed_build_script_preserves_an_existing_probe_source() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"
+fn main() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let probe = out.join("flag_check.c");
+    if !probe.exists() { std::fs::write(&probe, "first").unwrap(); }
+    println!("cargo:rustc-env=PROBE={}", std::fs::read_to_string(probe).unwrap());
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn value() -> &'static str { concat!(env!("OUT_DIR"), "|", env!("PROBE")) }"#,
+    );
+    let run = |root: &Path| {
+        String::from_utf8(
+            success(p.command_in(root).env("JATO_NEAR", "0").args(["run", "-q"])).stdout,
+        )
+        .unwrap()
+    };
+    let first = run(&p.root);
+    let (source, _) = first.trim().split_once('|').unwrap();
+    let rel = Path::new(source).strip_prefix(&p.root).unwrap();
+    let before = p.count("script_hit");
+    for (i, value) in ["one", "one", "two"].iter().enumerate() {
+        let root = p.temp.path().join(format!("probe-{i}"));
+        populate(&root);
+        for name in ["leaf/build.rs", "leaf/src/lib.rs", "Cargo.lock"] {
+            fs::copy(p.root.join(name), root.join(name)).unwrap();
+        }
+        write(
+            root.join("src/main.rs"),
+            &format!("// checkout {i}\nfn main() {{ println!(\"{{}}\", leaf::value()); }}"),
+        );
+
+        let probe = root.join(rel).join("flag_check.c");
+        write(&probe, value);
+        assert_eq!(run(&root).trim().split_once('|').unwrap().1, *value);
+        assert_eq!(fs::read_to_string(probe).unwrap(), *value);
+    }
+    assert_eq!(p.count("script_hit") - before, 1, "{}", p.stats());
+}

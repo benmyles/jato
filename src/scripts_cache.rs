@@ -35,7 +35,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-const SCRIPT_EPOCH: &str = "jato build script v1";
+const SCRIPT_EPOCH: &str = "jato build script v2";
 
 pub const REQ_SCRIPT: u8 = 1;
 pub const HIT: u8 = 0;
@@ -245,28 +245,6 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Remove files in `out_dir` that are not part of the restored manifest,
-/// pruning emptied subdirectories beneath `out_dir`.
-fn prune_out_dir(out_dir: &Path, keep: &HashSet<PathBuf>) {
-    fn walk(dir: &Path, keep: &HashSet<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                walk(&path, keep);
-                let _ = fs::remove_dir(&path);
-            } else if !keep.contains(&path) {
-                let _ = fs::remove_file(&path);
-            }
-        }
-    }
-    if out_dir.is_dir() {
-        walk(out_dir, keep);
-    }
-}
-
 /// Look up a cached passing build-script execution.
 pub fn lookup(
     req: &ScriptRequest,
@@ -274,68 +252,64 @@ pub fn lookup(
     recipe: &Digest,
     store: &mut Store,
 ) -> Result<Option<(Outcome, Manifest)>> {
-    let Some(out_dir) = out_dir_of(req) else {
+    if out_dir_of(req).is_none() {
         return Ok(None);
-    };
+    }
     let path = path_dirs(&req.cwd, &req.env);
     for attempt in 0..2 {
-        store.begin_read();
-        let candidates = store.candidates(recipe)?;
-        let mut here = Here::new(roots, &req.env, &path, None, false);
         let mut forget = Vec::new();
         let mut matched = None;
-        for candidate in &candidates {
-            let stored = store.record(candidate).unwrap_or_default();
-            let manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key) {
-                Ok(m) => m,
-                _ => {
-                    forget.push(candidate.key);
+        store.read(|store| {
+            let candidates = store.candidates(recipe)?;
+            let mut here = Here::new(roots, &req.env, &path, None, false);
+            for candidate in &candidates {
+                let stored = store.record(candidate).unwrap_or_default();
+                let manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key) {
+                    Ok(m) => m,
+                    _ => {
+                        forget.push(candidate.key);
+                        continue;
+                    }
+                };
+                if manifest.placed(roots).is_err() || manifest.holds(&mut here, store).is_err() {
                     continue;
                 }
-            };
-            if manifest.placed(roots).is_err() || manifest.holds(&mut here, store).is_err() {
-                continue;
+                let mut damaged = false;
+                let restored = store.restore(
+                    candidate,
+                    &manifest,
+                    roots,
+                    Placing::default(),
+                    &mut damaged,
+                )?;
+                let Some(restored) = restored else {
+                    if damaged {
+                        forget.push(candidate.key);
+                    }
+                    continue;
+                };
+                let Some((code, stdout, stderr)) = decode_detail(&restored.detail) else {
+                    continue;
+                };
+                let (Some(stdout), Some(stderr)) = (roots.unmark(stdout), roots.unmark(stderr))
+                else {
+                    continue;
+                };
+                store.count("script_hit", 1);
+                store.count("saved_ms", restored.cost_ms);
+                log(&script_label(req), "hit");
+                matched = Some((
+                    Outcome {
+                        code,
+                        stdout: stdout.into_owned(),
+                        stderr: stderr.into_owned(),
+                    },
+                    manifest,
+                ));
+                break;
             }
-            let mut damaged = false;
-            let restored = store.restore(
-                candidate,
-                &manifest,
-                roots,
-                Placing::default(),
-                &mut damaged,
-            )?;
-            let Some(restored) = restored else {
-                if damaged {
-                    forget.push(candidate.key);
-                }
-                continue;
-            };
-            let Some((code, stdout, stderr)) = decode_detail(&restored.detail) else {
-                continue;
-            };
-            let (Some(stdout), Some(stderr)) = (roots.unmark(stdout), roots.unmark(stderr)) else {
-                continue;
-            };
-            let keep: HashSet<PathBuf> = manifest
-                .outputs
-                .iter()
-                .filter_map(|o| roots.join(o.root, &o.path))
-                .collect();
-            prune_out_dir(&out_dir, &keep);
-            store.count("script_hit", 1);
-            store.count("saved_ms", restored.cost_ms);
-            log(&script_label(req), "hit");
-            matched = Some((
-                Outcome {
-                    code,
-                    stdout: stdout.into_owned(),
-                    stderr: stderr.into_owned(),
-                },
-                manifest,
-            ));
-            break;
-        }
-        store.end_read();
+            Ok(())
+        })?;
         for key in forget {
             store.forget(&key);
         }
@@ -518,6 +492,20 @@ pub fn record(
         let place = (root, rel.to_owned());
         let now = fs::symlink_metadata(path);
         if access.written {
+            if access.probed
+                && access.first < access.made
+                && now.as_ref().is_ok_and(|m| m.is_file())
+            {
+                if access.kind != Kind::Absent || access.link.is_some() {
+                    return Err(format!("it examined {} before writing it", path.display()));
+                }
+                manifest.inputs.push(Input {
+                    root,
+                    path: rel.to_owned(),
+                    link: None,
+                    state: State::Absent,
+                });
+            }
             if access.read {
                 return Err(format!(
                     "it changed {}, which had been read",

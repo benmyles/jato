@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-01 — shared targets and concurrent index writers
+
+- Paused a plain Cargo consumer with its dependency metadata ready. A concurrent 0.20.2 whole-build restore changed that metadata underneath Cargo. On 0.20.3 the bytes remained identical and Cargo completed. A forced retry preserved the inodes of all three native Cargo lock files.
+- An independent SQLite writer held a private index for 11.5 seconds after the compiler misses. Four concurrent 0.20.2 builds lost their publications. Fourteen builds with queued transactions all recorded on the same fixture. Passive checkpoints allow active readers to keep their WAL snapshots.
+- A script replay used to prune every file it had not written in OUT_DIR, including a probe source it had read. Replays now keep these inputs. A pre-existing target input with no recorded producer still pins the whole build.
+
 ## 2026-12-01 — measuring cache growth on a shared build host
 
 - At 07:42 UTC the live CAS held 415.58 GiB of distinct payload and 0.27 GiB of charged records. The surviving records referenced 633.97 GiB before cross-record deduplication. Of 271.92 GiB of surviving objects born in the preceding hour, about 105 GiB was saved rustc state, 75 GiB executable output and 67 GiB Rust archives. Only 28.36 GiB was born after the rapid-edit default went live. Older portable records did not retain their writer.

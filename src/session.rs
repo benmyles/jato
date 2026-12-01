@@ -324,7 +324,6 @@ struct Server {
     stop: AtomicBool,
     /// Requests still being served, some past the point where their
     /// compiler was told it is done.
-    busy: std::sync::atomic::AtomicUsize,
     /// Caps concurrent asynchronous unit recording while Cargo is running so
     /// background hashing and compression never starve active compilations,
     /// then expands to all cores once Cargo exits so tail recordings drain
@@ -437,9 +436,40 @@ impl Server {
         })
     }
 
+    fn accept(self: &Arc<Self>, listener: UnixListener) -> std::thread::JoinHandle<()> {
+        let server = Arc::clone(self);
+        std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                let mut active: Vec<std::sync::Weak<UnixStream>> = Vec::new();
+                for stream in listener.incoming().flatten() {
+                    if server.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !wire::same_user(&stream) {
+                        continue;
+                    }
+                    let stream = Arc::new(stream);
+                    active.retain(|s| s.strong_count() != 0);
+                    active.push(Arc::downgrade(&stream));
+                    let server = &server;
+                    scope.spawn(move || {
+                        if let Err(e) = server.serve(&stream) {
+                            server.unusable(&format!("a compiler's request failed: {e:#}"));
+                        }
+                    });
+                }
+                // Cargo has exited. Release abandoned clients, then join even a
+                // recorder queued behind a long index write before using its parts.
+                for stream in active.into_iter().filter_map(|s| s.upgrade()) {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            })
+        })
+    }
+
     /// Serve one wrapper request (compiler/tool or build script) from its
     /// request to its last message.
-    fn serve(&self, mut stream: UnixStream) -> Result<()> {
+    fn serve(&self, mut stream: &UnixStream) -> Result<()> {
         let message = wire::receive(&mut stream)?;
         let mut r = Reader(&message);
         match r.byte()? {
@@ -449,7 +479,7 @@ impl Server {
         }
     }
 
-    fn serve_script(&self, mut stream: UnixStream, mut r: Reader<'_>) -> Result<()> {
+    fn serve_script(&self, mut stream: &UnixStream, mut r: Reader<'_>) -> Result<()> {
         let pid = r.number()? as u32;
         let cwd = PathBuf::from(os(r.bytes()?));
         let binary = PathBuf::from(os(r.bytes()?));
@@ -611,7 +641,7 @@ impl Server {
         Ok(())
     }
 
-    fn serve_compiler(&self, mut stream: UnixStream, mut r: Reader<'_>) -> Result<()> {
+    fn serve_compiler(&self, mut stream: &UnixStream, mut r: Reader<'_>) -> Result<()> {
         let pid = r.number()? as u32;
         let tool = r.byte()? != 0;
         let spare = r.byte()? != 0;
@@ -669,12 +699,12 @@ impl Server {
         };
         job.enable_mount(&store.dir);
         let recipe = job.recipe();
-        let reply = |stream: &mut UnixStream, outcome: &Outcome| {
+        let reply = |mut stream: &UnixStream, outcome: &Outcome| {
             let mut w = Writer(vec![HIT]);
             w.number(outcome.code as u32 as u64);
             w.bytes(&outcome.stdout);
             w.bytes(&outcome.stderr);
-            wire::send(stream, &w.0)
+            wire::send(&mut stream, &w.0)
         };
         let mut found = match command::reuse(&job, &mut store, &recipe, false) {
             Ok(found) => found,
@@ -693,7 +723,7 @@ impl Server {
             }
             self.used(&job.roots, &manifest, cargo, under);
             self.return_store(store);
-            return reply(&mut stream, &outcome).map_err(Into::into);
+            return reply(stream, &outcome).map_err(Into::into);
         }
         match &self.mode {
             Mode::Watched {
@@ -744,8 +774,8 @@ impl Server {
                 // output directory right after rustc exits), release Cargo
                 // immediately so downstream crates start with zero
                 // critical-path wait while we hash, stage, and commit the unit
-                // in the background (still tracked by `server.busy` before the
-                // whole build is recorded).
+                // in the background. The supervisor joins recorders before
+                // publishing the whole build.
                 let async_record = cargo
                     && ran.success
                     && !job.tool
@@ -772,7 +802,7 @@ impl Server {
                     }
                     report.absent_verified = true;
                     let _ = wire::send(&mut stream, &[0]);
-                    drop(stream);
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
                     let _slot = self.acquire_recorder();
                     let recorded =
                         match command::finish(&job, &mut store, &recipe, &ran, &report, None) {
@@ -885,7 +915,7 @@ impl Server {
                         w.optional(mount_mp);
                         let done =
                             wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
-                        drop(stream);
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
                         if let Ok(done) = done {
                             let mut r = Reader(&done);
                             let success = r.byte().unwrap_or(0) != 0;
@@ -965,7 +995,7 @@ impl Server {
                             && report.absent_verified
                         {
                             let _ = wire::send(&mut stream, &[0]);
-                            drop(stream);
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
                             let _slot = self.acquire_recorder();
                             if command::finish(&job, &mut store, &recipe, &ran, &report, None)
                                 .is_ok()
@@ -984,7 +1014,7 @@ impl Server {
                                     .is_ok();
                             drop(lock);
                             let _ = wire::send(&mut stream, &[0]);
-                            drop(stream);
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
                             if ok {
                                 let _slot = self.acquire_recorder();
                                 command::keep_state(
@@ -1237,6 +1267,7 @@ fn prepare(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
     command::started();
     if std::env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
         || std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0")
+        || std::env::var_os("JATO_SESSION").is_some()
         || !observe::available()
     {
         return Ok(None);
@@ -1484,27 +1515,10 @@ fn supervise_unwatched(mut cmd: Command, job: Job, mut store: Store) -> Result<i
         stores: Mutex::new(Vec::new()),
         shared_stamps,
         stop: AtomicBool::new(false),
-        busy: std::sync::atomic::AtomicUsize::new(0),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
         script_children: Mutex::new(std::collections::HashMap::new()),
     });
-    let accepting = server.clone();
-    let accept = std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            if accepting.stop.load(Ordering::Acquire) {
-                break;
-            }
-            if !wire::same_user(&stream) {
-                continue;
-            }
-            let server = accepting.clone();
-            server.busy.fetch_add(1, Ordering::AcqRel);
-            std::thread::spawn(move || {
-                let _ = server.serve(stream);
-                server.busy.fetch_sub(1, Ordering::AcqRel);
-            });
-        }
-    });
+    let accept = server.accept(listener);
     let kill_pid = pid as i32;
     let _ = ctrlc::set_handler(move || {
         STOPPED.store(true, Ordering::Release);
@@ -1517,11 +1531,9 @@ fn supervise_unwatched(mut cmd: Command, job: Job, mut store: Store) -> Result<i
     if let Ok(addr) = address(OsStr::new(&socket)) {
         let _ = UnixStream::connect_addr(&addr);
     }
-    let _ = accept.join();
-    let patience = Instant::now();
-    while server.busy.load(Ordering::Acquire) > 0 && patience.elapsed().as_secs() < 60 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    accept
+        .join()
+        .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     server
         .stores
         .lock()
@@ -1783,29 +1795,10 @@ fn supervise(
         stores: Mutex::new(Vec::new()),
         shared_stamps,
         stop: AtomicBool::new(false),
-        busy: std::sync::atomic::AtomicUsize::new(0),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
         script_children: Mutex::new(std::collections::HashMap::new()),
     });
-    let accepting = server.clone();
-    let accept = std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            if accepting.stop.load(Ordering::Acquire) {
-                break;
-            }
-            if !wire::same_user(&stream) {
-                continue;
-            }
-            let server = accepting.clone();
-            server.busy.fetch_add(1, Ordering::AcqRel);
-            std::thread::spawn(move || {
-                if let Err(e) = server.serve(stream) {
-                    server.unusable(&format!("a compiler's request failed: {e:#}"));
-                }
-                server.busy.fetch_sub(1, Ordering::AcqRel);
-            });
-        }
-    });
+    let accept = server.accept(listener);
     // Stopping this process alone would leave the compilers waiting for
     // answers to their system calls. Pass the signal on and wait.
     let pid = child.id() as i32;
@@ -1848,13 +1841,9 @@ fn supervise(
     server.stop.store(true, Ordering::Release);
     server.boost_recorders();
     let _ = UnixStream::connect_addr(&address(OsStr::new(&socket))?);
-    let _ = accept.join();
-    // Cargo has gone, and so have the compilers. Whatever is still being
-    // kept for them is given a moment to finish.
-    let patience = Instant::now();
-    while server.busy.load(Ordering::Acquire) > 0 && patience.elapsed().as_secs() < 60 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    accept
+        .join()
+        .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     let report = session.finish();
     let ran = Ran {
         code: command::exit_code(status),
@@ -1876,6 +1865,42 @@ fn supervise(
             report.events
         ),
     );
+    let mut overlapped = false;
+    let _cargo_locks = if let Some(target) = job.roots.path(crate::roots::TARGET) {
+        let profiles = crate::target_lock::Profiles::new(
+            report
+                .paths
+                .keys()
+                .filter_map(|p| p.strip_prefix(target).ok())
+                .chain(parts.target_outputs())
+                .chain(
+                    parts
+                        .start
+                        .iter()
+                        .flat_map(|s| s.manifest.outputs.iter())
+                        .filter(|out| out.root == crate::roots::TARGET)
+                        .map(|out| out.path.as_path()),
+                ),
+        );
+        loop {
+            match profiles.lock(target) {
+                Ok(locks) => break locks,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if !overlapped {
+                        log(
+                            name,
+                            "another Cargo acquired the target before verification; waiting for it",
+                        );
+                        overlapped = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => return Err(e).context("protecting Cargo's target for verification"),
+            }
+        }
+    } else {
+        crate::target_lock::CargoLocks::default()
+    };
     // Cargo runs a compiler again when what it wrote is missing. Nothing
     // else stands between a changed source and what was built from the
     // unchanged one, so it is checked that Cargo did.
@@ -1920,7 +1945,7 @@ fn supervise(
     }
     if job.test_build()
         && ran.success
-        && command::recheck_test_units(&job, &report, parts.start.as_ref())?
+        && command::recheck_test_units(&job, &report, parts.start.as_ref().filter(|_| !overlapped))?
     {
         store.count("test_build_rechecked", 1);
         store.settle();
@@ -1944,7 +1969,13 @@ fn supervise(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    let _ = command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts));
+    if overlapped {
+        let reason = "another Cargo acquired the target before this build could be recorded";
+        store.note_unrecorded(Some(reason));
+        log(name, reason);
+    } else {
+        let _ = command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts));
+    }
     drop(parts);
     store.settle();
     Ok(Supervised::Ran(ran.code))

@@ -75,7 +75,9 @@ mod session {
     pub fn build(cmd: std::process::Command, _: &str) -> Result<i32> {
         crate::command::passthrough(cmd)
     }
-    pub fn ready(_: std::process::Command, _: &str) {}
+    pub fn ready(_: std::process::Command, _: &str) -> Result<Option<i32>> {
+        Ok(None)
+    }
 }
 #[cfg(target_os = "linux")]
 mod tests_cache;
@@ -96,6 +98,7 @@ mod tests_cache {
     }
 }
 mod storage;
+mod target_lock;
 mod tools;
 mod watch;
 mod wire;

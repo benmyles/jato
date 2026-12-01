@@ -275,6 +275,69 @@ fn wait_for_writer(attempt: i32) -> bool {
     true
 }
 
+/// Queue bulk writers before they compete for SQLite's single WAL writer.
+/// Hold the file lock until SQLite commits or rolls back. An older Jato
+/// or another SQLite client may still own the WAL without holding this lock.
+struct WriteTransaction<'a> {
+    tx: Transaction<'a>,
+    _turn: File,
+}
+
+impl<'a> WriteTransaction<'a> {
+    fn begin(conn: &'a Connection, dir: &Path) -> Result<Self> {
+        ensure!(
+            conn.is_autocommit(),
+            "cache writer still has an open transaction"
+        );
+        let turn = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("index-writer.lock"))
+            .context("opening the cache writer lock")?;
+        loop {
+            match turn.lock() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                done => {
+                    done.context("acquiring the cache writer lock")?;
+                    break;
+                }
+            }
+        }
+        loop {
+            match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
+                Ok(tx) => return Ok(Self { tx, _turn: turn }),
+                // Only retry BEGIN, before any index row or object file has
+                // changed. A stale read snapshot cannot be upgraded by waiting.
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if matches!(
+                        e.extended_code,
+                        rusqlite::ffi::SQLITE_BUSY
+                            | rusqlite::ffi::SQLITE_BUSY_RECOVERY
+                            | rusqlite::ffi::SQLITE_BUSY_TIMEOUT
+                    ) && conn.is_autocommit() =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => return Err(e).context("starting the cache write transaction"),
+            }
+        }
+    }
+
+    fn commit(self) -> Result<()> {
+        self.tx
+            .commit()
+            .context("committing the cache write transaction")
+    }
+}
+
+impl<'a> std::ops::Deref for WriteTransaction<'a> {
+    type Target = Transaction<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
 fn filesystem(dir: &Path) -> Option<libc::statfs> {
     let name = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut info: libc::statfs = unsafe { std::mem::zeroed() };
@@ -390,6 +453,8 @@ impl Drop for Staged {
 }
 
 pub struct Restored {
+    /// Keep Cargo out until the caller has applied recorded removals too.
+    _cargo_locks: crate::target_lock::CargoLocks,
     pub detail: Vec<u8>,
     pub cost_ms: u64,
     pub bytes: u64,
@@ -1547,9 +1612,7 @@ impl Store {
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
         let time = now();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = WriteTransaction::begin(&self.conn, &self.dir)?;
         let added = tx.execute(
             "INSERT OR IGNORE INTO entries(key,recipe,used,cost_ms,manifest,detail)
              VALUES(?1,?2,?3,?4,?5,?6)",
@@ -2126,6 +2189,15 @@ impl Store {
         let _ = self.conn.execute_batch("COMMIT");
     }
 
+    /// End the snapshot even when lookup or restore returns an error. The
+    /// pooled connection may be used to publish a different request next.
+    pub fn read<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN")?;
+        let result = f(self);
+        self.conn.execute_batch("ROLLBACK")?;
+        result
+    }
+
     /// Earlier results for a command line, most recently used first. The
     /// records themselves are read one at a time as they are looked at: a
     /// whole build's is megabytes, and the first is usually the one.
@@ -2249,6 +2321,14 @@ impl Store {
         let most = std::thread::available_parallelism().map_or(8, |n| n.get());
         let target_root = roots.path(crate::roots::TARGET);
         let target_missing = tree && target_root.is_some_and(|t| fs::symlink_metadata(t).is_err());
+        let profiles = tree.then(|| crate::target_lock::Profiles::manifest(manifest));
+        let mut cargo_locks = crate::target_lock::CargoLocks::default();
+        if !target_missing && let (Some(profiles), Some(target)) = (&profiles, target_root) {
+            cargo_locks = profiles.lock(target)?;
+            if !manifest.target_holds(roots, self) {
+                return Ok(None);
+            }
+        }
         let todo: Vec<usize> = if !tree {
             (0..dests.len()).filter(|&i| !left(i)).collect()
         } else if target_missing {
@@ -2516,6 +2596,18 @@ impl Store {
         } else {
             None
         };
+        if target_missing && let (Some(profiles), Some(target)) = (&profiles, target_root) {
+            let dir = staging_target.as_deref().unwrap_or(target);
+            cargo_locks = match profiles.lock(dir) {
+                Ok(locks) => locks,
+                Err(e) => {
+                    if let Some(stage) = &staging_target {
+                        let _ = fs::remove_dir_all(stage);
+                    }
+                    return Err(e.into());
+                }
+            };
+        }
         if let Some(staging_dir) = &staging_target {
             for work in &mut sources {
                 if work.output.root == crate::roots::TARGET {
@@ -2730,6 +2822,19 @@ impl Store {
             && let Err(e) = fs::rename(staging_dir, target)
         {
             if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) {
+                if let Some(profiles) = &profiles {
+                    cargo_locks = match profiles.lock(target) {
+                        Ok(locks) => locks,
+                        Err(e) => {
+                            give_up(&staged, &staging_target);
+                            return Err(e.into());
+                        }
+                    };
+                }
+                if !manifest.target_holds(roots, self) {
+                    give_up(&staged, &staging_target);
+                    return Ok(None);
+                }
                 let mut fallback_ok = true;
                 for &at in &todo {
                     let out = &manifest.outputs[at];
@@ -2963,6 +3068,7 @@ impl Store {
             self.used.push(candidate.key);
         }
         Ok(Some(Restored {
+            _cargo_locks: cargo_locks,
             detail,
             cost_ms,
             bytes,
@@ -3286,9 +3392,7 @@ impl Store {
     pub fn retire(&mut self, key: &Digest) {
         let dir = self.dir.clone();
         let _ = (|| -> Result<()> {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = WriteTransaction::begin(&self.conn, &self.dir)?;
             let id: Option<i64> = tx
                 .query_row("SELECT id FROM entries WHERE key=?1", [key], |r| r.get(0))
                 .optional()?;
@@ -3425,9 +3529,7 @@ impl Store {
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
         let time = now();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = WriteTransaction::begin(&self.conn, &self.dir)?;
         let added = tx.execute(
             "INSERT OR IGNORE INTO entries(key,recipe,used,cost_ms,manifest,detail)
              VALUES(?1,?2,?3,?4,?5,?6)",
@@ -3547,13 +3649,12 @@ impl Store {
 
     // ---- bookkeeping ------------------------------------------------------
 
-    /// Write what this process learned in one transaction.
-    /// Move what the write-ahead log holds into the index, so that the
-    /// next process to open it has nothing to read back. Worth doing after
-    /// a whole build's worth of writes; skipped if anyone else is writing.
+    /// Publish pending bookkeeping and checkpoint what existing readers allow.
+    /// TRUNCATE can hold the WAL writer while waiting for another build's
+    /// read snapshot. PASSIVE never waits for those readers to finish.
     pub fn settle(&mut self) {
         self.flush();
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
     }
 
     pub fn flush(&mut self) {
@@ -3564,18 +3665,29 @@ impl Store {
         {
             return;
         }
-        let learned = std::mem::take(&mut self.learned);
-        let counts = std::mem::take(&mut self.counts);
-        let used = std::mem::take(&mut self.used);
-        let noted = std::mem::take(&mut self.noted);
-        let _ = (|| -> Result<()> {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            write_bookkeeping(&tx, &learned, &counts, &used, &noted, now())?;
-            tx.commit()?;
-            Ok(())
+        let result = (|| -> Result<()> {
+            let tx = WriteTransaction::begin(&self.conn, &self.dir)?;
+            write_bookkeeping(
+                &tx,
+                &self.learned,
+                &self.counts,
+                &self.used,
+                &self.noted,
+                now(),
+            )?;
+            tx.commit()
         })();
+        match result {
+            Ok(()) => {
+                self.learned.clear();
+                self.counts.clear();
+                self.used.clear();
+                self.noted.clear();
+            }
+            Err(e) => {
+                crate::command::log("cache", format_args!("could not flush bookkeeping: {e:#}"))
+            }
+        }
     }
 
     /// Evict down to `requested` bytes, or to the budget, and clear out
@@ -3586,9 +3698,7 @@ impl Store {
             None => self.budget()?,
         };
         let dir = self.dir.clone();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = WriteTransaction::begin(&self.conn, &self.dir)?;
         let before: u64 = tx.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
         evict(&tx, &dir, limit, limit)?;
         tx.execute(
@@ -3606,7 +3716,7 @@ impl Store {
         let after: u64 = tx.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
         sweep_strays(&tx, &dir)?;
         tx.commit()?;
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok((before - after, remove_earlier_formats(&dir)))
     }
 
@@ -4253,6 +4363,7 @@ mod tests {
         assert_eq!(ma.nlink(), 2);
         assert_eq!(ma.permissions().mode() & 0o777, 0o755);
 
+        drop(restored);
         // 2. Subsequent `fresh` check sees 0 files to restore.
         let mut damaged = false;
         let fresh = store
@@ -4272,6 +4383,7 @@ mod tests {
             .unwrap();
         assert!(!damaged);
         assert_eq!(fresh.files, 0);
+        drop(fresh);
 
         // 3. Overwriting both files in an existing target (`undo` path).
         fs::write(&a, vec![0u8; payload.len()]).unwrap();
