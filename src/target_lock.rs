@@ -97,8 +97,19 @@ impl Profiles {
         let mut held = CargoLocks::default();
         for profile in &self.0 {
             let dir = target.join(profile);
+            // Check the existing prefix before making a cross-target profile.
+            // A symlink at target/<triple> must not redirect mkdir outside.
+            fs::create_dir_all(target)?;
+            let root = target.canonicalize()?;
+            let ancestor = dir
+                .ancestors()
+                .find(|p| p.exists())
+                .ok_or_else(|| io::Error::other("Cargo target disappeared"))?;
+            if !ancestor.canonicalize()?.starts_with(&root) {
+                return Err(io::Error::other("Cargo profile resolves outside target"));
+            }
             fs::create_dir_all(&dir)?;
-            if !dir.canonicalize()?.starts_with(target.canonicalize()?) {
+            if !dir.canonicalize()?.starts_with(&root) {
                 return Err(io::Error::other("Cargo profile resolves outside target"));
             }
             let path = dir.join(".cargo-lock");
@@ -118,5 +129,24 @@ impl Profiles {
             held.0.push(lock);
         }
         Ok(held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_cross_target_lock_cannot_create_a_profile_outside_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let foreign = dir.path().join("foreign");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&foreign).unwrap();
+        symlink(&foreign, target.join("triple")).unwrap();
+        let profiles = Profiles::new(std::iter::once(Path::new("triple/debug/deps/libx.rmeta")));
+        assert!(profiles.lock(&target).is_err());
+        assert!(!foreign.join("debug").exists());
     }
 }
