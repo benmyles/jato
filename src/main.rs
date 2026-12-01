@@ -856,6 +856,25 @@ fn report(stats: &cas::Stats) -> String {
         "Saved      {:.1} s of earlier work not done again",
         count("saved_ms") as f64 / 1000.0
     );
+    let permits = &stats.permits;
+    if permits.minted == 0 {
+        let _ = writeln!(out, "Permits    unlimited");
+    } else if let (Some(held), Some(free)) = (permits.held, permits.available) {
+        let _ = writeln!(
+            out,
+            "Permits    {} configured, {} in shared pipe, {held} held, {free} available",
+            permits.minted, permits.in_pipe
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Permits    {} configured, kernel lock counts unavailable",
+            permits.minted
+        );
+    }
+    if let Some(n) = permits.legacy_pipe_bytes {
+        let _ = writeln!(out, "           legacy shared FIFO contains {n} bytes");
+    }
     let (noted, reported) = (count("noted"), count("reported"));
     if noted + reported > 0 {
         let _ = writeln!(

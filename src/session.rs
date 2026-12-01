@@ -88,20 +88,21 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()? != 0);
+            let place = place(r.byte()? != 0)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mounted = mount_real.as_deref().zip(mount_mp.as_deref());
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
             // The supervisor is already watching this process's children.
-            let ran = match command::run_piped(&argv, None, held.as_deref(), mounted) {
-                Ok((ran, _)) => ran,
-                // That command line needs the directory/mount it could not be
-                // started with. Cargo's own does not.
-                Err(_) if held.is_some() || mounted.is_some() => return Ok(None),
-                Err(e) => return Err(e),
-            };
+            let ran =
+                match command::run_piped(&argv, None, held.as_deref(), mounted, place.as_ref()) {
+                    Ok((ran, _)) => ran,
+                    // That command line needs the directory/mount it could not be
+                    // started with. Cargo's own does not.
+                    Err(_) if held.is_some() || mounted.is_some() => return Ok(None),
+                    Err(e) => return Err(e),
+                };
             drop(place);
             let mut w = Writer(Vec::new());
             w.number(ran.code as u32 as u64);
@@ -122,7 +123,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()? != 0);
+            let place = place(r.byte()? != 0)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
@@ -150,10 +151,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 cmd = Command::new(program);
                 cmd.args(args).env_remove("JATO_SESSION");
             }
-            if let Some(place) = place {
-                cmd.env(crate::jobs::HELD, "1");
-                place.keep_through_exec();
-            }
+            crate::jobs::Place::attach(place.as_ref(), &mut cmd);
             command::passthrough(cmd).map(Some)
         }
         SEED => {
@@ -161,16 +159,15 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()? != 0);
+            let place = place(r.byte()? != 0)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mounted = mount_real.as_deref().zip(mount_mp.as_deref());
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
             let mut cmd = Command::new(&argv[0]);
-            cmd.args(&argv[1..])
-                .env_remove("JATO_SESSION")
-                .env(crate::jobs::HELD, "1");
+            cmd.args(&argv[1..]).env_remove("JATO_SESSION");
+            crate::jobs::Place::attach(place.as_ref(), &mut cmd);
             let setup = if let Some((real, mp)) = mounted {
                 crate::mount::attach(&mut cmd, real, mp).is_ok()
             } else if let Some(dir) = &held {
@@ -179,10 +176,10 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 true
             };
             if !setup {
-                drop(place);
                 drop(stream);
                 let mut fallback = Command::new(program);
                 fallback.args(args).env_remove("JATO_SESSION");
+                crate::jobs::Place::attach(place.as_ref(), &mut fallback);
                 return command::passthrough(fallback).map(Some);
             }
             let status = match cmd.status() {
@@ -193,10 +190,8 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                         format_args!("target mount skipped: {e}"),
                     );
                     let mut fallback = Command::new(program);
-                    fallback
-                        .args(args)
-                        .env_remove("JATO_SESSION")
-                        .env(crate::jobs::HELD, "1");
+                    fallback.args(args).env_remove("JATO_SESSION");
+                    crate::jobs::Place::attach(place.as_ref(), &mut fallback);
                     fallback.status().context("starting the compiler")?
                 }
                 Err(e) => return Err(e).context("starting the compiler"),
@@ -213,7 +208,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()? != 0);
+            let place = place(r.byte()? != 0)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
@@ -245,6 +240,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 held.as_deref(),
                 mounted,
                 true,
+                place.as_ref(),
             ) {
                 Ok(done) => done,
                 Err(e) => {
@@ -252,10 +248,10 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                         &program.to_string_lossy(),
                         format_args!("not observed: {e:#}"),
                     );
-                    drop(place);
                     drop(stream);
                     let mut fallback = Command::new(program);
                     fallback.args(args).env_remove("JATO_SESSION");
+                    crate::jobs::Place::attach(place.as_ref(), &mut fallback);
                     return command::passthrough(fallback).map(Some);
                 }
             };
@@ -293,9 +289,11 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
 
 /// A place among the machine's running compilers, for a command that is
 /// one.
-fn place(compiles: bool) -> Option<crate::jobs::Place> {
-    let cache = crate::cas::cache_dir().ok()?;
-    compiles.then(|| crate::jobs::take(&cache))
+fn place(compiles: bool) -> Result<Option<crate::jobs::Place>> {
+    if !compiles {
+        return Ok(None);
+    }
+    Ok(Some(crate::jobs::take(&crate::cas::cache_dir()?)?))
 }
 
 // ---- the supervisor's side ------------------------------------------------

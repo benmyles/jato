@@ -1485,6 +1485,7 @@ pub fn run_piped(
     observed: Option<(&Job, &Store)>,
     held: Option<&Path>,
     mounted: Option<(&Path, &Path)>,
+    place: Option<&crate::jobs::Place>,
 ) -> Result<(Ran, Report)> {
     run_piped_config(
         argv,
@@ -1492,6 +1493,7 @@ pub fn run_piped(
         held,
         mounted,
         false,
+        place,
     )
 }
 
@@ -1501,13 +1503,14 @@ pub fn run_piped_config(
     held: Option<&Path>,
     mounted: Option<(&Path, &Path)>,
     strip_session: bool,
+    place: Option<&crate::jobs::Place>,
 ) -> Result<(Ran, Report)> {
     let begun = Instant::now();
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
-        .env(crate::jobs::HELD, "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::jobs::Place::attach(place, &mut cmd);
     if strip_session {
         cmd.env_remove("JATO_SESSION");
     }
@@ -6383,7 +6386,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
     // processor to run it on.
     let place = if job.tool || job.facts.compiles() {
         store.flush();
-        let place = crate::jobs::take(&store.dir);
+        let place = crate::jobs::take(&store.dir)?;
         waited(&job, &mut store, place.waited);
         Some(place)
     } else {
@@ -6415,10 +6418,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
                 // means anything.
                 cmd = original(program, args);
             }
-            if let Some(place) = place {
-                cmd.env(crate::jobs::HELD, "1");
-                place.keep_through_exec();
-            }
+            crate::jobs::Place::attach(place.as_ref(), &mut cmd);
             return passthrough(cmd);
         }
         Run::Seeding => {
@@ -6440,19 +6440,19 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
             if !setup {
                 drop(lock);
                 drop(store);
-                return passthrough(original(program, args));
+                let mut fallback = original(program, args);
+                crate::jobs::Place::attach(place.as_ref(), &mut fallback);
+                return passthrough(fallback);
             }
-            let status = match cmd.env(crate::jobs::HELD, "1").status() {
+            crate::jobs::Place::attach(place.as_ref(), &mut cmd);
+            let status = match cmd.status() {
                 Ok(status) => status,
                 Err(e) if job.mounted().is_some() || job.held().is_some() => {
                     log(job.name(), format_args!("target mount skipped: {e}"));
                     drop(lock);
                     drop(store);
                     let mut fallback = original(program, args);
-                    if let Some(place) = place {
-                        fallback.env(crate::jobs::HELD, "1");
-                        place.keep_through_exec();
-                    }
+                    crate::jobs::Place::attach(place.as_ref(), &mut fallback);
                     return passthrough(fallback);
                 }
                 Err(e) => return Err(e).context("starting the compiler"),
@@ -6467,7 +6467,13 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         Run::Recorded => (),
     }
     store.count(job.counter("miss"), 1);
-    let (ran, report) = match run_piped(&argv, Some((&job, &store)), job.held(), job.mounted()) {
+    let (ran, report) = match run_piped(
+        &argv,
+        Some((&job, &store)),
+        job.held(),
+        job.mounted(),
+        place.as_ref(),
+    ) {
         Ok(ran) => ran,
         Err(e) => {
             // The command may not have started at all. Run it plainly so
@@ -6475,7 +6481,9 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
             log(job.name(), format_args!("not observed: {e:#}"));
             drop(lock);
             drop(store);
-            return passthrough(original(program, args));
+            let mut fallback = original(program, args);
+            crate::jobs::Place::attach(place.as_ref(), &mut fallback);
+            return passthrough(fallback);
         }
     };
     drop(place);

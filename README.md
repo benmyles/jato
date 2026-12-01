@@ -9,7 +9,7 @@ Jato remembers whole Cargo builds, individual `rustc` / C / C++ / assembly compi
 - **Soundness by observation**: Uses Linux `seccomp_unotify` + a minimal read-note preload shim to observe every file, directory, symlink, and subprocess actually read — catching procedural macros, build scripts, linkers, and C headers automatically.
 - **Incremental `rustc` state across checkouts**: Saves and relocates `rustc` incremental state so your *first* edit in a brand-new worktree compiles incrementally instead of from scratch.
 - **Cached build scripts, C/C++, and parallel tests**: Caches hermetic `build.rs` executions (`OUT_DIR` + directives), C/C++/asm compilations started by build scripts, and passing hermetic test binaries, while running workspace test binaries in parallel.
-- **Built for multi-worktree & coding agents**: Zero idle daemon RAM, shared machine-wide jobserver FIFO so parallel builds don't thrash cores, Btrfs/XFS reflinks, optional RAM hot tier on ext4, a zero-dependency `file://` / `http://` remote cache, and a cache-backed shared `jato rust-analyzer` LSP multiplexer & transparent shim (with target pre-seeding, `jato check` `checkOnSave`, and 2–3 ms CLI semantic queries via `jato diag` / `def` / `refs` / `hover` / `symbols`).
+- **Built for multi-worktree & coding agents**: Zero idle daemon RAM, kernel-owned compiler slots shared by builds, Btrfs/XFS reflinks, optional RAM hot tier on ext4, a zero-dependency `file://` / `http://` remote cache, and a cache-backed shared `jato rust-analyzer` LSP multiplexer & transparent shim (with target pre-seeding, `jato check` `checkOnSave`, and 2–3 ms CLI semantic queries via `jato diag` / `def` / `refs` / `hover` / `symbols`).
 
 > **Platform**: Linux (`x86_64` and `aarch64`, kernel 5.5+). On macOS and Windows, `jato` passes commands straight through to Cargo.
 
@@ -134,7 +134,7 @@ Checking and building all 121 packages of **Olo** (1,502 Rust compilations, 113 
    - Content-addressed BLAKE3 store with an SQLite index and transactional commits.
    - **Btrfs / XFS**: zero-copy reflinks (`FICLONE`) — multiple worktrees share the exact same disk blocks.
    - **ext4 / non-cloning filesystems**: Zstandard compression, hardlink deduplication for identical large binaries, atomic fresh-target renames, and an optional uncompressed hot tier (`jato memory 64GiB`) served at page-cache speed.
-   - **Shared jobserver & coalescing**: File-locked compile slots + a shared machine-wide named-FIFO jobserver keep concurrent builds from oversubscribing cores; simultaneous identical compilations coalesce and run once. `queued_ms` sums compiler slot waits of at least 20 ms across all processes sharing the cache. Concurrent waits overlap.
+   - **Shared jobserver & coalescing**: Each admitted compiler PID owns a numbered POSIX lock across exec. The kernel frees it on exit, including SIGKILL, even if a forked helper keeps the descriptor. Cargo uses a private named FIFO for scheduling within each build. Cargo and running test binaries reserve zero global compiler slots. Simultaneous identical compilations coalesce and run once. `queued_ms` sums compiler slot waits of at least 20 ms across all processes sharing the cache. Concurrent waits overlap.
 
 ---
 
@@ -211,7 +211,7 @@ Remote fetches verify manifest keys, local inputs *before* downloading blobs, an
 | Command or variable | Default / Purpose |
 | --- | --- |
 | `JATO_CACHE_DIR` | Cache directory (`$XDG_CACHE_HOME/jato` or `~/.cache/jato`). Builds sharing it share results and CPU slots. |
-| `JATO_JOBS` | Max concurrent compilers / default parallel test binaries across builds sharing the cache (default: CPU count; `0` disables). |
+| `JATO_JOBS` | Max concurrent compiler processes / default parallel test binaries across builds sharing the cache (default: CPU count; `0` disables). |
 | `JATO_PARALLEL_TESTS` | Max test binaries `jato test` runs at once (`0` or `1` runs serially; overrides `Cargo.toml`). |
 | `JATO_TEST_THREADS` | Override the per-binary thread count. Set to `0` to leave `RUST_TEST_THREADS` as supplied by Cargo. |
 | `JATO_KEY_ENV=A,B` | Extra environment variables read by procedural macros via `std::env::var`. |

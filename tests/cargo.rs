@@ -4327,6 +4327,20 @@ fn twelve_parts(p: &Project) {
 }
 
 #[test]
+fn compiler_permits_follow_process_death_while_another_build_remains_active() {
+    if !observes() {
+        return;
+    }
+    let temp = scratch();
+    success(
+        Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/permits.py"))
+            .arg(env!("CARGO_BIN_EXE_jato"))
+            .arg(temp.path()),
+    );
+}
+
+#[test]
 fn builds_sharing_a_cache_take_turns_at_the_processors() {
     if !observes() {
         return;

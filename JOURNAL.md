@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-01 — recover compiler capacity on process death
+
+- A reader killed after taking bytes from a continuously open shared FIFO lost those credits indefinitely. The global capacity now consists of numbered compiler slots. A wrapper reserves a slot until the actual compiler takes a process-owned record lock. Cargo and test bodies own no global permit. Private Cargo jobservers isolate GNU scheduling credits within one build.
+- Exercised SIGKILL against a reserving wrapper, the supervising Jato, Cargo, a compiler wrapper, rustc, a build-script C compiler, and a test process. An independent build stayed active through the integration scenarios. All three slots could be used together after the kills, with a drained private FIFO and 40 injected legacy bytes.
+
 ## 2026-11-30 — stale test binaries in populated targets
 
 - The six Olo runs at 20:37–20:50 UTC logged whole-build misses and executed the failing agent-screen binary. Plain Cargo’s earlier phase-1 run already produced the same panic at line 2638 and the same keys. The second checkout’s reflog begins at 21:03 and it contains the same committed source blob. The available artifacts establish that the earlier target was stale, but do not identify who first put the binary there.

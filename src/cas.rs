@@ -315,6 +315,7 @@ fn fine_grained_times() -> bool {
 
 #[derive(Serialize)]
 pub struct Stats {
+    pub permits: crate::jobs::PermitStats,
     pub directory: PathBuf,
     pub limit_bytes: u64,
     pub memory_bytes: u64,
@@ -3563,6 +3564,7 @@ impl Store {
             .map(|m| m.len())
             .sum();
         Ok(Stats {
+            permits: crate::jobs::stats(&self.dir),
             directory: self.dir.clone(),
             limit_bytes: self.budget()?,
             memory_bytes: self.memory_budget()?,

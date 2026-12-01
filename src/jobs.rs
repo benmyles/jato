@@ -15,6 +15,9 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, TryLockError};
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -23,14 +26,13 @@ use std::time::{Duration, Instant};
 /// turn does not wait for a second one.
 pub const HELD: &str = "JATO_JOB";
 
-/// A place among the running compilers.
+/// A compiler wrapper reserves a slot with flock. Just before exec the
+/// actual compiler converts that reservation to a process-owned POSIX lock.
 pub struct Place {
-    file: Option<File>,
-    /// How long it took to get.
+    slot: Option<(usize, std::sync::Arc<File>)>,
     pub waited: Duration,
 }
 
-/// How many compilers may run at once. Zero means any number.
 pub fn limit() -> usize {
     match std::env::var("JATO_JOBS") {
         Ok(value) => value.trim().parse().unwrap_or(0),
@@ -47,20 +49,36 @@ fn lock(file: &File) -> io::Result<()> {
     }
 }
 
-/// Wait for a place. Anything that goes wrong with the locks themselves
-/// lets the compiler run: a build must never stop for want of bookkeeping.
-pub fn take(cache: &Path) -> Place {
-    if std::env::var_os(HELD).is_some() {
-        return Place::free();
+fn slot_lock(fd: RawFd, op: libc::c_int) -> io::Result<libc::flock> {
+    let mut l: libc::flock = unsafe { std::mem::zeroed() };
+    l.l_type = libc::F_WRLCK as _;
+    l.l_whence = libc::SEEK_SET as _;
+    loop {
+        if unsafe { libc::fcntl(fd, op, &raw mut l) } != -1 {
+            return Ok(l);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+pub fn take(cache: &Path) -> io::Result<Place> {
+    let dir = cache.join("locks/jobs");
+    if let Some(marker) = std::env::var_os(HELD)
+        && inherited_slot(&dir, &marker)
+    {
+        return Ok(Place::free());
     }
     take_one_of(cache, limit())
 }
 
-fn take_one_of(cache: &Path, limit: usize) -> Place {
+fn take_one_of(cache: &Path, limit: usize) -> io::Result<Place> {
     if limit == 0 {
-        return Place::free();
+        return Ok(Place::free());
     }
-    let dir = cache.join("locks").join("jobs");
+    let dir = cache.join("locks/jobs");
     let open = |name: &str| {
         fs::OpenOptions::new()
             .create(true)
@@ -69,79 +87,209 @@ fn take_one_of(cache: &Path, limit: usize) -> Place {
             .open(dir.join(name))
     };
     let begun = Instant::now();
-    if fs::create_dir_all(&dir).is_err() {
-        return Place::free();
-    }
-    let mut places: Vec<Option<File>> = (0..limit).map(|_| None).collect();
-    // Compilers started together begin at different places.
+    fs::create_dir_all(&dir)?;
     let first = std::process::id() as usize % limit;
-    let look = |places: &mut Vec<Option<File>>| -> Result<Option<File>, ()> {
-        for at in 0..limit {
-            let i = (first + at) % limit;
-            if places[i].is_none() {
-                places[i] = open(&i.to_string()).ok();
+    let look = || -> io::Result<Option<Place>> {
+        for i in (first..limit).chain(0..first) {
+            let mut file = open(&i.to_string())?;
+            if file.as_raw_fd() == crate::command::HELD_FD {
+                file = file.try_clone()?;
             }
-            let Some(file) = &places[i] else {
-                return Err(());
-            };
             match file.try_lock() {
-                Ok(()) => return Ok(places[i].take()),
-                Err(TryLockError::WouldBlock) => (),
-                Err(TryLockError::Error(_)) => return Err(()),
+                Ok(()) => (),
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+            if slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type == libc::F_UNLCK as libc::c_short
+            {
+                return Ok(Some(Place {
+                    slot: Some((i, file.into())),
+                    waited: begun.elapsed(),
+                }));
             }
         }
         Ok(None)
     };
-    // A free place is taken at once, with no lock that many compilers
-    // starting together would have to pass through one by one.
-    match look(&mut places) {
-        Ok(Some(file)) => {
-            return Place {
-                file: Some(file),
-                waited: begun.elapsed(),
-            };
-        }
-        Ok(None) => (),
-        Err(()) => return Place::free(),
+    if let Some(slot) = look()? {
+        return Ok(slot);
     }
-    // With none free, wait in line. Whoever is first looks every few
-    // milliseconds, which is sooner than a build can start the compiler
-    // that would take a place just given up.
-    let Ok(turn) = open("turn") else {
-        return Place::free();
-    };
-    if lock(&turn).is_err() {
-        return Place::free();
-    }
+    let turn = open("turn")?;
+    lock(&turn)?;
     loop {
-        match look(&mut places) {
-            Ok(Some(file)) => {
-                return Place {
-                    file: Some(file),
-                    waited: begun.elapsed(),
-                };
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-            Err(()) => return Place::free(),
+        if let Some(slot) = look()? {
+            return Ok(slot);
         }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
 impl Place {
     fn free() -> Self {
         Self {
-            file: None,
+            slot: None,
             waited: Duration::ZERO,
         }
     }
 
-    /// Keep the place for the program this process is about to become.
-    pub fn keep_through_exec(mut self) {
-        use std::os::fd::AsRawFd;
-        if let Some(file) = self.file.take() {
-            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
-            std::mem::forget(file);
+    /// The flock bridges fork to exec. The record lock survives exec in
+    /// this PID but is never inherited by a forked linker or daemon. The
+    /// parent may die before or after handoff without duplicating a slot.
+    pub fn attach(place: Option<&Self>, cmd: &mut Command) {
+        let Some((slot, file)) = place.and_then(|p| p.slot.as_ref()) else {
+            return;
+        };
+        let file = file.clone();
+        cmd.env(HELD, format!("slot:{slot}:{}", file.as_raw_fd()));
+        unsafe {
+            cmd.pre_exec(move || {
+                let fd = file.as_raw_fd();
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                slot_lock(fd, libc::F_SETLKW)?;
+                // Same open description as the wrapper. From now on only
+                // the process lock counts, even if the wrapper is still
+                // draining a pipe a grandchild kept open.
+                file.unlock()
+            });
         }
+    }
+}
+
+// Verify the compiler owner, even if an intermediate helper closed its
+// inherited descriptors. Reading fdinfo cannot release this process's own
+// POSIX locks (opening and closing a second fd on the inode would).
+fn inherited_slot(dir: &Path, marker: &OsStr) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let expected = marker
+        .to_str()
+        .and_then(|m| m.strip_prefix("slot:")?.split_once(':'))
+        .and_then(|(n, fd)| {
+            Some((
+                dir.join(n.parse::<usize>().ok()?.to_string())
+                    .metadata()
+                    .ok()?,
+                fd.parse::<RawFd>().ok()?,
+            ))
+        });
+    if expected.is_none() && marker != "1" {
+        return false;
+    }
+    let mut pid = std::process::id();
+    while pid > 1 {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        let owns = |fd: &OsStr, kind: &str| {
+            fs::read_to_string(proc.join("fdinfo").join(fd)).is_ok_and(|info| {
+                info.lines().any(|line| {
+                    let mut f = line.split_whitespace();
+                    f.next() == Some("lock:")
+                        && f.next().is_some()
+                        && f.next() == Some(kind)
+                        && f.next() == Some("ADVISORY")
+                        && f.next() == Some("WRITE")
+                        && f.next().and_then(|s| s.parse().ok()) == Some(pid)
+                })
+            })
+        };
+        if let Some((meta, fd)) = &expected {
+            let name = fd.to_string();
+            if proc
+                .join("fd")
+                .join(&name)
+                .metadata()
+                .is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+                && owns(OsStr::new(&name), "POSIX")
+            {
+                return true;
+            }
+        } else if let Ok(fds) = fs::read_dir(proc.join("fd")) {
+            // A compiler launched before the rolling upgrade.
+            if fds.flatten().any(|fd| {
+                fs::read_link(fd.path()).is_ok_and(|p| {
+                    p.parent() == Some(dir)
+                        && p.file_name()
+                            .and_then(OsStr::to_str)
+                            .is_some_and(|s| s.parse::<usize>().is_ok())
+                }) && owns(&fd.file_name(), "FLOCK")
+            }) {
+                return true;
+            }
+        }
+        let Ok(stat) = fs::read_to_string(proc.join("stat")) else {
+            break;
+        };
+        let Some(parent) = stat
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(1)?.parse::<u32>().ok())
+        else {
+            break;
+        };
+        pid = parent;
+    }
+    false
+}
+
+// Query the actual inode. Btrfs can expose a different device number in
+// /proc/locks from the one returned by stat on a subvolume.
+fn held_slots(dir: &Path, limit: usize) -> io::Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut held = 0;
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_none_or(|n| n >= limit)
+        {
+            continue;
+        }
+        let file = File::open(entry.path())?;
+        held += match file.try_lock_shared() {
+            Ok(()) => usize::from(
+                slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16,
+            ),
+            Err(TryLockError::WouldBlock) => 1,
+            Err(TryLockError::Error(e)) => return Err(e),
+        };
+    }
+    Ok(held)
+}
+
+#[derive(serde::Serialize)]
+pub struct PermitStats {
+    pub minted: usize,
+    pub in_pipe: usize,
+    pub held: Option<usize>,
+    pub available: Option<usize>,
+    pub legacy_pipe_bytes: Option<usize>,
+}
+
+pub fn stats(cache: &Path) -> PermitStats {
+    let dir = cache.join("locks/jobs");
+    let minted = limit();
+    let held = held_slots(&dir, minted).ok();
+    let legacy_pipe_bytes = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(dir.join("tokens-shared"))
+        .ok()
+        .and_then(|fifo| {
+            let mut n: libc::c_int = 0;
+            (fifo.metadata().ok()?.file_type().is_fifo()
+                && unsafe { libc::ioctl(fifo.as_raw_fd(), libc::FIONREAD, &raw mut n) } == 0)
+                .then_some(n as usize)
+        });
+    PermitStats {
+        minted,
+        in_pipe: 0,
+        held,
+        available: held.map(|n| minted - n),
+        legacy_pipe_bytes,
     }
 }
 
@@ -164,148 +312,17 @@ pub fn named_pipe(value: &OsStr) -> Option<PathBuf> {
     (end > 0).then(|| PathBuf::from(OsStr::from_bytes(&rest[..end])))
 }
 
-/// A shared machine-wide jobserver FIFO coordinated across concurrent builds
-/// sharing a cache directory, or a private per-build FIFO when `JATO_JOBS=0`.
+/// Each Cargo process has a private GNU jobserver. Its scheduling bytes
+/// have no claim on the global compiler slots.
 pub struct Tokens {
     path: PathBuf,
-    /// Held open both ways, so that the tokens stay in the pipe while no
-    /// compiler has it open and nobody waits to open it.
-    pipe: Option<File>,
-    shared: Option<SharedJobserver>,
-}
-
-struct SharedJobserver {
-    coord_path: PathBuf,
-    active: File,
-    holds_token: bool,
-    pool: usize,
+    pipe: std::sync::Arc<File>,
 }
 
 impl Drop for Tokens {
     fn drop(&mut self) {
-        use std::io::Write;
-        use std::os::fd::AsRawFd;
-        let Some(shared) = self.shared.take() else {
-            drop(self.pipe.take());
-            let _ = fs::remove_file(&self.path);
-            return;
-        };
-        let coord = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&shared.coord_path)
-            .ok();
-        if let Some(ref c) = coord {
-            let _ = lock(c);
-        }
-        // If we can atomically upgrade our shared lock to exclusive, no other
-        // active build is using the shared FIFO and we clean it up cleanly.
-        match shared.active.try_lock() {
-            Ok(()) => {
-                drop(self.pipe.take());
-                let _ = fs::remove_file(&self.path);
-            }
-            Err(_) => {
-                // Other builds are still active on this FIFO. Return our token
-                // unless the FIFO is already full at `pool - 1`.
-                if shared.holds_token
-                    && let Some(mut pipe) = self.pipe.take()
-                {
-                    let mut avail: libc::c_int = 0;
-                    let ok = unsafe {
-                        libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut avail) == 0
-                    };
-                    if !ok || (avail as usize) < shared.pool.saturating_sub(1) {
-                        let _ = pipe.write(b"|");
-                    }
-                }
-            }
-        }
-        drop(shared.active);
-        drop(coord);
+        let _ = fs::remove_file(&self.path);
     }
-}
-
-fn acquire_shared_fifo(dir: &Path, pool: usize) -> Option<Tokens> {
-    use std::io::{Read, Write};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    let coord_path = dir.join("shared-coord.lock");
-    let coord = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&coord_path)
-        .ok()?;
-    lock(&coord).ok()?;
-    let active = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("shared-active.lock"))
-        .ok()?;
-    let path = dir.join("tokens-shared");
-    let tokens = match active.try_lock() {
-        Ok(()) => {
-            // No other build holds LOCK_SH (even if an earlier build crashed
-            // with SIGKILL, the kernel released its lock). Recreate a fresh
-            // FIFO with `pool - 1` tokens (1 implicit token belongs to us).
-            let _ = fs::remove_file(&path);
-            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-            if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
-                return None;
-            }
-            let made = (|| {
-                let mut pipe = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&path)
-                    .ok()?;
-                pipe.write_all(&vec![b'|'; pool - 1]).ok()?;
-                active.lock_shared().ok()?;
-                Some(Tokens {
-                    path: path.clone(),
-                    pipe: Some(pipe),
-                    shared: Some(SharedJobserver {
-                        coord_path: coord_path.clone(),
-                        active,
-                        holds_token: true,
-                        pool,
-                    }),
-                })
-            })();
-            if made.is_none() {
-                let _ = fs::remove_file(&path);
-            }
-            made
-        }
-        Err(TryLockError::WouldBlock) => {
-            active.lock_shared().ok()?;
-            let mut pipe = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&path)
-                .ok()?;
-            let mut byte = [0u8; 1];
-            let holds_token = matches!(pipe.read(&mut byte), Ok(1));
-            Some(Tokens {
-                path,
-                pipe: Some(pipe),
-                shared: Some(SharedJobserver {
-                    coord_path,
-                    active,
-                    holds_token,
-                    pool,
-                }),
-            })
-        }
-        Err(TryLockError::Error(_)) => None,
-    };
-    drop(coord);
-    tokens
 }
 
 fn acquire_private_fifo(dir: &Path, jobs: usize) -> Option<Tokens> {
@@ -316,7 +333,30 @@ fn acquire_private_fifo(dir: &Path, jobs: usize) -> Option<Tokens> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
-    let path = dir.join(format!("tokens-{}-{nanos:x}", std::process::id()));
+    let coord = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("local-coord.lock"))
+        .ok()?;
+    lock(&coord).ok()?;
+    // A SIGKILL can leave a name behind. The FIFO lease is inherited by
+    // Cargo, so a surviving Cargo can still pass its name to new children.
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        if !entry.file_name().as_bytes().starts_with(b"tokens-local-") {
+            continue;
+        }
+        if let Ok(f) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(entry.path())
+            && f.metadata().is_ok_and(|m| m.file_type().is_fifo())
+            && f.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let path = dir.join(format!("tokens-local-{}-{nanos:x}", std::process::id()));
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
         return None;
@@ -329,11 +369,17 @@ fn acquire_private_fifo(dir: &Path, jobs: usize) -> Option<Tokens> {
             .open(&path)
             .ok()?;
         // Cargo holds one itself, as make's rules have it.
-        pipe.write_all(&vec![b'|'; jobs - 1]).ok()?;
+        pipe.lock_shared().ok()?;
+        let fill = [b'|'; 4096];
+        let mut left = jobs - 1;
+        while left > 0 {
+            let batch = left.min(fill.len());
+            pipe.write_all(&fill[..batch]).ok()?;
+            left -= batch;
+        }
         Some(Tokens {
             path: path.clone(),
-            pipe: Some(pipe),
-            shared: None,
+            pipe: pipe.into(),
         })
     })();
     if tokens.is_none() {
@@ -354,11 +400,8 @@ fn acquire_private_fifo(dir: &Path, jobs: usize) -> Option<Tokens> {
 /// time there. A pipe with a name is found by that name, nothing has to
 /// be inherited, and Cargo starts a compiler without a copy of itself.
 ///
-/// Concurrent builds sharing the same cache directory share one machine-wide
-/// FIFO (`tokens-shared`) so Cargo, rustc `-Zthreads`, LLVM codegen threads,
-/// and GNU `make` coordinate under a single global token pool (unless
-/// `JATO_JOBS=0` disables cross-build capping, in which case a private FIFO is
-/// used).
+/// The FIFO schedules parallel work within this Cargo invocation. Global
+/// admission happens only when a compiler actually runs.
 ///
 /// The number of tokens is the one Cargo would have chosen (or `JATO_JOBS`),
 /// and only where nothing says another: no option, variable or configuration
@@ -396,11 +439,16 @@ pub fn offer(cmd: &mut Command, cache: &Path) -> Option<Tokens> {
         return None;
     }
     fs::create_dir_all(&dir).ok()?;
-    let tokens = if unlimited {
-        acquire_private_fifo(&dir, jobs)?
-    } else {
-        acquire_shared_fifo(&dir, jobs).or_else(|| acquire_private_fifo(&dir, jobs))?
-    };
+    let tokens = acquire_private_fifo(&dir, jobs)?;
+    let lease = tokens.pipe.clone();
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(lease.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut said = OsString::from(format!("-j{jobs} --jobserver-auth=fifo:"));
     said.push(&tokens.path);
     cmd.env(TOLD_IN[0], said);
@@ -590,15 +638,50 @@ mod tests {
     }
 
     #[test]
+    fn sigkill_releases_a_wrapper_reservation_before_exec() {
+        const CHILD: &str = "JATO_TEST_RESERVATION_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = Path::new(&dir);
+            let _place = take_one_of(dir, 1).unwrap();
+            fs::write(dir.join("ready"), []).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "jobs::tests::sigkill_releases_a_wrapper_reservation_before_exec",
+            ])
+            .env(CHILD, dir.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let begun = Instant::now();
+        while !dir.path().join("ready").exists() {
+            assert!(begun.elapsed() < Duration::from_secs(30));
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let jobs = dir.path().join("locks/jobs");
+        assert_eq!(held_slots(&jobs, 1).unwrap(), 1);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(held_slots(&jobs, 1).unwrap(), 0);
+        assert!(take_one_of(dir.path(), 1).unwrap().slot.is_some());
+    }
+
+    #[test]
     fn no_more_than_the_limit_hold_a_place_and_the_next_gets_one_freed() {
         let dir = tempfile::tempdir().unwrap();
-        let first = take_one_of(dir.path(), 2);
-        let second = take_one_of(dir.path(), 2);
-        assert!(first.file.is_some() && second.file.is_some());
+        let first = take_one_of(dir.path(), 2).unwrap();
+        let second = take_one_of(dir.path(), 2).unwrap();
+        assert!(first.slot.is_some() && second.slot.is_some());
         let (sent, got) = mpsc::channel();
         let cache = dir.path().to_owned();
         let waiter = std::thread::spawn(move || {
-            let third = take_one_of(&cache, 2);
+            let third = take_one_of(&cache, 2).unwrap();
             sent.send(third.waited).unwrap();
             third
         });
@@ -607,50 +690,11 @@ mod tests {
         let waited = got.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(waited >= Duration::from_millis(100), "{waited:?}");
         let third = waiter.join().unwrap();
-        assert!(third.file.is_some());
+        assert!(third.slot.is_some());
         // No limit, and no directory to keep locks in, both mean go ahead.
-        assert!(take_one_of(dir.path(), 0).file.is_none());
-        assert!(take_one_of(Path::new("/proc/nowhere"), 2).file.is_none());
+        assert!(take_one_of(dir.path(), 0).unwrap().slot.is_none());
+        assert!(take_one_of(Path::new("/proc/nowhere"), 2).is_err());
         drop((second, third));
-        assert!(take_one_of(dir.path(), 1).file.is_some());
-    }
-
-    #[test]
-    fn shared_jobserver_shares_one_fifo_and_cleans_up_when_last_build_exits() {
-        use std::os::fd::AsRawFd;
-        let dir = tempfile::tempdir().unwrap();
-        let fifo_bytes = |t: &Tokens| -> usize {
-            let mut avail: libc::c_int = 0;
-            let fd = t.pipe.as_ref().unwrap().as_raw_fd();
-            assert_eq!(
-                unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut avail) },
-                0
-            );
-            avail as usize
-        };
-        let t1 = acquire_shared_fifo(dir.path(), 4).expect("first acquires shared fifo");
-        assert!(t1.path.exists());
-        assert_eq!(fifo_bytes(&t1), 3);
-
-        let t2 = acquire_shared_fifo(dir.path(), 4).expect("second joins same shared fifo");
-        assert_eq!(t1.path, t2.path);
-        // 1 implicit for t1 + 1 implicit for t2 + 2 in FIFO = 4 total.
-        assert_eq!(fifo_bytes(&t2), 2);
-
-        let shared_path = t1.path.clone();
-        // Dropping first build while second is active keeps the FIFO and returns 1 token.
-        drop(t1);
-        assert!(shared_path.exists());
-        assert_eq!(fifo_bytes(&t2), 3);
-
-        // Dropping the last active build unlinks the shared FIFO cleanly.
-        drop(t2);
-        assert!(!shared_path.exists());
-
-        // A new build after idle recreates it cleanly with full tokens.
-        let t3 = acquire_shared_fifo(dir.path(), 4).expect("recreates after idle");
-        assert_eq!(fifo_bytes(&t3), 3);
-        drop(t3);
-        assert!(!shared_path.exists());
+        assert!(take_one_of(dir.path(), 1).unwrap().slot.is_some());
     }
 }
