@@ -6,7 +6,7 @@ Jato is a Cargo build and test cache with a shared Rust language server for Linu
 - **Bring a build to a new checkout.** `jato build` and `jato check` can restore a whole Cargo command into an empty target directory when its inputs match. After an edit, Cargo can build on the dependencies and compiler state Jato kept.
 - **Reuse a passing test.** `jato test` checks the test executable and the files, fixtures, and subprocesses it used. It can replay the recorded pass or run the binary again. `jato why` shows which happened.
 
-On Ruff, asking for a method’s definition from the terminal took **14.0 ms** with a warm analyzer. Checking a saved repair and confirming it with rustc took **812 ms**. [Ruff measurements with Jato 0.20.14](bench/README.md#from-a-saved-edit-to-an-answer)
+With a warm cache, building Ruff’s CLI in a new checkout with no `target/` took **1.90 s with Jato**, 38.35 s with Kache and 69.72 s with sccache. Each median comes from three independent trials. [Ruff measurements with Jato 0.20.14](bench/README.md#build-the-ruff-cli)
 
 ## Install
 
@@ -66,18 +66,31 @@ The definition is in `line_index.rs` at line 222. Changing the call to `false` m
 
 The terminal commands start the service automatically. Use `jato rust-analyzer shim install` to connect your editor too, or leave `jato watch` running for compiler checks on save. If a large workspace is loading, `jato rust-analyzer status` shows waiting diagnostic requests and load errors. `jato diag --timeout 240 FILE` gives a query up to four minutes. The default for diagnostics is ten minutes, including any compiler verification.
 
-| Ruff edit loop, median time | Jato CLI | Standalone rust-analyzer in an editor |
+| Ruff edit loop, median elapsed time | Jato CLI | Standalone rust-analyzer in an editor |
 | --- | ---: | ---: |
-| Cold start to the first type error | 7.22 s | 10.64 s |
-| Report a saved type error | 363.8 ms | 61.9 ms |
-| Confirm a saved repair | 811.9 ms | 54.5 ms |
-| Go to definition | 14.0 ms | 0.8 ms |
+| Cold start to the first correct type error | 7.22 s | 10.64 s |
+| Save an edit and report the type mismatch (warm) | 363.8 ms | 61.9 ms |
+| Save the repair and get a clean result (warm) | 812 ms | 54 ms |
+| Go to definition (warm) | 14.0 ms | 0.8 ms |
 
-Each Jato timing includes starting the CLI. Jato also checked the repair with rustc. The editor held one connection to rust-analyzer. [Raw diagnostic timings and commands](bench/README.md#from-a-saved-edit-to-an-answer)
+Each Jato timing includes starting the CLI. Jato also waited for rustc to confirm the repair. The editor kept a connection open and used its analyzer for the repair. For edits that needed rustc to confirm E0282, `jato diag` took **1.18 s** at the median after the first compiler verification. [Diagnostic timings and raw samples](bench/README.md#from-a-saved-edit-to-an-answer)
 
-## Compare builds on Ruff
+## Jato, Kache, and sccache on Ruff
 
-The Ruff benchmark builds the CLI, checks all 55 workspace packages, and reruns the parser tests. Jato, Kache, and sccache each use a private cache and the same number of Cargo jobs. [Run the comparison](bench/README.md#reproduce-the-ruff-runs)
+Ruff is a Python linter and formatter written in Rust. Cargo reported 314 compilations to build its CLI from scratch. We measured its development profile on a shared Fedora server with 32 physical cores and 64 hardware threads. All three tools used Rust 1.100.0, private local caches and eight Cargo jobs apiece. Matching commands started together. [Pinned Ruff 0.17.6 source](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
+
+| Task (median seconds) | Jato 0.20.14 | Kache 2.4.0 | sccache 0.20.1 |
+| --- | ---: | ---: | ---: |
+| Build the CLI with an empty cache and target | 138.11 | 120.03 | 96.31 |
+| Rebuild the CLI after deleting its target | 0.943 | 13.52 | 35.59 |
+| Build the CLI in another checkout | 1.90 | 38.35 | 69.72 |
+| Rebuild after further edits to the CLI | 2.52 | 2.83 | 2.27 |
+| Check the parser in a fresh Git worktree | 0.153 | 4.24 | 6.62 |
+| Check the parser in a worktree edited before its first check | 1.01 | 5.54 | 7.65 |
+| Check the parser after undoing the edit | 0.053 | 0.909 | 0.294 |
+| Rerun all 811 parser tests | 0.625 | 0.940 | 0.958 |
+
+The CLI verification ran the executable after every build and checked its output after edits and undo. The parser workload ran unit, integration and documentation tests. [All scenarios, load averages and reproduction commands](bench/README.md#ruff)
 
 ## Try a build restore
 
@@ -125,6 +138,8 @@ Cargo groups tests into executables. `jato test` can run several of them in para
 
 Before reusing a pass, Jato checks the executable, arguments, environment, and files the tests used. It skips recording a run that contacts an external service, leaves changes on disk, or leaves a child process running.
 
+On Ruff, changing only the Python input of a previously cached parser test made that test run and fail. Restoring the input brought back its original pass. [Four runs with the same Rust test binary](bench/README.md#a-test-pass-after-a-fixture-changes)
+
 Jato can replay a pass even for a test that reads the clock or draws a random number. To exercise those tests again, force a fresh run.
 
 ```sh
@@ -158,6 +173,8 @@ Jato normally stores its cache in `~/.cache/jato`, or in `$XDG_CACHE_HOME/jato` 
 Run `jato limit` to see the budget or `jato limit 64GiB` to set it to 64 GiB. If multiple machines have access to a shared directory, `jato remote file:///mnt/shared/jato-cache` lets them exchange recorded results.
 
 ## Editors and coding agents
+
+Two editors working in separate Ruff worktrees used **1.00 GiB** of proportional resident memory with Jato’s shared analyzer and **2.43 GiB** with two standalone analyzers. Both editors returned the error at the correct line in their own worktree. [Editor memory measurements](bench/README.md#two-editors-in-two-worktrees)
 
 Run `jato rust-analyzer status` to see the connected editors and worktrees. Use `jato diag --check FILE` to get rustc diagnostics for a saved file, and add `--json` to semantic queries when another tool needs the result. To run your tests on save, use `jato watch -- test`.
 

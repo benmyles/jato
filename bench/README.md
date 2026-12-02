@@ -2,7 +2,7 @@
 
 ## Ruff
 
-On December 2, 2026, we measured Jato 0.20.14, Kache 2.4.0 and sccache 0.20.1 on Ruff 0.17.6. The full CLI workload builds a working linter and formatter. The parser workload checks a single package and runs its unit, integration and documentation tests. The workspace workload checks all 55 packages. [Ruff source at the measured commit](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
+On December 2, 2026, we measured Jato 0.20.14, Kache 2.4.0 and sccache 0.20.1 on Ruff 0.17.6. The full CLI workload builds a working linter and formatter. The parser workload checks a single package and runs its unit, integration and documentation tests. The reproduction commands also cover all 55 workspace packages. [Ruff source at the measured commit](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
 
 ### How the builds were measured
 
@@ -10,18 +10,88 @@ The host is a shared Fedora 44 server with an AMD EPYC 9354, 32 cores, 64 hardwa
 
 Each tool got its own Git checkout, targets, local build cache, and daemon where applicable. The build comparison gave Cargo eight jobs per tool and started all three tools together at each step. Each of the three trials started with empty targets and empty build caches. Cargo used a pre-fetched registry offline. Linux managed its filesystem page cache throughout. The diagnostic and editor measurements overlapped part of the CLI build comparison on this shared host.
 
-The Jato release executable used for the measurements was built from the tagged source. Kache used its Cargo shim, compiler wrapper and new-target seeding. sccache was configured to cache incremental crates and recognize all four checkout roots. All three tools could cache C compilations. Each cache had a 40 GiB budget. [Kache setup](https://github.com/kunobi-ninja/kache/blob/v2.4.0/docs/getting-started/worktrees.mdx) · [sccache Rust settings](https://github.com/mozilla/sccache/blob/v0.20.1/docs/Rust.md)
+The Jato release executable used for the measurements was built from the tagged source. The environment record includes its SHA-256. Kache used its Cargo shim, compiler wrapper and new-target seeding. sccache was configured to cache incremental crates and recognize all four checkout roots. All three tools could cache C compilations. Each cache had a 40 GiB budget. [Kache setup](https://github.com/kunobi-ninja/kache/blob/v2.4.0/docs/getting-started/worktrees.mdx) · [sccache Rust settings](https://github.com/mozilla/sccache/blob/v0.20.1/docs/Rust.md)
+
+The build and test tables report median elapsed seconds. Each build or check row has three samples per tool. The further-edits row takes the median of three edits within each trial, then the median across trials. Each repeated-test row has nine samples per tool. The load figures are Linux one-minute load averages at the start of each command. [Measurement environment and UTC times](ruff-0.20.14/environment.json)
+
+### Build the Ruff CLI
+
+`build --locked -p ruff` built the Ruff executable in the development profile. Cargo printed 314 compilation lines per cold build. The checkout steps used independent copies of the clean Git clone. The harness ran `ruff version` after each build and required the exact changed output after each source edit and the original output after undo. The one-minute load averages at the start of the steps were 63.8–125.7. [Raw samples](ruff-0.20.14/cli-build.json)
+
+| Task (median seconds) | Jato 0.20.14 | Kache 2.4.0 | sccache 0.20.1 |
+| --- | ---: | ---: | ---: |
+| Empty cache and target | 138.11 | 120.03 | 96.31 |
+| Repeat in the populated target | 0.411 | 0.390 | 0.362 |
+| Delete and recreate the original target | 0.943 | 13.52 | 35.59 |
+| New target outside the same checkout | 1.71 | 65.59 | 75.14 |
+| First command in another checkout | 1.90 | 38.35 | 69.72 |
+| Edit in that checkout and run again | 8.89 | 8.18 | 2.88 |
+| Edit another checkout before its first command | 9.27 | 44.20 | 66.21 |
+| Fresh checkout with a manifest-only edit | 2.01 | 31.45 | 58.49 |
+| First source edit in the restored target | 4.62 | 4.03 | 7.26 |
+| Further source edits in that target | 2.52 | 2.83 | 2.27 |
+| Undo the edits and run again | 0.517 | 2.38 | 1.51 |
+| First run of 235 parser library tests | 21.20 | 20.07 | 17.96 |
+| Repeat those 235 tests | 0.257 | 0.257 | 0.267 |
+
+### Check and test the parser
+
+`check --locked -p ruff_python_parser` ran in linked Git worktrees. Each edit added a public function to the parser. The test step ran the full package, including integration tests and doctests. The one-minute load averages at the start of the steps were 51.1–102.1. [Raw samples](ruff-0.20.14/parser-check.json)
+
+| Task (median seconds) | Jato 0.20.14 | Kache 2.4.0 | sccache 0.20.1 |
+| --- | ---: | ---: | ---: |
+| Empty cache and target | 11.50 | 14.18 | 11.74 |
+| Repeat in the populated target | 0.029 | 0.159 | 0.134 |
+| Delete and recreate the original target | 0.090 | 1.19 | 2.03 |
+| New target outside the same checkout | 0.139 | 3.10 | 6.58 |
+| First command in another checkout | 0.153 | 4.24 | 6.62 |
+| Edit in that checkout and run again | 0.934 | 1.72 | 0.864 |
+| Edit another checkout before its first command | 1.01 | 5.54 | 7.65 |
+| Fresh checkout with a manifest-only edit | 0.425 | 3.99 | 6.41 |
+| First source edit in the restored target | 0.689 | 0.869 | 1.01 |
+| Further source edits in that target | 0.757 | 0.673 | 0.662 |
+| Undo the edits and run again | 0.053 | 0.909 | 0.294 |
+| First run of 811 parser tests | 20.27 | 20.69 | 19.18 |
+| Repeat those 811 tests | 0.625 | 0.940 | 0.958 |
+
+In each parser trial Jato stored 3 passing test-binary runs and served 9 test-binary hits across the three repeats. Cargo reported 811 individual passes per invocation.
 
 ### From a saved edit to an answer
 
-We measured Jato 0.20.14 and a standalone editor on the same type mismatch in Ruff. The harness required E0308 on the edited line, then checked that the repair cleared the error. Each of three cold starts was followed by five edits and repairs. Jato verified each clean repair with rustc. The one-minute load averages were 75.2–159.6. [All diagnostic samples](ruff-0.20.14/feedback.json)
+In `crates/ruff_source_file/src/lib.rs`, the harness replaced `self.index.line_count()` with `false`. The answer had to report E0308 at line 90, and the repair had to clear the error. Navigation had to return the correct definition, reference, hover text and symbols. The load averages across these samples were 75.2–159.6. [Raw samples](ruff-0.20.14/feedback.json)
 
-| Ruff edit loop, median time | Jato CLI | Standalone rust-analyzer in an editor |
+| Median milliseconds | Jato CLI | Standalone editor | Jato package diagnostic | Cargo package check | Jato watch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First correct E0308, cold start | 7224.56 | 10636.52 | 1972.17 | 845.74 | 1438.06 |
+| Save the edit and report E0308 | 363.75 | 61.89 | 749.45 | 374.19 | 371.07 |
+| Save the repair and report a clean result | 811.91 | 54.47 | 38.85 | 335.01 | 25.35 |
+| Ask for the same error again | 385.11 | 5.53 | 722.61 | 360.06 | — |
+
+| Warm navigation, median milliseconds | Jato CLI | Standalone editor |
 | --- | ---: | ---: |
-| Cold start to the first type error | 7.22 s | 10.64 s |
-| Report a saved type error | 363.8 ms | 61.9 ms |
-| Confirm a saved repair | 811.9 ms | 54.5 ms |
-| Go to definition | 14.0 ms | 0.8 ms |
+| Go to definition | 13.97 | 0.84 |
+| Find references | 112.65 | 88.90 |
+| Show hover text | 10.60 | 1.96 |
+| List file symbols | 10.28 | 4.10 |
+
+The five configurations ran one at a time, rotating their order across three trials. Each started with an empty target and cache and timed five edits and repairs. For the clean repair, Jato checked the owning package with rustc before returning. The editor held an LSP connection to the toolchain’s rust-analyzer. Each Jato CLI sample started a new process. Both analyzers used four worker threads, with eager cache priming and their background check-on-save disabled. The Jato package diagnostic used rustc on all package targets. Cargo and the watcher ran a package check. Watch timing includes its debounce.
+
+For the first type error after a cold start, Jato switched to rustc in all three trials. The five-second wait for analyzer diagnostics is included in those timings. Rust-analyzer supplied the error on all 15 warm edits. The CLI required rustc coverage for all 15 clean repairs.
+
+For the inference case, the ordinary `jato diag FILE` command had to return a rustc E0282 at the newly edited line. The analyzer and the compiler target were warm after the repair checks. The first E0282 check in each trial took a median of **1.41 s**. The next four edits per trial took a median of **1177.5 ms** across 12 saves.
+
+### Two editors in two worktrees
+
+Two live clients opened linked worktrees of the same revision with the type error at different lines. Both had to report their own line while connected. Once both editors were ready, the harness summed Linux proportional set size (PSS) across their processes and descendants. PSS divides the cost of shared pages among the processes that use them. The Jato total includes both editor shims, the daemon and the backend. Three trials per configuration started at load averages of 79.4–114.1. [Raw samples](ruff-0.20.14/editors.json)
+
+| Median across three trials | Jato shared analyzer | Two standalone analyzers |
+| --- | ---: | ---: |
+| Memory with both editors ready | 1.00 GiB | 2.43 GiB |
+| Open second worktree to correct diagnostic | 7.46 s | 8.76 s |
+
+### A test pass after a fixture changes
+
+Ruff’s `valid_syntax::other/atom.py` passed and was replayed on the next invocation. Adding invalid Python to `crates/ruff_python_parser/resources/valid/other/atom.py` made Jato run it again and return exit 101. Restoring the fixture bytes replayed the original pass. All four invocations used the same Rust test source. [Exit codes and cache-counter deltas](ruff-0.20.14/fixture.json)
 
 ### Reproduce the Ruff runs
 

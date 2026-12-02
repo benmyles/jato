@@ -1,0 +1,52 @@
+{
+  "revision": "a7ba68b4919e56b6af949a42b2da38fe4eec67a9",
+  "kernel": "7.3.4-200.fc44.x86_64",
+  "cpu_count": 64,
+  "file": "crates/ruff_source_file/src/lib.rs",
+  "cycles": 5,
+  "analyzer_threads": 4,
+  "cargo_jobs": 8,
+  "versions": {
+    "jato": "jato 0.20.14",
+    "rust-analyzer": "rust-analyzer 1.100.0 (0ef1bc3 2026-11-09)",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+  },
+  "samples": {
+    "fixture": [
+      {
+        "fixture": "crates/ruff_python_parser/resources/valid/other/atom.py",
+        "test": "valid_syntax::other/atom.py",
+        "runs": [
+          {
+            "step": "record",
+            "status": 0,
+            "test_hit": 0,
+            "test_miss": 1,
+            "test_stored": 1
+          },
+          {
+            "step": "repeat",
+            "status": 0,
+            "test_hit": 1,
+            "test_miss": 0,
+            "test_stored": 0
+          },
+          {
+            "step": "break_fixture",
+            "status": 101,
+            "test_hit": 0,
+            "test_miss": 1,
+            "test_stored": 0
+          },
+          {
+            "step": "restore_fixture",
+            "status": 0,
+            "test_hit": 1,
+            "test_miss": 0,
+            "test_stored": 0
+          }
+        ]
+      }
+    ]
+  }
+}
