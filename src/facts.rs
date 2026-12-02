@@ -204,6 +204,8 @@ pub fn keyed(name: &[u8]) -> bool {
         b"OPT_LEVEL",
         b"DEBUG",
         b"OUT_DIR",
+        b"JATO_REMAP",
+        b"JATO_RELOCATE",
         b"SOURCE_DATE_EPOCH",
         b"ZERO_AR_DATE",
         b"LIBRARY_PATH",

@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-02 — native dependencies and cold diagnostics
+
+- Ruff's parallel allocator build left the old target directory in the debug strings of 53 of 62 archive members. Jato now supplies the C compiler's debug-path mapping on the pass-through path, with the original stdin attached. The enclosing build script still verifies its inputs. A second miss in native crates came from expecting a relative path ending in `..` to be a symlink. Jato now checks the absolute symlink and the relative directory separately.
+- A Ruff diagnostic stalled in `rustup which rustc` with a concrete compiler already supplied. The shared daemon now selects the client's compiler for the backend and its seed. For an immediate compiler check on saved files, `jato diag -p PACKAGE [FILE]` checks that package and its dependencies without starting the analyzer.
+- A two-crate test built under 0.20.10 gave two compiler hits and a test hit in a new 0.20.11 checkout. The whole build was recorded on the first run and replayed on the next. [Ruff timings](bench/README.md#native-dependencies-in-a-new-checkout)
+
 ## 2026-12-02 — diagnostic freshness and coverage
 
 - At ShiftUp commit `ceb313236`, Jato 0.20.9 reported zero errors for `staff_runs.rs` after a 167-second cold load and again in 41 ms warm. Rustc reported E0599 at line 107. Enabling rust-analyzer’s experimental diagnostics reproduced E0599 on that line and E0425 for removed names in a small crate.

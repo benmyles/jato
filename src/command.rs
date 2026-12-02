@@ -28,9 +28,9 @@ use std::time::Instant;
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
 const EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole build v16 arm64 open flags"
+    "jato whole build v17 arm64 open flags"
 } else {
-    "jato whole build v16"
+    "jato whole build v17"
 };
 /// Single compiler results already record their own observed inputs.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
@@ -309,21 +309,26 @@ fn keeps_descriptor(request: &Request) -> bool {
 
 /// Whether a C compiler takes the option that has it write another name
 /// for a directory into what it compiles.
-fn maps_prefixes(request: &Request) -> bool {
-    learned("maps", &[request.program.as_os_str()], b"", |_| {
-        let done = Command::new(&request.program)
-            .arg(format!("{C_MAP}/jato/probe=/nowhere"))
-            .args(["-E", "-x", "c", "/dev/null", "-o", "/dev/null"])
-            .env_clear()
-            .envs(&request.env)
-            .current_dir(&request.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok()?;
-        Some(done.success())
-    })
+fn maps_prefixes(request: &Request, option: &str) -> bool {
+    learned(
+        "maps",
+        &[request.program.as_os_str()],
+        option.as_bytes(),
+        |_| {
+            let done = Command::new(&request.program)
+                .arg(format!("{option}/jato/probe=/nowhere"))
+                .args(["-E", "-x", "c", "/dev/null", "-o", "/dev/null"])
+                .env_clear()
+                .envs(&request.env)
+                .current_dir(&request.cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .ok()?;
+            Some(done.success())
+        },
+    )
 }
 
 /// Have `cmd` start with the directory `dir` open on descriptor `HELD_FD`.
@@ -553,7 +558,7 @@ impl Job {
             && !front_end
             && env::var_os("JATO_REMAP").is_none_or(|v| v != "0")
             && (roots.work.is_some() || roots.target.is_some())
-            && maps_prefixes(&request);
+            && maps_prefixes(&request, C_MAP);
         let tool_out = parse_tool_out(&request.args, &request.cwd, &roots);
         Self {
             path: path_dirs(&request.cwd, &request.env),
@@ -3206,6 +3211,8 @@ fn build_profile_tag(job: &Job) -> (Digest, u8) {
         let affects = matches!(
             bytes,
             b"RUSTUP_TOOLCHAIN"
+                | b"JATO_REMAP"
+                | b"JATO_RELOCATE"
                 | b"RUSTC"
                 | b"RUSTFLAGS"
                 | b"CARGO_ENCODED_RUSTFLAGS"
@@ -3556,6 +3563,7 @@ pub fn seed_target_for_workspace(
             env_map.remove(OsStr::new("RUSTUP_TOOLCHAIN"));
         }
     }
+    env_map.remove(OsStr::new("RUSTC"));
     for (k, v) in extra_env {
         env_map.insert(k.clone(), v.clone());
     }
@@ -5186,16 +5194,9 @@ pub fn record(
                         && !walked(&input.path)
                 })
                 .map(|input| {
-                    let (up, rest) = around.above(&input.path);
-                    let way = Surroundings::from_inside(up, rest);
                     (
                         (roots::ABSOLUTE, input.path.clone()),
-                        Input {
-                            root: roots::WORK,
-                            path: way,
-                            link: input.link.clone(),
-                            state: input.state.clone(),
-                        },
+                        input.workspace_twin(work, &around),
                     )
                 })
                 .collect();
@@ -6950,8 +6951,43 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
     let compiles = !name.is_some_and(crate::tools::c_family)
         || args.iter().any(|arg| arg == "-c" || arg == "-S");
     let disabled = env::var_os("JATO_DISABLE").is_some_and(|v| v == "1");
-    if !script || linking || !compiles || !reads_nothing || disabled {
+    if !script || linking || !compiles || disabled {
         return passthrough(original(program, args));
+    }
+    if !reads_nothing {
+        // Parallel Make gives most children a pipe for stdin. Leave that
+        // descriptor with the compiler, including when it carries source.
+        // Debug paths can still travel with the enclosing build script.
+        let mut cmd = Command::new(program);
+        const DEBUG_MAP: &str = "-fdebug-prefix-map=";
+        if name.is_some_and(crate::tools::c_family)
+            && !args
+                .first()
+                .is_some_and(|a| a.as_bytes().starts_with(b"-cc1"))
+            && env::var_os("JATO_REMAP").is_none_or(|v| v != "0")
+            && let Ok(request) = Request::current(program, args)
+        {
+            let target =
+                env::var_os("JATO_SCRIPT_TARGET").or_else(|| env::var_os("CARGO_TARGET_DIR"));
+            if let Some(target) = target.as_deref().map(Path::new)
+                && target.is_absolute()
+                && target.parent().is_some()
+                && env::var_os("JATO_RELOCATE").is_none_or(|v| v != "0")
+                && request
+                    .env
+                    .get(OsStr::new("OUT_DIR"))
+                    .is_some_and(|out| Path::new(out).starts_with(target))
+                && maps_prefixes(&request, DEBUG_MAP)
+            {
+                let mut mapping = OsString::from(DEBUG_MAP);
+                mapping.push(target);
+                mapping.push("=");
+                mapping.push(TARGET_ALIAS);
+                cmd.arg(mapping);
+            }
+        }
+        cmd.args(args);
+        return passthrough(cmd);
     }
     if let Some(session) = env::var_os("JATO_SESSION")
         && let Some(code) = crate::session::ask(&session, program, args, true)?

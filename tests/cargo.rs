@@ -3066,6 +3066,110 @@ fn c_that_a_build_script_compiles_is_remembered_like_rust() {
     assert_eq!(p.count("uncacheable"), 0, "{}", p.stats());
 }
 
+#[test]
+fn package_diagnostics_run_rustc_for_the_requested_packages() {
+    let p = Project::new();
+    // The application is broken, but its leaf library still passes.
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() { missing(); }");
+    let run = |args: &[&str]| {
+        p.command()
+            .args(["diag", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let clean = run(&["-p", "leaf"]);
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(parsed["compiler_check"], "passed");
+    assert_eq!(parsed["packages"], serde_json::json!(["leaf"]));
+    let broken = run(&["--package=leaf", "-p", "app", "src/main.rs"]);
+    assert_eq!(broken.status.code(), Some(1));
+    let parsed: Value = serde_json::from_slice(&broken.stdout).unwrap();
+    assert_eq!(parsed["compiler_check"], "failed");
+    assert!(
+        parsed["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "E0425")
+    );
+    assert!(!run(&["--workspace", "-p", "leaf"]).status.success());
+}
+
+#[test]
+fn a_native_compile_with_piped_input_travels_with_its_build_script() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let setup = |root: &Path| {
+        populate(root);
+        compile_c(root);
+        write(
+            root.join("build.rs"),
+            r##"use std::{env, fs, io::Write, process::{Command, Stdio}};
+            fn main() {
+                let out = env::var("OUT_DIR").unwrap();
+                fs::copy("native/answer.h", format!("{out}/answer.h")).unwrap();
+                let add = env::var("C_ADD").unwrap_or_else(|_| "0".into());
+                let mut cc = Command::new("cc").current_dir(&out)
+                    .args(["-g", "-x", "c", "-c", "-", "-o", "answer.o"])
+                    .arg(format!("-DADD={add}")).stdin(Stdio::piped()).spawn().unwrap();
+                cc.stdin.take().unwrap().write_all(b"#include \"answer.h\"\nint answer(void) { return ANSWER+ADD; }\n").unwrap();
+                assert!(cc.wait().unwrap().success());
+                assert!(Command::new("ar").current_dir(&out)
+                    .args(["crs", "libanswer.a", "answer.o"]).status().unwrap().success());
+                println!("cargo:rustc-link-search=native={out}");
+                println!("cargo:rustc-link-lib=static=answer");
+                println!("cargo:rustc-check-cfg=cfg(extra)");
+                println!("cargo:rerun-if-changed=native/answer.h");
+                println!("cargo:rerun-if-env-changed=C_ADD");
+            }"##,
+        );
+    };
+    let second = p.temp.path().join("other-checkout");
+    setup(&p.root);
+    setup(&second);
+    let run = |root: &Path, target: &Path, flag: &str| {
+        success(
+            p.command_in(root)
+                .env("CARGO_TARGET_DIR", target)
+                .env("C_ADD", flag)
+                .env("JATO_LOG", p.temp.path().join("trace"))
+                .args(["run", "-q"]),
+        )
+        .stdout
+    };
+    let first_target = p.root.join("target");
+    let external = p.temp.path().join("another-target");
+    assert_eq!(run(&p.root, &first_target, "0"), b"42\n");
+    let objects = compiled_c(&first_target, "answer.o");
+    assert_eq!(objects.len(), 1);
+    let bytes = fs::read(&objects[0]).unwrap();
+    assert!(memchr::memmem::find(&bytes, first_target.as_os_str().as_encoded_bytes()).is_none());
+    assert!(memchr::memmem::find(&bytes, b"/proc/self/cwd/target").is_some());
+    fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+    assert_eq!(run(&second, &external, "0"), b"42\n");
+    assert_eq!(
+        p.count("build_hit"),
+        1,
+        "{}",
+        fs::read_to_string(p.temp.path().join("trace")).unwrap()
+    );
+    write(second.join("native/answer.h"), "#define ANSWER 44\n");
+    assert_eq!(run(&second, &external, "0"), b"44\n");
+    assert_eq!(run(&second, &external, "3"), b"47\n");
+}
+
 /// What a build script has compiled is the same work whichever command
 /// the build is for. Cargo lists a directory more for the loader when it
 /// runs a build script in a build than in a check.

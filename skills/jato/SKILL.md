@@ -28,6 +28,7 @@ For a tool that starts Cargo itself, prefix its command with `RUSTC_WRAPPER="$(c
 
 ## What to expect
 
+- Jato 0.20.11 can restore the C libraries that parallel build scripts make in another checkout. Run your usual build. On upgrade from 0.20.10, Jato records whole builds and build scripts again. Ordinary compiler results and eligible passing tests can carry over. Keep your existing target and cache.
 - A project's first build with Jato has to be made in an empty target directory to be of use anywhere else: run `cargo clean` first, or build in a new worktree. In a target directory that Cargo or another cache filled, Cargo finds everything up to date and Jato has nothing to keep; `jato stats` then says that the last build is only put back where it was made.
 - The first build of a state compiles and records. Later builds of that state, anywhere on the machine that shares the cache, are restored: in another git worktree or clone, on another branch, after a commit that left the built files alone.
 - In a new worktree, build with `jato` before or after editing, as suits the task. A first build of sources that differ from ones built before starts from that earlier build: Cargo compiles what changed and what depends on it, plans the build again where a manifest or the lock file changed, and runs again the build scripts whose inputs changed. `jato stats` counts these as `build_near`. Running a new command in an empty target directory (such as `jato test -p foo` or `jato clippy` after `jato build --workspace`) seeds the target from a compatible recorded build and prunes unused parts when done (`build_seeded`). Changed settings of Cargo's (`.cargo/config.toml`, `rust-toolchain.toml`) have Cargo carry out the whole build, with each compiler answered from the cache.
@@ -68,7 +69,7 @@ Compatible editors and CLI sessions can share a running rust-analyzer across Git
 | Task | Command | Notes |
 | --- | --- | --- |
 | Native rust-analyzer diagnostics | `jato diag [FILE...] [--workspace] [--json]` | Exit 0 means the analyzer reported no errors for the selected files. No arguments selects edited Rust files, falling back to the current crate. |
-| Compiler verdict | `jato check -p PACKAGE --all-targets` or `jato diag --check [FILE...] [--json]` | Pass the package’s normal features to the targeted command. The second command runs a workspace-wide, all-targets check and filters displayed diagnostics. |
+| Compiler verdict on saved files | `jato diag -p PACKAGE [FILE...] [--json]` | Starts rustc directly through Jato, including on a cold workspace. Repeat `-p` for several packages. `jato diag --check` checks the whole workspace. Use `jato check -p PACKAGE --all-targets` for custom Cargo features. |
 | Go to definition / type / implementations | `jato def <FILE:LINE:COL> [--type\|--impl] [--json]` | Prints `file:line:col: <preview>` |
 | Find all references | `jato refs <FILE:LINE:COL> [--no-decl] [--limit N] [--json]` | Sorted across workspace; `--json` defaults to unlimited |
 | Type signature & docs at position | `jato hover <FILE:LINE:COL> [--json]` | Prints resolved type signature and doc comments |

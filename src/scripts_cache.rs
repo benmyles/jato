@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v4 arm64 open flags"
+    "jato build script v5 arm64 open flags"
 } else {
-    "jato build script v4"
+    "jato build script v5"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -98,15 +98,15 @@ pub fn library(cache: &Path) -> Option<PathBuf> {
 /// Attach `libjato_script.so` and its environment markers to a supervised
 /// Cargo command so build scripts hand off to `jato __script`.
 pub fn offer(cmd: &mut Command, cache: &Path, target: &Path) {
+    let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_owned());
+    cmd.env("JATO_SCRIPT_TARGET", canonical);
     let Some(lib) = library(cache) else {
         return;
     };
     let Ok(bin) = env::current_exe() else {
         return;
     };
-    let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_owned());
     cmd.env("JATO_SCRIPT_BIN", bin);
-    cmd.env("JATO_SCRIPT_TARGET", canonical);
     let given = cmd
         .get_envs()
         .find(|(name, _)| *name == "LD_PRELOAD")
@@ -165,7 +165,7 @@ pub struct ScriptChildren {
 }
 
 fn excluded_env(name: &[u8]) -> bool {
-    name.starts_with(b"JATO_")
+    (name.starts_with(b"JATO_") && !matches!(name, b"JATO_REMAP" | b"JATO_RELOCATE"))
         || name == b"LD_PRELOAD"
         || name == b"PWD"
         || name == b"OLDPWD"
@@ -695,15 +695,7 @@ pub fn record(
                     && !around.named(&i.path)
                     && !around.kept(&i.path)
             })
-            .map(|i| {
-                let (up, rest) = around.above(&i.path);
-                Input {
-                    root: roots::WORK,
-                    path: Surroundings::from_inside(up, rest),
-                    link: i.link.clone(),
-                    state: i.state.clone(),
-                }
-            })
+            .map(|i| i.workspace_twin(work, &around))
             .collect();
         for twin in twins {
             if have.insert((twin.root, twin.path.clone())) {

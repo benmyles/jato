@@ -42,6 +42,7 @@ Options:
   --workspace, --all          Check all `.rs` files in the workspace
   --check, --rustc            Run full compiler diagnostics via `jato check --message-format=json`
                               (catches borrow-checker, lifetime, macro, and lint errors)
+  -p, --package SPEC          Use rustc to check this Cargo package and its targets (repeatable)
   --errors-only               Only report error-severity diagnostics
   --severity LEVEL            Minimum severity: error, warning (default), info, hint
   --manifest-path PATH        Locate workspace from PATH instead of current directory
@@ -1213,7 +1214,7 @@ fn push_pull_diags(
 
 fn run_cargo_check_diags(
     workspace_root: &Path,
-    manifest_path: Option<&Path>,
+    cargo_selection: &[OsString],
     filter_files: &[PathBuf],
     max_sev: u8,
     base: &Path,
@@ -1225,7 +1226,7 @@ fn run_cargo_check_diags(
     let mut stderr = tempfile::tempfile()?;
     let mut cmd = Command::new(&exe);
     cmd.arg("check")
-        .arg("--workspace")
+        .args(cargo_selection)
         .arg("--all-targets")
         .arg("--message-format=json")
         .current_dir(workspace_root)
@@ -1233,9 +1234,6 @@ fn run_cargo_check_diags(
         .process_group(0)
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
-    if let Some(mp) = manifest_path {
-        cmd.arg("--manifest-path").arg(mp);
-    }
     let mut child = cmd
         .spawn()
         .context("spawning `jato check` for diagnostics")?;
@@ -1402,6 +1400,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let started = Instant::now();
     let mut workspace_all = false;
     let mut use_check = false;
+    let mut packages = Vec::new();
     let mut max_sev: u8 = 2; // error + warning
     let mut json_out = false;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
@@ -1418,6 +1417,10 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             }
             "--workspace" | "--all" => workspace_all = true,
             "--check" | "--rustc" => use_check = true,
+            "-p" | "--package" => packages.push(next_flag_value(args, &mut i, s)?.to_owned()),
+            s if s.starts_with("--package=") => {
+                packages.push(OsString::from(&s["--package=".len()..]))
+            }
             "--errors-only" => max_sev = 1,
             "--json" => json_out = true,
             "--severity" => {
@@ -1456,6 +1459,12 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         i += 1;
     }
 
+    if !packages.is_empty() {
+        if workspace_all {
+            bail!("choose either --workspace or --package for diagnostics");
+        }
+        use_check = true;
+    }
     let deadline = make_deadline(started, timeout_secs);
     let cwd = env::current_dir()?;
     let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
@@ -1490,9 +1499,19 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
 
     let mut buffers = Vec::new();
     let (diags, check_failed, other_files_failed) = if use_check {
+        let mut selection = Vec::new();
+        if packages.is_empty() {
+            selection.push(OsString::from("--workspace"));
+        }
+        for pkg in &packages {
+            selection.extend([OsString::from("--package"), pkg.clone()]);
+        }
+        if let Some(mp) = &manifest_path {
+            selection.extend([OsString::from("--manifest-path"), mp.as_os_str().to_owned()]);
+        }
         run_cargo_check_diags(
             &workspace_root,
-            manifest_path.as_deref(),
+            &selection,
             &target_files,
             max_sev,
             &canon_cwd,
@@ -1564,6 +1583,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             json!({
                 "workspace": workspace_root,
                 "mode": if use_check { "check" } else { "rust-analyzer" },
+                "packages": packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
                 "compiler_check": if !use_check { "not_run" } else if check_failed { "failed" } else { "passed" },
                 "files_checked": if use_check && target_files.is_empty() { Value::Null } else { json!(target_files.len()) },
                 "errors": errors,

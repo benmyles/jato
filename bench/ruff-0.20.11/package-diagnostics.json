@@ -1,0 +1,150 @@
+{
+  "revision": "a7ba68b4919e56b6af949a42b2da38fe4eec67a9",
+  "kernel": "7.3.4-200.fc44.x86_64",
+  "cpu_count": 64,
+  "file": "crates/ruff_source_file/src/lib.rs",
+  "cycles": 2,
+  "analyzer_threads": 4,
+  "cargo_jobs": 8,
+  "versions": {
+    "jato": "jato 0.20.11",
+    "rust-analyzer": "rust-analyzer 1.100.0 (0ef1bc3 2026-11-09)",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+  },
+  "samples": {
+    "diag-package": [
+      [
+        {
+          "task": "cold_error",
+          "ms": 1288.62,
+          "attempts": 1,
+          "load": 127.67
+        },
+        {
+          "task": "repeat_error",
+          "ms": 383.22,
+          "attempts": 1,
+          "load": 127.67
+        },
+        {
+          "task": "repair",
+          "ms": 532.23,
+          "attempts": 1,
+          "load": 127.67
+        },
+        {
+          "task": "edit_error",
+          "ms": 550.19,
+          "attempts": 1,
+          "load": 127.67
+        },
+        {
+          "task": "repeat_error",
+          "ms": 383.44,
+          "attempts": 1,
+          "load": 125.94
+        },
+        {
+          "task": "repair",
+          "ms": 148.8,
+          "attempts": 1,
+          "load": 125.94
+        },
+        {
+          "task": "edit_error",
+          "ms": 631.62,
+          "attempts": 1,
+          "load": 125.94
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 1384.42,
+          "attempts": 1,
+          "load": 128.32
+        },
+        {
+          "task": "repeat_error",
+          "ms": 545.0,
+          "attempts": 1,
+          "load": 128.32
+        },
+        {
+          "task": "repair",
+          "ms": 585.89,
+          "attempts": 1,
+          "load": 128.32
+        },
+        {
+          "task": "edit_error",
+          "ms": 434.92,
+          "attempts": 1,
+          "load": 128.32
+        },
+        {
+          "task": "repeat_error",
+          "ms": 411.49,
+          "attempts": 1,
+          "load": 128.32
+        },
+        {
+          "task": "repair",
+          "ms": 29.32,
+          "attempts": 1,
+          "load": 128.32
+        },
+        {
+          "task": "edit_error",
+          "ms": 387.65,
+          "attempts": 1,
+          "load": 128.32
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 1090.4,
+          "attempts": 1,
+          "load": 124.93
+        },
+        {
+          "task": "repeat_error",
+          "ms": 586.98,
+          "attempts": 1,
+          "load": 124.93
+        },
+        {
+          "task": "repair",
+          "ms": 596.43,
+          "attempts": 1,
+          "load": 123.97
+        },
+        {
+          "task": "edit_error",
+          "ms": 541.2,
+          "attempts": 1,
+          "load": 123.97
+        },
+        {
+          "task": "repeat_error",
+          "ms": 520.07,
+          "attempts": 1,
+          "load": 123.97
+        },
+        {
+          "task": "repair",
+          "ms": 38.89,
+          "attempts": 1,
+          "load": 123.97
+        },
+        {
+          "task": "edit_error",
+          "ms": 754.66,
+          "attempts": 1,
+          "load": 123.97
+        }
+      ]
+    ]
+  }
+}

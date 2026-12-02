@@ -28,6 +28,17 @@ Measured on December 2, 2026 on a shared Fedora 44 server with an AMD EPYC 9354 
 
 The target location mattered for the full binary. In the benchmark’s `jato why` output, both `tikv-jemalloc-sys` and `ruff` had outputs containing the earlier target path. Jato ran the affected compilers when the target moved. In the existing target, further CLI edits took about two seconds with each tool.
 
+### Native dependencies in a new checkout
+
+On December 2 we repeated the full Ruff CLI build with Jato 0.20.11, Jato 0.20.10 and Kache 2.4.0. Each built its own jemalloc from source. The three builds started together, each with eight Cargo jobs and a private cache. After one cold build, each tool built three fresh copies of the same Git checkout into empty targets. Their starting load averages were 103.4–125.1 on the 64-thread machine described above. [All samples](ruff-0.20.11/native.json)
+
+| Ruff CLI elapsed time | Jato 0.20.11 | Jato 0.20.10 | Kache 2.4.0 |
+| --- | ---: | ---: | ---: |
+| Empty cache and target, one sample | 112.64 s | 112.31 s | 105.78 s |
+| Warm cache, fresh checkout, median of three | **2.83 s** | 42.26 s | 33.04 s |
+
+Every resulting executable had to report the pinned version, flag an unused Python import and format a sample. The old allocator archive contained its target path in 53 of 62 object files. With stable debug paths the restored archive matched the original byte for byte, and GDB displayed the allocator's source from the new checkout. A separate candidate series on the same host gave fresh-checkout medians of 3.23, 41.09 and 36.70 seconds respectively. The full comparison command below exercises this workload with additional edit and restore steps.
+
 ### Check and test the parser
 
 `check --locked -p ruff_python_parser` exercises a contributor's package check. These checkout steps use actual linked Git worktrees. The source edit adds a public function to the parser. At the end of each trial, all three tools run the whole package's unit, integration, and documentation tests. All reported 811 passes. Jato recorded three eligible test binaries on the first run in every trial and counted nine binary hits over the next three runs. [Parser check and full test samples](ruff-0.20.9/parser-check.json)
@@ -66,6 +77,8 @@ In Ruff's `crates/ruff_source_file/src/lib.rs`, the benchmark replaced the expre
 | List symbols in the file | 5.71 | 3.75 | — | — |
 
 The cold row includes process startup and time to the first correct diagnostic, including retries while rust-analyzer loads Ruff's workspace. The other rows start after the analyzer is ready. Each warm Jato sample starts a new CLI process. The editor uses one persistent LSP connection directly to the same rust-analyzer binary. Both analyzers have four worker threads, eager cache priming disabled, and their background check-on-save disabled for this measurement. Cargo runs `check -p ruff_source_file`. The watcher runs that same package check after a save, and the timer includes its debounce and waits for the reported exit status. The cold row has three samples per tool, and each warm row has 15 (five per trial). Warm answers needed one request each. Load averages at sample start ranged from 52 to 88.
+
+In 0.20.11, `jato diag -p ruff_source_file crates/ruff_source_file/src/lib.rs` ran the compiler for all targets of the selected package. From an empty target and cache, the first correct E0308 took a median of **1.29 s**. Six later error samples took 546 ms at the median and six repairs took 341 ms. Each of the three trials checked the file, line, error code and compiler verdict. The starting loads for the cold checks were 125–128. Reproduce with `bench/ruff-feedback.py --modes diag-package --runs 3 --cycles 2` and the pinned Ruff checkout. [Package diagnostic samples](ruff-0.20.11/package-diagnostics.json)
 
 ### Two editors in two worktrees
 

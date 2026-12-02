@@ -1,5 +1,11 @@
 # Jato checklist
 
+## 0.20.11
+
+- [x] Restore native build-script output across checkouts when parallel Make connects standard input through a pipe. Qualify a changed header, compiler flags, and source sent through the pipe.
+- [x] Verify a symlinked Cargo registry by both its absolute link and the directory reached by moving up from the crate.
+- [x] Use a client's explicit compiler for the analyzer and support compiler diagnostics for selected Cargo packages from a cold checkout.
+
 ## The 0.12 engine
 
 - [x] Replace admission rules and compiler-specific keys with observed command results: what a command examined is recorded as it runs, and a result is reused when all of it is unchanged.

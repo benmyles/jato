@@ -1,0 +1,176 @@
+{
+  "project": "Ruff",
+  "revision": "a7ba68b4919e56b6af949a42b2da38fe4eec67a9",
+  "version": "0.17.6",
+  "date_utc": "2026-12-02",
+  "machine": "AMD EPYC 9354, 32 cores / 64 hardware threads, Fedora 44, Btrfs",
+  "rustc": "1.100.0",
+  "cargo_command": "build --locked -p ruff -j 8",
+  "profile": "dev",
+  "verification": [
+    "ruff version",
+    "ruff check --isolated --no-cache --select F401 - on import os (exit 1)",
+    "ruff format --isolated - on x=1"
+  ],
+  "timing": "elapsed seconds, one cold build per tool and three fresh copies of the same Git clone with a private warm store; matching steps start together",
+  "release_samples": {
+    "jato_0_20_11": [
+      {
+        "step": "seed",
+        "seconds": 112.636,
+        "start_utc_epoch": 1796186769.5552287,
+        "load": 108.5
+      },
+      {
+        "step": "checkout1",
+        "seconds": 6.841,
+        "start_utc_epoch": 1796186898.366232,
+        "load": 121.6
+      },
+      {
+        "step": "checkout2",
+        "seconds": 2.833,
+        "start_utc_epoch": 1796186945.2158797,
+        "load": 125.1
+      },
+      {
+        "step": "checkout3",
+        "seconds": 1.419,
+        "start_utc_epoch": 1796186990.2697878,
+        "load": 103.4
+      }
+    ],
+    "jato_0_20_10": [
+      {
+        "step": "seed",
+        "seconds": 112.309,
+        "start_utc_epoch": 1796186769.5553105,
+        "load": 108.5
+      },
+      {
+        "step": "checkout1",
+        "seconds": 42.256,
+        "start_utc_epoch": 1796186898.3663466,
+        "load": 121.6
+      },
+      {
+        "step": "checkout2",
+        "seconds": 42.799,
+        "start_utc_epoch": 1796186945.2158368,
+        "load": 125.1
+      },
+      {
+        "step": "checkout3",
+        "seconds": 28.232,
+        "start_utc_epoch": 1796186990.269667,
+        "load": 103.4
+      }
+    ],
+    "kache_2_4": [
+      {
+        "step": "seed",
+        "seconds": 105.778,
+        "start_utc_epoch": 1796186769.5551693,
+        "load": 108.5
+      },
+      {
+        "step": "checkout1",
+        "seconds": 42.657,
+        "start_utc_epoch": 1796186898.365871,
+        "load": 121.6
+      },
+      {
+        "step": "checkout2",
+        "seconds": 33.044,
+        "start_utc_epoch": 1796186945.2157795,
+        "load": 125.1
+      },
+      {
+        "step": "checkout3",
+        "seconds": 26.428,
+        "start_utc_epoch": 1796186990.269599,
+        "load": 103.4
+      }
+    ]
+  },
+  "previous_candidate_samples": {
+    "jato_0_20_11": [
+      {
+        "step": "seed",
+        "seconds": 183.088,
+        "start_utc_epoch": 1796186560.2125113,
+        "load": 96.6
+      },
+      {
+        "step": "checkout1",
+        "seconds": 1.621,
+        "start_utc_epoch": 1796186767.5011106,
+        "load": 104.8
+      },
+      {
+        "step": "checkout2",
+        "seconds": 3.229,
+        "start_utc_epoch": 1796186812.4277515,
+        "load": 109.2
+      },
+      {
+        "step": "checkout3",
+        "seconds": 5.768,
+        "start_utc_epoch": 1796186854.4245796,
+        "load": 102.0
+      }
+    ],
+    "jato_0_20_10": [
+      {
+        "step": "seed",
+        "seconds": 177.712,
+        "start_utc_epoch": 1796186560.2123923,
+        "load": 96.6
+      },
+      {
+        "step": "checkout1",
+        "seconds": 41.092,
+        "start_utc_epoch": 1796186767.5011547,
+        "load": 104.8
+      },
+      {
+        "step": "checkout2",
+        "seconds": 37.367,
+        "start_utc_epoch": 1796186812.4276597,
+        "load": 109.2
+      },
+      {
+        "step": "checkout3",
+        "seconds": 52.999,
+        "start_utc_epoch": 1796186854.4243083,
+        "load": 102.0
+      }
+    ],
+    "kache_2_4": [
+      {
+        "step": "seed",
+        "seconds": 167.338,
+        "start_utc_epoch": 1796186560.212442,
+        "load": 96.6
+      },
+      {
+        "step": "checkout1",
+        "seconds": 36.698,
+        "start_utc_epoch": 1796186767.5012128,
+        "load": 104.8
+      },
+      {
+        "step": "checkout2",
+        "seconds": 36.117,
+        "start_utc_epoch": 1796186812.4276133,
+        "load": 109.2
+      },
+      {
+        "step": "checkout3",
+        "seconds": 54.989,
+        "start_utc_epoch": 1796186854.4239044,
+        "load": 102.0
+      }
+    ]
+  }
+}

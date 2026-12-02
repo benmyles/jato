@@ -60,7 +60,7 @@ jato symbols "$file"
 
 The definition is in `line_index.rs` at line 222. Changing the call to `false` makes `jato diag "$file"` report that line 90 must return a `usize`. Jato enables rust-analyzer’s experimental diagnostics by default, including unresolved names and missing associated functions. Explicit editor settings take precedence.
 
-**For a compiler verdict**, run `jato check -p ruff_source_file --all-targets` with your usual features. The fast command’s “rust-analyzer reported no diagnostics” describes the selected files. `jato diag --check FILE` runs rustc across the workspace and filters the displayed diagnostics to that file. JSON output includes `compiler_check` with `not_run`, `passed`, or `failed`.
+**To check a saved edit before an editor is ready**, run `jato diag -p ruff_source_file "$file"`. It runs rustc for all targets of that package and reports errors from the selected file. On Ruff the first correct type error took a median of **1.29 s** from an empty cache and target. Omit the file to see all diagnostics from the check. A compiler error elsewhere in the package or its dependencies still gives a failing exit status. Repeat `-p` to check several packages, or use `jato diag --check` for the whole workspace. JSON output includes the selected packages and the compiler verdict. Use `jato check -p PACKAGE --all-targets` when you need to pass Cargo feature flags.
 
 The terminal commands start the service automatically. Use `jato rust-analyzer shim install` to connect your editor too, or leave `jato watch` running for compiler checks on save. If a large workspace is loading, `jato rust-analyzer status` shows waiting diagnostic requests and load errors. `jato diag --timeout 240 FILE` gives a query up to four minutes. The default is two minutes.
 
@@ -80,7 +80,7 @@ Ruff is a Python linter and formatter written in Rust. Its CLI took 314 compilat
 | Build after further edits to the CLI | 2.03 | 2.07 | 2.00 |
 | First CLI build, empty cache and target | 82.86 | 79.10 | 64.48 |
 
-Kache also reuses compiler outputs and seeds new target directories. sccache had the fastest cold CLI build here. Jato’s biggest gain was restoring the parser check across worktrees. For the full CLI, `jato why` showed that Ruff and its allocator embedded the previous target path, so those compilations ran again. [All scenarios, raw samples, and reproduction commands](bench/README.md#ruff)
+**Building the full CLI in a new checkout now takes 2.83 s with Jato 0.20.11**, compared with 42.26 s on 0.20.10 and 33.04 s on Kache in the same three-round follow-up. Jato can now restore Ruff's compiled allocator along with the Rust code. Each executable passed lint and formatting checks. The earlier table also shows the cost of a cold build and edits to an existing checkout. [Native build timings and raw samples](bench/README.md#native-dependencies-in-a-new-checkout)
 
 ## Try a build restore
 

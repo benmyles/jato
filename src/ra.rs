@@ -206,6 +206,16 @@ fn is_rustup_symlink(path: &Path) -> bool {
     })
 }
 
+fn is_rustup_proxy(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if is_rustup_symlink(path) {
+        return true;
+    }
+    let proxy = fs::metadata(path);
+    let rustup = path.with_file_name("rustup");
+    matches!((proxy, fs::metadata(rustup)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
 fn find_rustup() -> Option<PathBuf> {
     if let Some(path) = env::var_os("PATH") {
         for dir in env::split_paths(&path) {
@@ -638,6 +648,7 @@ struct ClientEnvOverrides {
     check_via_jato: Option<bool>,
     rustup_toolchain: Option<String>,
     rust_analyzer_bin: Option<PathBuf>,
+    rustc: Option<PathBuf>,
 }
 
 impl ClientEnvOverrides {
@@ -667,6 +678,16 @@ impl ClientEnvOverrides {
             rustup_toolchain: env::var("RUSTUP_TOOLCHAIN")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            rustc: env::var_os("RUSTC").filter(|v| !v.is_empty()).map(|v| {
+                let path = PathBuf::from(v);
+                if path.components().count() == 1 {
+                    path.to_str()
+                        .and_then(|name| crate::tools::find(name, &env::var_os("PATH")?))
+                        .unwrap_or(path)
+                } else {
+                    env::current_dir().map_or_else(|_| path.clone(), |cwd| cwd.join(&path))
+                }
+            }),
             rust_analyzer_bin: env::var_os("JATO_RUST_ANALYZER")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
@@ -1940,6 +1961,9 @@ impl DaemonConfig {
 
         // Collect effective `cargo.extraEnv` string values for seed compatibility.
         let mut cargo_extra_env = BTreeMap::new();
+        if let Some(compiler) = &ov.rustc {
+            cargo_extra_env.insert(OsString::from("RUSTC"), compiler.as_os_str().into());
+        }
         let mut custom_cache_dir = false;
         if let Some(extra) = base.pointer("/cargo/extraEnv").and_then(Value::as_object) {
             for (k, v) in extra {
@@ -2532,6 +2556,7 @@ struct ToolchainCacheKey {
     workspace_root: PathBuf,
     rustup_toolchain: Option<String>,
     explicit_ra: Option<PathBuf>,
+    explicit_rustc: Option<PathBuf>,
 }
 
 struct CachedToolchain {
@@ -2658,6 +2683,7 @@ impl Daemon {
             workspace_root: workspace_root.to_path_buf(),
             rustup_toolchain: overrides.rustup_toolchain.clone(),
             explicit_ra: overrides.rust_analyzer_bin.clone(),
+            explicit_rustc: overrides.rustc.clone(),
         };
         let stamp = toolchain_file_stamp(workspace_root);
         if let Some(entry) = self.toolchain_cache.get(&key)
@@ -2672,7 +2698,13 @@ impl Daemon {
         } else {
             resolve_real_ra_for(workspace_root, tc)?
         };
-        let rustc_bin = resolve_rustc_for(workspace_root, tc);
+        // A concrete compiler supplied by the caller already identifies
+        // its toolchain. Asking rustup here may install an unrelated one
+        // from rust-toolchain.toml and stalls every client of this daemon.
+        let rustc_bin = match overrides.rustc.as_ref() {
+            Some(path) if !is_rustup_proxy(path) => path.clone(),
+            _ => resolve_rustc_for(workspace_root, tc),
+        };
         self.toolchain_cache.insert(
             key,
             CachedToolchain {
@@ -3404,6 +3436,11 @@ impl Daemon {
                 .env("JATO_CACHE_DIR", &self.cfg.cache_dir);
         } else if env::var_os("RUSTC_WRAPPER").is_some_and(|w| is_self(Path::new(&w))) {
             cmd.env_remove("RUSTC_WRAPPER");
+        }
+        if let Some(compiler) = &overrides.rustc {
+            cmd.env("RUSTC", compiler);
+        } else {
+            cmd.env_remove("RUSTC");
         }
         if let Some(tc) = overrides.rustup_toolchain.as_deref() {
             cmd.env("RUSTUP_TOOLCHAIN", tc);
@@ -5095,6 +5132,33 @@ fn run_daemon() -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concrete_client_compilers_select_separate_toolchains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let rustup = cwd.join("rustup");
+        let proxy = cwd.join("rustc");
+        fs::write(&rustup, "").unwrap();
+        fs::hard_link(&rustup, &proxy).unwrap();
+        assert!(is_rustup_proxy(&proxy));
+        let (tx, _) = mpsc::channel();
+        let mut daemon = Daemon::new(DaemonConfig::from_env(cwd.join("cache")), tx);
+        for name in ["compiler-one", "compiler-two"] {
+            let compiler = cwd.join(name);
+            fs::write(&compiler, "").unwrap();
+            let overrides = ClientEnvOverrides {
+                rustc: Some(compiler.clone()),
+                rust_analyzer_bin: Some(cwd.join("analyzer")),
+                ..Default::default()
+            };
+            assert_eq!(
+                daemon.resolve_toolchain(cwd, &overrides).unwrap().1,
+                compiler
+            );
+        }
+        assert_eq!(daemon.toolchain_cache.len(), 2);
+    }
 
     #[test]
     fn classifies_lsp_vs_cli_invocations() {

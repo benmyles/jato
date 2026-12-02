@@ -276,6 +276,16 @@ def trial(mode, project, env, jato, analyzer, cycles):
             return (run.returncode == 0 and not errors) if not broken else (run.returncode == 101 and any(
                 (e.get("code") or {}).get("code") == "E0308" and any(s["line_start"] == line and
                 s["file_name"].endswith(str(FILE)) for s in e["spans"]) for e in errors))
+        if mode == "diag-package":
+            run = command([jato, "diag", "-p", PACKAGE, str(FILE), "--json", "--timeout", str(TIMEOUT)],
+                          project, env, allowed=(0, 1))
+            result = json.loads(run.stdout)
+            expected = "failed" if broken else "passed"
+            if result["compiler_check"] != expected or result["packages"] != [PACKAGE]:
+                return False
+            errors = [d for d in result["diagnostics"] if d["severity"] == "error"]
+            return not errors if not broken else any(
+                d["code"] == "E0308" and d["line"] == line and d["file"] == str(FILE) for d in errors)
         if mode == "jato":
             result = cli("diag", FILE)
             errors = [(d["line"], d["code"], d["message"]) for d in result["diagnostics"] if d["severity"] == "error"]
@@ -313,7 +323,7 @@ def trial(mode, project, env, jato, analyzer, cycles):
         load = os.getloadavg()[0] if load is None else load
         attempts = 1
         while not valid():
-            if mode in ("watch", "cargo") or now() - start >= TIMEOUT:
+            if mode in ("watch", "cargo", "diag-package") or now() - start >= TIMEOUT:
                 raise RuntimeError(f"{mode} did not return the expected {name} for {FILE}:{line}")
             attempts += 1
             time.sleep(0.1)
@@ -366,7 +376,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, default=Path("/var/tmp"))
-    modes = ["jato", "editor", "cargo", "watch", "shared-editors", "standalone-editors", "fixture"]
+    modes = ["jato", "editor", "diag-package", "cargo", "watch", "shared-editors", "standalone-editors", "fixture"]
     parser.add_argument("--modes", nargs="+", choices=modes, default=modes)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--cycles", type=int, default=5)

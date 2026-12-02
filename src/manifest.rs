@@ -34,6 +34,34 @@ pub struct Input {
     pub state: State,
 }
 
+impl Input {
+    /// Keep the absolute observation and also check its workspace-relative
+    /// spelling. A trailing `..` names a directory, even when the absolute
+    /// spelling we walked through to get there ends in a symbolic link.
+    pub fn workspace_twin(&self, work: &Path, around: &Surroundings) -> Self {
+        let (up, rest) = around.above(&self.path);
+        let path = Surroundings::from_inside(up, rest);
+        let directory_parent = rest.as_os_str().is_empty()
+            && self.link.is_some()
+            && matches!(self.state, State::Dir(_))
+            && fs::canonicalize(work.join(&path))
+                .ok()
+                .is_some_and(|actual| {
+                    fs::canonicalize(&self.path).is_ok_and(|expected| actual == expected)
+                });
+        Self {
+            root: WORK,
+            path,
+            link: if directory_parent {
+                None
+            } else {
+                self.link.clone()
+            },
+            state: self.state.clone(),
+        }
+    }
+}
+
 /// A root and a path beneath it.
 pub type Place = (u8, PathBuf);
 
@@ -1850,6 +1878,39 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_registry_symlink_has_a_directory_as_its_relative_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = tmp.path().join("registry");
+        let link = tmp.path().join("link");
+        fs::create_dir_all(registry.join("src/crate")).unwrap();
+        std::os::unix::fs::symlink(&registry, &link).unwrap();
+        let work = link.join("src/crate");
+        let around = Surroundings::of(&work, &Env::new());
+        let absolute = Input {
+            root: crate::roots::ABSOLUTE,
+            path: link.clone(),
+            link: Some(registry.as_os_str().as_encoded_bytes().to_vec()),
+            state: State::Dir(None),
+        };
+        let twin = absolute.workspace_twin(&work, &around);
+        assert_eq!(twin.path, Path::new("../.."));
+        assert_eq!(twin.link, None);
+        assert!(absolute.link.is_some());
+        // A nested symlink can send the same sequence of parent steps to a
+        // different tree. Keep the conservative condition on those paths.
+        let other = tmp.path().join("other");
+        fs::create_dir_all(other.join("crate")).unwrap();
+        std::os::unix::fs::symlink(&other, registry.join("alias")).unwrap();
+        let work = link.join("alias/crate");
+        assert_eq!(
+            absolute
+                .workspace_twin(&work, &Surroundings::of(&work, &Env::new()))
+                .link,
+            absolute.link
+        );
+    }
 
     #[test]
     fn a_search_above_the_workspace_has_to_find_the_same_from_another() {
