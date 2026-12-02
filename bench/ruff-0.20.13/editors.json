@@ -1,0 +1,122 @@
+{
+  "revision": "a7ba68b4919e56b6af949a42b2da38fe4eec67a9",
+  "kernel": "7.3.4-200.fc44.x86_64",
+  "cpu_count": 64,
+  "file": "crates/ruff_source_file/src/lib.rs",
+  "cycles": 5,
+  "analyzer_threads": 4,
+  "cargo_jobs": 8,
+  "versions": {
+    "jato": "jato 0.20.13",
+    "rust-analyzer": "rust-analyzer 1.100.0 (0ef1bc3 2026-11-09)",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+  },
+  "samples": {
+    "shared-editors": [
+      {
+        "answers": [
+          {
+            "ms": 59969.04,
+            "load": 70.39,
+            "line": 90
+          },
+          {
+            "ms": 6642.73,
+            "load": 117.85,
+            "line": 91
+          }
+        ],
+        "backends": 1,
+        "editors": 2,
+        "pss_kib": 1072550
+      },
+      {
+        "answers": [
+          {
+            "ms": 31829.54,
+            "load": 59.43,
+            "line": 90
+          },
+          {
+            "ms": 5451.29,
+            "load": 51.47,
+            "line": 91
+          }
+        ],
+        "backends": 1,
+        "editors": 2,
+        "pss_kib": 1070868
+      },
+      {
+        "answers": [
+          {
+            "ms": 40150.3,
+            "load": 49.48,
+            "line": 90
+          },
+          {
+            "ms": 7259.59,
+            "load": 58.25,
+            "line": 91
+          }
+        ],
+        "backends": 1,
+        "editors": 2,
+        "pss_kib": 1089757
+      }
+    ],
+    "standalone-editors": [
+      {
+        "answers": [
+          {
+            "ms": 6513.08,
+            "load": 102.23,
+            "line": 90
+          },
+          {
+            "ms": 7462.7,
+            "load": 84.08,
+            "line": 91
+          }
+        ],
+        "backends": 2,
+        "editors": 2,
+        "pss_kib": 2549745
+      },
+      {
+        "answers": [
+          {
+            "ms": 7676.45,
+            "load": 66.96,
+            "line": 90
+          },
+          {
+            "ms": 7308.82,
+            "load": 63.63,
+            "line": 91
+          }
+        ],
+        "backends": 2,
+        "editors": 2,
+        "pss_kib": 2537810
+      },
+      {
+        "answers": [
+          {
+            "ms": 7186.19,
+            "load": 56.69,
+            "line": 90
+          },
+          {
+            "ms": 7259.03,
+            "load": 59.19,
+            "line": 91
+          }
+        ],
+        "backends": 2,
+        "editors": 2,
+        "pss_kib": 2544204
+      }
+    ]
+  }
+}

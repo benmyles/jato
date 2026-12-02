@@ -248,6 +248,7 @@ def trial(mode, project, env, jato, analyzer, cycles):
     editor = None
     watcher = None
     events = queue.Queue()
+    verifies_inference = False
 
     def cli(name, arg):
         run = command([jato, name, str(arg), "--json", "--timeout", str(TIMEOUT)],
@@ -255,6 +256,7 @@ def trial(mode, project, env, jato, analyzer, cycles):
         return json.loads(run.stdout)
 
     def correct(broken):
+        nonlocal verifies_inference
         if mode == "watch":
             out = []
             end = now() + TIMEOUT
@@ -288,6 +290,10 @@ def trial(mode, project, env, jato, analyzer, cycles):
                 d["code"] == "E0308" and d["line"] == line and d["file"] == str(FILE) for d in errors)
         if mode == "jato":
             result = cli("diag", FILE)
+            verifies_inference = "unverified_inference" in result
+            if not broken and "unverified_files" in result:
+                if result["compiler_check"] != "passed" or result["unverified_files"]:
+                    raise RuntimeError(f"repair was not compiler-verified: {result}")
             errors = [(d["line"], d["code"], d["message"]) for d in result["diagnostics"] if d["severity"] == "error"]
         else:
             report = editor.query("diagnostic")
@@ -360,6 +366,27 @@ def trial(mode, project, env, jato, analyzer, cycles):
                 if not broken and mode in ("jato", "editor"):
                     for kind in ("def", "refs", "hover", "symbols"):
                         measure(kind, lambda: navigation(kind))
+        if verifies_inference:
+            # Inference diagnostics also run rustc. Move the error with each
+            # save so a response from the previous edit cannot pass the check.
+            for i in range(cycles):
+                text = good.replace(CALL, "\n" * i + "let _ = Vec::new();\n        " + CALL)
+                start, load = now(), os.getloadavg()[0]
+                path.write_text(text)
+                run = command([jato, "diag", str(FILE), "--json", "--timeout", str(TIMEOUT)],
+                              project, env, allowed=(1,))
+                result = json.loads(run.stdout)
+                errors = [(d["source"], d["code"], d["file"], d["line"])
+                          for d in result["diagnostics"] if d["severity"] == "error"]
+                if (result["compiler_check"] != "failed" or result["unverified_inference"]
+                        or errors != [("rustc", "E0282", str(FILE), line + i)]):
+                    raise RuntimeError(f"wrong inference verdict for {FILE}:{line + i}: {result}")
+                samples.append(dict(task="inference_first" if i == 0 else "inference_edit",
+                                    ms=round((now() - start) * 1000, 2), attempts=1, load=round(load, 2),
+                                    line=line + i, code="E0282", source="rustc", exit_code=run.returncode))
+            path.write_text(good)
+            if not correct(False):
+                raise RuntimeError("inference diagnostic survived its repair")
         print(mode, "verified", len(samples), "answers", file=sys.stderr, flush=True)
         return samples
     finally:

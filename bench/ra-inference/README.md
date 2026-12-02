@@ -16,7 +16,7 @@ cd "$project/example"
 jato diag src/lib.rs --json
 ```
 
-With rust-analyzer 1.100.0, Jato 0.20.11 relays E0282 on `post(endpoint)`. Jato 0.20.12 checks the package with rustc and exits successfully. Add the following function to the file and run the same command again.
+Stock rust-analyzer 1.100.0 reports E0282 on `post(endpoint)`. Jato checks the package with rustc and exits successfully. Add the following function to the file and run the same command again.
 
 ```rust
 fn ambiguous() {
@@ -24,7 +24,7 @@ fn ambiguous() {
 }
 ```
 
-Rustc reports E0282 on the new line and Jato exits 1. Removing the function restores a clean result. If the analyzer already handles the original function, the initial query can finish without starting Cargo.
+Rustc reports E0282 on the new line and Jato exits 1. Remove the function and run the command again. Jato verifies that rustc checked the repaired file before reporting it clean.
 
 ## What Jato checks
 

@@ -1,0 +1,1559 @@
+{
+  "project": "ruff",
+  "revision": "a7ba68b4919e56b6af949a42b2da38fe4eec67a9",
+  "command": "check",
+  "c_compilers": "own",
+  "packages": [],
+  "cargo_args": [
+    "--workspace"
+  ],
+  "edit": "crates/ruff_source_file/src/lib.rs",
+  "versions": {
+    "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "jato": "jato 0.20.13",
+    "kache": "kache 2.4.0",
+    "sccache": "sccache 0.20.1"
+  },
+  "runs": 3,
+  "jobs": 8,
+  "processors": 64,
+  "kernel": "7.3.4-200.fc44.x86_64",
+  "filesystem": "btrfs",
+  "median": {
+    "jato": {
+      "cold": {
+        "seconds": 95.087,
+        "cpu": 421.49
+      },
+      "fresh": {
+        "seconds": 0.424,
+        "cpu": 0.53
+      },
+      "restore": {
+        "seconds": 0.598,
+        "cpu": 1.19
+      },
+      "new_target": {
+        "seconds": 1.152,
+        "cpu": 1.31
+      },
+      "copy": {
+        "seconds": 7.254,
+        "cpu": 5.28
+      },
+      "copy_edit": {
+        "seconds": 47.076,
+        "cpu": 76.37
+      },
+      "copy_new": {
+        "seconds": 23.429,
+        "cpu": 40.88
+      },
+      "copy_manifest": {
+        "seconds": 3.815,
+        "cpu": 4.97
+      },
+      "edit_first": {
+        "seconds": 23.445,
+        "cpu": 36.11
+      },
+      "edit": {
+        "seconds": 19.147,
+        "cpu": 31.9
+      },
+      "undo": {
+        "seconds": 1.321,
+        "cpu": 1.65
+      },
+      "test_first": {
+        "seconds": 1.983,
+        "cpu": 3.35
+      },
+      "test_repeat": {
+        "seconds": 0.499,
+        "cpu": 0.55
+      }
+    },
+    "kache-shim": {
+      "cold": {
+        "seconds": 91.153,
+        "cpu": 421.01
+      },
+      "fresh": {
+        "seconds": 0.412,
+        "cpu": 0.4
+      },
+      "restore": {
+        "seconds": 6.016,
+        "cpu": 25.59
+      },
+      "new_target": {
+        "seconds": 61.498,
+        "cpu": 182.21
+      },
+      "copy": {
+        "seconds": 32.094,
+        "cpu": 128.89
+      },
+      "copy_edit": {
+        "seconds": 47.793,
+        "cpu": 89.19
+      },
+      "copy_new": {
+        "seconds": 53.037,
+        "cpu": 172.2
+      },
+      "copy_manifest": {
+        "seconds": 32.527,
+        "cpu": 133.36
+      },
+      "edit_first": {
+        "seconds": 26.579,
+        "cpu": 45.72
+      },
+      "edit": {
+        "seconds": 22.575,
+        "cpu": 35.89
+      },
+      "undo": {
+        "seconds": 23.524,
+        "cpu": 37.76
+      },
+      "test_first": {
+        "seconds": 1.979,
+        "cpu": 3.22
+      },
+      "test_repeat": {
+        "seconds": 0.473,
+        "cpu": 0.55
+      }
+    },
+    "sccache": {
+      "cold": {
+        "seconds": 96.118,
+        "cpu": 450.19
+      },
+      "fresh": {
+        "seconds": 0.433,
+        "cpu": 0.4
+      },
+      "restore": {
+        "seconds": 23.743,
+        "cpu": 130.36
+      },
+      "new_target": {
+        "seconds": 75.289,
+        "cpu": 297.57
+      },
+      "copy": {
+        "seconds": 65.441,
+        "cpu": 258.56
+      },
+      "copy_edit": {
+        "seconds": 22.913,
+        "cpu": 41.61
+      },
+      "copy_new": {
+        "seconds": 60.547,
+        "cpu": 246.53
+      },
+      "copy_manifest": {
+        "seconds": 61.885,
+        "cpu": 253.81
+      },
+      "edit_first": {
+        "seconds": 56.516,
+        "cpu": 86.39
+      },
+      "edit": {
+        "seconds": 22.859,
+        "cpu": 40.24
+      },
+      "undo": {
+        "seconds": 8.874,
+        "cpu": 17.46
+      },
+      "test_first": {
+        "seconds": 1.726,
+        "cpu": 2.96
+      },
+      "test_repeat": {
+        "seconds": 0.49,
+        "cpu": 0.55
+      }
+    }
+  },
+  "samples": {
+    "jato": {
+      "cold": [
+        {
+          "seconds": 113.828,
+          "cpu": 433.32,
+          "load": 60.0,
+          "compiled": 128
+        },
+        {
+          "seconds": 90.064,
+          "cpu": 412.36,
+          "load": 67.2,
+          "compiled": 128
+        },
+        {
+          "seconds": 95.087,
+          "cpu": 421.49,
+          "load": 64.1,
+          "compiled": 129
+        }
+      ],
+      "fresh": [
+        {
+          "seconds": 0.417,
+          "cpu": 0.53,
+          "load": 97.8,
+          "compiled": 0
+        },
+        {
+          "seconds": 0.424,
+          "cpu": 0.53,
+          "load": 69.8,
+          "compiled": 0
+        },
+        {
+          "seconds": 1.142,
+          "cpu": 0.56,
+          "load": 76.5,
+          "compiled": 0
+        }
+      ],
+      "restore": [
+        {
+          "seconds": 1.692,
+          "cpu": 1.19,
+          "load": 94.0,
+          "compiled": 0
+        },
+        {
+          "seconds": 0.512,
+          "cpu": 1.23,
+          "load": 67.0,
+          "compiled": 0
+        },
+        {
+          "seconds": 0.598,
+          "cpu": 1.19,
+          "load": 74.1,
+          "compiled": 0
+        }
+      ],
+      "new_target": [
+        {
+          "seconds": 0.794,
+          "cpu": 1.31,
+          "load": 83.2,
+          "compiled": 0
+        },
+        {
+          "seconds": 1.152,
+          "cpu": 1.41,
+          "load": 70.0,
+          "compiled": 0
+        },
+        {
+          "seconds": 1.165,
+          "cpu": 1.31,
+          "load": 72.5,
+          "compiled": 0
+        }
+      ],
+      "copy": [
+        {
+          "seconds": 5.75,
+          "cpu": 5.39,
+          "load": 156.7,
+          "compiled": 4
+        },
+        {
+          "seconds": 7.254,
+          "cpu": 4.99,
+          "load": 82.7,
+          "compiled": 4
+        },
+        {
+          "seconds": 12.301,
+          "cpu": 5.28,
+          "load": 83.7,
+          "compiled": 4
+        }
+      ],
+      "copy_edit": [
+        {
+          "seconds": 47.076,
+          "cpu": 76.37,
+          "load": 96.0,
+          "compiled": 2
+        },
+        {
+          "seconds": 16.822,
+          "cpu": 32.31,
+          "load": 65.7,
+          "compiled": 3
+        },
+        {
+          "seconds": 68.138,
+          "cpu": 93.6,
+          "load": 92.6,
+          "compiled": 2
+        }
+      ],
+      "copy_new": [
+        {
+          "seconds": 22.81,
+          "cpu": 40.88,
+          "load": 66.1,
+          "compiled": 6
+        },
+        {
+          "seconds": 23.429,
+          "cpu": 40.13,
+          "load": 51.1,
+          "compiled": 6
+        },
+        {
+          "seconds": 52.939,
+          "cpu": 42.78,
+          "load": 119.2,
+          "compiled": 6
+        }
+      ],
+      "copy_manifest": [
+        {
+          "seconds": 3.437,
+          "cpu": 4.82,
+          "load": 55.4,
+          "compiled": 4
+        },
+        {
+          "seconds": 3.815,
+          "cpu": 4.97,
+          "load": 59.7,
+          "compiled": 4
+        },
+        {
+          "seconds": 9.908,
+          "cpu": 5.31,
+          "load": 142.8,
+          "compiled": 4
+        }
+      ],
+      "edit_first": [
+        {
+          "seconds": 23.445,
+          "cpu": 37.08,
+          "load": 52.3,
+          "compiled": 2
+        },
+        {
+          "seconds": 21.932,
+          "cpu": 32.57,
+          "load": 57.1,
+          "compiled": 2
+        },
+        {
+          "seconds": 25.575,
+          "cpu": 36.11,
+          "load": 135.9,
+          "compiled": 1
+        }
+      ],
+      "edit": [
+        {
+          "seconds": 19.147,
+          "cpu": 31.9,
+          "load": 59.1,
+          "compiled": 2
+        },
+        {
+          "seconds": 16.969,
+          "cpu": 30.45,
+          "load": 59.3,
+          "compiled": 2
+        },
+        {
+          "seconds": 23.698,
+          "cpu": 35.22,
+          "load": 106.9,
+          "compiled": 2
+        }
+      ],
+      "undo": [
+        {
+          "seconds": 1.034,
+          "cpu": 1.54,
+          "load": 58.5,
+          "compiled": 3
+        },
+        {
+          "seconds": 1.321,
+          "cpu": 1.65,
+          "load": 63.0,
+          "compiled": 3
+        },
+        {
+          "seconds": 1.95,
+          "cpu": 1.85,
+          "load": 89.9,
+          "compiled": 3
+        }
+      ],
+      "test_first": [
+        {
+          "seconds": 1.983,
+          "cpu": 3.28,
+          "load": 55.7,
+          "compiled": 3,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 1.933,
+          "cpu": 3.35,
+          "load": 65.4,
+          "compiled": 3,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 2.138,
+          "cpu": 3.46,
+          "load": 79.7,
+          "compiled": 3,
+          "tests_passed": 33
+        }
+      ],
+      "test_repeat": [
+        {
+          "seconds": 0.498,
+          "cpu": 0.54,
+          "load": 55.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.499,
+          "cpu": 0.54,
+          "load": 55.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.52,
+          "cpu": 0.55,
+          "load": 55.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.468,
+          "cpu": 0.55,
+          "load": 64.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.425,
+          "cpu": 0.51,
+          "load": 64.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.49,
+          "cpu": 0.58,
+          "load": 64.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.613,
+          "cpu": 0.58,
+          "load": 79.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.863,
+          "cpu": 0.58,
+          "load": 79.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.549,
+          "cpu": 0.58,
+          "load": 79.4,
+          "compiled": 0,
+          "tests_passed": 33
+        }
+      ]
+    },
+    "kache-shim": {
+      "cold": [
+        {
+          "seconds": 105.727,
+          "cpu": 434.56,
+          "load": 60.0,
+          "compiled": 128
+        },
+        {
+          "seconds": 84.263,
+          "cpu": 409.93,
+          "load": 67.2,
+          "compiled": 129
+        },
+        {
+          "seconds": 91.153,
+          "cpu": 421.01,
+          "load": 64.1,
+          "compiled": 128
+        }
+      ],
+      "fresh": [
+        {
+          "seconds": 0.412,
+          "cpu": 0.41,
+          "load": 97.8,
+          "compiled": 0
+        },
+        {
+          "seconds": 0.347,
+          "cpu": 0.35,
+          "load": 69.8,
+          "compiled": 0
+        },
+        {
+          "seconds": 0.984,
+          "cpu": 0.4,
+          "load": 76.5,
+          "compiled": 0
+        }
+      ],
+      "restore": [
+        {
+          "seconds": 7.825,
+          "cpu": 26.77,
+          "load": 94.0,
+          "compiled": 127
+        },
+        {
+          "seconds": 5.04,
+          "cpu": 25.29,
+          "load": 67.0,
+          "compiled": 127
+        },
+        {
+          "seconds": 6.016,
+          "cpu": 25.59,
+          "load": 74.1,
+          "compiled": 126
+        }
+      ],
+      "new_target": [
+        {
+          "seconds": 68.588,
+          "cpu": 182.21,
+          "load": 83.2,
+          "compiled": 11
+        },
+        {
+          "seconds": 61.498,
+          "cpu": 185.63,
+          "load": 70.0,
+          "compiled": 11
+        },
+        {
+          "seconds": 47.49,
+          "cpu": 169.38,
+          "load": 72.5,
+          "compiled": 11
+        }
+      ],
+      "copy": [
+        {
+          "seconds": 32.094,
+          "cpu": 128.89,
+          "load": 156.7,
+          "compiled": 13
+        },
+        {
+          "seconds": 29.641,
+          "cpu": 125.04,
+          "load": 82.7,
+          "compiled": 11
+        },
+        {
+          "seconds": 47.108,
+          "cpu": 141.48,
+          "load": 83.7,
+          "compiled": 103
+        }
+      ],
+      "copy_edit": [
+        {
+          "seconds": 47.793,
+          "cpu": 89.19,
+          "load": 96.0,
+          "compiled": 2
+        },
+        {
+          "seconds": 46.061,
+          "cpu": 80.79,
+          "load": 65.7,
+          "compiled": 2
+        },
+        {
+          "seconds": 72.851,
+          "cpu": 106.18,
+          "load": 92.6,
+          "compiled": 1
+        }
+      ],
+      "copy_new": [
+        {
+          "seconds": 45.871,
+          "cpu": 171.47,
+          "load": 66.1,
+          "compiled": 11
+        },
+        {
+          "seconds": 53.037,
+          "cpu": 172.2,
+          "load": 51.1,
+          "compiled": 11
+        },
+        {
+          "seconds": 89.236,
+          "cpu": 200.7,
+          "load": 119.2,
+          "compiled": 103
+        }
+      ],
+      "copy_manifest": [
+        {
+          "seconds": 24.881,
+          "cpu": 119.44,
+          "load": 55.4,
+          "compiled": 11
+        },
+        {
+          "seconds": 32.527,
+          "cpu": 133.36,
+          "load": 59.7,
+          "compiled": 11
+        },
+        {
+          "seconds": 44.495,
+          "cpu": 141.75,
+          "load": 142.8,
+          "compiled": 80
+        }
+      ],
+      "edit_first": [
+        {
+          "seconds": 24.515,
+          "cpu": 45.53,
+          "load": 52.3,
+          "compiled": 2
+        },
+        {
+          "seconds": 26.579,
+          "cpu": 45.72,
+          "load": 57.1,
+          "compiled": 2
+        },
+        {
+          "seconds": 29.039,
+          "cpu": 47.93,
+          "load": 135.9,
+          "compiled": 2
+        }
+      ],
+      "edit": [
+        {
+          "seconds": 22.575,
+          "cpu": 35.89,
+          "load": 55.2,
+          "compiled": 3
+        },
+        {
+          "seconds": 21.194,
+          "cpu": 35.1,
+          "load": 61.9,
+          "compiled": 2
+        },
+        {
+          "seconds": 25.434,
+          "cpu": 36.94,
+          "load": 132.6,
+          "compiled": 2
+        }
+      ],
+      "undo": [
+        {
+          "seconds": 21.902,
+          "cpu": 36.51,
+          "load": 58.5,
+          "compiled": 2
+        },
+        {
+          "seconds": 23.524,
+          "cpu": 37.76,
+          "load": 63.0,
+          "compiled": 2
+        },
+        {
+          "seconds": 26.427,
+          "cpu": 39.71,
+          "load": 89.9,
+          "compiled": 2
+        }
+      ],
+      "test_first": [
+        {
+          "seconds": 1.979,
+          "cpu": 3.11,
+          "load": 55.7,
+          "compiled": 3,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 1.803,
+          "cpu": 3.34,
+          "load": 65.4,
+          "compiled": 3,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 1.994,
+          "cpu": 3.22,
+          "load": 79.7,
+          "compiled": 3,
+          "tests_passed": 33
+        }
+      ],
+      "test_repeat": [
+        {
+          "seconds": 0.473,
+          "cpu": 0.55,
+          "load": 55.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.436,
+          "cpu": 0.52,
+          "load": 55.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.521,
+          "cpu": 0.58,
+          "load": 55.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.444,
+          "cpu": 0.54,
+          "load": 64.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.391,
+          "cpu": 0.51,
+          "load": 64.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.41,
+          "cpu": 0.49,
+          "load": 64.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.554,
+          "cpu": 0.62,
+          "load": 79.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.835,
+          "cpu": 0.57,
+          "load": 79.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.524,
+          "cpu": 0.57,
+          "load": 79.4,
+          "compiled": 0,
+          "tests_passed": 33
+        }
+      ]
+    },
+    "sccache": {
+      "cold": [
+        {
+          "seconds": 117.611,
+          "cpu": 463.58,
+          "load": 60.0,
+          "compiled": 128
+        },
+        {
+          "seconds": 90.77,
+          "cpu": 439.87,
+          "load": 67.2,
+          "compiled": 128
+        },
+        {
+          "seconds": 96.118,
+          "cpu": 450.19,
+          "load": 64.1,
+          "compiled": 129
+        }
+      ],
+      "fresh": [
+        {
+          "seconds": 0.406,
+          "cpu": 0.4,
+          "load": 97.8,
+          "compiled": 0
+        },
+        {
+          "seconds": 0.433,
+          "cpu": 0.43,
+          "load": 69.8,
+          "compiled": 0
+        },
+        {
+          "seconds": 0.968,
+          "cpu": 0.39,
+          "load": 76.5,
+          "compiled": 0
+        }
+      ],
+      "restore": [
+        {
+          "seconds": 23.743,
+          "cpu": 130.36,
+          "load": 94.0,
+          "compiled": 126
+        },
+        {
+          "seconds": 26.07,
+          "cpu": 134.8,
+          "load": 67.0,
+          "compiled": 127
+        },
+        {
+          "seconds": 21.127,
+          "cpu": 123.43,
+          "load": 74.1,
+          "compiled": 126
+        }
+      ],
+      "new_target": [
+        {
+          "seconds": 90.425,
+          "cpu": 297.57,
+          "load": 83.2,
+          "compiled": 126
+        },
+        {
+          "seconds": 75.289,
+          "cpu": 300.75,
+          "load": 70.0,
+          "compiled": 125
+        },
+        {
+          "seconds": 68.715,
+          "cpu": 277.22,
+          "load": 72.5,
+          "compiled": 127
+        }
+      ],
+      "copy": [
+        {
+          "seconds": 65.441,
+          "cpu": 258.56,
+          "load": 156.7,
+          "compiled": 126
+        },
+        {
+          "seconds": 62.437,
+          "cpu": 254.82,
+          "load": 82.7,
+          "compiled": 126
+        },
+        {
+          "seconds": 81.147,
+          "cpu": 270.02,
+          "load": 83.7,
+          "compiled": 126
+        }
+      ],
+      "copy_edit": [
+        {
+          "seconds": 22.913,
+          "cpu": 41.61,
+          "load": 96.0,
+          "compiled": 1
+        },
+        {
+          "seconds": 21.33,
+          "cpu": 38.15,
+          "load": 65.7,
+          "compiled": 1
+        },
+        {
+          "seconds": 32.32,
+          "cpu": 50.81,
+          "load": 92.6,
+          "compiled": 2
+        }
+      ],
+      "copy_new": [
+        {
+          "seconds": 57.408,
+          "cpu": 246.53,
+          "load": 66.1,
+          "compiled": 127
+        },
+        {
+          "seconds": 60.547,
+          "cpu": 246.47,
+          "load": 51.1,
+          "compiled": 127
+        },
+        {
+          "seconds": 85.664,
+          "cpu": 273.52,
+          "load": 119.2,
+          "compiled": 125
+        }
+      ],
+      "copy_manifest": [
+        {
+          "seconds": 58.361,
+          "cpu": 245.62,
+          "load": 55.4,
+          "compiled": 127
+        },
+        {
+          "seconds": 61.885,
+          "cpu": 253.81,
+          "load": 59.7,
+          "compiled": 127
+        },
+        {
+          "seconds": 80.432,
+          "cpu": 281.28,
+          "load": 142.8,
+          "compiled": 127
+        }
+      ],
+      "edit_first": [
+        {
+          "seconds": 56.516,
+          "cpu": 86.39,
+          "load": 52.3,
+          "compiled": 2
+        },
+        {
+          "seconds": 56.137,
+          "cpu": 83.48,
+          "load": 57.1,
+          "compiled": 1
+        },
+        {
+          "seconds": 80.756,
+          "cpu": 101.73,
+          "load": 135.9,
+          "compiled": 2
+        }
+      ],
+      "edit": [
+        {
+          "seconds": 22.859,
+          "cpu": 40.24,
+          "load": 59.1,
+          "compiled": 2
+        },
+        {
+          "seconds": 21.646,
+          "cpu": 38.61,
+          "load": 62.6,
+          "compiled": 2
+        },
+        {
+          "seconds": 28.375,
+          "cpu": 46.41,
+          "load": 106.9,
+          "compiled": 2
+        }
+      ],
+      "undo": [
+        {
+          "seconds": 8.54,
+          "cpu": 16.25,
+          "load": 58.5,
+          "compiled": 3
+        },
+        {
+          "seconds": 8.874,
+          "cpu": 17.46,
+          "load": 63.0,
+          "compiled": 3
+        },
+        {
+          "seconds": 10.419,
+          "cpu": 17.54,
+          "load": 89.9,
+          "compiled": 2
+        }
+      ],
+      "test_first": [
+        {
+          "seconds": 1.726,
+          "cpu": 2.96,
+          "load": 55.7,
+          "compiled": 3,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 1.598,
+          "cpu": 2.96,
+          "load": 65.4,
+          "compiled": 3,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 1.833,
+          "cpu": 3.18,
+          "load": 79.7,
+          "compiled": 3,
+          "tests_passed": 33
+        }
+      ],
+      "test_repeat": [
+        {
+          "seconds": 0.503,
+          "cpu": 0.57,
+          "load": 55.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.489,
+          "cpu": 0.55,
+          "load": 55.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.494,
+          "cpu": 0.55,
+          "load": 55.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.402,
+          "cpu": 0.49,
+          "load": 64.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.396,
+          "cpu": 0.51,
+          "load": 64.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.401,
+          "cpu": 0.5,
+          "load": 64.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.569,
+          "cpu": 0.58,
+          "load": 79.7,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.805,
+          "cpu": 0.56,
+          "load": 79.4,
+          "compiled": 0,
+          "tests_passed": 33
+        },
+        {
+          "seconds": 0.49,
+          "cpu": 0.55,
+          "load": 79.4,
+          "compiled": 0,
+          "tests_passed": 33
+        }
+      ]
+    }
+  },
+  "edit_output": null,
+  "verify": null,
+  "test_lib": null,
+  "test_package": "ruff_source_file",
+  "git_worktrees": true,
+  "verified_stdout_sha256": null,
+  "verified_exit_code": null,
+  "sccache_worktrees": true,
+  "parallel": true,
+  "details": {
+    "jato": [
+      {
+        "store_bytes": 2079683961,
+        "store_extents": {
+          "total": 2080366592,
+          "exclusive": 20889600,
+          "shared": 1804419072
+        },
+        "target_bytes": 2155360271,
+        "target_extents": {
+          "total": 2155892736,
+          "exclusive": 7831552,
+          "shared": 1805893632
+        },
+        "further_edits": [
+          {
+            "seconds": 19.831,
+            "cpu": 32.2,
+            "load": 55.2,
+            "compiled": 2
+          },
+          {
+            "seconds": 19.147,
+            "cpu": 31.9,
+            "load": 59.1,
+            "compiled": 2
+          },
+          {
+            "seconds": 17.807,
+            "cpu": 31.68,
+            "load": 62.1,
+            "compiled": 2
+          }
+        ],
+        "daemon_rss_kib": 0,
+        "store_bytes_end": 3368128835,
+        "counters": {
+          "build_hit": 5,
+          "build_left_to_cargo": 7,
+          "build_miss": 5,
+          "build_near": 3,
+          "build_replanned": 1,
+          "build_stored": 5,
+          "hashed_bytes": 3641366492,
+          "hit": 112,
+          "miss": 835,
+          "noted": 1031183,
+          "pinned": 42,
+          "query_hit": 1,
+          "query_miss": 9,
+          "query_stored": 9,
+          "queued": 3,
+          "queued_ms": 84,
+          "reported": 376574,
+          "restored_bytes": 6874231272,
+          "saved_ms": 479192,
+          "script_hit": 3,
+          "script_miss": 63,
+          "script_stored": 63,
+          "state_given": 99,
+          "state_saved": 125,
+          "stored": 831,
+          "test_hit": 3,
+          "test_miss": 1,
+          "test_stored": 1,
+          "tool_hit": 1,
+          "tool_miss": 148,
+          "tool_stored": 134
+        }
+      },
+      {
+        "store_bytes": 2079707807,
+        "store_extents": {
+          "total": 2080374784,
+          "exclusive": 19775488,
+          "shared": 1870200832
+        },
+        "target_bytes": 2155368503,
+        "target_extents": {
+          "total": 2155905024,
+          "exclusive": 6721536,
+          "shared": 1871654912
+        },
+        "further_edits": [
+          {
+            "seconds": 15.92,
+            "cpu": 29.48,
+            "load": 62.6,
+            "compiled": 2
+          },
+          {
+            "seconds": 19.783,
+            "cpu": 32.45,
+            "load": 61.9,
+            "compiled": 2
+          },
+          {
+            "seconds": 16.969,
+            "cpu": 30.45,
+            "load": 59.3,
+            "compiled": 2
+          }
+        ],
+        "daemon_rss_kib": 0,
+        "store_bytes_end": 2613606713,
+        "counters": {
+          "build_hit": 5,
+          "build_left_to_cargo": 7,
+          "build_miss": 5,
+          "build_near": 3,
+          "build_replanned": 1,
+          "build_stored": 5,
+          "hashed_bytes": 3678883718,
+          "hit": 112,
+          "miss": 835,
+          "noted": 1035975,
+          "pinned": 42,
+          "query_hit": 1,
+          "query_miss": 9,
+          "query_stored": 9,
+          "queued": 2,
+          "queued_ms": 44,
+          "reported": 379231,
+          "restored_bytes": 6874520322,
+          "saved_ms": 371279,
+          "script_hit": 3,
+          "script_miss": 63,
+          "script_stored": 63,
+          "state_given": 148,
+          "state_saved": 76,
+          "stored": 831,
+          "test_hit": 3,
+          "test_miss": 1,
+          "test_stored": 1,
+          "tool_hit": 1,
+          "tool_miss": 145,
+          "tool_stored": 131
+        }
+      },
+      {
+        "store_bytes": 2079631019,
+        "store_extents": {
+          "total": 2080313344,
+          "exclusive": 20836352,
+          "shared": 1842114560
+        },
+        "target_bytes": 2155360332,
+        "target_extents": {
+          "total": 2155892736,
+          "exclusive": 7831552,
+          "shared": 1843589120
+        },
+        "further_edits": [
+          {
+            "seconds": 103.328,
+            "cpu": 96.17,
+            "load": 131.7,
+            "compiled": 2
+          },
+          {
+            "seconds": 22.592,
+            "cpu": 34.63,
+            "load": 132.6,
+            "compiled": 2
+          },
+          {
+            "seconds": 23.698,
+            "cpu": 35.22,
+            "load": 106.9,
+            "compiled": 2
+          }
+        ],
+        "daemon_rss_kib": 0,
+        "store_bytes_end": 3368041112,
+        "counters": {
+          "build_hit": 5,
+          "build_left_to_cargo": 7,
+          "build_miss": 5,
+          "build_near": 3,
+          "build_replanned": 1,
+          "build_stored": 5,
+          "hashed_bytes": 3622221565,
+          "hit": 112,
+          "miss": 835,
+          "noted": 1030275,
+          "pinned": 42,
+          "query_hit": 1,
+          "query_miss": 9,
+          "query_stored": 9,
+          "queued": 6,
+          "queued_ms": 198,
+          "reported": 377678,
+          "restored_bytes": 6874232517,
+          "saved_ms": 396464,
+          "script_hit": 3,
+          "script_miss": 63,
+          "script_stored": 63,
+          "state_given": 101,
+          "state_saved": 125,
+          "stored": 831,
+          "test_hit": 3,
+          "test_miss": 1,
+          "test_stored": 1,
+          "tool_hit": 1,
+          "tool_miss": 145,
+          "tool_stored": 131
+        }
+      }
+    ],
+    "kache-shim": [
+      {
+        "store_bytes": 1271116387,
+        "store_extents": {
+          "total": 1270820864,
+          "exclusive": 23973888,
+          "shared": 1027842048
+        },
+        "target_bytes": 1369619323,
+        "target_extents": {
+          "total": 1370222592,
+          "exclusive": 4239360,
+          "shared": 1056337920
+        },
+        "further_edits": [
+          {
+            "seconds": 22.575,
+            "cpu": 35.89,
+            "load": 55.2,
+            "compiled": 3
+          },
+          {
+            "seconds": 22.936,
+            "cpu": 36.35,
+            "load": 59.1,
+            "compiled": 3
+          },
+          {
+            "seconds": 18.726,
+            "cpu": 31.78,
+            "load": 62.1,
+            "compiled": 2
+          }
+        ],
+        "daemon_rss_kib": 16084,
+        "store_bytes_end": 2255528380
+      },
+      {
+        "store_bytes": 1270987373,
+        "store_extents": {
+          "total": 1270693888,
+          "exclusive": 23846912,
+          "shared": 1066119168
+        },
+        "target_bytes": 1369619343,
+        "target_extents": {
+          "total": 1370222592,
+          "exclusive": 4239360,
+          "shared": 1094615040
+        },
+        "further_edits": [
+          {
+            "seconds": 23.099,
+            "cpu": 32.95,
+            "load": 62.6,
+            "compiled": 3
+          },
+          {
+            "seconds": 21.194,
+            "cpu": 35.1,
+            "load": 61.9,
+            "compiled": 2
+          },
+          {
+            "seconds": 20.24,
+            "cpu": 32.54,
+            "load": 59.3,
+            "compiled": 3
+          }
+        ],
+        "daemon_rss_kib": 16248,
+        "store_bytes_end": 2261054733
+      },
+      {
+        "store_bytes": 1273202865,
+        "store_extents": {
+          "total": 1272905728,
+          "exclusive": 26058752,
+          "shared": 1018249216
+        },
+        "target_bytes": 1369619359,
+        "target_extents": {
+          "total": 1370222592,
+          "exclusive": 4239360,
+          "shared": 1046745088
+        },
+        "further_edits": [
+          {
+            "seconds": 71.892,
+            "cpu": 46.3,
+            "load": 131.7,
+            "compiled": 2
+          },
+          {
+            "seconds": 25.434,
+            "cpu": 36.94,
+            "load": 132.6,
+            "compiled": 2
+          },
+          {
+            "seconds": 24.305,
+            "cpu": 37.06,
+            "load": 106.9,
+            "compiled": 2
+          }
+        ],
+        "daemon_rss_kib": 13404,
+        "store_bytes_end": 2260432286
+      }
+    ],
+    "sccache": [
+      {
+        "store_bytes": 144165948,
+        "store_extents": {
+          "total": 145195008,
+          "exclusive": 145195008,
+          "shared": 0
+        },
+        "target_bytes": 2156003170,
+        "target_extents": {
+          "total": 2156568576,
+          "exclusive": 1978486784,
+          "shared": 60219392
+        },
+        "further_edits": [
+          {
+            "seconds": 24.971,
+            "cpu": 43.7,
+            "load": 55.2,
+            "compiled": 2
+          },
+          {
+            "seconds": 22.859,
+            "cpu": 40.24,
+            "load": 59.1,
+            "compiled": 2
+          },
+          {
+            "seconds": 22.436,
+            "cpu": 41.21,
+            "load": 62.1,
+            "compiled": 2
+          }
+        ],
+        "daemon_rss_kib": 30876,
+        "store_bytes_end": 384595440
+      },
+      {
+        "store_bytes": 144165439,
+        "store_extents": {
+          "total": 145190912,
+          "exclusive": 145190912,
+          "shared": 0
+        },
+        "target_bytes": 2156003155,
+        "target_extents": {
+          "total": 2156568576,
+          "exclusive": 1978486784,
+          "shared": 67121152
+        },
+        "further_edits": [
+          {
+            "seconds": 21.646,
+            "cpu": 38.61,
+            "load": 62.6,
+            "compiled": 2
+          },
+          {
+            "seconds": 24.65,
+            "cpu": 43.23,
+            "load": 61.9,
+            "compiled": 2
+          },
+          {
+            "seconds": 21.62,
+            "cpu": 39.74,
+            "load": 59.3,
+            "compiled": 2
+          }
+        ],
+        "daemon_rss_kib": 31032,
+        "store_bytes_end": 384592585
+      },
+      {
+        "store_bytes": 144164909,
+        "store_extents": {
+          "total": 145190912,
+          "exclusive": 145190912,
+          "shared": 0
+        },
+        "target_bytes": 2156003188,
+        "target_extents": {
+          "total": 2156568576,
+          "exclusive": 1978486784,
+          "shared": 50143232
+        },
+        "further_edits": [
+          {
+            "seconds": 74.496,
+            "cpu": 55.17,
+            "load": 131.7,
+            "compiled": 2
+          },
+          {
+            "seconds": 27.135,
+            "cpu": 45.11,
+            "load": 132.6,
+            "compiled": 2
+          },
+          {
+            "seconds": 28.375,
+            "cpu": 46.41,
+            "load": 106.9,
+            "compiled": 2
+          }
+        ],
+        "daemon_rss_kib": 19256,
+        "store_bytes_end": 384590927
+      }
+    ]
+  }
+}

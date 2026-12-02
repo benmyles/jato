@@ -6,7 +6,7 @@ Jato is a Cargo build and test cache with a shared Rust language server for Linu
 - **Bring a build to a new checkout.** `jato build` and `jato check` can restore a whole Cargo command into an empty target directory when its inputs match. After an edit, Cargo can build on the dependencies and compiler state Jato kept.
 - **Reuse a passing test.** `jato test` checks the test executable and the files, fixtures, and subprocesses it used. It can replay the recorded pass or run the binary again. `jato why` shows which happened.
 
-After a first check of **Ruff’s parser**, repeating it in a fresh Git worktree took **79 ms** with Jato, **3.60 s** with Kache, and **5.93 s** with sccache. In the same Jato 0.20.9 benchmark, the terminal reported a newly saved type error in **72 ms** and found a method’s definition in **5.6 ms** once rust-analyzer was warm. [Measurements on Ruff 0.17.6](bench/README.md#ruff)
+With a warm cache, building Ruff’s CLI in a new checkout with no `target/` took **1.90 s with Jato**, 33.39 s with Kache and 63.19 s with sccache. Each median comes from three independent trials. [Ruff measurements with Jato 0.20.13](bench/README.md#build-the-ruff-cli)
 
 ## Install
 
@@ -62,27 +62,36 @@ The definition is in `line_index.rs` at line 222. Changing the call to `false` m
 
 **A clean result needs a compiler check.** An empty response from a shared rust-analyzer can mean a worktree file was skipped. When a selected file has no findings, `jato diag FILE` asks rustc to check its Cargo package and verifies that the compiler covered the file. It also checks type-inference errors (E0282, E0283 and E0284). If Jato cannot establish coverage, the command exits nonzero and identifies the file. [Inference example](bench/ra-inference/README.md)
 
-**To check a saved edit before an editor is ready**, run `jato diag -p ruff_source_file "$file"`. It runs rustc for all targets of that package and reports errors from the selected file. On Ruff the first correct type error took a median of **1.29 s** from an empty cache and target. Omit the file to see all diagnostics from the check. A compiler error elsewhere in the package or its dependencies still gives a failing exit status. Repeat `-p` to check several packages, or use `jato diag --check` for the whole workspace. JSON output includes the selected packages and the compiler verdict. Use `jato check -p PACKAGE --all-targets` when you need to pass Cargo feature flags.
+**To check a saved edit before an editor is ready**, run `jato diag -p ruff_source_file "$file"`. It runs rustc for all targets of that package and reports errors from the selected file. On Ruff the first correct type error took a median of **1.48 s** from an empty cache and target. Omit the file to see all diagnostics from the check. A compiler error elsewhere in the package or its dependencies still gives a failing exit status. Repeat `-p` to check several packages, or use `jato diag --check` for the whole workspace. JSON output includes the selected packages and the compiler verdict. Use `jato check -p PACKAGE --all-targets` when you need to pass Cargo feature flags.
 
 The terminal commands start the service automatically. Use `jato rust-analyzer shim install` to connect your editor too, or leave `jato watch` running for compiler checks on save. If a large workspace is loading, `jato rust-analyzer status` shows waiting diagnostic requests and load errors. `jato diag --timeout 240 FILE` gives a query up to four minutes. The default for diagnostics is ten minutes, including any compiler verification.
 
-A standalone editor with a warm rust-analyzer answered the same go-to-definition request in 0.95 ms. Starting from an empty cache, the first correct type error took 37.7 s through Jato and 8.0 s in the standalone editor. Two editors working in separate Ruff worktrees used **0.96 GiB** with Jato’s shared analyzer and **2.43 GiB** with separate analyzers. Both reported the error from their own worktree. [Diagnostic and memory measurements](bench/README.md#from-a-saved-edit-to-an-answer)
+| Ruff edit loop, median elapsed time | Jato CLI | Standalone rust-analyzer in an editor |
+| --- | ---: | ---: |
+| Cold start to the first correct type error | 40.15 s | 7.29 s |
+| Save an edit and report the type mismatch (warm) | 433.8 ms | 42.9 ms |
+| Save the repair and get a clean result (warm) | 753 ms | 39 ms |
+| Go to definition (warm) | 5.6 ms | 0.9 ms |
+
+Each Jato timing includes starting the CLI. Jato also waited for rustc to confirm the repair. The editor kept a connection open and used its analyzer for the repair. For edits that needed rustc to confirm E0282, `jato diag` took **969 ms** at the median after the first compiler verification. [Diagnostic timings and raw samples](bench/README.md#from-a-saved-edit-to-an-answer)
 
 ## Jato, Kache, and sccache on Ruff
 
-Ruff is a Python linter and formatter written in Rust. Its CLI took 314 compilations to build from scratch. These are median wall times with Rust 1.100 on a shared 64-thread Linux server, using Ruff’s development profile, private local caches, and eight Cargo jobs per tool. [Pinned Ruff source](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
+Ruff is a Python linter and formatter written in Rust. Cargo reported 314 compilations to build its CLI from scratch. We measured its development profile on a shared Fedora server with 32 physical cores and 64 hardware threads. All three tools used Rust 1.100.0, private local caches and eight Cargo jobs apiece. Matching commands started together. [Pinned Ruff 0.17.6 source](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
 
-| Median seconds | Jato 0.20.9 | Kache 2.4.0 | sccache 0.20.1 |
+| Task (median seconds) | Jato 0.20.13 | Kache 2.4.0 | sccache 0.20.1 |
 | --- | ---: | ---: | ---: |
-| Check the parser in a worktree edited before its first build | 0.76 | 4.18 | 6.11 |
-| Check the parser after undoing an edit | 0.05 | 0.63 | 0.28 |
-| Rerun all 811 parser tests | 0.57 | 0.80 | 0.76 |
-| Build the CLI after deleting its target | 4.08 | 4.54 | 19.76 |
-| Build the CLI in another checkout | 31.25 | 30.14 | 55.71 |
-| Build after further edits to the CLI | 2.03 | 2.07 | 2.00 |
-| First CLI build, empty cache and target | 82.86 | 79.10 | 64.48 |
+| Build the CLI with an empty cache and target | 144.52 | 150.96 | 104.03 |
+| Rebuild the CLI after deleting its target | 1.50 | 10.27 | 32.40 |
+| Build the CLI in another checkout | 1.90 | 33.39 | 63.19 |
+| Rebuild after further edits to the CLI | 2.86 | 3.73 | 2.69 |
+| Check all 55 packages in a fresh Git worktree | 7.25 | 32.09 | 65.44 |
+| Check the parser in a fresh Git worktree | 0.242 | 5.93 | 9.99 |
+| Check the parser in a worktree edited before its first check | 1.99 | 7.05 | 10.88 |
+| Check the parser after undoing the edit | 0.062 | 1.13 | 0.352 |
+| Rerun all 811 parser tests | 0.721 | 1.10 | 1.09 |
 
-**Building the full CLI in a new checkout now takes 2.83 s with Jato 0.20.11**, compared with 42.26 s on 0.20.10 and 33.04 s on Kache in the same three-round follow-up. Jato can now restore Ruff's compiled allocator along with the Rust code. Each executable passed lint and formatting checks. The earlier table also shows the cost of a cold build and edits to an existing checkout. [Native build timings and raw samples](bench/README.md#native-dependencies-in-a-new-checkout)
+The CLI verification ran the executable after every build and checked its output after edits and undo. The parser workload ran unit, integration and documentation tests. [All scenarios, load averages and reproduction commands](bench/README.md#ruff)
 
 ## Try a build restore
 
@@ -165,6 +174,8 @@ Jato normally stores its cache in `~/.cache/jato`, or in `$XDG_CACHE_HOME/jato` 
 Run `jato limit` to see the budget or `jato limit 64GiB` to set it to 64 GiB. If multiple machines have access to a shared directory, `jato remote file:///mnt/shared/jato-cache` lets them exchange recorded results.
 
 ## Editors and coding agents
+
+Two editors working in separate Ruff worktrees used **1.02 GiB** of proportional resident memory with Jato’s shared analyzer and **2.43 GiB** with two standalone analyzers. Both editors returned the error at the correct line in their own worktree. [Editor memory measurements](bench/README.md#two-editors-in-two-worktrees)
 
 Run `jato rust-analyzer status` to see the connected editors and worktrees. Use `jato diag --check FILE` to get rustc diagnostics for a saved file, and add `--json` to semantic queries when another tool needs the result. To run your tests on save, use `jato watch -- test`.
 

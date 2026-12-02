@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-02 — Ruff measurements with Jato 0.20.13
+
+- Built Ruff 0.17.6 with Jato, Kache and sccache, using private caches and eight Cargo jobs per tool. In three fresh checkouts the CLI build took a median 1.90 s, 33.39 s and 63.19 s respectively. The harness ran the executable after each build and checked edited and restored output.
+- Extended the diagnostic benchmark to require compiler coverage for a repaired file and to check the precise source line of a moving E0282. All 15 inference probes returned the compiler error on the edited line. [Times, samples and reproduction commands](bench/README.md#ruff)
+
 ## 2026-12-02 — empty diagnostics in a shared worktree
 
 - A complete LSP report with an empty item list can also be rust-analyzer’s fallback when it skips a file. The shared backend’s ready notification applies to the group. Jato now uses the package compiler verification for selected files that returned no findings, checks coverage of each file, and reports an incomplete result if coverage is missing. A regression holds the backend ready and returns an empty report for a broken sibling worktree, then for a repaired module and an uncompiled file. Compiler failures and incomplete checks both exit nonzero.
@@ -12,7 +17,7 @@
 
 - Ruff's parallel allocator build left the old target directory in the debug strings of 53 of 62 archive members. Jato now supplies the C compiler's debug-path mapping on the pass-through path, with the original stdin attached. The enclosing build script still verifies its inputs. A second miss in native crates came from expecting a relative path ending in `..` to be a symlink. Jato now checks the absolute symlink and the relative directory separately.
 - A Ruff diagnostic stalled in `rustup which rustc` with a concrete compiler already supplied. The shared daemon now selects the client's compiler for the backend and its seed. For an immediate compiler check on saved files, `jato diag -p PACKAGE [FILE]` checks that package and its dependencies without starting the analyzer.
-- A two-crate test built under 0.20.10 gave two compiler hits and a test hit in a new 0.20.11 checkout. The whole build was recorded on the first run and replayed on the next. [Ruff timings](bench/README.md#native-dependencies-in-a-new-checkout)
+- A two-crate test built under 0.20.10 gave two compiler hits and a test hit in a new 0.20.11 checkout. The whole build was recorded on the first run and replayed on the next. [Ruff timings](bench/history.md#native-dependencies-in-a-new-checkout)
 
 ## 2026-12-02 — diagnostic freshness and coverage
 
@@ -22,7 +27,7 @@
 ## 2026-12-02 — Ruff development benchmarks
 
 - Compared Jato 0.20.9, Kache 2.4.0 and sccache 0.20.1 on Ruff 0.17.6. Three synchronized trials built the 314-compilation CLI and checked its edited output, then six matched trials checked the parser in linked Git worktrees and ran all 811 parser tests. The fresh-worktree parser check took a median 78.5 ms, 3.60 s and 5.93 s respectively. sccache had the fastest cold CLI build.
-- Measured saved diagnostics, navigation, watch feedback and two live editors against the same rust-analyzer directly. A terminal definition took 5.6 ms warm. Two editors in different Ruff worktrees held 0.96 GiB proportional resident memory through Jato and 2.43 GiB with standalone analyzers. A separate fixture check confirmed that changing only a Python input invalidates a stored pass. [Samples and reproduction](bench/README.md#ruff)
+- Measured saved diagnostics, navigation, watch feedback and two live editors against the same rust-analyzer directly. A terminal definition took 5.6 ms warm. Two editors in different Ruff worktrees held 0.96 GiB proportional resident memory through Jato and 2.43 GiB with standalone analyzers. A separate fixture check confirmed that changing only a Python input invalidates a stored pass. [Samples and reproduction](bench/history.md#ruff)
 
 ## 2026-12-02 — test verification during a Jato installation
 
