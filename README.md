@@ -92,6 +92,8 @@ Suppose you edit a library in a new worktree. Jato can bring over compiled depen
 
 On a shared machine, builds using the same cache share a limit on how many compilers run at once. The default is the number of logical CPUs. Set `JATO_JOBS` to change it.
 
+You can start `jato clippy` and `jato test` together in one checkout. When they share a cache and target directory, the second build waits for the first. Use separate target directories if you want both to compile at once.
+
 ## Run tests
 
 Cargo groups tests into executables. `jato test` can run several of them in parallel and remembers passing results for each executable as a group. Rustdoc runs the documentation tests. Pass `--no-fail-fast` to keep running other test executables after a failure.

@@ -23,6 +23,25 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+/// The executable actually mapped by this process, even after an installation
+/// replaces its name on disk.
+#[cfg(target_os = "linux")]
+pub fn running(pid: u32) -> Option<(u64, u64)> {
+    let meta = fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(target_os = "linux")]
+fn own_jato() -> Option<(u64, u64)> {
+    static OWN: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| running(std::process::id()))
+}
+
+#[cfg(target_os = "linux")]
+pub fn runs_this_jato(pid: u32) -> bool {
+    own_jato().is_some_and(|own| running(pid) == Some(own))
+}
+
 /// Identity of a file's contents as far as the kernel can tell without
 /// reading it. Two equal stamps taken at different times mean the bytes did
 /// not change in between.
@@ -1062,22 +1081,6 @@ mod imp {
             .replace('\0', " ")
     }
 
-    /// The program a process is running, by its file.
-    fn running(id: u32) -> Option<(u64, u64)> {
-        let meta = fs::metadata(format!("/proc/{id}/exe")).ok()?;
-        Some((meta.dev(), meta.ino()))
-    }
-
-    /// This `jato` executable's `(dev, ino)` identity, used to distinguish
-    /// Jato's own target bind-mount setup from arbitrary user `unshare`/`mount`.
-    fn own_jato() -> Option<(u64, u64)> {
-        static OWN: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
-        *OWN.get_or_init(|| {
-            let meta = fs::metadata("/proc/self/exe").ok()?;
-            Some((meta.dev(), meta.ino()))
-        })
-    }
-
     /// Whether a thread has ended or is ending. A program that exits takes
     /// its other threads with it, and one of them may have been waiting
     /// here for its call to be looked at. That call is never made, so
@@ -1103,6 +1106,15 @@ mod imp {
     impl Tracker {
         fn incomplete(&mut self, why: &str) {
             self.report.incomplete.get_or_insert_with(|| why.to_owned());
+        }
+
+        fn filesystem_view(&mut self, tid: u32, syscall: &str) {
+            let exe = fs::read_link(format!("/proc/{tid}/exe"))
+                .unwrap_or_else(|_| PathBuf::from(format!("thread {tid}")));
+            self.incomplete(&format!(
+                "{} called {syscall}, so its filesystem view could not be verified",
+                exe.display()
+            ));
         }
 
         fn remote(&mut self, pid: u32, address: u64, len: usize) -> Option<usize> {
@@ -1669,18 +1681,15 @@ mod imp {
                 }
                 nr::UNSHARE => {
                     let expected = (libc::CLONE_NEWUSER | libc::CLONE_NEWNS) as u64;
-                    let allowed = self.config.mount.is_some()
-                        && a[0] == expected
-                        && running(tid).is_some()
-                        && running(tid) == own_jato();
+                    let allowed =
+                        self.config.mount.is_some() && a[0] == expected && runs_this_jato(tid);
                     if !allowed {
-                        self.incomplete("a program changed its view of the filesystem");
+                        self.filesystem_view(tid, "unshare");
                     }
                 }
                 nr::MOUNT => {
                     let allowed = if let Some((mp, real)) = self.config.mount.clone()
-                        && running(tid).is_some()
-                        && running(tid) == own_jato()
+                        && runs_this_jato(tid)
                     {
                         let dst = self
                             .string(tid, a[1])
@@ -1701,12 +1710,12 @@ mod imp {
                         false
                     };
                     if !allowed {
-                        self.incomplete("a program changed its view of the filesystem");
+                        self.filesystem_view(tid, "mount");
                     }
                 }
-                nr::CHROOT | nr::PIVOT_ROOT | nr::SETNS => {
-                    self.incomplete("a program changed its view of the filesystem")
-                }
+                nr::CHROOT => self.filesystem_view(tid, "chroot"),
+                nr::PIVOT_ROOT => self.filesystem_view(tid, "pivot_root"),
+                nr::SETNS => self.filesystem_view(tid, "setns"),
                 _ => (),
             }
         }
@@ -2664,11 +2673,8 @@ mod imp {
     /// would fail once nobody answered. Hand the listener to a small process
     /// that allows them until the last such program exits.
     fn keep_answering(listener: OwnedFd) {
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
         let fd = listener.as_raw_fd();
-        let mut cmd = Command::new(exe);
+        let mut cmd = Command::new("/proc/self/exe");
         cmd.arg("__answer")
             .arg(fd.to_string())
             .stdin(std::process::Stdio::null())

@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-02 — test verification during a Jato installation
+
+- ShiftUp’s test began at 22:57 UTC and stopped at 23:05. The 0.20.7 installation landed at 22:59:49. Lint and test passed when sharing one target. Replacing the Jato executable during a compiler feature probe reproduced the exact verification error on 0.20.8, including with no lint running. The original log did not name the caller.
+- Version 0.20.9 checks the compiler wrapper’s executable against the supervisor before asking it to mount the target. A wrapper started from a replacement installation can compile through the existing unmounted path. Cargo’s test runner and the helper that drains observer requests use the running Jato executable through procfs.
+- The Cargo regression queues a test behind a check, replaces the binary while both are live, and verifies that the test runs and its pass is stored. A separate build script calls `unshare` and verification stops before any test runs, naming the executable and the call.
+
 ## 2026-12-01 — Linux binary releases
 
 - For each new package version on main, GitHub Actions builds the Linux x86_64 and aarch64 executables on native Ubuntu 22.04 runners. Each archived binary runs a Cargo project with a build script, restores it into an empty target, and reuses a passing test. Publication waits for both architectures and the full Rust CI matrix.

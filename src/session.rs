@@ -20,7 +20,6 @@ use std::io::{self, IsTerminal, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -310,11 +309,6 @@ enum Mode {
     },
 }
 
-fn exe_id(pid: u32) -> Option<(u64, u64)> {
-    let meta = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
 struct Server {
     mode: Mode,
     roots: Roots,
@@ -432,7 +426,8 @@ impl Server {
         parent.is_some_and(|parent| match &self.mode {
             Mode::Watched { scopes, .. } => parent == self.cargo || scopes.own_program(parent),
             Mode::Unwatched { cargo_exe } => {
-                parent == self.cargo || cargo_exe.is_some_and(|exe| exe_id(parent) == Some(exe))
+                parent == self.cargo
+                    || cargo_exe.is_some_and(|exe| observe::running(parent) == Some(exe))
             }
         })
     }
@@ -446,15 +441,15 @@ impl Server {
                     if server.stop.load(Ordering::Acquire) {
                         break;
                     }
-                    if !wire::same_user(&stream) {
+                    let Some(peer) = wire::same_user_pid(&stream) else {
                         continue;
-                    }
+                    };
                     let stream = Arc::new(stream);
                     active.retain(|s| s.strong_count() != 0);
                     active.push(Arc::downgrade(&stream));
                     let server = &server;
                     scope.spawn(move || {
-                        if let Err(e) = server.serve(&stream) {
+                        if let Err(e) = server.serve(&stream, peer) {
                             server.unusable(&format!("a compiler's request failed: {e:#}"));
                         }
                     });
@@ -470,18 +465,22 @@ impl Server {
 
     /// Serve one wrapper request (compiler/tool or build script) from its
     /// request to its last message.
-    fn serve(&self, mut stream: &UnixStream) -> Result<()> {
+    fn serve(&self, mut stream: &UnixStream, peer: u32) -> Result<()> {
         let message = wire::receive(&mut stream)?;
         let mut r = Reader(&message);
-        match r.byte()? {
-            REQ_COMPILER => self.serve_compiler(stream, r),
-            crate::scripts_cache::REQ_SCRIPT => self.serve_script(stream, r),
+        let kind = r.byte()?;
+        anyhow::ensure!(
+            r.number()? == u64::from(peer),
+            "wrapper PID differs from its socket peer"
+        );
+        match kind {
+            REQ_COMPILER => self.serve_compiler(stream, r, peer),
+            crate::scripts_cache::REQ_SCRIPT => self.serve_script(stream, r, peer),
             _ => wire::send(&mut stream, &[DECLINE]).map_err(Into::into),
         }
     }
 
-    fn serve_script(&self, mut stream: &UnixStream, mut r: Reader<'_>) -> Result<()> {
-        let pid = r.number()? as u32;
+    fn serve_script(&self, mut stream: &UnixStream, mut r: Reader<'_>, pid: u32) -> Result<()> {
         let cwd = PathBuf::from(os(r.bytes()?));
         let binary = PathBuf::from(os(r.bytes()?));
         let mut args = Vec::new();
@@ -644,8 +643,7 @@ impl Server {
         Ok(())
     }
 
-    fn serve_compiler(&self, mut stream: &UnixStream, mut r: Reader<'_>) -> Result<()> {
-        let pid = r.number()? as u32;
+    fn serve_compiler(&self, mut stream: &UnixStream, mut r: Reader<'_>, pid: u32) -> Result<()> {
         let tool = r.byte()? != 0;
         let spare = r.byte()? != 0;
         let cwd = PathBuf::from(os(r.bytes()?));
@@ -700,7 +698,13 @@ impl Server {
                 return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
             }
         };
-        job.enable_mount(&store.dir);
+        // Cargo opens RUSTC_WRAPPER again for each compiler. An install can
+        // replace it while this supervisor is still running. Only ask our
+        // own executable to set up a namespace the observer can recognize.
+        // A different wrapper can compile using the unmounted target path.
+        if !tool && observe::runs_this_jato(pid) {
+            job.enable_mount(&store.dir);
+        }
         let recipe = job.recipe();
         let reply = |mut stream: &UnixStream, outcome: &Outcome| {
             let mut w = Writer(vec![HIT]);
@@ -1560,7 +1564,7 @@ fn supervise_unwatched(mut cmd: Command, job: Job, mut store: Store) -> Result<i
         }
     };
     let pid = child.id();
-    let cargo_exe = exe_id(pid);
+    let cargo_exe = observe::running(pid);
     let shared_stamps = Arc::new(SharedStamps::new());
     store.set_shared_stamps(shared_stamps.clone());
     let recorder_limit =

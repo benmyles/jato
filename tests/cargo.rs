@@ -91,7 +91,11 @@ impl Project {
 
     /// Jato run in `root` with this project's cache and Cargo home.
     fn command_in(&self, root: &Path) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        self.command_with(env!("CARGO_BIN_EXE_jato").as_ref(), root)
+    }
+
+    fn command_with(&self, jato: &Path, root: &Path) -> Command {
+        let mut cmd = Command::new(jato);
         cmd.current_dir(root)
             .env("CARGO_HOME", self.temp.path().join("cargo"))
             .env("CARGO_TARGET_DIR", root.join("target"))
@@ -8576,6 +8580,131 @@ while True:
             .env("JATO_CACHE_DIR", &cache_hib)
             .args(["rust-analyzer", "stop"]),
     );
+}
+
+#[test]
+fn a_queued_test_survives_replacing_the_installed_wrapper() {
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let dir = p.temp.path();
+    let installed = dir.join("jato");
+    fs::copy(env!("CARGO_BIN_EXE_jato"), &installed).unwrap();
+    write(p.root.join("tests/bdd.rs"), "#[test] fn scenario() {}");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-env-changed=CHECK_GATE");
+            println!("cargo:rerun-if-changed=build.rs");
+            if let Some(gate) = std::env::var_os("CHECK_GATE") {
+                let gate = std::path::Path::new(&gate);
+                std::fs::write(gate.with_extension("ready"), "").unwrap();
+                std::fs::File::open(gate).unwrap().lock_shared().unwrap();
+            }
+            // A rejected compiler feature probe is a normal build-script input.
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let probe = out.join("probe.rs");
+            std::fs::write(&probe, "compile_error!(\"unsupported feature\");").unwrap();
+            let result = std::process::Command::new(std::env::var_os("RUSTC_WRAPPER").unwrap())
+                .arg(std::env::var_os("RUSTC").unwrap())
+                .args(["--crate-type=lib", "--emit=metadata", "--out-dir"])
+                .arg(out).arg(probe).output().unwrap();
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported feature"));
+        }"#,
+    );
+    let wait_for = |child: &mut Child, what: &str, ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            assert!(child.try_wait().unwrap().is_none(), "exited before {what}");
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let gate_path = dir.join("gate");
+    let gate = fs::File::create(&gate_path).unwrap();
+    gate.lock().unwrap();
+    let mut check = p
+        .command_with(&installed, &p.root)
+        .env("CHECK_GATE", &gate_path)
+        .args(["check", "--tests"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&mut check, "check to start its build script", &|| {
+        gate_path.with_extension("ready").exists()
+    });
+    let log = dir.join("test.log");
+    let mut test = p
+        .command_with(&installed, &p.root)
+        .env_remove("CHECK_GATE")
+        .env("JATO_LOG", "debug")
+        .args(["test", "--test", "bdd"])
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    wait_for(&mut test, "test to queue for the same target", &|| {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("waiting for another jato build")
+    });
+    let next = dir.join("new-jato");
+    fs::copy(&installed, &next).unwrap();
+    fs::rename(next, &installed).unwrap();
+    drop(gate);
+    let checked = check.wait_with_output().unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let tested = test.wait_with_output().unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        fs::read_to_string(&log).unwrap()
+    );
+    assert!(String::from_utf8_lossy(&tested.stdout).contains("1 passed"));
+    assert_eq!(p.count("test_stored"), 1, "{}", p.stats());
+}
+
+#[test]
+fn a_test_build_reports_the_program_and_call_it_could_not_verify() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(&["check"]);
+    write(
+        p.root.join("tests/guard.rs"),
+        "#[test] fn should_never_run() {}",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            unsafe extern "C" { fn unshare(flags: i32) -> i32; }
+            const CLONE_NEWNS: i32 = 0x0002_0000;
+            unsafe { unshare(CLONE_NEWNS); }
+        }"#,
+    );
+    let result = p
+        .command()
+        .args(["test", "--test", "guard"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(err.lines().filter_map(|line| line.strip_prefix("jato: could not verify the existing test build: ")).any(|reason|
+        reason.contains("/build") && reason.contains("called unshare")), "{err}");
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("should_never_run"));
+    assert_eq!(p.count("test_miss"), 0);
 }
 
 #[test]

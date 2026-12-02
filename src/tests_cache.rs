@@ -1575,18 +1575,6 @@ pub fn run(cmd: Command, args: &[OsString]) -> Result<i32> {
     if is_doc || !observe::available() {
         return native(cmd);
     }
-    let exe = env::current_exe()?;
-    if exe
-        .as_os_str()
-        .as_bytes()
-        .iter()
-        .any(u8::is_ascii_whitespace)
-    {
-        return native(cmd);
-    }
-    let Some(exe_text) = exe.to_str() else {
-        return native(cmd);
-    };
     let Some(triple) = target_triple(args) else {
         return native(cmd);
     };
@@ -1619,7 +1607,9 @@ pub fn run(cmd: Command, args: &[OsString]) -> Result<i32> {
     let listener = UnixListener::bind_addr(&address(OsStr::new(&socket))?)?;
     // Supply our runner as Cargo configuration. An injected CARGO_TARGET_*_RUNNER
     // would otherwise be visible to every build script and rustc compilation.
-    let mut runner_command = format!("{exe_text} __test");
+    // This process stays alive until Cargo and every test runner finish.
+    // An installation during the suite can replace the executable on disk.
+    let mut runner_command = format!("/proc/{}/exe __test", std::process::id());
     if let TestThreads::Set(n) = concurrency.rust_test_threads {
         runner_command.push_str(&format!(" --jato-test-threads={n}"));
     }

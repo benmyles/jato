@@ -137,6 +137,10 @@
 
 - [x] Use the ARM64 directory and temporary-file open flags in the read observer. Exercise directory enumeration, build-script execution, whole-build restoration and test replay with the archived program on both supported Linux architectures.
 
+## 0.20.9
+
+- [x] Finish test preparation when a Jato install overlaps two builds sharing one target. Keep the test runner attached to its original supervisor and identify the executable and system call when a build's filesystem view cannot be verified.
+
 ## Planned enhancements and measurements
 
 - [ ] What a compiler writes is still reported by the kernel one call at a time, and rustc writes hundreds of files into the directory of its saved state, which Jato does not record. A check of `olo-system` is down from about 2,600 reported calls to 160; a full build of a crate has many more. The library in watched programs could make those calls unreported for directories Jato names to it, if the filter let more than reads through from its address.
