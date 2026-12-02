@@ -60,6 +60,8 @@ jato symbols "$file"
 
 The definition is in `line_index.rs` at line 222. Changing the call to `false` makes `jato diag "$file"` report that line 90 must return a `usize`. Jato enables rust-analyzer’s experimental diagnostics by default, including unresolved names and missing associated functions. Explicit editor settings take precedence.
 
+If `jato diag` reports an unexpected error inside a macro, confirm it with `jato check -p PACKAGE` using your usual features and target. With Jato 0.20.11 and rust-analyzer 1.100.0, the analyzer reported `E0282` (“type annotations needed”) on a `utoipa-axum` `routes!` call. Rustc accepted the same call without an annotation.
+
 **To check a saved edit before an editor is ready**, run `jato diag -p ruff_source_file "$file"`. It runs rustc for all targets of that package and reports errors from the selected file. On Ruff the first correct type error took a median of **1.29 s** from an empty cache and target. Omit the file to see all diagnostics from the check. A compiler error elsewhere in the package or its dependencies still gives a failing exit status. Repeat `-p` to check several packages, or use `jato diag --check` for the whole workspace. JSON output includes the selected packages and the compiler verdict. Use `jato check -p PACKAGE --all-targets` when you need to pass Cargo feature flags.
 
 The terminal commands start the service automatically. Use `jato rust-analyzer shim install` to connect your editor too, or leave `jato watch` running for compiler checks on save. If a large workspace is loading, `jato rust-analyzer status` shows waiting diagnostic requests and load errors. `jato diag --timeout 240 FILE` gives a query up to four minutes. The default is two minutes.
