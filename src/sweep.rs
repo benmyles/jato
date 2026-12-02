@@ -418,47 +418,22 @@ pub(crate) fn sweep_target_incremental_at(
     summary
 }
 
-/// Update `file`'s modification time to `now`.
-fn touch_fd(file: &File) {
-    let times = [
-        libc::timespec {
-            tv_sec: 0,
-            tv_nsec: libc::UTIME_OMIT,
-        },
-        libc::timespec {
-            tv_sec: 0,
-            tv_nsec: libc::UTIME_NOW,
-        },
-    ];
-    unsafe {
-        libc::futimens(file.as_raw_fd(), times.as_ptr());
-    }
-}
-
 /// Opportunistically sweep `target` after a build finishes, throttled per
-/// target directory using the already-open `locks/target-<hash>` file mtime.
-pub fn maybe_sweep_target(
-    target: &Path,
-    target_lock: Option<&File>,
-    store: &mut crate::cas::Store,
-) {
+/// target directory via the `targets` table in `index-v3.mdbx` (zero lock
+/// files created).
+pub fn maybe_sweep_target(target: &Path, has_target_lock: bool, store: &mut crate::cas::Store) {
+    if !has_target_lock {
+        return;
+    }
     let keep = keep_incremental();
     if keep == 0 {
         return;
     }
     let interval = sweep_interval();
-    if let Some(lock) = target_lock
-        && !interval.is_zero()
-        && let Ok(meta) = lock.metadata()
-        && let Ok(mtime) = meta.modified()
-        && SystemTime::now().duration_since(mtime).unwrap_or_default() < interval
-    {
+    if !interval.is_zero() && !store.target_sweep_due(target, interval) {
         return;
     }
     let summary = sweep_target_incremental(target, keep, incremental_grace());
-    if let Some(lock) = target_lock {
-        touch_fd(lock);
-    }
     if summary.removed_dirs > 0 {
         store.count("incremental_swept_dirs", summary.removed_dirs);
         store.count("incremental_swept_bytes", summary.reclaimed_bytes);
@@ -474,9 +449,7 @@ pub fn maybe_sweep_target(
             ),
         );
     }
-    if summary.remaining_dirs > 0 || summary.removed_dirs > 0 {
-        store.record_target_incremental(target, summary.remaining_dirs, summary.remaining_bytes);
-    }
+    store.record_target_swept(target, summary.remaining_dirs, summary.remaining_bytes);
 }
 
 /// Latest activity time inside an RA target directory (checking root and
@@ -505,28 +478,20 @@ fn ra_target_activity(dir: &Path) -> Option<SystemTime> {
     Some(latest)
 }
 
-/// Try non-blocking acquisition of Jato's `locks/target-<hash>` lock and any
-/// Cargo `.cargo-lock` inside `target` before removing an abandoned RA target.
-fn lock_abandoned_ra_target(cache_dir: &Path, target: &Path) -> Option<Vec<File>> {
+/// Try non-blocking acquisition of Jato's target OFD lock and any Cargo
+/// `.cargo-lock` inside `target` before removing an abandoned RA target.
+fn lock_abandoned_ra_target(
+    cache_dir: &Path,
+    target: &Path,
+) -> Option<(crate::ofd_lock::OfdLock, Vec<File>)> {
     let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    let mut hash = blake3::Hasher::new_derive_key("jato target lock v1");
-    hash.update(canonical.as_os_str().as_bytes());
-    let hex = hash.finalize().to_hex();
+    let target_lock = crate::ofd_lock::OfdLock::try_lock(
+        cache_dir,
+        "targets",
+        crate::ofd_lock::key_offset("jato target lock v1", canonical.as_os_str().as_bytes()),
+    )
+    .ok()??;
     let mut held = Vec::new();
-    let lock_path = cache_dir
-        .join("locks")
-        .join(format!("target-{}", &hex.as_str()[..32]));
-    if let Ok(file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
-    {
-        if file.try_lock().is_err() {
-            return None;
-        }
-        held.push(file);
-    }
     for inc in incremental_dirs(target) {
         if let Some(profile) = inc.parent() {
             let (lock, busy) = try_cargo_profile_lock(profile);
@@ -538,7 +503,7 @@ fn lock_abandoned_ra_target(cache_dir: &Path, target: &Path) -> Option<Vec<File>
             }
         }
     }
-    Some(held)
+    Some((target_lock, held))
 }
 
 /// Sweep stale `backend-*.log` files in `<cache>/rust-analyzer/`, keeping the
@@ -776,6 +741,9 @@ mod tests {
             "finalized session subdir should be reclaimed"
         );
 
+        // Explicitly unlock the OFD flock before dropping so a sibling test
+        // thread mid-fork() cannot momentarily hold the inherited fd until exec.
+        cargo_lock.unlock().unwrap();
         drop(cargo_lock);
         // Next idle sweep removes the empty shell.
         set_mtime(&d3, 7200, now);

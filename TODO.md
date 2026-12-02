@@ -1,5 +1,12 @@
 # Jato checklist
 
+## 0.21.0
+
+- [x] Replace SQLite completely (`rusqlite` / `libsqlite3-sys` removed) with a maintenance-free, NVMe-native storage engine: vendored amalgamated `libmdbx` v0.13.12 (`third_party/libmdbx/`, Apache-2.0, zero `bindgen`/`libclang`, Rust 1.89+ compatible) in `index-v3.mdbx` with wait-free mmap reads, O(1) inline object refcounting and live byte/count aggregates (`_stored_bytes`, `_logical_bytes`, `_raw_bytes`, `_object_count`, `_entry_count`), inline expiry of `ran`/`targets`/`storage_minutes`/`aux`, and automatic page recycling/tail shrinking without `VACUUM` or scheduled GC.
+- [x] Replace SQLite stamp storage with a fixed-size, lock-free memory-mapped 8-way set-associative atomic seqlock cache (`stamps-v2.cache`, default 128 MiB / ~1M slots, `JATO_STAMPS_MB`) with ~30 ns cross-process lookups, inline LRU eviction, dead-PID recovery, and single-pass parallel manifest checking (eliminating stamp preloading completely).
+- [x] Replace all per-key lock files under `locks/` (`locks/<40-hex>`, `locks/target-*`, `locks/turn-*`, `locks/mark-*`, `locks/sweep-*`, `locks/probe-*`) with a fixed pool of single-file Linux OFD byte-range locks (`src/ofd_lock.rs`: `index-writer.lock`, `targets.lock`, `recipes.lock`, `probes.lock`, `env-init.lock`), index-stored `aux`/`targets` metadata, and inline rotating stray/legacy cleanup (`JATO_STRAY_GRACE_SECS`) so caches stay clean continuously through normal usage with zero manual maintenance.
+- [x] Rewrite `README.md` fresh for `0.21.0`.
+
 ## 0.20.15
 
 - [x] Move remembered file-digest stamps into a separate auto-vacuuming `stamps-v1.sqlite3` database capped by age (7 d) and row count (`JATO_MAX_STAMPS`, default 1M) and replace full-table `preload_stamps()` with targeted per-inode `prefetch_stamps()`, eliminating multi-gigabyte per-process preload memory and stalls.

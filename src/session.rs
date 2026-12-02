@@ -1415,36 +1415,24 @@ fn prepare(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
 ///
 /// Skipped when already nested inside an active `JATO_SESSION` (e.g. a build
 /// script invoking `jato`) to prevent self-deadlock.
-fn lock_target(store: &mut Store, job: &Job, name: &str) -> Option<std::fs::File> {
+fn lock_target(store: &mut Store, job: &Job, name: &str) -> Option<crate::ofd_lock::OfdLock> {
     if std::env::var_os("JATO_SESSION").is_some() {
         return None;
     }
     let target = job.roots.path(crate::roots::TARGET)?;
     let canonical = canonical_target(target);
-    let mut hash = blake3::Hasher::new_derive_key("jato target lock v1");
-    hash.update(canonical.as_os_str().as_bytes());
-    let hex = hash.finalize().to_hex();
-    let locks = store.dir.join("locks");
-    let _ = std::fs::create_dir_all(&locks);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(locks.join(format!("target-{}", &hex.as_str()[..32])))
-        .ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            store.flush();
-            log(
-                name,
-                "waiting for another jato build in this target directory",
-            );
-            file.lock().ok()?;
-            Some(file)
-        }
-        Err(_) => None,
-    }
+    let offset =
+        crate::ofd_lock::key_offset("jato target lock v1", canonical.as_os_str().as_bytes());
+    let dir = store.dir.clone();
+    crate::ofd_lock::OfdLock::lock_with_wait_hook(&dir, "targets", offset, || {
+        store.flush();
+        log(
+            name,
+            "waiting for another jato build in this target directory",
+        );
+    })
+    .ok()
+    .map(|(lock, _)| lock)
 }
 
 /// Run a Cargo command that only builds, or fill in what it would build.
@@ -1470,10 +1458,8 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             let elapsed = begun.elapsed().as_secs_f64();
             let colour = io::stderr().is_terminal();
             io::stderr().write_all(&replayed(&outcome.stderr, elapsed, quiet, colour))?;
-            if let (Some(target), Some(lock)) =
-                (job.roots.path(crate::roots::TARGET), target_lock.as_ref())
-            {
-                crate::sweep::maybe_sweep_target(target, Some(lock), &mut store);
+            if let Some(target) = job.roots.path(crate::roots::TARGET) {
+                crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
             }
             store.settle();
             return Ok(outcome.code);
@@ -1483,7 +1469,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     }
     // An edit in a target that is already built: Cargo runs unwatched and
     // checks everything natively, while compiler wrappers talk to a
-    // lightweight supervisor sharing pooled SQLite stores, an in-memory stamp
+    // lightweight supervisor sharing pooled stores, the lock-free mmap stamp
     // cache with per-inode singleflight deduplication, and bounded background
     // recording.
     if !job.test_build() && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
@@ -1558,14 +1544,13 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
 
 /// Run Cargo completely unwatched (for a target that is already mostly built)
 /// while serving compiler wrappers through a lightweight in-process supervisor
-/// that pools SQLite connections, deduplicates large-file hashing across
-/// concurrent crates, and runs unit recording asynchronously behind a bounded
-/// worker pool.
+/// that pools stores, deduplicates large-file hashing across concurrent crates,
+/// and runs unit recording asynchronously behind a bounded worker pool.
 fn supervise_unwatched(
     mut cmd: Command,
     job: Job,
     mut store: Store,
-    target_lock: Option<&std::fs::File>,
+    target_lock: Option<&crate::ofd_lock::OfdLock>,
 ) -> Result<i32> {
     let socket = format!(
         "jato-{}-{:x}",
@@ -1635,8 +1620,8 @@ fn supervise_unwatched(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    if let (Some(target), Some(lock)) = (job.roots.path(crate::roots::TARGET), target_lock) {
-        crate::sweep::maybe_sweep_target(target, Some(lock), &mut store);
+    if let Some(target) = job.roots.path(crate::roots::TARGET) {
+        crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
     }
     store.settle();
     Ok(command::exit_code(status))
@@ -1654,7 +1639,7 @@ fn make(
     begun: Instant,
     whole: bool,
     cache: Option<&mut LookupCache>,
-    target_lock: Option<&std::fs::File>,
+    target_lock: Option<&crate::ofd_lock::OfdLock>,
 ) -> Result<Supervised> {
     let Prepared {
         job,
@@ -1715,10 +1700,8 @@ pub fn ready(cmd: Command, name: &str) -> Result<Option<i32>> {
     let mut cache = LookupCache::new(&job.roots);
     match command::reuse_cached(&job, &mut store, &recipe, true, Some(&mut cache)) {
         Ok(Some(_)) => {
-            if let (Some(target), Some(lock)) =
-                (job.roots.path(crate::roots::TARGET), target_lock.as_ref())
-            {
-                crate::sweep::maybe_sweep_target(target, Some(lock), &mut store);
+            if let Some(target) = job.roots.path(crate::roots::TARGET) {
+                crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
             }
             store.settle();
             return Ok(None);
@@ -1827,7 +1810,7 @@ fn supervise(
     begun: Instant,
     whole: bool,
     start: Option<command::Start>,
-    target_lock: Option<&std::fs::File>,
+    target_lock: Option<&crate::ofd_lock::OfdLock>,
 ) -> Result<Supervised> {
     let Prepared {
         job,
@@ -2111,8 +2094,8 @@ fn supervise(
         let _ = command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts));
     }
     drop(parts);
-    if let (Some(target), Some(lock)) = (job.roots.path(crate::roots::TARGET), target_lock) {
-        crate::sweep::maybe_sweep_target(target, Some(lock), &mut store);
+    if let Some(target) = job.roots.path(crate::roots::TARGET) {
+        crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
     }
     store.settle();
     Ok(Supervised::Ran(ran.code))

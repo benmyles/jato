@@ -1,0 +1,946 @@
+//! Typed `libmdbx` index layer for Jato's content-addressed cache (`index-v3.mdbx`).
+//!
+//! Replaces SQLite completely:
+//! - Wait-free zero-copy mmap reads shared across all concurrent processes.
+//! - Inline O(1) object reference counting (`objects.refcount`) and live
+//!   byte/count aggregates (`_stored_bytes`, `_logical_bytes`, `_raw_bytes`,
+//!   `_object_count`, `_entry_count`) — zero table scans on `stats()` or
+//!   `use_hot_tier()`.
+//! - O(K) LRU eviction with 60 s age-tiered `cost_ms` protection.
+//! - Inline expiry of `ran` markers (>14 d), `storage_minutes` (>60 min),
+//!   `targets` (>7 d), and `aux` cap (4096), plus automatic page recycling in
+//!   `libmdbx` without `VACUUM` or manual GC.
+
+use crate::cas::object_path;
+use crate::mdbx::{Dbi, Env, Geometry, RoTxn, RwTxn};
+use crate::ofd_lock::OfdLock;
+use crate::scan::Digest;
+use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const ENTRY_OVERHEAD: u64 = 512;
+pub const RAN_MAX_AGE_US: i64 = 14 * 86_400_000_000;
+const AUX_MAX_ENTRIES: u64 = 4096;
+
+pub const AUX_KIND_MARK: u8 = 1;
+pub const AUX_KIND_PROBE: u8 = 2;
+
+#[derive(Clone, Copy)]
+pub struct Tables {
+    pub settings: Dbi,
+    pub counters: Dbi,
+    pub entries: Dbi,
+    pub entry_manifest: Dbi,
+    pub entry_detail: Dbi,
+    pub entry_outputs: Dbi,
+    pub entries_by_recipe: Dbi,
+    pub entries_by_lru: Dbi,
+    pub objects: Dbi,
+    pub builds_by_tag: Dbi,
+    pub build_by_key: Dbi,
+    pub build_by_recipe: Dbi,
+    pub ran: Dbi,
+    pub ran_by_at: Dbi,
+    pub reasons: Dbi,
+    pub storage_minutes: Dbi,
+    pub targets: Dbi,
+    pub aux: Dbi,
+}
+
+impl Tables {
+    fn open_ro(ro: &RoTxn<'_>) -> Result<Self> {
+        Ok(Self {
+            settings: ro.open_db("settings")?,
+            counters: ro.open_db("counters")?,
+            entries: ro.open_db("entries")?,
+            entry_manifest: ro.open_db("entry_manifest")?,
+            entry_detail: ro.open_db("entry_detail")?,
+            entry_outputs: ro.open_db("entry_outputs")?,
+            entries_by_recipe: ro.open_db("entries_by_recipe")?,
+            entries_by_lru: ro.open_db("entries_by_lru")?,
+            objects: ro.open_db("objects")?,
+            builds_by_tag: ro.open_db("builds_by_tag")?,
+            build_by_key: ro.open_db("build_by_key")?,
+            build_by_recipe: ro.open_db("build_by_recipe")?,
+            ran: ro.open_db("ran")?,
+            ran_by_at: ro.open_db("ran_by_at")?,
+            reasons: ro.open_db("reasons")?,
+            storage_minutes: ro.open_db("storage_minutes")?,
+            targets: ro.open_db("targets")?,
+            aux: ro.open_db("aux")?,
+        })
+    }
+
+    fn open_or_create(rw: &mut RwTxn<'_>) -> Result<Self> {
+        Ok(Self {
+            settings: rw.open_or_create_db("settings")?,
+            counters: rw.open_or_create_db("counters")?,
+            entries: rw.open_or_create_db("entries")?,
+            entry_manifest: rw.open_or_create_db("entry_manifest")?,
+            entry_detail: rw.open_or_create_db("entry_detail")?,
+            entry_outputs: rw.open_or_create_db("entry_outputs")?,
+            entries_by_recipe: rw.open_or_create_db("entries_by_recipe")?,
+            entries_by_lru: rw.open_or_create_db("entries_by_lru")?,
+            objects: rw.open_or_create_db("objects")?,
+            builds_by_tag: rw.open_or_create_db("builds_by_tag")?,
+            build_by_key: rw.open_or_create_db("build_by_key")?,
+            build_by_recipe: rw.open_or_create_db("build_by_recipe")?,
+            ran: rw.open_or_create_db("ran")?,
+            ran_by_at: rw.open_or_create_db("ran_by_at")?,
+            reasons: rw.open_or_create_db("reasons")?,
+            storage_minutes: rw.open_or_create_db("storage_minutes")?,
+            targets: rw.open_or_create_db("targets")?,
+            aux: rw.open_or_create_db("aux")?,
+        })
+    }
+}
+
+/// Open `<dir>/index-v3.mdbx` and all named sub-DBs. Uses a lock-free read
+/// check on existing databases and acquires `env-init` OFD lock only once on
+/// brand-new creation so concurrent starters never race.
+pub fn open_index(dir: &Path) -> Result<(Env, Tables)> {
+    let path = dir.join("index-v3.mdbx");
+    let env = Env::open(&path, Geometry::default())
+        .with_context(|| format!("opening {}", path.display()))?;
+    // Fast path: if all tables already exist, open their DBI handles read-only
+    // with zero write lock.
+    let existing = env.begin_ro().ok().and_then(|ro| Tables::open_ro(&ro).ok());
+    if let Some(tables) = existing {
+        return Ok((env, tables));
+    }
+    let _init = OfdLock::lock(dir, "env-init", 0)?;
+    let mut rw = env.begin_rw()?;
+    let tables = Tables::open_or_create(&mut rw)?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let _ = rw.put_if_absent(
+        tables.settings,
+        b"storage_tracking_since",
+        &now_secs.to_le_bytes(),
+    )?;
+    rw.commit()?;
+    Ok((env, tables))
+}
+
+/// Exclusive inter-process + intra-process write transaction guard.
+pub struct WriteGuard<'env> {
+    pub tx: RwTxn<'env>,
+    _ofd: OfdLock,
+}
+
+impl<'env> WriteGuard<'env> {
+    pub fn begin(env: &'env Env, dir: &Path) -> Result<Self> {
+        let ofd = OfdLock::lock(dir, "index-writer", 0)?;
+        let tx = env.begin_rw()?;
+        Ok(Self { tx, _ofd: ofd })
+    }
+
+    pub fn commit(self) -> Result<()> {
+        self.tx.commit()
+    }
+}
+
+// ---- binary row encodings --------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct EntryRow {
+    pub id: u64,
+    pub recipe: Digest,
+    pub used: i64,
+    pub cost_ms: i64,
+    pub meta_len: u64,
+}
+
+impl EntryRow {
+    pub fn encode(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out[0..8].copy_from_slice(&self.id.to_le_bytes());
+        out[8..40].copy_from_slice(&self.recipe);
+        out[40..48].copy_from_slice(&self.used.to_le_bytes());
+        out[48..56].copy_from_slice(&self.cost_ms.to_le_bytes());
+        out[56..64].copy_from_slice(&self.meta_len.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() != 64 {
+            return None;
+        }
+        Some(Self {
+            id: u64::from_le_bytes(raw[0..8].try_into().ok()?),
+            recipe: raw[8..40].try_into().ok()?,
+            used: i64::from_le_bytes(raw[40..48].try_into().ok()?),
+            cost_ms: i64::from_le_bytes(raw[48..56].try_into().ok()?),
+            meta_len: u64::from_le_bytes(raw[56..64].try_into().ok()?),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ObjectRow {
+    pub size: u64,
+    pub stored: u64,
+    pub refcount: u64,
+    pub packed: bool,
+}
+
+impl ObjectRow {
+    pub fn encode(&self) -> [u8; 25] {
+        let mut out = [0u8; 25];
+        out[0..8].copy_from_slice(&self.size.to_le_bytes());
+        out[8..16].copy_from_slice(&self.stored.to_le_bytes());
+        out[16..24].copy_from_slice(&self.refcount.to_le_bytes());
+        out[24] = u8::from(self.packed);
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() != 25 {
+            return None;
+        }
+        Some(Self {
+            size: u64::from_le_bytes(raw[0..8].try_into().ok()?),
+            stored: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            refcount: u64::from_le_bytes(raw[16..24].try_into().ok()?),
+            packed: raw[24] != 0,
+        })
+    }
+}
+
+#[inline]
+pub fn inv_used(used: i64) -> u64 {
+    u64::MAX - (used.max(0) as u64)
+}
+
+pub fn recipe_idx_key(recipe: &Digest, used: i64, id: u64) -> [u8; 48] {
+    let mut k = [0u8; 48];
+    k[0..32].copy_from_slice(recipe);
+    k[32..40].copy_from_slice(&inv_used(used).to_be_bytes());
+    k[40..48].copy_from_slice(&id.to_be_bytes());
+    k
+}
+
+pub fn recipe_idx_val(key: &Digest, used: i64) -> [u8; 40] {
+    let mut v = [0u8; 40];
+    v[0..32].copy_from_slice(key);
+    v[32..40].copy_from_slice(&used.to_le_bytes());
+    v
+}
+
+pub fn lru_idx_key(used: i64, id: u64) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    k[0..8].copy_from_slice(&(used.max(0) as u64).to_be_bytes());
+    k[8..16].copy_from_slice(&id.to_be_bytes());
+    k
+}
+
+pub fn lru_idx_val(key: &Digest, recipe: &Digest, cost_ms: i64) -> [u8; 72] {
+    let mut v = [0u8; 72];
+    v[0..32].copy_from_slice(key);
+    v[32..64].copy_from_slice(recipe);
+    v[64..72].copy_from_slice(&cost_ms.to_le_bytes());
+    v
+}
+
+pub fn build_tag_key(env_tag: &Digest, inv: u64, recipe: &Digest) -> [u8; 72] {
+    let mut k = [0u8; 72];
+    k[0..32].copy_from_slice(env_tag);
+    k[32..40].copy_from_slice(&inv.to_be_bytes());
+    k[40..72].copy_from_slice(recipe);
+    k
+}
+
+pub fn build_tag_val(key: &Digest, outputs: u64, kind: u8, used: i64) -> [u8; 49] {
+    let mut v = [0u8; 49];
+    v[0..32].copy_from_slice(key);
+    v[32..40].copy_from_slice(&outputs.to_le_bytes());
+    v[40] = kind;
+    v[41..49].copy_from_slice(&used.to_le_bytes());
+    v
+}
+
+pub fn build_by_key_key(key: &Digest, recipe: &Digest) -> [u8; 64] {
+    let mut k = [0u8; 64];
+    k[0..32].copy_from_slice(key);
+    k[32..64].copy_from_slice(recipe);
+    k
+}
+
+pub fn build_by_key_val(env_tag: &Digest, inv: u64) -> [u8; 40] {
+    let mut v = [0u8; 40];
+    v[0..32].copy_from_slice(env_tag);
+    v[32..40].copy_from_slice(&inv.to_be_bytes());
+    v
+}
+
+pub fn build_by_recipe_val(key: &Digest, env_tag: &Digest, inv: u64) -> [u8; 72] {
+    let mut v = [0u8; 72];
+    v[0..32].copy_from_slice(key);
+    v[32..64].copy_from_slice(env_tag);
+    v[64..72].copy_from_slice(&inv.to_be_bytes());
+    v
+}
+
+pub fn ran_at_key(at: i64, key: &Digest) -> [u8; 40] {
+    let mut k = [0u8; 40];
+    k[0..8].copy_from_slice(&(at.max(0) as u64).to_be_bytes());
+    k[8..40].copy_from_slice(key);
+    k
+}
+
+pub fn reason_bucket_key(recipe: &Digest) -> [u8; 2] {
+    [recipe[0], recipe[1]]
+}
+
+// ---- counters & settings helpers -------------------------------------------
+
+pub fn get_u64_setting(ro: &RoTxn<'_>, tables: &Tables, name: &[u8]) -> Result<Option<u64>> {
+    Ok(ro
+        .get(tables.settings, name)?
+        .and_then(|b| (b.len() == 8).then(|| u64::from_le_bytes(b.try_into().unwrap()))))
+}
+
+pub fn get_u64_setting_rw(rw: &RwTxn<'_>, tables: &Tables, name: &[u8]) -> Result<Option<u64>> {
+    Ok(rw
+        .get(tables.settings, name)?
+        .and_then(|b| (b.len() == 8).then(|| u64::from_le_bytes(b.try_into().unwrap()))))
+}
+
+pub fn set_u64_setting(rw: &mut RwTxn<'_>, tables: &Tables, name: &[u8], val: u64) -> Result<()> {
+    rw.put(tables.settings, name, &val.to_le_bytes())
+}
+
+pub fn get_counter_ro(ro: &RoTxn<'_>, tables: &Tables, name: &[u8]) -> Result<i64> {
+    Ok(ro
+        .get(tables.counters, name)?
+        .and_then(|b| (b.len() == 8).then(|| i64::from_le_bytes(b.try_into().unwrap())))
+        .unwrap_or(0))
+}
+
+pub fn get_counter_rw(rw: &RwTxn<'_>, tables: &Tables, name: &[u8]) -> Result<i64> {
+    Ok(rw
+        .get(tables.counters, name)?
+        .and_then(|b| (b.len() == 8).then(|| i64::from_le_bytes(b.try_into().unwrap())))
+        .unwrap_or(0))
+}
+
+pub fn add_counter(rw: &mut RwTxn<'_>, tables: &Tables, name: &[u8], delta: i64) -> Result<i64> {
+    if delta == 0 {
+        return get_counter_rw(rw, tables, name);
+    }
+    let next = get_counter_rw(rw, tables, name)?.saturating_add(delta);
+    rw.put(tables.counters, name, &next.to_le_bytes())?;
+    Ok(next)
+}
+
+pub fn usage_rw(rw: &RwTxn<'_>, tables: &Tables) -> Result<u64> {
+    Ok(get_counter_rw(rw, tables, b"bytes")?.max(0) as u64)
+}
+
+pub fn next_entry_id(rw: &mut RwTxn<'_>, tables: &Tables) -> Result<u64> {
+    let id = get_u64_setting_rw(rw, tables, b"next_entry_id")?.unwrap_or(0) + 1;
+    set_u64_setting(rw, tables, b"next_entry_id", id)?;
+    Ok(id)
+}
+
+// ---- entry / object / build mutations --------------------------------------
+
+pub fn put_reason(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    recipe: &Digest,
+    at: i64,
+    why: &str,
+) -> Result<()> {
+    let why = crate::why::bounded(why, 512);
+    let mut val = Vec::with_capacity(40 + why.len());
+    val.extend_from_slice(recipe);
+    val.extend_from_slice(&at.to_le_bytes());
+    val.extend_from_slice(why.as_bytes());
+    rw.put(tables.reasons, &reason_bucket_key(recipe), &val)
+}
+
+pub fn touch_entry(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, new_used: i64) -> Result<()> {
+    let Some(raw) = rw.get(tables.entries, key)? else {
+        return Ok(());
+    };
+    let Some(mut row) = EntryRow::decode(raw) else {
+        return Ok(());
+    };
+    if row.used == new_used {
+        return Ok(());
+    }
+    let old_used = row.used;
+    row.used = new_used;
+    rw.del(
+        tables.entries_by_recipe,
+        &recipe_idx_key(&row.recipe, old_used, row.id),
+    )?;
+    rw.put(
+        tables.entries_by_recipe,
+        &recipe_idx_key(&row.recipe, new_used, row.id),
+        &recipe_idx_val(key, new_used),
+    )?;
+    rw.del(tables.entries_by_lru, &lru_idx_key(old_used, row.id))?;
+    rw.put(
+        tables.entries_by_lru,
+        &lru_idx_key(new_used, row.id),
+        &lru_idx_val(key, &row.recipe, row.cost_ms),
+    )?;
+    rw.put(tables.entries, key, &row.encode())
+}
+
+pub fn note_ran(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, time: i64) -> Result<()> {
+    if let Some(prev) = rw.get(tables.ran, key)?
+        && prev.len() == 8
+    {
+        let old_at = i64::from_le_bytes(prev.try_into().unwrap());
+        if old_at == time {
+            return Ok(());
+        }
+        let _ = rw.del(tables.ran_by_at, &ran_at_key(old_at, key))?;
+    }
+    rw.put(tables.ran, key, &time.to_le_bytes())?;
+    rw.put(tables.ran_by_at, &ran_at_key(time, key), &[])
+}
+
+/// Inline O(1)-amortized expiry of `ran` markers older than 14 days.
+pub fn expire_old_ran(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    cutoff: i64,
+    limit: usize,
+) -> Result<()> {
+    let cutoff_u = cutoff.max(0) as u64;
+    let mut expired: Vec<(Vec<u8>, Digest)> = Vec::new();
+    {
+        let mut cur = rw.cursor(tables.ran_by_at)?;
+        let mut item = cur.first()?;
+        while let Some((k, _)) = item {
+            if k.len() != 40 || expired.len() >= limit {
+                break;
+            }
+            let at = u64::from_be_bytes(k[0..8].try_into().unwrap());
+            if at >= cutoff_u {
+                break;
+            }
+            let digest: Digest = k[8..40].try_into().unwrap();
+            expired.push((k, digest));
+            item = cur.next()?;
+        }
+    }
+    for (at_k, digest) in expired {
+        let _ = rw.del(tables.ran_by_at, &at_k)?;
+        let _ = rw.del(tables.ran, &digest)?;
+    }
+    Ok(())
+}
+
+pub fn write_bookkeeping(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    counts: &BTreeMap<String, i64>,
+    used: &[Digest],
+    noted: &[Digest],
+    time: i64,
+) -> Result<()> {
+    for key in used {
+        touch_entry(rw, tables, key, time)?;
+    }
+    for key in noted {
+        note_ran(rw, tables, key, time)?;
+    }
+    if !noted.is_empty() {
+        expire_old_ran(rw, tables, time - RAN_MAX_AGE_US, 64)?;
+    }
+    for (name, value) in counts {
+        add_counter(rw, tables, name.as_bytes(), *value)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn note_build(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    recipe: &Digest,
+    key: &Digest,
+    outputs: usize,
+    env_tag: &Digest,
+    kind: u8,
+    time: i64,
+) -> Result<()> {
+    // Remove any previous build index row for this recipe.
+    if let Some(prev) = rw.get(tables.build_by_recipe, recipe)?
+        && prev.len() == 72
+    {
+        let old_key: Digest = prev[0..32].try_into().unwrap();
+        let old_tag: Digest = prev[32..64].try_into().unwrap();
+        let old_inv = u64::from_be_bytes(prev[64..72].try_into().unwrap());
+        let _ = rw.del(
+            tables.builds_by_tag,
+            &build_tag_key(&old_tag, old_inv, recipe),
+        )?;
+        let _ = rw.del(tables.build_by_key, &build_by_key_key(&old_key, recipe))?;
+    }
+    let inv = inv_used(time);
+    rw.put(
+        tables.builds_by_tag,
+        &build_tag_key(env_tag, inv, recipe),
+        &build_tag_val(key, outputs as u64, kind, time),
+    )?;
+    rw.put(
+        tables.build_by_key,
+        &build_by_key_key(key, recipe),
+        &build_by_key_val(env_tag, inv),
+    )?;
+    rw.put(
+        tables.build_by_recipe,
+        recipe,
+        &build_by_recipe_val(key, env_tag, inv),
+    )
+}
+
+/// Remove any `builds_*` index rows pointing to `key` in O(1).
+fn remove_builds_for_key(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest) -> Result<()> {
+    let mut matches: Vec<(Digest, Digest, u64)> = Vec::new();
+    {
+        let mut seek = [0u8; 64];
+        seek[0..32].copy_from_slice(key);
+        let mut cur = rw.cursor(tables.build_by_key)?;
+        let mut item = cur.set_range(&seek)?;
+        while let Some((k, v)) = item {
+            if k.len() != 64 || &k[0..32] != key {
+                break;
+            }
+            if v.len() == 40 {
+                let recipe: Digest = k[32..64].try_into().unwrap();
+                let env_tag: Digest = v[0..32].try_into().unwrap();
+                let inv = u64::from_be_bytes(v[32..40].try_into().unwrap());
+                matches.push((recipe, env_tag, inv));
+            }
+            item = cur.next()?;
+        }
+    }
+    for (recipe, env_tag, inv) in matches {
+        let _ = rw.del(tables.build_by_key, &build_by_key_key(key, &recipe))?;
+        let _ = rw.del(tables.builds_by_tag, &build_tag_key(&env_tag, inv, &recipe))?;
+        let _ = rw.del(tables.build_by_recipe, &recipe)?;
+    }
+    Ok(())
+}
+
+/// Insert a new object record with refcount 0 (caller increments refcount when
+/// linking it into an entry) and update live aggregates.
+pub fn insert_object(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    digest: &Digest,
+    size: u64,
+    stored: u64,
+    packed: bool,
+) -> Result<()> {
+    let row = ObjectRow {
+        size,
+        stored,
+        refcount: 0,
+        packed,
+    };
+    rw.put(tables.objects, digest, &row.encode())?;
+    add_counter(rw, tables, b"_stored_bytes", stored as i64)?;
+    add_counter(rw, tables, b"_logical_bytes", size as i64)?;
+    if !packed {
+        add_counter(rw, tables, b"_raw_bytes", stored as i64)?;
+    }
+    add_counter(rw, tables, b"_object_count", 1)?;
+    Ok(())
+}
+
+/// Link a unique list of object digests to an entry, incrementing each
+/// object's inline refcount. Returns `false` if any object is missing.
+pub fn link_entry_outputs(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    entry_id: u64,
+    digests: &[Digest],
+) -> Result<bool> {
+    let mut blob = Vec::with_capacity(digests.len() * 32);
+    for digest in digests {
+        let Some(raw) = rw.get(tables.objects, digest)? else {
+            return Ok(false);
+        };
+        let Some(mut obj) = ObjectRow::decode(raw) else {
+            return Ok(false);
+        };
+        obj.refcount = obj.refcount.saturating_add(1);
+        rw.put(tables.objects, digest, &obj.encode())?;
+        blob.extend_from_slice(digest);
+    }
+    rw.put(tables.entry_outputs, &entry_id.to_be_bytes(), &blob)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_entry(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    key: &Digest,
+    recipe: &Digest,
+    used: i64,
+    cost_ms: u64,
+    manifest: &[u8],
+    detail: &[u8],
+) -> Result<u64> {
+    let id = next_entry_id(rw, tables)?;
+    let meta_len = (manifest.len() + detail.len()) as u64;
+    let row = EntryRow {
+        id,
+        recipe: *recipe,
+        used,
+        cost_ms: cost_ms as i64,
+        meta_len,
+    };
+    rw.put(tables.entries, key, &row.encode())?;
+    rw.put(tables.entry_manifest, key, manifest)?;
+    rw.put(tables.entry_detail, key, detail)?;
+    rw.put(
+        tables.entries_by_recipe,
+        &recipe_idx_key(recipe, used, id),
+        &recipe_idx_val(key, used),
+    )?;
+    rw.put(
+        tables.entries_by_lru,
+        &lru_idx_key(used, id),
+        &lru_idx_val(key, recipe, cost_ms as i64),
+    )?;
+    add_counter(rw, tables, b"_entry_count", 1)?;
+    Ok(id)
+}
+
+/// Remove an entry, its `builds` seeds, and every object whose refcount hits 0.
+pub fn remove_entry(rw: &mut RwTxn<'_>, tables: &Tables, dir: &Path, key: &Digest) -> Result<bool> {
+    let Some(row) = rw.get(tables.entries, key)?.and_then(EntryRow::decode) else {
+        return Ok(false);
+    };
+    let _ = rw.del(tables.entries, key)?;
+    let _ = rw.del(tables.entry_manifest, key)?;
+    let _ = rw.del(tables.entry_detail, key)?;
+    let _ = rw.del(
+        tables.entries_by_recipe,
+        &recipe_idx_key(&row.recipe, row.used, row.id),
+    )?;
+    let _ = rw.del(tables.entries_by_lru, &lru_idx_key(row.used, row.id))?;
+    remove_builds_for_key(rw, tables, key)?;
+
+    let outputs_blob: Vec<u8> = rw
+        .get(tables.entry_outputs, &row.id.to_be_bytes())?
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+    let _ = rw.del(tables.entry_outputs, &row.id.to_be_bytes())?;
+
+    let mut freed = ENTRY_OVERHEAD + row.meta_len;
+    let mut stored_delta = 0i64;
+    let mut logical_delta = 0i64;
+    let mut raw_delta = 0i64;
+    let mut obj_count_delta = 0i64;
+    for chunk in outputs_blob.as_chunks::<32>().0 {
+        let digest: Digest = *chunk;
+        let Some(obj) = rw.get(tables.objects, &digest)?.and_then(ObjectRow::decode) else {
+            continue;
+        };
+        if obj.refcount <= 1 {
+            let _ = rw.del(tables.objects, &digest)?;
+            let _ = fs::remove_file(object_path(dir, &digest, obj.packed));
+            freed = freed.saturating_add(obj.stored);
+            stored_delta -= obj.stored as i64;
+            logical_delta -= obj.size as i64;
+            if !obj.packed {
+                raw_delta -= obj.stored as i64;
+            }
+            obj_count_delta -= 1;
+        } else {
+            let updated = ObjectRow {
+                refcount: obj.refcount - 1,
+                ..obj
+            };
+            rw.put(tables.objects, &digest, &updated.encode())?;
+        }
+    }
+    if stored_delta != 0 {
+        add_counter(rw, tables, b"_stored_bytes", stored_delta)?;
+    }
+    if logical_delta != 0 {
+        add_counter(rw, tables, b"_logical_bytes", logical_delta)?;
+    }
+    if raw_delta != 0 {
+        add_counter(rw, tables, b"_raw_bytes", raw_delta)?;
+    }
+    if obj_count_delta != 0 {
+        add_counter(rw, tables, b"_object_count", obj_count_delta)?;
+    }
+    add_counter(rw, tables, b"_entry_count", -1)?;
+    add_counter(rw, tables, b"bytes", -(freed as i64))?;
+    Ok(true)
+}
+
+/// Enforce the per-recipe `VARIANTS` cap by dropping oldest entries beyond `keep`.
+pub fn trim_recipe_variants(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    dir: &Path,
+    recipe: &Digest,
+    keep: usize,
+) -> Result<()> {
+    let mut surplus = Vec::new();
+    {
+        let mut seek = [0u8; 48];
+        seek[0..32].copy_from_slice(recipe);
+        let mut cur = rw.cursor(tables.entries_by_recipe)?;
+        let mut item = cur.set_range(&seek)?;
+        let mut count = 0usize;
+        while let Some((k, v)) = item {
+            if k.len() != 48 || &k[0..32] != recipe {
+                break;
+            }
+            count += 1;
+            if count > keep && v.len() == 40 {
+                let key: Digest = v[0..32].try_into().unwrap();
+                surplus.push(key);
+            }
+            item = cur.next()?;
+        }
+    }
+    for key in surplus {
+        remove_entry(rw, tables, dir, &key)?;
+    }
+    Ok(())
+}
+
+/// Evict least-valuable older entries from the front of `entries_by_lru` until
+/// `bytes <= effective_target`. Returns number of entries evicted.
+pub fn evict_entries(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    dir: &Path,
+    effective_limit: u64,
+    effective_target: u64,
+    now_us: i64,
+) -> Result<u64> {
+    let mut used = usage_rw(rw, tables)?;
+    if used <= effective_limit {
+        return Ok(0);
+    }
+    let before = used;
+    let mut evicted = 0u64;
+    let cutoff = now_us - 60_000_000;
+    while used > effective_target {
+        // Sample the oldest 256 entries by `used` timestamp and rank them by
+        // the age-tiered `cost_ms` protection score (at most 1 hour boost).
+        let mut window: Vec<(i64, u64, Digest, Digest)> = Vec::with_capacity(256);
+        {
+            let mut cur = rw.cursor(tables.entries_by_lru)?;
+            let mut item = cur.first()?;
+            while let Some((k, v)) = item {
+                if k.len() == 16 && v.len() == 72 {
+                    let entry_used = u64::from_be_bytes(k[0..8].try_into().unwrap()) as i64;
+                    let id = u64::from_be_bytes(k[8..16].try_into().unwrap());
+                    let key: Digest = v[0..32].try_into().unwrap();
+                    let recipe: Digest = v[32..64].try_into().unwrap();
+                    let cost_ms = i64::from_le_bytes(v[64..72].try_into().unwrap());
+                    let score = if entry_used >= cutoff {
+                        entry_used
+                    } else {
+                        let bonus = cost_ms.max(0).saturating_mul(10_000).min(3_600_000_000);
+                        entry_used.saturating_add(bonus)
+                    };
+                    window.push((score, id, key, recipe));
+                    if window.len() >= 256 {
+                        break;
+                    }
+                }
+                item = cur.next()?;
+            }
+        }
+        if window.is_empty() {
+            break;
+        }
+        window.sort_unstable_by_key(|&(score, id, _, _)| (score, id));
+        let mut removed_any = false;
+        for (_, _, key, recipe) in window.into_iter().take(32) {
+            put_reason(
+                rw,
+                tables,
+                &recipe,
+                now_us,
+                "a prior result was evicted for cache capacity",
+            )?;
+            if remove_entry(rw, tables, dir, &key)? {
+                evicted += 1;
+                removed_any = true;
+            }
+            used = usage_rw(rw, tables)?;
+            if used <= effective_target {
+                break;
+            }
+        }
+        if !removed_any {
+            break;
+        }
+    }
+    if evicted > 0 {
+        add_counter(rw, tables, b"evicted", evicted as i64)?;
+        add_counter(
+            rw,
+            tables,
+            b"evicted_bytes",
+            before.saturating_sub(used) as i64,
+        )?;
+    }
+    Ok(evicted)
+}
+
+// ---- targets & aux helpers -------------------------------------------------
+
+fn encode_target_path(target: &Path) -> Option<Vec<u8>> {
+    let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let bytes = canonical.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.len() > 1024 {
+        return None;
+    }
+    Some(bytes.to_vec())
+}
+
+pub fn target_sweep_due(
+    ro: &RoTxn<'_>,
+    tables: &Tables,
+    target: &Path,
+    interval: Duration,
+) -> bool {
+    if interval.is_zero() {
+        return true;
+    }
+    let Some(key) = encode_target_path(target) else {
+        return true;
+    };
+    let Ok(Some(val)) = ro.get(tables.targets, &key) else {
+        return true;
+    };
+    if val.len() != 32 {
+        return true;
+    }
+    let last_sweep = i64::from_le_bytes(val[24..32].try_into().unwrap());
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    now_secs.saturating_sub(last_sweep) >= interval.as_secs() as i64
+}
+
+pub fn record_target(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    target: &Path,
+    dirs: u64,
+    bytes: u64,
+    now_secs: i64,
+    swept: bool,
+) -> Result<()> {
+    let Some(key) = encode_target_path(target) else {
+        return Ok(());
+    };
+    if dirs == 0 && bytes == 0 && !swept {
+        let _ = rw.del(tables.targets, &key)?;
+    } else {
+        let prev_sweep = rw
+            .get(tables.targets, &key)?
+            .and_then(|v| {
+                (v.len() == 32).then(|| i64::from_le_bytes(v[24..32].try_into().unwrap()))
+            })
+            .unwrap_or(0);
+        let last_sweep = if swept { now_secs } else { prev_sweep };
+        let mut val = [0u8; 32];
+        val[0..8].copy_from_slice(&dirs.to_le_bytes());
+        val[8..16].copy_from_slice(&bytes.to_le_bytes());
+        val[16..24].copy_from_slice(&now_secs.to_le_bytes());
+        val[24..32].copy_from_slice(&last_sweep.to_le_bytes());
+        rw.put(tables.targets, &key, &val)?;
+    }
+    // Inline expiry of targets untouched for >7 days.
+    let cutoff = now_secs - 7 * 86_400;
+    let mut stale = Vec::new();
+    {
+        let mut cur = rw.cursor(tables.targets)?;
+        let mut item = cur.first()?;
+        while let Some((k, v)) = item {
+            if v.len() == 32 {
+                let updated = i64::from_le_bytes(v[16..24].try_into().unwrap());
+                if updated < cutoff {
+                    stale.push(k);
+                }
+            }
+            item = cur.next()?;
+        }
+    }
+    for k in stale {
+        let _ = rw.del(tables.targets, &k)?;
+    }
+    Ok(())
+}
+
+pub fn aux_get(ro: &RoTxn<'_>, tables: &Tables, kind: u8, key: &[u8]) -> Option<(i64, Vec<u8>)> {
+    let mut full = Vec::with_capacity(1 + key.len());
+    full.push(kind);
+    full.extend_from_slice(key);
+    let raw = ro.get(tables.aux, &full).ok()??;
+    if raw.len() < 8 {
+        return None;
+    }
+    let at = i64::from_le_bytes(raw[0..8].try_into().ok()?);
+    Some((at, raw[8..].to_vec()))
+}
+
+pub fn aux_put(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    kind: u8,
+    key: &[u8],
+    at_secs: i64,
+    payload: &[u8],
+) -> Result<()> {
+    let mut full = Vec::with_capacity(1 + key.len());
+    full.push(kind);
+    full.extend_from_slice(key);
+    let mut val = Vec::with_capacity(8 + payload.len());
+    val.extend_from_slice(&at_secs.to_le_bytes());
+    val.extend_from_slice(payload);
+    rw.put(tables.aux, &full, &val)?;
+    // Keep `aux` strictly bounded inline (evict oldest entries if > 4096).
+    if rw.entries(tables.aux)? > AUX_MAX_ENTRIES {
+        let mut entries: Vec<(i64, Vec<u8>)> = Vec::new();
+        {
+            let mut cur = rw.cursor(tables.aux)?;
+            let mut item = cur.first()?;
+            while let Some((k, v)) = item {
+                let at = if v.len() >= 8 {
+                    i64::from_le_bytes(v[0..8].try_into().unwrap())
+                } else {
+                    0
+                };
+                entries.push((at, k));
+                item = cur.next()?;
+            }
+        }
+        entries.sort_unstable_by_key(|(at, _)| *at);
+        let drop_n = entries
+            .len()
+            .saturating_sub((AUX_MAX_ENTRIES * 3 / 4) as usize);
+        for (_, k) in entries.into_iter().take(drop_n) {
+            let _ = rw.del(tables.aux, &k)?;
+        }
+    }
+    Ok(())
+}

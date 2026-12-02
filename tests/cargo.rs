@@ -111,6 +111,8 @@ impl Project {
             .env_remove("JATO_MIN_FREE")
             .env_remove("JATO_MAX_STAMPS")
             .env_remove("JATO_MAINTAIN_SECS")
+            .env_remove("JATO_STAMPS_MB")
+            .env_remove("JATO_STRAY_GRACE_SECS")
             .env_remove("JATO_KEEP_INCREMENTAL")
             .env_remove("JATO_INCREMENTAL_GRACE")
             .env_remove("JATO_SWEEP_INTERVAL")
@@ -3818,7 +3820,14 @@ fn a_compiler_that_gives_up_what_it_inherits_is_told_its_real_directory() {
     // The compiler behind a program that closes what it was started with,
     // as a launcher written in some languages does without being asked.
     let closing = p.temp.path().join("tools/rustc");
-    write(&closing, "#!/bin/bash\nexec 219<&-\nexec rustc \"$@\"\n");
+    let probes = p.temp.path().join("tools/probes.log");
+    write(
+        &closing,
+        &format!(
+            "#!/bin/bash\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"jato_held\" ]; then echo probe >> '{}'; fi\ndone\nexec 219<&-\nexec rustc \"$@\"\n",
+            probes.display()
+        ),
+    );
     fs::set_permissions(&closing, fs::Permissions::from_mode(0o755)).unwrap();
     let command = |root: &Path, target: &Path| {
         let mut cmd = p.command_in(root);
@@ -3831,16 +3840,25 @@ fn a_compiler_that_gives_up_what_it_inherits_is_told_its_real_directory() {
     let first = p.temp.path().join("scratch/first");
     let out = success(command(&p.root, &first).args(["run", "-q"]));
     assert_eq!(out.stdout, b"one:none\n");
-    // Jato found that out before any crate was compiled, and what the
+    // Jato found that out before any crate was compiled, remembered the
+    // answer in index-v3.mdbx without creating a lock file, and what the
     // compiler saved for an output directory named as it is stays there.
     assert_eq!(p.count("state_saved"), 0, "{}", p.stats());
-    let known: Vec<_> = fs::read_dir(p.temp.path().join("cache/locks"))
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("held-"))
-        .map(|entry| fs::read_to_string(entry.path()).unwrap())
-        .collect();
-    assert_eq!(known, ["no"]);
+    assert_eq!(
+        fs::read_to_string(&probes)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1,
+        "descriptor probe should run once"
+    );
+    assert!(
+        fs::read_dir(p.temp.path().join("cache/locks"))
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().starts_with("held-")),
+        "probe results belong in index-v3.mdbx, not locks/"
+    );
 
     let copy = p.temp.path().join("second/checkout");
     populate(&copy);
@@ -3851,6 +3869,14 @@ fn a_compiler_that_gives_up_what_it_inherits_is_told_its_real_directory() {
     edit_leaf(&copy, "edited elsewhere");
     let out = success(command(&copy, &second).args(["run", "-q"]));
     assert_eq!(out.stdout, b"edited elsewhere\n");
+    assert_eq!(
+        fs::read_to_string(&probes)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1,
+        "remembered probe result should not re-run on later builds"
+    );
     assert_eq!(p.count("state_given"), 0, "{}", p.stats());
     assert_eq!(p.count("uncacheable"), 0, "{}", p.stats());
 }
@@ -10099,4 +10125,100 @@ fn diag_explicit_files_scope_git_changes_and_targets() {
     );
 
     let _ = base_cmd().args(["rust-analyzer", "stop"]).status();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let cache = p.temp.path().join("cache");
+
+    // 1. Run builds, edits, restores, and saved-state handoff across two checkouts.
+    success(p.command().args(["build", "-q"]));
+    let second = p.temp.path().join("second");
+    populate(&second);
+    fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+    success(p.command_in(&second).args(["build", "-q"]));
+    write(
+        second.join("src/main.rs"),
+        "fn main() { println!(\"{}-1\", leaf::value()); }\n",
+    );
+    success(
+        p.command_in(&second)
+            .env("CARGO_INCREMENTAL", "1")
+            .env("JATO_SWEEP_INTERVAL", "0")
+            .args(["build", "-q"]),
+    );
+
+    // 2. Verify libmdbx + lock-free stamp cache exist and zero SQLite files exist.
+    assert!(
+        cache.join("index-v3.mdbx").is_file(),
+        "index-v3.mdbx missing"
+    );
+    assert!(
+        cache.join("stamps-v2.cache").is_file(),
+        "stamps-v2.cache missing"
+    );
+    for entry in fs::read_dir(&cache).unwrap().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.contains("sqlite"),
+            "unexpected sqlite file in cache: {name}"
+        );
+    }
+
+    // 3. Verify locks/ stays flat: ONLY fixed pool `*.lock` files and `jobs/`.
+    let mut lock_entries: Vec<String> = fs::read_dir(cache.join("locks"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    lock_entries.sort();
+    for name in &lock_entries {
+        assert!(
+            name == "jobs" || name.ends_with(".lock"),
+            "unexpected per-key file in locks/: {name} (all={lock_entries:?})"
+        );
+    }
+
+    // 4. Plant legacy v2 SQLite and per-key lock files; normal builds sweep
+    //    them inline with zero manual `jato gc` call.
+    let legacy_db = cache.join("index-v2.sqlite3");
+    let legacy_stamps = cache.join("stamps-v1.sqlite3");
+    let legacy_lock = cache.join("locks").join("a".repeat(40));
+    let legacy_target_lock = cache.join("locks").join("target-0123456789abcdef");
+    fs::write(&legacy_db, b"legacy v2 sqlite").unwrap();
+    fs::write(&legacy_stamps, b"legacy v1 stamps").unwrap();
+    fs::write(&legacy_lock, b"").unwrap();
+    fs::write(&legacy_target_lock, b"").unwrap();
+
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"{}-2\", leaf::value()); }\n",
+    );
+    success(
+        p.command()
+            .env("JATO_STRAY_GRACE_SECS", "0")
+            .args(["build", "-q"]),
+    );
+    assert!(
+        !legacy_db.exists(),
+        "legacy index-v2.sqlite3 should auto-clean"
+    );
+    assert!(
+        !legacy_stamps.exists(),
+        "legacy stamps-v1.sqlite3 should auto-clean"
+    );
+    assert!(
+        !legacy_lock.exists(),
+        "legacy 40-hex lock file should auto-clean"
+    );
+    assert!(
+        !legacy_target_lock.exists(),
+        "legacy target-<hash> lock file should auto-clean"
+    );
 }

@@ -1,10 +1,11 @@
 """Exercise publication and target locking with independent Cargo processes."""
 import concurrent.futures
+import fcntl
 import hashlib
 import os
 from pathlib import Path
 import shutil
-import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -49,8 +50,10 @@ def writers():
         list(pool.map(lambda p: check(p, "first"), roots))
         for root in roots:
             (root / "src/lib.rs").write_text("pub const N: u32 = 2;")
-        db = sqlite3.connect(base / "cache/index-v2.sqlite3", timeout=60)
-        db.execute("BEGIN IMMEDIATE")
+        lock_fd = os.open(base / "cache/locks/index-writer.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        # Hold Jato's index-writer OFD lock across multiple concurrent commits.
+        wrlck = struct.pack("hhqqii", fcntl.F_WRLCK, os.SEEK_SET, 0, 1, 0, 0)
+        fcntl.fcntl(lock_fd, getattr(fcntl, "F_OFD_SETLKW", 38), wrlck)
         try:
             builds = [pool.submit(check, p, "blocked") for p in roots]
 
@@ -59,11 +62,10 @@ def writers():
                 return log.exists() and f"[{p.name}] miss:" in log.read_text()
 
             wait_until(lambda: all(reached(p) for p in roots), "compilers did not reach publication")
-            # An external writer outlives one full SQLite busy-handler budget.
-            time.sleep(11)
+            # Hold the writer lock long enough to verify concurrent writers wait cleanly.
+            time.sleep(3)
         finally:
-            db.rollback()
-            db.close()
+            os.close(lock_fd)
         for p, build in zip(roots, builds):
             log = build.result()
             assert f"[{p.name}] stored:" in log and "[cargo] stored:" in log, log

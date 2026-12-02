@@ -81,6 +81,9 @@ impl Workspace {
         let cache = cas::cache_dir()?;
         if roots.iter().any(|r| r.starts_with(&cache)) {
             for name in [
+                "index-v3.mdbx",
+                "index-v3.mdbx-lck",
+                "stamps-v2.cache",
                 "index-v2.sqlite3",
                 "index-v2.sqlite3-wal",
                 "index-v2.sqlite3-shm",

@@ -1,9 +1,9 @@
 //! Storage accounting is separate from replay identity. Only the transaction
 //! that inserts an object charges it, even if many builds refer to it.
 use crate::manifest::{Manifest, Output};
+use crate::mdbx::{Dbi, RoTxn, RwTxn};
 use crate::scan::Digest;
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -14,15 +14,51 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const MINUTE: i64 = 60_000_000; // index timestamps are microseconds
-pub const SCHEMA: &str = "
-BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS storage_minutes(
- minute INTEGER NOT NULL, checkout TEXT NOT NULL, producer TEXT NOT NULL, artifact TEXT NOT NULL,
- items INTEGER NOT NULL, bytes INTEGER NOT NULL,
- PRIMARY KEY(minute,checkout,producer,artifact)
-) WITHOUT ROWID;
-INSERT OR IGNORE INTO settings(name,value) VALUES ('storage_tracking_since',unixepoch());
-COMMIT;";
+
+fn encode_minute_key(minute: i64, checkout: &str, producer: &str, artifact: &str) -> Vec<u8> {
+    let co = if checkout.len() > 512 {
+        &checkout[checkout.len() - 512..]
+    } else {
+        checkout
+    };
+    let mut k = Vec::with_capacity(8 + co.len() + producer.len() + artifact.len() + 2);
+    k.extend_from_slice(&(minute.max(0) as u64).to_be_bytes());
+    k.extend_from_slice(co.as_bytes());
+    k.push(0);
+    k.extend_from_slice(producer.as_bytes());
+    k.push(0);
+    k.extend_from_slice(artifact.as_bytes());
+    k
+}
+
+fn decode_minute_key(raw: &[u8]) -> Option<(i64, &str, &str, &str)> {
+    if raw.len() < 10 {
+        return None;
+    }
+    let minute = u64::from_be_bytes(raw[..8].try_into().ok()?) as i64;
+    let rest = std::str::from_utf8(&raw[8..]).ok()?;
+    let mut parts = rest.splitn(3, '\0');
+    let checkout = parts.next()?;
+    let producer = parts.next()?;
+    let artifact = parts.next()?;
+    Some((minute, checkout, producer, artifact))
+}
+
+fn encode_counts(items: u64, bytes: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&items.to_le_bytes());
+    out[8..16].copy_from_slice(&bytes.to_le_bytes());
+    out
+}
+
+fn decode_counts(raw: &[u8]) -> Option<(u64, u64)> {
+    if raw.len() != 16 {
+        return None;
+    }
+    let items = u64::from_le_bytes(raw[..8].try_into().ok()?);
+    let bytes = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+    Some((items, bytes))
+}
 
 fn artifact(output: &Output, saved: bool) -> &'static str {
     let name = output.path.file_name().and_then(OsStr::to_str);
@@ -45,8 +81,10 @@ fn artifact(output: &Output, saved: bool) -> &'static str {
 
 /// Runs inside the writer transaction after insert-if-absent and before any
 /// retirements. A second reference contributes just its own record overhead.
+#[allow(clippy::too_many_arguments)]
 pub fn note(
-    tx: &Transaction<'_>,
+    tx: &mut RwTxn<'_>,
+    storage_dbi: Dbi,
     time: i64,
     checkout: &str,
     producer: &str,
@@ -74,16 +112,34 @@ pub fn note(
             (inserted.len() as u64, inserted.values().sum()),
         );
     }
-    let mut stmt = tx.prepare_cached(
-        "INSERT INTO storage_minutes VALUES (?1,?2,?3,?4,?5,?6)
-        ON CONFLICT(minute,checkout,producer,artifact) DO UPDATE SET
-        items=items+excluded.items, bytes=bytes+excluded.bytes",
-    )?;
     for (kind, (count, bytes)) in totals {
-        stmt.execute(params![minute, checkout, producer, kind, count, bytes])?;
+        let key = encode_minute_key(minute, checkout, producer, kind);
+        let (prev_items, prev_bytes) = tx
+            .get(storage_dbi, &key)?
+            .and_then(decode_counts)
+            .unwrap_or((0, 0));
+        let val = encode_counts(
+            prev_items.saturating_add(count),
+            prev_bytes.saturating_add(bytes),
+        );
+        tx.put(storage_dbi, &key, &val)?;
     }
-    tx.prepare_cached("DELETE FROM storage_minutes WHERE minute <= ?1")?
-        .execute([minute - 60])?;
+    // Inline O(expired) pruning of buckets older than 60 minutes from the front
+    // of the chronologically sorted B+tree.
+    let cutoff = (minute - 60).max(0) as u64;
+    let mut cur = tx.cursor(storage_dbi)?;
+    let mut item = cur.first()?;
+    while let Some((k, _)) = item {
+        if k.len() < 8 {
+            break;
+        }
+        let m = u64::from_be_bytes(k[..8].try_into().unwrap());
+        if m > cutoff {
+            break;
+        }
+        cur.del_current()?;
+        item = cur.next()?;
+    }
     Ok(())
 }
 
@@ -103,30 +159,51 @@ pub struct Recent {
     pub admissions: Vec<Admission>,
 }
 
-pub fn recent(conn: &Connection, time: i64) -> Result<Recent> {
+pub fn recent(ro: &RoTxn<'_>, settings_dbi: Dbi, storage_dbi: Dbi, time: i64) -> Result<Recent> {
     let minute = time / MINUTE;
-    let started: Option<i64> = conn.query_row(
-        "SELECT min(value) FROM settings WHERE name='storage_tracking_since'",
-        [],
-        |r| r.get(0),
-    )?;
-    let mut stmt = conn.prepare(
-        "SELECT checkout,producer,artifact,sum(items),sum(bytes)
-        FROM storage_minutes WHERE minute BETWEEN ?1 AND ?2 GROUP BY 1,2,3 ORDER BY 5 DESC,1,2,3",
-    )?;
-    let admissions = stmt
-        .query_map([minute - 59, minute], |r| {
-            Ok(Admission {
-                checkout: r.get(0)?,
-                producer: r.get(1)?,
-                artifact: r.get(2)?,
-                items: r.get(3)?,
-                bytes: r.get(4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let started: Option<i64> = ro
+        .get(settings_dbi, b"storage_tracking_since")?
+        .and_then(|b| (b.len() == 8).then(|| i64::from_le_bytes(b.try_into().unwrap())));
+    let start_minute = (minute - 59).max(0);
+    let mut grouped: BTreeMap<(String, String, String), (u64, u64)> = BTreeMap::new();
+    let mut cur = ro.cursor(storage_dbi)?;
+    let mut item = cur.set_range(&(start_minute as u64).to_be_bytes())?;
+    while let Some((k, v)) = item {
+        if let Some((m, checkout, producer, art)) = decode_minute_key(k) {
+            if m > minute {
+                break;
+            }
+            if let Some((items, bytes)) = decode_counts(v) {
+                let entry = grouped
+                    .entry((checkout.to_owned(), producer.to_owned(), art.to_owned()))
+                    .or_default();
+                entry.0 = entry.0.saturating_add(items);
+                entry.1 = entry.1.saturating_add(bytes);
+            }
+        }
+        item = cur.next()?;
+    }
+    let mut admissions: Vec<Admission> = grouped
+        .into_iter()
+        .map(
+            |((checkout, producer, artifact), (items, bytes))| Admission {
+                checkout,
+                producer,
+                artifact,
+                items,
+                bytes,
+            },
+        )
+        .collect();
+    admissions.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.checkout.cmp(&b.checkout))
+            .then_with(|| a.producer.cmp(&b.producer))
+            .then_with(|| a.artifact.cmp(&b.artifact))
+    });
     Ok(Recent {
-        since_unix_seconds: ((minute - 59) * 60).max(started.unwrap_or(0)),
+        since_unix_seconds: (start_minute * 60).max(started.unwrap_or(0)),
         through_unix_seconds: time / 1_000_000,
         admissions,
     })

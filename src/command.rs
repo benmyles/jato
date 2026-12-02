@@ -221,45 +221,58 @@ fn learned(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let locks = cache.join("locks");
-    let known = locks.join(format!("{question}-{name}"));
-    let answer = || match fs::read(&known).as_deref() {
-        Ok(b"yes") => Some(true),
-        Ok(_) => fs::metadata(&known)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|at| at.elapsed().ok())
-            .is_some_and(|age| age.as_secs() < AGAIN_AFTER)
-            .then_some(false),
-        Err(_) => None,
+    let Ok(store) = crate::cas::Store::open_at(cache) else {
+        return false;
+    };
+    let aux_key = format!("{question}-{name}");
+    let now_secs = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
+    };
+    let answer = || {
+        let (at, bytes) = store.get_aux(crate::index::AUX_KIND_PROBE, aux_key.as_bytes())?;
+        if bytes.as_slice() == b"yes" {
+            Some(true)
+        } else if now_secs().saturating_sub(at) < AGAIN_AFTER as i64 {
+            Some(false)
+        } else {
+            None
+        }
     };
     if let Some(found) = answer() {
         return found;
     }
     // Of the compilers a build starts together, one finds out and the
     // rest wait for what it learns.
-    let _ = fs::create_dir_all(&locks);
-    let turn = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(locks.join(format!("turn-{question}-{name}")))
-        .ok();
-    if let Some(turn) = &turn
-        && turn.lock().is_ok()
+    let _turn = crate::ofd_lock::OfdLock::lock(
+        &store.dir,
+        "probes",
+        crate::ofd_lock::key_offset("jato probe lock v1", aux_key.as_bytes()),
+    )
+    .ok();
+    if _turn.is_some()
         && let Some(found) = answer()
     {
         return found;
     }
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let scratch = locks.join(format!("probe-{}-{question}-{serial}", std::process::id()));
-    let found = fs::create_dir_all(&scratch)
+    let scratch = tempfile::Builder::new()
+        .prefix(&format!("jato-probe-{question}-"))
+        .tempdir()
+        .or_else(|_| {
+            tempfile::Builder::new()
+                .prefix(&format!("jato-probe-{question}-"))
+                .tempdir_in(&store.dir)
+        });
+    let found = scratch
         .ok()
-        .and_then(|()| attempt(&scratch))
+        .and_then(|dir| attempt(dir.path()))
         .unwrap_or(false);
-    let _ = fs::remove_dir_all(&scratch);
-    let _ = fs::write(&known, if found { "yes" } else { "no" });
+    store.put_aux(
+        crate::index::AUX_KIND_PROBE,
+        aux_key.as_bytes(),
+        if found { b"yes" } else { b"no" },
+    );
     found
 }
 
@@ -3474,7 +3487,7 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
 /// Constructs the `TARGET` root directly from `target_dir` (never climbing to
 /// an ancestor `CACHEDIR.TAG`), rejects any output path containing `..` or
 /// absolute components, only writes files inside `target_dir`, skips
-/// non-blockingly when another process holds `locks/target-<hash>`, requires no
+/// non-blockingly when another process holds the target OFD lock, requires no
 /// manifest/target replanning (`replanned.is_empty()`), leaves out stale or
 /// path-pinned parts and build scripts whose inputs changed, and aborts early
 /// if `cancelled` is set.
@@ -3527,23 +3540,19 @@ pub fn seed_target_for_workspace(
     // Serialize non-blockingly with any concurrent `jato check`/`build`
     // targeting `canon_target`: pre-seeding is an optimization and must never
     // stall `rust-analyzer` startup or daemon shutdown.
-    let mut lock_hash = blake3::Hasher::new_derive_key("jato target lock v1");
-    lock_hash.update(canon_target.as_os_str().as_bytes());
-    let locks_dir = cache_dir.join("locks");
-    let _ = fs::create_dir_all(&locks_dir);
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(locks_dir.join(format!("target-{}", &lock_hash.finalize().to_hex()[..32])))?;
-    match lock_file.try_lock() {
-        Ok(()) => (),
-        Err(fs::TryLockError::WouldBlock) => {
+    let _target_lock = match crate::ofd_lock::OfdLock::try_lock(
+        cache_dir,
+        "targets",
+        crate::ofd_lock::key_offset("jato target lock v1", canon_target.as_os_str().as_bytes()),
+    )
+    .context("locking target dir for seeding")?
+    {
+        Some(lock) => lock,
+        None => {
             log("ra-seed", "target dir is busy; skipping optional pre-seed");
             return Ok(0);
         }
-        Err(e) => return Err(e).context("locking target dir for seeding"),
-    }
+    };
 
     // Re-check under the lock in case another process populated it first.
     if cancelled.load(Ordering::Acquire) || !target_is_empty(&roots) {
@@ -4179,10 +4188,10 @@ pub fn record(
         .collect();
     let mut paths: Vec<_> = report.paths.iter().collect();
     paths.sort_by_key(|(path, _)| *path);
-    // For whole builds with tens of thousands of observed paths, preload
-    // remembered stamps once and parallelize symlink_metadata / metadata /
-    // digest / Cargo dep-info reads across worker threads before the exact
-    // deterministic sequential classification pass.
+    // For whole builds with tens of thousands of observed paths, parallelize
+    // symlink_metadata / metadata / lock-free stamp lookup / digest / Cargo
+    // dep-info reads across worker threads before the exact deterministic
+    // sequential classification pass.
     struct PathPrep {
         now: io::Result<fs::Metadata>,
         file_digest: Option<Result<Digest, String>>,
@@ -4191,41 +4200,18 @@ pub fn record(
     }
     let mut prepped: Vec<Option<PathPrep>> = if job.scope == Scope::Build && paths.len() >= 512 {
         let mut prelim_made = made.clone();
-        let mut inodes: Vec<(u64, u64)> = Vec::new();
         for &(path, access) in &paths {
             if access.written && !job.state(path) {
                 let (root, rel) = roots.split(path);
                 prelim_made.insert((root, rel.to_owned()));
             }
         }
-        for &(path, access) in &paths {
-            if !job.state(path)
-                && !access.written
-                && !access.removed
-                && !access.created
-                && !access.executed
-                && access.kind == Kind::File
-                && let Some(stamp) = access.stamp
-            {
-                let (root, rel) = roots.split(path);
-                if !prelim_made.contains(&(root, rel.to_owned())) {
-                    inodes.push((stamp.dev, stamp.ino));
-                    if root == roots::TARGET
-                        && path.extension() == Some(OsStr::new("rlib"))
-                        && stamp.dev & crate::cas::RLIB_STAMP_BIT == 0
-                    {
-                        inodes.push((stamp.dev | crate::cas::RLIB_STAMP_BIT, stamp.ino));
-                    }
-                }
-            }
-        }
-        store.prefetch_stamps(&inodes);
-        let known_stamps = store.known_stamps();
+        let stamps = store.stamps();
         let shared_stamps = store.shared_stamps().map(|s| s.as_ref());
         let most = std::thread::available_parallelism().map_or(8, |n| n.get());
         let threads = most.clamp(2, 16);
         let each = paths.len().div_ceil(threads);
-        type PrepLane = (Vec<Option<PathPrep>>, Vec<(Stamp, Digest)>, u64);
+        type PrepLane = (Vec<Option<PathPrep>>, u64);
         let lanes: Vec<PrepLane> = std::thread::scope(|scope| {
             let handles: Vec<_> = paths
                 .chunks(each)
@@ -4235,7 +4221,6 @@ pub fn record(
                     let homes = &homes;
                     scope.spawn(move || {
                         let mut out = Vec::with_capacity(chunk.len());
-                        let mut learned = Vec::new();
                         let mut hashed = 0u64;
                         for &(path, access) in chunk {
                             if job.state(path) {
@@ -4323,13 +4308,10 @@ pub fn record(
                                                         stamp,
                                                         root == roots::TARGET,
                                                         roots,
-                                                        known_stamps,
+                                                        stamps,
                                                         shared_stamps,
                                                     ) {
-                                                        Ok((d, l, h)) => {
-                                                            if let Some(pair) = l {
-                                                                learned.push(pair);
-                                                            }
+                                                        Ok((d, _learned, h)) => {
                                                             hashed += h;
                                                             Ok(d)
                                                         }
@@ -4350,7 +4332,7 @@ pub fn record(
                                 dep_error,
                             }));
                         }
-                        (out, learned, hashed)
+                        (out, hashed)
                     })
                 })
                 .collect();
@@ -4360,14 +4342,14 @@ pub fn record(
                 .collect()
         });
         let mut all = Vec::with_capacity(paths.len());
-        let mut learned = Vec::new();
         let mut hashed_bytes = 0u64;
-        for (p, l, h) in lanes {
+        for (p, h) in lanes {
             all.extend(p);
-            learned.extend(l);
             hashed_bytes += h;
         }
-        store.remember_many(learned, hashed_bytes);
+        if hashed_bytes > 0 {
+            store.count("hashed_bytes", hashed_bytes);
+        }
         all
     } else {
         Vec::new()
@@ -6169,9 +6151,8 @@ fn options_mark_key(job: &Job) -> Option<String> {
     Some(hex.as_str()[..24].to_owned())
 }
 
-fn read_options_mark_cache(cache_dir: &Path, key: &str) -> Option<(Vec<u8>, [u8; 8])> {
-    let cached = cache_dir.join("locks").join(format!("mark-{key}"));
-    let bytes = fs::read(&cached).ok()?;
+fn read_options_mark_cache(store: &Store, key: &str) -> Option<(Vec<u8>, [u8; 8])> {
+    let (_, bytes) = store.get_aux(crate::index::AUX_KIND_MARK, key.as_bytes())?;
     if bytes.len() < 10 {
         return None;
     }
@@ -6184,29 +6165,15 @@ fn read_options_mark_cache(cache_dir: &Path, key: &str) -> Option<(Vec<u8>, [u8;
     None
 }
 
-fn compute_options_mark_cached(
-    job: &Job,
-    cache_dir: &Path,
-    key: Option<&str>,
-) -> Option<(Vec<u8>, [u8; 8])> {
-    let locks = cache_dir.join("locks");
-    let (header, mark) = options_mark(job, cache_dir)?;
-    if let Some(k) = key
-        && header.len() <= u16::MAX as usize
-    {
-        let _ = fs::create_dir_all(&locks);
-        let mut buf = Vec::with_capacity(2 + header.len() + 8);
-        buf.extend_from_slice(&(header.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&header);
-        buf.extend_from_slice(&mark);
-        let tmp = locks.join(format!("mark-{k}.tmp-{}", std::process::id()));
-        if fs::write(&tmp, &buf).is_ok()
-            && fs::rename(&tmp, locks.join(format!("mark-{k}"))).is_err()
-        {
-            let _ = fs::remove_file(&tmp);
-        }
+fn write_options_mark_cache(store: &Store, key: &str, header: &[u8], mark: &[u8; 8]) {
+    if header.len() > u16::MAX as usize {
+        return;
     }
-    Some((header, mark))
+    let mut buf = Vec::with_capacity(2 + header.len() + 8);
+    buf.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    buf.extend_from_slice(header);
+    buf.extend_from_slice(mark);
+    store.put_aux(crate::index::AUX_KIND_MARK, key.as_bytes(), &buf);
 }
 
 /// What the compiler writes for this command's options at the start of its
@@ -6221,71 +6188,71 @@ fn compute_options_mark_cached(
 /// that changes nothing else confirms that those bytes are what this
 /// takes them for; if they are not, the state is not used.
 fn options_mark(job: &Job, cache_dir: &Path) -> Option<(Vec<u8>, [u8; 8])> {
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let scratch = cache_dir
-        .join("locks")
-        .join(format!("probe-{}-{serial}", std::process::id()));
-    let found = (|| {
-        fs::create_dir_all(&scratch).ok()?;
-        let source = scratch.join("probe.rs");
-        fs::write(
-            &source,
-            "//! Compiled to learn about the compiler.\n#![allow(warnings)]\nfn main() {}\n",
-        )
+    let scratch_dir = tempfile::Builder::new()
+        .prefix("jato-mark-probe-")
+        .tempdir()
+        .or_else(|_| {
+            tempfile::Builder::new()
+                .prefix("jato-mark-probe-")
+                .tempdir_in(cache_dir)
+        })
         .ok()?;
-        // Both at once: each is a compiler starting up and little more.
-        let mut running = Vec::new();
-        for other in [false, true] {
-            let dir = scratch.join(if other { "other" } else { "same" });
-            fs::create_dir_all(dir.join("out")).ok()?;
-            let argv = job.probe(&source, &dir, other)?;
-            let mut probe_cmd = Command::new(&argv[0]);
-            probe_cmd
-                .args(&argv[1..])
-                .current_dir(&job.request.cwd)
-                .env_clear()
-                .envs(&job.request.env)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if let Some((real, mp)) = job.mounted() {
-                crate::mount::attach(&mut probe_cmd, real, mp).ok()?;
-            }
-            let child = probe_cmd.spawn().ok()?;
-            running.push((child, dir));
+    let scratch = scratch_dir.path();
+    let source = scratch.join("probe.rs");
+    fs::write(
+        &source,
+        "//! Compiled to learn about the compiler.\n#![allow(warnings)]\nfn main() {}\n",
+    )
+    .ok()?;
+    // Both at once: each is a compiler starting up and little more.
+    let mut running = Vec::new();
+    for other in [false, true] {
+        let dir = scratch.join(if other { "other" } else { "same" });
+        fs::create_dir_all(dir.join("out")).ok()?;
+        let argv = job.probe(&source, &dir, other)?;
+        let mut probe_cmd = Command::new(&argv[0]);
+        probe_cmd
+            .args(&argv[1..])
+            .current_dir(&job.request.cwd)
+            .env_clear()
+            .envs(&job.request.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some((real, mp)) = job.mounted() {
+            crate::mount::attach(&mut probe_cmd, real, mp).ok()?;
         }
-        let mut starts = Vec::new();
-        let mut failed = false;
-        for (mut child, dir) in running {
-            failed |= !child.wait().is_ok_and(|status| status.success());
-            if failed {
-                continue;
-            }
-            let read = || {
-                let crate_dir = fs::read_dir(dir.join("state"))
-                    .ok()?
-                    .flatten()
-                    .next()?
-                    .path();
-                let graph = finished_session(&crate_dir)?.join("dep-graph.bin");
-                let mut start = vec![0u8; 7 + 255 + 8];
-                let n = fs::File::open(graph).ok()?.read(&mut start).ok()?;
-                start.truncate(n);
-                Some(start)
-            };
-            starts.push(read()?);
-        }
+        let child = probe_cmd.spawn().ok()?;
+        running.push((child, dir));
+    }
+    let mut starts = Vec::new();
+    let mut failed = false;
+    for (mut child, dir) in running {
+        failed |= !child.wait().is_ok_and(|status| status.success());
         if failed {
-            return None;
+            continue;
         }
-        let (header, mark) = state_header(&starts[0])?;
-        let (other_header, other_mark) = state_header(&starts[1])?;
-        (header == other_header && mark != other_mark)
-            .then(|| (header.to_vec(), <[u8; 8]>::try_from(mark).unwrap()))
-    })();
-    let _ = fs::remove_dir_all(&scratch);
-    found
+        let read = || {
+            let crate_dir = fs::read_dir(dir.join("state"))
+                .ok()?
+                .flatten()
+                .next()?
+                .path();
+            let graph = finished_session(&crate_dir)?.join("dep-graph.bin");
+            let mut start = vec![0u8; 7 + 255 + 8];
+            let n = fs::File::open(graph).ok()?.read(&mut start).ok()?;
+            start.truncate(n);
+            Some(start)
+        };
+        starts.push(read()?);
+    }
+    if failed {
+        return None;
+    }
+    let (header, mark) = state_header(&starts[0])?;
+    let (other_header, other_mark) = state_header(&starts[1])?;
+    (header == other_header && mark != other_mark)
+        .then(|| (header.to_vec(), <[u8; 8]>::try_from(mark).unwrap()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6380,19 +6347,21 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
             let key = options_mark_key(job);
             let cached = key
                 .as_deref()
-                .and_then(|k| read_options_mark_cache(&store.dir, k));
+                .and_then(|k| read_options_mark_cache(store, k));
             if cached.is_some() {
                 (store.place_saved(&manifest.saved, &job.roots), cached)
             } else {
-                std::thread::scope(|s| {
+                let (placed, computed) = std::thread::scope(|s| {
                     let cache_dir = store.dir.as_path();
-                    let key_ref = key.as_deref();
-                    let handle =
-                        s.spawn(move || compute_options_mark_cached(job, cache_dir, key_ref));
+                    let handle = s.spawn(move || options_mark(job, cache_dir));
                     let placed = store.place_saved(&manifest.saved, &job.roots);
                     let mark = handle.join().ok().flatten();
                     (placed, mark)
-                })
+                });
+                if let (Some(k), Some((header, mark))) = (key.as_deref(), computed.as_ref()) {
+                    write_options_mark_cache(store, k, header, mark);
+                }
+                (placed, computed)
             }
         } else {
             (store.place_saved(&manifest.saved, &job.roots), None)
@@ -6444,31 +6413,22 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
 }
 
 /// Wait for another process that is running this same command on the same
-/// source, so that its result can be reused. The lock is released when the
-/// file is closed, however that happens.
-fn queue(store: &mut Store, recipe: &Digest, source: Option<Digest>) -> Option<(fs::File, bool)> {
+/// source, so that its result can be reused. Uses a byte-range OFD lock in
+/// `<cache>/locks/recipes.lock` so zero per-key lock files accumulate.
+fn queue(
+    store: &mut Store,
+    recipe: &Digest,
+    source: Option<Digest>,
+) -> Option<(crate::ofd_lock::OfdLock, bool)> {
     if env::var_os("JATO_COALESCE").is_some_and(|v| v == "0") {
         return None;
     }
-    let mut hash = blake3::Hasher::new();
-    hash.update(recipe);
-    hash.update(&source.unwrap_or_default());
-    let name = hash.finalize().to_hex();
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(store.dir.join("locks").join(&name.as_str()[..40]))
-        .ok()?;
-    match file.try_lock() {
-        Ok(()) => Some((file, false)),
-        Err(fs::TryLockError::WouldBlock) => {
-            store.flush();
-            file.lock().ok()?;
-            Some((file, true))
-        }
-        Err(_) => None,
-    }
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(recipe);
+    key[32..].copy_from_slice(&source.unwrap_or_default());
+    let offset = crate::ofd_lock::key_offset("jato recipe coalesce v1", &key);
+    let dir = store.dir.clone();
+    crate::ofd_lock::OfdLock::lock_with_wait_hook(&dir, "recipes", offset, || store.flush()).ok()
 }
 
 /// The steps between finding no result and running the command: take this
@@ -6477,7 +6437,10 @@ pub fn before_running(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-) -> (Option<fs::File>, Option<(Outcome, Manifest)>) {
+) -> (
+    Option<crate::ofd_lock::OfdLock>,
+    Option<(Outcome, Manifest)>,
+) {
     let source = job.facts.source.as_ref().and_then(|path| {
         store
             .digest_known(path, Stamp::of(&fs::metadata(path).ok()?))

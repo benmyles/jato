@@ -11,9 +11,23 @@ fn main() {
         "src/fast/shim.rs",
         "src/fast/abi.rs",
         "src/fast/script_shim.rs",
+        "third_party/libmdbx/mdbx.c",
+        "third_party/libmdbx/mdbx.h",
+        "third_party/libmdbx/jato_mdbx.c",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }
+    cc::Build::new()
+        .include("third_party/libmdbx")
+        .file("third_party/libmdbx/mdbx.c")
+        .file("third_party/libmdbx/jato_mdbx.c")
+        .define("MDBX_BUILD_SHARED_LIBRARY", "0")
+        .define("MDBX_DISABLE_VALIDATION", "0")
+        .define("MDBX_BUILD_FLAGS", "\"-O2\"")
+        .define("NDEBUG", None)
+        .opt_level(2)
+        .warnings(false)
+        .compile("jato_mdbx");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let out = out_dir.join("libjato_fast.so");
     let script_out = out_dir.join("libjato_script.so");

@@ -1,0 +1,263 @@
+/* Thin ABI-stable C shim over vendored libmdbx (Apache-2.0).
+ * Keeps Rust FFI free of C struct layout / enum value assumptions across
+ * x86_64, aarch64, and non-Linux targets, with zero bindgen requirement. */
+#include "mdbx.h"
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    JATO_CUR_FIRST = 0,
+    JATO_CUR_NEXT = 1,
+    JATO_CUR_LAST = 2,
+    JATO_CUR_PREV = 3,
+    JATO_CUR_SET_RANGE = 4,
+    JATO_CUR_SET = 5,
+};
+
+int jato_mdbx_open(
+    const char *path,
+    intptr_t size_lower,
+    intptr_t size_now,
+    intptr_t size_upper,
+    intptr_t growth_step,
+    intptr_t shrink_threshold,
+    uint64_t max_dbs,
+    uint64_t max_readers,
+    MDBX_env **out_env
+) {
+    MDBX_env *env = NULL;
+    int rc = mdbx_env_create(&env);
+    if (rc != MDBX_SUCCESS) {
+        return rc;
+    }
+    rc = mdbx_env_set_option(env, MDBX_opt_max_db, max_dbs);
+    if (rc == MDBX_SUCCESS) {
+        rc = mdbx_env_set_option(env, MDBX_opt_max_readers, max_readers);
+    }
+    if (rc == MDBX_SUCCESS) {
+        rc = mdbx_env_set_geometry(
+            env,
+            size_lower,
+            size_now,
+            size_upper,
+            growth_step,
+            shrink_threshold,
+            -1 /* OS native page size */
+        );
+    }
+    if (rc == MDBX_SUCCESS) {
+        /* Flush dirty pages asynchronously after 16 MiB or 5 s under SAFE_NOSYNC
+         * so retired COW pages are recycled and trailing space shrinks promptly. */
+        (void)mdbx_env_set_option(env, MDBX_opt_sync_bytes, (uint64_t)16 * 1024 * 1024);
+        (void)mdbx_env_set_option(env, MDBX_opt_sync_period, (uint64_t)5 * 65536);
+    }
+    if (rc == MDBX_SUCCESS) {
+        MDBX_env_flags_t flags =
+            MDBX_NOSUBDIR |
+            MDBX_ACCEDE |
+            MDBX_NOSTICKYTHREADS |
+            MDBX_NORDAHEAD |
+            MDBX_SAFE_NOSYNC;
+        rc = mdbx_env_open(env, path, flags, 0600);
+    }
+    if (rc != MDBX_SUCCESS) {
+        mdbx_env_close_ex(env, true);
+        return rc;
+    }
+    int dead = 0;
+    (void)mdbx_reader_check(env, &dead);
+    *out_env = env;
+    return MDBX_SUCCESS;
+}
+
+int jato_mdbx_close(MDBX_env *env) {
+    if (!env) {
+        return MDBX_SUCCESS;
+    }
+    return mdbx_env_close_ex(env, true);
+}
+
+int jato_mdbx_reader_check(MDBX_env *env, int *dead) {
+    return mdbx_reader_check(env, dead);
+}
+
+int jato_mdbx_sync(MDBX_env *env) {
+    return mdbx_env_sync_ex(env, true, false);
+}
+
+int jato_mdbx_txn_begin(MDBX_env *env, int read_only, MDBX_txn **out_txn) {
+    MDBX_txn_flags_t flags = read_only ? MDBX_TXN_RDONLY : MDBX_TXN_READWRITE;
+    return mdbx_txn_begin_ex(env, NULL, flags, out_txn, NULL);
+}
+
+int jato_mdbx_txn_commit(MDBX_txn *txn) {
+    return mdbx_txn_commit_ex(txn, NULL);
+}
+
+int jato_mdbx_txn_abort(MDBX_txn *txn) {
+    return mdbx_txn_abort(txn);
+}
+
+int jato_mdbx_dbi_open(MDBX_txn *txn, const char *name, int create, uint32_t *out_dbi) {
+    MDBX_dbi dbi = 0;
+    MDBX_db_flags_t flags = create ? MDBX_CREATE : MDBX_DB_DEFAULTS;
+    int rc = mdbx_dbi_open(txn, name, flags, &dbi);
+    if (rc == MDBX_SUCCESS) {
+        *out_dbi = (uint32_t)dbi;
+    }
+    return rc;
+}
+
+int jato_mdbx_get(
+    const MDBX_txn *txn,
+    uint32_t dbi,
+    const void *key_ptr,
+    size_t key_len,
+    const void **val_ptr,
+    size_t *val_len
+) {
+    MDBX_val k;
+    k.iov_base = (void *)key_ptr;
+    k.iov_len = key_len;
+    MDBX_val v;
+    v.iov_base = NULL;
+    v.iov_len = 0;
+    int rc = mdbx_get(txn, (MDBX_dbi)dbi, &k, &v);
+    if (rc == MDBX_SUCCESS) {
+        *val_ptr = v.iov_base;
+        *val_len = v.iov_len;
+    }
+    return rc;
+}
+
+int jato_mdbx_put(
+    MDBX_txn *txn,
+    uint32_t dbi,
+    const void *key_ptr,
+    size_t key_len,
+    const void *val_ptr,
+    size_t val_len,
+    int no_overwrite
+) {
+    MDBX_val k;
+    k.iov_base = (void *)key_ptr;
+    k.iov_len = key_len;
+    MDBX_val v;
+    v.iov_base = (void *)val_ptr;
+    v.iov_len = val_len;
+    MDBX_put_flags_t flags = no_overwrite ? MDBX_NOOVERWRITE : MDBX_UPSERT;
+    return mdbx_put(txn, (MDBX_dbi)dbi, &k, &v, flags);
+}
+
+int jato_mdbx_del(
+    MDBX_txn *txn,
+    uint32_t dbi,
+    const void *key_ptr,
+    size_t key_len
+) {
+    MDBX_val k;
+    k.iov_base = (void *)key_ptr;
+    k.iov_len = key_len;
+    return mdbx_del(txn, (MDBX_dbi)dbi, &k, NULL);
+}
+
+int jato_mdbx_cursor_open(MDBX_txn *txn, uint32_t dbi, MDBX_cursor **out_cur) {
+    return mdbx_cursor_open(txn, (MDBX_dbi)dbi, out_cur);
+}
+
+void jato_mdbx_cursor_close(MDBX_cursor *cur) {
+    if (cur) {
+        mdbx_cursor_close(cur);
+    }
+}
+
+int jato_mdbx_cursor_get(
+    MDBX_cursor *cur,
+    int op_code,
+    const void **key_ptr,
+    size_t *key_len,
+    const void **val_ptr,
+    size_t *val_len
+) {
+    MDBX_cursor_op op;
+    switch (op_code) {
+        case JATO_CUR_FIRST: op = MDBX_FIRST; break;
+        case JATO_CUR_NEXT: op = MDBX_NEXT; break;
+        case JATO_CUR_LAST: op = MDBX_LAST; break;
+        case JATO_CUR_PREV: op = MDBX_PREV; break;
+        case JATO_CUR_SET_RANGE: op = MDBX_SET_RANGE; break;
+        case JATO_CUR_SET: op = MDBX_SET; break;
+        default: return MDBX_EINVAL;
+    }
+    MDBX_val k;
+    k.iov_base = (void *)(*key_ptr);
+    k.iov_len = *key_len;
+    MDBX_val v;
+    v.iov_base = NULL;
+    v.iov_len = 0;
+    int rc = mdbx_cursor_get(cur, &k, &v, op);
+    if (rc == MDBX_SUCCESS) {
+        *key_ptr = k.iov_base;
+        *key_len = k.iov_len;
+        *val_ptr = v.iov_base;
+        *val_len = v.iov_len;
+    }
+    return rc;
+}
+
+int jato_mdbx_cursor_del(MDBX_cursor *cur) {
+    return mdbx_cursor_del(cur, MDBX_UPSERT);
+}
+
+int jato_mdbx_dbi_entries(const MDBX_txn *txn, uint32_t dbi, uint64_t *out_entries) {
+    MDBX_stat st;
+    int rc = mdbx_dbi_stat(txn, (MDBX_dbi)dbi, &st, sizeof(st));
+    if (rc == MDBX_SUCCESS) {
+        *out_entries = st.ms_entries;
+    }
+    return rc;
+}
+
+int jato_mdbx_env_info(
+    const MDBX_env *env,
+    const MDBX_txn *txn,
+    uint64_t *out_map_size,
+    uint64_t *out_file_size,
+    uint64_t *out_recent_txnid,
+    uint32_t *out_readers
+) {
+    MDBX_envinfo info;
+    int rc = mdbx_env_info_ex(env, txn, &info, sizeof(info));
+    if (rc == MDBX_SUCCESS) {
+        if (out_map_size) *out_map_size = info.mi_mapsize;
+        if (out_file_size) *out_file_size = info.mi_geo.current;
+        if (out_recent_txnid) *out_recent_txnid = info.mi_recent_txnid;
+        if (out_readers) *out_readers = info.mi_numreaders;
+    }
+    return rc;
+}
+
+const char *jato_mdbx_strerror(int rc) {
+    return mdbx_strerror(rc);
+}
+
+int jato_mdbx_is_notfound(int rc) {
+    return rc == MDBX_NOTFOUND;
+}
+
+int jato_mdbx_is_keyexist(int rc) {
+    return rc == MDBX_KEYEXIST;
+}
+
+int jato_mdbx_is_corrupted(int rc) {
+    return rc == MDBX_CORRUPTED || rc == MDBX_INVALID || rc == MDBX_PAGE_NOTFOUND ||
+           rc == MDBX_PANIC || rc == MDBX_VERSION_MISMATCH || rc == MDBX_INCOMPATIBLE;
+}
+
+int jato_mdbx_is_readers_full(int rc) {
+    return rc == MDBX_READERS_FULL;
+}
+
+int jato_mdbx_is_busy(int rc) {
+    return rc == MDBX_BUSY;
+}

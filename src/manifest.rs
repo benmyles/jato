@@ -993,21 +993,6 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
     }
 }
 
-/// Fast structural mismatch check before touching the stamps DB.
-fn quick_mismatch(input: &Input, seen: &Seen, path: &Path) -> Option<String> {
-    if seen.link != input.link {
-        return Some(format!("{} is a different link", path.display()));
-    }
-    match (&input.state, seen.kind) {
-        (State::Absent, Kind::Absent)
-        | (State::Dir(_), Kind::Dir)
-        | (State::File(_), Kind::File) => None,
-        (State::Absent, _) => Some(format!("{} now exists", path.display())),
-        (_, Kind::Absent) => Some(format!("{} is gone", path.display())),
-        _ => Some(format!("{} changed", path.display())),
-    }
-}
-
 impl Manifest {
     /// Whether a search upward from `work` finds what each recorded one
     /// found. `named` says what has a name of its own in this environment.
@@ -1046,12 +1031,10 @@ impl Manifest {
     /// what does not.
     pub fn holds(&self, here: &mut Here<'_>, store: &mut Store) -> Result<(), String> {
         self.settled(here)?;
-        // Whole-build manifests (tens of thousands of inputs) benefit from one
-        // bulk stamp preload and up to 16 lock-free worker threads. Smaller
-        // unit manifests (e.g. 2,000 inputs) check WORK + TARGET first via
-        // indexed stamp lookups so misses fail in sub-millisecond time without
-        // scanning the entire SQLite `stamps` table.
-        if self.inputs.len() >= 8_192 {
+        // Large manifests benefit from parallel stat + lock-free mmap stamp
+        // lookups across up to 24 worker threads (WORK checked first so edits
+        // fail fast without touching TARGET or ABSOLUTE).
+        if self.inputs.len() >= 2_048 {
             return self.holds_parallel(here, store);
         }
         // What is in the workspace changes most often, and what is outside
@@ -1102,10 +1085,9 @@ impl Manifest {
         by_dir
     }
 
-    /// Parallel input check for large whole-build manifests (tens of thousands
-    /// of inputs). Checks `WORK` inputs first so workspace edits fail fast
-    /// without touching `TARGET` or `ABSOLUTE`, and prefetches only the
-    /// `(dev, ino)` stamps actually encountered instead of scanning `stamps`.
+    /// Parallel input check for large manifests. Checks `WORK` inputs first so
+    /// workspace edits fail fast without touching `TARGET` or `ABSOLUTE`,
+    /// probing the lock-free mmap `StampCache` directly from every worker.
     fn holds_parallel(&self, here: &mut Here<'_>, store: &mut Store) -> Result<(), String> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let has_listed = self
@@ -1142,117 +1124,17 @@ impl Manifest {
             }
             let roots = here.roots;
             let prior_seen = &here.seen;
-            let failed = AtomicBool::new(false);
-            let each = wave.len().div_ceil(threads);
-            type StatLane = (
-                usize,
-                Vec<Option<Result<Seen, String>>>,
-                Vec<(u64, u64)>,
-                Option<(usize, String)>,
-            );
-            let stat_lanes: Vec<StatLane> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for chunk_start in (0..wave.len()).step_by(each) {
-                    let chunk_end = (chunk_start + each).min(wave.len());
-                    let slice = &wave[chunk_start..chunk_end];
-                    let failed = &failed;
-                    handles.push(scope.spawn(move || {
-                        let mut out = Vec::with_capacity(slice.len());
-                        let mut inodes = Vec::new();
-                        let mut quick_err: Option<(usize, String)> = None;
-                        let mut path_buf = PathBuf::with_capacity(256);
-                        for (rel_pos, &idx) in slice.iter().enumerate() {
-                            if failed.load(Ordering::Relaxed) {
-                                out.push(None);
-                                continue;
-                            }
-                            let input = &self.inputs[idx];
-                            if !roots.join_into(input.root, &input.path, &mut path_buf) {
-                                failed.store(true, Ordering::Relaxed);
-                                quick_err = Some((
-                                    wave_offset + chunk_start + rel_pos,
-                                    "it was recorded with a target directory this command lacks"
-                                        .into(),
-                                ));
-                                out.push(None);
-                                continue;
-                            }
-                            let path = path_buf.as_path();
-                            let seen_res = if let Some(s) = prior_seen.get(path) {
-                                Ok(s.clone())
-                            } else {
-                                examine_readonly(path, roots)
-                            };
-                            if let Ok(ref seen) = seen_res {
-                                if let Some(why) = quick_mismatch(input, seen, path) {
-                                    failed.store(true, Ordering::Relaxed);
-                                    quick_err = Some((wave_offset + chunk_start + rel_pos, why));
-                                    out.push(None);
-                                    continue;
-                                }
-                                if matches!(input.state, State::File(_))
-                                    && seen.kind == Kind::File
-                                    && seen.digest.is_none()
-                                    && let Some(stamp) = seen.stamp
-                                {
-                                    inodes.push((stamp.dev, stamp.ino));
-                                    if input.root == crate::roots::TARGET
-                                        && path.extension() == Some(OsStr::new("rlib"))
-                                        && stamp.dev & crate::cas::RLIB_STAMP_BIT == 0
-                                    {
-                                        inodes.push((
-                                            stamp.dev | crate::cas::RLIB_STAMP_BIT,
-                                            stamp.ino,
-                                        ));
-                                    }
-                                }
-                            }
-                            out.push(Some(seen_res));
-                        }
-                        (chunk_start, out, inodes, quick_err)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| (0, Vec::new(), Vec::new(), None))
-                    })
-                    .collect()
-            });
-            let mut first_err: Option<(usize, String)> = None;
-            let mut all_inodes = Vec::new();
-            let mut pre_seen: Vec<Option<Result<Seen, String>>> = vec![None; wave.len()];
-            for (start, out, inodes, err) in stat_lanes {
-                if let Some((pos, why)) = err
-                    && first_err.as_ref().is_none_or(|(p, _)| pos < *p)
-                {
-                    first_err = Some((pos, why));
-                }
-                all_inodes.extend(inodes);
-                for (offset, item) in out.into_iter().enumerate() {
-                    if start + offset < pre_seen.len() {
-                        pre_seen[start + offset] = item;
-                    }
-                }
-            }
-            if let Some((_, why)) = first_err {
-                return Err(why);
-            }
-            store.prefetch_stamps(&all_inodes);
-            let known = store.known_stamps();
+            let stamps = store.stamps();
             let shared = store.shared_stamps().map(|s| s.as_ref());
             let next = AtomicUsize::new(0);
             let failed = AtomicBool::new(false);
             let chunk = 64usize;
-            let pre_seen_ref = &pre_seen;
-            type Lane = (Option<(usize, String)>, Vec<(Stamp, Digest)>, u64);
+            type Lane = (Option<(usize, String)>, u64);
             let lanes: Vec<Lane> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..threads)
                     .map(|_| {
                         scope.spawn(|| {
                             let mut err: Option<(usize, String)> = None;
-                            let mut learned_local: Vec<(Stamp, Digest)> = Vec::new();
                             let mut hashed = 0u64;
                             let mut path_buf = PathBuf::with_capacity(256);
                             loop {
@@ -1264,23 +1146,20 @@ impl Manifest {
                                     break;
                                 }
                                 let end = (start + chunk).min(wave.len());
-                                for pos in start..end {
+                                for (pos, &idx) in wave.iter().enumerate().take(end).skip(start) {
                                     if failed.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    let idx = wave[pos];
                                     let input = &self.inputs[idx];
                                     match self.check_readonly(
                                         input,
                                         roots,
                                         prior_seen,
-                                        pre_seen_ref[pos].as_ref(),
-                                        known,
+                                        stamps,
                                         shared,
                                         dir_own_ref,
                                         &mut path_buf,
                                         None,
-                                        &mut learned_local,
                                         &mut hashed,
                                     ) {
                                         Ok(()) => (),
@@ -1292,19 +1171,18 @@ impl Manifest {
                                     }
                                 }
                             }
-                            (err, learned_local, hashed)
+                            (err, hashed)
                         })
                     })
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| (None, Vec::new(), 0)))
+                    .map(|h| h.join().unwrap_or((None, 0)))
                     .collect()
             });
-            let mut learned = Vec::new();
+            let mut first_err: Option<(usize, String)> = None;
             let mut hashed_bytes = 0u64;
-            for (err, learned_local, hashed) in lanes {
-                learned.extend(learned_local);
+            for (err, hashed) in lanes {
                 hashed_bytes += hashed;
                 if let Some((pos, why)) = err
                     && first_err.as_ref().is_none_or(|(p, _)| pos < *p)
@@ -1312,7 +1190,9 @@ impl Manifest {
                     first_err = Some((pos, why));
                 }
             }
-            store.remember_many(learned, hashed_bytes);
+            if hashed_bytes > 0 {
+                store.count("hashed_bytes", hashed_bytes);
+            }
             if let Some((_, why)) = first_err {
                 return Err(why);
             }
@@ -1401,85 +1281,18 @@ impl Manifest {
             }
             let roots = here.roots;
             let prior_seen = &here.seen;
-            let each = wave.len().div_ceil(threads);
-            type StatLane = (usize, Vec<Option<Result<Seen, String>>>, Vec<(u64, u64)>);
-            let stat_lanes: Vec<StatLane> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for chunk_start in (0..wave.len()).step_by(each) {
-                    let chunk_end = (chunk_start + each).min(wave.len());
-                    let slice = &wave[chunk_start..chunk_end];
-                    handles.push(scope.spawn(move || {
-                        let mut out = Vec::with_capacity(slice.len());
-                        let mut inodes = Vec::new();
-                        let mut path_buf = PathBuf::with_capacity(256);
-                        for &idx in slice {
-                            let input = &self.inputs[idx];
-                            if !roots.join_into(input.root, &input.path, &mut path_buf) {
-                                out.push(None);
-                                continue;
-                            }
-                            let path = path_buf.as_path();
-                            let seen_res = if let Some(s) = prior_seen.get(path) {
-                                Ok(s.clone())
-                            } else {
-                                examine_readonly(path, roots)
-                            };
-                            if let Ok(ref seen) = seen_res
-                                && seen.link == input.link
-                                && matches!(input.state, State::File(_))
-                                && seen.kind == Kind::File
-                                && seen.digest.is_none()
-                                && let Some(stamp) = seen.stamp
-                            {
-                                inodes.push((stamp.dev, stamp.ino));
-                                if input.root == crate::roots::TARGET
-                                    && path.extension() == Some(OsStr::new("rlib"))
-                                    && stamp.dev & crate::cas::RLIB_STAMP_BIT == 0
-                                {
-                                    inodes
-                                        .push((stamp.dev | crate::cas::RLIB_STAMP_BIT, stamp.ino));
-                                }
-                            }
-                            out.push(Some(seen_res));
-                        }
-                        (chunk_start, out, inodes)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| (0, Vec::new(), Vec::new())))
-                    .collect()
-            });
-            let mut all_inodes = Vec::new();
-            let mut pre_seen: Vec<Option<Result<Seen, String>>> = vec![None; wave.len()];
-            for (start, out, inodes) in stat_lanes {
-                all_inodes.extend(inodes);
-                for (offset, item) in out.into_iter().enumerate() {
-                    if start + offset < pre_seen.len() {
-                        pre_seen[start + offset] = item;
-                    }
-                }
-            }
-            store.prefetch_stamps(&all_inodes);
-            let known = store.known_stamps();
+            let stamps = store.stamps();
             let shared = store.shared_stamps().map(|s| s.as_ref());
             let next = AtomicUsize::new(0);
             let diff_count = AtomicUsize::new(all_diffs.len());
             let chunk = 64usize;
-            let pre_seen_ref = &pre_seen;
-            type Lane = (
-                Vec<(Difference, String)>,
-                Vec<(PathBuf, Seen)>,
-                Vec<(Stamp, Digest)>,
-                u64,
-            );
+            type Lane = (Vec<(Difference, String)>, Vec<(PathBuf, Seen)>, u64);
             let lanes: Vec<Lane> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..threads)
                     .map(|_| {
                         scope.spawn(|| {
                             let mut diffs: Vec<(Difference, String)> = Vec::new();
                             let mut seen_local: Vec<(PathBuf, Seen)> = Vec::new();
-                            let mut learned_local: Vec<(Stamp, Digest)> = Vec::new();
                             let mut hashed = 0u64;
                             let mut path_buf = PathBuf::with_capacity(256);
                             loop {
@@ -1491,24 +1304,21 @@ impl Manifest {
                                     break;
                                 }
                                 let end = (start + chunk).min(wave.len());
-                                for pos in start..end {
+                                for &at in &wave[start..end] {
                                     if diff_count.load(Ordering::Relaxed) > most {
                                         break;
                                     }
-                                    let at = wave[pos];
                                     let input = &self.inputs[at];
                                     let sink = save_seen.then_some(&mut seen_local);
                                     if let Err((why, changed)) = self.check_readonly(
                                         input,
                                         roots,
                                         prior_seen,
-                                        pre_seen_ref[pos].as_ref(),
-                                        known,
+                                        stamps,
                                         shared,
                                         dir_own_ref,
                                         &mut path_buf,
                                         sink,
-                                        &mut learned_local,
                                         &mut hashed,
                                     ) {
                                         diff_count.fetch_add(1, Ordering::Relaxed);
@@ -1523,31 +1333,28 @@ impl Manifest {
                                     }
                                 }
                             }
-                            (diffs, seen_local, learned_local, hashed)
+                            (diffs, seen_local, hashed)
                         })
                     })
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), 0))
-                    })
+                    .map(|h| h.join().unwrap_or_else(|_| (Vec::new(), Vec::new(), 0)))
                     .collect()
             });
-            let mut learned = Vec::new();
             let mut hashed_bytes = 0u64;
-            for (diffs, seen_local, learned_local, hashed) in lanes {
+            for (diffs, seen_local, hashed) in lanes {
                 all_diffs.extend(diffs);
                 if save_seen {
                     for (path, seen) in seen_local {
                         here.seen.insert(path, seen);
                     }
                 }
-                learned.extend(learned_local);
                 hashed_bytes += hashed;
             }
-            store.remember_many(learned, hashed_bytes);
+            if hashed_bytes > 0 {
+                store.count("hashed_bytes", hashed_bytes);
+            }
         }
         all_diffs.sort_by_key(|(d, _)| d.input);
         if all_diffs.len() > most {
@@ -1563,13 +1370,11 @@ impl Manifest {
         input: &Input,
         roots: &Roots,
         prior_seen: &HashMap<PathBuf, Seen>,
-        pre_examined: Option<&Result<Seen, String>>,
-        known: &HashMap<(u64, u64), (Stamp, Digest)>,
+        stamps: &crate::stamps::StampCache,
         shared: Option<&crate::cas::SharedStamps>,
         dir_own: Option<&HashMap<(u8, &Path), Vec<OsString>>>,
         path_buf: &mut PathBuf,
         mut seen_local: Option<&mut Vec<(PathBuf, Seen)>>,
-        learned_local: &mut Vec<(Stamp, Digest)>,
         hashed: &mut u64,
     ) -> Result<(), (String, Changed)> {
         let other = |why: String| Err((why, Changed::Otherwise));
@@ -1578,12 +1383,7 @@ impl Manifest {
         }
         let path: &Path = path_buf.as_path();
         let from_prior = prior_seen.contains_key(path);
-        let mut seen = if let Some(res) = pre_examined {
-            match res {
-                Ok(s) => s.clone(),
-                Err(why) => return other(why.clone()),
-            }
-        } else if let Some(s) = prior_seen.get(path) {
+        let mut seen = if let Some(s) = prior_seen.get(path) {
             s.clone()
         } else {
             match examine_readonly(path, roots) {
@@ -1667,19 +1467,16 @@ impl Manifest {
                             stamp,
                             input.root == crate::roots::TARGET,
                             roots,
-                            known,
+                            stamps,
                             shared,
                         );
-                        let (digest, learned, bytes) = match res {
+                        let (digest, _learned, bytes) = match res {
                             Ok(v) => v,
                             Err(e) => {
                                 push_seen(seen);
                                 return other(format!("{}: {e}", path.display()));
                             }
                         };
-                        if let Some(pair) = learned {
-                            learned_local.push(pair);
-                        }
                         *hashed += bytes;
                         seen.digest = Some(digest);
                         digest

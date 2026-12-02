@@ -100,7 +100,11 @@ mod tests_cache {
         crate::command::passthrough(cmd)
     }
 }
+mod index;
+mod mdbx;
+mod ofd_lock;
 mod split_debug;
+mod stamps;
 mod storage;
 mod target_lock;
 mod tools;
@@ -154,10 +158,11 @@ Environment
   JATO_MAX_SIZE       Cache budget when none is stored with `jato limit`
   JATO_MIN_FREE       Filesystem headroom to preserve before trimming large caches
                       (default 5% of filesystem up to 50GiB; 0 disables)
-  JATO_MAX_STAMPS     Max remembered file digest stamps in stamps-v1.sqlite3
-                      (default 1000000; 0 disables row cap)
-  JATO_MAINTAIN_SECS  Interval between automatic background cache housekeeping
-                      passes in seconds (default 600; 0 disables)
+  JATO_STAMPS_MB      Fixed size in MiB of the shared mmap stamp cache
+                      stamps-v2.cache (default 128; ~1M file entries)
+  JATO_STRAY_GRACE_SECS
+                      Grace period in seconds before inline sweeping deletes
+                      orphaned objects or legacy v1/v2 files (default 600)
   JATO_KEEP_INCREMENTAL
                       Newest `<crate>-<hash>` incremental dirs kept per crate
                       in each target profile (default 2; 0 disables sweeping)
@@ -167,8 +172,8 @@ Environment
   JATO_RA_TARGET_MAX_AGE
                       Max idle seconds before unowned `<cache>-ra-targets` dirs
                       are removed (default 604800 = 7d; 0 disables)
-  JATO_MEMORY         RAM budget for hot uncompressed objects & SQLite cache
-                      (e.g. 64GiB on a 128GiB server); also `jato memory`
+  JATO_MEMORY         RAM budget for hot uncompressed objects on non-cloning
+                      filesystems (e.g. 64GiB on a 128GiB server); also `jato memory`
   JATO_JOBS           Compilers running at once across all builds using this
                       cache; default is the number of processors, 0 any number
   JATO_LOG=debug      Explain each decision on stderr; an absolute path

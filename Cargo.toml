@@ -1,6 +1,6 @@
 [package]
 name = "jato"
-version = "0.20.15"
+version = "0.21.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Remembers Rust builds: whole Cargo commands and single compilations, across checkouts and target directories"
@@ -19,7 +19,6 @@ libc = "0.2"
 memchr = "2"
 gimli = { version = "0.32.3", default-features = false, features = ["read", "std"] }
 object = { version = "0.37.3", default-features = false, features = ["read_core", "elf", "std", "unaligned"] }
-rusqlite = { version = "0.38", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -30,6 +29,9 @@ inotify = { version = "0.11.5", default-features = false }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 notify = "8.2"
+
+[build-dependencies]
+cc = "1"
 
 # Entering a user namespace requires a single-threaded process.
 [[test]]

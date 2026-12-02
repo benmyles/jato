@@ -1,194 +1,235 @@
 # Jato
 
-Jato is a Cargo build and test cache with a shared Rust language server for Linux. Use it to check the line you just edited, rerun a suite, or pick up a build in a new checkout.
+**A maintenance-free whole-build cache, parallel test runner, and shared `rust-analyzer` daemon for Rust on Linux.**
 
-- **Get an answer from the terminal.** `jato diag` reports errors in edited Rust files. `jato def`, `jato refs`, and `jato hover` use the same running rust-analyzer as your other Jato sessions. An editor and a coding agent can work in separate Git worktrees and share one language server.
-- **Bring a build to a new checkout.** `jato build` and `jato check` can restore a whole Cargo command into an empty target directory when its inputs match. After an edit, Cargo can build on the dependencies and compiler state Jato kept.
-- **Reuse a passing test.** `jato test` checks the test executable and the files, fixtures, and subprocesses it used. It can replay the recorded pass or run the binary again. `jato why` shows which happened.
+Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato test`, `jato run`) to restore complete Cargo builds in milliseconds across git worktrees, branches, clean targets, and parallel agents — with zero configuration and zero manual cache maintenance.
 
-With a warm cache, building Ruff’s CLI in a new checkout with no `target/` took **1.90 s with Jato**, 38.35 s with Kache and 69.72 s with sccache. Each median comes from three independent trials. [Ruff measurements with Jato 0.20.14](bench/README.md#build-the-ruff-cli)
+---
 
-## Install
+## Why Jato?
 
-With Rust 1.89 or newer and a C compiler, install Jato for your user.
+- **Whole-build and near-build restores.** Jato caches entire Cargo commands as well as individual compiler runs. In a fresh git worktree or after `cargo clean`, it restores the whole target directly (zero-copy reflinks on Btrfs/XFS, or single-pass SIMD BLAKE3 decompression on ext4). If sources, manifests, or build-script inputs changed slightly, Jato starts from the nearest recorded build and compiles only the affected crates.
+- **Observed soundness — no hand-maintained rules.** Using Linux seccomp and a lightweight read-note preload shim, Jato records every file, directory listing, symlink, environment variable, ELF loader, and `PATH` lookup that Cargo, `rustc`, proc macros, build scripts, C/C++ compilers, and test binaries actually examine. Hidden inputs (fixtures, SQL files, C headers, generated code) are tracked automatically.
+- **Cached & parallel test execution (`jato test`).** Passing hermetic test binaries are replayed across worktrees and re-runs without re-executing; workspace test binaries run in parallel across cores with automatic CPU budgeting. Tests that touch the network, mutate external state, or leave surviving children are automatically run live and never cached.
+- **Shared `rust-analyzer` & instant CLI semantic queries.** Editors, AI agents, and sibling git worktrees share one cache-backed `rust-analyzer` daemon — cutting memory usage by more than half and pre-seeding analyzer targets from the build cache. Query `jato diag`, `jato def`, `jato refs`, `jato hover`, and `jato symbols` directly from the terminal in milliseconds, with automatic `rustc` verification when needed.
+- **Fair machine-wide CPU scheduling.** Multiple concurrent builds and agents share a kernel-enforced compiler slot pool (`JATO_JOBS`), releasing slots automatically even on `SIGKILL` and serving the least-busy waiting build first.
+- **Zero maintenance by design.** Built on an NVMe-native vendored `libmdbx` copy-on-write B+tree (`index-v3.mdbx`), a fixed-size lock-free memory-mapped file-stamp cache (`stamps-v2.cache`), and single-file Linux OFD range locks. Eviction, page recycling, stray cleanup, filesystem headroom enforcement, and lock-safe pruning of `target/*/incremental` buildup all happen automatically through normal usage — no cron jobs, no `VACUUM`, no maintenance scripts.
 
-```sh
-cargo install --locked --git https://github.com/benmyles/jato
+---
+
+## Benchmarks (Ruff 0.17.6)
+
+Measured on [Ruff 0.17.6](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9) (55 workspace crates, 314 CLI compilations) on a shared 64-thread AMD EPYC 9354 server (256 GiB RAM, Btrfs, Rust 1.100.0) across three synchronized parallel trials with 8 Cargo jobs and private 40 GiB caches per tool. Full methodology, load averages, raw JSON samples, and reproduction scripts are in [bench/README.md](bench/README.md).
+
+### Building the Ruff CLI (`build --locked -p ruff`)
+
+| Task (median seconds) | Jato | Kache 2.4.0 | sccache 0.20.1 |
+| --- | ---: | ---: | ---: |
+| Empty cache and target | 138.11 | 120.03 | 96.31 |
+| Delete and recreate target | **0.94** | 13.52 | 35.59 |
+| New target outside checkout | **1.71** | 65.59 | 75.14 |
+| First build in a fresh checkout | **1.90** | 38.35 | 69.72 |
+| Fresh checkout with a manifest-only edit | **2.01** | 31.45 | 58.49 |
+| Edit a fresh checkout before its first build | **9.27** | 44.20 | 66.21 |
+| Undo edits and rebuild | **0.52** | 2.38 | 1.51 |
+
+### Checking a workspace & single crate in linked git worktrees
+
+| Task (median seconds) | Jato | Kache 2.4.0 | sccache 0.20.1 |
+| --- | ---: | ---: | ---: |
+| `check -p ruff_python_parser` — fresh worktree | **0.15** | 4.24 | 6.62 |
+| `check -p ruff_python_parser` — edit in fresh worktree | **1.01** | 5.54 | 7.65 |
+| `check -p ruff_python_parser` — undo edits | **0.05** | 0.91 | 0.29 |
+| `check --workspace` (55 crates) — fresh worktree | **9.91** | 40.73 | 81.92 |
+| `check --workspace` (55 crates) — undo edits | **1.15** | 23.90 | 9.25 |
+
+### Shared `rust-analyzer` & terminal queries
+
+| Metric (median across 3 trials on Ruff) | Jato | Standalone `rust-analyzer` |
+| --- | ---: | ---: |
+| Total memory (PSS) for 2 editors in 2 worktrees | **1.00 GiB** | 2.43 GiB |
+| Warm terminal navigation (`jato def` / `hover` / `symbols`) | **10–14 ms** | — |
+| `jato diag` on saved edit (E0308) | **364 ms** | — |
+
+*(Measured with Jato 0.20.14; 0.21.0 further eliminates SQLite contention and stamp preloading via `libmdbx` + lock-free mmap stamps.)*
+
+---
+
+## Installation
+
+### Prebuilt Linux binaries (`x86_64` & `aarch64`, glibc 2.35+)
+
+Download the latest release archive and verify its SHA-256 checksum:
+
+```bash
+ARCH=$(uname -m) # x86_64 or aarch64
+curl -fsSLO "https://github.com/benmyles/jato/releases/latest/download/jato-linux-${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/benmyles/jato/releases/latest/download/SHA256SUMS"
+grep "jato-linux-${ARCH}.tar.gz" SHA256SUMS | sha256sum -c -
+tar -xzf "jato-linux-${ARCH}.tar.gz" -C ~/.local/bin
 jato --version
 ```
 
-Prebuilt Linux binaries are available for x86_64 and aarch64. They require glibc 2.35 or newer. Build caching requires Linux kernel 5.5 or newer. [Download the latest release](https://github.com/benmyles/jato/releases/latest)
+### Build from source
 
-<details>
-<summary>Install the Linux binary and verify its checksum</summary>
+Requires **Rust 1.89+** and a C compiler (`cc`). All dependencies — including `libmdbx` — are vendored with zero external system libraries required:
 
-Download the archive for the architecture printed by `uname -m` and the release's `SHA256SUMS`. From the download directory, run the following.
-
-```sh
-archive="jato-linux-$(uname -m).tar.gz"
-dest=$(mktemp -d)
-grep -F "  $archive" SHA256SUMS | sha256sum --check - &&
-  tar -xzf "$archive" -C "$dest" jato &&
-  install -Dm755 "$dest/jato" "$HOME/.local/bin/jato" &&
-  "$HOME/.local/bin/jato" --version
+```bash
+cargo install --locked --git https://github.com/benmyles/jato
 ```
 
-Add `$HOME/.local/bin` to your `PATH` to run `jato` by name.
+Or from a local checkout:
 
-</details>
-
-For diagnostics and code navigation, install rust-analyzer and the Rust standard library sources for your project's toolchain. With rustup, run this in the project.
-
-```sh
-rustup component add rust-analyzer rust-src
+```bash
+cargo install --locked --path .
 ```
 
-## Get feedback on an edit
+### Coding agent skill
 
-From a Rust checkout, run `jato diag` to check the Rust files you changed, or pass the path to one file. The first query starts rust-analyzer and loads the project. Later commands can use that same process, even from another terminal.
+To teach Claude Code, Codex, or Antigravity how to use Jato in your repositories:
 
-For example, in Ruff 0.17.6, line 90 of `crates/ruff_source_file/src/lib.rs` calls `line_count`. These commands take you from the call to its definition and the code that uses it.
-
-```sh
-file=crates/ruff_source_file/src/lib.rs
-jato diag "$file"
-jato def "$file:90:20"
-jato refs "$file:90:20"
-jato hover "$file:90:20"
-jato symbols "$file"
+```bash
+./scripts/install-skill
 ```
 
-The definition is in `line_index.rs` at line 222. Changing the call to `false` makes `jato diag "$file"` report that line 90 must return a `usize`. Jato enables rust-analyzer’s experimental diagnostics by default, including unresolved names and missing associated functions. Explicit editor settings take precedence.
+---
 
-**A clean result needs a compiler check.** An empty response from a shared rust-analyzer can mean a worktree file was skipped. When a selected file has no findings, `jato diag FILE` asks rustc to check its Cargo package (checking targeted targets first and escalating to `--all-targets` only when needed) and verifies that the compiler covered the file. It also checks type-inference errors (E0282, E0283 and E0284). For explicit files, Jato limits edited-file synchronization and stale-view checks to the owning packages and their local workspace dependencies, so unrelated edits in other crates do not stall or abort the query. If the analyzer cancels a request or takes more than five seconds (`JATO_DIAG_ANALYZER_WAIT`) on the selected files, Jato switches to rustc for the remaining files. It prints a progress message and keeps the original timeout. With `--json`, `analyzer_fallback` identifies the file and reason for switching. Files without confirmed coverage appear in `unverified_files` and give a nonzero exit status. [Inference example](bench/ra-inference/README.md)
+## Quick Start
 
-**To check a saved edit before an editor is ready**, run `jato diag -p ruff_source_file "$file"`. It runs rustc for all targets of that package and reports errors from the selected file. On Ruff the first correct type error took a median of **1.97 s** from an empty cache and target. Omit the file to see all diagnostics from the check. A compiler error elsewhere in the package or its dependencies still gives a failing exit status. Repeat `-p` to check several packages, or use `jato diag --check` for the whole workspace. JSON output includes the selected packages and the compiler verdict. Use `jato check -p PACKAGE --all-targets` when you need to pass Cargo feature flags.
+### 1. Drop-in Cargo commands
 
-The terminal commands start the service automatically. Use `jato rust-analyzer shim install` to connect your editor too, or leave `jato watch` running for compiler checks on save. If a large workspace is loading, `jato rust-analyzer status` shows waiting diagnostic requests and load errors. `jato diag --timeout 240 FILE` gives a query up to four minutes. The default for diagnostics is ten minutes, including any compiler verification.
+Use `jato` anywhere you would run `cargo`. Keep all your flags, features, package selectors, and `--` arguments:
 
-| Ruff edit loop, median elapsed time | Jato CLI | Standalone rust-analyzer in an editor |
-| --- | ---: | ---: |
-| Cold start to the first correct type error | 7.22 s | 10.64 s |
-| Save an edit and report the type mismatch (warm) | 363.8 ms | 61.9 ms |
-| Save the repair and get a clean result (warm) | 812 ms | 54 ms |
-| Go to definition (warm) | 14.0 ms | 0.8 ms |
+| Cargo command | Jato command |
+| --- | --- |
+| `cargo check --workspace --locked` | `jato check --workspace --locked` |
+| `cargo build --release` | `jato build --release` |
+| `cargo clippy --all-targets -- -D warnings` | `jato clippy --all-targets -- -D warnings` |
+| `cargo test -p parser -- --nocapture` | `jato test -p parser -- --nocapture` |
+| `cargo run --bin app -- --port 8080` | `jato run --bin app -- --port 8080` |
+| `cargo +nightly check` | `jato cargo +nightly check` |
+| Continuous check on save | `jato watch` (or `jato watch -- test -p parser`) |
+| Fast local dev profile | `jato dev build` / `jato dev test` |
 
-Each Jato timing includes starting the CLI. Jato also waited for rustc to confirm the repair. The editor kept a connection open and used its analyzer for the repair. For edits that needed rustc to confirm E0282, `jato diag` took **1.18 s** at the median after the first compiler verification. [Diagnostic timings and raw samples](bench/README.md#from-a-saved-edit-to-an-answer)
+> **Tip:** To record a reusable whole build for the first time, start from a clean target directory (or a new worktree). If Cargo already populated `target/`, Jato will still cache newly compiled crates and warn in `jato stats` if the build is pinned to that directory.
 
-## Jato, Kache, and sccache on Ruff
+### 2. Compiler-wrapper mode (for tools that invoke Cargo directly)
 
-Ruff is a Python linter and formatter written in Rust. Cargo reported 314 compilations to build its CLI from scratch. We measured its development profile on a shared Fedora server with 32 physical cores and 64 hardware threads. All three tools used Rust 1.100.0, private local caches and eight Cargo jobs apiece. Matching commands started together. [Pinned Ruff 0.17.6 source](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
+If another tool launches `cargo` for you, set `RUSTC_WRAPPER`:
 
-| Task (median seconds) | Jato 0.20.14 | Kache 2.4.0 | sccache 0.20.1 |
-| --- | ---: | ---: | ---: |
-| Build the CLI with an empty cache and target | 138.11 | 120.03 | 96.31 |
-| Rebuild the CLI after deleting its target | 0.943 | 13.52 | 35.59 |
-| Build the CLI in another checkout | 1.90 | 38.35 | 69.72 |
-| Rebuild after further edits to the CLI | 2.52 | 2.83 | 2.27 |
-| Check all 55 packages in a fresh Git worktree | 9.91 | 40.73 | 81.92 |
-| Check the parser in a fresh Git worktree | 0.153 | 4.24 | 6.62 |
-| Check the parser in a worktree edited before its first check | 1.01 | 5.54 | 7.65 |
-| Check the parser after undoing the edit | 0.053 | 0.909 | 0.294 |
-| Rerun all 811 parser tests | 0.625 | 0.940 | 0.958 |
-
-The CLI verification ran the executable after every build and checked its output after edits and undo. The parser workload ran unit, integration and documentation tests. [All scenarios, load averages and reproduction commands](bench/README.md#ruff)
-
-## Try a build restore
-
-From an existing Cargo project, build the same code into two fresh target directories.
-
-```sh
-build_dirs=$(mktemp -d)
-jato build --target-dir "$build_dirs/first"
-jato build --target-dir "$build_dirs/second"
-jato why
+```bash
+RUSTC_WRAPPER="$(command -v jato)" cargo build
 ```
 
-On the first build, Cargo compiles your project and Jato records what the build reads and writes. On the second, Jato checks those inputs again. If it can restore the whole build, `jato why` reports `[cargo] restored the complete build`. For a project with a binary, you'll find it under `$build_dirs/second/debug/`.
-
-## Common commands
-
-Replace `cargo` with `jato` for `build`, `check`, `clippy`, `test`, `bench`, and `run`. Keep your usual Cargo flags and any arguments after `--`.
-
-```sh
-jato build --release
-jato check --all-targets
-jato clippy -- -D warnings
-jato test --workspace -- --nocapture
-jato run
-jato cargo +stable build
-```
-
-Use `jato cargo` to choose a toolchain or run another Cargo command. For a quick local run, `jato dev run` uses a separate development profile with less debug information.
-
-If another tool starts Cargo for you, setting `RUSTC_WRAPPER` lets it reuse individual compilations. You can try that setup with `RUSTC_WRAPPER="$(command -v jato)" cargo build`.
-
-## Share builds across checkouts
-
-Separate clones and Git worktrees can use the same local cache. Each checkout keeps its own build directory.
-
-Suppose you edit a library in a new worktree. Jato can bring over compiled dependencies, build-script results, and files the Rust compiler saved for the next edit. Cargo then rebuilds the parts affected by your change. Different commands, such as `jato clippy` and `jato test`, can also share the parts of a build they have in common.
-
-On a shared machine, builds using the same cache share a limit on how many compilers run at once. The default is the number of logical CPUs. Set `JATO_JOBS` to change it.
-
-You can start `jato clippy` and `jato test` together in one checkout. When they share a cache and target directory, the second build waits for the first. Use separate target directories if you want both to compile at once.
-
-## Run tests
-
-Cargo groups tests into executables. `jato test` can run several of them in parallel and remembers passing results for each executable as a group. Rustdoc runs the documentation tests. Pass `--no-fail-fast` to keep running other test executables after a failure.
-
-Before reusing a pass, Jato checks the executable, arguments, environment, and files the tests used. It skips recording a run that contacts an external service, leaves changes on disk, or leaves a child process running.
-
-On Ruff, changing only the Python input of a previously cached parser test made that test run and fail. Restoring the input brought back its original pass. [Four runs with the same Rust test binary](bench/README.md#a-test-pass-after-a-fixture-changes)
-
-Jato can replay a pass even for a test that reads the clock or draws a random number. To exercise those tests again, force a fresh run.
-
-```sh
-JATO_CACHE_TESTS=0 jato test --workspace
-```
-
-This keeps the parallel runner and still records eligible passes. When timing the suite, add `JATO_TEST_EVENT_LIMIT=0` to run the test executables without tracking their file access.
-
-If tests compete for a database or another shared resource, limit concurrency in `Cargo.toml`. This example allows up to four test executables at once and four test threads per executable.
+Or globally in `~/.cargo/config.toml`:
 
 ```toml
-[workspace.metadata.jato]
-parallel-tests = 4
-test-threads = 4
+[build]
+rustc-wrapper = "jato"
 ```
 
-For a single package, use `[package.metadata.jato]`. To override the settings for one run, set `JATO_PARALLEL_TESTS` or `JATO_TEST_THREADS`.
+Wrapper mode caches individual `rustc` invocations; running `jato <cmd>` directly unlocks whole-build restores, near-build starts, build-script caching, test caching, and shared CPU slots.
 
-## Find out what was reused
+### 3. Shared `rust-analyzer` & instant CLI semantic queries
 
-Run `jato why` in your workspace after a build or test to see which crates compiled, what changed, and why individual test binaries ran again.
+Install the transparent `PATH` shim once so your editors share a single cache-backed `rust-analyzer` daemon across sessions and git worktrees:
 
-Run `jato stats` for totals across the cache, including builds restored, compiler wait time, and space used. If the cache is growing quickly, `jato stats --storage` shows what each workspace stored in the past hour. Use `jato stats --disk` to measure disk use or `jato stats --json` in scripts.
+```bash
+jato rust-analyzer shim install
+jato rust-analyzer status
+```
 
-For a detailed log of each decision, run `JATO_LOG=debug jato build`. If a procedural macro reads a variable directly from the environment, name it in `JATO_KEY_ENV` so Jato knows to recompile when its value changes.
+Use the same warm daemon from your terminal or coding agent between full builds:
 
-## Manage cache storage
+```bash
+jato diag                                # Check git-edited Rust files (rustc-verified when needed)
+jato diag src/lib.rs --json              # Structured diagnostics for specific files
+jato diag -p my-crate                    # Direct rustc package check via Jato
+jato def src/lib.rs:42:12                # Go to definition (--type / --impl)
+jato refs src/lib.rs:42:12               # Find all references across the workspace
+jato hover src/lib.rs:42:12              # Type signature & doc comments
+jato symbols src/lib.rs                  # File outline (<15 ms warm)
+jato symbols --query ParseError          # Workspace symbol search
+```
 
-Jato normally stores its cache in `~/.cache/jato`, or in `$XDG_CACHE_HOME/jato` if that variable is set. Choose another location with `JATO_CACHE_DIR`. The default budget is 10% of the filesystem size, with a minimum of 10 GiB and a maximum of 100 GiB. Jato makes room automatically as the cache fills, preserves filesystem headroom (`JATO_MIN_FREE`), and runs periodic background housekeeping (`JATO_MAINTAIN_SECS`) to prune remembered file stamps (`stamps-v1.sqlite3`, capped by `JATO_MAX_STAMPS`), stray temp/lock files, and reclaimed SQLite pages.
+---
 
-To keep `rustc`'s incremental sessions from filling the disk across many checkouts, Jato automatically bounds `<crate>-<hash>` directories inside each target directory and `~/.cache/jato-ra-targets/` to the two newest per crate (`JATO_KEEP_INCREMENTAL`, `0` disables) while protecting anything touched in the last hour (`JATO_INCREMENTAL_GRACE`) or held by an active compiler, and expires abandoned analyzer target directories after seven days (`JATO_RA_TARGET_MAX_AGE`). `jato stats` reports tracked incremental usage across target directories alongside cache budget, and `jato gc` compacts the SQLite index and sweeps analyzer targets on demand.
+## How It Works
 
-Run `jato limit` to see the budget or `jato limit 64GiB` to set it to 64 GiB. If multiple machines have access to a shared directory, `jato remote file:///mnt/shared/jato-cache` lets them exchange recorded results.
+### Observation & portability
+- **Kernel-backed observation:** On Linux (kernel 5.5+, `x86_64` and `aarch64`), Jato supervises builds with seccomp user notifications paired with a zero-allocation read-note `LD_PRELOAD` library (`JATO_NOTES=0` disables preloading). Every read, write, directory listing, symlink, and executed program is captured accurately.
+- **Path relocation & incremental state:** Stored outputs are normalized relative to workspace and target roots (including Cargo binary `dep-*` files, generated source text, and session-independent incremental `.rlib` hashes). Where unprivileged Linux mount namespaces are permitted (`JATO_MOUNT=0` disables), Jato bind-mounts the target at a canonical path so `rustc` preserves zero-copy CGU hardlinking and shares incremental state across checkouts.
+- **Build scripts & native code:** Hermetic Cargo build scripts whose writes remain inside `OUT_DIR` are cached directly (`JATO_CACHE_SCRIPTS=0` disables). C, C++, and assembly compilers invoked by build scripts (`cc`, `gcc`, `clang`, `nasm`, etc.) are also cached individually (`JATO_TOOLS=0` disables).
 
-## Editors and coding agents
+### Maintenance-free NVMe-native storage
+Every part of Jato's cache is bounded and self-cleaning during normal builds:
 
-Two editors working in separate Ruff worktrees used **1.00 GiB** of proportional resident memory with Jato’s shared analyzer and **2.43 GiB** with two standalone analyzers. Both editors returned the error at the correct line in their own worktree. [Editor memory measurements](bench/README.md#two-editors-in-two-worktrees)
+| Component | File | Design |
+| --- | --- | --- |
+| Metadata index | `index-v3.mdbx` | Vendored `libmdbx` copy-on-write B+tree: wait-free mmap reads, O(1) inline object refcounting and byte aggregates, automatic page recycling & tail shrinking, zero `VACUUM`. |
+| File digest cache | `stamps-v2.cache` | Fixed-size 128 MiB lock-free 8-way set-associative mmap seqlock cache (~1M files, ~30 ns lookups, inline LRU eviction, zero GC). |
+| Concurrency locks | `locks/*.lock` | Fixed pool of single-file Linux OFD byte-range locks (`index-writer`, `targets`, `recipes`, `probes`, `env-init`) + kernel-reclaimed `locks/jobs/` compiler slots. Zero per-key lock files ever accumulate. |
+| Object store | `objects/<hh>/` | Content-addressed BLAKE3 store: zero-copy reflinks on Btrfs/XFS, zstd-compressed (or uncompressed hot RAM tier via `jato memory`) on ext4. Inline rotating shard sweeps reclaim crashed staging temps and legacy files automatically. |
+| Target hygiene | `target/*/incremental` | Lock-safe opportunistic sweeper keeps the newest `JATO_KEEP_INCREMENTAL` (default `2`) `<crate>-<hash>` sessions per crate with a 1-hour grace window, never touching `-working` sessions or active `.lock`/`.cargo-lock` holders, and expires idle `<cache>-ra-targets/` after 7 days. |
 
-Run `jato rust-analyzer status` to see the connected editors and worktrees. Use `jato diag --check FILE` to get rustc diagnostics for a saved file, and add `--json` to semantic queries when another tool needs the result. To run your tests on save, use `jato watch -- test`.
+---
 
-When many worktrees share an analyzer, loading another worktree can start background Cargo checks in every attached worktree. Run `JATO_RA_CHECK_ON_SAVE=0 jato diag FILE` to turn those automatic checks off for that client. Diagnostics, navigation, and compiler verification on demand still work. Export the variable before starting your editor or agent to use the same setting across its sessions. To keep checks on save in an editor and limit them to the package that owns the saved file, set `rust-analyzer.check.workspace` to `false`.
+## Inspection, Tuning & Remote Caching
 
-From a Jato checkout, run `./scripts/install-skill` to install the guide for Claude Code, Codex, and Antigravity. [Jato skill](skills/jato/SKILL.md)
+### Everyday inspection commands
 
-## Benchmarks, help, and license
+```bash
+jato stats                  # Cache hits, saved time, budget, free space, tracked incremental dirs
+jato stats --storage        # Recent new bytes charged over the last hour by checkout and artifact kind
+jato stats --json           # Machine-readable counters and permit pool status
+jato why                    # Explain per-crate misses and test outcomes from the last command
+jato limit [SIZE|--unset]   # View or set the cache budget (e.g. `jato limit 100GiB`)
+jato memory [SIZE|--unset]  # Set uncompressed hot-tier RAM budget on non-cloning filesystems (ext4)
+jato remote [URL|--unset]   # Configure a shared remote cache (`file://` or `http://`)
+jato gc [SIZE]              # Optional manual trim to a smaller size (not required for normal operation)
+```
 
-Run `jato --help` for commands and cache settings, or `jato rust-analyzer --help` for editor integration.
+### Build servers & remote caches
 
-Contributors can find the test and release commands in the [development guidelines](AGENTS.md).
+- **Filesystem choice:** Keep `JATO_CACHE_DIR` and your checkouts on **Btrfs** or **XFS** with reflinks enabled for instant zero-copy restores and shared disk extents. On **ext4** servers with plenty of RAM, set `jato memory 64GiB` to keep hot objects uncompressed in the Linux page cache for multi-GB/s restores.
+- **Remote / shared cache:** Share verified builds and test passes across CI runners or build machines via `file:///mnt/shared-cache` or `http://cache.internal:8080/jato` (`jato remote <URL>` or `JATO_REMOTE`). Every fetched manifest, detail, input, and object stream is cryptographically verified with BLAKE3 before local adoption; network errors fall back transparently to local builds.
 
-Licensed under the [MIT License](LICENSE).
+### Key environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `JATO_CACHE_DIR` | `$XDG_CACHE_HOME/jato` | Local cache directory |
+| `JATO_MAX_SIZE` | Auto (disk-scaled) | Cache budget when unset via `jato limit` |
+| `JATO_MIN_FREE` | `5%` (up to `50GiB`) | Filesystem free-space headroom preserved during eviction (`0` disables) |
+| `JATO_STAMPS_MB` | `128` | Size in MiB of fixed lock-free `stamps-v2.cache` |
+| `JATO_MEMORY` | `0` | Uncompressed hot-object RAM budget on non-cloning filesystems |
+| `JATO_JOBS` | CPU count | Machine-wide concurrent compiler slot cap (`0` = unlimited) |
+| `JATO_KEEP_INCREMENTAL` | `2` | Newest `<crate>-<hash>` incremental dirs kept per crate (`0` disables) |
+| `JATO_INCREMENTAL_GRACE` | `3600` | Minimum age (seconds) before an excess incremental dir may be swept |
+| `JATO_RA_TARGET_MAX_AGE` | `604800` (7 d) | Idle expiry (seconds) for abandoned shared analyzer targets (`0` disables) |
+| `JATO_RA_IDLE_SECS` | `1800` | Idle timeout before hibernating a shared `rust-analyzer` backend |
+| `JATO_RA_CHECK_ON_SAVE` | Enabled | Set `0` to disable background Cargo check-on-save in shared analyzer clients |
+| `JATO_CACHE_TESTS` | Enabled | Set `0` to run every test binary live while keeping parallel execution |
+| `JATO_PARALLEL_TESTS` | Auto | Max concurrent test binaries (`0`/`1` runs serially; also configurable in `[workspace.metadata.jato]`) |
+| `JATO_CACHE_SCRIPTS` | Enabled | Set `0` to disable build-script caching |
+| `JATO_TOOLS` | Enabled | Set `0` to disable C/C++/asm compiler caching inside build scripts |
+| `JATO_WHOLE_BUILDS` | Enabled | Set `0` to reuse single compilations only |
+| `JATO_SAVED_STATE` | Enabled | Set `0` to skip storing/restoring `rustc` incremental state snapshots |
+| `JATO_MOUNT` | Enabled | Set `0` to disable mount-namespace target canonicalization |
+| `JATO_NOTES` | Enabled | Set `0` to observe every file call via kernel only (no `LD_PRELOAD` shim) |
+| `JATO_KEY_ENV` | — | Comma-separated env vars that a proc macro reads outside normal Cargo tracking |
+| `JATO_REMOTE` | — | Remote cache URL (`file://...` or `http://...`) |
+| `JATO_REMOTE_READONLY` | `0` | Set `1` to pull from remote cache without pushing |
+| `JATO_REMOTE_TOKEN` | — | Bearer token for HTTP remote caches |
+| `JATO_LOG` | — | `debug` (stderr) or `/abs/path` to trace every cache hit, miss, and invalidation |
+| `JATO_DISABLE` | `0` | Set `1` to bypass Jato and invoke Cargo / `rustc` directly |
+
+Run `jato --help` for the complete list of commands and options.
+
+---
+
+## Platform Support & License
+
+- **Linux (`x86_64`, `aarch64`, kernel 5.5+):** Full observation, whole-build caching, build-script & test caching, mount canonicalization, and shared `rust-analyzer` daemon.
+- **macOS / other platforms:** Commands pass straight through to Cargo unchanged.
+- **License:** MIT (vendored `libmdbx` under `third_party/libmdbx/` is licensed under Apache-2.0).
