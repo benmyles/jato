@@ -53,7 +53,7 @@ mod view;
 #[path = "ra_cli.rs"]
 mod cli;
 
-pub use cli::{cli_def, cli_diag, cli_hover, cli_refs, cli_symbols};
+pub use cli::{cli_def, cli_hover, cli_refs, cli_symbols};
 
 pub const HELP: &str = "\
 Usage
@@ -78,6 +78,7 @@ etc.) pass straight through to the real rust-analyzer binary.
 Environment
   JATO_RA_MEMORY          Total RSS budget across backends (default: 25% RAM, 4–32 GiB; 0 disables)
   JATO_RA_MAX_BACKENDS    Max concurrent rust-analyzer processes (default: 8; 0 unlimited)
+  JATO_RA_MAX_WORKTREES   Max workspaces per shared backend before sharding (default: 6; 0 unlimited)
   JATO_RA_IDLE_SECS       Idle seconds before hibernating a worktree/backend (default: 1800; 0 disables)
   JATO_RA_SHARE_WORKTREES 1 (default) shares one backend across git worktrees of a repo; 0 isolates
   JATO_RA_LAZY            1 (default) defers spawning until first file open/query; 0 spawns on init
@@ -623,6 +624,9 @@ fn daemon_addr(cache: &Path) -> io::Result<SocketAddr> {
 enum Handshake {
     Status,
     Stop,
+    DirtyBuffers {
+        workspace: PathBuf,
+    },
     Lsp {
         cwd: PathBuf,
         pid: u32,
@@ -636,6 +640,8 @@ enum Handshake {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ClientEnvOverrides {
     share_worktrees: Option<bool>,
+    #[serde(default)]
+    max_worktrees: Option<usize>,
     lazy: Option<bool>,
     threads: Option<usize>,
     prime: Option<bool>,
@@ -666,6 +672,7 @@ impl ClientEnvOverrides {
         let parse_usize = |k: &str| env::var(k).ok().and_then(|v| v.trim().parse().ok());
         Self {
             share_worktrees: parse_bool("JATO_RA_SHARE_WORKTREES"),
+            max_worktrees: parse_usize("JATO_RA_MAX_WORKTREES"),
             lazy: parse_bool("JATO_RA_LAZY"),
             threads: parse_usize("JATO_RA_THREADS"),
             prime: parse_bool("JATO_RA_PRIME"),
@@ -899,6 +906,29 @@ fn connect_or_start_daemon_until(cache: &Path, deadline: Instant) -> Result<Unix
         "timed out waiting for jato rust-analyzer daemon (see {})",
         dir.join("daemon.log").display()
     )
+}
+
+/// Query any running `jato rust-analyzer` daemon for unsaved dirty editor
+/// buffers inside `workspace`. Never starts the daemon if one is not already
+/// running (~0.1 ms no-op when no editor is connected).
+pub(crate) fn dirty_editor_buffers(cache: &Path, workspace: &Path) -> BTreeMap<PathBuf, String> {
+    let Some(mut stream) = connect_existing(cache) else {
+        return BTreeMap::new();
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let Ok(req) = serde_json::to_vec(&Handshake::DirtyBuffers {
+        workspace: workspace.to_path_buf(),
+    }) else {
+        return BTreeMap::new();
+    };
+    if wire::send(&mut stream, &req).is_err() {
+        return BTreeMap::new();
+    }
+    let Ok(reply) = wire::receive(&mut stream) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice(&reply).unwrap_or_default()
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
@@ -1277,7 +1307,7 @@ fn uri_in_root(uri: &str, root_uri: &str) -> bool {
 
 /// Find the git common directory shared by a repo and all its git worktrees.
 /// Returns `None` if `dir` is not inside a git repository.
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     for anc in dir.ancestors() {
         let dot_git = anc.join(".git");
         let Ok(meta) = fs::symlink_metadata(&dot_git) else {
@@ -1663,6 +1693,7 @@ struct DaemonConfig {
     target_root: PathBuf,
     memory_budget: u64,
     max_backends: usize,
+    max_worktrees: usize,
     idle_timeout: Duration,
     share_worktrees: bool,
     lazy: bool,
@@ -1764,7 +1795,7 @@ fn sibling_check_target_dir(target_dir: &Path) -> PathBuf {
     target_dir.with_file_name(name)
 }
 
-fn own_jato_exe() -> Option<PathBuf> {
+pub(crate) fn own_jato_exe() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
     let raw = exe.to_string_lossy();
     if let Some(stripped) = raw.strip_suffix(" (deleted)") {
@@ -1781,8 +1812,10 @@ fn own_jato_exe() -> Option<PathBuf> {
 impl DaemonConfig {
     fn from_env(cache_dir: PathBuf) -> Self {
         let cpus = thread::available_parallelism().map_or(8, |n| n.get());
-        let default_threads = (cpus / 8).clamp(4, 8);
-        let default_mem = (system_memory_bytes() / 4).clamp(4 << 30, 32 << 30);
+        let default_threads = (cpus / 4).clamp(4, 16);
+        let ram = system_memory_bytes();
+        let default_mem = (ram * 3 / 8).clamp(4 << 30, 96 << 30);
+        let default_max_backends = ((ram >> 30) / 8).clamp(4, 32) as usize;
 
         let memory_budget = match env::var("JATO_RA_MEMORY") {
             Ok(v) if v.trim() == "0" => 0,
@@ -1792,7 +1825,11 @@ impl DaemonConfig {
         let max_backends = env::var("JATO_RA_MAX_BACKENDS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(8);
+            .unwrap_or(default_max_backends);
+        let max_worktrees = env::var("JATO_RA_MAX_WORKTREES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(6);
         let idle_secs = env::var("JATO_RA_IDLE_SECS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -1813,6 +1850,7 @@ impl DaemonConfig {
             target_root,
             memory_budget,
             max_backends,
+            max_worktrees,
             idle_timeout: Duration::from_secs(idle_secs),
             share_worktrees: parse_bool("JATO_RA_SHARE_WORKTREES", true),
             lazy: parse_bool("JATO_RA_LAZY", true),
@@ -1854,6 +1892,7 @@ impl DaemonConfig {
         rustc_bin: &Path,
         workspace_root: &Path,
         ov: &ClientEnvOverrides,
+        shard: u32,
     ) -> Option<PathBuf> {
         let setting = ov
             .target_dir
@@ -1866,15 +1905,31 @@ impl DaemonConfig {
                 h.update(group.as_os_str().as_bytes());
                 h.update(&[0]);
                 h.update(rustc_bin.as_os_str().as_bytes());
-                Some(self.target_root.join(&h.finalize().to_hex()[..16]))
+                let hex = h.finalize().to_hex();
+                let name = if shard == 0 {
+                    hex[..16].to_owned()
+                } else {
+                    format!("{}-s{shard}", &hex[..16])
+                };
+                Some(self.target_root.join(name))
             }
             Some(custom) => {
                 let p = PathBuf::from(custom);
-                Some(if p.is_absolute() {
+                let resolved = if p.is_absolute() {
                     p
                 } else {
                     workspace_root.join(p)
-                })
+                };
+                if shard == 0 {
+                    Some(resolved)
+                } else {
+                    let mut name = resolved
+                        .file_name()
+                        .unwrap_or_else(|| OsStr::new("target"))
+                        .to_os_string();
+                    name.push(format!("-s{shard}"));
+                    Some(resolved.with_file_name(name))
+                }
             }
         }
     }
@@ -1886,6 +1941,7 @@ impl DaemonConfig {
         workspace_root: &Path,
         client_opts: &Value,
         ov: &ClientEnvOverrides,
+        shard: u32,
     ) -> (Value, EffectiveRaConfig) {
         self.merged_ra_settings_with_exe(
             group,
@@ -1894,9 +1950,11 @@ impl DaemonConfig {
             client_opts,
             ov,
             own_jato_exe().as_deref(),
+            shard,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merged_ra_settings_with_exe(
         &self,
         group: &Path,
@@ -1905,13 +1963,14 @@ impl DaemonConfig {
         client_opts: &Value,
         ov: &ClientEnvOverrides,
         jato_exe: Option<&Path>,
+        shard: u32,
     ) -> (Value, EffectiveRaConfig) {
         let threads = ov.threads.unwrap_or(self.threads);
         let prime = ov.prime.unwrap_or(self.prime);
         let proc_macros = ov.proc_macros.unwrap_or(self.proc_macros);
         let lru = ov.lru.unwrap_or(self.lru_capacity);
         let check_on_save = ov.check_on_save.or(self.check_on_save);
-        let target_dir = self.backend_target_dir(group, rustc_bin, workspace_root, ov);
+        let target_dir = self.backend_target_dir(group, rustc_bin, workspace_root, ov, shard);
         let cache_wanted = ov.cache.unwrap_or(self.cache) && jato_exe.is_some();
 
         let mut base = json!({
@@ -2111,6 +2170,7 @@ struct BackendKey {
     ra_bin: PathBuf,
     rustc_bin: PathBuf,
     settings_hash: [u8; 32],
+    shard: u32,
 }
 
 fn settings_fingerprint(ra_settings: &Value, effective: &EffectiveRaConfig) -> [u8; 32] {
@@ -2584,6 +2644,7 @@ enum DaemonEvent {
     },
     StatusRequest(UnixStream),
     StopRequest(UnixStream),
+    DirtyBuffersRequest(PathBuf, UnixStream),
     ClientMessage(ClientId, Value),
     ClientDisconnected(ClientId),
     CapsProbed {
@@ -2705,6 +2766,9 @@ impl Daemon {
                 stream,
             } => self.on_new_client(pid, cwd, overrides, cli, stream),
             DaemonEvent::StatusRequest(stream) => self.on_status(stream),
+            DaemonEvent::DirtyBuffersRequest(workspace, stream) => {
+                self.on_dirty_buffers(&workspace, stream)
+            }
             DaemonEvent::StopRequest(stream) => {
                 self.stop_reply = Some(stream);
                 self.shutdown = true;
@@ -2832,6 +2896,35 @@ impl Daemon {
                 waiting_init_req: None,
             },
         );
+    }
+
+    fn on_dirty_buffers(&self, workspace: &Path, mut stream: UnixStream) {
+        let canon_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut out: BTreeMap<PathBuf, String> = BTreeMap::new();
+        for client in self.clients.values().filter(|c| !c.is_cli) {
+            for (uri, doc) in &client.open_docs {
+                if !doc.dirty {
+                    continue;
+                }
+                let Some(path) = uri_to_path(uri) else {
+                    continue;
+                };
+                let canon = fs::canonicalize(&path).unwrap_or(path);
+                if !canon.starts_with(&canon_ws) {
+                    continue;
+                }
+                // Re-check disk stamp so buffers already saved to disk are
+                // never misreported as dirty.
+                if view::matching_stamp(uri, &doc.text).is_some() {
+                    continue;
+                }
+                out.insert(canon, (*doc.text).clone());
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec(&out) {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = wire::send(&mut stream, &bytes);
+        }
     }
 
     fn on_status(&mut self, mut stream: UnixStream) {
@@ -3114,6 +3207,7 @@ impl Daemon {
             &workspace_root,
             &init_options,
             &overrides,
+            0,
         );
         let settings_hash = settings_fingerprint(&eff_settings, &eff_cfg);
         let key = BackendKey {
@@ -3121,6 +3215,7 @@ impl Daemon {
             ra_bin: ra_bin.clone(),
             rustc_bin,
             settings_hash,
+            shard: 0,
         };
         let supports_progress = params
             .pointer("/capabilities/window/workDoneProgress")
@@ -3144,8 +3239,10 @@ impl Daemon {
             }
         }
 
+        let is_cli = self.clients.get(&cid).is_some_and(|c| c.is_cli);
+        let max_worktrees = overrides.max_worktrees.unwrap_or(self.cfg.max_worktrees);
         if let Some(c) = self.clients.get_mut(&cid) {
-            c.workspace_root = Some(workspace_root);
+            c.workspace_root = Some(workspace_root.clone());
             c.workspace_uri = Some(workspace_uri);
             c.extra_folders = extra_folders;
             c.backend_key = Some(key.clone());
@@ -3153,8 +3250,9 @@ impl Daemon {
             c.supports_progress = supports_progress;
         }
 
-        // Fast path 1: an active backend for this key already has InitializeResult!
-        if let Some(&bid) = self.backend_by_key.get(&key)
+        // Fast path 1: an active compatible backend already has InitializeResult!
+        if let Some(bid) =
+            self.find_compatible_backend(&key, &workspace_root, is_cli, max_worktrees)
             && let Some(res) = self.backends.get(&bid).and_then(|b| b.init_result.clone())
         {
             self.caps_cache.insert(ra_bin, res.clone());
@@ -3345,20 +3443,32 @@ impl Daemon {
             return Some((bid, false));
         }
 
-        // Reuse existing backend for this repo group, or spawn a new one.
-        let (bid, spawned) = if let Some(&bid) = self.backend_by_key.get(&key) {
+        // Reuse a compatible backend for this repo group, or shard/spawn a new one.
+        let is_cli = self.clients.get(&cid).is_some_and(|c| c.is_cli);
+        let max_worktrees = overrides.max_worktrees.unwrap_or(self.cfg.max_worktrees);
+        let (bid, spawned) = if let Some(bid) =
+            self.find_compatible_backend(&key, &ws_root, is_cli, max_worktrees)
+        {
             self.backends_reused += 1;
             (bid, false)
         } else {
             self.enforce_capacity_before_spawn();
-            let bid = self.spawn_backend(key.clone(), &ws_root, &ws_uri, &init_opts, &overrides)?;
+            let shard = self.next_free_shard(&key);
+            let spawn_key = BackendKey { shard, ..key };
+            let bid =
+                self.spawn_backend(spawn_key.clone(), &ws_root, &ws_uri, &init_opts, &overrides)?;
+            if let Some(c) = self.clients.get_mut(&cid) {
+                c.backend_key = Some(spawn_key);
+            }
             (bid, true)
         };
 
-        let is_cli = self.clients.get(&cid).is_some_and(|c| c.is_cli);
         if let Some(c) = self.clients.get_mut(&cid) {
             c.backend_id = Some(bid);
             c.active = true;
+            if let Some(b) = self.backends.get(&bid) {
+                c.backend_key = Some(b.key.clone());
+            }
         }
         if is_cli && let Some(b) = self.backends.get_mut(&bid) {
             b.cli_warmed = true;
@@ -3453,6 +3563,73 @@ impl Daemon {
         }));
     }
 
+    /// Find an existing live backend compatible with `(base_key, ws_root)`.
+    ///
+    /// - CLI navigation clients (`is_cli == true`) attach to ANY compatible
+    ///   `(group, ra_bin, rustc_bin)` backend regardless of `checkOnSave` /
+    ///   `settings_hash` so CLI queries never spawn a duplicate multi-GiB
+    ///   backend alongside an editor.
+    /// - Any backend that already has `ws_root` loaded is always preferred
+    ///   (even if at `max_worktrees`), avoiding redundant workspace loads.
+    /// - Otherwise, pick the least-loaded compatible shard below `max_worktrees`
+    ///   (`0` = unlimited). Returns `None` when all shards are full so the
+    ///   caller spawns a fresh shard (`<hash>-s<N>`).
+    fn find_compatible_backend(
+        &self,
+        base_key: &BackendKey,
+        ws_root: &Path,
+        is_cli: bool,
+        max_worktrees: usize,
+    ) -> Option<BackendId> {
+        let matches = |b: &BackendState| -> bool {
+            b.key.group == base_key.group
+                && b.key.ra_bin == base_key.ra_bin
+                && b.key.rustc_bin == base_key.rustc_bin
+                && (is_cli || b.key.settings_hash == base_key.settings_hash)
+        };
+        // Priority 1: already has `ws_root` loaded (prefer exact settings match).
+        if let Some((&bid, _)) = self
+            .backends
+            .iter()
+            .filter(|(_, b)| matches(b) && b.loaded_folders.contains_key(ws_root))
+            .min_by_key(|(bid, b)| {
+                (
+                    u8::from(b.key.settings_hash != base_key.settings_hash),
+                    b.key.shard,
+                    **bid,
+                )
+            })
+        {
+            return Some(bid);
+        }
+        // Priority 2: compatible backend with room under `max_worktrees`.
+        self.backends
+            .iter()
+            .filter(|(_, b)| {
+                matches(b) && (max_worktrees == 0 || b.loaded_folders.len() < max_worktrees)
+            })
+            .min_by_key(|(bid, b)| {
+                (
+                    u8::from(b.key.settings_hash != base_key.settings_hash),
+                    b.loaded_folders.len(),
+                    b.key.shard,
+                    **bid,
+                )
+            })
+            .map(|(&bid, _)| bid)
+    }
+
+    fn next_free_shard(&self, base_key: &BackendKey) -> u32 {
+        let mut shard = 0u32;
+        while self.backend_by_key.contains_key(&BackendKey {
+            shard,
+            ..base_key.clone()
+        }) {
+            shard = shard.saturating_add(1);
+        }
+        shard
+    }
+
     fn spawn_backend(
         &mut self,
         key: BackendKey,
@@ -3470,6 +3647,7 @@ impl Daemon {
             initial_ws,
             client_opts,
             overrides,
+            key.shard,
         );
         let target_dir = effective.target_dir.clone();
 
@@ -3514,6 +3692,8 @@ impl Daemon {
         let cache_dir = self.cfg.cache_dir.clone();
         let ws_for_seed = initial_ws.to_path_buf();
         let target_for_seed = target_dir.clone();
+        let target_root_for_origin = self.cfg.target_root.clone();
+        let origin_for_target = key.group.clone();
         let check_target_to_create = effective.check_target_dir.clone();
         let seed_enabled = effective.seed;
         let rustup_tc = overrides.rustup_toolchain.clone();
@@ -3561,9 +3741,15 @@ impl Daemon {
                     }
                 }
                 let _ = fs::create_dir_all(tdir);
+                if tdir.starts_with(&target_root_for_origin) {
+                    crate::sweep::write_ra_origin(tdir, &origin_for_target);
+                }
             }
             if let Some(ref check_dir) = check_target_to_create {
                 let _ = fs::create_dir_all(check_dir);
+                if check_dir.starts_with(&target_root_for_origin) {
+                    crate::sweep::write_ra_origin(check_dir, &origin_for_target);
+                }
             }
             if setup_cancelled.load(Ordering::Acquire) {
                 exit_guard.armed = false;
@@ -4948,9 +5134,19 @@ impl Daemon {
     }
 
     fn pick_eviction_victim(&self) -> Option<BackendId> {
-        // Never evict a backend that is still seeding/initializing or has
-        // in-flight, retrying, or queued requests; prefer 0 active clients,
-        // then oldest last_activity.
+        // Fair-share eviction across repo groups when `max_backends` or
+        // `memory_budget` is maxed out:
+        // 1. Never evict a backend that is still seeding/initializing or has
+        //    in-flight, retrying, or queued requests.
+        // 2. Always prefer backends with zero active clients.
+        // 3. Among backends with the same active state, prefer reclaiming a
+        //    surplus shard from a repo group holding multiple backends before
+        //    evicting another repository's sole backend, breaking ties by
+        //    oldest `last_activity`.
+        let mut group_counts: HashMap<&Path, usize> = HashMap::new();
+        for b in self.backends.values() {
+            *group_counts.entry(b.key.group.as_path()).or_default() += 1;
+        }
         self.backends
             .values()
             .filter(|b| b.pid != 0 && !b.has_pending_work())
@@ -4960,7 +5156,12 @@ impl Daemon {
                     .values()
                     .filter(|c| c.active && c.backend_id == Some(b.id))
                     .count();
-                (active > 0, b.last_activity)
+                let surplus = group_counts
+                    .get(b.key.group.as_path())
+                    .copied()
+                    .unwrap_or(1)
+                    > 1;
+                (active > 0, !surplus, b.last_activity)
             })
             .map(|b| b.id)
     }
@@ -5057,7 +5258,8 @@ impl Daemon {
                     .iter()
                     .filter(|(p, f)| {
                         !active_ws.contains(p.as_path())
-                            && now.saturating_duration_since(f.last_active) >= folder_grace
+                            && (!p.exists()
+                                || now.saturating_duration_since(f.last_active) >= folder_grace)
                     })
                     .map(|(p, f)| (p.clone(), f.uri.clone()))
                     .collect();
@@ -5204,6 +5406,9 @@ fn run_daemon() -> Result<i32> {
                 let event = match hs {
                     Handshake::Status => DaemonEvent::StatusRequest(stream),
                     Handshake::Stop => DaemonEvent::StopRequest(stream),
+                    Handshake::DirtyBuffers { workspace } => {
+                        DaemonEvent::DirtyBuffersRequest(workspace, stream)
+                    }
                     Handshake::Lsp {
                         cwd,
                         overrides,
@@ -5425,6 +5630,7 @@ mod tests {
             target_root: PathBuf::from("/tmp/jato-cache-ra-targets"),
             memory_budget: 4 << 30,
             max_backends: 8,
+            max_worktrees: 6,
             idle_timeout: Duration::from_secs(600),
             share_worktrees: true,
             lazy: true,
@@ -5452,6 +5658,7 @@ mod tests {
             &json!({}),
             &ClientEnvOverrides::default(),
             Some(exe),
+            0,
         );
         assert!(eff.cache_backed);
         assert!(eff.seed);
@@ -5492,6 +5699,7 @@ mod tests {
             &json!({ "check": { "command": "clippy" } }),
             &ClientEnvOverrides::default(),
             Some(exe),
+            0,
         );
         assert!(eff.cache_backed);
         assert!(!eff.check_via_jato);
@@ -5505,6 +5713,7 @@ mod tests {
             &json!({ "cargo": { "features": "all" } }),
             &ClientEnvOverrides::default(),
             Some(exe),
+            0,
         );
         assert!(eff.cache_backed);
         assert!(!eff.seed);
@@ -5523,6 +5732,7 @@ mod tests {
                 &opt,
                 &ClientEnvOverrides::default(),
                 Some(exe),
+                0,
             );
             assert!(!eff.check_via_jato);
             assert!(settings.pointer("/check/overrideCommand").is_none());
@@ -5534,8 +5744,15 @@ mod tests {
             cache: Some(false),
             ..ClientEnvOverrides::default()
         };
-        let (settings, eff) =
-            cfg.merged_ra_settings_with_exe(group, rustc_bin, ws, &json!({}), &ov_off, Some(exe));
+        let (settings, eff) = cfg.merged_ra_settings_with_exe(
+            group,
+            rustc_bin,
+            ws,
+            &json!({}),
+            &ov_off,
+            Some(exe),
+            0,
+        );
         assert!(!eff.cache_backed);
         assert!(!eff.seed);
         assert!(!eff.check_via_jato);
@@ -5549,6 +5766,7 @@ mod tests {
             &json!({ "cargo": { "extraEnv": { "RUSTC_WRAPPER": "sccache" } } }),
             &ClientEnvOverrides::default(),
             Some(exe),
+            0,
         );
         assert!(!eff.cache_backed);
         assert!(!eff.seed);
@@ -5563,6 +5781,7 @@ mod tests {
             &json!({ "cargo": { "targetDir": "target/ra-custom" } }),
             &ClientEnvOverrides::default(),
             Some(exe),
+            0,
         );
         assert_eq!(
             eff.target_dir.as_deref(),
@@ -5580,6 +5799,7 @@ mod tests {
             &json!({ "cargo": { "targetDir": true } }),
             &ClientEnvOverrides::default(),
             Some(exe),
+            0,
         );
         assert!(eff.target_dir.is_none());
         assert!(!eff.seed);
@@ -5598,12 +5818,206 @@ mod tests {
             &json!({ "cargo": { "extraEnv": null } }),
             &ov_force,
             Some(exe),
+            0,
         );
         assert!(eff.cache_backed);
         assert_eq!(
             settings.pointer("/cargo/extraEnv/RUSTC_WRAPPER"),
             Some(&json!("/home/ben/.cargo/bin/jato"))
         );
+
+        // 7. Shards > 0 get isolated `<hash>-s<N>` and `<hash>-s<N>-check` target dirs.
+        let (_, eff0) = cfg.merged_ra_settings_with_exe(
+            group,
+            rustc_bin,
+            ws,
+            &json!({}),
+            &ClientEnvOverrides::default(),
+            Some(exe),
+            0,
+        );
+        let (_, eff1) = cfg.merged_ra_settings_with_exe(
+            group,
+            rustc_bin,
+            ws,
+            &json!({}),
+            &ClientEnvOverrides::default(),
+            Some(exe),
+            1,
+        );
+        let t0 = eff0.target_dir.unwrap();
+        let t1 = eff1.target_dir.unwrap();
+        let c1 = eff1.check_target_dir.unwrap();
+        assert_eq!(t1.to_string_lossy(), format!("{}-s1", t0.to_string_lossy()));
+        assert_eq!(
+            c1.to_string_lossy(),
+            format!("{}-s1-check", t0.to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn backend_sharding_caps_worktrees_and_cli_unifies_check_on_save() {
+        let cfg = DaemonConfig {
+            cache_dir: PathBuf::from("/tmp/jato-cache-shard-test"),
+            target_root: PathBuf::from("/tmp/jato-cache-shard-test-ra-targets"),
+            memory_budget: 4 << 30,
+            max_backends: 8,
+            max_worktrees: 2,
+            idle_timeout: Duration::from_secs(600),
+            share_worktrees: true,
+            lazy: true,
+            threads: 4,
+            prime: false,
+            proc_macros: 1,
+            lru_capacity: 128,
+            shared_target_dir: None,
+            check_on_save: None,
+            cache: true,
+            seed: true,
+            check_via_jato: true,
+        };
+        let (tx, _rx) = mpsc::channel();
+        let mut daemon = Daemon::new(cfg, tx);
+        let key_editor = BackendKey {
+            group: PathBuf::from("/repo/.git"),
+            ra_bin: PathBuf::from("/usr/bin/rust-analyzer"),
+            rustc_bin: PathBuf::from("/usr/bin/rustc"),
+            settings_hash: [1u8; 32],
+            shard: 0,
+        };
+        let key_cli = BackendKey {
+            settings_hash: [2u8; 32],
+            ..key_editor.clone()
+        };
+        let make_backend =
+            |id: BackendId, key: BackendKey, folders: &[&str], last_activity: Instant| {
+                let (out_tx, _out_rx) = mpsc::channel();
+                let mut loaded_folders = HashMap::new();
+                for f in folders {
+                    loaded_folders.insert(
+                        PathBuf::from(f),
+                        FolderState {
+                            uri: format!("file://{f}"),
+                            added_at: last_activity,
+                            sent: true,
+                            saw_busy: false,
+                            ready: true,
+                            last_active: last_activity,
+                        },
+                    );
+                }
+                BackendState {
+                    id,
+                    key,
+                    child: None,
+                    pid: 40 + id as u32,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    setup_handle: None,
+                    tx: out_tx,
+                    target_dir: None,
+                    ra_settings: json!({}),
+                    cache_backed: true,
+                    check_via_jato: true,
+                    seeded_files: 0,
+                    cli_warmed: false,
+                    init_result: None,
+                    ready: true,
+                    quiescent: true,
+                    analysis_generation: 1,
+                    analysis_error: None,
+                    generation: 1,
+                    loaded_folders,
+                    pending_added_folders: Vec::new(),
+                    folder_flush_scheduled: false,
+                    open_docs: HashMap::new(),
+                    next_req_id: 2,
+                    next_retry_token: 1,
+                    in_flight: HashMap::new(),
+                    retrying: HashMap::new(),
+                    syntax_cache: HashMap::new(),
+                    syntax_cache_order: VecDeque::new(),
+                    pending_raw: VecDeque::new(),
+                    pending_init: VecDeque::new(),
+                    pending_folder_ready: VecDeque::new(),
+                    last_activity,
+                    rss_bytes: 0,
+                }
+            };
+        let now = Instant::now();
+        daemon
+            .backends
+            .insert(1, make_backend(1, key_editor.clone(), &["/repo/wt1"], now));
+        daemon.backend_by_key.insert(key_editor.clone(), 1);
+
+        // CLI with different settings_hash (e.g. checkOnSave=false) MUST attach
+        // to the existing editor backend instead of spawning a duplicate.
+        assert_eq!(
+            daemon.find_compatible_backend(&key_cli, Path::new("/repo/wt1"), true, 2),
+            Some(1)
+        );
+        assert_eq!(
+            daemon.find_compatible_backend(&key_cli, Path::new("/repo/wt2"), true, 2),
+            Some(1)
+        );
+
+        // Add a second worktree to shard 0 -> now at max_worktrees=2.
+        daemon.backends.get_mut(&1).unwrap().loaded_folders.insert(
+            PathBuf::from("/repo/wt2"),
+            FolderState {
+                uri: "file:///repo/wt2".into(),
+                added_at: now,
+                sent: true,
+                saw_busy: false,
+                ready: true,
+                last_active: now,
+            },
+        );
+        // Existing worktrees still route to shard 0.
+        assert_eq!(
+            daemon.find_compatible_backend(&key_editor, Path::new("/repo/wt2"), false, 2),
+            Some(1)
+        );
+        // A 3rd distinct worktree returns None -> triggers spawning shard 1.
+        assert_eq!(
+            daemon.find_compatible_backend(&key_editor, Path::new("/repo/wt3"), false, 2),
+            None
+        );
+        assert_eq!(daemon.next_free_shard(&key_editor), 1);
+
+        // Fair-share eviction: when repo A holds 2 shards and repo B holds 1
+        // older sole shard, eviction reclaims repo A's surplus shard first so
+        // repo A cannot starve repo B out of the daemon.
+        let key_editor_s1 = BackendKey {
+            shard: 1,
+            ..key_editor.clone()
+        };
+        let key_other_repo = BackendKey {
+            group: PathBuf::from("/other-repo/.git"),
+            shard: 0,
+            ..key_editor.clone()
+        };
+        daemon.backends.insert(
+            2,
+            make_backend(
+                2,
+                key_editor_s1.clone(),
+                &["/repo/wt3"],
+                now + Duration::from_secs(10),
+            ),
+        );
+        daemon.backend_by_key.insert(key_editor_s1, 2);
+        daemon.backends.insert(
+            3,
+            make_backend(
+                3,
+                key_other_repo.clone(),
+                &["/other-repo"],
+                now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
+            ),
+        );
+        daemon.backend_by_key.insert(key_other_repo, 3);
+        // Repo A's older surplus shard (bid 1) is evicted before repo B's sole shard (bid 3).
+        assert_eq!(daemon.pick_eviction_victim(), Some(1));
     }
 
     struct Rng(u64);

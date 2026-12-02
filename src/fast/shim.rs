@@ -21,7 +21,7 @@
 
 use core::arch::asm;
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 include!("abi.rs");
 
@@ -34,6 +34,7 @@ unsafe extern "C" {
 const ENOSYS: isize = 38;
 const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
 const AT_EACCESS: c_int = 0x200;
+const AT_REMOVEDIR: c_int = 0x200;
 
 // The parts of the compiler's own library that are linked in name this
 // for unwinding, which nothing here does. Defined out of sight, so that it
@@ -76,9 +77,13 @@ mod nr {
     pub const GETCWD: usize = 79;
     pub const EXIT_GROUP: usize = 231;
     pub const OPENAT: usize = 257;
+    pub const MKDIRAT: usize = 258;
     pub const NEWFSTATAT: usize = 262;
+    pub const UNLINKAT: usize = 263;
+    pub const RENAMEAT: usize = 264;
     pub const READLINKAT: usize = 267;
     pub const FACCESSAT: usize = 269;
+    pub const RENAMEAT2: usize = 316;
     pub const STATX: usize = 332;
     pub const FACCESSAT2: usize = 439;
 }
@@ -86,6 +91,9 @@ mod nr {
 #[cfg(target_arch = "aarch64")]
 mod nr {
     pub const GETCWD: usize = 17;
+    pub const MKDIRAT: usize = 34;
+    pub const UNLINKAT: usize = 35;
+    pub const RENAMEAT: usize = 38;
     pub const FACCESSAT: usize = 48;
     pub const OPENAT: usize = 56;
     pub const CLOSE: usize = 57;
@@ -97,6 +105,7 @@ mod nr {
     pub const SENDTO: usize = 206;
     pub const MMAP: usize = 222;
     pub const MPROTECT: usize = 226;
+    pub const RENAMEAT2: usize = 276;
     pub const STATX: usize = 291;
     pub const FACCESSAT2: usize = 439;
 }
@@ -116,6 +125,13 @@ const MSG_NOSIGNAL: usize = 0x4000;
 /// The socket to Jato, or -1 while there is none, and the socket's inode.
 static SOCKET_FD: AtomicI32 = AtomicI32::new(-1);
 static SOCKET_INODE: AtomicU64 = AtomicU64::new(0);
+
+/// Ignored `rustc` incremental state directory (`JATO_STATE_DIR`, without
+/// trailing slash). Written once at `.init_array` before `STATE_DIR_LEN` is
+/// published with `Ordering::Release`.
+const MAX_STATE_DIR: usize = 4096;
+static mut STATE_DIR_BUF: [u8; MAX_STATE_DIR] = [0u8; MAX_STATE_DIR];
+static STATE_DIR_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// A system call made here, where the filter reports it if it is one of
 /// those it reports.
@@ -185,6 +201,85 @@ unsafe fn quiet(number: usize, a: [usize; 6]) -> isize {
         );
     }
     result
+}
+
+/// A call verified to stay strictly inside `<JATO_STATE_DIR>/<crate>/...`,
+/// made from `STATE_STUB` so the filter lets it through without trapping.
+#[cfg(target_arch = "x86_64")]
+unsafe fn quiet_state(number: usize, a: [usize; 6]) -> isize {
+    let result: isize;
+    unsafe {
+        asm!(
+            "call {stub}",
+            stub = in(reg) STATE_STUB,
+            inlateout("rax") number as isize => result,
+            in("rdi") a[0], in("rsi") a[1], in("rdx") a[2],
+            in("r10") a[3], in("r8") a[4], in("r9") a[5],
+            lateout("rcx") _, lateout("r11") _,
+        );
+    }
+    result
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn quiet_state(number: usize, a: [usize; 6]) -> isize {
+    let result: isize;
+    unsafe {
+        asm!(
+            "blr {stub}",
+            stub = in(reg) STATE_STUB,
+            in("x8") number,
+            inlateout("x0") a[0] as isize => result,
+            in("x1") a[1], in("x2") a[2],
+            in("x3") a[3], in("x4") a[4], in("x5") a[5],
+            lateout("x30") _,
+            options(nostack),
+        );
+    }
+    result
+}
+
+/// Whether `name` is a clean absolute path strictly beneath a crate-level
+/// subdirectory of `JATO_STATE_DIR` (`<state_dir>/<crate>/<child>...`), with
+/// no `.` or `..` components. Depth-1 `<state_dir>/<crate>` returns `false`
+/// so it is still observed to populate `report.state` identically to
+/// `JATO_NOTES=0`.
+unsafe fn in_state_subdir(name: *const c_char) -> bool {
+    let slen = STATE_DIR_LEN.load(Ordering::Acquire);
+    if slen == 0 || name.is_null() {
+        return false;
+    }
+    let nlen = unsafe { length(name) };
+    if nlen <= slen + 2 {
+        return false;
+    }
+    let name_bytes = unsafe { core::slice::from_raw_parts(name as *const u8, nlen) };
+    let state_bytes =
+        unsafe { core::slice::from_raw_parts((&raw const STATE_DIR_BUF) as *const u8, slen) };
+    if &name_bytes[..slen] != state_bytes || name_bytes[slen] != b'/' {
+        return false;
+    }
+    let rest = &name_bytes[slen + 1..];
+    if rest.is_empty() || rest[0] == b'/' {
+        return false;
+    }
+    let mut components = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= rest.len() {
+        if i == rest.len() || rest[i] == b'/' {
+            let seg = &rest[start..i];
+            if !seg.is_empty() {
+                if seg == b"." || seg == b".." {
+                    return false;
+                }
+                components += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    components >= 2
 }
 
 /// What the C library's functions return: the result, or -1 with the
@@ -332,9 +427,12 @@ unsafe fn note(kind: u8, dirfd: c_int, name: *const c_char) -> bool {
 }
 
 /// A system call that names a path it only reads or asks about: noted and
-/// made quietly where that can be done, and made in the open otherwise.
+/// made quietly where that can be done, skipped directly for ignored state
+/// subdirectories, and made in the open otherwise.
 unsafe fn reading(kind: u8, dirfd: c_int, name: *const c_char, number: usize, a: [usize; 6]) -> isize {
-    if unsafe { note(kind, dirfd, name) } {
+    if unsafe { in_state_subdir(name) } {
+        unsafe { quiet_state(number, a) }
+    } else if unsafe { note(kind, dirfd, name) } {
         unsafe { quiet(number, a) }
     } else {
         unsafe { call(number, a) }
@@ -347,7 +445,9 @@ fn only_reads(flags: c_int) -> bool {
 
 unsafe fn open_at(dirfd: c_int, name: *const c_char, flags: c_int, mode: c_uint) -> c_int {
     let a = [dirfd as usize, name as usize, flags as usize, mode as usize, 0, 0];
-    let result = if only_reads(flags) {
+    let result = if unsafe { in_state_subdir(name) } {
+        unsafe { quiet_state(nr::OPENAT, a) }
+    } else if only_reads(flags) {
         // Opened only to name the place, it cannot be read or listed.
         let kind = if flags & O_PATH != 0 { ASKED } else { OPENED };
         unsafe { reading(kind, dirfd, name, nr::OPENAT, a) }
@@ -567,6 +667,151 @@ pub unsafe extern "C" fn faccessat(dirfd: c_int, name: *const c_char, mode: c_in
     unsafe { answer(result) }
 }
 
+unsafe fn unlink_at(dirfd: c_int, name: *const c_char, flags: c_int) -> c_int {
+    let a = [dirfd as usize, name as usize, flags as usize, 0, 0, 0];
+    let result = if unsafe { in_state_subdir(name) } {
+        unsafe { quiet_state(nr::UNLINKAT, a) }
+    } else {
+        unsafe { call(nr::UNLINKAT, a) }
+    };
+    unsafe { answer(result) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlink(name: *const c_char) -> c_int {
+    unsafe { unlink_at(AT_FDCWD, name, 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlinkat(dirfd: c_int, name: *const c_char, flags: c_int) -> c_int {
+    unsafe { unlink_at(dirfd, name, flags) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rmdir(name: *const c_char) -> c_int {
+    unsafe { unlink_at(AT_FDCWD, name, AT_REMOVEDIR) }
+}
+
+unsafe fn mkdir_at(dirfd: c_int, name: *const c_char, mode: c_uint) -> c_int {
+    let a = [dirfd as usize, name as usize, mode as usize, 0, 0, 0];
+    let result = if unsafe { in_state_subdir(name) } {
+        unsafe { quiet_state(nr::MKDIRAT, a) }
+    } else {
+        unsafe { call(nr::MKDIRAT, a) }
+    };
+    unsafe { answer(result) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdir(name: *const c_char, mode: c_uint) -> c_int {
+    unsafe { mkdir_at(AT_FDCWD, name, mode) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdirat(dirfd: c_int, name: *const c_char, mode: c_uint) -> c_int {
+    unsafe { mkdir_at(dirfd, name, mode) }
+}
+
+unsafe fn rename_at(
+    olddirfd: c_int,
+    oldpath: *const c_char,
+    newdirfd: c_int,
+    newpath: *const c_char,
+    flags: c_uint,
+    use_v2: bool,
+) -> c_int {
+    let (number, a) = if use_v2 {
+        (
+            nr::RENAMEAT2,
+            [
+                olddirfd as usize,
+                oldpath as usize,
+                newdirfd as usize,
+                newpath as usize,
+                flags as usize,
+                0,
+            ],
+        )
+    } else {
+        (
+            nr::RENAMEAT,
+            [
+                olddirfd as usize,
+                oldpath as usize,
+                newdirfd as usize,
+                newpath as usize,
+                0,
+                0,
+            ],
+        )
+    };
+    let result = if unsafe { in_state_subdir(oldpath) && in_state_subdir(newpath) } {
+        unsafe { quiet_state(number, a) }
+    } else {
+        unsafe { call(number, a) }
+    };
+    unsafe { answer(result) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rename(oldpath: *const c_char, newpath: *const c_char) -> c_int {
+    unsafe { rename_at(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renameat(
+    olddirfd: c_int,
+    oldpath: *const c_char,
+    newdirfd: c_int,
+    newpath: *const c_char,
+) -> c_int {
+    unsafe { rename_at(olddirfd, oldpath, newdirfd, newpath, 0, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renameat2(
+    olddirfd: c_int,
+    oldpath: *const c_char,
+    newdirfd: c_int,
+    newpath: *const c_char,
+    flags: c_uint,
+) -> c_int {
+    unsafe { rename_at(olddirfd, oldpath, newdirfd, newpath, flags, true) }
+}
+
+/// Find `JATO_STATE_DIR=` in the environment and copy it into `STATE_DIR_BUF`
+/// (stripping any trailing slashes).
+unsafe fn init_state_dir(handed: *const *const c_char) {
+    let mut entry = unsafe { environ };
+    if entry.is_null() {
+        entry = handed;
+    }
+    if entry.is_null() {
+        return;
+    }
+    loop {
+        let text = unsafe { *entry };
+        if text.is_null() {
+            return;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(text as *const u8, length(text)) };
+        if let Some(mut value) = bytes.strip_prefix(b"JATO_STATE_DIR=") {
+            while value.len() > 1 && value[value.len() - 1] == b'/' {
+                value = &value[..value.len() - 1];
+            }
+            if value.len() >= 2 && value.len() <= MAX_STATE_DIR && value[0] == b'/' {
+                let dst = (&raw mut STATE_DIR_BUF) as *mut u8;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(value.as_ptr(), dst, value.len());
+                }
+                STATE_DIR_LEN.store(value.len(), Ordering::Release);
+            }
+            return;
+        }
+        entry = unsafe { entry.add(1) };
+    }
+}
+
 /// The value of `JATO_NOTES_TO` in this program's environment: the socket's
 /// descriptor and inode. The environment is the C library's once it has
 /// one, and before that the one the loader hands to whatever it starts.
@@ -637,11 +882,13 @@ extern "C" fn start(_: c_int, _: *const *const c_char, handed: *const *const c_c
         }
         #[cfg(target_arch = "x86_64")]
         {
-            // syscall; ret
-            let code = STUB as *mut u8;
-            code.write(0x0f);
-            code.add(1).write(0x05);
-            code.add(2).write(0xc3);
+            // syscall; ret at both STUB and STATE_STUB
+            for addr in [STUB, STATE_STUB] {
+                let code = addr as *mut u8;
+                code.write(0x0f);
+                code.add(1).write(0x05);
+                code.add(2).write(0xc3);
+            }
             if call(
                 nr::MPROTECT,
                 [STUB, STUB_SIZE, PROT_READ | PROT_EXEC, 0, 0, 0],
@@ -652,10 +899,12 @@ extern "C" fn start(_: c_int, _: *const *const c_char, handed: *const *const c_c
         }
         #[cfg(target_arch = "aarch64")]
         {
-            // svc #0; ret
-            let code = STUB as *mut u32;
-            code.write(0xd400_0001);
-            code.add(1).write(0xd65f_03c0);
+            // svc #0; ret at both STUB and STATE_STUB
+            for addr in [STUB, STATE_STUB] {
+                let code = addr as *mut u32;
+                code.write(0xd400_0001);
+                code.add(1).write(0xd65f_03c0);
+            }
             if call(
                 nr::MPROTECT,
                 [STUB, STUB_SIZE, PROT_READ | PROT_EXEC, 0, 0, 0],
@@ -663,19 +912,22 @@ extern "C" fn start(_: c_int, _: *const *const c_char, handed: *const *const c_c
             {
                 return;
             }
-            asm!(
-                "dc cvau, {p}",
-                "dsb ish",
-                "ic ivau, {p}",
-                "dsb ish",
-                "isb",
-                p = in(reg) STUB,
-                options(nostack),
-            );
+            for addr in [STUB, STATE_STUB] {
+                asm!(
+                    "dc cvau, {p}",
+                    "dsb ish",
+                    "ic ivau, {p}",
+                    "dsb ish",
+                    "isb",
+                    p = in(reg) addr,
+                    options(nostack),
+                );
+            }
         }
         SOCKET_INODE.store(inode, Ordering::Relaxed);
         if still_the_socket(fd) {
             SOCKET_FD.store(fd, Ordering::Relaxed);
+            init_state_dir(handed);
         }
     }
 }

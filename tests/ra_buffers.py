@@ -109,12 +109,12 @@ try:
     editor.open(old)
     holder(editor, False)
     path.write_text(disk)
-    result = diagnostics("expected bool", 3)
+    result = diagnostics("expected `bool`", 3)
     assert not result.get("editor_buffers"), result
     assert "old_api" in str(editor.symbols()), "CLI close must restore the clean editor's own view"
     editor.change(dirty, 2)
     holder(editor, True)
-    result = diagnostics("expected u8", 1, dirty.index("true") + 1)
+    result = diagnostics("expected `u8`", 1, dirty.index("true") + 1)
     assert result.get("editor_buffers") == ["src/lib.rs"], result
     text = cli("diag", "src/lib.rs")
     assert text.returncode == 1 and "unsaved editor" in text.stderr and "src/lib.rs" in text.stderr, text
@@ -138,7 +138,7 @@ try:
     try:
         other.open(disk)
         holder(other, False)
-        assert diagnostics("expected u8", 1)["editor_buffers"] == ["src/lib.rs"]
+        assert diagnostics("expected `u8`", 1)["editor_buffers"] == ["src/lib.rs"]
     finally:
         other.close()
 
@@ -148,7 +148,7 @@ try:
     editor.change(dirty, 3)
     holder(editor, False)
     path.write_text(disk)
-    assert not diagnostics("expected bool", 3).get("editor_buffers")
+    assert not diagnostics("expected `bool`", 3).get("editor_buffers")
 
     # A genuine save makes the editor clean even without text on didSave.
     editor.change(old, 4)
@@ -158,7 +158,7 @@ try:
     editor.symbols()
     holder(editor, False)
     path.write_text(disk)
-    assert not diagnostics("expected bool", 3).get("editor_buffers")
+    assert not diagnostics("expected `bool`", 3).get("editor_buffers")
 finally:
     editor.close()
     cli("rust-analyzer", "stop")
@@ -176,7 +176,7 @@ try:
     def pull(code=None):
         reply = cli("diag", "src/lib.rs", "--errors-only", "--json")
         result = json.loads(reply.stdout)
-        assert result["compiler_check"] == ("not_run" if code else "passed"), result
+        assert result["compiler_check"] == ("failed" if code else "passed"), result
         assert reply.returncode == (1 if code else 0), (result, reply.stderr)
         assert code is None or any(d["code"] == code for d in result["diagnostics"]), result
         return result
@@ -192,7 +192,7 @@ try:
     dep.write_text(api)
     pull()
     # A dirty editor holding a sibling may make the caller typecheck. Tell the
-    # CLI user which buffer supplied the definition even when the pull is empty.
+    # CLI user which buffer supplied the definition even when the check passes.
     dep.write_text(api.replace("system()", "other()"))
     ed = Editor()
     try:
@@ -202,10 +202,7 @@ try:
         checked = cli("diag", "src/lib.rs", "--json")
         view = json.loads(checked.stdout)
         assert view["editor_buffers"] == ["src/scope.rs"], view
-        if checked.returncode == 2:
-            assert view["unverified_files"] == ["src/lib.rs"], view
-        else:
-            assert checked.returncode == 0 and view["compiler_check"] == "passed", view
+        assert checked.returncode == 0 and view["compiler_check"] == "passed", view
     finally:
         ed.close()
     pull("E0599")
@@ -213,40 +210,31 @@ try:
     pull("E0583")
     dep.write_text(api)
     pull()
-    assert "rust-analyzer + rustc: 0 errors" in cli("diag", "src/lib.rs").stdout
+    assert "rustc: 0 errors" in cli("diag", "src/lib.rs").stdout
     checked = cli("diag", "--check", "src/lib.rs", "--json")
     assert checked.returncode == 0 and json.loads(checked.stdout)["compiler_check"] == "passed", checked
-    # The saved file passes. A compiler confirming an editor inference
-    # error must see the editor's text, and leave the real source intact.
+    # The saved file passes. Direct rustc checking an unsaved editor buffer
+    # sees the editor's text and leaves the real source on disk intact.
     ed = Editor()
     try:
         ed.open(caller + "\nfn ambiguous() { let _ = Vec::new(); }\n")
         res = cli("diag", "src/lib.rs", "--json")
         item = json.loads(res.stdout)
         assert item["editor_buffers"] == ["src/lib.rs"], item
-        if res.returncode == 2:
-            assert item["unverified_inference"] and item["compiler_check"] == "not_run", item
-            import shutil
-            unshare = shutil.which("unshare")
-            if unshare:
-                probe = subprocess.run([unshare, "--user", "--map-current-user", "--mount", "true"], capture_output=True)
-                assert probe.returncode != 0, "compiler skipped a supported private namespace"
-        else:
-            assert res.returncode == 1 and item["compiler_check"] == "failed", (res, item)
-            assert any(d["code"] == "E0282" and d["source"] == "rustc" for d in item["diagnostics"]), item
-        if res.returncode == 1:
-            # A passing compiler result must come from the unsaved buffer.
-            # The disk has a real inference error; the editor holds the
-            # valid deep-trait example that stock RA can flag incorrectly.
-            path.write_text("pub fn disk_error() { let _ = Vec::new(); }\n")
-            source = (Path(__file__).resolve().parents[1] / "bench/ra-inference/repro.rs").read_text()
-            ed.change(source, 2)
-            fixed = cli("diag", "src/lib.rs", "--json")
-            view = json.loads(fixed.stdout)
-            assert fixed.returncode == 0 and view["errors"] == 0, (fixed, view)
-            assert view["editor_buffers"] == ["src/lib.rs"] and not view["unverified_inference"], view
-            assert "disk_error" in path.read_text()
-            path.write_text(caller)
+        assert res.returncode == 1 and item["compiler_check"] == "failed", (res, item)
+        assert any(d["code"] == "E0282" and d["source"] == "rustc" for d in item["diagnostics"]), item
+        # The disk has a real inference error; the editor holds the valid
+        # deep-trait example that stock RA can flag incorrectly. Direct rustc
+        # proves it valid with zero false positives.
+        path.write_text("pub fn disk_error() { let _ = Vec::new(); }\n")
+        source = (Path(__file__).resolve().parents[1] / "bench/ra-inference/repro.rs").read_text()
+        ed.change(source, 2)
+        fixed = cli("diag", "src/lib.rs", "--json")
+        view = json.loads(fixed.stdout)
+        assert fixed.returncode == 0 and view["errors"] == 0, (fixed, view)
+        assert view["editor_buffers"] == ["src/lib.rs"], view
+        assert "disk_error" in path.read_text()
+        path.write_text(caller)
         assert path.read_text() == caller
     finally:
         ed.close()

@@ -1,6 +1,21 @@
 mod cas;
 mod command;
 mod dev;
+#[cfg(target_os = "linux")]
+mod diag;
+mod direct_exec;
+#[cfg(not(target_os = "linux"))]
+mod diag {
+    use anyhow::{Result, bail};
+    use std::ffi::OsString;
+    pub fn cli_diag(args: &[OsString]) -> Result<i32> {
+        if args.iter().any(|a| a == "-h" || a == "--help") {
+            println!("jato diag requires Linux.");
+            return Ok(0);
+        }
+        bail!("jato diag requires Linux")
+    }
+}
 mod facts;
 mod jobs;
 mod manifest;
@@ -27,9 +42,6 @@ mod ra {
             return Ok(0);
         }
         bail!("jato {name} requires Linux")
-    }
-    pub fn cli_diag(args: &[OsString]) -> Result<i32> {
-        stub("diag", args)
     }
     pub fn cli_def(args: &[OsString]) -> Result<i32> {
         stub("def", args)
@@ -127,7 +139,7 @@ Usage
   jato dev [ACTION] [ARGS...]       Use the fast development profile (default build)
   jato watch [OPTIONS]             Check on save, with changed packages first
   jato rust-analyzer [CMD]         Share cache-backed rust-analyzer across sessions & worktrees (Linux)
-  jato diag [OPTIONS] [FILE...]    Query rust-analyzer for diagnostics (--check runs rustc, Linux)
+  jato diag [OPTIONS] [FILE...]    Direct incremental rustc/clippy diagnostics (--clippy, Linux)
   jato def <FILE:LINE:COL>         Go to definition / type / impl via warm rust-analyzer (Linux)
   jato refs <FILE:LINE:COL>        Find references via warm rust-analyzer (Linux)
   jato hover <FILE:LINE:COL>       Show type signature and docs via warm rust-analyzer (Linux)
@@ -159,10 +171,15 @@ Environment
   JATO_MIN_FREE       Filesystem headroom to preserve before trimming large caches
                       (default 5% of filesystem up to 50GiB; 0 disables)
   JATO_STAMPS_MB      Fixed size in MiB of the shared mmap stamp cache
-                      stamps-v2.cache (default 128; ~1M file entries)
+                      stamps-v3.cache (auto-sized 128–512 MiB from host RAM)
   JATO_STRAY_GRACE_SECS
                       Grace period in seconds before inline sweeping deletes
                       orphaned objects or legacy v1/v2 files (default 600)
+  JATO_STATE_MIN_MS   Minimum crate compile duration in ms to save incremental
+                      state (default 500; external CARGO_HOME crates always skip)
+  JATO_RA_MAX_WORKTREES
+                      Max worktrees attached to one shared rust-analyzer backend
+                      before sharding onto a fresh backend (default 6; 0 unlimited)
   JATO_KEEP_INCREMENTAL
                       Newest `<crate>-<hash>` incremental dirs kept per crate
                       in each target profile (default 2; 0 disables sweeping)
@@ -811,16 +828,39 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
         Some((_, "build" | "b" | "check" | "c" | "clippy")) => session::build(cmd, "cargo"),
         Some((_, "test" | "t" | "bench")) if flag("--no-run") => session::build(cmd, "cargo"),
         Some((at, "test" | "t")) => {
-            if let Some(build) = build_only(args, at)
-                && let Some(code) = session::ready(cargo_command(&build, options)?, "cargo")?
+            let mut ready_exec = None;
+            if let Some(build) = build_only(args, at) {
+                match session::ready(cargo_command(&build, options)?, "cargo")? {
+                    session::ReadyOutcome::Exit(code) => return Ok(code),
+                    session::ReadyOutcome::Ready(exec) => ready_exec = exec,
+                }
+            }
+            if let Some(exec) = ready_exec
+                && let Some(code) = direct_exec::try_run_test(args, at, &exec)?
             {
                 return Ok(code);
             }
             tests_cache::run(cmd, args)
         }
-        Some((at, "bench" | "run" | "r")) => {
+        Some((at, "run" | "r")) => {
+            let mut ready_exec = None;
+            if let Some(build) = build_only(args, at) {
+                match session::ready(cargo_command(&build, options)?, "cargo")? {
+                    session::ReadyOutcome::Exit(code) => return Ok(code),
+                    session::ReadyOutcome::Ready(exec) => ready_exec = exec,
+                }
+            }
+            if let Some(exec) = ready_exec
+                && let Some(code) = direct_exec::try_run_binary(args, at, &exec)?
+            {
+                return Ok(code);
+            }
+            command::passthrough(cmd)
+        }
+        Some((at, "bench")) => {
             if let Some(build) = build_only(args, at)
-                && let Some(code) = session::ready(cargo_command(&build, options)?, "cargo")?
+                && let session::ReadyOutcome::Exit(code) =
+                    session::ready(cargo_command(&build, options)?, "cargo")?
             {
                 return Ok(code);
             }
@@ -938,6 +978,20 @@ fn report(stats: &cas::Stats) -> String {
             count("test_uncacheable")
         );
     }
+    let (diag_direct, diag_cargo) = (count("diag_direct"), count("diag_cargo"));
+    if diag_direct + diag_cargo > 0 {
+        let _ = writeln!(
+            out,
+            "Diag       {diag_direct} direct incremental rustc checks, {diag_cargo} Cargo replan fallbacks"
+        );
+    }
+    let direct_exec = count("direct_exec");
+    if direct_exec > 0 {
+        let _ = writeln!(
+            out,
+            "Direct     {direct_exec} run/test executions skipped the second Cargo launch"
+        );
+    }
     let _ = writeln!(
         out,
         "Saved      {:.1} s of earlier work not done again",
@@ -947,9 +1001,18 @@ fn report(stats: &cas::Stats) -> String {
     if permits.minted == 0 {
         let _ = writeln!(out, "Permits    unlimited");
     } else if let (Some(held), Some(free)) = (permits.held, permits.available) {
+        let fast_suffix = if permits.fast_minted > 0 {
+            format!(
+                " (+{} fast-lane, {} held)",
+                permits.fast_minted,
+                permits.fast_held.unwrap_or(0)
+            )
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "Permits    {} configured, {} in shared pipe, {held} held, {free} available, {} waiting",
+            "Permits    {} configured, {} in shared pipe, {held} held, {free} available, {} waiting{fast_suffix}",
             permits.minted,
             permits.in_pipe,
             permits
@@ -1185,7 +1248,7 @@ fn run() -> Result<i32> {
         }
         Some("watch") => return watch::run(&args[1..], options),
         Some("rust-analyzer") => return ra::main(&args[1..]),
-        Some("diag") => return ra::cli_diag(&args[1..]),
+        Some("diag") => return diag::cli_diag(&args[1..]),
         Some("def") => return ra::cli_def(&args[1..]),
         Some("refs") => return ra::cli_refs(&args[1..]),
         Some("hover") => return ra::cli_hover(&args[1..]),

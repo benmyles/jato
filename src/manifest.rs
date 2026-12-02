@@ -432,7 +432,7 @@ impl Manifest {
         positions(&mut w, &self.strays);
         positions(&mut w, &self.ours);
         ensure!(w.0.len() <= MAX_MANIFEST, "too many inputs to record");
-        let mut packer = zstd::bulk::Compressor::new(-5)?;
+        let mut packer = zstd::bulk::Compressor::new(1)?;
         packer.include_checksum(true)?;
         Ok(packer.compress(&w.0)?)
     }

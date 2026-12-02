@@ -1545,6 +1545,76 @@ fn plain_trimmed(line: &[u8]) -> String {
     String::from_utf8_lossy(&out).trim_start().to_owned()
 }
 
+pub(crate) fn has_custom_runner_for_args(args: &[OsString], cwd: &Path) -> bool {
+    let Some(triple) = target_triple(args) else {
+        return false;
+    };
+    let runner_var = runner_env_name(&triple);
+    has_custom_runner(&triple, &runner_var, cwd)
+}
+
+/// Execute a single verified test binary directly through the observed test
+/// cache (skipping the second Cargo invocation). Returns `Ok(None)` if direct
+/// execution should defer to `tests_cache::run` (e.g. custom runner, `--list`,
+/// `JATO_DISABLE=1`, or observer unavailable).
+pub(crate) fn run_single_direct(
+    cargo_args: &[OsString],
+    binary: &Path,
+    cwd: &Path,
+    test_args: Vec<OsString>,
+    mut req_env: Env,
+    header: Option<&str>,
+) -> Result<Option<i32>> {
+    command::started();
+    if env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
+        || has_list_flag(cargo_args)
+        || !observe::available()
+    {
+        return Ok(None);
+    }
+    let caller_cwd = env::current_dir()?;
+    let Some(triple) = target_triple(cargo_args) else {
+        return Ok(None);
+    };
+    let runner_var = runner_env_name(&triple);
+    if has_custom_runner(&triple, &runner_var, &caller_cwd) {
+        return Ok(None);
+    }
+    let project_cfg = load_project_test_config(cargo_args, &caller_cwd);
+    let available_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let concurrency = resolve_test_concurrency(
+        cargo_args,
+        project_cfg,
+        env::var_os("JATO_PARALLEL_TESTS").as_deref(),
+        env::var_os("JATO_TEST_THREADS").as_deref(),
+        env::var_os("RUST_TEST_THREADS").as_deref(),
+        default_test_workers(available_cpus),
+        available_cpus,
+    );
+    if let TestThreads::Set(threads) = concurrency.rust_test_threads {
+        req_env.insert(
+            OsString::from("RUST_TEST_THREADS"),
+            OsString::from(threads.to_string()),
+        );
+    }
+    let Ok(mut store) = Store::open() else {
+        return Ok(None);
+    };
+    if let Some(hdr) = header {
+        let _ = writeln!(io::stderr(), "{hdr}");
+    }
+    let req = TestRequest {
+        cwd: cwd.to_path_buf(),
+        binary: binary.to_path_buf(),
+        args: test_args,
+        env: req_env,
+    };
+    let outcome = run_one(&req, &mut store, &runner_var, true)?;
+    store.count("direct_exec", 1);
+    store.settle();
+    Ok(Some(outcome.code))
+}
+
 /// Run `cargo test` with observed test caching and (when appropriate)
 /// parallel workspace test binary execution.
 pub fn run(cmd: Command, args: &[OsString]) -> Result<i32> {

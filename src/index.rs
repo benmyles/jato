@@ -49,6 +49,7 @@ pub struct Tables {
     pub storage_minutes: Dbi,
     pub targets: Dbi,
     pub aux: Dbi,
+    pub check_plans: Dbi,
 }
 
 impl Tables {
@@ -72,6 +73,7 @@ impl Tables {
             storage_minutes: ro.open_db("storage_minutes")?,
             targets: ro.open_db("targets")?,
             aux: ro.open_db("aux")?,
+            check_plans: ro.open_db("check_plans")?,
         })
     }
 
@@ -95,6 +97,7 @@ impl Tables {
             storage_minutes: rw.open_or_create_db("storage_minutes")?,
             targets: rw.open_or_create_db("targets")?,
             aux: rw.open_or_create_db("aux")?,
+            check_plans: rw.open_or_create_db("check_plans")?,
         })
     }
 }
@@ -142,6 +145,20 @@ impl<'env> WriteGuard<'env> {
 
     pub fn commit(self) -> Result<()> {
         self.tx.commit()
+    }
+
+    /// Commit the write transaction and periodically coordinate a cross-process
+    /// `libmdbx` steady sync + dead-reader cleanup via `stamps` so retired
+    /// MVCC pages recycle continuously across short-lived processes.
+    pub fn commit_synced(self, env: &Env, stamps: &crate::stamps::StampCache) -> Result<()> {
+        let Self { tx, _ofd } = self;
+        tx.commit()?;
+        drop(_ofd);
+        if stamps.note_commit_needs_sync(128, 5) {
+            let _ = env.reader_check();
+            let _ = env.sync();
+        }
+        Ok(())
     }
 }
 

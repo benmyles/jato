@@ -150,6 +150,9 @@ impl Project {
             // What is recorded must not depend on what else this machine
             // is doing. The test of a busy machine says otherwise.
             .env("JATO_BUSY", "0")
+            // Small test crates compile in <500ms; disable the fast-crate
+            // saved-state cutoff unless a test explicitly exercises it.
+            .env("JATO_STATE_MIN_MS", "0")
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove("RUSTC_BOOTSTRAP")
@@ -3445,9 +3448,11 @@ fn the_library_in_watched_programs_stands_in_for_nothing_else() {
         .collect();
     assert!(defined.len() > 10, "{defined:?}");
     for name in &defined {
-        let stood_in_for = ["open", "stat", "access"]
-            .iter()
-            .any(|kind| name.trim_start_matches('_').contains(kind));
+        let stood_in_for = [
+            "open", "stat", "access", "unlink", "rmdir", "mkdir", "rename",
+        ]
+        .iter()
+        .any(|kind| name.trim_start_matches('_').contains(kind));
         assert!(stood_in_for, "{name} is defined for every watched program");
     }
     // The build-script interception library must export zero C symbols and
@@ -9026,7 +9031,8 @@ pub fn run_calc(n: i32) -> i32 {
             .args(["check", "--workspace", "--all-targets"]),
     );
 
-    // 2. Run `jato diag src/lib.rs --json` (starts shared daemon, pre-seeds ra-target, warms Salsa DB).
+    // 2. Run `jato diag src/lib.rs --json` — must use direct incremental `rustc`
+    //    via the recorded `CheckPlan` WITHOUT starting the rust-analyzer daemon!
     let diag_clean = Command::new(jato)
         .current_dir(&repo)
         .env("JATO_CACHE_DIR", &cache)
@@ -9045,11 +9051,30 @@ pub fn run_calc(n: i32) -> i32 {
     );
     let diag_json: Value = serde_json::from_slice(&diag_clean.stdout).unwrap();
     assert_eq!(diag_json["errors"], 0, "{diag_json}");
-    assert_eq!(diag_json["mode"], "rust-analyzer+check");
-    assert_eq!(diag_json["compiler_check"], "passed");
+    assert_eq!(diag_json["mode"], "rustc-direct", "{diag_json}");
+    assert_eq!(diag_json["compiler_check"], "passed", "{diag_json}");
     assert_eq!(diag_json["unverified_files"], serde_json::json!([]));
 
-    // Verify daemon status reflects cache-backed, jato-check, pre-seeded target, and CLI query count!
+    // Verify `jato diag` did NOT start the rust-analyzer daemon at all!
+    let status_before = success(Command::new(jato).env("JATO_CACHE_DIR", &cache).args([
+        "rust-analyzer",
+        "status",
+        "--json",
+    ]));
+    let status_before: Value = serde_json::from_slice(&status_before.stdout).unwrap();
+    assert_eq!(
+        status_before["running"], false,
+        "jato diag must not start RA: {status_before}"
+    );
+
+    // Warm the shared rust-analyzer daemon via `jato symbols`, and verify
+    // cache-backed, jato-check, pre-seeded target, and CLI query count!
+    success(
+        Command::new(jato)
+            .current_dir(&repo)
+            .env("JATO_CACHE_DIR", &cache)
+            .args(["symbols", "src/lib.rs", "--json"]),
+    );
     let status_out = success(Command::new(jato).env("JATO_CACHE_DIR", &cache).args([
         "rust-analyzer",
         "status",
@@ -9960,7 +9985,10 @@ fn automatic_incremental_sweep_bounds_target_dirs_and_reports_in_stats() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn diag_explicit_files_scope_git_changes_and_targets() {
+fn diag_explicit_files_scope_targets_and_chain_workspace_crates() {
+    if !observes() {
+        return;
+    }
     let dir = scratch();
     let ws = dir.path().join("ws");
     write(
@@ -9981,9 +10009,12 @@ fn diag_explicit_files_scope_git_changes_and_targets() {
     );
     write(
         ws.join("crates/beta/Cargo.toml"),
-        "[package]\nname='beta'\nversion='0.1.0'\nedition='2021'\n",
+        "[package]\nname='beta'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nalpha={path='../alpha'}\n",
     );
-    write(ws.join("crates/beta/src/lib.rs"), "pub fn beta() {}\n");
+    write(
+        ws.join("crates/beta/src/lib.rs"),
+        "pub fn beta() -> u32 { alpha::ok() + 1 }\n",
+    );
 
     for args in [
         &["init", "-q"][..],
@@ -10001,32 +10032,25 @@ fn diag_explicit_files_scope_git_changes_and_targets() {
         success(Command::new("git").args(args).current_dir(&ws));
     }
 
-    let state = dir.path().join("ra-state");
-    fs::create_dir_all(&state).unwrap();
-    fs::write(state.join("control"), "").unwrap();
-    fs::write(state.join("reply"), "cancel").unwrap();
-
-    let mock_ra = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ra_diag_freshness.py");
     let jato = env!("CARGO_BIN_EXE_jato");
+    let cache = dir.path().join("cache");
+    let target = dir.path().join("target");
     let base_cmd = || {
         let mut cmd = Command::new(jato);
         cmd.current_dir(&ws)
-            .env("JATO_CACHE_DIR", dir.path().join("cache"))
-            .env("CARGO_TARGET_DIR", dir.path().join("target"))
+            .env("JATO_CACHE_DIR", &cache)
+            .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_HOME", dir.path().join("cargo-home"))
             .env("CARGO", env!("CARGO"))
             .env("CARGO_NET_OFFLINE", "true")
-            .env("JATO_RA_SEED", "0")
-            .env("JATO_RA_LAZY", "0")
-            .env("JATO_RA_CHECK_ON_SAVE", "0")
-            .env("JATO_RA_SYSTEMD_SCOPE", "0")
-            .env("DIAG_TEST_STATE", &state)
-            .env("JATO_RUST_ANALYZER", &mock_ra);
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env("JATO_WHOLE_BUILDS", "0");
         cmd
     };
 
     // 1. Checking alpha/src/lib.rs verifies via default lib target without
-    //    building the unrelated broken integration test.
+    //    building the unrelated broken integration test, and records CheckPlan.
     let out = base_cmd()
         .args(["diag", "crates/alpha/src/lib.rs", "--json"])
         .output()
@@ -10052,79 +10076,155 @@ fn diag_explicit_files_scope_git_changes_and_targets() {
     assert_eq!(val["compiler_check"], "failed", "{val}");
     assert_eq!(val["errors"], 1, "{val}");
 
-    // 3. Modifying an unrelated package (`beta`) while `diag crates/alpha/src/lib.rs`
-    //    is in flight does not invalidate the run; modifying `alpha` does.
-    fs::write(state.join("reply"), "clean").unwrap();
-    let hold = state.join("hold");
-    let waiting = state.join("waiting");
-    let _ = fs::remove_file(&waiting);
-    fs::write(&hold, b"").unwrap();
-    let child = base_cmd()
-        .args([
-            "diag",
-            "crates/alpha/src/lib.rs",
-            "--json",
-            "--timeout",
-            "30",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+    // 3. Warm `beta` CheckPlan, then edit upstream `alpha/src/lib.rs` to return
+    //    `&'static str` and query `crates/beta/src/lib.rs` directly: direct rustc
+    //    must detect dirty upstream `alpha`, rebuild `alpha` first, and report
+    //    the resulting type error in `beta` via `rustc-direct`!
+    let out = base_cmd()
+        .args(["diag", "crates/beta/src/lib.rs", "--json"])
+        .output()
         .unwrap();
-    for _ in 0..400 {
-        if waiting.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(waiting.exists(), "mock analyzer did not receive pull");
+    assert!(out.status.success(), "{out:?}");
     write(
-        ws.join("crates/beta/src/extra.rs"),
-        "pub fn unrelated() {}\n",
+        ws.join("crates/alpha/src/lib.rs"),
+        "pub fn ok() -> &'static str { \"str\" }\n",
     );
-    let _ = fs::remove_file(&hold);
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "unrelated package edit should not abort diag: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+    let out = base_cmd()
+        .args(["diag", "crates/beta/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        val["mode"], "rustc-direct",
+        "chained edit must use rustc-direct: {val}"
+    );
+    assert!(val["errors"].as_u64().unwrap_or(0) >= 1, "{val}");
+
+    // Restore alpha, then edit `Cargo.toml` -> guard invalidates CheckPlan and
+    // automatically falls back to Cargo (`mode == "check"`), then the follow-up
+    // edit hits `rustc-direct` again!
+    write(
+        ws.join("crates/alpha/src/lib.rs"),
+        "pub fn ok() -> u32 { 2 }\n",
+    );
+    write(
+        ws.join("crates/beta/Cargo.toml"),
+        "[package]\nname='beta'\nversion='0.1.0'\nedition='2021'\ndescription='replan'\n[dependencies]\nalpha={path='../alpha'}\n",
+    );
+    let out = base_cmd()
+        .args(["diag", "crates/beta/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        val["mode"], "check",
+        "Cargo.toml change must auto-replan via Cargo: {val}"
     );
 
-    let _ = fs::remove_file(&waiting);
-    fs::write(&hold, b"").unwrap();
-    let child = base_cmd()
-        .args([
-            "diag",
-            "crates/alpha/src/lib.rs",
-            "--json",
-            "--timeout",
-            "30",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    for _ in 0..400 {
-        if waiting.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(waiting.exists());
     write(
-        ws.join("crates/alpha/src/extra.rs"),
-        "pub fn same_pkg() {}\n",
+        ws.join("crates/beta/src/lib.rs"),
+        "pub fn beta() -> u32 { alpha::ok() + 2 }\n",
     );
-    let _ = fs::remove_file(&hold);
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("edited Rust files changed"),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+    let out = base_cmd()
+        .args(["diag", "crates/beta/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        val["mode"], "rustc-direct",
+        "post-replan edit must hit rustc-direct: {val}"
     );
 
-    let _ = base_cmd().args(["rust-analyzer", "stop"]).status();
+    // 4. Inline `#[cfg(test)]` error is caught by `jato diag`!
+    write(
+        ws.join("crates/beta/src/lib.rs"),
+        "pub fn beta() -> u32 { alpha::ok() + 2 }\n#[cfg(test)]\nmod tests { #[test] fn bad() { let _: u32 = \"nope\"; } }\n",
+    );
+    let out = base_cmd()
+        .args(["diag", "crates/beta/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "inline #[cfg(test)] error must fail diag: {out:?}"
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        val["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "E0308"),
+        "{val}"
+    );
+
+    // 5. `jato diag --clippy` catches clippy lints and hits `clippy-direct` on subsequent edits!
+    if Command::new(env!("CARGO"))
+        .args(["clippy", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        write(
+            ws.join("crates/beta/src/lib.rs"),
+            "pub fn beta(flag: bool) -> bool { flag == true }\n",
+        );
+        let first = base_cmd()
+            .args(["diag", "--clippy", "crates/beta/src/lib.rs", "--json"])
+            .output()
+            .unwrap();
+        assert!(first.status.success(), "{first:?}");
+        let v1: Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert!(
+            v1["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("bool_comparison"))),
+            "expected clippy::bool_comparison warning: {v1}"
+        );
+        write(
+            ws.join("crates/beta/src/lib.rs"),
+            "pub fn beta(flag: bool) -> bool { flag == false }\n",
+        );
+        let second = base_cmd()
+            .args(["diag", "--clippy", "crates/beta/src/lib.rs", "--json"])
+            .output()
+            .unwrap();
+        assert!(second.status.success(), "{second:?}");
+        let v2: Value = serde_json::from_slice(&second.stdout).unwrap();
+        assert_eq!(
+            v2["mode"], "clippy-direct",
+            "second clippy diag should hit clippy-direct: {v2}"
+        );
+        assert!(
+            v2["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("bool_comparison"))),
+            "{v2}"
+        );
+    }
+
+    // Verify `diag_direct` and `diag_cargo` telemetry counters both recorded!
+    let stats_out = success(base_cmd().args(["stats", "--json"]));
+    let stats: Value = serde_json::from_slice(&stats_out.stdout).unwrap();
+    assert!(
+        stats["counters"]["diag_direct"].as_u64().unwrap_or(0) >= 2,
+        "{stats}"
+    );
+    assert!(
+        stats["counters"]["diag_cargo"].as_u64().unwrap_or(0) >= 2,
+        "{stats}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -10159,8 +10259,8 @@ fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
         "index-v3.mdbx missing"
     );
     assert!(
-        cache.join("stamps-v2.cache").is_file(),
-        "stamps-v2.cache missing"
+        cache.join("stamps-v3.cache").is_file(),
+        "stamps-v3.cache missing"
     );
     for entry in fs::read_dir(&cache).unwrap().flatten() {
         let name = entry.file_name();
@@ -10185,14 +10285,16 @@ fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
         );
     }
 
-    // 4. Plant legacy v2 SQLite and per-key lock files; normal builds sweep
-    //    them inline with zero manual `jato gc` call.
+    // 4. Plant legacy v2 SQLite, stamps-v2.cache, and per-key lock files;
+    //    normal builds sweep them inline with zero manual `jato gc` call.
     let legacy_db = cache.join("index-v2.sqlite3");
     let legacy_stamps = cache.join("stamps-v1.sqlite3");
+    let legacy_stamps_v2 = cache.join("stamps-v2.cache");
     let legacy_lock = cache.join("locks").join("a".repeat(40));
     let legacy_target_lock = cache.join("locks").join("target-0123456789abcdef");
     fs::write(&legacy_db, b"legacy v2 sqlite").unwrap();
     fs::write(&legacy_stamps, b"legacy v1 stamps").unwrap();
+    fs::write(&legacy_stamps_v2, b"legacy v2 stamps").unwrap();
     fs::write(&legacy_lock, b"").unwrap();
     fs::write(&legacy_target_lock, b"").unwrap();
 
@@ -10214,11 +10316,257 @@ fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
         "legacy stamps-v1.sqlite3 should auto-clean"
     );
     assert!(
+        !legacy_stamps_v2.exists(),
+        "legacy stamps-v2.cache should auto-clean"
+    );
+    assert!(
         !legacy_lock.exists(),
         "legacy 40-hex lock file should auto-clean"
     );
     assert!(
         !legacy_target_lock.exists(),
         "legacy target-<hash> lock file should auto-clean"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saved_state_skips_fast_crates_and_external_cargo_dependencies() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    // 1. With a high `JATO_STATE_MIN_MS`, fast crates skip saved state.
+    success(
+        p.command()
+            .env("CARGO_INCREMENTAL", "1")
+            .env("JATO_SAVED_STATE", "1")
+            .env("JATO_STATE_MIN_MS", "60000")
+            .args(["build", "-q"]),
+    );
+    assert_eq!(
+        p.count("state_saved"),
+        0,
+        "fast crate below JATO_STATE_MIN_MS must skip saved state: {}",
+        p.stats()
+    );
+
+    // 2. Place a dependency under `$CARGO_HOME/registry/src/fake-reg/ext-0.1.0`
+    //    and confirm workspace crates save state while the external dependency
+    //    under CARGO_HOME skips saved state even with JATO_STATE_MIN_MS=0.
+    let ext_dir = p.temp.path().join("cargo/registry/src/fake-reg/ext-0.1.0");
+    write(
+        ext_dir.join("Cargo.toml"),
+        "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        ext_dir.join("src/lib.rs"),
+        "pub fn ext_val() -> u32 { 7 }\n",
+    );
+    let manifest = fs::read_to_string(p.root.join("Cargo.toml")).unwrap();
+    write(
+        p.root.join("Cargo.toml"),
+        &format!("{manifest}ext = {{ path = \"{}\" }}\n", ext_dir.display()),
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"{}:{}\", leaf::value(), ext::ext_val()); }\n",
+    );
+    p.clean();
+    success(
+        p.command()
+            .env("CARGO_INCREMENTAL", "1")
+            .env("JATO_SAVED_STATE", "1")
+            .env("JATO_STATE_MIN_MS", "0")
+            .args(["build", "-q"]),
+    );
+    // Only workspace crates `leaf` and `app` save state (2); `ext` under
+    // `$CARGO_HOME/registry/src/` must NOT save incremental state.
+    assert_eq!(
+        p.count("state_saved"),
+        2,
+        "external CARGO_HOME registry crate must skip saved state: {}",
+        p.stats()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_exec_skips_second_cargo_for_run_and_single_target_test() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let setup_files = |root: &Path| {
+        write(
+            root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rustc-env=DIRECT_BUILD_VAL=baked42");
+}
+"#,
+        );
+        write(
+            root.join("src/lib.rs"),
+            r#"/// ```
+/// assert_eq!(app::doctest_val(), 99);
+/// ```
+pub fn doctest_val() -> u32 { 99 }
+"#,
+        );
+        write(
+            root.join("src/main.rs"),
+            r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--fail") {
+        std::process::exit(17);
+    }
+    println!(
+        "pkg={} mdir={} build={} cwd={} args={}",
+        std::env::var("CARGO_PKG_NAME").unwrap_or_default(),
+        std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default(),
+        std::env::var("DIRECT_BUILD_VAL").unwrap_or_default(),
+        std::env::current_dir().unwrap().display(),
+        args.join(","),
+    );
+}
+"#,
+        );
+        write(
+            root.join("tests/it.rs"),
+            r#"#[test]
+fn env_and_bin_work() {
+    let mdir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let cwd = std::env::current_dir().unwrap().display().to_string();
+    assert_eq!(mdir, cwd);
+    assert_eq!(std::env::var("DIRECT_BUILD_VAL").unwrap(), "baked42");
+    let bin = std::env::var("CARGO_BIN_EXE_app").unwrap();
+    let out = std::process::Command::new(&bin)
+        .args(["from-it"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("args=from-it"), "{text}");
+}
+
+#[test]
+fn other_case() {
+    assert_eq!(1 + 1, 2);
+}
+"#,
+        );
+    };
+    setup_files(&p.root);
+
+    // 1. Cold `jato run -q -- a b`: 1 watched build + direct exec (no 2nd Cargo!).
+    let canon_root = fs::canonicalize(&p.root).unwrap();
+    let out = success(p.command().args(["run", "-q", "--", "a", "b"]));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!(
+            "pkg=app mdir={} build=baked42 cwd={} args=a,b",
+            canon_root.display(),
+            canon_root.display()
+        )),
+        "unexpected jato run stdout: {text}"
+    );
+    assert_eq!(
+        p.count("direct_exec"),
+        1,
+        "cold jato run should direct-exec after ready(): {}",
+        p.stats()
+    );
+
+    // 2. Non-zero exit status propagates faithfully via direct exec.
+    let fail = p
+        .command()
+        .args(["run", "-q", "--", "--fail"])
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(17));
+    assert_eq!(p.count("direct_exec"), 2, "{}", p.stats());
+
+    // 3. Running from a subdirectory of the package preserves caller cwd while keeping CARGO_MANIFEST_DIR.
+    let subdir = p.root.join("src");
+    let canon_sub = fs::canonicalize(&subdir).unwrap();
+    let sub_out = success(
+        p.command()
+            .current_dir(&subdir)
+            .args(["run", "-q", "--", "sub"]),
+    );
+    let sub_text = String::from_utf8_lossy(&sub_out.stdout);
+    assert!(
+        sub_text.contains(&format!(
+            "pkg=app mdir={} build=baked42 cwd={} args=sub",
+            canon_root.display(),
+            canon_sub.display()
+        )),
+        "unexpected subdir jato run stdout: {sub_text}"
+    );
+    assert_eq!(p.count("direct_exec"), 3, "{}", p.stats());
+
+    // 4. Whole-build cache HIT in a copied checkout relocates env & skips Cargo completely!
+    let copy = p.temp.path().join("direct-copy");
+    populate(&copy);
+    setup_files(&copy);
+    if p.root.join("Cargo.lock").is_file() {
+        fs::copy(p.root.join("Cargo.lock"), copy.join("Cargo.lock")).unwrap();
+    }
+    let canon_copy = fs::canonicalize(&copy).unwrap();
+    let copy_out = success(p.command_in(&copy).args(["run", "-q", "--", "reloc"]));
+    let copy_text = String::from_utf8_lossy(&copy_out.stdout);
+    assert!(
+        copy_text.contains(&format!(
+            "pkg=app mdir={} build=baked42 cwd={} args=reloc",
+            canon_copy.display(),
+            canon_copy.display()
+        )),
+        "relocated jato run stdout: {copy_text}"
+    );
+    assert_eq!(p.count("direct_exec"), 4, "{}", p.stats());
+
+    // 5. Single-target `jato test --test it` skips 2nd Cargo and caches via tests_cache!
+    let t1 = success(
+        p.command()
+            .args(["test", "--test", "it", "env_and_bin_work"]),
+    );
+    let t1_out = String::from_utf8_lossy(&t1.stdout);
+    let t1_err = String::from_utf8_lossy(&t1.stderr);
+    assert!(t1_out.contains("test env_and_bin_work ... ok"), "{t1_out}");
+    assert!(t1_err.contains("Running tests/it.rs"), "{t1_err}");
+    assert_eq!(p.count("direct_exec"), 5, "{}", p.stats());
+    assert_eq!(p.count("test_miss"), 1, "{}", p.stats());
+
+    // 6. Repeat `jato test --test it` hits BOTH whole-build cache AND test cache with 0 Cargo!
+    let t2 = success(
+        p.command()
+            .args(["test", "--test", "it", "env_and_bin_work"]),
+    );
+    assert!(
+        String::from_utf8_lossy(&t2.stdout).contains("test env_and_bin_work ... ok"),
+        "{}",
+        String::from_utf8_lossy(&t2.stdout)
+    );
+    assert_eq!(p.count("direct_exec"), 6, "{}", p.stats());
+    assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+
+    // 7. Relocated single-target `jato test --test it` in copied checkout works with CARGO_BIN_EXE_app!
+    let t3 = success(
+        p.command_in(&copy)
+            .args(["test", "--test", "it", "env_and_bin_work"]),
+    );
+    assert!(
+        String::from_utf8_lossy(&t3.stdout).contains("test env_and_bin_work ... ok"),
+        "{}",
+        String::from_utf8_lossy(&t3.stdout)
+    );
+    assert_eq!(p.count("direct_exec"), 7, "{}", p.stats());
+
+    // 8. Bare `jato test` (no target selector) MUST still run doctests via Cargo!
+    let all = success(p.command().args(["test"]));
+    let all_err = String::from_utf8_lossy(&all.stderr);
+    assert!(
+        all_err.contains("Doc-tests app"),
+        "bare `jato test` must not skip doctests: stderr={all_err}"
     );
 }

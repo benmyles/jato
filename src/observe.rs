@@ -865,6 +865,67 @@ mod imp {
             prog.push(insn(JSET, 1, 0, writes));
             prog.push(insn(RET, 0, 0, RET_ALLOW));
             debug_assert_eq!(prog.len(), start + block);
+
+            // Second fixed address inside the same stub page: used strictly
+            // for file calls already verified by `libjato_fast.so` to stay
+            // inside `<JATO_STATE_DIR>/<crate>/...` (ignored rustc incremental
+            // state subdirectories). Never permits exec, link, symlink, or net.
+            #[cfg(target_arch = "x86_64")]
+            let state_quiet: &[u32] = &[
+                nr::STAT,
+                nr::LSTAT,
+                nr::ACCESS,
+                nr::NEWFSTATAT,
+                nr::STATX,
+                nr::FACCESSAT,
+                nr::FACCESSAT2,
+                nr::OPENAT,
+                nr::MKDIRAT,
+                nr::UNLINKAT,
+                nr::RENAMEAT,
+                nr::RENAMEAT2,
+            ];
+            #[cfg(target_arch = "aarch64")]
+            let state_quiet: &[u32] = &[
+                nr::NEWFSTATAT,
+                nr::STATX,
+                nr::FACCESSAT,
+                nr::FACCESSAT2,
+                nr::OPENAT,
+                nr::MKDIRAT,
+                nr::UNLINKAT,
+                nr::RENAMEAT,
+                nr::RENAMEAT2,
+            ];
+            let sblock = state_quiet.len() + 6;
+            let sstart = prog.len();
+            let sallow = sstart + sblock - 1;
+            let spast = |from: usize| (sstart + sblock - from - 1) as u8;
+            prog.push(insn(LD_ABS, 0, 0, 8)); // ip low
+            prog.push(insn(
+                JEQ,
+                0,
+                spast(sstart + 1),
+                abi::STATE_STUB_RETURN as u32,
+            ));
+            prog.push(insn(LD_ABS, 0, 0, 12)); // ip high
+            prog.push(insn(
+                JEQ,
+                0,
+                spast(sstart + 3),
+                (abi::STATE_STUB_RETURN >> 32) as u32,
+            ));
+            prog.push(insn(LD_ABS, 0, 0, 0)); // call number
+            for (idx, &call) in state_quiet.iter().enumerate() {
+                let here = prog.len();
+                if idx + 1 == state_quiet.len() {
+                    prog.push(insn(JEQ, 0, 1, call));
+                } else {
+                    prog.push(insn(JEQ, (sallow - here - 1) as u8, 0, call));
+                }
+            }
+            prog.push(insn(RET, 0, 0, RET_ALLOW));
+            debug_assert_eq!(prog.len(), sstart + sblock);
         }
         let number = prog.len();
         prog.push(insn(LD_ABS, 0, 0, 0)); // call number
@@ -1289,6 +1350,12 @@ mod imp {
         }
 
         fn ignored(&self, path: &Path) -> bool {
+            if path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return false;
+            }
             ephemeral(path) || self.config.ignore.iter().any(|p| path.starts_with(p))
         }
 
@@ -2496,9 +2563,24 @@ mod imp {
                     load.push(OsStr::from_bytes(other));
                 }
                 cmd.env("LD_PRELOAD", load);
+                if let Some(state_dir) = &config.state {
+                    let effective = if let Some((mp, real)) = &config.mount
+                        && let Ok(rel) = state_dir.strip_prefix(real)
+                    {
+                        mp.join(rel)
+                    } else {
+                        state_dir.clone()
+                    };
+                    cmd.env(abi::STATE_DIR, effective);
+                } else {
+                    cmd.env_remove(abi::STATE_DIR);
+                }
                 (Some(reading), Some(writing))
             }
-            None => (None, None),
+            None => {
+                cmd.env_remove(abi::STATE_DIR);
+                (None, None)
+            }
         };
         let mount_plan = match &config.mount {
             Some((mp, real)) => Some(crate::mount::Plan::new(real, mp)?),
@@ -3035,6 +3117,115 @@ mod tests {
                 b.own_read,
                 b.own_wrote
             )
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn state_subdir_fast_path_skips_kernel_traps_and_matches_unnoted_records() {
+        if !available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let work = temp.path().join("work");
+        let state = temp.path().join("state");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let canon_work = fs::canonicalize(&work).unwrap();
+        let canon_state = fs::canonicalize(&state).unwrap();
+        let Some(lib) = fast_library(&cache) else {
+            return;
+        };
+
+        let script = r#"
+import os, sys
+work, state = sys.argv[1], sys.argv[2]
+crate_dir = os.path.join(state, "crate-abc123")
+os.makedirs(crate_dir, exist_ok=True)
+sess = os.path.join(crate_dir, "s-working")
+os.makedirs(sess, exist_ok=True)
+# Heavy depth>=2 file churn inside state_dir/crate-abc123/s-working/...
+for i in range(120):
+    p1 = os.path.join(sess, f"cgu-{i}.o")
+    p2 = os.path.join(sess, f"cgu-{i}.done")
+    with open(p1, "wb") as f:
+        f.write(b"x")
+    os.stat(p1)
+    os.rename(p1, p2)
+    os.unlink(p2)
+# Traversal out of state_dir MUST still be observed!
+esc = os.path.join(crate_dir, "..", "..", "work", "escaped.txt")
+with open(esc, "wb") as f:
+    f.write(b"escaped")
+# Cross-boundary rename out of state_dir MUST still be observed!
+inside = os.path.join(sess, "cross.txt")
+outside = os.path.join(work, "moved_out.txt")
+with open(inside, "wb") as f:
+    f.write(b"cross")
+os.rename(inside, outside)
+os.rmdir(sess)
+"#;
+
+        let run_once = |with_fast: bool| -> Report {
+            let _ = fs::remove_dir_all(&canon_state);
+            let _ = fs::remove_dir_all(&canon_work);
+            fs::create_dir_all(&canon_state).unwrap();
+            fs::create_dir_all(&canon_work).unwrap();
+            let mut cmd = Command::new("python3");
+            cmd.arg("-c").arg(script).arg(&canon_work).arg(&canon_state);
+            let cfg = Config {
+                roots: crate::roots::Roots::default(),
+                test_event_limit: None,
+                fast: with_fast.then(|| lib.clone()),
+                ignore: vec![cache.clone(), canon_state.clone()],
+                unlisted: Vec::new(),
+                state: Some(canon_state.clone()),
+                programs_in: None,
+                mount: None,
+            };
+            let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
+            assert!(child.wait().unwrap().success());
+            session.finish()
+        };
+
+        let fast_rep = run_once(true);
+        let slow_rep = run_once(false);
+
+        assert_eq!(
+            fast_rep.state, slow_rep.state,
+            "depth-1 report.state must match identically between fast and JATO_NOTES=0"
+        );
+        assert!(
+            fast_rep.state.contains(OsStr::new("crate-abc123")),
+            "expected crate-abc123 in report.state: {:?}",
+            fast_rep.state
+        );
+        let escaped = canon_state
+            .join("crate-abc123")
+            .join("..")
+            .join("..")
+            .join("work")
+            .join("escaped.txt");
+        let moved_out = canon_work.join("moved_out.txt");
+        assert!(
+            fast_rep.paths.get(&escaped).is_some_and(|a| a.written),
+            "path traversal out of JATO_STATE_DIR must be recorded"
+        );
+        assert!(
+            fast_rep.paths.get(&moved_out).is_some_and(|a| a.written),
+            "cross-boundary rename out of JATO_STATE_DIR must be recorded"
+        );
+        assert!(
+            slow_rep.paths.get(&escaped).is_some_and(|a| a.written)
+                && slow_rep.paths.get(&moved_out).is_some_and(|a| a.written)
+        );
+        // 120 * 4 (open/stat/rename/unlink) = 480 state syscalls skipped!
+        assert!(
+            fast_rep.events + 300 < slow_rep.events,
+            "expected state fast-path to cut kernel traps drastically: fast={} slow={}",
+            fast_rep.events,
+            slow_rep.events
         );
     }
 }

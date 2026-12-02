@@ -83,6 +83,7 @@ impl Workspace {
             for name in [
                 "index-v3.mdbx",
                 "index-v3.mdbx-lck",
+                "stamps-v3.cache",
                 "stamps-v2.cache",
                 "index-v2.sqlite3",
                 "index-v2.sqlite3-wal",

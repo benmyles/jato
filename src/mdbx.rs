@@ -315,6 +315,16 @@ impl Env {
         })
     }
 
+    /// Reclaim stale reader table slots left behind by crashed/killed processes
+    /// so dead readers never pin the MVCC GC horizon.
+    pub fn reader_check(&self) -> i32 {
+        let mut dead = 0;
+        unsafe {
+            let _ = jato_mdbx_reader_check(self.inner.raw, &mut dead);
+        }
+        dead
+    }
+
     /// Establish a steady sync point so `SAFE_NOSYNC` retired pages can be
     /// recycled and truncated back to the filesystem immediately.
     pub fn sync(&self) -> Result<()> {

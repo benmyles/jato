@@ -1,0 +1,2935 @@
+//! Direct incremental `rustc` / `clippy-driver` diagnostics (`jato diag`).
+//!
+//! Decoupled completely from `rust-analyzer`:
+//! - Every successful workspace `rustc` or `clippy-driver` compilation records a
+//!   compact `CheckPlan` into `index-v3.mdbx` (`check_plans`), keyed by both the
+//!   workspace root and (when in git) the repository's git common directory so
+//!   sibling worktrees inherit warm plans immediately.
+//! - `jato diag` validates structural guard files (`Cargo.toml`, `Cargo.lock`,
+//!   `.cargo/config.toml`, `rust-toolchain.toml`, `build.rs`, `env!()` vars) in
+//!   <1 ms via `stamps-v3.cache`, materializes any missing upstream `.rmeta`/
+//!   `.rlib`/`.so`/`OUT_DIR` files from Jato's CAS via reflinks in cold
+//!   worktrees, and invokes `rustc --emit=dep-info,metadata --error-format=json`
+//!   (or `clippy-driver` for `--clippy`) directly in parallel waves inside an
+//!   isolated per-worktree overlay (`<cache>/diag/<hash>/`) with zero Cargo,
+//!   zero `rust-analyzer`, zero `seccomp`, and zero `.cargo-lock` contention.
+//! - Whenever no valid `CheckPlan` exists, a guard file changed, a new target
+//!   was added, a proc-macro was edited, or a dependency is missing from CAS,
+//!   `jato diag` transparently falls back to targeted `jato check` (or
+//!   `jato clippy`), which refreshes `CheckPlan` so the next edit takes the
+//!   sub-second direct path.
+
+use crate::cas::{Store, cache_dir};
+use crate::command::{Job, Scope};
+use crate::manifest::{Manifest, State};
+use crate::observe::{Report, Stamp};
+use crate::ofd_lock::{OfdLock, key_offset};
+use crate::roots::{self, Root, Roots};
+use crate::scan::{self, Digest};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const CHECK_PLAN_VERSION: u32 = 1;
+const DIAG_TIMEOUT_SECS: u64 = 600;
+const MAX_TIMEOUT_SECS: u64 = 86_400;
+const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
+const DIAG_OVERLAY_MAX_AGE_SECS: u64 = 7 * 86_400;
+const DIAG_OVERLAY_MAX_DIRS: usize = 64;
+
+const SCOPE_WORKSPACE: u8 = 0;
+const SCOPE_REPO: u8 = 1;
+
+const DIAG_HELP: &str = "\
+Usage: jato diag [OPTIONS] [FILE...]
+
+Fast incremental compiler diagnostics via direct `rustc` (or `clippy-driver`
+with `--clippy`), backed by automatically recorded `CheckPlan`s and Jato's
+object cache. Runs without Cargo, `rust-analyzer`, or `.cargo-lock` contention
+whenever plans are valid, and falls back transparently to targeted `jato check`
+(or `jato clippy`) when `Cargo.toml`, `Cargo.lock`, `.cargo`, or build scripts
+change.
+
+Options:
+  --workspace, --all          Check all workspace targets
+  --clippy                    Run clippy lint diagnostics (`clippy-driver` / `jato clippy`)
+  --check, --rustc            Force a full Cargo check on saved files on disk
+  -p, --package SPEC          Check specific Cargo package(s) (repeatable)
+  --errors-only               Only report error-severity diagnostics
+  --severity LEVEL            Minimum severity: error, warning (default), info, hint
+  --manifest-path PATH        Locate workspace from PATH instead of current directory
+  --timeout SECS              Max seconds to wait (1..=86400; default: 600)
+  --json                      Emit structured JSON output
+  -h, --help                  Show this help
+
+When no FILE, -p, or --workspace is given, checks modified/untracked `.rs`
+files from `git status`, or the current crate's `.rs` files when clean.
+";
+
+// ---- persisted CheckPlan schema --------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PlanExtern {
+    /// Rust crate name passed to `--extern <name>=<path>`.
+    name: String,
+    /// `TARGET`-relative path of the extern artifact (e.g. `debug/deps/libfoo-abc.rmeta`).
+    target_rel: PathBuf,
+    /// Stem without extension (e.g. `libfoo-abc`) for matching upstream workspace plans.
+    stem: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TargetDep {
+    /// `TARGET`-relative path read by `rustc` (`.rmeta`, `.rlib`, `.so`, `OUT_DIR` files, etc.).
+    rel_path: PathBuf,
+    /// Raw CAS object digest (`objects/`).
+    digest: Digest,
+    size: u64,
+    mode: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GuardFile {
+    /// Workspace-relative path (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `build.rs`, ...).
+    rel_path: PathBuf,
+    /// BLAKE3 digest when present, or `None` when absent at capture time.
+    digest: Option<Digest>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SourceEntry {
+    /// Workspace-relative `.rs` file path.
+    rel_path: PathBuf,
+    /// BLAKE3 digest at capture time (for upstream dirty detection).
+    digest: Digest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CheckPlan {
+    version: u32,
+    recorded_at_secs: u64,
+    is_clippy: bool,
+    package_name: String,
+    package_manifest: PathBuf,
+    crate_name: String,
+    target_kind: String,
+    test_harness: bool,
+    crate_root: PathBuf,
+    extra_filename: String,
+    /// `TARGET`-relative path of the primary `.rmeta` this target emits when run
+    /// with `--emit=dep-info,metadata` (e.g. `debug/deps/libfoo-abc.rmeta`).
+    produced_rmeta_name: String,
+    /// File stem of produced artifact without extension (e.g. `libfoo-abc`).
+    produced_stem: String,
+    /// Profile deps relative directory inside `TARGET` (e.g. `debug/deps`).
+    profile_deps_rel: PathBuf,
+    program: PathBuf,
+    rustc_stamp: [u64; 4],
+    /// Original `rustc` args with `WORK`/`TARGET` marked via `Roots::mark` and
+    /// `--out-dir`/`-o`/`--emit`/`-C incremental=`/`--error-format`/`--json`/
+    /// `--diagnostic-width`/`--color` stripped.
+    args: Vec<Vec<u8>>,
+    /// Workspace-relative cwd.
+    cwd: PathBuf,
+    /// Filtered env vars with values marked via `Roots::mark`.
+    env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `TARGET`-relative `OUT_DIR` if the crate had a build script `OUT_DIR`.
+    out_dir_rel: Option<PathBuf>,
+    sources: Vec<SourceEntry>,
+    externs: Vec<PlanExtern>,
+    target_deps: Vec<TargetDep>,
+    guard_files: Vec<GuardFile>,
+    watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    captured_target_dir: PathBuf,
+}
+
+impl CheckPlan {
+    fn target_id_hash(&self) -> [u8; 16] {
+        let mut h = blake3::Hasher::new_derive_key("jato check_plan target v1");
+        h.update(&[u8::from(self.is_clippy), u8::from(self.test_harness)]);
+        h.update(self.package_name.as_bytes());
+        h.update(&[0]);
+        h.update(self.crate_name.as_bytes());
+        h.update(&[0]);
+        h.update(self.target_kind.as_bytes());
+        h.update(&[0]);
+        h.update(self.crate_root.as_os_str().as_bytes());
+        h.finalize().as_bytes()[..16].try_into().unwrap()
+    }
+
+    fn package_dir(&self) -> &Path {
+        self.package_manifest.parent().unwrap_or(Path::new(""))
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let json = serde_json::to_vec(self)?;
+        let mut comp = zstd::bulk::Compressor::new(1)?;
+        comp.include_checksum(true)?;
+        Ok(comp.compress(&json)?)
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let raw = zstd::bulk::decompress(bytes, 16 << 20).ok()?;
+        let plan: Self = serde_json::from_slice(&raw).ok()?;
+        (plan.version == CHECK_PLAN_VERSION).then_some(plan)
+    }
+}
+
+fn scope_prefix(scope_tag: u8, root: &Path) -> [u8; 33] {
+    let ctx = if scope_tag == SCOPE_WORKSPACE {
+        "jato check_plan ws v1"
+    } else {
+        "jato check_plan repo v1"
+    };
+    let mut h = blake3::Hasher::new_derive_key(ctx);
+    h.update(root.as_os_str().as_bytes());
+    let mut out = [0u8; 33];
+    out[0] = scope_tag;
+    out[1..33].copy_from_slice(h.finalize().as_bytes());
+    out
+}
+
+fn plan_db_key(scope_tag: u8, root: &Path, target_hash: &[u8; 16]) -> [u8; 49] {
+    let pref = scope_prefix(scope_tag, root);
+    let mut out = [0u8; 49];
+    out[0..33].copy_from_slice(&pref);
+    out[33..49].copy_from_slice(target_hash);
+    out
+}
+
+fn program_stamp(path: &Path) -> Option<[u64; 4]> {
+    let m = fs::metadata(path).ok()?;
+    Some([
+        m.dev(),
+        m.ino(),
+        m.size(),
+        ((m.mtime() as u64) << 20) ^ (m.mtime_nsec() as u64),
+    ])
+}
+
+fn resolve_program_path(program: &OsStr, env_map: &BTreeMap<OsString, OsString>) -> PathBuf {
+    let p = Path::new(program);
+    if p.components().count() > 1 {
+        return fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    }
+    if let Some(path_var) = env_map.get(OsStr::new("PATH")) {
+        for dir in env::split_paths(path_var) {
+            let cand = dir.join(p);
+            if cand.is_file() {
+                return fs::canonicalize(&cand).unwrap_or(cand);
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
+fn is_clippy_program(program: &Path) -> bool {
+    program
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|n| n.contains("clippy-driver"))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+// ---- recording CheckPlan from observed workspace unit compilation ----------
+
+/// Record/update a `CheckPlan` in `index-v3.mdbx` when a workspace `rustc` or
+/// `clippy-driver` compilation succeeds. Negligible overhead (~200 µs, ~1-2 KiB)
+/// and skipped automatically for third-party registry/git dependencies and build
+/// scripts.
+pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: &Report) {
+    if job.scope != Scope::Unit
+        || job.tool
+        || !job.facts.compiles()
+        || job.facts.reads_stdin
+        || job.facts.keeps_real_paths
+    {
+        return;
+    }
+    let (Some(work), Some(target), Some(source)) = (
+        job.roots.path(roots::WORK),
+        job.roots.path(roots::TARGET),
+        job.facts.source.as_deref(),
+    ) else {
+        crate::command::log("diag-rec", "skip: missing work/target/source");
+        return;
+    };
+    let canon_work = fs::canonicalize(work).unwrap_or_else(|_| work.to_path_buf());
+    let canon_source = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    let Ok(crate_root_rel) = canon_source
+        .strip_prefix(&canon_work)
+        .or_else(|_| source.strip_prefix(work))
+    else {
+        return;
+    };
+    let crate_root_rel = crate_root_rel.to_path_buf();
+
+    // Skip build scripts (`build.rs` executables).
+    let crate_name = job.facts.name.clone();
+    if crate_name == "build_script_build"
+        || crate_name.starts_with("build_script_")
+        || crate_root_rel.file_name() == Some(OsStr::new("build.rs"))
+    {
+        return;
+    }
+
+    let program = resolve_program_path(&job.request.program, &job.request.env);
+    let Some(rustc_stamp) = program_stamp(&program) else {
+        crate::command::log(
+            "diag-rec",
+            format_args!("skip: program_stamp failed for {}", program.display()),
+        );
+        return;
+    };
+    let is_clippy = is_clippy_program(&program);
+
+    let package_name = job
+        .request
+        .env
+        .get(OsStr::new("CARGO_PKG_NAME"))
+        .and_then(|v| v.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate_name.clone());
+
+    let package_manifest = job
+        .request
+        .env
+        .get(OsStr::new("CARGO_MANIFEST_PATH"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            job.request
+                .env
+                .get(OsStr::new("CARGO_MANIFEST_DIR"))
+                .map(|d| PathBuf::from(d).join("Cargo.toml"))
+        })
+        .and_then(|p| {
+            let c = fs::canonicalize(&p).unwrap_or(p);
+            c.strip_prefix(&canon_work).ok().map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| {
+            for anc in canon_source.ancestors().skip(1) {
+                let cand = anc.join("Cargo.toml");
+                if cand.is_file()
+                    && let Ok(rel) = cand.strip_prefix(&canon_work)
+                {
+                    return rel.to_path_buf();
+                }
+            }
+            PathBuf::from("Cargo.toml")
+        });
+
+    // Parse & normalize args: strip flags controlled by `diag`, extract
+    // crate_type, extra_filename, and `--extern` mappings.
+    let mut cleaned_args: Vec<Vec<u8>> = Vec::with_capacity(job.request.args.len());
+    let mut externs: Vec<PlanExtern> = Vec::new();
+    let mut crate_types: Vec<String> = Vec::new();
+    let mut extra_filename = String::new();
+    let raw_args = &job.request.args;
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        let s = arg.to_str();
+        // Strip `--out-dir`, `-o`, `--emit`, `--error-format`, `--json`,
+        // `--diagnostic-width`, `--color`, and `-C incremental=...`.
+        if matches!(
+            s,
+            Some(
+                "--out-dir"
+                    | "-o"
+                    | "--emit"
+                    | "--error-format"
+                    | "--json"
+                    | "--diagnostic-width"
+                    | "--color"
+            )
+        ) {
+            i += 2;
+            continue;
+        }
+        if s.is_some_and(|a| {
+            a.starts_with("--out-dir=")
+                || a.starts_with("--emit=")
+                || a.starts_with("--error-format=")
+                || a.starts_with("--json=")
+                || a.starts_with("--diagnostic-width=")
+                || a.starts_with("--color=")
+                || a.starts_with("-Cincremental=")
+                || a.starts_with("--codegen=incremental=")
+        }) {
+            i += 1;
+            continue;
+        }
+        if matches!(s, Some("-C" | "--codegen"))
+            && let Some(val) = raw_args.get(i + 1).and_then(|v| v.to_str())
+        {
+            if val.starts_with("incremental=") {
+                i += 2;
+                continue;
+            }
+            if let Some(ef) = val.strip_prefix("extra-filename=") {
+                extra_filename = ef.to_owned();
+            }
+            cleaned_args.push(job.roots.mark(arg.as_bytes()).into_owned());
+            cleaned_args.push(job.roots.mark(val.as_bytes()).into_owned());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s
+            .and_then(|a| {
+                a.strip_prefix("-C")
+                    .or_else(|| a.strip_prefix("--codegen="))
+            })
+            .and_then(|v| v.strip_prefix("extra-filename="))
+        {
+            extra_filename = val.to_owned();
+        }
+        if s == Some("--crate-type")
+            && let Some(val) = raw_args.get(i + 1).and_then(|v| v.to_str())
+        {
+            crate_types.push(val.to_owned());
+            cleaned_args.push(job.roots.mark(arg.as_bytes()).into_owned());
+            cleaned_args.push(job.roots.mark(val.as_bytes()).into_owned());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s.and_then(|a| a.strip_prefix("--crate-type=")) {
+            crate_types.push(val.to_owned());
+        }
+        if s == Some("--extern")
+            && let Some(val) = raw_args.get(i + 1).and_then(|v| v.to_str())
+        {
+            if let Some((ename, epath)) = val.split_once('=') {
+                let full = job.request.cwd.join(epath);
+                let (r, rel) = job.roots.split(&full);
+                if r == roots::TARGET {
+                    let stem = rel
+                        .file_stem()
+                        .and_then(OsStr::to_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    externs.push(PlanExtern {
+                        name: ename.to_owned(),
+                        target_rel: rel.to_path_buf(),
+                        stem,
+                    });
+                }
+            }
+            cleaned_args.push(job.roots.mark(arg.as_bytes()).into_owned());
+            cleaned_args.push(job.roots.mark(val.as_bytes()).into_owned());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s.and_then(|a| a.strip_prefix("--extern="))
+            && let Some((ename, epath)) = val.split_once('=')
+        {
+            let full = job.request.cwd.join(epath);
+            let (r, rel) = job.roots.split(&full);
+            if r == roots::TARGET {
+                let stem = rel
+                    .file_stem()
+                    .and_then(OsStr::to_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                externs.push(PlanExtern {
+                    name: ename.to_owned(),
+                    target_rel: rel.to_path_buf(),
+                    stem,
+                });
+            }
+        }
+        cleaned_args.push(job.roots.mark(arg.as_bytes()).into_owned());
+        i += 1;
+    }
+
+    let target_kind = if crate_types.iter().any(|t| t == "proc-macro") {
+        "proc-macro"
+    } else if job.facts.test_harness {
+        "test"
+    } else if crate_types.iter().any(|t| t == "bin") {
+        "bin"
+    } else if crate_types.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
+        )
+    }) {
+        "lib"
+    } else {
+        "other"
+    }
+    .to_owned();
+
+    // Determine produced `.rmeta` filename and stem from observed outputs (or synthesize).
+    let (produced_stem, produced_rmeta_name) = manifest
+        .outputs
+        .iter()
+        .filter(|o| o.root == roots::TARGET)
+        .find_map(|o| {
+            let ext = o.path.extension()?.to_str()?;
+            if matches!(ext, "rmeta" | "rlib") {
+                let stem = o.path.file_stem()?.to_str()?.to_owned();
+                let rmeta = format!("{stem}.rmeta");
+                Some((stem, rmeta))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            let prefix = if target_kind == "lib" || target_kind == "proc-macro" {
+                "lib"
+            } else {
+                ""
+            };
+            let stem = format!("{prefix}{crate_name}{extra_filename}");
+            let rmeta = format!("{stem}.rmeta");
+            (stem, rmeta)
+        });
+
+    let profile_deps_rel = job
+        .facts
+        .hint
+        .as_deref()
+        .and_then(|h| {
+            let (r, rel) = job.roots.split(h);
+            (r == roots::TARGET).then(|| rel.to_path_buf())
+        })
+        .unwrap_or_else(|| PathBuf::from("debug/deps"));
+
+    let cwd_rel = fs::canonicalize(&job.request.cwd)
+        .unwrap_or_else(|_| job.request.cwd.clone())
+        .strip_prefix(&canon_work)
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
+
+    // Collect filtered environment variables with roots marked.
+    let watched_env_keys: HashSet<&[u8]> = manifest.env.iter().map(|(k, _)| k.as_slice()).collect();
+    let mut env_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut out_dir_rel: Option<PathBuf> = None;
+    for (k, v) in &job.request.env {
+        let kb = k.as_bytes();
+        if kb == b"OUT_DIR" {
+            let p = Path::new(v);
+            let (r, rel) = job.roots.split(p);
+            if r == roots::TARGET {
+                out_dir_rel = Some(rel.to_path_buf());
+            }
+        }
+        let keep = kb == b"PATH"
+            || kb == b"LD_LIBRARY_PATH"
+            || kb == b"HOME"
+            || crate::facts::keyed(kb)
+            || watched_env_keys.contains(kb);
+        if !keep
+            || kb.starts_with(b"JATO_")
+            || kb == b"RUSTC_WRAPPER"
+            || kb == b"RUSTC_WORKSPACE_WRAPPER"
+            || kb == b"LD_PRELOAD"
+            || kb == b"CARGO_MAKEFLAGS"
+        {
+            continue;
+        }
+        env_pairs.push((kb.to_vec(), job.roots.mark(v.as_bytes()).into_owned()));
+    }
+
+    // Collect observed workspace `.rs` sources + their digests.
+    let mut sources_map: BTreeMap<PathBuf, Digest> = BTreeMap::new();
+    for inp in &manifest.inputs {
+        if inp.root == roots::WORK
+            && inp.path.extension() == Some(OsStr::new("rs"))
+            && let State::File(digest) = inp.state
+        {
+            sources_map.insert(inp.path.clone(), digest);
+        }
+    }
+    if !sources_map.contains_key(&crate_root_rel)
+        && let Ok((digest, _, _)) = scan::digest_file(&canon_source, &[])
+    {
+        sources_map.insert(crate_root_rel.clone(), digest);
+    }
+    let sources: Vec<SourceEntry> = sources_map
+        .into_iter()
+        .map(|(rel_path, digest)| SourceEntry { rel_path, digest })
+        .collect();
+
+    // Collect every file inside `TARGET` read by `rustc` (`.rmeta`, `.rlib`, `.so`,
+    // `OUT_DIR` generated files, etc.) with its raw CAS object digest so cold
+    // sibling worktrees can reflink them straight from `objects/`!
+    let mut target_deps_map: BTreeMap<PathBuf, TargetDep> = BTreeMap::new();
+    let stamps = store.stamps();
+    for (path, access) in &report.paths {
+        if !access.read {
+            continue;
+        }
+        let (r, rel) = job.roots.split(path);
+        if r != roots::TARGET {
+            continue;
+        }
+        if rel
+            .components()
+            .any(|c| c.as_os_str() == OsStr::new("incremental"))
+        {
+            continue;
+        }
+        let Some(stamp) = access.stamp else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let raw_digest = stamps
+            .get(&stamp)
+            .or_else(|| {
+                stamps
+                    .get_matching(stamp.dev, stamp.ino, |k| {
+                        k.same_contents(&stamp) && stamp.ctime >= k.ctime
+                    })
+                    .map(|(_, d)| d)
+            })
+            .or_else(|| {
+                if path.extension() == Some(OsStr::new("rlib")) {
+                    let s = Stamp::of(&meta);
+                    stamps.get(&s)
+                } else {
+                    manifest.inputs.iter().find_map(|inp| {
+                        if inp.root == roots::TARGET && inp.path == rel {
+                            if let State::File(d) = inp.state {
+                                Some(d)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                }
+            });
+        let Some(digest) = raw_digest else {
+            continue;
+        };
+        if !store.has_object(&digest) {
+            continue;
+        }
+        target_deps_map.insert(
+            rel.to_path_buf(),
+            TargetDep {
+                rel_path: rel.to_path_buf(),
+                digest,
+                size: meta.len(),
+                mode: meta.mode() & 0o777,
+            },
+        );
+    }
+
+    // Build structural guard file list for <1 ms invalidation via `stamps-v3.cache`.
+    let mut guard_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for rel in [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        ".cargo/config",
+        "rust-toolchain.toml",
+        "rust-toolchain",
+        "clippy.toml",
+        ".clippy.toml",
+    ] {
+        guard_paths.insert(PathBuf::from(rel));
+    }
+    guard_paths.insert(package_manifest.clone());
+    if let Some(pkg_dir) = package_manifest.parent() {
+        let build_rs = if pkg_dir.as_os_str().is_empty() {
+            PathBuf::from("build.rs")
+        } else {
+            pkg_dir.join("build.rs")
+        };
+        guard_paths.insert(build_rs);
+    }
+    let mut guard_files = Vec::with_capacity(guard_paths.len());
+    for rel in guard_paths {
+        let full = canon_work.join(&rel);
+        let digest = digest_file_fast(&full, stamps);
+        guard_files.push(GuardFile {
+            rel_path: rel,
+            digest,
+        });
+    }
+
+    // Only watch user-controlled env vars (e.g. `env!("FOO")`) against the
+    // caller's shell environment; Cargo-synthesized env vars (`CARGO_*`,
+    // `CLIPPY_*`, `OUT_DIR`, `TARGET`, `HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`,
+    // `RUSTC*`) are already captured and replayed verbatim in `plan.env`.
+    let is_cargo_managed_env = |k: &[u8]| -> bool {
+        k.starts_with(b"CARGO_")
+            || k.starts_with(b"CLIPPY_")
+            || k.starts_with(b"RUSTC")
+            || k.starts_with(b"DEP_")
+            || matches!(
+                k,
+                b"CARGO"
+                    | b"OUT_DIR"
+                    | b"TARGET"
+                    | b"HOST"
+                    | b"PROFILE"
+                    | b"OPT_LEVEL"
+                    | b"DEBUG"
+                    | b"NUM_JOBS"
+                    | b"LD_LIBRARY_PATH"
+                    | b"PATH"
+            )
+    };
+    let watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)> = manifest
+        .env
+        .iter()
+        .filter(|(k, _)| !is_cargo_managed_env(k))
+        .cloned()
+        .collect();
+
+    let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let plan = CheckPlan {
+        version: CHECK_PLAN_VERSION,
+        recorded_at_secs: now_secs(),
+        is_clippy,
+        package_name,
+        package_manifest,
+        crate_name,
+        target_kind,
+        test_harness: job.facts.test_harness,
+        crate_root: crate_root_rel,
+        extra_filename,
+        produced_rmeta_name,
+        produced_stem,
+        profile_deps_rel,
+        program,
+        rustc_stamp,
+        args: cleaned_args,
+        cwd: cwd_rel,
+        env: env_pairs,
+        out_dir_rel,
+        sources,
+        externs,
+        target_deps: target_deps_map.into_values().collect(),
+        guard_files,
+        watched_env,
+        captured_target_dir: canon_target,
+    };
+
+    let encoded = match plan.encode() {
+        Ok(b) => b,
+        Err(e) => {
+            crate::command::log("diag-rec", format_args!("skip: encode failed: {e:#}"));
+            return;
+        }
+    };
+    let tid = plan.target_id_hash();
+    let ws_key = plan_db_key(SCOPE_WORKSPACE, &canon_work, &tid);
+    crate::command::log(
+        "diag-rec",
+        format_args!(
+            "recorded CheckPlan pkg={} crate={} clippy={} ws={} bytes={}",
+            plan.package_name,
+            plan.crate_name,
+            plan.is_clippy,
+            canon_work.display(),
+            encoded.len()
+        ),
+    );
+    if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
+        let repo_key = plan_db_key(SCOPE_REPO, &git_dir, &tid);
+        store.put_check_plans(&[(&ws_key, &encoded), (&repo_key, &encoded)]);
+    } else {
+        store.put_check_plans(&[(&ws_key, &encoded)]);
+    }
+}
+
+/// Fast lock-free BLAKE3 file digest backed by `stamps-v3.cache` (~30 ns on hit).
+/// Returns `None` if the file does not exist or is not a regular file.
+fn digest_file_fast(path: &Path, stamps: &crate::stamps::StampCache) -> Option<Digest> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = Stamp::of(&meta);
+    if let Some(d) = stamps.get(&stamp) {
+        return Some(d);
+    }
+    let (digest, read, _) = scan::digest_file(path, &[]).ok()?;
+    if stamp.same_contents(&read) {
+        stamps.put(&read, digest);
+    }
+    Some(digest)
+}
+
+// ---- structured output types -----------------------------------------------
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct DiagItem {
+    file: String,
+    line: u32,
+    col: u32,
+    end_line: u32,
+    end_col: u32,
+    severity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    message: String,
+}
+
+fn severity_rank(name: &str) -> Result<u8> {
+    match name.to_ascii_lowercase().as_str() {
+        "error" | "err" => Ok(1),
+        "warning" | "warn" => Ok(2),
+        "info" | "information" => Ok(3),
+        "hint" => Ok(4),
+        other => bail!("invalid --severity `{other}` (expected error, warning, info, or hint)"),
+    }
+}
+
+fn severity_name(rank: u8) -> &'static str {
+    match rank {
+        1 => "error",
+        2 => "warning",
+        3 => "info",
+        _ => "hint",
+    }
+}
+
+fn parse_timeout(raw: &str) -> Result<u64> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&v| (1..=MAX_TIMEOUT_SECS).contains(&v))
+        .with_context(|| format!("--timeout expects an integer between 1 and {MAX_TIMEOUT_SECS}"))
+}
+
+fn next_flag_value<'a>(args: &'a [OsString], i: &mut usize, flag: &str) -> Result<&'a OsStr> {
+    if *i + 1 >= args.len() {
+        bail!("missing value for `{flag}`");
+    }
+    *i += 1;
+    Ok(args[*i].as_os_str())
+}
+
+fn display_path(path: &Path, base: &Path) -> String {
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+fn resolve_manifest_path(cwd: &Path, raw: &Path) -> Result<PathBuf> {
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        cwd.join(raw)
+    };
+    if !abs.is_file() {
+        bail!("manifest path not found: {}", raw.display());
+    }
+    Ok(fs::canonicalize(&abs).unwrap_or(abs))
+}
+
+fn resolve_workspace_root(hint: Option<&Path>) -> Result<PathBuf> {
+    let start = match hint {
+        Some(p) => {
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                env::current_dir()?.join(p)
+            };
+            let canon = fs::canonicalize(&abs).unwrap_or(abs);
+            if canon.is_file() {
+                canon.parent().unwrap_or(&canon).to_path_buf()
+            } else {
+                canon
+            }
+        }
+        None => {
+            let cwd = env::current_dir()?;
+            fs::canonicalize(&cwd).unwrap_or(cwd)
+        }
+    };
+    Ok(roots::workspace_above(&start)
+        .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
+        .unwrap_or(start))
+}
+
+fn nearest_crate_root(from: &Path) -> PathBuf {
+    for dir in from.ancestors() {
+        if dir.join("Cargo.toml").is_file() {
+            return dir.to_path_buf();
+        }
+    }
+    from.to_path_buf()
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries = fs::read_dir(dir)
+        .with_context(|| format!("listing Rust files in {}", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name == "target" || name.as_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .with_context(|| format!("examining {}", path.display()))?;
+        if ft.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if ft.is_file() && path.extension().is_some_and(|e| e == "rs") {
+            out.push(fs::canonicalize(&path).unwrap_or(path));
+        }
+    }
+    Ok(())
+}
+
+fn parse_git_porcelain_z(
+    stdout: &[u8],
+    repo_root: &Path,
+    workspace_root: &Path,
+) -> BTreeSet<PathBuf> {
+    let mut present = BTreeSet::new();
+    let mut entries = stdout.split(|&b| b == 0);
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let status = &entry[..2];
+        let path = repo_root.join(OsStr::from_bytes(&entry[3..]));
+        if path.extension() == Some(OsStr::new("rs"))
+            && path.starts_with(workspace_root)
+            && let Ok(canon) = fs::canonicalize(&path)
+            && canon.starts_with(workspace_root)
+            && canon.is_file()
+        {
+            present.insert(canon);
+        }
+        if status.iter().any(|s| matches!(s, b'R' | b'C')) {
+            let _ = entries.next();
+        }
+    }
+    present
+}
+
+fn git_modified_rs_files(workspace_root: &Path) -> Option<BTreeSet<PathBuf>> {
+    let out = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            "*.rs",
+        ])
+        .current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let top_out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let repo_root = if top_out.status.success() {
+        let raw = top_out
+            .stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&top_out.stdout);
+        let p = PathBuf::from(OsStr::from_bytes(raw));
+        fs::canonicalize(&p).unwrap_or(p)
+    } else {
+        workspace_root.to_path_buf()
+    };
+    Some(parse_git_porcelain_z(
+        &out.stdout,
+        &repo_root,
+        workspace_root,
+    ))
+}
+
+fn file_has_inline_tests(path: &Path, editor_buffers: &BTreeMap<PathBuf, String>) -> bool {
+    let owned;
+    let text = match editor_buffers.get(path) {
+        Some(buf) => buf.as_str(),
+        None => match fs::read_to_string(path) {
+            Ok(s) => {
+                owned = s;
+                owned.as_str()
+            }
+            Err(_) => return true,
+        },
+    };
+    text.contains("cfg(test)")
+        || text.contains("#[test]")
+        || text.contains("::test]")
+        || text.contains("::test(")
+}
+
+// ---- unsaved editor buffer overlay -----------------------------------------
+
+struct EditorOverlay {
+    temp: tempfile::TempDir,
+    files: Vec<(PathBuf, PathBuf)>,
+    paths: Vec<PathBuf>,
+}
+
+impl EditorOverlay {
+    fn prepare(workspace: &Path, buffers: &BTreeMap<PathBuf, String>) -> Result<Option<Self>> {
+        if buffers.is_empty() {
+            return Ok(None);
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("jato-diag-editor-")
+            .tempdir()?;
+        let mut files = Vec::new();
+        let mut paths = Vec::new();
+        for (path, text) in buffers {
+            if !path.starts_with(workspace)
+                || path.extension() != Some(OsStr::new("rs"))
+                || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            {
+                return Ok(None);
+            }
+            let copy = temp.path().join(files.len().to_string());
+            fs::write(&copy, text)?;
+            files.push((copy, path.clone()));
+            paths.push(path.clone());
+        }
+        Ok(Some(Self { temp, files, paths }))
+    }
+
+    fn apply_direct(&self, cmd: &mut Command) -> Result<()> {
+        crate::mount::attach_files(cmd, &self.files)?;
+        Ok(())
+    }
+
+    fn apply_cargo(&self, cmd: &mut Command) -> Result<()> {
+        let dir = self.temp.path();
+        cmd.env("CARGO_TARGET_DIR", dir.join("target"))
+            .env("CARGO_BUILD_BUILD_DIR", dir.join("build"))
+            .env("JATO_CACHE_DIR", dir.join("cache"))
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env("JATO_WHOLE_BUILDS", "0");
+        crate::mount::attach_files(cmd, &self.files)?;
+        Ok(())
+    }
+}
+
+// ---- isolated per-worktree overlay management ------------------------------
+
+struct DiagOverlay {
+    dir: PathBuf,
+    _lock: Option<OfdLock>,
+    ephemeral: bool,
+}
+
+impl DiagOverlay {
+    fn acquire(cache_dir: &Path, workspace: &Path, is_clippy: bool) -> Result<Self> {
+        let root = cache_dir.join("diag");
+        fs::create_dir_all(&root)?;
+        let mut h = blake3::Hasher::new_derive_key("jato diag overlay v1");
+        h.update(&[u8::from(is_clippy)]);
+        h.update(workspace.as_os_str().as_bytes());
+        let name = h.finalize().to_hex()[..16].to_owned();
+        let offset = key_offset("jato diag overlay lock v1", name.as_bytes());
+        if let Ok(Some(lock)) = OfdLock::try_lock(cache_dir, "diag-overlay", offset) {
+            let dir = root.join(&name);
+            fs::create_dir_all(dir.join("deps"))?;
+            fs::create_dir_all(dir.join("inc"))?;
+            let _ = fs::write(dir.join(".last-used"), b"");
+            prune_diag_overlays(cache_dir, &root, Some(&name));
+            return Ok(Self {
+                dir,
+                _lock: Some(lock),
+                ephemeral: false,
+            });
+        }
+        // Concurrent `jato diag` in the exact same worktree: use a private
+        // ephemeral directory so two callers never block or clobber each other.
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let dir = root.join(format!("tmp-{}-{id}", std::process::id()));
+        fs::create_dir_all(dir.join("deps"))?;
+        fs::create_dir_all(dir.join("inc"))?;
+        Ok(Self {
+            dir,
+            _lock: None,
+            ephemeral: true,
+        })
+    }
+}
+
+impl Drop for DiagOverlay {
+    fn drop(&mut self) {
+        if self.ephemeral {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Auto-prune `<cache>/diag/*` overlays beyond 64 worktrees or > 7 days idle,
+/// plus dead-PID ephemeral `tmp-*` directories, never touching locked overlays.
+pub fn prune_diag_overlays(cache_dir: &Path, diag_root: &Path, skip_name: Option<&str>) {
+    let Ok(entries) = fs::read_dir(diag_root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(DIAG_OVERLAY_MAX_AGE_SECS);
+    let mut persistent: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if skip_name == Some(name_str) {
+            continue;
+        }
+        if let Some(rest) = name_str.strip_prefix("tmp-") {
+            let dead = rest
+                .split('-')
+                .next()
+                .and_then(|p| p.parse::<u32>().ok())
+                .is_some_and(|pid| !crate::sweep::pid_alive(pid));
+            if dead {
+                let _ = fs::remove_dir_all(&path);
+            }
+            continue;
+        }
+        let mtime = fs::metadata(path.join(".last-used"))
+            .or_else(|_| fs::metadata(&path))
+            .and_then(|m| m.modified())
+            .unwrap_or(now);
+        persistent.push((mtime, name_str.to_owned(), path));
+    }
+    persistent.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (idx, (mtime, name, path)) in persistent.into_iter().enumerate() {
+        let over_cap = idx >= DIAG_OVERLAY_MAX_DIRS;
+        let aged_out = now.duration_since(mtime).unwrap_or_default() >= max_age;
+        if !over_cap && !aged_out {
+            continue;
+        }
+        let offset = key_offset("jato diag overlay lock v1", name.as_bytes());
+        if let Ok(Some(_lock)) = OfdLock::try_lock(cache_dir, "diag-overlay", offset) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+// ---- direct rustc / clippy-driver engine -----------------------------------
+
+struct DiagRunResult {
+    diags: Vec<DiagItem>,
+    failed: bool,
+    other_failed: bool,
+    packages: Vec<String>,
+    unverified_files: Vec<String>,
+    source_tag: &'static str,
+    mode_tag: &'static str,
+}
+
+enum DirectOutcome {
+    Complete(DiagRunResult),
+    Fallback(&'static str),
+}
+
+fn load_workspace_plans(
+    store: &Store,
+    workspace_root: &Path,
+    want_clippy: bool,
+) -> (Vec<CheckPlan>, bool) {
+    let now = now_secs();
+    let mut relocated = false;
+    let mut raw = store.list_check_plans(&scope_prefix(SCOPE_WORKSPACE, workspace_root));
+    if raw.is_empty()
+        && let Some(git_dir) = crate::ra::git_common_dir(workspace_root)
+    {
+        raw = store.list_check_plans(&scope_prefix(SCOPE_REPO, &git_dir));
+        relocated = !raw.is_empty();
+    }
+    let mut best: HashMap<[u8; 16], CheckPlan> = HashMap::new();
+    for blob in raw {
+        let Some(plan) = CheckPlan::decode(&blob) else {
+            continue;
+        };
+        if plan.is_clippy != want_clippy {
+            continue;
+        }
+        if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
+            continue;
+        }
+        let tid = plan.target_id_hash();
+        match best.get(&tid) {
+            Some(prev) if prev.recorded_at_secs >= plan.recorded_at_secs => (),
+            _ => {
+                best.insert(tid, plan);
+            }
+        }
+    }
+    (best.into_values().collect(), relocated)
+}
+
+fn plan_guards_valid(
+    plan: &CheckPlan,
+    workspace_root: &Path,
+    stamps: &crate::stamps::StampCache,
+    relocated: bool,
+) -> bool {
+    // 1. Verify compiler binary unchanged.
+    if program_stamp(&plan.program) != Some(plan.rustc_stamp) {
+        return false;
+    }
+    // 2. Verify structural workspace/package files unchanged via lock-free stamps.
+    for guard in &plan.guard_files {
+        let full = workspace_root.join(&guard.rel_path);
+        let cur = digest_file_fast(&full, stamps);
+        if cur != guard.digest {
+            // In library repos where `Cargo.lock` is gitignored, a fresh sibling
+            // worktree won't have `Cargo.lock` on disk yet even though every
+            // `Cargo.toml` matches identically.
+            if relocated
+                && guard.rel_path == Path::new("Cargo.lock")
+                && guard.digest.is_some()
+                && cur.is_none()
+            {
+                continue;
+            }
+            return false;
+        }
+    }
+    // 3. Verify `env!()` / `option_env!()` variables match current process env.
+    for (k, expected) in &plan.watched_env {
+        let cur = env::var_os(OsStr::from_bytes(k)).map(|v| v.as_bytes().to_vec());
+        if &cur != expected {
+            return false;
+        }
+    }
+    true
+}
+
+fn plan_sources_changed(
+    plan: &CheckPlan,
+    workspace_root: &Path,
+    stamps: &crate::stamps::StampCache,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+) -> bool {
+    for src in &plan.sources {
+        let full = workspace_root.join(&src.rel_path);
+        if let Some(buf) = editor_buffers.get(&full) {
+            if blake3::hash(buf.as_bytes()).as_bytes() != &src.digest {
+                return true;
+            }
+            continue;
+        }
+        if digest_file_fast(&full, stamps) != Some(src.digest) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the checkout's Cargo target directory (respecting `CARGO_TARGET_DIR`).
+fn resolve_target_dir(workspace_root: &Path) -> PathBuf {
+    if let Some(t) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(t);
+        let abs = if p.is_absolute() {
+            p
+        } else {
+            env::current_dir().map_or_else(|_| workspace_root.join(&p), |c| c.join(&p))
+        };
+        return fs::canonicalize(&abs).unwrap_or(abs);
+    }
+    let default = workspace_root.join("target");
+    fs::canonicalize(&default).unwrap_or(default)
+}
+
+fn parse_rustc_json_diagnostics(
+    stderr_bytes: &[u8],
+    workspace_root: &Path,
+    base: &Path,
+    filter_set: &HashSet<PathBuf>,
+    max_sev: u8,
+    source_label: &str,
+) -> (Vec<DiagItem>, bool, bool, bool) {
+    let mut diags = Vec::new();
+    let mut saw_filtered_error = false;
+    let mut saw_other_error = false;
+    let mut needs_cargo_fallback = false;
+
+    for line in stderr_bytes.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        // Direct `rustc --error-format=json` emits diagnostic JSON objects directly
+        // (with `"$message_type": "diagnostic"` or `"level"`).
+        let level = msg.get("level").and_then(Value::as_str).unwrap_or("");
+        let sev_num: u8 = match level {
+            "error" | "error: internal compiler error" => 1,
+            "warning" => 2,
+            "note" => 3,
+            "help" => 4,
+            _ => continue,
+        };
+        let text = msg
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let code = msg
+            .pointer("/code/code")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if sev_num == 1
+            && (matches!(code.as_deref(), Some("E0463" | "E0514" | "E0460" | "E0464"))
+                || text.contains("couldn't read") && text.contains("/out/")
+                || text.contains("can't find crate"))
+        {
+            needs_cargo_fallback = true;
+        }
+        let spans = msg
+            .get("spans")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let primary = spans
+            .iter()
+            .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
+            .or_else(|| spans.first());
+        let Some(span) = primary else {
+            if text.starts_with("aborting due to")
+                || text.contains("warning emitted")
+                || text.contains("warnings emitted")
+            {
+                continue;
+            }
+            if sev_num == 1 {
+                if filter_set.is_empty() {
+                    saw_filtered_error = true;
+                } else {
+                    saw_other_error = true;
+                }
+            }
+            if filter_set.is_empty() && sev_num <= max_sev {
+                diags.push(DiagItem {
+                    file: String::new(),
+                    line: 0,
+                    col: 0,
+                    end_line: 0,
+                    end_col: 0,
+                    severity: severity_name(sev_num).to_owned(),
+                    code,
+                    source: Some(source_label.to_owned()),
+                    message: text.to_owned(),
+                });
+            }
+            continue;
+        };
+        let Some(fname) = span.get("file_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let full_path = {
+            let p = Path::new(fname);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                workspace_root.join(p)
+            };
+            fs::canonicalize(&joined).unwrap_or(joined)
+        };
+        if !filter_set.is_empty() && !filter_set.contains(&full_path) {
+            if sev_num == 1 {
+                saw_other_error = true;
+            }
+            continue;
+        }
+        if sev_num == 1 {
+            saw_filtered_error = true;
+        }
+        if sev_num > max_sev {
+            continue;
+        }
+        let line_start = span.get("line_start").and_then(Value::as_u64).unwrap_or(1) as u32;
+        let col_start = span
+            .get("column_start")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as u32;
+        let line_end = span
+            .get("line_end")
+            .and_then(Value::as_u64)
+            .unwrap_or(line_start as u64) as u32;
+        let col_end = span
+            .get("column_end")
+            .and_then(Value::as_u64)
+            .unwrap_or(col_start as u64) as u32;
+        let label = span
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|l| !l.is_empty());
+        let full_msg = match label {
+            Some(l) if !text.contains(l) => format!("{text}: {l}"),
+            _ => text.to_owned(),
+        };
+        diags.push(DiagItem {
+            file: display_path(&full_path, base),
+            line: line_start,
+            col: col_start,
+            end_line: line_end,
+            end_col: col_end,
+            severity: severity_name(sev_num).to_owned(),
+            code,
+            source: Some(source_label.to_owned()),
+            message: full_msg,
+        });
+    }
+    (
+        diags,
+        saw_filtered_error,
+        saw_other_error,
+        needs_cargo_fallback,
+    )
+}
+
+fn parse_depfile_sources(depfile: &Path, workspace_root: &Path, covered: &mut HashSet<PathBuf>) {
+    let Ok(file) = File::open(depfile) else {
+        return;
+    };
+    for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+        let Some(raw) = line.strip_suffix(b":") else {
+            continue;
+        };
+        // Unescape `\ ` in Make depfiles.
+        let mut unescaped = Vec::with_capacity(raw.len());
+        let mut idx = 0;
+        while idx < raw.len() {
+            if raw[idx] == b'\\' && idx + 1 < raw.len() && raw[idx + 1] == b' ' {
+                unescaped.push(b' ');
+                idx += 2;
+            } else {
+                unescaped.push(raw[idx]);
+                idx += 1;
+            }
+        }
+        let p = Path::new(OsStr::from_bytes(&unescaped));
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workspace_root.join(p)
+        };
+        covered.insert(fs::canonicalize(&full).unwrap_or(full));
+    }
+}
+
+fn capture_command_with_deadline(
+    mut cmd: Command,
+    cwd: &Path,
+    deadline: Instant,
+    timeout_secs: u64,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .process_group(0)
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?);
+    let mut child = cmd.spawn().context("starting compiler for diagnostics")?;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "timed out after {} s checking with rustc. Compiler verification is incomplete.",
+                timeout_secs
+            );
+        }
+        thread::sleep(Duration::from_millis(15));
+    };
+    stdout.rewind()?;
+    stderr.rewind()?;
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+    stdout.read_to_end(&mut out_bytes)?;
+    stderr.read_to_end(&mut err_bytes)?;
+    Ok((status, out_bytes, err_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_direct_diag(
+    store: &mut Store,
+    workspace_root: &Path,
+    canon_cwd: &Path,
+    target_files: &[PathBuf],
+    packages: &[OsString],
+    workspace_all: bool,
+    want_clippy: bool,
+    max_sev: u8,
+    deadline: Instant,
+    timeout_secs: u64,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+    editor_overlay: Option<&EditorOverlay>,
+) -> Result<DirectOutcome> {
+    let (plans, relocated) = load_workspace_plans(store, workspace_root, want_clippy);
+    if plans.is_empty() {
+        return Ok(DirectOutcome::Fallback("no recorded CheckPlan"));
+    }
+
+    // Index plans by index & produced stem for DAG resolution.
+    let mut by_stem: HashMap<String, usize> = HashMap::new();
+    for (idx, plan) in plans.iter().enumerate() {
+        if !plan.test_harness {
+            by_stem.insert(plan.produced_stem.clone(), idx);
+        }
+    }
+
+    // 1. Select initially requested plans.
+    let mut selected: BTreeSet<usize> = BTreeSet::new();
+    if workspace_all && target_files.is_empty() {
+        for idx in 0..plans.len() {
+            selected.insert(idx);
+        }
+    } else if !packages.is_empty() {
+        let want_pkgs: HashSet<String> = packages
+            .iter()
+            .filter_map(|p| p.to_str().map(str::to_owned))
+            .collect();
+        let mut found_pkgs: HashSet<String> = HashSet::new();
+        for (idx, plan) in plans.iter().enumerate() {
+            if want_pkgs.contains(&plan.package_name) {
+                found_pkgs.insert(plan.package_name.clone());
+                selected.insert(idx);
+            }
+        }
+        if found_pkgs.len() < want_pkgs.len() {
+            return Ok(DirectOutcome::Fallback(
+                "missing CheckPlan for requested package",
+            ));
+        }
+    } else {
+        for file in target_files {
+            let Ok(rel) = file.strip_prefix(workspace_root) else {
+                return Ok(DirectOutcome::Fallback("file outside workspace"));
+            };
+            let mut matched: Vec<usize> = plans
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.sources.iter().any(|s| s.rel_path == rel))
+                .map(|(idx, _)| idx)
+                .collect();
+            if matched.is_empty() {
+                // Newly added module under `<pkg>/src/` (not `src/bin/`)?
+                let owner_pkg_plans: Vec<usize> = plans
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        let pkg_dir = p.package_dir();
+                        if let Ok(in_pkg) = rel.strip_prefix(pkg_dir) {
+                            let mut comps = in_pkg.components();
+                            let first = comps.next().and_then(|c| c.as_os_str().to_str());
+                            let second = comps.next().and_then(|c| c.as_os_str().to_str());
+                            first == Some("src") && second != Some("bin")
+                        } else {
+                            false
+                        }
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if owner_pkg_plans.is_empty() {
+                    return Ok(DirectOutcome::Fallback("unmapped file or new target"));
+                }
+                matched = owner_pkg_plans;
+            }
+            let has_inline_tests = file_has_inline_tests(file, editor_buffers);
+            if has_inline_tests {
+                let mut need_test_harness = false;
+                let mut extra_tests = Vec::new();
+                for &idx in &matched {
+                    let p = &plans[idx];
+                    if p.test_harness {
+                        continue;
+                    }
+                    let sibling_test = plans.iter().enumerate().find(|(_, cand)| {
+                        cand.test_harness
+                            && cand.package_name == p.package_name
+                            && cand.crate_root == p.crate_root
+                    });
+                    match sibling_test {
+                        Some((tidx, _)) => extra_tests.push(tidx),
+                        None => need_test_harness = true,
+                    }
+                }
+                if need_test_harness {
+                    return Ok(DirectOutcome::Fallback("missing test-harness CheckPlan"));
+                }
+                matched.extend(extra_tests);
+            }
+            for idx in matched {
+                selected.insert(idx);
+            }
+        }
+    }
+
+    if selected.is_empty() {
+        return Ok(DirectOutcome::Fallback("no plans matched"));
+    }
+
+    // 2. Pull in any dirty or unbuilt upstream workspace dependencies so
+    //    multi-crate edits compile cleanly in topological order.
+    let stamps = store.stamps();
+    let effective_target = resolve_target_dir(workspace_root);
+    let mut to_run: BTreeSet<usize> = selected.clone();
+    let mut queue: Vec<usize> = selected.iter().copied().collect();
+    let mut visited: HashSet<usize> = selected.iter().copied().collect();
+    while let Some(idx) = queue.pop() {
+        let plan = &plans[idx];
+        for ext in &plan.externs {
+            let Some(&up_idx) = by_stem.get(&ext.stem) else {
+                continue;
+            };
+            if to_run.contains(&up_idx) {
+                continue;
+            }
+            let up = &plans[up_idx];
+            let up_changed = plan_sources_changed(up, workspace_root, stamps, editor_buffers);
+            let up_present = effective_target.join(&ext.target_rel).is_file()
+                || plan
+                    .target_deps
+                    .iter()
+                    .any(|d| d.rel_path == ext.target_rel);
+            if up_changed || !up_present {
+                to_run.insert(up_idx);
+                if visited.insert(up_idx) {
+                    queue.push(up_idx);
+                }
+            }
+        }
+    }
+
+    // 3. Validate guards & proc-macro exclusions across the whole runnable subgraph.
+    for &idx in &to_run {
+        let plan = &plans[idx];
+        if plan.target_kind == "proc-macro" {
+            return Ok(DirectOutcome::Fallback("proc-macro crate requires Cargo"));
+        }
+        if !plan_guards_valid(plan, workspace_root, stamps, relocated) {
+            return Ok(DirectOutcome::Fallback("structural guard file changed"));
+        }
+    }
+
+    // 4. Prepare isolated per-worktree overlay and materialize any missing
+    //    upstream target dependencies (`.rmeta`/`.rlib`/`.so`/`OUT_DIR`) from CAS.
+    let overlay = DiagOverlay::acquire(&store.dir, workspace_root, want_clippy)?;
+    let overlay_deps = overlay.dir.join("deps");
+    let overlay_inc = overlay.dir.join("inc");
+    let overlay_target = overlay.dir.join("target");
+
+    let rebuilt_stems: HashSet<&str> = to_run
+        .iter()
+        .map(|&idx| plans[idx].produced_stem.as_str())
+        .collect();
+
+    let mut materialized_rel: HashSet<PathBuf> = HashSet::new();
+    let mut materialized_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for &idx in &to_run {
+        let plan = &plans[idx];
+        for dep in &plan.target_deps {
+            // Skip deps that will be freshly produced by an upstream crate in `to_run`.
+            if let Some(stem) = dep.rel_path.file_stem().and_then(OsStr::to_str)
+                && rebuilt_stems.contains(stem)
+            {
+                continue;
+            }
+            if materialized_rel.contains(&dep.rel_path) {
+                continue;
+            }
+            // Check whether the checkout's own `effective_target` already has
+            // this exact artifact on disk (30 ns stamp check).
+            let live_path = effective_target.join(&dep.rel_path);
+            let live_matches = if let Ok(meta) = fs::symlink_metadata(&live_path)
+                && meta.is_file()
+                && meta.len() == dep.size
+            {
+                let s = Stamp::of(&meta);
+                stamps.get(&s) == Some(dep.digest)
+                    || (effective_target == plan.captured_target_dir
+                        && dep.rel_path.extension() == Some(OsStr::new("rlib")))
+            } else {
+                false
+            };
+            if live_matches {
+                continue;
+            }
+            // Cold worktree or missing dep: materialize directly from CAS via reflink!
+            let dest = overlay_target.join(&dep.rel_path);
+            if !store.materialize_raw_object(&dep.digest, dep.size, dep.mode, &dest)? {
+                return Ok(DirectOutcome::Fallback("missing dependency object in CAS"));
+            }
+            if let Some(parent) = dep.rel_path.parent() {
+                materialized_dirs.insert(parent.to_path_buf());
+            }
+            materialized_rel.insert(dep.rel_path.clone());
+        }
+    }
+
+    // 5. Partition `to_run` into topological waves.
+    let mut in_degree: HashMap<usize, usize> = HashMap::new();
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &idx in &to_run {
+        let mut deg = 0usize;
+        let mut seen_up = HashSet::new();
+        for ext in &plans[idx].externs {
+            if let Some(&up_idx) = by_stem.get(&ext.stem)
+                && up_idx != idx
+                && to_run.contains(&up_idx)
+                && seen_up.insert(up_idx)
+            {
+                deg += 1;
+                dependents.entry(up_idx).or_default().push(idx);
+            }
+        }
+        in_degree.insert(idx, deg);
+    }
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    let mut remaining = in_degree.len();
+    while remaining > 0 {
+        let mut wave: Vec<usize> = in_degree
+            .iter()
+            .filter_map(|(&idx, &deg)| (deg == 0).then_some(idx))
+            .collect();
+        if wave.is_empty() {
+            return Ok(DirectOutcome::Fallback("cycle in CheckPlan graph"));
+        }
+        wave.sort_unstable();
+        for &idx in &wave {
+            in_degree.remove(&idx);
+            remaining -= 1;
+            if let Some(deps) = dependents.get(&idx) {
+                for &dep_idx in deps {
+                    if let Some(d) = in_degree.get_mut(&dep_idx) {
+                        *d = d.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        waves.push(wave);
+    }
+
+    // 6. Execute waves in parallel! Each rustc acquires a global scheduler permit.
+    let filter_set: HashSet<PathBuf> = target_files
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let source_label = if want_clippy { "clippy" } else { "rustc" };
+    let mut all_diags: Vec<DiagItem> = Vec::new();
+    let mut any_failed = false;
+    let mut any_other_failed = false;
+    let mut covered_files: HashSet<PathBuf> = HashSet::new();
+    let mut produced_rmeta: HashMap<String, PathBuf> = HashMap::new();
+
+    let reloc_roots = Roots {
+        work: Root::new(workspace_root),
+        target: Root::target(&effective_target),
+    };
+    let overlay_roots = Roots {
+        work: Root::new(workspace_root),
+        target: Root::target(&overlay_target),
+    };
+    let cache_dir_ref = &store.dir;
+    let max_threads = thread::available_parallelism().map_or(8, |n| n.get());
+
+    for wave in waves {
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out after {} s checking with rustc. Compiler verification is incomplete.",
+                timeout_secs
+            );
+        }
+        struct WaveItemResult {
+            idx: usize,
+            success: bool,
+            diags: Vec<DiagItem>,
+            saw_filtered_error: bool,
+            saw_other_error: bool,
+            needs_fallback: bool,
+            depfile: PathBuf,
+            rmeta_path: PathBuf,
+        }
+
+        let run_one = |idx: usize| -> Result<WaveItemResult> {
+            let plan = &plans[idx];
+            let _permit = crate::jobs::take_metadata(cache_dir_ref).ok();
+
+            let mut cmd = Command::new(&plan.program);
+            cmd.env_clear();
+            let mut has_out_dir_materialized = false;
+            if let Some(ref out_rel) = plan.out_dir_rel {
+                has_out_dir_materialized = materialized_rel.iter().any(|p| p.starts_with(out_rel));
+            }
+            for (k, v) in &plan.env {
+                let roots_for_val = if k == b"OUT_DIR" && has_out_dir_materialized {
+                    &overlay_roots
+                } else {
+                    &reloc_roots
+                };
+                let unm = roots_for_val
+                    .unmark(v)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|| v.clone());
+                cmd.env(OsStr::from_bytes(k), OsStr::from_bytes(&unm));
+            }
+
+            // For `clippy-driver` (`RUSTC_WORKSPACE_WRAPPER`), `plan.args[0]` is
+            // the wrapped `rustc` binary path and MUST stay at argv[1] ahead of
+            // any `-L` flags we prepend!
+            let mut a_idx = 0;
+            if plan.is_clippy
+                && let Some(first) = plan.args.first()
+                && !first.starts_with(b"-")
+                && Path::new(OsStr::from_bytes(first))
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|n| n.contains("rustc"))
+            {
+                let unm = reloc_roots
+                    .unmark(first)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|| first.clone());
+                cmd.arg(OsString::from_vec(unm));
+                a_idx = 1;
+            }
+
+            // Prepend `-L dependency=<overlay>/deps` (and materialized overlay
+            // deps dirs) BEFORE Cargo's `-L` flags so freshly emitted `.rmeta`s
+            // shadow older artifacts in `target/`.
+            cmd.arg("-L")
+                .arg(format!("dependency={}", overlay_deps.display()));
+            for dir_rel in &materialized_dirs {
+                let d = overlay_target.join(dir_rel);
+                if d.is_dir() {
+                    cmd.arg("-L").arg(format!("dependency={}", d.display()));
+                }
+            }
+
+            while a_idx < plan.args.len() {
+                let raw_arg = &plan.args[a_idx];
+                // Handle `--extern <name>=<path>` rewriting for rebuilt or materialized crates.
+                if raw_arg == b"--extern"
+                    && let Some(val_bytes) = plan.args.get(a_idx + 1)
+                {
+                    let rewritten = rewrite_extern_arg(
+                        val_bytes,
+                        &reloc_roots,
+                        &produced_rmeta,
+                        &materialized_rel,
+                        &overlay_target,
+                        &effective_target,
+                    );
+                    cmd.arg("--extern").arg(OsString::from_vec(rewritten));
+                    a_idx += 2;
+                    continue;
+                }
+                if let Some(rest) = raw_arg.strip_prefix(b"--extern=") {
+                    let rewritten = rewrite_extern_arg(
+                        rest,
+                        &reloc_roots,
+                        &produced_rmeta,
+                        &materialized_rel,
+                        &overlay_target,
+                        &effective_target,
+                    );
+                    let mut full = b"--extern=".to_vec();
+                    full.extend_from_slice(&rewritten);
+                    cmd.arg(OsString::from_vec(full));
+                    a_idx += 1;
+                    continue;
+                }
+                let unm = reloc_roots
+                    .unmark(raw_arg)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|| raw_arg.clone());
+                cmd.arg(OsString::from_vec(unm));
+                a_idx += 1;
+            }
+
+            cmd.arg("--emit=dep-info,metadata")
+                .arg("--out-dir")
+                .arg(&overlay_deps)
+                .arg("-C")
+                .arg(format!("incremental={}", overlay_inc.display()))
+                .arg("--error-format=json");
+
+            if let Some(ed) = editor_overlay {
+                ed.apply_direct(&mut cmd)?;
+            }
+
+            let run_cwd = if plan.cwd.as_os_str().is_empty() {
+                workspace_root.to_path_buf()
+            } else {
+                workspace_root.join(&plan.cwd)
+            };
+            let (status, _stdout, stderr) =
+                capture_command_with_deadline(cmd, &run_cwd, deadline, timeout_secs)?;
+            let (diags, saw_filtered_error, saw_other_error, needs_fallback) =
+                parse_rustc_json_diagnostics(
+                    &stderr,
+                    workspace_root,
+                    canon_cwd,
+                    &filter_set,
+                    max_sev,
+                    source_label,
+                );
+            let dep_stem = format!("{}{}", plan.crate_name, plan.extra_filename);
+            let depfile = overlay_deps.join(format!("{dep_stem}.d"));
+            let rmeta_path = overlay_deps.join(&plan.produced_rmeta_name);
+            Ok(WaveItemResult {
+                idx,
+                success: status.success(),
+                diags,
+                saw_filtered_error,
+                saw_other_error,
+                needs_fallback,
+                depfile,
+                rmeta_path,
+            })
+        };
+
+        let wave_results: Vec<Result<WaveItemResult>> = if wave.len() <= 1 {
+            wave.into_iter().map(run_one).collect()
+        } else {
+            let workers = wave.len().min(max_threads);
+            let queue = std::sync::Mutex::new(wave.into_iter());
+            thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut lane = Vec::new();
+                            loop {
+                                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                                let Some(idx) = next else { break };
+                                lane.push(run_one(idx));
+                            }
+                            lane
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            })
+        };
+
+        for res in wave_results {
+            let item = res?;
+            if item.needs_fallback {
+                return Ok(DirectOutcome::Fallback(
+                    "direct rustc reported missing extern/metadata",
+                ));
+            }
+            if !item.success && !item.saw_filtered_error && !item.saw_other_error {
+                // Unexpected failure with no parsed compiler error (e.g. missing
+                // tool/flag or linker/plugin issue): fall back cleanly to Cargo.
+                return Ok(DirectOutcome::Fallback(
+                    "direct rustc failed without diagnostic JSON",
+                ));
+            }
+            if item.success {
+                if item.rmeta_path.is_file() {
+                    produced_rmeta.insert(
+                        plans[item.idx].produced_stem.clone(),
+                        item.rmeta_path.clone(),
+                    );
+                }
+                parse_depfile_sources(&item.depfile, workspace_root, &mut covered_files);
+            } else {
+                any_failed = true;
+                any_other_failed |= item.saw_other_error;
+            }
+            all_diags.extend(item.diags);
+        }
+        if any_failed {
+            // Stop before compiling downstream waves against missing failed `.rmeta`s.
+            break;
+        }
+    }
+
+    all_diags.sort();
+    all_diags.dedup();
+
+    // 7. Soundness coverage check: every explicitly requested file must either
+    //    appear in an emitted `.d` depfile or have a reported error; otherwise
+    //    fall back to Cargo `--all-targets` so we never declare an uncompiled
+    //    file clean (e.g., new bin/test target or unreferenced `.rs` file).
+    let errors_here: HashSet<PathBuf> = all_diags
+        .iter()
+        .filter(|d| d.severity == "error")
+        .map(|d| {
+            let p = canon_cwd.join(&d.file);
+            fs::canonicalize(&p).unwrap_or(p)
+        })
+        .collect();
+    if !any_failed {
+        for f in &filter_set {
+            if !covered_files.contains(f) && !errors_here.contains(f) {
+                return Ok(DirectOutcome::Fallback(
+                    "requested file not covered by CheckPlan depfile",
+                ));
+            }
+        }
+    }
+
+    let mut checked_pkgs: BTreeSet<String> = BTreeSet::new();
+    for &idx in &to_run {
+        checked_pkgs.insert(plans[idx].package_name.clone());
+    }
+    store.count("diag_direct", 1);
+    Ok(DirectOutcome::Complete(DiagRunResult {
+        diags: all_diags,
+        failed: any_failed,
+        other_failed: any_other_failed,
+        packages: checked_pkgs.into_iter().collect(),
+        unverified_files: Vec::new(),
+        source_tag: if want_clippy {
+            "clippy-direct"
+        } else {
+            "rustc-direct"
+        },
+        mode_tag: if want_clippy {
+            "clippy-direct"
+        } else {
+            "rustc-direct"
+        },
+    }))
+}
+
+fn rewrite_extern_arg(
+    val_bytes: &[u8],
+    reloc_roots: &Roots,
+    produced_rmeta: &HashMap<String, PathBuf>,
+    materialized_rel: &HashSet<PathBuf>,
+    overlay_target: &Path,
+    effective_target: &Path,
+) -> Vec<u8> {
+    let unm = reloc_roots
+        .unmark(val_bytes)
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|| val_bytes.to_vec());
+    let Ok(s) = std::str::from_utf8(&unm) else {
+        return unm;
+    };
+    let Some((name, path_str)) = s.split_once('=') else {
+        return unm;
+    };
+    let p = Path::new(path_str);
+    if let Some(stem) = p.file_stem().and_then(OsStr::to_str)
+        && let Some(fresh_rmeta) = produced_rmeta.get(stem)
+    {
+        return format!("{name}={}", fresh_rmeta.display()).into_bytes();
+    }
+    if let Ok(rel) = p.strip_prefix(effective_target) {
+        if materialized_rel.contains(rel) {
+            let mat = overlay_target.join(rel);
+            return format!("{name}={}", mat.display()).into_bytes();
+        }
+        // If `--extern` pointed to `.rlib` (captured from `cargo build`) and
+        // only `.rmeta` exists on disk or in overlay, prefer `.rmeta`.
+        if !p.is_file() && p.extension() == Some(OsStr::new("rlib")) {
+            let alt = p.with_extension("rmeta");
+            if alt.is_file() {
+                return format!("{name}={}", alt.display()).into_bytes();
+            }
+            let alt_rel = rel.with_extension("rmeta");
+            if materialized_rel.contains(&alt_rel) {
+                let mat = overlay_target.join(alt_rel);
+                return format!("{name}={}", mat.display()).into_bytes();
+            }
+        }
+    }
+    unm
+}
+
+// ---- Cargo fallback runner (`jato check` / `jato clippy`) ------------------
+
+#[derive(Default)]
+struct CargoCheckScope {
+    packages: BTreeSet<OsString>,
+    by_manifest: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    pkg_dir_by_file: BTreeMap<PathBuf, PathBuf>,
+    exact_target_by_file: BTreeMap<PathBuf, (OsString, &'static str, OsString)>,
+    covered: BTreeSet<PathBuf>,
+}
+
+impl CargoCheckScope {
+    fn from_metadata(
+        workspace: &Path,
+        files: &[PathBuf],
+        deadline: Instant,
+        timeout_secs: u64,
+    ) -> Result<Self> {
+        let mut cmd = crate::cargo_command(&[], crate::CargoOptions::default())?;
+        cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
+        let (status, out, err) =
+            capture_command_with_deadline(cmd, workspace, deadline, timeout_secs)?;
+        if !status.success() {
+            bail!(
+                "could not identify Cargo packages for diagnostics: {}",
+                String::from_utf8_lossy(&err)
+            );
+        }
+        let metadata: Value = serde_json::from_slice(&out)?;
+        let members = metadata["packages"]
+            .as_array()
+            .context("missing Cargo packages")?;
+        let mut scope = Self::default();
+        for file in files {
+            let owner = members
+                .iter()
+                .filter_map(|pkg| {
+                    let manifest = Path::new(pkg["manifest_path"].as_str()?);
+                    let dir = manifest.parent()?;
+                    let target = pkg["targets"]
+                        .as_array()?
+                        .iter()
+                        .any(|t| t["src_path"].as_str().is_some_and(|p| Path::new(p) == file));
+                    (target || file.starts_with(dir)).then_some((
+                        (target, dir.components().count()),
+                        manifest,
+                        dir,
+                        pkg["name"].as_str()?,
+                        pkg["targets"].as_array()?,
+                    ))
+                })
+                .max_by_key(|(rank, ..)| *rank);
+            if let Some((_, manifest, dir, name, targets)) = owner {
+                scope.packages.insert(OsString::from(name));
+                scope
+                    .by_manifest
+                    .entry(manifest.to_owned())
+                    .or_default()
+                    .insert(file.clone());
+                scope.pkg_dir_by_file.insert(file.clone(), dir.to_owned());
+                if let Some(exact) = targets.iter().find_map(|t| {
+                    let src = Path::new(t["src_path"].as_str()?);
+                    if src != file {
+                        return None;
+                    }
+                    let tname = t["name"].as_str()?;
+                    let kind = t["kind"].as_array()?.first()?.as_str()?;
+                    let flag = match kind {
+                        "test" => "--test",
+                        "example" => "--example",
+                        "bench" => "--bench",
+                        _ => return None,
+                    };
+                    Some((OsString::from(name), flag, OsString::from(tname)))
+                }) {
+                    scope.exact_target_by_file.insert(file.clone(), exact);
+                }
+            }
+        }
+        Ok(scope)
+    }
+
+    fn initial_check_args(
+        &self,
+        files: &[PathBuf],
+        pkg_selection: &[OsString],
+        editor_buffers: &BTreeMap<PathBuf, String>,
+    ) -> (Vec<OsString>, bool) {
+        if self.packages.len() == 1
+            && !files.is_empty()
+            && files
+                .iter()
+                .all(|f| self.exact_target_by_file.contains_key(f))
+        {
+            let mut args = vec![
+                OsString::from("-p"),
+                self.packages.iter().next().unwrap().clone(),
+            ];
+            let mut seen = BTreeSet::new();
+            for f in files {
+                if let Some((_, flag, name)) = self.exact_target_by_file.get(f)
+                    && seen.insert((*flag, name.clone()))
+                {
+                    args.push(OsString::from(*flag));
+                    args.push(name.clone());
+                }
+            }
+            return (args, false);
+        }
+        let need_all = files.iter().any(|f| {
+            if let Some(pkg_dir) = self.pkg_dir_by_file.get(f)
+                && let Ok(rel) = f.strip_prefix(pkg_dir)
+                && let Some(first) = rel.components().next()
+                && matches!(
+                    first.as_os_str().to_str(),
+                    Some("tests" | "examples" | "benches")
+                )
+            {
+                return true;
+            }
+            file_has_inline_tests(f, editor_buffers)
+        });
+        (pkg_selection.to_vec(), need_all)
+    }
+
+    fn record_artifact(&mut self, artifact: &Value, workspace: &Path) {
+        let Some(manifest) = artifact["manifest_path"].as_str().map(Path::new) else {
+            return;
+        };
+        let Some(files) = self.by_manifest.get(manifest) else {
+            return;
+        };
+        let root = artifact
+            .pointer("/target/src_path")
+            .and_then(Value::as_str)
+            .map(Path::new);
+        self.covered
+            .extend(files.iter().filter(|p| Some(p.as_path()) == root).cloned());
+        if files.iter().all(|p| self.covered.contains(p)) {
+            return;
+        }
+        let Some(outputs) = artifact["filenames"].as_array() else {
+            return;
+        };
+        let mut needles = BTreeMap::new();
+        for file in files {
+            if self.covered.contains(file) {
+                continue;
+            }
+            for path in [Some(file.as_path()), file.strip_prefix(workspace).ok()]
+                .into_iter()
+                .flatten()
+            {
+                let bytes = path.as_os_str().as_bytes();
+                if !bytes.contains(&b' ') {
+                    needles.insert(bytes.to_vec(), file);
+                } else {
+                    let mut escaped = Vec::with_capacity(bytes.len());
+                    for &b in bytes {
+                        if b == b' ' {
+                            escaped.push(b'\\');
+                        }
+                        escaped.push(b);
+                    }
+                    needles.insert(escaped, file);
+                }
+            }
+        }
+        for output in outputs.iter().filter_map(Value::as_str).map(Path::new) {
+            if output.extension() != Some(OsStr::new("rmeta")) {
+                continue;
+            }
+            let Some(stem) = output.file_stem().and_then(OsStr::to_str) else {
+                continue;
+            };
+            for name in [Some(stem), stem.strip_prefix("lib")].into_iter().flatten() {
+                let Ok(dep) = File::open(output.with_file_name(name).with_extension("d")) else {
+                    continue;
+                };
+                for line in BufReader::new(dep).split(b'\n').map_while(Result::ok) {
+                    let Some(source) = line.strip_suffix(b":") else {
+                        continue;
+                    };
+                    if let Some(file) = needles.get(source) {
+                        self.covered.insert((*file).clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cargo_once(
+    workspace_root: &Path,
+    canon_cwd: &Path,
+    want_clippy: bool,
+    selection: &[OsString],
+    all_targets: bool,
+    manifest_path: Option<&Path>,
+    filter_files: &[PathBuf],
+    max_sev: u8,
+    deadline: Instant,
+    timeout_secs: u64,
+    mut scope: Option<&mut CargoCheckScope>,
+    editor_overlay: Option<&EditorOverlay>,
+) -> Result<(Vec<DiagItem>, bool, bool)> {
+    let exe = crate::ra::own_jato_exe().context("locating current jato binary")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg(if want_clippy { "clippy" } else { "check" });
+    cmd.args(selection);
+    if let Some(mp) = manifest_path {
+        cmd.arg("--manifest-path").arg(mp);
+    }
+    if all_targets {
+        cmd.arg("--all-targets");
+    }
+    cmd.arg("--message-format=json");
+    if let Some(ed) = editor_overlay {
+        ed.apply_cargo(&mut cmd)?;
+    }
+    let (status, stdout, stderr) =
+        capture_command_with_deadline(cmd, workspace_root, deadline, timeout_secs)?;
+
+    let filter_set: HashSet<PathBuf> = filter_files
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let source_label = if want_clippy { "clippy" } else { "rustc" };
+
+    let mut diags = Vec::new();
+    let mut finished = false;
+    let mut saw_filtered_error = false;
+    let mut saw_other_error = false;
+
+    for line in stdout.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if val["reason"] == "build-finished" && val["success"] == true {
+            finished = true;
+        }
+        if val["reason"] == "compiler-artifact"
+            && let Some(scope) = scope.as_deref_mut()
+        {
+            scope.record_artifact(&val, workspace_root);
+        }
+        if val.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = val.get("message") else {
+            continue;
+        };
+        if let Ok(raw) = serde_json::to_vec(msg) {
+            let (parsed, f_err, o_err, _) = parse_rustc_json_diagnostics(
+                &raw,
+                workspace_root,
+                canon_cwd,
+                &filter_set,
+                max_sev,
+                source_label,
+            );
+            saw_filtered_error |= f_err;
+            saw_other_error |= o_err;
+            diags.extend(parsed);
+        }
+    }
+
+    if status.success() && !finished {
+        bail!(
+            "Cargo exited without a successful build-finished message; compiler verification is incomplete."
+        );
+    }
+    diags.sort();
+    diags.dedup();
+    if !status.success() && !saw_filtered_error && !saw_other_error {
+        let stderr_str = String::from_utf8_lossy(&stderr).trim().to_owned();
+        let sub = if want_clippy { "clippy" } else { "check" };
+        if stderr_str.is_empty() {
+            bail!("`jato {sub}` failed with {status}");
+        }
+        bail!("`jato {sub}` failed: {stderr_str}");
+    }
+    Ok((diags, !status.success(), saw_other_error))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cargo_diag(
+    store: &mut Store,
+    workspace_root: &Path,
+    canon_cwd: &Path,
+    target_files: &[PathBuf],
+    explicit_packages: &[OsString],
+    manifest_path: Option<&Path>,
+    force_check: bool,
+    want_clippy: bool,
+    max_sev: u8,
+    deadline: Instant,
+    timeout_secs: u64,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+    editor_overlay: Option<&EditorOverlay>,
+) -> Result<DiagRunResult> {
+    let mut unverified_files = Vec::new();
+    let mut checked_packages: Vec<String> = Vec::new();
+    let (diags, failed, other_failed) = if force_check
+        || !explicit_packages.is_empty()
+        || target_files.is_empty()
+    {
+        let mut selection = Vec::new();
+        if explicit_packages.is_empty() {
+            selection.push(OsString::from("--workspace"));
+        } else {
+            for pkg in explicit_packages {
+                selection.extend([OsString::from("--package"), pkg.clone()]);
+                checked_packages.push(pkg.to_string_lossy().into_owned());
+            }
+        }
+        run_cargo_once(
+            workspace_root,
+            canon_cwd,
+            want_clippy,
+            &selection,
+            true,
+            manifest_path,
+            target_files,
+            max_sev,
+            deadline,
+            timeout_secs,
+            None,
+            editor_overlay,
+        )?
+    } else {
+        let mut scope =
+            CargoCheckScope::from_metadata(workspace_root, target_files, deadline, timeout_secs)?;
+        checked_packages = scope
+            .packages
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if scope.packages.is_empty() {
+            unverified_files = target_files
+                .iter()
+                .map(|p| display_path(p, canon_cwd))
+                .collect();
+            (Vec::new(), false, false)
+        } else {
+            let pkg_selection: Vec<OsString> = scope
+                .packages
+                .iter()
+                .flat_map(|p| [OsString::from("-p"), p.clone()])
+                .collect();
+            let (first_sel, first_all) =
+                scope.initial_check_args(target_files, &pkg_selection, editor_buffers);
+            let (mut items, mut failed, mut other) = run_cargo_once(
+                workspace_root,
+                canon_cwd,
+                want_clippy,
+                &first_sel,
+                first_all,
+                manifest_path,
+                target_files,
+                max_sev,
+                deadline,
+                timeout_secs,
+                Some(&mut scope),
+                editor_overlay,
+            )?;
+            if !first_all && !failed {
+                let errors_so_far: HashSet<PathBuf> = items
+                    .iter()
+                    .filter(|d| d.severity == "error")
+                    .map(|d| {
+                        let p = canon_cwd.join(&d.file);
+                        fs::canonicalize(&p).unwrap_or(p)
+                    })
+                    .collect();
+                let uncovered = target_files
+                    .iter()
+                    .any(|p| !scope.covered.contains(p) && !errors_so_far.contains(p));
+                if uncovered {
+                    let (more_items, more_failed, more_other) = run_cargo_once(
+                        workspace_root,
+                        canon_cwd,
+                        want_clippy,
+                        &pkg_selection,
+                        true,
+                        manifest_path,
+                        target_files,
+                        max_sev,
+                        deadline,
+                        timeout_secs,
+                        Some(&mut scope),
+                        editor_overlay,
+                    )?;
+                    items.extend(more_items);
+                    items.sort();
+                    items.dedup();
+                    failed |= more_failed;
+                    other |= more_other;
+                }
+            }
+            let errors_here: HashSet<PathBuf> = items
+                .iter()
+                .filter(|d| d.severity == "error")
+                .map(|d| {
+                    let p = canon_cwd.join(&d.file);
+                    fs::canonicalize(&p).unwrap_or(p)
+                })
+                .collect();
+            unverified_files = target_files
+                .iter()
+                .filter(|p| !scope.covered.contains(*p) && !errors_here.contains(*p))
+                .map(|p| display_path(p, canon_cwd))
+                .collect();
+            (items, failed, other)
+        }
+    };
+
+    store.count("diag_cargo", 1);
+    Ok(DiagRunResult {
+        diags,
+        failed,
+        other_failed,
+        packages: checked_packages,
+        unverified_files,
+        source_tag: if want_clippy {
+            "cargo-clippy"
+        } else {
+            "cargo-check"
+        },
+        mode_tag: if want_clippy { "clippy" } else { "check" },
+    })
+}
+
+// ---- `jato diag` CLI entry point -------------------------------------------
+
+pub fn cli_diag(args: &[OsString]) -> Result<i32> {
+    let started = Instant::now();
+    let mut workspace_all = false;
+    let mut force_check = false;
+    let mut want_clippy = false;
+    let mut packages: Vec<OsString> = Vec::new();
+    let mut max_sev: u8 = 2; // error + warning
+    let mut json_out = false;
+    let mut timeout_secs = DIAG_TIMEOUT_SECS;
+    let mut raw_manifest: Option<PathBuf> = None;
+    let mut files_arg: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].to_str().context("non-UTF-8 argument")?;
+        match s {
+            "-h" | "--help" => {
+                print!("{DIAG_HELP}");
+                return Ok(0);
+            }
+            "--workspace" | "--all" => workspace_all = true,
+            "--check" | "--rustc" => force_check = true,
+            "--clippy" => want_clippy = true,
+            "-p" | "--package" => packages.push(next_flag_value(args, &mut i, s)?.to_owned()),
+            s if s.starts_with("--package=") => {
+                packages.push(OsString::from(&s["--package=".len()..]))
+            }
+            "--errors-only" => max_sev = 1,
+            "--json" => json_out = true,
+            "--severity" => {
+                let v = next_flag_value(args, &mut i, "--severity")?
+                    .to_str()
+                    .context("non-UTF-8 --severity")?;
+                max_sev = severity_rank(v)?;
+            }
+            s if s.starts_with("--severity=") => {
+                max_sev = severity_rank(&s["--severity=".len()..])?;
+            }
+            "--manifest-path" => {
+                raw_manifest = Some(PathBuf::from(next_flag_value(
+                    args,
+                    &mut i,
+                    "--manifest-path",
+                )?));
+            }
+            s if s.starts_with("--manifest-path=") => {
+                raw_manifest = Some(PathBuf::from(&s["--manifest-path=".len()..]));
+            }
+            "--timeout" => {
+                let v = next_flag_value(args, &mut i, "--timeout")?
+                    .to_str()
+                    .context("non-UTF-8 --timeout")?;
+                timeout_secs = parse_timeout(v)?;
+            }
+            s if s.starts_with("--timeout=") => {
+                timeout_secs = parse_timeout(&s["--timeout=".len()..])?;
+            }
+            s if s.starts_with('-') => {
+                bail!("unknown option `{s}` for `jato diag` (run `jato diag --help`)")
+            }
+            _ => files_arg.push(PathBuf::from(&args[i])),
+        }
+        i += 1;
+    }
+
+    if !packages.is_empty() && workspace_all {
+        bail!("choose either --workspace or --package for diagnostics");
+    }
+
+    let deadline = started
+        .checked_add(Duration::from_secs(timeout_secs.min(MAX_TIMEOUT_SECS)))
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(DIAG_TIMEOUT_SECS));
+    let cwd = env::current_dir()?;
+    let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+    let manifest_path = raw_manifest
+        .as_deref()
+        .map(|mp| resolve_manifest_path(&cwd, mp))
+        .transpose()?;
+    let first_hint = manifest_path
+        .as_deref()
+        .or_else(|| files_arg.first().map(PathBuf::as_path));
+    let workspace_root = resolve_workspace_root(first_hint)?;
+
+    let mut target_files: Vec<PathBuf> = Vec::new();
+    for f in &files_arg {
+        let abs = if f.is_absolute() {
+            f.clone()
+        } else {
+            cwd.join(f)
+        };
+        if !abs.exists() {
+            bail!("file not found: {}", f.display());
+        }
+        let canon = fs::canonicalize(&abs).unwrap_or(abs);
+        if canon.is_dir() {
+            collect_rs_files(&canon, &mut target_files)?;
+        } else {
+            target_files.push(canon);
+        }
+    }
+    target_files.sort();
+    target_files.dedup();
+
+    // Auto-select modified `.rs` files from git (or current crate when clean)
+    // when no explicit FILE, -p, --workspace, or --check was given.
+    if target_files.is_empty() && !workspace_all && packages.is_empty() && !force_check {
+        if let Some(modified) = git_modified_rs_files(&workspace_root)
+            && !modified.is_empty()
+        {
+            target_files.extend(modified);
+        } else {
+            let fallback_dir = manifest_path
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(&canon_cwd);
+            let crate_root = nearest_crate_root(fallback_dir);
+            collect_rs_files(&crate_root, &mut target_files)?;
+        }
+    }
+
+    let cache = cache_dir()?;
+    let mut store = Store::open_at(cache.clone())?;
+
+    // Check any running `jato rust-analyzer` daemon for unsaved editor buffers
+    // (~0.1 ms no-op when no daemon is running; never starts RA).
+    let editor_buffers = if force_check {
+        BTreeMap::new()
+    } else {
+        crate::ra::dirty_editor_buffers(&cache, &workspace_root)
+    };
+    let editor_overlay = EditorOverlay::prepare(&workspace_root, &editor_buffers)?;
+    let used_editor_buffers: Vec<String> = editor_overlay
+        .as_ref()
+        .map(|ed| {
+            ed.paths
+                .iter()
+                .map(|p| display_path(p, &canon_cwd))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Snapshot disk stamps of selected files so concurrent edits mid-run are detected.
+    let before_stamps: Vec<(PathBuf, Stamp)> = target_files
+        .iter()
+        .filter(|p| !editor_buffers.contains_key(*p))
+        .filter_map(|p| fs::metadata(p).ok().map(|m| (p.clone(), Stamp::of(&m))))
+        .collect();
+
+    let run = if !force_check {
+        match try_direct_diag(
+            &mut store,
+            &workspace_root,
+            &canon_cwd,
+            &target_files,
+            &packages,
+            workspace_all,
+            want_clippy,
+            max_sev,
+            deadline,
+            timeout_secs,
+            &editor_buffers,
+            editor_overlay.as_ref(),
+        )? {
+            DirectOutcome::Complete(res) => res,
+            DirectOutcome::Fallback(reason) => {
+                crate::command::log("diag", format_args!("Cargo fallback: {reason}"));
+                run_cargo_diag(
+                    &mut store,
+                    &workspace_root,
+                    &canon_cwd,
+                    &target_files,
+                    &packages,
+                    manifest_path.as_deref(),
+                    false,
+                    want_clippy,
+                    max_sev,
+                    deadline,
+                    timeout_secs,
+                    &editor_buffers,
+                    editor_overlay.as_ref(),
+                )?
+            }
+        }
+    } else {
+        run_cargo_diag(
+            &mut store,
+            &workspace_root,
+            &canon_cwd,
+            &target_files,
+            &packages,
+            manifest_path.as_deref(),
+            true,
+            want_clippy,
+            max_sev,
+            deadline,
+            timeout_secs,
+            &editor_buffers,
+            None,
+        )?
+    };
+
+    // Confirm no selected saved file changed on disk mid-run, and no dirty
+    // editor buffer changed mid-run.
+    for (path, before) in &before_stamps {
+        if !fs::metadata(path).is_ok_and(|m| Stamp::of(&m) == *before) {
+            bail!(
+                "{} changed on disk during diagnostics. Run `jato diag` again.",
+                path.display()
+            );
+        }
+    }
+    if !editor_buffers.is_empty() {
+        let after_editors = crate::ra::dirty_editor_buffers(&cache, &workspace_root);
+        if after_editors != editor_buffers {
+            bail!("an editor buffer changed during diagnostics. Run `jato diag` again.");
+        }
+    }
+
+    let errors = run.diags.iter().filter(|d| d.severity == "error").count();
+    let warnings = run.diags.iter().filter(|d| d.severity == "warning").count();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    if json_out {
+        let mut payload = json!({
+            "workspace": workspace_root,
+            "mode": run.mode_tag,
+            "source": run.source_tag,
+            "packages": run.packages,
+            "unverified_files": run.unverified_files,
+            "compiler_check": if run.failed { "failed" } else { "passed" },
+            "files_checked": if (force_check || workspace_all) && target_files.is_empty() {
+                Value::Null
+            } else {
+                json!(target_files.len())
+            },
+            "errors": errors,
+            "warnings": warnings,
+            "other_files_failed": run.other_failed,
+            "elapsed_ms": elapsed_ms,
+            "diagnostics": run.diags,
+        });
+        if !used_editor_buffers.is_empty() {
+            payload["editor_buffers"] = json!(used_editor_buffers);
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        for file in &used_editor_buffers {
+            eprintln!(
+                "note: {file} has unsaved editor changes. Diagnostics for this file reflect the editor buffer."
+            );
+        }
+        for d in &run.diags {
+            let loc = if d.file.is_empty() {
+                String::new()
+            } else {
+                format!("{}:{}:{}: ", d.file, d.line, d.col)
+            };
+            let code = d
+                .code
+                .as_deref()
+                .map(|c| format!("[{c}]"))
+                .unwrap_or_default();
+            println!("{loc}{}{code}: {}", d.severity, d.message);
+        }
+        if errors > 0 || run.failed {
+            if !run.unverified_files.is_empty() {
+                eprintln!(
+                    "note: {} other selected {} could not be verified because compilation failed",
+                    run.unverified_files.len(),
+                    if run.unverified_files.len() == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    }
+                );
+            }
+        } else {
+            for file in &run.unverified_files {
+                eprintln!(
+                    "Diagnostics incomplete for {file}: rustc did not compile this file in any target."
+                );
+            }
+        }
+        if run.failed && errors == 0 {
+            println!("Workspace compiler check failed ({elapsed_ms} ms).");
+        } else if !run.diags.is_empty() || run.unverified_files.is_empty() {
+            let tool = if want_clippy { "clippy" } else { "rustc" };
+            println!(
+                "{tool}: {errors} {}, {warnings} {} ({elapsed_ms} ms)",
+                if errors == 1 { "error" } else { "errors" },
+                if warnings == 1 { "warning" } else { "warnings" }
+            );
+        }
+        if run.other_failed && errors == 0 {
+            eprintln!("note: workspace check failed due to compiler errors in other files");
+        }
+    }
+
+    Ok(if errors > 0 || run.failed {
+        1
+    } else if !run.unverified_files.is_empty() {
+        2
+    } else {
+        0
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_plan_round_trips_compressed_in_mdbx() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let plan = CheckPlan {
+            version: CHECK_PLAN_VERSION,
+            recorded_at_secs: now_secs(),
+            is_clippy: false,
+            package_name: "demo".into(),
+            package_manifest: PathBuf::from("Cargo.toml"),
+            crate_name: "demo".into(),
+            target_kind: "lib".into(),
+            test_harness: false,
+            crate_root: PathBuf::from("src/lib.rs"),
+            extra_filename: "-abc123".into(),
+            produced_rmeta_name: "libdemo-abc123.rmeta".into(),
+            produced_stem: "libdemo-abc123".into(),
+            profile_deps_rel: PathBuf::from("debug/deps"),
+            program: PathBuf::from("/usr/bin/rustc"),
+            rustc_stamp: [1, 2, 3, 4],
+            args: vec![b"--crate-name".to_vec(), b"demo".to_vec()],
+            cwd: PathBuf::new(),
+            env: vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())],
+            out_dir_rel: None,
+            sources: vec![SourceEntry {
+                rel_path: PathBuf::from("src/lib.rs"),
+                digest: [7u8; 32],
+            }],
+            externs: Vec::new(),
+            target_deps: Vec::new(),
+            guard_files: Vec::new(),
+            watched_env: Vec::new(),
+            captured_target_dir: ws.join("target"),
+        };
+        let encoded = plan.encode().unwrap();
+        let tid = plan.target_id_hash();
+        let key = plan_db_key(SCOPE_WORKSPACE, &ws, &tid);
+        store.put_check_plans(&[(&key, &encoded)]);
+
+        let (loaded, relocated) = load_workspace_plans(&store, &ws, false);
+        assert!(!relocated);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].package_name, "demo");
+        assert_eq!(loaded[0].produced_rmeta_name, "libdemo-abc123.rmeta");
+        assert!(load_workspace_plans(&store, &ws, true).0.is_empty());
+    }
+
+    #[test]
+    fn parses_direct_rustc_json_diagnostics_and_flags_missing_crate_fallback() {
+        let ws = Path::new("/tmp/ws");
+        let line1 = json!({
+            "message": "mismatched types",
+            "code": { "code": "E0308" },
+            "level": "error",
+            "spans": [{
+                "file_name": "src/lib.rs",
+                "line_start": 4,
+                "line_end": 4,
+                "column_start": 10,
+                "column_end": 15,
+                "is_primary": true
+            }]
+        });
+        let line2 = json!({
+            "message": "can't find crate for `missing_dep`",
+            "code": { "code": "E0463" },
+            "level": "error",
+            "spans": []
+        });
+        let raw = format!("{line1}\n{line2}\n");
+        let (diags, saw_f, _, fallback) =
+            parse_rustc_json_diagnostics(raw.as_bytes(), ws, ws, &HashSet::new(), 2, "rustc");
+        assert!(saw_f);
+        assert!(fallback, "E0463 must trigger automatic Cargo fallback");
+        assert_eq!(diags[0].code.as_deref(), Some("E0308"));
+        assert_eq!(diags[0].file, "src/lib.rs");
+        assert_eq!(diags[0].line, 4);
+        assert_eq!(diags[0].col, 10);
+    }
+
+    #[test]
+    fn git_porcelain_z_handles_deleted_renames_without_desync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let kept = ws.join("src/kept.rs");
+        fs::write(&kept, "fn ok() {}\n").unwrap();
+
+        let raw = b"RD src/gone.rs\0src/old.rs\0 M src/kept.rs\0";
+        let got = parse_git_porcelain_z(raw, &ws, &ws);
+        assert_eq!(got, BTreeSet::from([kept]));
+    }
+}

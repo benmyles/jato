@@ -52,8 +52,15 @@ fn read_regular(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Get the compilation unit's own name from the ELF DWARF sections. String
-/// constants in the program can contain arbitrary filenames.
-fn referenced(file: &object::File<'_>) -> Result<PathBuf> {
+/// constants in the program can contain arbitrary filenames. Empty LLVM CGU
+/// stubs without a `.debug_info.dwo` section (or with a 0-byte section) carry
+/// no skeleton reference and return `Ok(None)`.
+fn referenced(file: &object::File<'_>) -> Result<Option<PathBuf>> {
+    match file.section_by_name(".debug_info.dwo") {
+        None => return Ok(None),
+        Some(sec) if sec.data()?.is_empty() => return Ok(None),
+        Some(_) => (),
+    }
     let endian = if file.is_little_endian() {
         gimli::RunTimeEndian::Little
     } else {
@@ -78,7 +85,7 @@ fn referenced(file: &object::File<'_>) -> Result<PathBuf> {
         .dwo_name()?
         .context("split debug unit did not identify its companion")?;
     let name = dwarf.attr_string(&unit, attr)?;
-    Ok(PathBuf::from(OsStr::from_bytes(name.slice())))
+    Ok(Some(PathBuf::from(OsStr::from_bytes(name.slice()))))
 }
 
 /// Return the referenced sibling, installing the exact observed bytes there
@@ -90,7 +97,9 @@ pub fn companion(path: &Path, relative: &Path) -> Result<Option<PathBuf>> {
     };
     let data = read_regular(path)?;
     let object = object::File::parse(data.as_slice())?;
-    let reference = referenced(&object)?;
+    let Some(reference) = referenced(&object)? else {
+        return Ok(None);
+    };
     ensure!(
         unit_name(&reference) == Some(identity),
         "split debug name belongs to another codegen unit"
@@ -207,4 +216,49 @@ pub fn install_saved(
         }
     }
     placed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal valid 64-bit little-endian ELF relocatable object with
+    /// only `NULL` and `.strtab` (matching LLVM's empty CGU `.rcgu.dwo` stub).
+    fn empty_elf_stub() -> Vec<u8> {
+        let mut buf = vec![0u8; 64 + 16 + 2 * 64];
+        // ELF64 header
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        buf[40..48].copy_from_slice(&(64u64 + 16).to_le_bytes()); // e_shoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        buf[60..62].copy_from_slice(&2u16.to_le_bytes()); // e_shnum
+        buf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+        // .strtab payload at offset 64
+        let strtab = b"\0.strtab\0";
+        buf[64..64 + strtab.len()].copy_from_slice(strtab);
+        // Section header 1 (.strtab) at offset 64 + 16 + 64 = 144
+        let sh1 = 64 + 16 + 64;
+        buf[sh1..sh1 + 4].copy_from_slice(&1u32.to_le_bytes()); // sh_name -> ".strtab"
+        buf[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        buf[sh1 + 24..sh1 + 32].copy_from_slice(&64u64.to_le_bytes()); // sh_offset
+        buf[sh1 + 32..sh1 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes()); // sh_size
+        buf[sh1 + 48..sh1 + 56].copy_from_slice(&1u64.to_le_bytes()); // sh_addralign
+        buf
+    }
+
+    #[test]
+    fn empty_cgu_split_debug_stub_is_ignored_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "shiftup_seed-46e0cce2fbbe245f.4s8q8digvyz74rfvfejne37wl.0d9ex9d.rcgu.dwo";
+        let path = dir.path().join(name);
+        fs::write(&path, empty_elf_stub()).unwrap();
+        let rel = Path::new("debug/build/shiftup-seed/46e0cce2fbbe245f/out").join(name);
+        assert_eq!(companion(&path, &rel).unwrap(), None);
+    }
 }

@@ -946,6 +946,27 @@ fn compress_single_pass(
     Ok((*hasher.finalize().as_bytes(), length))
 }
 
+/// Update `path`'s mtime to `NOW` (leaving atime untouched) so an inline stray
+/// sweep never unlinks an existing object file that a concurrent `stage_file`
+/// just chose to reuse before `commit()`.
+fn touch_path_now(path: &Path) {
+    if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_NOW,
+            },
+        ];
+        unsafe {
+            libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0);
+        }
+    }
+}
+
 /// Copy one output into the cache directory `dir` and learn its digest and
 /// which of `roots`' spellings its bytes name; `clone` says whether to try
 /// sharing its extents, `hot` says whether to store uncompressed in the hot
@@ -1021,7 +1042,9 @@ fn stage_file(
                 (Encoding::Raw, (&bytes[..]).into())
             };
             staged.digest = *blake3::hash(&stored).as_bytes();
-            if object_path(dir, &staged.digest, false).is_file() {
+            let existing = object_path(dir, &staged.digest, false);
+            if existing.is_file() {
+                touch_path_now(&existing);
                 staged.temp = None;
             } else {
                 let mut out = create()?;
@@ -1102,9 +1125,11 @@ fn stage_file(
         )?;
         staged.digest = digest;
         for packed in [false, true] {
-            if let Ok(meta) = fs::metadata(object_path(dir, &digest, packed))
+            let existing = object_path(dir, &digest, packed);
+            if let Ok(meta) = fs::metadata(&existing)
                 && meta.is_file()
             {
+                touch_path_now(&existing);
                 drop(out);
                 let _ = fs::remove_file(&temp);
                 staged.temp = None;
@@ -1131,9 +1156,11 @@ fn stage_file(
         )?;
         staged.digest = digest;
         for packed in [true, false] {
-            if let Ok(meta) = fs::metadata(object_path(dir, &digest, packed))
+            let existing = object_path(dir, &digest, packed);
+            if let Ok(meta) = fs::metadata(&existing)
                 && meta.is_file()
             {
+                touch_path_now(&existing);
                 drop(out);
                 let _ = fs::remove_file(&temp);
                 staged.temp = None;
@@ -1152,7 +1179,8 @@ fn stage_file(
             scan::digest_open_with(&mut source, &needles, &mut scratch.in_buf)?;
         ensure!(length == before.size, "{} changed size", file.display());
         for packed in [true, false] {
-            if let Ok(meta) = fs::metadata(object_path(dir, &digest, packed))
+            let existing = object_path(dir, &digest, packed);
+            if let Ok(meta) = fs::metadata(&existing)
                 && meta.is_file()
             {
                 let final_stamp = verify_unchanged(
@@ -1163,6 +1191,7 @@ fn stage_file(
                     &digest,
                     &mut scratch.in_buf,
                 )?;
+                touch_path_now(&existing);
                 drop(out);
                 let _ = fs::remove_file(&temp);
                 staged.digest = digest;
@@ -1284,8 +1313,143 @@ impl Store {
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
             index::aux_put(&mut wg.tx, &self.tables, kind, key, now_secs, payload)?;
-            wg.commit()
+            wg.commit_synced(&self.env, &self.stamps)
         })();
+    }
+
+    /// Store one or more serialized `CheckPlan` entries into `check_plans` in a
+    /// single transaction (e.g., workspace key + git repo key).
+    pub fn put_check_plans(&self, items: &[(&[u8], &[u8])]) {
+        if items.is_empty() {
+            return;
+        }
+        let _ = (|| -> Result<()> {
+            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            for &(k, v) in items {
+                wg.tx.put(self.tables.check_plans, k, v)?;
+            }
+            wg.commit_synced(&self.env, &self.stamps)
+        })();
+    }
+
+    /// Read a single serialized entry from `check_plans` by exact key.
+    pub fn get_check_plan(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let ro = self.env.begin_ro().ok()?;
+        ro.get(self.tables.check_plans, key)
+            .ok()
+            .flatten()
+            .map(<[u8]>::to_vec)
+    }
+
+    /// Read all serialized `CheckPlan` entries whose key starts with `prefix`.
+    pub fn list_check_plans(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        let Ok(ro) = self.env.begin_ro() else {
+            return Vec::new();
+        };
+        let Ok(mut cur) = ro.cursor(self.tables.check_plans) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut item = cur.set_range(prefix).ok().flatten();
+        while let Some((k, v)) = item {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            out.push(v.to_vec());
+            item = cur.next().ok().flatten();
+        }
+        out
+    }
+
+    /// Materialize a single raw CAS object (`digest`, `size`, `mode`) to `dest`
+    /// using extent cloning (`FICLONE`) or streaming zstd decompression,
+    /// verifying BLAKE3 when required. Returns `Ok(true)` if placed or already
+    /// present with matching size/digest, `Ok(false)` if missing/damaged in CAS.
+    pub fn materialize_raw_object(
+        &self,
+        digest: &Digest,
+        size: u64,
+        mode: u32,
+        dest: &Path,
+    ) -> Result<bool> {
+        if let Ok(meta) = fs::symlink_metadata(dest)
+            && meta.is_file()
+            && meta.len() == size
+        {
+            let stamp = Stamp::of(&meta);
+            if self.stamps.get(&stamp) == Some(*digest) {
+                return Ok(true);
+            }
+        }
+        let prefer_packed = !self.clone && !self.use_hot_tier();
+        let order = if prefer_packed {
+            [true, false]
+        } else {
+            [false, true]
+        };
+        let Some((source, packed)) = order.into_iter().find_map(|p| {
+            let path = object_path(&self.dir, digest, p);
+            fs::symlink_metadata(&path).ok().map(|_| (path, p))
+        }) else {
+            return Ok(false);
+        };
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let out_spec = crate::manifest::Output {
+            root: crate::roots::ABSOLUTE,
+            path: dest.to_path_buf(),
+            digest: *digest,
+            size,
+            mode: mode & 0o777,
+            encoding: Encoding::Raw,
+        };
+        let work = Work {
+            at: 0,
+            output: &out_spec,
+            dest: &dest.to_path_buf(),
+            direct: None,
+            source,
+            packed,
+        };
+        let roots = Roots::default();
+        let how = How {
+            verify: self.verify,
+            clone: self.clone,
+            roots: &roots,
+            time: None,
+            umask: crate::command::umask(),
+        };
+        let mut scratch = RestoreScratch::new()?;
+        let (staging, _, verdict) = place(work, &how, &mut scratch);
+        match (staging, verdict) {
+            (Some(tmp), Ok(Some(true))) => {
+                fs::rename(&tmp, dest)?;
+                if let Ok(meta) = fs::metadata(dest) {
+                    let stamp = Stamp::of(&meta);
+                    if fine_grained_times()
+                        || (now() as i128 * 1000 - stamp.mtime.max(stamp.ctime) as i128)
+                            >= 50_000_000
+                    {
+                        self.stamps.put(&stamp, *digest);
+                    }
+                }
+                Ok(true)
+            }
+            (staging, Ok(Some(false))) | (staging, Ok(None)) => {
+                if let Some(tmp) = staging {
+                    let _ = fs::remove_file(tmp);
+                }
+                Ok(false)
+            }
+            (staging, Err(e)) => {
+                if let Some(tmp) = staging {
+                    let _ = fs::remove_file(tmp);
+                }
+                Err(e)
+            }
+            (None, Ok(Some(true))) => Ok(true),
+        }
     }
 
     pub fn target_sweep_due(&self, target: &Path, interval: Duration) -> bool {
@@ -1349,13 +1513,13 @@ impl Store {
                 let parsed = crate::remote::Remote::parse(raw)?;
                 wg.tx
                     .put(self.tables.settings, b"remote", parsed.url.as_bytes())?;
-                wg.commit()?;
+                wg.commit_synced(&self.env, &self.stamps)?;
                 self.remote = Some(parsed.clone());
                 Ok(Some(parsed.url))
             }
             None => {
                 let _ = wg.tx.del(self.tables.settings, b"remote")?;
-                wg.commit()?;
+                wg.commit_synced(&self.env, &self.stamps)?;
                 self.remote = None;
                 Ok(None)
             }
@@ -1553,7 +1717,7 @@ impl Store {
             for (_, tmp, ..) in fetched {
                 let _ = fs::remove_file(tmp);
             }
-            wg.commit()?;
+            wg.commit_synced(&self.env, &self.stamps)?;
             return Ok(true);
         }
         let entry_id = index::insert_entry(
@@ -1628,10 +1792,15 @@ impl Store {
             &dir,
             if evicted > 0 { 4 } else { 1 },
         );
-        wg.commit()?;
-        guard.commit();
         if evicted > 0 {
+            wg.commit()?;
+            guard.commit();
+            let _ = self.env.reader_check();
             let _ = self.env.sync();
+            self.stamps.mark_synced();
+        } else {
+            wg.commit_synced(&self.env, &self.stamps)?;
+            guard.commit();
         }
         Ok(true)
     }
@@ -1654,7 +1823,7 @@ impl Store {
                 let _ = wg.tx.del(self.tables.settings, b"memory")?;
             }
         }
-        wg.commit()?;
+        wg.commit_synced(&self.env, &self.stamps)?;
         self.memory_budget()
     }
 
@@ -1709,7 +1878,7 @@ impl Store {
                 now_secs,
                 swept,
             )?;
-            wg.commit()
+            wg.commit_synced(&self.env, &self.stamps)
         })();
     }
 
@@ -1729,13 +1898,19 @@ impl Store {
                 let _ = wg.tx.del(self.tables.settings, b"limit")?;
             }
         }
-        wg.commit()?;
+        wg.commit_synced(&self.env, &self.stamps)?;
         self.budget()
     }
 
-    /// Count an event. Written with everything else by `flush`.
+    /// Count an event. Hot monotonic counters update lock-free atomics in
+    /// `stamps-v3.cache` with zero `libmdbx` write locks; unknown counters fall
+    /// back to `flush`.
     pub fn count(&mut self, name: &str, value: u64) {
-        *self.counts.entry(name.to_owned()).or_default() += value as i64;
+        if let Some(slot) = crate::stamps::counter_slot(name) {
+            self.stamps.add_counter(slot, value);
+        } else {
+            *self.counts.entry(name.to_owned()).or_default() += value as i64;
+        }
     }
 
     // ---- file contents ----------------------------------------------------
@@ -1787,6 +1962,29 @@ impl Store {
             shared.put(stamp, digest);
         }
         self.stamps.put(&stamp, digest);
+    }
+
+    /// Record a restored output's stamp, and for `.rlib` files in `TARGET`
+    /// propagate any cached `raw_digest -> session-independent rlib_digest`
+    /// mapping so cross-worktree restores avoid re-hashing `.rlib` archives.
+    fn remember_output(&mut self, stamp: Stamp, out: &crate::manifest::Output) {
+        self.remember(stamp, out.digest);
+        if out.root == crate::roots::TARGET
+            && out.encoding == Encoding::Raw
+            && out.path.extension() == Some(std::ffi::OsStr::new("rlib"))
+            && stamp.dev & RLIB_STAMP_BIT == 0
+            && let Some(rlib_digest) = self
+                .stamps
+                .get(&crate::stamps::rlib_by_raw_key(&out.digest))
+        {
+            self.remember(
+                Stamp {
+                    dev: stamp.dev | RLIB_STAMP_BIT,
+                    ..stamp
+                },
+                rlib_digest,
+            );
+        }
     }
 
     /// The contents of a regular file that was in state `stamp` when the
@@ -1855,6 +2053,14 @@ impl Store {
             if let Some(digest) = self.recall(&tagged) {
                 return Ok(digest);
             }
+            if let Some(raw_digest) = self.recall(&stamp)
+                && let Some(rlib_digest) = self
+                    .stamps
+                    .get(&crate::stamps::rlib_by_raw_key(&raw_digest))
+            {
+                self.remember(tagged, rlib_digest);
+                return Ok(rlib_digest);
+            }
             let compute = || -> io::Result<Option<CheckDigest>> {
                 let Some((digest, read)) = scan::digest_rlib(path)? else {
                     return Ok(None);
@@ -1881,6 +2087,10 @@ impl Store {
                 if is_rlib {
                     if let Some((s, d)) = res.1 {
                         self.remember(s, d);
+                        if let Some(raw_digest) = self.recall(&stamp) {
+                            self.stamps
+                                .put(&crate::stamps::rlib_by_raw_key(&raw_digest), d);
+                        }
                     }
                     if res.2 > 0 {
                         self.count("hashed_bytes", res.2);
@@ -1890,6 +2100,10 @@ impl Store {
             } else if let Some((digest, learned, hashed)) = compute()? {
                 if let Some((s, d)) = learned {
                     self.remember(s, d);
+                    if let Some(raw_digest) = self.recall(&stamp) {
+                        self.stamps
+                            .put(&crate::stamps::rlib_by_raw_key(&raw_digest), d);
+                    }
                 }
                 self.count("hashed_bytes", hashed);
                 return Ok(digest);
@@ -1969,6 +2183,12 @@ pub fn digest_for_check(
             if let Some(digest) = recall(&tagged) {
                 return Ok((digest, None, 0));
             }
+            if let Some(raw_digest) = recall(&stamp)
+                && let Some(rlib_digest) = stamps.get(&crate::stamps::rlib_by_raw_key(&raw_digest))
+            {
+                save(tagged, rlib_digest);
+                return Ok((rlib_digest, Some((tagged, rlib_digest)), 0));
+            }
             if let Some((digest, read)) = scan::digest_rlib(path)? {
                 if !stamp.same_contents(&read) {
                     return Err(io::Error::other("file changed while it was read"));
@@ -1978,6 +2198,9 @@ pub fn digest_for_check(
                     ..read
                 };
                 save(learned, digest);
+                if let Some(raw_digest) = recall(&read).or_else(|| recall(&stamp)) {
+                    stamps.put(&crate::stamps::rlib_by_raw_key(&raw_digest), digest);
+                }
                 return Ok((digest, Some((learned, digest)), stamp.size));
             }
         }
@@ -2113,7 +2336,7 @@ impl Store {
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
             index::put_reason(&mut wg.tx, &self.tables, recipe, now(), why)?;
-            wg.commit()
+            wg.commit_synced(&self.env, &self.stamps)
         })();
     }
 
@@ -2901,14 +3124,14 @@ impl Store {
                     ];
                     unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), times.as_ptr(), 0) };
                     if let Ok(meta) = fs::metadata(dest) {
-                        self.remember(Stamp::of(&meta), manifest.outputs[i].digest);
+                        self.remember_output(Stamp::of(&meta), &manifest.outputs[i]);
                     }
                 }
             }
         }
         for (at, stamp) in known {
             if let Some(stamp) = stamp {
-                self.remember(stamp, manifest.outputs[at].digest);
+                self.remember_output(stamp, &manifest.outputs[at]);
             }
         }
         // Which results were used lately decides what is evicted. An hour
@@ -3067,7 +3290,7 @@ impl Store {
                 kind,
                 now(),
             )?;
-            wg.commit()
+            wg.commit_synced(&self.env, &self.stamps)
         })();
     }
 
@@ -3259,7 +3482,7 @@ impl Store {
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
             index::remove_entry(&mut wg.tx, &self.tables, &dir, key)?;
-            wg.commit()?;
+            wg.commit_synced(&self.env, &self.stamps)?;
             Ok(())
         })();
     }
@@ -3300,13 +3523,39 @@ impl Store {
         one_pass: bool,
         max_threads: usize,
     ) -> Vec<Result<Staged>> {
+        let clone = self.clone;
+        let hot = self.use_hot_tier();
+        self.stage_many_inner(files, roots, clone, hot, one_pass, max_threads)
+    }
+
+    /// Stage files always zstd-compressed (even on cloning filesystems), used
+    /// for large compressible incremental state tables (`dep-graph.bin`,
+    /// `query-cache.bin`) that otherwise dominate Btrfs cache footprint.
+    pub fn stage_many_packed(
+        &mut self,
+        files: &[&Path],
+        roots: &Roots,
+        max_threads: usize,
+    ) -> Vec<Result<Staged>> {
+        self.stage_many_inner(files, roots, false, false, true, max_threads)
+    }
+
+    fn stage_many_inner(
+        &mut self,
+        files: &[&Path],
+        roots: &Roots,
+        clone: bool,
+        hot: bool,
+        one_pass: bool,
+        max_threads: usize,
+    ) -> Vec<Result<Staged>> {
         type Done = Result<(Staged, Option<(Stamp, Digest)>)>;
         let most = std::thread::available_parallelism().map_or(4, |n| n.get());
         let threads = most
             .clamp(1, max_threads.max(1))
             .min(files.len() / 4 + 1)
             .min(fd_thread_cap());
-        let (dir, clone, hot) = (self.dir.clone(), self.clone, self.use_hot_tier());
+        let dir = self.dir.clone();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let work = || -> Vec<(usize, Done)> {
             let mut done = Vec::new();
@@ -3352,6 +3601,18 @@ impl Store {
             staged.push(done.map(|(staged, learned)| {
                 if let Some((stamp, digest)) = learned {
                     self.remember(stamp, digest);
+                    if files
+                        .get(at)
+                        .is_some_and(|p| p.extension() == Some(std::ffi::OsStr::new("rlib")))
+                        && stamp.dev & RLIB_STAMP_BIT == 0
+                        && let Some(rlib_digest) = self.recall(&Stamp {
+                            dev: stamp.dev | RLIB_STAMP_BIT,
+                            ..stamp
+                        })
+                    {
+                        self.stamps
+                            .put(&crate::stamps::rlib_by_raw_key(&digest), rlib_digest);
+                    }
                 }
                 staged
             }));
@@ -3400,7 +3661,7 @@ impl Store {
                 &self.noted,
                 time,
             )?;
-            wg.commit()?;
+            wg.commit_synced(&self.env, &self.stamps)?;
             self.counts.clear();
             self.used.clear();
             self.noted.clear();
@@ -3507,13 +3768,21 @@ impl Store {
             &self.noted,
             time,
         )?;
-        wg.commit()?;
-        guard.commit();
-        self.counts.clear();
-        self.used.clear();
-        self.noted.clear();
         if evicted > 0 {
+            wg.commit()?;
+            guard.commit();
+            self.counts.clear();
+            self.used.clear();
+            self.noted.clear();
+            let _ = self.env.reader_check();
             let _ = self.env.sync();
+            self.stamps.mark_synced();
+        } else {
+            wg.commit_synced(&self.env, &self.stamps)?;
+            guard.commit();
+            self.counts.clear();
+            self.used.clear();
+            self.noted.clear();
         }
         if let Some(remote) = self.remote.clone()
             && !remote.readonly
@@ -3549,7 +3818,7 @@ impl Store {
                 &self.noted,
                 time,
             )?;
-            wg.commit()
+            wg.commit_synced(&self.env, &self.stamps)
         })();
         match result {
             Ok(()) => {
@@ -3588,8 +3857,12 @@ impl Store {
             wg.commit()?;
             evicted
         };
+        let _ = self.env.reader_check();
         let _ = self.env.sync();
+        self.stamps.mark_synced();
         let ra_sweep = crate::sweep::sweep_ra_targets(&dir, &HashSet::new());
+        #[cfg(target_os = "linux")]
+        crate::diag::prune_diag_overlays(&dir, &dir.join("diag"), None);
         Ok(PruneReport {
             evicted,
             earlier_bytes: remove_earlier_formats(&dir, None),
@@ -3606,7 +3879,7 @@ impl Store {
         let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
         wg.tx
             .put(self.tables.settings, b"disk_sample", encoded.as_bytes())?;
-        wg.commit()?;
+        wg.commit_synced(&self.env, &self.stamps)?;
         Ok(())
     }
 
@@ -3639,6 +3912,9 @@ impl Store {
                 }
                 item = cur.next()?;
             }
+        }
+        for (name, val) in self.stamps.read_counters() {
+            *counters.entry(name.to_owned()).or_default() += val;
         }
         let mdbx_bytes = fs::metadata(self.dir.join("index-v3.mdbx")).map_or(0, |m| m.len());
         let database_bytes = mdbx_bytes.saturating_add(self.stamps.disk_bytes(&self.dir));
@@ -3732,7 +4008,7 @@ impl Store {
                     let _ = wg.tx.del(self.tables.settings, name)?;
                 }
             }
-            wg.commit()
+            wg.commit_synced(&self.env, &self.stamps)
         })();
     }
 
@@ -4030,7 +4306,7 @@ fn inline_sweep_step(rw: &mut crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Pat
         .ok()
         .flatten()
         .unwrap_or(0)
-        == 0;
+        < 2;
     if wrapped || grace == 0 || legacy_pending {
         if wrapped || grace == 0 {
             sweep_temp_objects(dir, Some(grace));
@@ -4038,7 +4314,7 @@ fn inline_sweep_step(rw: &mut crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Pat
         let locks_remain = sweep_legacy_locks(dir, Some(grace), Some(512));
         let (_, formats_remain) = remove_earlier_formats_checked(dir, Some(grace));
         if legacy_pending && !locks_remain && !formats_remain {
-            let _ = index::set_u64_setting(rw, tables, b"legacy_cleaned", 1);
+            let _ = index::set_u64_setting(rw, tables, b"legacy_cleaned", 2);
         }
     }
 }
@@ -4046,9 +4322,10 @@ fn inline_sweep_step(rw: &mut crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Pat
 /// Remove what interrupted commands left: object files the index does not
 /// know, dead temp staging files, and any legacy pre-0.21 lock files.
 fn sweep_strays(rw: &crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Path) -> Result<()> {
+    let grace = stray_grace_secs().min(60);
     let _ = sweep_legacy_locks(dir, Some(0), None);
-    sweep_temp_objects(dir, Some(0));
-    sweep_object_shards(rw, tables, dir, 0, 256, None)
+    sweep_temp_objects(dir, Some(grace));
+    sweep_object_shards(rw, tables, dir, 0, 256, Some(grace))
 }
 
 /// Remove the files of cache formats before `index-v3.mdbx` (v1 and v2 SQLite
@@ -4098,6 +4375,7 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
         "stamps-v1.sqlite3",
         "stamps-v1.sqlite3-wal",
         "stamps-v1.sqlite3-shm",
+        "stamps-v2.cache",
         "init.lock",
         "index-writer.lock",
         "stamps-writer.lock",
@@ -4557,5 +4835,152 @@ mod tests {
 
         // Active OFD lock pool files (`*.lock`) must survive untouched.
         assert!(cache.join("locks/index-writer.lock").exists());
+    }
+
+    #[test]
+    fn steady_sync_recycles_mdbx_pages_across_rapid_commits_without_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let roots = Roots::default();
+        let src = dir.path().join("item.bin");
+        fs::write(&src, b"steady sync payload").unwrap();
+        let recipe = [0x42u8; 32];
+
+        // Perform 400 rapid commits across fresh `Store::open_at` handles
+        // (simulating short-lived `rustc` wrapper processes). Each commit
+        // replaces/trims variants beyond `VARIANTS = 24`, generating retired
+        // pages that `commit_synced` must recycle automatically without `gc`.
+        for i in 0u64..400 {
+            let mut store = Store::open_at(cache.clone()).unwrap();
+            store.clone = false;
+            store.force_packed = true;
+            let mut staged = vec![store.stage(&src, &roots).unwrap()];
+            let mut manifest = Manifest::default();
+            manifest.outputs.push(crate::manifest::Output {
+                root: crate::roots::ABSOLUTE,
+                path: dir.path().join(format!("out/item-{i}.bin")),
+                digest: staged[0].digest,
+                size: staged[0].size,
+                mode: staged[0].mode,
+                encoding: staged[0].encoding,
+            });
+            let detail = crate::command::encode_detail(0, format!("run-{i}").as_bytes(), b"");
+            manifest.detail = *blake3::hash(&detail).as_bytes();
+            assert!(
+                store
+                    .commit("compiler", &recipe, &manifest, &detail, 1, &mut staged)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        let db_bytes = fs::metadata(cache.join("index-v3.mdbx")).unwrap().len();
+        assert!(
+            db_bytes < 8 * 1024 * 1024,
+            "index-v3.mdbx should recycle retired pages across commits without gc (size={db_bytes})"
+        );
+
+        // Verify a cache hit + lock-free counter updates advance zero libmdbx
+        // write transactions (100% read-only against index-v3.mdbx).
+        let mut store = Store::open_at(cache.clone()).unwrap();
+        let tx_before = store.data_version();
+        store.count("hit", 1);
+        store.count("saved_ms", 250);
+        store.count("restored_bytes", 4096);
+        store.flush();
+        let tx_after = store.data_version();
+        assert_eq!(
+            tx_before, tx_after,
+            "lock-free hit counters must not open a libmdbx write transaction"
+        );
+        let stats = store.stats(false).unwrap();
+        assert_eq!(stats.counters.get("hit").copied(), Some(1));
+        assert_eq!(stats.counters.get("saved_ms").copied(), Some(250));
+        assert_eq!(stats.counters.get("restored_bytes").copied(), Some(4096));
+    }
+
+    #[test]
+    fn touch_path_now_refreshes_readonly_object_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("readonly-obj");
+        fs::write(&file, b"cached bytes").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let d = old.duration_since(UNIX_EPOCH).unwrap();
+        let ts = libc::timespec {
+            tv_sec: d.as_secs() as _,
+            tv_nsec: 0,
+        };
+        let cp = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, cp.as_ptr(), [ts, ts].as_ptr(), 0) },
+            0
+        );
+        let before = fs::metadata(&file).unwrap().modified().unwrap();
+        touch_path_now(&file);
+        let after = fs::metadata(&file).unwrap().modified().unwrap();
+        assert!(
+            after > before,
+            "touch_path_now must advance mtime even on 0444 objects"
+        );
+    }
+
+    #[test]
+    fn rlib_by_raw_key_reuses_rlib_digest_across_restored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache).unwrap();
+        let target = dir.path().join("target");
+        let work = dir.path().join("work");
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let roots = Roots {
+            work: crate::roots::Root::new(&work),
+            target: crate::roots::Root::new(&target),
+        };
+
+        // Construct a minimal valid Unix ar archive that `scan::digest_rlib`
+        // recognizes as an `.rlib` (with `lib.rmeta`).
+        let mut ar = b"!<arch>\n".to_vec();
+        let member = b"fake-rmeta-payload";
+        let header = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "lib.rmeta",
+            0,
+            0,
+            0,
+            100644,
+            member.len()
+        );
+        assert_eq!(header.len(), 60);
+        ar.extend_from_slice(header.as_bytes());
+        ar.extend_from_slice(member);
+        if member.len() % 2 == 1 {
+            ar.push(b'\n');
+        }
+        let rlib1 = target.join("debug/deps/libdemo-1111.rlib");
+        let rlib2 = target.join("debug/deps/libdemo-2222.rlib");
+        fs::write(&rlib1, &ar).unwrap();
+        fs::write(&rlib2, &ar).unwrap();
+
+        let raw_digest = *blake3::hash(&ar).as_bytes();
+        let s1 = Stamp::of(&fs::metadata(&rlib1).unwrap());
+        let s2 = Stamp::of(&fs::metadata(&rlib2).unwrap());
+        // Pretend both files were staged/restored with their raw digest known.
+        store.remember(s1, raw_digest);
+        store.remember(s2, raw_digest);
+
+        // First lookup hashes `rlib1` and populates `rlib_by_raw_key`.
+        let d1 = store.digest_placed(&rlib1, s1, &roots).unwrap();
+        // Second lookup on a different inode (`rlib2`) with the same raw digest
+        // hits `rlib_by_raw_key` with 0 hashed bytes.
+        let (d2, _, hashed) =
+            digest_for_check(&rlib2, s2, true, &roots, store.stamps(), None).unwrap();
+        assert_eq!(d1, d2);
+        assert_eq!(
+            hashed, 0,
+            "second worktree rlib must hit rlib_by_raw_key with 0 disk I/O"
+        );
     }
 }

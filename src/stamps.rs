@@ -1,5 +1,5 @@
 //! Fixed-size, lock-free memory-mapped 8-way set-associative file digest cache
-//! (`stamps-v2.cache`).
+//! (`stamps-v3.cache`).
 //!
 //! Replaces SQLite's unbounded `stamps` table completely:
 //! - Fixed disk/RAM ceiling (default 128 MiB = 1,048,576 × 128-byte slots,
@@ -25,13 +25,112 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"JATOSTP2");
+const MAGIC: u64 = u64::from_le_bytes(*b"JATOSTP3");
 const HEADER_BYTES: usize = 4096;
 const WAYS: usize = 8;
 const SLOT_BYTES: usize = 128;
-const DEFAULT_STAMPS_MB: usize = 128;
 const MIN_STAMPS_MB: usize = 1;
 const MAX_STAMPS_MB: usize = 2048;
+
+/// Virtual device tag for caching `raw_file_digest -> session_independent_rlib_digest`
+/// inside the same lock-free `StampCache` (bits 32..63 are unused by kernel `dev_t`;
+/// strictly disjoint from `cas::RLIB_STAMP_BIT = 1 << 62`).
+const RLIB_RAW_MAP_DEV: u64 = 1u64 << 61;
+
+/// Fixed table of hot monotonic telemetry counters kept in the lock-free mmap
+/// header page of `stamps-v3.cache`. Incrementing any counter here takes ~5 ns
+/// with zero `libmdbx` write locks, making cache hits 100% read-only against
+/// `index-v3.mdbx`.
+pub const COUNTER_NAMES: &[&str] = &[
+    "hit",
+    "miss",
+    "uncacheable",
+    "saved_ms",
+    "stored",
+    "continued",
+    "queued",
+    "queued_ms",
+    "build_hit",
+    "build_miss",
+    "build_stored",
+    "build_left_to_cargo",
+    "build_near",
+    "build_seeded",
+    "build_continued",
+    "build_doubted",
+    "build_replanned",
+    "build_uncacheable",
+    "ra_seeded",
+    "tool_hit",
+    "tool_miss",
+    "tool_stored",
+    "tool_uncacheable",
+    "script_hit",
+    "script_miss",
+    "script_stored",
+    "script_uncacheable",
+    "test_hit",
+    "test_miss",
+    "test_stored",
+    "test_uncacheable",
+    "test_build_rechecked",
+    "test_event_limit",
+    "test_failed",
+    "test_forced",
+    "test_incomplete",
+    "test_input",
+    "test_network",
+    "test_output_limit",
+    "test_process_table",
+    "test_side_effect",
+    "test_socket",
+    "test_storage",
+    "test_survivor",
+    "test_unobserved",
+    "remote_hit",
+    "remote_push",
+    "incremental_swept_dirs",
+    "incremental_swept_bytes",
+    "noted",
+    "reported",
+    "hashed_bytes",
+    "restored_bytes",
+    "pinned",
+    "coalesced",
+    "damaged",
+    "state_saved",
+    "state_given",
+    "query_hit",
+    "query_miss",
+    "query_stored",
+    "query_uncacheable",
+    "unobserved",
+    "diag_direct",
+    "diag_cargo",
+    "direct_exec",
+];
+
+const MAX_COUNTERS: usize = 96;
+const _: () = assert!(COUNTER_NAMES.len() <= MAX_COUNTERS);
+
+/// Look up the lock-free header counter slot for `name`, if it is a known hot counter.
+#[inline]
+pub fn counter_slot(name: &str) -> Option<usize> {
+    COUNTER_NAMES.iter().position(|&n| n == name)
+}
+
+/// Construct a collision-free virtual `Stamp` key from a 256-bit raw object
+/// digest for caching `raw_digest -> session-independent rlib_digest`.
+#[inline]
+pub fn rlib_by_raw_key(raw: &Digest) -> Stamp {
+    Stamp {
+        dev: RLIB_RAW_MAP_DEV,
+        ino: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+        size: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        mtime: i64::from_le_bytes(raw[16..24].try_into().unwrap()),
+        ctime: i64::from_le_bytes(raw[24..32].try_into().unwrap()),
+    }
+}
 
 /// Cache-line-aligned 128-byte atomic slot. Every payload field is accessed
 /// atomically (`Ordering::Relaxed`) bracketed by the seqlock `seq` (`Acquire` /
@@ -58,7 +157,15 @@ const _: () = assert!(std::mem::size_of::<Slot>() == SLOT_BYTES);
 struct Header {
     magic: AtomicU64,
     num_buckets: AtomicU64,
+    /// Cross-process unix timestamp of the last `libmdbx` steady sync.
+    last_sync_secs: AtomicU64,
+    /// Cross-process write transaction count since the last `libmdbx` steady sync.
+    txns_since_sync: AtomicU64,
+    /// Lock-free monotonic telemetry counters shared across all processes.
+    counters: [AtomicU64; MAX_COUNTERS],
 }
+
+const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
 
 type CacheRegKey = (u64, u64, String);
 
@@ -98,11 +205,27 @@ pub struct StampCache {
     inner: Arc<MmapInner>,
 }
 
+/// Default sparse stamp cache size in MiB, scaled cleanly to host RAM:
+/// 128 MiB (~1M slots) up to 64 GiB RAM, 256 MiB (~2M slots) at 128 GiB,
+/// 512 MiB (~4.2M slots) on 256+ GiB servers. Only touched 4 KiB pages consume
+/// physical disk/RAM.
+fn default_stamps_mb() -> usize {
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages <= 0 || page_size <= 0 {
+        return 128;
+    }
+    let ram_mib = (pages as u128 * page_size as u128) >> 20;
+    let target = (ram_mib / 512).clamp(128, 512) as usize;
+    // Floor to power of 2 (128, 256, or 512).
+    1usize << (usize::BITS - 1 - target.leading_zeros())
+}
+
 fn configured_buckets() -> usize {
     let mb = env::var("JATO_STAMPS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_STAMPS_MB)
+        .unwrap_or_else(default_stamps_mb)
         .clamp(MIN_STAMPS_MB, MAX_STAMPS_MB);
     let total_bytes = mb << 20;
     let bucket_bytes = WAYS * SLOT_BYTES; // 1024 bytes per 8-way bucket
@@ -161,11 +284,11 @@ fn words_to_digest(w: [u64; 4]) -> Digest {
 }
 
 impl StampCache {
-    /// Open or create `<dir>/stamps-v2.cache`, reusing the mapping process-wide.
+    /// Open or create `<dir>/stamps-v3.cache`, reusing the mapping process-wide.
     pub fn open(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let dmeta = fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
-        let name = "stamps-v2.cache".to_owned();
+        let name = "stamps-v3.cache".to_owned();
         let reg_key = (dmeta.dev(), dmeta.ino(), name.clone());
 
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -237,6 +360,9 @@ impl StampCache {
         if need_init {
             let hdr = unsafe { &*(ptr.cast::<Header>()) };
             hdr.num_buckets.store(num_buckets as u64, Ordering::Relaxed);
+            hdr.last_sync_secs
+                .store(u64::from(now_secs_u32()), Ordering::Relaxed);
+            hdr.txns_since_sync.store(0, Ordering::Relaxed);
             fence(Ordering::Release);
             hdr.magic.store(MAGIC, Ordering::Release);
         }
@@ -408,8 +534,84 @@ impl StampCache {
         (self.inner.num_buckets * WAYS) as u64
     }
 
+    #[inline]
+    fn header(&self) -> &Header {
+        unsafe { &*(self.inner.ptr.cast::<Header>()) }
+    }
+
+    /// Increment a lock-free monotonic counter in the shared mmap header.
+    #[inline]
+    pub fn add_counter(&self, slot: usize, delta: u64) {
+        if delta > 0 && slot < MAX_COUNTERS {
+            self.header().counters[slot].fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    /// Read all non-zero lock-free counters from the shared mmap header.
+    pub fn read_counters(&self) -> Vec<(&'static str, u64)> {
+        let hdr = self.header();
+        let mut out = Vec::new();
+        for (idx, &name) in COUNTER_NAMES.iter().enumerate() {
+            let v = hdr.counters[idx].load(Ordering::Relaxed);
+            if v > 0 {
+                out.push((name, v));
+            }
+        }
+        out
+    }
+
+    /// Coordinate cross-process `libmdbx` steady syncs across short-lived
+    /// processes. Returns `true` for at most one process every `txn_interval`
+    /// commits or `secs_interval` seconds so `MDBX_SAFE_NOSYNC` retired pages
+    /// recycle continuously without per-commit fsync overhead.
+    pub fn note_commit_needs_sync(&self, txn_interval: u64, secs_interval: u64) -> bool {
+        let hdr = self.header();
+        let count = hdr.txns_since_sync.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = u64::from(now_secs_u32());
+        let last = hdr.last_sync_secs.load(Ordering::Relaxed);
+        let time_due = now.saturating_sub(last) >= secs_interval;
+        if count < txn_interval && !time_due {
+            return false;
+        }
+        // Only one concurrent process wins the sync turn.
+        if time_due {
+            if hdr
+                .last_sync_secs
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                hdr.txns_since_sync.store(0, Ordering::Relaxed);
+                return true;
+            }
+            return false;
+        }
+        loop {
+            let cur = hdr.txns_since_sync.load(Ordering::Relaxed);
+            if cur < txn_interval {
+                return false;
+            }
+            if hdr
+                .txns_since_sync
+                .compare_exchange_weak(cur, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                hdr.last_sync_secs.store(now, Ordering::Relaxed);
+                return true;
+            }
+        }
+    }
+
+    /// Record that an explicit sync just happened so the next periodic sync
+    /// resets its counter and timer cleanly.
+    pub fn mark_synced(&self) {
+        let hdr = self.header();
+        hdr.txns_since_sync.store(0, Ordering::Relaxed);
+        hdr.last_sync_secs
+            .store(u64::from(now_secs_u32()), Ordering::Relaxed);
+    }
+
     pub fn disk_bytes(&self, dir: &Path) -> u64 {
-        fs::metadata(dir.join("stamps-v2.cache")).map_or(0, |m| m.blocks().saturating_mul(512))
+        fs::metadata(dir.join("stamps-v3.cache")).map_or(0, |m| m.blocks().saturating_mul(512))
     }
 }
 

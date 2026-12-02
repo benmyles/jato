@@ -27,10 +27,46 @@ use std::time::{Duration, Instant};
 /// turn does not wait for a second one.
 pub const HELD: &str = "JATO_JOB";
 
+/// Scheduling class for global compiler slots.
+///
+/// Metadata-only checks (`cargo check`, `clippy`, `jato diag`) are short,
+/// mostly single-threaded front-end passes that shouldn't stall for seconds
+/// behind multi-core LLVM/linker jobs. On multi-core hosts they get a bounded
+/// fast-lane overflow pool (`fast-0..fast-{k-1}`) plus priority on ties, while
+/// still enforcing global fair sharing and anti-starvation across builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Normal,
+    FastMetadata,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Normal(usize),
+    Fast(usize),
+}
+
+impl Slot {
+    fn marker(self, fd: RawFd) -> String {
+        match self {
+            Slot::Normal(n) => format!("slot:{n}:{fd}"),
+            Slot::Fast(n) => format!("slot:fast-{n}:{fd}"),
+        }
+    }
+}
+
+fn fast_lane_slots(limit: usize) -> usize {
+    if limit < 4 {
+        0
+    } else {
+        (limit / 8).clamp(2, 8)
+    }
+}
+
 /// A compiler wrapper reserves a slot with flock. Just before exec the
 /// actual compiler converts that reservation to a process-owned POSIX lock.
 pub struct Place {
-    slot: Option<(usize, std::sync::Arc<File>)>,
+    slot: Option<(Slot, std::sync::Arc<File>)>,
     pub waited: Duration,
 }
 
@@ -65,22 +101,31 @@ fn slot_lock(fd: RawFd, op: libc::c_int) -> io::Result<libc::flock> {
     }
 }
 
-pub fn take(cache: &Path) -> io::Result<Place> {
+pub fn take_metadata(cache: &Path) -> io::Result<Place> {
+    take_with_priority(cache, Priority::FastMetadata)
+}
+
+pub fn take_with_priority(cache: &Path, priority: Priority) -> io::Result<Place> {
     let dir = cache.join("locks/jobs");
     if let Some(marker) = std::env::var_os(HELD)
         && inherited_slot(&dir, &marker)
     {
         return Ok(Place::free());
     }
-    take_one_of(cache, limit())
+    take_one_of_priority(cache, limit(), priority)
 }
 
+#[cfg(test)]
 fn take_one_of(cache: &Path, limit: usize) -> io::Result<Place> {
+    take_one_of_priority(cache, limit, Priority::Normal)
+}
+
+fn take_one_of_priority(cache: &Path, limit: usize, priority: Priority) -> io::Result<Place> {
     let group = std::env::var("JATO_BUILD_GROUP")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| unsafe { libc::getppid() as u32 });
-    take_for_group(cache, limit, group)
+    take_for_group_with_priority(cache, limit, group, priority)
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
@@ -92,17 +137,39 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+struct Waiters {
+    normal: BTreeMap<u32, (u128, usize)>,
+    fast: BTreeMap<u32, (u128, usize)>,
+}
+
+impl Waiters {
+    fn is_empty(&self) -> bool {
+        self.normal.is_empty() && self.fast.is_empty()
+    }
+
+    fn total_waiting(&self) -> usize {
+        self.normal.values().map(|(_, n)| *n).sum::<usize>()
+            + self.fast.values().map(|(_, n)| *n).sum::<usize>()
+    }
+}
+
 // Under the admission lock, an unlocked ticket belongs to a dead waiter.
 // The oldest live ticket breaks ties between equally served builds.
-fn waiters(dir: &Path) -> io::Result<BTreeMap<u32, (u128, usize)>> {
-    let mut groups = BTreeMap::new();
+fn waiters(dir: &Path) -> io::Result<Waiters> {
+    let mut normal = BTreeMap::new();
+    let mut fast = BTreeMap::new();
     let mut expired = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some((group, time)) = name.to_str().and_then(|s| {
-            let mut f = s.split('-');
+        let Some((is_fast, group, time)) = name.to_str().and_then(|s| {
+            let (is_fast, rest) = match s.strip_prefix("f-") {
+                Some(rest) => (true, rest),
+                None => (false, s),
+            };
+            let mut f = rest.split('-');
             Some((
+                is_fast,
                 f.next()?.parse::<u32>().ok()?,
                 f.next()?.parse::<u128>().ok()?,
             ))
@@ -113,25 +180,44 @@ fn waiters(dir: &Path) -> io::Result<BTreeMap<u32, (u128, usize)>> {
         match file.try_lock() {
             Ok(()) => {
                 fs::remove_file(entry.path())?;
-                expired.push(group);
+                expired.push((is_fast, group));
             }
             Err(TryLockError::WouldBlock) => {
-                let (oldest, count) = groups.entry(group).or_insert((time, 0));
+                let map = if is_fast { &mut fast } else { &mut normal };
+                let (oldest, count) = map.entry(group).or_insert((time, 0));
                 *oldest = (*oldest).min(time);
                 *count += 1;
             }
             Err(TryLockError::Error(e)) => return Err(e),
         }
     }
-    for group in expired {
-        if !groups.contains_key(&group) {
+    for (is_fast, group) in expired {
+        if is_fast {
+            if !fast.contains_key(&group) {
+                let _ = fs::remove_file(dir.join(format!("fast-group-{group}")));
+            }
+        } else if !normal.contains_key(&group) {
             let _ = fs::remove_file(dir.join(format!("group-{group}")));
         }
     }
-    Ok(groups)
+    Ok(Waiters { normal, fast })
 }
 
+#[cfg(test)]
 fn take_for_group(cache: &Path, limit: usize, group: u32) -> io::Result<Place> {
+    take_for_group_with_priority(cache, limit, group, Priority::Normal)
+}
+
+fn take_for_group_with_priority(
+    cache: &Path,
+    limit: usize,
+    group: u32,
+    priority: Priority,
+) -> io::Result<Place> {
+    // Anti-starvation window: a normal build holding 0 slots that has waited
+    // at least 200 ms competes on equal footing with fast-lane metadata jobs
+    // on normal slots so continuous metadata traffic can never starve builds.
+    const STARVE_NS: u128 = 200_000_000;
     if limit == 0 {
         return Ok(Place::free());
     }
@@ -141,14 +227,22 @@ fn take_for_group(cache: &Path, limit: usize, group: u32) -> io::Result<Place> {
     fs::create_dir_all(&queue)?;
     let admission = open_lock(&dir.join("admission.lock"))?;
     lock(&admission)?;
+    let fast_limit = fast_lane_slots(limit);
+    let is_fast = priority == Priority::FastMetadata;
     let mut ticket = None;
     let mut gate = None;
-    let gate_path = queue.join(format!("group-{group}"));
+    let gate_path = queue.join(if is_fast {
+        format!("fast-group-{group}")
+    } else {
+        format!("group-{group}")
+    });
     loop {
         let mut demand = waiters(&queue)?;
+        let any_waiting = !demand.is_empty();
         // On the uncontended path we can stop at the first free slot.
         // Under contention count actual kernel holders, including reservations.
-        let mut free = None;
+        let mut free_normal = None;
+        let mut free_fast = None;
         let mut held = BTreeMap::<u32, usize>::new();
         let first = std::process::id() as usize % limit;
         for i in (first..limit).chain(0..first) {
@@ -165,47 +259,121 @@ fn take_for_group(cache: &Path, limit: usize, group: u32) -> io::Result<Place> {
             };
             if occupied {
                 let mut owner = [0; 4];
-                if !demand.is_empty() && file.read_at(&mut owner, 0)? == owner.len() {
+                if any_waiting && file.read_at(&mut owner, 0)? == owner.len() {
                     *held.entry(u32::from_le_bytes(owner)).or_default() += 1;
                 }
-            } else if free.is_none() {
-                free = Some((i, file));
-                if demand.is_empty() {
+            } else if free_normal.is_none() {
+                free_normal = Some((i, file));
+                if !any_waiting {
                     break;
                 }
             }
         }
+        if fast_limit > 0 && (any_waiting || (is_fast && free_normal.is_none())) {
+            let fast_first = std::process::id() as usize % fast_limit;
+            for i in (fast_first..fast_limit).chain(0..fast_first) {
+                let mut file = open_lock(&dir.join(format!("fast-{i}")))?;
+                if file.as_raw_fd() == crate::command::HELD_FD {
+                    file = file.try_clone()?;
+                }
+                let occupied = match file.try_lock() {
+                    Ok(()) => {
+                        slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16
+                    }
+                    Err(TryLockError::WouldBlock) => true,
+                    Err(TryLockError::Error(e)) => return Err(e),
+                };
+                if occupied {
+                    let mut owner = [0; 4];
+                    if any_waiting && file.read_at(&mut owner, 0)? == owner.len() {
+                        *held.entry(u32::from_le_bytes(owner)).or_default() += 1;
+                    }
+                } else if is_fast && free_fast.is_none() {
+                    free_fast = Some((i, file));
+                    if !any_waiting {
+                        break;
+                    }
+                }
+            }
+        }
         // New arrivals count too, but cannot leapfrog a queued build on a tie.
-        demand.entry(group).or_insert((u128::MAX, 0));
-        let next = demand
+        if is_fast {
+            demand.fast.entry(group).or_insert((u128::MAX, 0));
+        } else {
+            demand.normal.entry(group).or_insert((u128::MAX, 0));
+        }
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        // Normal pool winner: global fair share by total held slots (normal +
+        // fast), breaking ties in favor of FastMetadata unless a Normal group
+        // with 0 held slots has waited past STARVE_NS.
+        let normal_winner = demand
+            .fast
             .iter()
-            .min_by_key(|(g, (time, _))| (held.get(g).copied().unwrap_or(0), *time));
-        if let Some((i, file)) = free.filter(|_| next.is_some_and(|(&g, _)| g == group)) {
+            .map(|(&g, &(time, _))| ((held.get(&g).copied().unwrap_or(0), 0u8, time), (g, true)))
+            .chain(demand.normal.iter().map(|(&g, &(time, _))| {
+                let h = held.get(&g).copied().unwrap_or(0);
+                let starved =
+                    h == 0 && time != u128::MAX && now_ns.saturating_sub(time) >= STARVE_NS;
+                let prio = if starved { 0u8 } else { 1u8 };
+                ((h, prio, time), (g, false))
+            }))
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, winner)| winner);
+        let fast_winner = if is_fast {
+            demand
+                .fast
+                .iter()
+                .min_by_key(|(g, (time, _))| (held.get(g).copied().unwrap_or(0), *time))
+                .map(|(&g, _)| g)
+        } else {
+            None
+        };
+        let won = if normal_winner == Some((group, is_fast)) && free_normal.is_some() {
+            free_normal.take().map(|(i, f)| (Slot::Normal(i), f))
+        } else if is_fast && fast_winner == Some(group) && free_fast.is_some() {
+            free_fast.take().map(|(i, f)| (Slot::Fast(i), f))
+        } else {
+            None
+        };
+        // Release any speculatively locked free slots BEFORE dropping admission
+        // or sleeping so the winning waiter can actually acquire them!
+        drop(free_normal);
+        drop(free_fast);
+        if let Some((slot, file)) = won {
             file.write_all_at(&group.to_le_bytes(), 0)?;
             if let Some(ticket) = ticket {
                 drop(ticket);
             }
-            if demand[&group].1 == 1 && gate.is_some() {
-                fs::remove_file(&gate_path)?;
+            let my_count = if is_fast {
+                demand.fast[&group].1
+            } else {
+                demand.normal[&group].1
+            };
+            if my_count == 1 && gate.is_some() {
+                let _ = fs::remove_file(&gate_path);
             }
             return Ok(Place {
-                slot: Some((i, file.into())),
+                slot: Some((slot, file.into())),
                 waited: begun.elapsed(),
             });
         }
         if ticket.is_none() {
-            let time = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
+            let prefix = if is_fast {
+                format!("f-{group}-{now_ns}-")
+            } else {
+                format!("{group}-{now_ns}-")
+            };
             let f = tempfile::Builder::new()
-                .prefix(&format!("{group}-{time}-"))
+                .prefix(&prefix)
                 .tempfile_in(&queue)?;
             lock(f.as_file())?;
             ticket = Some(f);
             let file = open_lock(&gate_path)?;
             admission.unlock()?;
-            // One poller per waiting build. Followers sleep in the kernel.
+            // One poller per waiting build per priority class. Followers sleep in the kernel.
             lock(&file)?;
             gate = Some(file);
         } else {
@@ -232,7 +400,7 @@ impl Place {
             return;
         };
         let file = file.clone();
-        cmd.env(HELD, format!("slot:{slot}:{}", file.as_raw_fd()));
+        cmd.env(HELD, slot.marker(file.as_raw_fd()));
         unsafe {
             cmd.pre_exec(move || {
                 let fd = file.as_raw_fd();
@@ -258,10 +426,13 @@ fn inherited_slot(dir: &Path, marker: &OsStr) -> bool {
         .to_str()
         .and_then(|m| m.strip_prefix("slot:")?.split_once(':'))
         .and_then(|(n, fd)| {
+            let slot_name = if let Some(rest) = n.strip_prefix("fast-") {
+                format!("fast-{}", rest.parse::<usize>().ok()?)
+            } else {
+                n.parse::<usize>().ok()?.to_string()
+            };
             Some((
-                dir.join(n.parse::<usize>().ok()?.to_string())
-                    .metadata()
-                    .ok()?,
+                dir.join(slot_name).metadata().ok()?,
                 fd.parse::<RawFd>().ok()?,
             ))
         });
@@ -353,6 +524,38 @@ fn held_slots(dir: &Path, limit: usize) -> io::Result<usize> {
     Ok(held)
 }
 
+fn held_fast_slots(dir: &Path, fast_limit: usize) -> io::Result<usize> {
+    if fast_limit == 0 {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut held = 0;
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.strip_prefix("fast-")?.parse::<usize>().ok())
+            .is_none_or(|n| n >= fast_limit)
+        {
+            continue;
+        }
+        let file = File::open(entry.path())?;
+        held += match file.try_lock_shared() {
+            Ok(()) => usize::from(
+                slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16,
+            ),
+            Err(TryLockError::WouldBlock) => 1,
+            Err(TryLockError::Error(e)) => return Err(e),
+        };
+    }
+    Ok(held)
+}
+
 #[derive(serde::Serialize)]
 pub struct PermitStats {
     pub minted: usize,
@@ -361,25 +564,33 @@ pub struct PermitStats {
     pub available: Option<usize>,
     pub waiting: Option<usize>,
     pub legacy_pipe_bytes: Option<usize>,
+    pub fast_minted: usize,
+    pub fast_held: Option<usize>,
 }
 
 pub fn stats(cache: &Path) -> PermitStats {
     let dir = cache.join("locks/jobs");
     let minted = limit();
-    let sample = || -> io::Result<(usize, usize)> {
+    let fast_minted = fast_lane_slots(minted);
+    let sample = || -> io::Result<(usize, usize, usize)> {
         if !dir.join("waiting").is_dir() {
-            return Ok((held_slots(&dir, minted)?, 0));
+            return Ok((
+                held_slots(&dir, minted)?,
+                held_fast_slots(&dir, fast_minted)?,
+                0,
+            ));
         }
         let guard = open_lock(&dir.join("admission.lock"))?;
         lock(&guard)?;
         let held = held_slots(&dir, minted)?;
-        let waiting = waiters(&dir.join("waiting"))?
-            .values()
-            .map(|(_, n)| n)
-            .sum();
-        Ok((held, waiting))
+        let fast_held = held_fast_slots(&dir, fast_minted)?;
+        let waiting = waiters(&dir.join("waiting"))?.total_waiting();
+        Ok((held, fast_held, waiting))
     };
-    let (held, waiting) = sample().ok().unzip();
+    let (held, fast_held, waiting) = match sample() {
+        Ok((h, fh, w)) => (Some(h), Some(fh), Some(w)),
+        Err(_) => (None, None, None),
+    };
     let legacy_pipe_bytes = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -396,8 +607,10 @@ pub fn stats(cache: &Path) -> PermitStats {
         in_pipe: 0,
         waiting,
         held,
-        available: held.map(|n| minted - n),
+        available: held.map(|n| minted.saturating_sub(n)),
         legacy_pipe_bytes,
+        fast_minted,
+        fast_held,
     }
 }
 
@@ -841,5 +1054,165 @@ mod tests {
         assert!(take_one_of(Path::new("/proc/nowhere"), 2).is_err());
         drop((second, third));
         assert!(take_one_of(dir.path(), 1).unwrap().slot.is_some());
+    }
+
+    #[test]
+    fn fast_metadata_lane_bypasses_saturated_normal_pool_and_shares_fairly() {
+        let cache = tempfile::tempdir().unwrap();
+        let cache = cache.path();
+        // limit = 4 => fast_lane_slots(4) == 2.
+        let normal_held: Vec<_> = (0..4)
+            .map(|_| take_for_group_with_priority(cache, 4, 10, Priority::Normal).unwrap())
+            .collect();
+        // Even with all 4 normal slots saturated, two concurrent FastMetadata
+        // jobs get immediate overflow slots (`fast-0`, `fast-1`) without waiting.
+        let fast_a = take_for_group_with_priority(cache, 4, 20, Priority::FastMetadata).unwrap();
+        let fast_b = take_for_group_with_priority(cache, 4, 20, Priority::FastMetadata).unwrap();
+        assert!(matches!(fast_a.slot, Some((Slot::Fast(_), _))));
+        assert!(matches!(fast_b.slot, Some((Slot::Fast(_), _))));
+        assert_eq!(held_fast_slots(&cache.join("locks/jobs"), 2).unwrap(), 2);
+
+        // Now both fast-lane slots are full (group 20 holds 2). Group 20 and
+        // group 30 (holds 0) both queue FastMetadata waiters: group 30 must win
+        // the first freed fast-lane slot via global fair sharing.
+        std::thread::scope(|scope| {
+            let (send, recv) = mpsc::channel();
+            for group in [20u32, 30u32] {
+                let send = send.clone();
+                scope.spawn(move || {
+                    let p = take_for_group_with_priority(cache, 4, group, Priority::FastMetadata)
+                        .unwrap();
+                    send.send((group, p)).unwrap();
+                });
+            }
+            let start = Instant::now();
+            while waiters(&cache.join("locks/jobs/waiting"))
+                .unwrap()
+                .total_waiting()
+                != 2
+            {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(fast_a);
+            let (winner, p1) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(winner, 30, "less-served fast group should win first");
+            drop(fast_b);
+            let (second, p2) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(second, 20);
+            drop((p1, p2));
+        });
+        drop(normal_held);
+        assert_eq!(held_slots(&cache.join("locks/jobs"), 4).unwrap(), 0);
+        assert_eq!(held_fast_slots(&cache.join("locks/jobs"), 2).unwrap(), 0);
+    }
+
+    #[test]
+    fn fast_metadata_wins_tie_on_small_host_without_starving_normal() {
+        let cache = tempfile::tempdir().unwrap();
+        let cache = cache.path();
+        // limit = 2 => fast_lane_slots(2) == 0, so both classes share normal slots.
+        let mut held: Vec<_> = (0..2)
+            .map(|_| take_for_group_with_priority(cache, 2, 10, Priority::Normal).unwrap())
+            .collect();
+        std::thread::scope(|scope| {
+            let (send, recv) = mpsc::channel();
+            // Normal group 20 queues first, then FastMetadata group 30 queues right after.
+            let s1 = send.clone();
+            scope.spawn(move || {
+                let p = take_for_group_with_priority(cache, 2, 20, Priority::Normal).unwrap();
+                s1.send((20u32, p)).unwrap();
+            });
+            let start = Instant::now();
+            while waiters(&cache.join("locks/jobs/waiting"))
+                .unwrap()
+                .total_waiting()
+                != 1
+            {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let s2 = send.clone();
+            scope.spawn(move || {
+                let p = take_for_group_with_priority(cache, 2, 30, Priority::FastMetadata).unwrap();
+                s2.send((30u32, p)).unwrap();
+            });
+            while waiters(&cache.join("locks/jobs/waiting"))
+                .unwrap()
+                .total_waiting()
+                != 2
+            {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Free 1 slot immediately (< 200 ms): FastMetadata (30) wins tie over Normal (20).
+            held.pop();
+            let (first, p1) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                first, 30,
+                "FastMetadata should win tie when normal is fresh"
+            );
+
+            // Wait > 250 ms so Normal group 20 crosses anti-starvation threshold,
+            // then queue a fresh FastMetadata group 40 and free a slot: Normal 20 must win!
+            std::thread::sleep(Duration::from_millis(260));
+            scope.spawn(move || {
+                let p = take_for_group_with_priority(cache, 2, 40, Priority::FastMetadata).unwrap();
+                send.send((40u32, p)).unwrap();
+            });
+            while waiters(&cache.join("locks/jobs/waiting"))
+                .unwrap()
+                .total_waiting()
+                != 2
+            {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            held.pop();
+            let (second, p2) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                second, 20,
+                "starved Normal group holding 0 slots must not be starved by fresh FastMetadata"
+            );
+            drop((p1, p2));
+            let (third, p3) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(third, 40);
+            drop(p3);
+        });
+    }
+
+    #[test]
+    fn sigkill_releases_fast_lane_slot() {
+        const CHILD: &str = "JATO_TEST_FAST_RESERVATION_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = Path::new(&dir);
+            let _normal: Vec<_> = (0..4)
+                .map(|_| take_for_group_with_priority(dir, 4, 1, Priority::Normal).unwrap())
+                .collect();
+            let _fast = take_for_group_with_priority(dir, 4, 2, Priority::FastMetadata).unwrap();
+            assert!(matches!(_fast.slot, Some((Slot::Fast(_), _))));
+            fs::write(dir.join("ready"), []).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "jobs::tests::sigkill_releases_fast_lane_slot"])
+            .env(CHILD, dir.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let begun = Instant::now();
+        while !dir.path().join("ready").exists() {
+            assert!(begun.elapsed() < Duration::from_secs(30));
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let jobs = dir.path().join("locks/jobs");
+        assert_eq!(held_fast_slots(&jobs, 2).unwrap(), 1);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(held_fast_slots(&jobs, 2).unwrap(), 0);
     }
 }

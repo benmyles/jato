@@ -16,6 +16,20 @@ pub const STUB_RETURN: u64 = STUB as u64 + 2;
 #[cfg(target_arch = "aarch64")]
 pub const STUB_RETURN: u64 = STUB as u64 + 4;
 
+/// Second instruction slot inside the same mapped stub page, used exclusively
+/// for file calls verified to stay strictly inside `<JATO_STATE_DIR>/<crate>/...`
+/// (`rustc`'s ignored incremental state subdirectories).
+pub const STATE_STUB: usize = STUB + 16;
+
+#[cfg(target_arch = "x86_64")]
+pub const STATE_STUB_RETURN: u64 = STATE_STUB as u64 + 2;
+#[cfg(target_arch = "aarch64")]
+pub const STATE_STUB_RETURN: u64 = STATE_STUB as u64 + 4;
+
+/// Names `rustc`'s ignored incremental state directory in its environment
+/// (rewritten to the mountpoint if target-mounted).
+pub const STATE_DIR: &str = "JATO_STATE_DIR";
+
 // Linux arm64 uses the ARM open flags for compatibility. The x86_64
 // O_DIRECTORY bit requests direct I/O there, which fails on directories.
 #[cfg(target_arch = "x86_64")]

@@ -87,21 +87,33 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()? != 0)?;
+            let place = place(r.byte()?)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
+            let state_dir = if r.0.is_empty() {
+                None
+            } else {
+                r.optional()?.map(|dir| PathBuf::from(os(dir)))
+            };
             let mounted = mount_real.as_deref().zip(mount_mp.as_deref());
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
             // The supervisor is already watching this process's children.
-            let ran =
-                match command::run_piped(&argv, None, held.as_deref(), mounted, place.as_ref()) {
-                    Ok((ran, _)) => ran,
-                    // That command line needs the directory/mount it could not be
-                    // started with. Cargo's own does not.
-                    Err(_) if held.is_some() || mounted.is_some() => return Ok(None),
-                    Err(e) => return Err(e),
-                };
+            let ran = match command::run_piped_with_state(
+                &argv,
+                None,
+                held.as_deref(),
+                mounted,
+                false,
+                place.as_ref(),
+                state_dir.as_deref(),
+            ) {
+                Ok((ran, _)) => ran,
+                // That command line needs the directory/mount it could not be
+                // started with. Cargo's own does not.
+                Err(_) if held.is_some() || mounted.is_some() => return Ok(None),
+                Err(e) => return Err(e),
+            };
             drop(place);
             let mut w = Writer(Vec::new());
             w.number(ran.code as u32 as u64);
@@ -122,7 +134,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()? != 0)?;
+            let place = place(r.byte()?)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
@@ -158,7 +170,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()? != 0)?;
+            let place = place(r.byte()?)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
@@ -207,7 +219,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             for _ in 0..r.count()? {
                 argv.push(os(r.bytes()?));
             }
-            let place = place(r.byte()? != 0)?;
+            let place = place(r.byte()?)?;
             let held = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_real = r.optional()?.map(|dir| PathBuf::from(os(dir)));
             let mount_mp = r.optional()?.map(|dir| PathBuf::from(os(dir)));
@@ -288,12 +300,27 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
 }
 
 /// A place among the machine's running compilers, for a command that is
-/// one.
-fn place(compiles: bool) -> Result<Option<crate::jobs::Place>> {
-    if !compiles {
-        return Ok(None);
+/// one. `0` = none, `1` = normal, `2` = fast metadata lane.
+fn place(kind: u8) -> Result<Option<crate::jobs::Place>> {
+    let priority = match kind {
+        0 => return Ok(None),
+        2 => crate::jobs::Priority::FastMetadata,
+        _ => crate::jobs::Priority::Normal,
+    };
+    Ok(Some(crate::jobs::take_with_priority(
+        &crate::cas::cache_dir()?,
+        priority,
+    )?))
+}
+
+fn slot_kind(job: &command::Job) -> u8 {
+    if !job.tool && !job.facts.compiles() {
+        0
+    } else if !job.tool && job.facts.metadata_only() {
+        2
+    } else {
+        1
     }
-    Ok(Some(crate::jobs::take(&crate::cas::cache_dir()?)?))
 }
 
 // ---- the supervisor's side ------------------------------------------------
@@ -327,6 +354,9 @@ struct Server {
     /// Nested compiler/tool manifests produced inside active build-script scopes,
     /// keyed by the build-script wrapper PID.
     script_children: Mutex<std::collections::HashMap<u32, crate::scripts_cache::ScriptChildren>>,
+    /// Environment of the supervisor process (before Cargo injects per-crate vars),
+    /// used to distinguish Cargo-injected runtime env (`cargo:rustc-env=`, `[env]`).
+    parent_env: crate::manifest::Env,
 }
 
 struct RecorderSlot<'a>(&'a Server);
@@ -393,6 +423,19 @@ impl Server {
         if let Mode::Watched { parts, .. } = &self.mode {
             let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
             parts.add(manifest, from, &self.roots, cargo, under);
+        }
+    }
+
+    fn note_exec_target(&self, job: &Job, manifest: &crate::manifest::Manifest, cargo: bool) {
+        if !cargo {
+            return;
+        }
+        if let Mode::Watched { parts, .. } = &self.mode
+            && let Some(target) =
+                crate::direct_exec::extract_target(job, manifest, &self.roots, &self.parent_env)
+        {
+            let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts.exec_targets.push(target);
         }
     }
 
@@ -729,6 +772,7 @@ impl Server {
                 self.note_script_child(script_pid, manifest.clone(), job.roots.clone());
             }
             self.used(&job.roots, &manifest, cargo, under);
+            self.note_exec_target(&job, &manifest, cargo);
             self.return_store(store);
             return reply(stream, &outcome).map_err(Into::into);
         }
@@ -746,13 +790,27 @@ impl Server {
                 for arg in &argv {
                     w.bytes(arg.as_bytes());
                 }
-                // Whether to wait for a processor before running it.
-                w.0.push((job.tool || job.facts.compiles()).into());
+                // Whether to wait for a processor before running it (and which lane).
+                w.0.push(slot_kind(&job));
                 // And the directory to start it with on a descriptor, if any.
                 w.optional(job.held().map(|dir| dir.as_os_str().as_bytes()));
                 let mounted = job.mounted();
                 w.optional(mounted.map(|(real, _)| real.as_os_str().as_bytes()));
                 w.optional(mounted.map(|(_, mp)| mp.as_os_str().as_bytes()));
+                let effective_state = if observe::fast_library(&store.dir).is_some() {
+                    job.facts.incremental.as_ref().map(|inc| {
+                        if let Some((real, mp)) = mounted
+                            && let Ok(rel) = inc.strip_prefix(real)
+                        {
+                            mp.join(rel)
+                        } else {
+                            inc.clone()
+                        }
+                    })
+                } else {
+                    None
+                };
+                w.optional(effective_state.as_deref().map(|p| p.as_os_str().as_bytes()));
                 store.count(job.counter("miss"), 1);
                 scopes.begin(pid, job.observer(&store));
                 let done = wire::send(&mut stream, &w.0).and_then(|()| wire::receive(&mut stream));
@@ -822,6 +880,7 @@ impl Server {
                                     );
                                 }
                                 self.used(&job.roots, &manifest, cargo, under);
+                                self.note_exec_target(&job, &manifest, cargo);
                                 Some((report, manifest))
                             }
                             Err(why) => {
@@ -832,7 +891,7 @@ impl Server {
                     drop(lock);
                     if let Some((report, manifest)) = recorded {
                         let left = command::Left::Seen(&report.state, &manifest);
-                        command::keep_state(&job, &mut store, &recipe, left);
+                        command::keep_state(&job, &mut store, &recipe, left, Some(ran.millis));
                     }
                 } else {
                     let recorded =
@@ -846,6 +905,7 @@ impl Server {
                                     );
                                 }
                                 self.used(&job.roots, &manifest, cargo, under);
+                                self.note_exec_target(&job, &manifest, cargo);
                                 Some((report, manifest))
                             }
                             // A build goes on after a command that failed where
@@ -876,14 +936,14 @@ impl Server {
                     // saved for a next time is kept meanwhile.
                     if let Some((report, manifest)) = recorded {
                         let left = command::Left::Seen(&report.state, &manifest);
-                        command::keep_state(&job, &mut store, &recipe, left);
+                        command::keep_state(&job, &mut store, &recipe, left, Some(ran.millis));
                     }
                 }
             }
             Mode::Unwatched { .. } => {
                 let run = command::choose(&job, &mut store, &recipe, false, false);
                 let argv = job.argv();
-                let compiles = job.tool || job.facts.compiles();
+                let compiles = slot_kind(&job);
                 let held = job.held().map(|dir| dir.as_os_str().as_bytes());
                 let mounted = job.mounted();
                 let mount_real = mounted.map(|(real, _)| real.as_os_str().as_bytes());
@@ -898,7 +958,7 @@ impl Server {
                         for arg in &argv {
                             w.bytes(arg.as_bytes());
                         }
-                        w.0.push(compiles.into());
+                        w.0.push(compiles);
                         w.optional(held);
                         w.optional(mount_real);
                         w.optional(mount_mp);
@@ -911,12 +971,13 @@ impl Server {
                         );
                         store.count("continued", 1);
                         let since = std::time::SystemTime::now();
+                        let run_started = std::time::Instant::now();
                         let mut w = Writer(vec![SEED]);
                         w.number(argv.len() as u64);
                         for arg in &argv {
                             w.bytes(arg.as_bytes());
                         }
-                        w.0.push(compiles.into());
+                        w.0.push(compiles);
                         w.optional(held);
                         w.optional(mount_real);
                         w.optional(mount_mp);
@@ -926,20 +987,28 @@ impl Server {
                         if let Ok(done) = done {
                             let mut r = Reader(&done);
                             let success = r.byte().unwrap_or(0) != 0;
-                            if let Ok(waited_ms) = r.number() {
+                            let mut waited_ms = 0u64;
+                            if let Ok(w_ms) = r.number() {
+                                waited_ms = w_ms;
                                 command::waited(
                                     &job,
                                     &mut store,
-                                    std::time::Duration::from_millis(waited_ms),
+                                    std::time::Duration::from_millis(w_ms),
                                 );
                             }
                             if success {
+                                let compile_ms = run_started
+                                    .elapsed()
+                                    .as_millis()
+                                    .saturating_sub(u128::from(waited_ms))
+                                    as u64;
                                 let _slot = self.acquire_recorder();
                                 command::keep_state(
                                     &job,
                                     &mut store,
                                     &recipe,
                                     command::Left::Since(since),
+                                    Some(compile_ms),
                                 );
                             }
                         }
@@ -958,7 +1027,7 @@ impl Server {
                         for arg in &argv {
                             w.bytes(arg.as_bytes());
                         }
-                        w.0.push(compiles.into());
+                        w.0.push(compiles);
                         w.optional(held);
                         w.optional(mount_real);
                         w.optional(mount_mp);
@@ -1013,6 +1082,7 @@ impl Server {
                                     &mut store,
                                     &recipe,
                                     command::Left::Seen(&report.state, &manifest),
+                                    Some(ran.millis),
                                 );
                             }
                             drop(lock);
@@ -1029,6 +1099,7 @@ impl Server {
                                     &mut store,
                                     &recipe,
                                     command::Left::Seen(&report.state, &manifest),
+                                    Some(ran.millis),
                                 );
                             }
                         }
@@ -1487,7 +1558,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                 Some(start),
                 target_lock.as_ref(),
             )? {
-                Supervised::Ran(code) => Ok(code),
+                Supervised::Ran(code, _) => Ok(code),
                 Supervised::Unwatched(cmd) => {
                     drop(target_lock);
                     command::passthrough(cmd)
@@ -1502,7 +1573,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                         None,
                         target_lock.as_ref(),
                     )? {
-                        Supervised::Ran(code) => Ok(code),
+                        Supervised::Ran(code, _) => Ok(code),
                         Supervised::Unwatched(cmd) => {
                             drop(target_lock);
                             command::passthrough(cmd)
@@ -1533,7 +1604,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         Some(&mut cache),
         target_lock.as_ref(),
     )? {
-        Supervised::Ran(code) => Ok(code),
+        Supervised::Ran(code, _) => Ok(code),
         Supervised::Unwatched(cmd) => {
             drop(target_lock);
             command::passthrough(cmd)
@@ -1598,6 +1669,7 @@ fn supervise_unwatched(
         stop: AtomicBool::new(false),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
         script_children: Mutex::new(std::collections::HashMap::new()),
+        parent_env: command::own_environment().collect(),
     });
     let accept = server.accept(listener);
     let kill_pid = pid as i32;
@@ -1681,12 +1753,22 @@ fn copy_of(cmd: &Command) -> Command {
     copy
 }
 
+/// Result of preparing a build ahead of `jato run` / `jato test` / `jato bench`.
+pub enum ReadyOutcome {
+    /// Verification build failed; propagate this non-zero exit status directly.
+    Exit(i32),
+    /// Build is ready (restored or freshly built); carries optional direct-exec
+    /// metadata when the build was verified and unambiguous artifacts were found.
+    Ready(Option<crate::direct_exec::ReadyExec>),
+}
+
 /// Get the build done that a command needs before it runs what was built:
 /// `cmd` is that command cut down to its build. A recorded build is filled
 /// in without a word. One that has to be made is made here, where it can be
 /// recorded as a whole, showing only what is being compiled; the command
-/// itself then finds it done and reports on it as it always does.
-pub fn ready(cmd: Command, name: &str) -> Result<Option<i32>> {
+/// itself then runs the verified executable directly when unambiguous, or
+/// falls back to Cargo.
+pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
     let begun = Instant::now();
     let Some(Prepared {
         job,
@@ -1694,17 +1776,22 @@ pub fn ready(cmd: Command, name: &str) -> Result<Option<i32>> {
         recipe,
     }) = prepare(&cmd, name)?
     else {
-        return Ok(None);
+        return Ok(ReadyOutcome::Ready(None));
     };
     let target_lock = lock_target(&mut store, &job, name);
     let mut cache = LookupCache::new(&job.roots);
     match command::reuse_cached(&job, &mut store, &recipe, true, Some(&mut cache)) {
-        Ok(Some(_)) => {
+        Ok(Some((outcome, manifest))) => {
+            let ready_exec = if outcome.code == 0 {
+                crate::direct_exec::load(&store, &manifest, &job.roots, &outcome.stderr)
+            } else {
+                None
+            };
             if let Some(target) = job.roots.path(crate::roots::TARGET) {
                 crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
             }
             store.settle();
-            return Ok(None);
+            return Ok(ReadyOutcome::Ready(ready_exec));
         }
         Ok(None) => (),
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
@@ -1738,21 +1825,27 @@ pub fn ready(cmd: Command, name: &str) -> Result<Option<i32>> {
                 }),
                 other => other,
             };
-            if let Err(e) = res {
-                log(
-                    name,
-                    format_args!("the build ahead of the command failed: {e:#}"),
-                );
-            }
+            let ready_exec = match res {
+                Ok(Supervised::Ran(0, exec)) => exec,
+                Ok(_) => None,
+                Err(e) => {
+                    log(
+                        name,
+                        format_args!("the build ahead of the command failed: {e:#}"),
+                    );
+                    None
+                }
+            };
             if STOPPED.load(Ordering::Acquire) {
                 std::process::exit(130);
             }
+            return Ok(ReadyOutcome::Ready(ready_exec));
         }
-        return Ok(None);
+        return Ok(ReadyOutcome::Ready(None));
     }
     let verify_tests = job.test_build();
     let prepared = Prepared { job, store, recipe };
-    let code = match make(
+    let outcome = match make(
         cmd,
         prepared,
         name,
@@ -1768,21 +1861,22 @@ pub fn ready(cmd: Command, name: &str) -> Result<Option<i32>> {
         Ok(Supervised::Unwatched(_)) if verify_tests => {
             bail!("could not observe Cargo to verify the test build")
         }
-        Ok(Supervised::Ran(code)) if verify_tests && code != 0 => Some(code),
+        Ok(Supervised::Ran(code, _)) if verify_tests && code != 0 => ReadyOutcome::Exit(code),
+        Ok(Supervised::Ran(0, exec)) => ReadyOutcome::Ready(exec),
         Err(e) => {
             log(
                 name,
                 format_args!("the build ahead of the command failed: {e:#}"),
             );
-            None
+            ReadyOutcome::Ready(None)
         }
-        Ok(_) => None,
+        Ok(_) => ReadyOutcome::Ready(None),
     };
     // Whoever stopped the build did not mean for the command to start.
     if STOPPED.load(Ordering::Acquire) {
         std::process::exit(130);
     }
-    Ok(code)
+    Ok(outcome)
 }
 
 /// Set when this process was asked to stop while a build it supervises ran.
@@ -1790,8 +1884,8 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// How a build that was to be watched went.
 enum Supervised {
-    /// To the end, with this exit status.
-    Ran(i32),
+    /// To the end, with this exit status and optional direct-exec metadata.
+    Ran(i32, Option<crate::direct_exec::ReadyExec>),
     /// It could not be watched and has not been started.
     Unwatched(Command),
     /// Cargo called it done without making again what had to be. What it
@@ -1901,6 +1995,9 @@ fn supervise(
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let in_place_edit = start.as_ref().is_some_and(|s| s.in_place);
+    let prior_exec = start
+        .as_ref()
+        .and_then(|s| crate::direct_exec::load(&store, &s.manifest, &job.roots, &[]));
     let server = Arc::new(Server {
         mode: Mode::Watched {
             scopes: session.scopes(),
@@ -1914,6 +2011,7 @@ fn supervise(
         stop: AtomicBool::new(false),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
         script_children: Mutex::new(std::collections::HashMap::new()),
+        parent_env: command::own_environment().collect(),
     });
     let accept = server.accept(listener);
     // Stopping this process alone would leave the compilers waiting for
@@ -2086,19 +2184,33 @@ fn supervise(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    let ready_exec = if ran.success {
+        crate::direct_exec::finalize(
+            &job.roots,
+            prior_exec,
+            parts.exec_targets.clone(),
+            &report,
+            ran.stderr.as_deref().unwrap_or_default(),
+        )
+    } else {
+        None
+    };
     if overlapped {
         let reason = "another Cargo acquired the target before this build could be recorded";
         store.note_unrecorded(Some(reason));
         log(name, reason);
-    } else {
-        let _ = command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts));
+    } else if let Ok(manifest) =
+        command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts))
+        && let Some(ref exec) = ready_exec
+    {
+        crate::direct_exec::save(&store, &manifest, exec);
     }
     drop(parts);
     if let Some(target) = job.roots.path(crate::roots::TARGET) {
         crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
     }
     store.settle();
-    Ok(Supervised::Ran(ran.code))
+    Ok(Supervised::Ran(ran.code, ready_exec))
 }
 
 #[cfg(test)]

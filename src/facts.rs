@@ -23,6 +23,8 @@ pub struct Facts {
     /// The command produces something other than a Rust library: a
     /// program, a test, or a library with other crates' code in it.
     pub links: bool,
+    /// Whether `--emit` was specified explicitly on the command line.
+    pub has_emit: bool,
     /// Whether `--emit` includes `link` (code generation / archive / binary)
     /// rather than metadata-only `cargo check` / `clippy`.
     pub emits_link: bool,
@@ -122,6 +124,7 @@ impl Facts {
                 "--crate-name" => facts.name = value.to_owned(),
                 "--crate-type" => facts.links |= !matches!(value, "lib" | "rlib"),
                 "--emit" => {
+                    facts.has_emit = true;
                     facts.emits_link |= value
                         .split(',')
                         .any(|item| item == "link" || item.starts_with("link="));
@@ -187,6 +190,11 @@ impl Facts {
     /// compiler a question.
     pub fn compiles(&self) -> bool {
         self.source.is_some() && !self.reads_stdin
+    }
+
+    /// A metadata-only check/clippy compilation (`--emit` specified without `link`).
+    pub fn metadata_only(&self) -> bool {
+        self.compiles() && self.has_emit && !self.emits_link
     }
 }
 

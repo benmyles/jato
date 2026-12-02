@@ -11,9 +11,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 - **Whole-build and near-build restores.** Jato caches entire Cargo commands as well as individual compiler runs. In a fresh git worktree or after `cargo clean`, it restores the whole target directly (zero-copy reflinks on Btrfs/XFS, or single-pass SIMD BLAKE3 decompression on ext4). If sources, manifests, or build-script inputs changed slightly, Jato starts from the nearest recorded build and compiles only the affected crates.
 - **Observed soundness — no hand-maintained rules.** Using Linux seccomp and a lightweight read-note preload shim, Jato records every file, directory listing, symlink, environment variable, ELF loader, and `PATH` lookup that Cargo, `rustc`, proc macros, build scripts, C/C++ compilers, and test binaries actually examine. Hidden inputs (fixtures, SQL files, C headers, generated code) are tracked automatically.
 - **Cached & parallel test execution (`jato test`).** Passing hermetic test binaries are replayed across worktrees and re-runs without re-executing; workspace test binaries run in parallel across cores with automatic CPU budgeting. Tests that touch the network, mutate external state, or leave surviving children are automatically run live and never cached.
-- **Shared `rust-analyzer` & instant CLI semantic queries.** Editors, AI agents, and sibling git worktrees share one cache-backed `rust-analyzer` daemon — cutting memory usage by more than half and pre-seeding analyzer targets from the build cache. Query `jato diag`, `jato def`, `jato refs`, `jato hover`, and `jato symbols` directly from the terminal in milliseconds, with automatic `rustc` verification when needed.
-- **Fair machine-wide CPU scheduling.** Multiple concurrent builds and agents share a kernel-enforced compiler slot pool (`JATO_JOBS`), releasing slots automatically even on `SIGKILL` and serving the least-busy waiting build first.
-- **Zero maintenance by design.** Built on an NVMe-native vendored `libmdbx` copy-on-write B+tree (`index-v3.mdbx`), a fixed-size lock-free memory-mapped file-stamp cache (`stamps-v2.cache`), and single-file Linux OFD range locks. Eviction, page recycling, stray cleanup, filesystem headroom enforcement, and lock-safe pruning of `target/*/incremental` buildup all happen automatically through normal usage — no cron jobs, no `VACUUM`, no maintenance scripts.
+- **Direct incremental `rustc` diagnostics (`jato diag`).** `jato diag` (and `jato diag --clippy`) runs `rustc` / `clippy-driver` directly from automatically recorded `CheckPlan`s in an isolated per-worktree overlay — completely decoupled from `rust-analyzer` with zero idle RAM, zero `.cargo-lock` contention, cold-worktree CAS reflinking, and automatic fallback to targeted `jato check`/`jato clippy` whenever manifests or build scripts change.
+- **Shared `rust-analyzer` for editors & navigation.** Editors, AI agents, and sibling git worktrees share cache-backed, auto-sharded `rust-analyzer` backends (auto-tuned to host RAM/CPUs with fair-share eviction across repos) — cutting memory usage by more than half while powering instant terminal `jato def`, `jato refs`, `jato hover`, and `jato symbols`.
+- **Single-Cargo `jato run` & `jato test` + fair fast-lane scheduling.** Unambiguous `jato run` binaries and single-target `jato test --test <name>` / `--lib` runs execute directly after target verification without launching Cargo a second time. Machine-wide compiler slots (`JATO_JOBS`) enforce fair sharing across concurrent builds and give fast metadata/diag checks a bounded fast-lane overflow pool with anti-starvation and instant `SIGKILL` release.
+- **Zero tuning, zero maintenance by design.** Auto-tunes itself out of the box for dedicated Rust dev hardware: vendored `libmdbx` (`index-v3.mdbx`) with cross-process steady sync and dead-reader reclamation, RAM-scaled lock-free mmap stamp & atomic counter cache (`stamps-v3.cache`, 128–512 MiB; cache hits are 100% read-only against the index), cross-worktree `.rlib` digest caching, single-file OFD range locks, and automatic pruning of excess `incremental/` dirs and deleted-repo analyzer targets — no cron jobs, no `VACUUM`, no manual tuning.
 
 ---
 
@@ -51,7 +52,7 @@ Measured on [Ruff 0.17.6](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b
 | Warm terminal navigation (`jato def` / `hover` / `symbols`) | **10–14 ms** | — |
 | `jato diag` on saved edit (E0308) | **364 ms** | — |
 
-*(Measured with Jato 0.20.14; 0.21.0 further eliminates SQLite contention and stamp preloading via `libmdbx` + lock-free mmap stamps.)*
+*(Measured with Jato 0.20.14; 0.21.0–0.22.0 further add `libmdbx` + lock-free mmap stamps/counters, direct incremental `rustc` `jato diag`, single-Cargo `run`/`test`, metadata fast-lane scheduling, and `libjato_fast.so` incremental-write fast-pathing.)*
 
 ---
 
@@ -142,9 +143,10 @@ jato rust-analyzer status
 Use the same warm daemon from your terminal or coding agent between full builds:
 
 ```bash
-jato diag                                # Check git-edited Rust files (rustc-verified when needed)
-jato diag src/lib.rs --json              # Structured diagnostics for specific files
-jato diag -p my-crate                    # Direct rustc package check via Jato
+jato diag                                # Direct incremental rustc check on git-edited Rust files
+jato diag src/lib.rs --json              # Structured compiler diagnostics for specific files
+jato diag --clippy src/lib.rs            # Direct incremental clippy-driver diagnostics
+jato diag -p my-crate                    # Direct package check (auto-replans via Cargo if needed)
 jato def src/lib.rs:42:12                # Go to definition (--type / --impl)
 jato refs src/lib.rs:42:12               # Find all references across the workspace
 jato hover src/lib.rs:42:12              # Type signature & doc comments
@@ -166,11 +168,11 @@ Every part of Jato's cache is bounded and self-cleaning during normal builds:
 
 | Component | File | Design |
 | --- | --- | --- |
-| Metadata index | `index-v3.mdbx` | Vendored `libmdbx` copy-on-write B+tree: wait-free mmap reads, O(1) inline object refcounting and byte aggregates, automatic page recycling & tail shrinking, zero `VACUUM`. |
-| File digest cache | `stamps-v2.cache` | Fixed-size 128 MiB lock-free 8-way set-associative mmap seqlock cache (~1M files, ~30 ns lookups, inline LRU eviction, zero GC). |
-| Concurrency locks | `locks/*.lock` | Fixed pool of single-file Linux OFD byte-range locks (`index-writer`, `targets`, `recipes`, `probes`, `env-init`) + kernel-reclaimed `locks/jobs/` compiler slots. Zero per-key lock files ever accumulate. |
+| Metadata index | `index-v3.mdbx` | Vendored `libmdbx` copy-on-write B+tree: wait-free mmap reads, cross-process steady sync & dead-reader cleanup, O(1) inline object refcounting and byte aggregates, `CheckPlan` & direct-exec records, automatic page recycling & tail shrinking, zero `VACUUM`. |
+| File digest & counter cache | `stamps-v3.cache` | Auto-sized (128–512 MiB from host RAM) lock-free 8-way set-associative mmap seqlock cache + lock-free atomic telemetry counters (~30 ns lookups, cross-worktree `.rlib` digest caching, inline LRU eviction, zero GC, read-only cache hits). |
+| Concurrency locks | `locks/*.lock` | Fixed pool of single-file Linux OFD byte-range locks (`index-writer`, `targets`, `recipes`, `probes`, `env-init`) + kernel-reclaimed `locks/jobs/` compiler slots with a metadata/diag fast-lane overflow pool. Zero per-key lock files ever accumulate. |
 | Object store | `objects/<hh>/` | Content-addressed BLAKE3 store: zero-copy reflinks on Btrfs/XFS, zstd-compressed (or uncompressed hot RAM tier via `jato memory`) on ext4. Inline rotating shard sweeps reclaim crashed staging temps and legacy files automatically. |
-| Target hygiene | `target/*/incremental` | Lock-safe opportunistic sweeper keeps the newest `JATO_KEEP_INCREMENTAL` (default `2`) `<crate>-<hash>` sessions per crate with a 1-hour grace window, never touching `-working` sessions or active `.lock`/`.cargo-lock` holders, and expires idle `<cache>-ra-targets/` after 7 days. |
+| Target hygiene | `target/*/incremental` | Lock-safe opportunistic sweeper keeps the newest `JATO_KEEP_INCREMENTAL` (default `2`) `<crate>-<hash>` sessions per crate with a 1-hour grace window, never touching `-working` sessions or active `.lock`/`.cargo-lock` holders, prunes deleted-repo `<cache>-ra-targets/` after 1 h, and expires idle ones after 7 days. |
 
 ---
 
@@ -201,7 +203,9 @@ jato gc [SIZE]              # Optional manual trim to a smaller size (not requir
 | `JATO_CACHE_DIR` | `$XDG_CACHE_HOME/jato` | Local cache directory |
 | `JATO_MAX_SIZE` | Auto (disk-scaled) | Cache budget when unset via `jato limit` |
 | `JATO_MIN_FREE` | `5%` (up to `50GiB`) | Filesystem free-space headroom preserved during eviction (`0` disables) |
-| `JATO_STAMPS_MB` | `128` | Size in MiB of fixed lock-free `stamps-v2.cache` |
+| `JATO_STAMPS_MB` | Auto (`128`–`512`) | Size in MiB of fixed lock-free `stamps-v3.cache` (auto-scaled from host RAM) |
+| `JATO_STATE_MIN_MS` | `500` | Min compile time (ms) to save incremental state (external `CARGO_HOME` crates always skip) |
+| `JATO_RA_MAX_WORKTREES` | `6` | Max worktrees per shared `rust-analyzer` backend before sharding (`0` = unlimited) |
 | `JATO_MEMORY` | `0` | Uncompressed hot-object RAM budget on non-cloning filesystems |
 | `JATO_JOBS` | CPU count | Machine-wide concurrent compiler slot cap (`0` = unlimited) |
 | `JATO_KEEP_INCREMENTAL` | `2` | Newest `<crate>-<hash>` incremental dirs kept per crate (`0` disables) |

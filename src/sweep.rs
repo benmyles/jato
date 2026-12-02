@@ -39,6 +39,14 @@ pub const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 300;
 /// `<cache>-ra-targets/` is removed. `0` disables expiry.
 pub const DEFAULT_RA_TARGET_MAX_AGE_SECS: u64 = 7 * 86_400;
 
+/// Origin marker file stored inside each `<cache>-ra-targets/<hash>` directory
+/// recording the canonical git common dir or workspace path it belongs to.
+pub const RA_ORIGIN_FILE: &str = ".jato-ra-origin";
+
+/// Grace period (seconds) before pruning an inactive RA target directory whose
+/// recorded `.jato-ra-origin` path no longer exists on disk.
+const ORPHAN_RA_ORIGIN_GRACE_SECS: u64 = 3600;
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SweepSummary {
     pub removed_dirs: u64,
@@ -544,6 +552,45 @@ pub(crate) fn sweep_ra_logs_at(cache_dir: &Path, now: SystemTime) -> u64 {
     removed
 }
 
+/// Record the canonical source repository / workspace origin inside an RA
+/// target directory so `sweep_ra_targets` can reclaim it promptly once the
+/// source repository is deleted.
+pub fn write_ra_origin(target_dir: &Path, origin: &Path) {
+    let marker = target_dir.join(RA_ORIGIN_FILE);
+    let want = origin.as_os_str().as_bytes();
+    if fs::read(&marker).is_ok_and(|existing| existing == want) {
+        return;
+    }
+    let _ = fs::write(&marker, want);
+}
+
+/// Whether `dir` carries a `.jato-ra-origin` marker (or, for `<hash>-check`,
+/// its primary `<hash>` sibling does) pointing to a repository/workspace path
+/// that no longer exists on disk (`ENOENT`).
+fn ra_origin_deleted(dir: &Path) -> bool {
+    let read_origin = |d: &Path| -> Option<PathBuf> {
+        let raw = fs::read(d.join(RA_ORIGIN_FILE)).ok()?;
+        let trimmed = raw
+            .strip_suffix(b"\n")
+            .unwrap_or(&raw)
+            .strip_suffix(b"\r")
+            .unwrap_or(&raw);
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(OsStr::from_bytes(trimmed)))
+    };
+    let origin = read_origin(dir).or_else(|| {
+        let name = dir.file_name()?.to_str()?;
+        let base = name.strip_suffix("-check")?;
+        read_origin(&dir.with_file_name(base))
+    });
+    let Some(origin) = origin else {
+        return false;
+    };
+    fs::symlink_metadata(&origin).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Sweep all shared `rust-analyzer` target directories in `<cache>-ra-targets`
 /// (incremental session bounding + expiry of abandoned target dirs) and old
 /// backend logs.
@@ -585,16 +632,41 @@ pub(crate) fn sweep_ra_targets_at(
         }
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let is_active = active_targets.contains(&path) || active_canon.contains(&canon);
+        let last_activity = (!is_active).then(|| ra_target_activity(&path)).flatten();
+        let orphan_deleted = last_activity.is_some_and(|last| {
+            ra_origin_deleted(&path)
+                && now.duration_since(last).unwrap_or_default()
+                    >= Duration::from_secs(ORPHAN_RA_ORIGIN_GRACE_SECS)
+        });
+        let aged_out = max_age.is_some_and(|ma| {
+            last_activity.is_some_and(|last| now.duration_since(last).unwrap_or_default() >= ma)
+        });
         if !is_active
-            && let Some(max_age) = max_age
-            && let Some(last) = ra_target_activity(&path)
-            && now.duration_since(last).unwrap_or_default() >= max_age
+            && (orphan_deleted || aged_out)
             && let Some(_locks) = lock_abandoned_ra_target(cache_dir, &path)
         {
             let bytes = disk_bytes(&path);
             if fs::remove_dir_all(&path).is_ok() {
                 total.targets_removed += 1;
                 total.reclaimed_bytes += bytes;
+                if orphan_deleted {
+                    let check_sibling = PathBuf::from(format!("{}-check", path.display()));
+                    let sib_canon =
+                        fs::canonicalize(&check_sibling).unwrap_or_else(|_| check_sibling.clone());
+                    let sib_active = active_targets.contains(&check_sibling)
+                        || active_canon.contains(&sib_canon);
+                    if !sib_active
+                        && is_real_dir(&check_sibling)
+                        && let Some(_sib_locks) =
+                            lock_abandoned_ra_target(cache_dir, &check_sibling)
+                    {
+                        let sib_bytes = disk_bytes(&check_sibling);
+                        if fs::remove_dir_all(&check_sibling).is_ok() {
+                            total.targets_removed += 1;
+                            total.reclaimed_bytes += sib_bytes;
+                        }
+                    }
+                }
                 continue;
             }
         }
@@ -820,5 +892,58 @@ mod tests {
         assert!(!abandoned.exists());
         assert!(active.exists());
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn ra_targets_sweep_prunes_deleted_origin_after_grace_and_keeps_live_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("jato");
+        fs::create_dir_all(&cache).unwrap();
+        let ra_root = ra_target_root(&cache);
+
+        let live_repo = tmp.path().join("live-repo");
+        fs::create_dir_all(&live_repo).unwrap();
+        let gone_repo = tmp.path().join("gone-repo");
+
+        let live_target = ra_root.join("1111aaaa1111aaaa");
+        let gone_target = ra_root.join("2222bbbb2222bbbb");
+        let gone_check = ra_root.join("2222bbbb2222bbbb-check");
+        let fresh_gone = ra_root.join("3333cccc3333cccc");
+        for d in [&live_target, &gone_target, &gone_check, &fresh_gone] {
+            fs::create_dir_all(d.join("debug")).unwrap();
+        }
+        write_ra_origin(&live_target, &live_repo);
+        write_ra_origin(&gone_target, &gone_repo);
+        write_ra_origin(&gone_check, &gone_repo);
+        write_ra_origin(&fresh_gone, &gone_repo);
+
+        let now = SystemTime::now();
+        // Age `live_target`, `gone_target`, and `gone_check` by 2 hours (< 7d
+        // max_age, > 1h deleted-origin grace). Keep `fresh_gone` at 5 min.
+        for d in [&live_target, &gone_target, &gone_check] {
+            set_mtime(&d.join(RA_ORIGIN_FILE), 7200, now);
+            set_mtime(&d.join("debug"), 7200, now);
+            set_mtime(d, 7200, now);
+        }
+        set_mtime(&fresh_gone.join(RA_ORIGIN_FILE), 300, now);
+        set_mtime(&fresh_gone.join("debug"), 300, now);
+        set_mtime(&fresh_gone, 300, now);
+
+        let summary = sweep_ra_targets_at(
+            &cache,
+            &HashSet::new(),
+            2,
+            Duration::from_secs(3600),
+            Some(Duration::from_secs(7 * 86_400)),
+            now,
+        );
+        assert_eq!(summary.targets_removed, 2, "both primary and -check pruned");
+        assert!(!gone_target.exists());
+        assert!(!gone_check.exists());
+        assert!(live_target.exists(), "live origin must survive");
+        assert!(
+            fresh_gone.exists(),
+            "recent deleted origin stays within 1h grace"
+        );
     }
 }

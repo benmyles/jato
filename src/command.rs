@@ -1545,13 +1545,14 @@ pub fn run_piped(
     mounted: Option<(&Path, &Path)>,
     place: Option<&crate::jobs::Place>,
 ) -> Result<(Ran, Report)> {
-    run_piped_config(
+    run_piped_with_state(
         argv,
         observed.map(|(job, store)| job.observer(store)),
         held,
         mounted,
         false,
         place,
+        None,
     )
 }
 
@@ -1562,6 +1563,18 @@ pub fn run_piped_config(
     mounted: Option<(&Path, &Path)>,
     strip_session: bool,
     place: Option<&crate::jobs::Place>,
+) -> Result<(Ran, Report)> {
+    run_piped_with_state(argv, observed, held, mounted, strip_session, place, None)
+}
+
+pub fn run_piped_with_state(
+    argv: &[OsString],
+    observed: Option<observe::Config>,
+    held: Option<&Path>,
+    mounted: Option<(&Path, &Path)>,
+    strip_session: bool,
+    place: Option<&crate::jobs::Place>,
+    state_dir: Option<&Path>,
 ) -> Result<(Ran, Report)> {
     let begun = Instant::now();
     let mut cmd = Command::new(&argv[0]);
@@ -1586,6 +1599,11 @@ pub fn run_piped_config(
             (child, Some(session))
         }
         None => {
+            if let Some(dir) = state_dir {
+                cmd.env("JATO_STATE_DIR", dir);
+            } else {
+                cmd.env_remove("JATO_STATE_DIR");
+            }
             if let Some((real, mp)) = mounted {
                 crate::mount::attach(&mut cmd, real, mp)?;
             }
@@ -1815,6 +1833,9 @@ pub struct Parts {
     loose: HashSet<u32>,
     /// The build made before that this one started from, if it did.
     pub start: Option<Start>,
+    /// Primary executable targets compiled or restored during this build, used
+    /// by `direct_exec` to skip the second Cargo launch on `jato run` / `test`.
+    pub exec_targets: Vec<crate::direct_exec::ExecTarget>,
 }
 
 impl Parts {
@@ -5912,15 +5933,99 @@ pub enum Left<'a> {
 }
 
 /// Keep what rustc saved for compiling this crate again, for compilations
+fn state_min_ms() -> u64 {
+    const DEFAULT_STATE_MIN_MS: u64 = 500;
+    env::var("JATO_STATE_MIN_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_STATE_MIN_MS)
+}
+
+/// Whether `job` is compiling an immutable third-party dependency out of
+/// `CARGO_HOME` (`registry/src/` or `git/checkouts/`) rather than a workspace
+/// crate. Third-party registry/git crates are never edited locally, so saving
+/// their multi-megabyte incremental query/dep-graph state wastes cache space.
+fn is_external_cargo_crate(job: &Job) -> bool {
+    let Some(source) = job.facts.source.as_deref() else {
+        return false;
+    };
+    if let Some(work) = job.roots.path(roots::WORK)
+        && source.starts_with(work)
+    {
+        return false;
+    }
+    let cargo_home = job
+        .request
+        .env
+        .get(OsStr::new("CARGO_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("CARGO_HOME").map(PathBuf::from))
+        .or_else(|| {
+            job.request
+                .env
+                .get(OsStr::new("HOME"))
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        })
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    if let Some(home) = cargo_home {
+        for sub in ["registry/src", "git/checkouts"] {
+            let prefix = home.join(sub);
+            if source.starts_with(&prefix) {
+                return true;
+            }
+            if let Ok(canon) = fs::canonicalize(&prefix)
+                && source.starts_with(&canon)
+            {
+                return true;
+            }
+        }
+    }
+    // Fallback component check when `CARGO_HOME` is symlinked or overridden.
+    let comps: Vec<&OsStr> = source.components().map(|c| c.as_os_str()).collect();
+    comps.windows(3).any(|w| {
+        (w[0] == OsStr::new(".cargo")
+            && w[1] == OsStr::new("registry")
+            && w[2] == OsStr::new("src"))
+            || (w[0] == OsStr::new(".cargo")
+                && w[1] == OsStr::new("git")
+                && w[2] == OsStr::new("checkouts"))
+    })
+}
+
+/// What a compiler just left in its incremental directory, kept for builds
 /// elsewhere that have nothing to start from: the files of the session it
 /// just finished. Nothing is kept if some is kept already, if that session
 /// cannot be told from another's, or if it is not what this expects.
-pub fn keep_state(job: &Job, store: &mut Store, recipe: &Digest, left: Left<'_>) {
+pub fn keep_state(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    left: Left<'_>,
+    cost_ms: Option<u64>,
+) {
     const MOST_FILES: usize = 20_000;
     const MOST_BYTES: u64 = 2 << 30;
     // State made for an output directory named as it is only suits that
     // one place, which has its own.
     if job.scope != Scope::Unit || !saved_state_wanted() || !job.state_travels() {
+        return;
+    }
+    if is_external_cargo_crate(job) {
+        log(
+            job.name(),
+            "skipping saved state for external Cargo dependency",
+        );
+        return;
+    }
+    let min_ms = state_min_ms();
+    if min_ms > 0 && cost_ms.is_some_and(|ms| ms < min_ms) {
+        log(
+            job.name(),
+            format_args!(
+                "skipping saved state for fast crate ({}ms < {min_ms}ms)",
+                cost_ms.unwrap_or(0)
+            ),
+        );
         return;
     }
     let Some(directory) = job.facts.incremental.as_ref() else {
@@ -6010,12 +6115,35 @@ pub fn keep_state(job: &Job, store: &mut Store, recipe: &Digest, left: Left<'_>)
             }
             to_stage_paths.push(path);
         }
-        let refs: Vec<&Path> = to_stage_paths.iter().map(PathBuf::as_path).collect();
+        // Split highly-compressible incremental state metadata tables
+        // (`dep-graph.bin`, `query-cache.bin`) from work-product object files:
+        // always zstd-compress `.bin` tables even on cloning filesystems so
+        // incremental state does not dominate cache writes.
+        let mut bin_paths: Vec<PathBuf> = Vec::new();
+        let mut other_paths: Vec<PathBuf> = Vec::with_capacity(to_stage_paths.len());
+        for path in to_stage_paths {
+            if path.extension() == Some(OsStr::new("bin")) {
+                bin_paths.push(path);
+            } else {
+                other_paths.push(path);
+            }
+        }
+        let bin_refs: Vec<&Path> = bin_paths.iter().map(PathBuf::as_path).collect();
+        let other_refs: Vec<&Path> = other_paths.iter().map(PathBuf::as_path).collect();
         // As it is, whatever it holds: no root is looked for in it. Cap
         // threads so concurrent background `keep_state` workers never starve
         // active `rustc` compilations on the machine.
-        let staged_results = store.stage_many_capped(&refs, &Roots::default(), true, 4);
-        let mut staged = Vec::with_capacity(to_stage_paths.len());
+        let bin_staged = if bin_refs.is_empty() {
+            Vec::new()
+        } else {
+            store.stage_many_packed(&bin_refs, &Roots::default(), 4)
+        };
+        let other_staged = if other_refs.is_empty() {
+            Vec::new()
+        } else {
+            store.stage_many_capped(&other_refs, &Roots::default(), true, 4)
+        };
+        let mut staged = Vec::with_capacity(bin_paths.len() + other_paths.len());
         for (path, digest, size) in adopted {
             let (root, rel) = job.roots.split(&path);
             record.saved.push(Output {
@@ -6027,7 +6155,11 @@ pub fn keep_state(job: &Job, store: &mut Store, recipe: &Digest, left: Left<'_>)
                 encoding: Encoding::Raw,
             });
         }
-        for (path, res) in to_stage_paths.into_iter().zip(staged_results) {
+        for (path, res) in bin_paths
+            .into_iter()
+            .zip(bin_staged)
+            .chain(other_paths.into_iter().zip(other_staged))
+        {
             let file = res.map_err(|e| format!("stage {}: {e:#}", path.display()))?;
             let (root, rel) = job.roots.split(&path);
             record.saved.push(Output {
@@ -6653,6 +6785,10 @@ pub fn finish(
                     }
                 ),
             );
+            if job.scope == Scope::Unit && !job.tool {
+                #[cfg(target_os = "linux")]
+                crate::diag::record_from_unit(job, store, manifest, report);
+            }
             if job.scope == Scope::Build {
                 // What a later build could start from this one by.
                 let of_scripts = |pick: fn(&Script) -> usize| -> usize {
@@ -6772,7 +6908,12 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
     // processor to run it on.
     let place = if job.tool || job.facts.compiles() {
         store.flush();
-        let place = crate::jobs::take(&store.dir)?;
+        let priority = if !job.tool && job.facts.metadata_only() {
+            crate::jobs::Priority::FastMetadata
+        } else {
+            crate::jobs::Priority::Normal
+        };
+        let place = crate::jobs::take_with_priority(&store.dir, priority)?;
         waited(&job, &mut store, place.waited);
         Some(place)
     } else {
@@ -6831,6 +6972,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
                 return passthrough(fallback);
             }
             crate::jobs::Place::attach(place.as_ref(), &mut cmd);
+            let run_started = Instant::now();
             let status = match cmd.status() {
                 Ok(status) => status,
                 Err(e) if job.mounted().is_some() || job.held().is_some() => {
@@ -6843,9 +6985,16 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
                 }
                 Err(e) => return Err(e).context("starting the compiler"),
             };
+            let elapsed_ms = run_started.elapsed().as_millis() as u64;
             drop(place);
             if status.success() {
-                keep_state(&job, &mut store, &recipe, Left::Since(since));
+                keep_state(
+                    &job,
+                    &mut store,
+                    &recipe,
+                    Left::Since(since),
+                    Some(elapsed_ms),
+                );
             }
             drop(lock);
             return Ok(exit_code(status));
@@ -6879,6 +7028,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
             &mut store,
             &recipe,
             Left::Seen(&report.state, &manifest),
+            Some(ran.millis),
         );
     }
     drop(lock);
