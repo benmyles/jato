@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-02 — 0.22.1 serialize `Env::sync()` under `write_mu` and `index-writer.lock`
+
+- Fixed an intra-process `libmdbx` crash (`dxb_sync_locked: Assertion 'legal4overwrite' failed`, exit 134) observed under heavy multi-threaded builds (`jato test --workspace`) on 0.22.0: because `index-v3.mdbx` is opened with `MDBX_NOSTICKYTHREADS`, `libmdbx`'s `env_owned_wrtxn()` treats any active write transaction in the same process (`basal_txn->owner != 0`) as owned by the caller of `mdbx_env_sync_ex()`, skipping `lck_txn_lock` and racing with a sibling thread's commit inside `dxb_sync_locked()`.
+- `Env::sync()` (`src/mdbx.rs`) now always acquires `self.inner.write_mu`, and `WriteGuard::commit_synced()` / `WriteGuard::commit_and_sync_now()` (`src/index.rs`, `src/cas.rs`) keep `index-writer.lock` held across `env.reader_check()` + `env.sync()` so every caller follows one strict global lock order (`index-writer.lock` -> `write_mu` -> `libmdbx lck_txn_lock`). Added a 12-thread concurrent writer+syncer stress regression test (`concurrent_write_transactions_and_sync_never_abort_under_nostickythreads`).
+
 ## 2026-12-02 — 0.22.0 zero-bloat storage, direct incremental `rustc` `jato diag`, single-Cargo `run`/`test`, fast-lane scheduling, and shim state fast-path
 
 - **Storage reliability & zero bloat (`index-v3.mdbx` + `stamps-v3.cache`):**

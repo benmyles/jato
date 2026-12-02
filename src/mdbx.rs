@@ -327,7 +327,18 @@ impl Env {
 
     /// Establish a steady sync point so `SAFE_NOSYNC` retired pages can be
     /// recycled and truncated back to the filesystem immediately.
+    ///
+    /// Serializes with `write_mu`: under `MDBX_NOSTICKYTHREADS`, `libmdbx`'s
+    /// `env_owned_wrtxn()` treats ANY active write transaction in this process
+    /// as owned by the caller of `mdbx_env_sync_ex()` and skips `lck_txn_lock`,
+    /// which would otherwise race with a sibling thread's commit inside
+    /// `dxb_sync_locked` (`Assertion 'legal4overwrite' failed`).
     pub fn sync(&self) -> Result<()> {
+        let _guard = self
+            .inner
+            .write_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let rc = unsafe { jato_mdbx_sync(self.inner.raw) };
         if rc == 0 || rc == -1 {
             Ok(())
@@ -822,5 +833,65 @@ mod tests {
             after_churn <= baseline + (2 << 20),
             "expected libmdbx to recycle freed pages without growing across 40 MiB churn (baseline={baseline}, after_churn={after_churn})"
         );
+    }
+
+    #[test]
+    fn concurrent_write_transactions_and_sync_never_abort_under_nostickythreads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index-v3.mdbx");
+        let geo = Geometry {
+            size_lower: 1 << 20,
+            size_now: 2 << 20,
+            size_upper: 128 << 20,
+            growth_step: 1 << 20,
+            shrink_threshold: 4 << 20,
+            max_dbs: 16,
+            max_readers: 128,
+        };
+        let env = Env::open(&path, geo).unwrap();
+        let dbi = {
+            let mut rw = env.begin_rw().unwrap();
+            let dbi = rw.open_or_create_db("stress").unwrap();
+            rw.commit().unwrap();
+            dbi
+        };
+        // Regression test for `dxb_sync_locked: Assertion 'legal4overwrite' failed`:
+        // Under MDBX_NOSTICKYTHREADS, libmdbx's env_owned_wrtxn() checks
+        // `basal_txn->owner != 0` without thread identity, so Env::sync() MUST
+        // serialize on `write_mu` alongside begin_rw()/commit().
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|outer| {
+            for _ in 0..4 {
+                let env = env.clone();
+                let done = &done;
+                outer.spawn(move || {
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = env.reader_check();
+                        env.sync().unwrap();
+                    }
+                });
+            }
+            std::thread::scope(|writers| {
+                for t in 0..8u32 {
+                    let env = env.clone();
+                    writers.spawn(move || {
+                        let payload = vec![(t as u8).wrapping_add(7); 4096];
+                        for i in 0..200u32 {
+                            let key = ((t as u64) << 32) | (i as u64);
+                            let mut rw = env.begin_rw().unwrap();
+                            rw.put(dbi, &key.to_be_bytes(), &payload).unwrap();
+                            if i >= 32 {
+                                let old = ((t as u64) << 32) | ((i - 32) as u64);
+                                let _ = rw.del(dbi, &old.to_be_bytes()).unwrap();
+                            }
+                            rw.commit().unwrap();
+                        }
+                    });
+                }
+            });
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let ro = env.begin_ro().unwrap();
+        assert_eq!(ro.entries(dbi).unwrap(), 8 * 32);
     }
 }

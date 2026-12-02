@@ -1793,11 +1793,8 @@ impl Store {
             if evicted > 0 { 4 } else { 1 },
         );
         if evicted > 0 {
-            wg.commit()?;
+            wg.commit_and_sync_now(&self.env, &self.stamps)?;
             guard.commit();
-            let _ = self.env.reader_check();
-            let _ = self.env.sync();
-            self.stamps.mark_synced();
         } else {
             wg.commit_synced(&self.env, &self.stamps)?;
             guard.commit();
@@ -3769,14 +3766,11 @@ impl Store {
             time,
         )?;
         if evicted > 0 {
-            wg.commit()?;
+            wg.commit_and_sync_now(&self.env, &self.stamps)?;
             guard.commit();
             self.counts.clear();
             self.used.clear();
             self.noted.clear();
-            let _ = self.env.reader_check();
-            let _ = self.env.sync();
-            self.stamps.mark_synced();
         } else {
             wg.commit_synced(&self.env, &self.stamps)?;
             guard.commit();
@@ -3854,12 +3848,9 @@ impl Store {
                 usize::MAX,
             )?;
             sweep_strays(&wg.tx, &self.tables, &dir)?;
-            wg.commit()?;
+            wg.commit_and_sync_now(&self.env, &self.stamps)?;
             evicted
         };
-        let _ = self.env.reader_check();
-        let _ = self.env.sync();
-        self.stamps.mark_synced();
         let ra_sweep = crate::sweep::sweep_ra_targets(&dir, &HashSet::new());
         #[cfg(target_os = "linux")]
         crate::diag::prune_diag_overlays(&dir, &dir.join("diag"), None);

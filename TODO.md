@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.1
+
+- [x] Serialize `Env::sync()` under `write_mu` (`src/mdbx.rs`) and keep `index-writer.lock` held across steady sync (`WriteGuard::commit_synced` / `commit_and_sync_now` in `src/index.rs`, `src/cas.rs`) so `MDBX_NOSTICKYTHREADS` multi-threaded builds never race `mdbx_env_sync_ex()` against a sibling thread's write transaction (`dxb_sync_locked: Assertion 'legal4overwrite' failed`), covered by a 12-thread stress regression test.
+
 ## 0.22.0
 
 - [x] Add cross-process `libmdbx` steady sync (`note_commit_needs_sync(128, 5)`) and periodic dead-reader slot reclamation (`Env::reader_check()`) outside the writer lock so `index-v3.mdbx` recycles MVCC freelist pages continuously under multi-process workloads without manual `jato gc`.

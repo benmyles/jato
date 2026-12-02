@@ -143,21 +143,33 @@ impl<'env> WriteGuard<'env> {
         Ok(Self { tx, _ofd: ofd })
     }
 
-    pub fn commit(self) -> Result<()> {
-        self.tx.commit()
-    }
-
     /// Commit the write transaction and periodically coordinate a cross-process
     /// `libmdbx` steady sync + dead-reader cleanup via `stamps` so retired
     /// MVCC pages recycle continuously across short-lived processes.
+    ///
+    /// Keeps `_ofd` (`index-writer.lock`) held across `env.sync()` so every
+    /// caller follows one strict lock order (`index-writer.lock -> write_mu ->
+    /// libmdbx lck_txn_lock`) and only one process syncs at a time.
     pub fn commit_synced(self, env: &Env, stamps: &crate::stamps::StampCache) -> Result<()> {
         let Self { tx, _ofd } = self;
         tx.commit()?;
-        drop(_ofd);
         if stamps.note_commit_needs_sync(128, 5) {
             let _ = env.reader_check();
             let _ = env.sync();
         }
+        drop(_ofd);
+        Ok(())
+    }
+
+    /// Commit the write transaction and unconditionally run `reader_check()`
+    /// and `env.sync()` while still holding `index-writer.lock`.
+    pub fn commit_and_sync_now(self, env: &Env, stamps: &crate::stamps::StampCache) -> Result<()> {
+        let Self { tx, _ofd } = self;
+        tx.commit()?;
+        let _ = env.reader_check();
+        let _ = env.sync();
+        stamps.mark_synced();
+        drop(_ofd);
         Ok(())
     }
 }
