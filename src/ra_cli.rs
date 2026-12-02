@@ -9,34 +9,38 @@ use super::{
     ClientEnvOverrides, Handshake, connect_or_start_daemon_until, encode_lsp_message, path_to_uri,
     read_lsp_message, uri_to_path,
 };
+#[path = "ra_cli_check.rs"]
+mod check;
 use crate::cas::cache_dir;
 use crate::roots;
 use crate::wire;
 use anyhow::{Context, Result, bail};
+use check::CompilerCheck;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const DIAG_TIMEOUT_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 const DIAG_HELP: &str = "\
 Usage: jato diag [OPTIONS] [FILE...]
 
-File or workspace diagnostics from the shared rust-analyzer, including unresolved names.
-Exit 0 means the analyzer reported no errors in the selected files. Use --check for
-a compiler verdict. An incomplete or timed-out request exits nonzero.
+File or workspace diagnostics from the shared rust-analyzer. Jato uses rustc to
+verify type-inference errors in the affected packages. Exit 0 means the selected
+files have no reported errors. Incomplete verification exits nonzero. Use --check
+for a compiler check on every run.
 
 Options:
   --workspace, --all          Check all `.rs` files in the workspace
@@ -46,7 +50,7 @@ Options:
   --errors-only               Only report error-severity diagnostics
   --severity LEVEL            Minimum severity: error, warning (default), info, hint
   --manifest-path PATH        Locate workspace from PATH instead of current directory
-  --timeout SECS              Max seconds to wait (1..=86400; default: 120)
+  --timeout SECS              Max seconds to wait (1..=86400; default: 600)
   --json                      Emit JSON, including editor_buffers when the query uses unsaved text
   -h, --help                  Show this help
 
@@ -165,6 +169,7 @@ struct CliLspSession {
     disk_stamps: BTreeMap<PathBuf, crate::observe::Stamp>,
     lines: LineCache,
     editor_buffers: BTreeSet<PathBuf>,
+    supports_snapshots: bool,
     closed: bool,
 }
 
@@ -204,7 +209,7 @@ impl CliLspSession {
                                 "the running jato rust-analyzer daemon predates editor-buffer reporting. Restart it with `jato rust-analyzer stop` and reconnect editors, or use `jato diag --check` for saved files"
                             );
                         }
-                        stream = Some(s);
+                        stream = Some((s, ack["editor_snapshots"].as_bool() == Some(true)));
                         break;
                     }
                     last_err = Some(anyhow::anyhow!("daemon closed before handshake ack"));
@@ -216,7 +221,7 @@ impl CliLspSession {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        let writer = match stream {
+        let (writer, supports_snapshots) = match stream {
             Some(s) => s,
             None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("connect failed"))),
         };
@@ -232,6 +237,7 @@ impl CliLspSession {
             lines: LineCache::new(),
             editor_buffers: BTreeSet::new(),
             closed: false,
+            supports_snapshots,
         };
 
         let root_uri = path_to_uri(workspace_root);
@@ -1212,188 +1218,11 @@ fn push_pull_diags(
     }
 }
 
-fn run_cargo_check_diags(
-    workspace_root: &Path,
-    cargo_selection: &[OsString],
-    filter_files: &[PathBuf],
-    max_sev: u8,
-    base: &Path,
-    deadline: Instant,
-    timeout_secs: u64,
-) -> Result<(Vec<DiagItem>, bool, bool)> {
-    let exe = super::own_jato_exe().context("locating current jato binary")?;
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let mut cmd = Command::new(&exe);
-    cmd.arg("check")
-        .args(cargo_selection)
-        .arg("--all-targets")
-        .arg("--message-format=json")
-        .current_dir(workspace_root)
-        .stdin(Stdio::null())
-        .process_group(0)
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?);
-    let mut child = cmd
-        .spawn()
-        .context("spawning `jato check` for diagnostics")?;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            // The child is unreaped and owns this process group. Compilers
-            // and build scripts should release the target and their permits.
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "timed out after {timeout_secs} s checking the workspace. Use `jato check -p PACKAGE --all-targets` for a targeted compiler check."
-            );
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-    // An inherited writer cannot keep this CLI waiting for pipe EOF.
-    let stdout_len = stdout.metadata()?.len();
-    stdout.rewind()?;
-
-    let filter_set: HashSet<PathBuf> = filter_files
-        .iter()
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-        .collect();
-
-    let mut diags = Vec::new();
-    let mut saw_filtered_error = false;
-    let mut saw_other_error = false;
-    for line in BufReader::new(stdout.take(stdout_len)).split(b'\n') {
-        let Ok(val) = serde_json::from_slice::<Value>(&line?) else {
-            continue;
-        };
-        if val.get("reason").and_then(Value::as_str) != Some("compiler-message") {
-            continue;
-        }
-        let Some(msg) = val.get("message") else {
-            continue;
-        };
-        let level = msg.get("level").and_then(Value::as_str).unwrap_or("");
-        let sev_num: u8 = match level {
-            "error" | "error: internal compiler error" => 1,
-            "warning" => 2,
-            "note" => 3,
-            "help" => 4,
-            _ => continue,
-        };
-        let text = msg
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let code = msg
-            .pointer("/code/code")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let spans = msg
-            .get("spans")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let primary = spans
-            .iter()
-            .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
-            .or_else(|| spans.first());
-        let Some(span) = primary else {
-            if text.starts_with("aborting due to")
-                || text.contains("warning emitted")
-                || text.contains("warnings emitted")
-            {
-                continue;
-            }
-            if sev_num == 1 {
-                if filter_set.is_empty() {
-                    saw_filtered_error = true;
-                } else {
-                    saw_other_error = true;
-                }
-            }
-            if filter_set.is_empty() && sev_num <= max_sev {
-                diags.push(DiagItem {
-                    file: String::new(),
-                    line: 0,
-                    col: 0,
-                    end_line: 0,
-                    end_col: 0,
-                    severity: lsp_severity_name(u64::from(sev_num)).to_owned(),
-                    code,
-                    source: Some("rustc".to_owned()),
-                    message: text.to_owned(),
-                });
-            }
-            continue;
-        };
-        let Some(fname) = span.get("file_name").and_then(Value::as_str) else {
-            continue;
-        };
-        let full_path = {
-            let p = Path::new(fname);
-            let joined = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                workspace_root.join(p)
-            };
-            fs::canonicalize(&joined).unwrap_or(joined)
-        };
-        if !filter_set.is_empty() && !filter_set.contains(&full_path) {
-            if sev_num == 1 {
-                saw_other_error = true;
-            }
-            continue;
-        }
-        if sev_num == 1 {
-            saw_filtered_error = true;
-        }
-        if sev_num > max_sev {
-            continue;
-        }
-        let line_start = span.get("line_start").and_then(Value::as_u64).unwrap_or(1) as u32;
-        let col_start = span
-            .get("column_start")
-            .and_then(Value::as_u64)
-            .unwrap_or(1) as u32;
-        let line_end = span
-            .get("line_end")
-            .and_then(Value::as_u64)
-            .unwrap_or(line_start as u64) as u32;
-        let col_end = span
-            .get("column_end")
-            .and_then(Value::as_u64)
-            .unwrap_or(col_start as u64) as u32;
-        diags.push(DiagItem {
-            file: display_path(&full_path, base),
-            line: line_start,
-            col: col_start,
-            end_line: line_end,
-            end_col: col_end,
-            severity: lsp_severity_name(u64::from(sev_num)).to_owned(),
-            code,
-            source: Some("rustc".to_owned()),
-            message: text.to_owned(),
-        });
+impl DiagItem {
+    fn inference_error(&self) -> bool {
+        self.severity == "error"
+            && matches!(self.code.as_deref(), Some("E0282" | "E0283" | "E0284"))
     }
-    diags.sort();
-    diags.dedup();
-    if !status.success() && !saw_filtered_error && !saw_other_error {
-        let length = stderr.metadata()?.len();
-        stderr.rewind()?;
-        let mut stderr_bytes = Vec::new();
-        stderr.take(length).read_to_end(&mut stderr_bytes)?;
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
-        if stderr.is_empty() {
-            bail!("`jato check` failed with {status}");
-        }
-        bail!("`jato check` failed: {stderr}");
-    }
-    // If the workspace check failed (including due to errors in another crate
-    // that prevented checking the requested file), fail the command cleanly.
-    Ok((diags, !status.success(), saw_other_error))
 }
 
 pub fn cli_diag(args: &[OsString]) -> Result<i32> {
@@ -1403,7 +1232,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let mut packages = Vec::new();
     let mut max_sev: u8 = 2; // error + warning
     let mut json_out = false;
-    let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut timeout_secs = DIAG_TIMEOUT_SECS;
     let mut raw_manifest: Option<PathBuf> = None;
     let mut files_arg: Vec<PathBuf> = Vec::new();
 
@@ -1497,7 +1326,15 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     target_files.sort();
     target_files.dedup();
 
+    let compiler = CompilerCheck {
+        workspace: &workspace_root,
+        base: &canon_cwd,
+        deadline,
+        timeout_secs,
+    };
     let mut buffers = Vec::new();
+    let mut compiler_ran = use_check;
+    let mut unverified = Vec::new();
     let (diags, check_failed, other_files_failed) = if use_check {
         let mut selection = Vec::new();
         if packages.is_empty() {
@@ -1509,15 +1346,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         if let Some(mp) = &manifest_path {
             selection.extend([OsString::from("--manifest-path"), mp.as_os_str().to_owned()]);
         }
-        run_cargo_check_diags(
-            &workspace_root,
-            &selection,
-            &target_files,
-            max_sev,
-            &canon_cwd,
-            deadline,
-            timeout_secs,
-        )?
+        compiler.run(&selection, &target_files, max_sev, None, None)?
     } else {
         let modified = git_modified_rs_files(&workspace_root);
         let tracked = modified.is_some();
@@ -1537,6 +1366,8 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             }
         }
         let mut collected = Vec::new();
+        let mut failed = false;
+        let mut other_failed = false;
         if !target_files.is_empty() {
             let mut sess = CliLspSession::connect(&workspace_root, deadline, timeout_secs)?;
             // Watched-file changes are asynchronous in rust-analyzer. Sending
@@ -1560,6 +1391,13 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     sess.close_file(&uri);
                 }
             }
+            let verification =
+                compiler.verify_inference(&mut sess, &mut collected, &target_files, max_sev)?;
+            packages = verification.packages;
+            compiler_ran = !packages.is_empty();
+            failed = verification.failed;
+            other_failed = verification.other_failed;
+            unverified = verification.unverified;
             sess.close();
             if tracked && git_modified_rs_files(&workspace_root).as_ref() != Some(&modified) {
                 bail!(
@@ -1571,7 +1409,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         }
         collected.sort();
         collected.dedup();
-        (collected, false, false)
+        (collected, failed, other_failed)
     };
 
     let errors = diags.iter().filter(|d| d.severity == "error").count();
@@ -1582,9 +1420,10 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         print_query_json(
             json!({
                 "workspace": workspace_root,
-                "mode": if use_check { "check" } else { "rust-analyzer" },
+                "mode": if use_check { "check" } else if compiler_ran { "rust-analyzer+check" } else { "rust-analyzer" },
                 "packages": packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
-                "compiler_check": if !use_check { "not_run" } else if check_failed { "failed" } else { "passed" },
+                "unverified_inference": unverified,
+                "compiler_check": if !compiler_ran { "not_run" } else if check_failed { "failed" } else { "passed" },
                 "files_checked": if use_check && target_files.is_empty() { Value::Null } else { json!(target_files.len()) },
                 "errors": errors,
                 "warnings": warnings,
@@ -1608,11 +1447,24 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 .unwrap_or_default();
             println!("{loc}{}{code}: {}", d.severity, d.message);
         }
-        if use_check && check_failed && errors == 0 {
+        for d in &unverified {
+            eprintln!(
+                "{}:{}:{}: unverified {}: {}",
+                d.file,
+                d.line,
+                d.col,
+                d.code.as_deref().unwrap_or("inference"),
+                d.message
+            );
+        }
+        if !unverified.is_empty() {
+            eprintln!("Inference check incomplete: rustc did not verify this source view.");
+        }
+        if compiler_ran && check_failed && errors == 0 {
             println!("Workspace compiler check failed ({elapsed_ms} ms).");
         } else if !use_check && target_files.is_empty() {
             println!("No Rust files selected for analysis ({elapsed_ms} ms).");
-        } else if !use_check && diags.is_empty() {
+        } else if !compiler_ran && diags.is_empty() && unverified.is_empty() {
             let selected = match target_files.as_slice() {
                 [path] => display_path(path, &canon_cwd),
                 paths => format!("{} selected files", paths.len()),
@@ -1620,8 +1472,14 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             println!(
                 "rust-analyzer reported no diagnostics for {selected} ({elapsed_ms} ms). For a compiler check, run `jato diag --check`."
             );
-        } else {
-            let source = if use_check { "rustc" } else { "rust-analyzer" };
+        } else if !diags.is_empty() || unverified.is_empty() {
+            let source = if use_check {
+                "rustc"
+            } else if compiler_ran {
+                "rust-analyzer + rustc"
+            } else {
+                "rust-analyzer"
+            };
             println!(
                 "{source}: {errors} {}, {warnings} {} ({elapsed_ms} ms)",
                 if errors == 1 { "error" } else { "errors" },
@@ -1632,7 +1490,13 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             eprintln!("note: workspace check failed due to compiler errors in other files");
         }
     }
-    Ok(if errors > 0 || check_failed { 1 } else { 0 })
+    Ok(if errors > 0 || check_failed {
+        1
+    } else if !unverified.is_empty() {
+        2
+    } else {
+        0
+    })
 }
 
 // ---- `jato def` ------------------------------------------------------------

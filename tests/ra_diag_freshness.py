@@ -57,8 +57,8 @@ def backend(state):
         elif method == "textDocument/diagnostic":
             mode = (state / "reply").read_text()
             items = []
-            if mode == "problem":
-                items.append({"severity": 1, "code": "E0308", "message": "new analysis",
+            if mode in ("problem", "inference"):
+                items.append({"severity": 1, "code": "E0282" if mode == "inference" else "E0308", "message": "new analysis",
                               "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}})
             result = {"kind": "full", "items": items}
             if mode == "unchanged":
@@ -157,6 +157,30 @@ def locations(jato, root, cargo):
         hold.unlink()
         code, out, err = finish(child)
         assert code == 1 and json.loads(out)["errors"] == 1, (code, out, err)
+
+        # A false inference diagnostic in a compiled module disappears.
+        # Keep genuine rustc errors and never declare an uncompiled file clean.
+        reply.write_text("inference")
+        module = project / "src/checked module.rs"
+        src.write_text('#[path="checked module.rs"] mod checked;')
+        module.write_text("pub fn answer() -> u8 { 42 }")
+        def verify(file, code):
+            r = run("diag", str(file), "--json")
+            assert r.returncode == code, (r.returncode, r.stdout, r.stderr)
+            return json.loads(r.stdout)
+        verified = verify(module, 0)
+        assert verified["compiler_check"] == "passed" and verified["packages"] == ["diag_test"], verified
+        module.write_text("pub fn broken() { let _ = Vec::new(); }")
+        verified = verify(module, 1)
+        assert verified["errors"] == 1 and verified["compiler_check"] == "failed", verified
+        assert any(d["source"] == "rustc" and d["code"] == "E0282" for d in verified["diagnostics"]), verified
+        module.write_text("pub fn answer() -> u8 { 42 }")
+        missing = project / "src/not_a_module.rs"
+        missing.write_text("pub fn unrelated() {}")
+        unverified = verify(missing, 2)
+        assert unverified["unverified_inference"][0]["file"] == "src/not_a_module.rs", unverified
+        assert verify(module, 0)["unverified_inference"] == []
+        reply.write_text("clean")
 
         control.write_text("failed")
         wait(lambda: info().get("analysis_error"))

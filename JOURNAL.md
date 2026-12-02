@@ -2,7 +2,7 @@
 
 ## 2026-12-02 — false inference error on a route
 
-- Standalone rust-analyzer and Jato both reported E0282 on a route that rustc accepted. A standard-library example reproduced it by asking for a generic handler with deeply nested state. Raising the November 30 analyzer's trait-solver depth from 50 to 128 cleared the unedited route and the example. The same analyzer reported a deliberately ambiguous `Vec::new()` in the real route file and cleared it on repair. Jato already selects alternate backends by executable path. [Patch and reproduction](bench/ra-inference/README.md)
+- Standalone rust-analyzer and Jato both reported E0282 on a route that rustc accepted. A standard-library example reproduced it by asking for a generic handler with deeply nested state. An isolated experiment traced it to the analyzer's trait-solver depth limit. In 0.20.12, ordinary CLI diagnostics ask the stock compiler to verify inference findings. The compiler accepted the unchanged route, reported a real missing annotation added to the same file, and accepted the repair. [Reproduction](bench/ra-inference/README.md)
 
 ## 2026-12-02 — native dependencies and cold diagnostics
 

@@ -2726,7 +2726,12 @@ impl Daemon {
         mut stream: UnixStream,
     ) {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        if wire::send(&mut stream, br#"{"ok":true,"document_views":1}"#).is_err() {
+        if wire::send(
+            &mut stream,
+            br#"{"ok":true,"document_views":1,"editor_snapshots":true}"#,
+        )
+        .is_err()
+        {
             return;
         }
         let _ = stream.set_write_timeout(None);
@@ -4033,6 +4038,28 @@ impl Daemon {
             .and_then(|c| c.workspace_root.clone());
 
         let is_cli = self.clients[&cid].is_cli;
+        if is_cli && method == "jato/editorSnapshots" {
+            let buffers = self.cli_buffers(bid, cid);
+            // Escaped JSON can use six bytes per byte of document text.
+            let bytes = buffers
+                .iter()
+                .map(|(uri, text)| uri.len() + text.len() + 8)
+                .sum::<usize>();
+            let reply = if bytes > MAX_LSP_MESSAGE / 8 {
+                json!({"error":{"code":-32002,"message":"editor snapshots exceed the compiler verification limit"}})
+            } else {
+                let views: BTreeMap<_, _> = buffers
+                    .iter()
+                    .map(|(uri, text)| (uri, text.as_str()))
+                    .collect();
+                json!({"result":views})
+            };
+            let mut reply = reply;
+            reply["id"] = client_req_id;
+            reply["jsonrpc"] = json!("2.0");
+            self.clients[&cid].send(&reply);
+            return;
+        }
         let diagnostic = is_cli
             && matches!(
                 method.as_str(),

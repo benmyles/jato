@@ -210,5 +210,39 @@ try:
     assert "rust-analyzer reported no diagnostics" in cli("diag", "src/lib.rs").stdout
     checked = cli("diag", "--check", "src/lib.rs", "--json")
     assert checked.returncode == 0 and json.loads(checked.stdout)["compiler_check"] == "passed", checked
+    # The saved file passes. A compiler confirming an editor inference
+    # error must see the editor's text, and leave the real source intact.
+    ed = Editor()
+    try:
+        ed.open(caller + "\nfn ambiguous() { let _ = Vec::new(); }\n")
+        res = cli("diag", "src/lib.rs", "--json")
+        item = json.loads(res.stdout)
+        assert item["editor_buffers"] == ["src/lib.rs"], item
+        if res.returncode == 2:
+            assert item["unverified_inference"] and item["compiler_check"] == "not_run", item
+            import shutil
+            unshare = shutil.which("unshare")
+            if unshare:
+                probe = subprocess.run([unshare, "--user", "--map-current-user", "--mount", "true"], capture_output=True)
+                assert probe.returncode != 0, "compiler skipped a supported private namespace"
+        else:
+            assert res.returncode == 1 and item["compiler_check"] == "failed", (res, item)
+            assert any(d["code"] == "E0282" and d["source"] == "rustc" for d in item["diagnostics"]), item
+        if res.returncode == 1:
+            # A passing compiler result must come from the unsaved buffer.
+            # The disk has a real inference error; the editor holds the
+            # valid deep-trait example that stock RA can flag incorrectly.
+            path.write_text("pub fn disk_error() { let _ = Vec::new(); }\n")
+            source = (Path(__file__).resolve().parents[1] / "bench/ra-inference/repro.rs").read_text()
+            ed.change(source, 2)
+            fixed = cli("diag", "src/lib.rs", "--json")
+            view = json.loads(fixed.stdout)
+            assert fixed.returncode == 0 and view["errors"] == 0, (fixed, view)
+            assert view["editor_buffers"] == ["src/lib.rs"] and not view["unverified_inference"], view
+            assert "disk_error" in path.read_text()
+            path.write_text(caller)
+        assert path.read_text() == caller
+    finally:
+        ed.close()
 finally:
     cli("rust-analyzer", "stop")

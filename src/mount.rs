@@ -33,8 +33,7 @@ mod imp {
     /// Pre-allocated C strings and ID maps so `enter()` is async-signal-safe
     /// inside `CommandExt::pre_exec` (zero heap allocations after `fork`).
     pub struct Plan {
-        real_target: CString,
-        mountpoint: CString,
+        bindings: Vec<(CString, CString)>,
         root: CString,
         setgroups: CString,
         uid_map_path: CString,
@@ -79,6 +78,10 @@ mod imp {
                 b.recursive(true).mode(0o700);
                 let _ = b.create(mountpoint);
             }
+            Self::bindings([(real_target, mountpoint)])
+        }
+
+        fn bindings<'a>(pairs: impl IntoIterator<Item = (&'a Path, &'a Path)>) -> io::Result<Self> {
             let uid = unsafe { libc::geteuid() };
             let gid = unsafe { libc::getegid() };
             let (uid_map, uid_len) = format_id_map(uid);
@@ -88,8 +91,10 @@ mod imp {
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
             };
             Ok(Self {
-                real_target: cstr(real_target)?,
-                mountpoint: cstr(mountpoint)?,
+                bindings: pairs
+                    .into_iter()
+                    .map(|(from, to)| Ok((cstr(from)?, cstr(to)?)))
+                    .collect::<io::Result<_>>()?,
                 root: CString::new("/").unwrap(),
                 setgroups: CString::new("/proc/self/setgroups").unwrap(),
                 uid_map_path: CString::new("/proc/self/uid_map").unwrap(),
@@ -123,17 +128,19 @@ mod imp {
             {
                 return Err(io::Error::last_os_error());
             }
-            if unsafe {
-                libc::mount(
-                    self.real_target.as_ptr(),
-                    self.mountpoint.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_BIND | libc::MS_REC,
-                    std::ptr::null(),
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
+            for (source, dest) in &self.bindings {
+                if unsafe {
+                    libc::mount(
+                        source.as_ptr(),
+                        dest.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_REC,
+                        std::ptr::null(),
+                    )
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         }
@@ -150,6 +157,15 @@ mod imp {
 
     pub fn attach(cmd: &mut Command, real_target: &Path, mountpoint: &Path) -> io::Result<()> {
         let plan = Plan::new(real_target, mountpoint)?;
+        unsafe {
+            cmd.pre_exec(move || plan.enter());
+        }
+        Ok(())
+    }
+
+    /// Show the compiler private copies of existing editor-open files.
+    pub fn attach_files(cmd: &mut Command, files: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+        let plan = Plan::bindings(files.iter().map(|(a, b)| (a.as_path(), b.as_path())))?;
         unsafe {
             cmd.pre_exec(move || plan.enter());
         }
@@ -261,6 +277,8 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use imp::attach_files;
 pub use imp::{Plan, attach, available, enter_for_exec};
 
 /// Replace a leading `real_target` path prefix (at a component boundary) in

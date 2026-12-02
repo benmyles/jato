@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.20.12
+
+- [x] Verify rust-analyzer inference findings automatically with the stock compiler, preserve editor buffer contents and report incomplete checks explicitly.
+
 ## 0.20.11
 
 - [x] Restore native build-script output across checkouts when parallel Make connects standard input through a pipe. Qualify a changed header, compiler flags, and source sent through the pipe.
