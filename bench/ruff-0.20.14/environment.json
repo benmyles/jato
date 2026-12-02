@@ -62,6 +62,10 @@
     "parser-check": {
       "start_utc": "2026-12-02T10:47:59Z",
       "end_utc": "2026-12-02T10:52:48Z"
+    },
+    "workspace-check": {
+      "start_utc": "2026-12-02T10:52:48Z",
+      "end_utc": "2026-12-02T11:30:33Z"
     }
   }
 }

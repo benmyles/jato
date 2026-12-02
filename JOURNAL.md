@@ -3,6 +3,7 @@
 ## 2026-12-02 — Ruff measurements with Jato 0.20.14
 
 - Built Ruff’s CLI in three new checkouts with warm caches. Median build times were 1.90 s for Jato, 38.35 s for Kache and 69.72 s for sccache. With empty caches and targets, the same tools took 138.11 s, 120.03 s and 96.31 s. The harness checked the CLI’s output after every build, edit and undo.
+- Checked all 55 Ruff packages in linked Git worktrees. In a fresh worktree the median was 9.91 s, 40.73 s, 81.92 s for Jato, Kache and sccache respectively. Each tool also ran the 33 source-file tests after the check.
 - Recorded the source of each CLI diagnostic. Rustc identified the cold type error in all three trials, rust-analyzer reported all 15 warm type mismatches, and rustc verified all 15 repairs. The standalone editor used the same Rust 1.100.0 analyzer. [Measurements and reproduction](bench/README.md#ruff)
 
 ## 2026-12-02 — cancelled diagnostics in a shared analyzer

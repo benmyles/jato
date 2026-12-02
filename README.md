@@ -60,7 +60,7 @@ jato symbols "$file"
 
 The definition is in `line_index.rs` at line 222. Changing the call to `false` makes `jato diag "$file"` report that line 90 must return a `usize`. Jato enables rust-analyzer’s experimental diagnostics by default, including unresolved names and missing associated functions. Explicit editor settings take precedence.
 
-**A clean result needs a compiler check.** An empty response from a shared rust-analyzer can mean a worktree file was skipped. When a selected file has no findings, `jato diag FILE` asks rustc to check its Cargo package and verifies that the compiler covered the file. It also checks type-inference errors (E0282, E0283 and E0284). If the analyzer cancels a request or takes more than five seconds on the selected files, Jato switches to rustc for the remaining files. It prints a progress message and keeps the original timeout. If Jato cannot establish coverage, the command exits nonzero and identifies the file. [Inference example](bench/ra-inference/README.md)
+**A clean result needs a compiler check.** An empty response from a shared rust-analyzer can mean a worktree file was skipped. When a selected file has no findings, `jato diag FILE` asks rustc to check its Cargo package and verifies that the compiler covered the file. It also checks type-inference errors (E0282, E0283 and E0284). If the analyzer cancels a request or takes more than five seconds on the selected files, Jato switches to rustc for the remaining files. It prints a progress message and keeps the original timeout. With `--json`, `analyzer_fallback` identifies the file and reason for switching. Files without confirmed coverage appear in `unverified_files` and give a nonzero exit status. [Inference example](bench/ra-inference/README.md)
 
 **To check a saved edit before an editor is ready**, run `jato diag -p ruff_source_file "$file"`. It runs rustc for all targets of that package and reports errors from the selected file. On Ruff the first correct type error took a median of **1.97 s** from an empty cache and target. Omit the file to see all diagnostics from the check. A compiler error elsewhere in the package or its dependencies still gives a failing exit status. Repeat `-p` to check several packages, or use `jato diag --check` for the whole workspace. JSON output includes the selected packages and the compiler verdict. Use `jato check -p PACKAGE --all-targets` when you need to pass Cargo feature flags.
 
@@ -85,6 +85,7 @@ Ruff is a Python linter and formatter written in Rust. Cargo reported 314 compil
 | Rebuild the CLI after deleting its target | 0.943 | 13.52 | 35.59 |
 | Build the CLI in another checkout | 1.90 | 38.35 | 69.72 |
 | Rebuild after further edits to the CLI | 2.52 | 2.83 | 2.27 |
+| Check all 55 packages in a fresh Git worktree | 9.91 | 40.73 | 81.92 |
 | Check the parser in a fresh Git worktree | 0.153 | 4.24 | 6.62 |
 | Check the parser in a worktree edited before its first check | 1.01 | 5.54 | 7.65 |
 | Check the parser after undoing the edit | 0.053 | 0.909 | 0.294 |

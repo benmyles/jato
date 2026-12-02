@@ -2,7 +2,7 @@
 
 ## Ruff
 
-On December 2, 2026, we measured Jato 0.20.14, Kache 2.4.0 and sccache 0.20.1 on Ruff 0.17.6. The full CLI workload builds a working linter and formatter. The parser workload checks a single package and runs its unit, integration and documentation tests. The reproduction commands also cover all 55 workspace packages. [Ruff source at the measured commit](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
+On December 2, 2026, we measured Jato 0.20.14, Kache 2.4.0 and sccache 0.20.1 on Ruff 0.17.6. The full CLI workload builds a working linter and formatter. The parser workload checks a single package and runs its unit, integration and documentation tests. The workspace workload checks all 55 packages. [Ruff source at the measured commit](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
 
 ### How the builds were measured
 
@@ -55,6 +55,26 @@ The build and test tables report median elapsed seconds. Each build or check row
 | Repeat those 811 tests | 0.625 | 0.940 | 0.958 |
 
 In each parser trial Jato stored 3 passing test-binary runs and served 9 test-binary hits across the three repeats. Cargo reported 811 individual passes per invocation.
+
+### Check the entire workspace
+
+`check --locked --workspace` covered all 55 workspace packages. The checkout steps used linked Git worktrees. The source edit added a public function in `ruff_source_file`. After the final check, each tool ran that package’s tests. The one-minute load averages at the start of the steps were 65.4–114.8. [Raw samples](ruff-0.20.14/workspace-check.json)
+
+| Task (median seconds) | Jato 0.20.14 | Kache 2.4.0 | sccache 0.20.1 |
+| --- | ---: | ---: | ---: |
+| Empty cache and target | 116.26 | 109.20 | 117.45 |
+| Repeat in the populated target | 0.714 | 0.628 | 0.444 |
+| Delete and recreate the original target | 1.68 | 12.59 | 33.89 |
+| New target outside the same checkout | 3.78 | 68.87 | 85.07 |
+| First command in another checkout | 9.91 | 40.73 | 81.92 |
+| Edit in that checkout and run again | 24.45 | 63.83 | 31.47 |
+| Edit another checkout before its first command | 36.39 | 67.43 | 84.51 |
+| Fresh checkout with a manifest-only edit | 7.79 | 50.15 | 82.41 |
+| First source edit in the restored target | 22.20 | 25.82 | 63.65 |
+| Further source edits in that target | 19.02 | 23.23 | 24.72 |
+| Undo the edits and run again | 1.15 | 23.90 | 9.25 |
+| First run of 33 source-file tests | 2.44 | 3.20 | 2.23 |
+| Repeat those 33 tests | 0.523 | 0.488 | 0.498 |
 
 ### From a saved edit to an answer
 
