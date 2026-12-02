@@ -6,7 +6,7 @@ Jato is a Cargo build and test cache with a shared Rust language server for Linu
 - **Bring a build to a new checkout.** `jato build` and `jato check` can restore a whole Cargo command into an empty target directory when its inputs match. After an edit, Cargo can build on the dependencies and compiler state Jato kept.
 - **Reuse a passing test.** `jato test` checks the test executable and the files, fixtures, and subprocesses it used. It can replay the recorded pass or run the binary again. `jato why` shows which happened.
 
-After a first check of **Ruff’s parser**, repeating it in a fresh Git worktree took **79 ms** with Jato, **3.60 s** with Kache, and **5.93 s** with sccache. From the terminal, Jato reported a newly saved type error in **72 ms** and found a method’s definition in **5.6 ms** once rust-analyzer was warm. [Measurements on Ruff 0.17.6](bench/README.md#ruff)
+After a first check of **Ruff’s parser**, repeating it in a fresh Git worktree took **79 ms** with Jato, **3.60 s** with Kache, and **5.93 s** with sccache. In the same Jato 0.20.9 benchmark, the terminal reported a newly saved type error in **72 ms** and found a method’s definition in **5.6 ms** once rust-analyzer was warm. [Measurements on Ruff 0.17.6](bench/README.md#ruff)
 
 ## Install
 
@@ -58,7 +58,11 @@ jato hover "$file:90:20"
 jato symbols "$file"
 ```
 
-The definition is in `line_index.rs` at line 222. Changing the call to `false` makes `jato diag "$file"` report that line 90 must return a `usize`. Use `jato check -p ruff_source_file` for rustc's checks, including borrow checking, or leave `jato watch` running to check on save. The terminal commands start the service automatically. Use `jato rust-analyzer shim install` to connect your editor too.
+The definition is in `line_index.rs` at line 222. Changing the call to `false` makes `jato diag "$file"` report that line 90 must return a `usize`. Jato enables rust-analyzer’s experimental diagnostics by default, including unresolved names and missing associated functions. Explicit editor settings take precedence.
+
+**For a compiler verdict**, run `jato check -p ruff_source_file --all-targets` with your usual features. The fast command’s “rust-analyzer reported no diagnostics” describes the selected files. `jato diag --check FILE` runs rustc across the workspace and filters the displayed diagnostics to that file. JSON output includes `compiler_check` with `not_run`, `passed`, or `failed`.
+
+The terminal commands start the service automatically. Use `jato rust-analyzer shim install` to connect your editor too, or leave `jato watch` running for compiler checks on save. If a large workspace is loading, `jato rust-analyzer status` shows waiting diagnostic requests and load errors. `jato diag --timeout 240 FILE` gives a query up to four minutes. The default is two minutes.
 
 A standalone editor with a warm rust-analyzer answered the same go-to-definition request in 0.95 ms. Starting from an empty cache, the first correct type error took 37.7 s through Jato and 8.0 s in the standalone editor. Two editors working in separate Ruff worktrees used **0.96 GiB** with Jato’s shared analyzer and **2.43 GiB** with separate analyzers. Both reported the error from their own worktree. [Diagnostic and memory measurements](bench/README.md#from-a-saved-edit-to-an-answer)
 

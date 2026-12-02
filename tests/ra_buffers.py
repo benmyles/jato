@@ -162,3 +162,53 @@ try:
 finally:
     editor.close()
     cli("rust-analyzer", "stop")
+
+# A warm native pull must cover unresolved names in saved source and its edited siblings.
+dep = root / "src/scope.rs"
+api = "pub struct Scope; impl Scope { pub fn system() -> u8 { 1 } }\n"
+caller = "mod scope;\npub fn run() -> u8 { scope::Scope::system() }\n"
+dep.write_text(api)
+path.write_text(caller)
+for args in (["init", "-q"], ["add", "Cargo.toml", "src"],
+             ["-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "initial"]):
+    subprocess.run(["git", *args], cwd=root, check=True)
+try:
+    def pull(code=None):
+        reply = cli("diag", "src/lib.rs", "--errors-only", "--json")
+        result = json.loads(reply.stdout)
+        assert result["compiler_check"] == "not_run"
+        assert reply.returncode == (1 if code else 0), (result, reply.stderr)
+        assert code is None or any(d["code"] == code for d in result["diagnostics"]), result
+        return result
+
+    pull()
+    for expression, code in [("scope::Scope::absent()", "E0599"), ("removed", "E0425"),
+                             ("missing()", "E0425"), ("false", "E0308")]:
+        path.write_text(caller.replace("scope::Scope::system()", expression))
+        pull(code)
+    path.write_text(caller)
+    dep.write_text(api.replace("system()", "other()"))
+    pull("E0599")
+    dep.write_text(api)
+    pull()
+    # A dirty editor holding a sibling may make the caller typecheck. Tell the
+    # CLI user which buffer supplied the definition even when the pull is empty.
+    dep.write_text(api.replace("system()", "other()"))
+    ed = Editor()
+    try:
+        ed.send("textDocument/didOpen", {"textDocument": {"uri": dep.as_uri(), "languageId": "rust",
+                                                         "version": 1, "text": api}})
+        ed.request("textDocument/documentSymbol", {"textDocument": {"uri": dep.as_uri()}})
+        assert pull().get("editor_buffers") == ["src/scope.rs"]
+    finally:
+        ed.close()
+    pull("E0599")
+    dep.unlink()
+    pull("E0583")
+    dep.write_text(api)
+    pull()
+    assert "rust-analyzer reported no diagnostics" in cli("diag", "src/lib.rs").stdout
+    checked = cli("diag", "--check", "src/lib.rs", "--json")
+    assert checked.returncode == 0 and json.loads(checked.stdout)["compiler_check"] == "passed", checked
+finally:
+    cli("rust-analyzer", "stop")

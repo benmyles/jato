@@ -731,6 +731,10 @@ struct BackendStatus {
     target_dir: Option<PathBuf>,
     rss_bytes: u64,
     quiescent: bool,
+    #[serde(default)]
+    waiting_diagnostics: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    analysis_error: Option<String>,
     idle_secs: u64,
     active_clients: usize,
     open_docs: usize,
@@ -882,6 +886,8 @@ fn cmd_status(json_out: bool) -> Result<i32> {
         }
         let state = if b.pid == 0 {
             "seeding"
+        } else if b.analysis_error.is_some() {
+            "analysis failed"
         } else if b.quiescent {
             "ready"
         } else {
@@ -907,6 +913,15 @@ fn cmd_status(json_out: bool) -> Result<i32> {
             extra,
             b.group.display()
         );
+        if b.waiting_diagnostics > 0 {
+            println!(
+                "    {} diagnostic requests waiting for workspace analysis",
+                b.waiting_diagnostics
+            );
+        }
+        if let Some(error) = &b.analysis_error {
+            println!("    {error}");
+        }
         for ws in &b.workspaces {
             println!("      workspace {}", ws.display());
         }
@@ -1827,6 +1842,10 @@ impl DaemonConfig {
         let cache_wanted = ov.cache.unwrap_or(self.cache) && jato_exe.is_some();
 
         let mut base = json!({
+            // rust-analyzer 1.100 classifies unresolved names (E0425) and
+            // associated items (E0599) as experimental. Editor overrides
+            // are merged below, and default editor and CLI sessions can share.
+            "diagnostics": { "experimental": { "enable": true } },
             "numThreads": threads,
             "cachePriming": {
                 "enable": prime,
@@ -2269,6 +2288,7 @@ struct InFlightRequest {
     original_msg: Value,
     retries_left: u8,
     generation: u64,
+    analysis_generation: u64,
     coalesce_key: Option<CoalesceKey>,
     syntax_key: Option<SyntaxCacheKey>,
     waiters: Vec<RequestWaiter>,
@@ -2284,6 +2304,8 @@ struct QueuedReadyMsg {
     client_id: ClientId,
     workspace_root: PathBuf,
     msg: Value,
+    diagnostic: bool,
+    retries_left: u8,
 }
 
 struct BackendState {
@@ -2303,6 +2325,8 @@ struct BackendState {
     init_result: Option<Value>,
     ready: bool,
     quiescent: bool,
+    analysis_generation: u64,
+    analysis_error: Option<String>,
     generation: u64,
     loaded_folders: HashMap<PathBuf, FolderState>,
     /// Sibling worktree folders queued so startup and warm bursts send
@@ -2358,6 +2382,28 @@ impl FolderState {
 }
 
 impl BackendState {
+    fn mark_loading(&mut self) {
+        if self.quiescent {
+            self.analysis_generation += 1;
+            self.generation += 1;
+            self.quiescent = false;
+        }
+    }
+
+    fn can_query(&self, root: &Path, diagnostic: bool) -> bool {
+        if diagnostic {
+            // A CLI pull can legitimately receive an empty report while the
+            // crate graph is being rebuilt. Its own deadline bounds this wait.
+            self.quiescent
+                && (self.analysis_error.is_some()
+                    || self.loaded_folders.get(root).is_some_and(|f| f.ready))
+        } else {
+            self.loaded_folders
+                .get(root)
+                .is_none_or(FolderState::is_ready_or_timed_out)
+        }
+    }
+
     /// Changing any attached document or workspace can cancel queries
     /// from every client on this backend. Idle maintenance waits for all.
     fn has_pending_work(&self) -> bool {
@@ -2720,6 +2766,12 @@ impl Daemon {
                 target_dir: b.target_dir.clone(),
                 rss_bytes: b.rss_bytes,
                 quiescent: b.quiescent,
+                waiting_diagnostics: b
+                    .pending_folder_ready
+                    .iter()
+                    .filter(|q| q.diagnostic)
+                    .count(),
+                analysis_error: b.analysis_error.clone(),
                 idle_secs: now.saturating_duration_since(b.last_activity).as_secs(),
                 active_clients: count,
                 open_docs: b.open_docs.len(),
@@ -3258,7 +3310,7 @@ impl Daemon {
                     );
                     b.pending_added_folders.push((path, uri));
                     b.generation += 1;
-                    b.quiescent = false;
+                    b.mark_loading();
                     b.last_activity = now;
                     added_any = true;
                 }
@@ -3302,7 +3354,7 @@ impl Daemon {
                 json!({ "uri": u, "name": name })
             })
             .collect();
-        b.quiescent = false;
+        b.mark_loading();
         b.send(&json!({
             "jsonrpc": "2.0",
             "method": "workspace/didChangeWorkspaceFolders",
@@ -3554,6 +3606,8 @@ impl Daemon {
             init_result: None,
             ready: false,
             quiescent: false,
+            analysis_generation: 0,
+            analysis_error: None,
             generation: 0,
             loaded_folders,
             pending_added_folders: Vec::new(),
@@ -3844,43 +3898,6 @@ impl Daemon {
             return;
         }
 
-        // If this is a request for a workspace that was just added/started and
-        // has not finished initial Cargo metadata load yet, queue it briefly so
-        // the client gets real results instead of an early empty response.
-        let is_cli_client = self.clients.get(&cid).is_some_and(|c| c.is_cli);
-        if msg.get("id").is_some()
-            && let Some(ws) = client_root.as_ref()
-            && let Some(folder) = b.loaded_folders.get(ws)
-        {
-            if !folder.is_ready_or_timed_out() {
-                b.pending_folder_ready.push_back(QueuedReadyMsg {
-                    client_id: cid,
-                    workspace_root: ws.clone(),
-                    msg,
-                });
-                return;
-            }
-            // Never let `jato diag` silently return 0 errors when workspace
-            // analysis timed out before becoming ready.
-            if !folder.ready
-                && is_cli_client
-                && method.as_deref() == Some("textDocument/diagnostic")
-                && let Some(req_id) = msg.get("id").cloned()
-            {
-                if let Some(c) = self.clients.get(&cid) {
-                    c.send(&json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32001,
-                            "message": "rust-analyzer workspace analysis did not finish within ready timeout"
-                        }
-                    }));
-                }
-                return;
-            }
-        }
-
         self.send_request_or_notif(bid, cid, msg);
     }
 
@@ -3979,6 +3996,31 @@ impl Daemon {
             .and_then(|c| c.workspace_root.clone());
 
         let is_cli = self.clients[&cid].is_cli;
+        let diagnostic = is_cli
+            && matches!(
+                method.as_str(),
+                "textDocument/diagnostic" | "rust-analyzer/viewFileText"
+            );
+        let b = self.backends.get_mut(&bid).unwrap();
+        if let Some(root) = workspace_root.as_ref() {
+            if !b.can_query(root, diagnostic) {
+                b.pending_folder_ready.push_back(QueuedReadyMsg {
+                    client_id: cid,
+                    workspace_root: root.clone(),
+                    msg,
+                    diagnostic,
+                    retries_left,
+                });
+                return;
+            }
+            if diagnostic && let Some(reason) = &b.analysis_error {
+                self.clients[&cid].send(&json!({
+                    "jsonrpc": "2.0", "id": client_req_id,
+                    "error": {"code": -32001, "message": format!("rust-analyzer workspace analysis failed: {reason}")}
+                }));
+                return;
+            }
+        }
         if !is_cli
             && let Some(uri) = msg
                 .pointer("/params/textDocument/uri")
@@ -4044,6 +4086,7 @@ impl Daemon {
                     msg.pointer("/params/textDocument/uri")
                         .and_then(Value::as_str),
                     &buffers,
+                    false,
                 );
                 c.send(&reply);
             }
@@ -4107,6 +4150,7 @@ impl Daemon {
                 original_msg,
                 retries_left,
                 generation,
+                analysis_generation: b.analysis_generation,
                 coalesce_key,
                 syntax_key,
                 waiters: vec![RequestWaiter {
@@ -4292,8 +4336,21 @@ impl Daemon {
                     w.buffers
                         .iter()
                         .any(|(u, text)| b.open_docs.get(u).is_none_or(|d| d.text != *text))
+                        || (req.method == "textDocument/diagnostic"
+                            && self.clients.get(&w.client_id).is_some_and(|c| {
+                                c.is_cli
+                                    && c.open_docs.iter().any(|(uri, input)| {
+                                        let selected = w.buffers.get(uri).unwrap_or(&input.text);
+                                        b.open_docs.get(uri).is_none_or(|doc| doc.text != *selected)
+                                    })
+                            }))
                 });
-                if changed_origin || changed_buffer || req.method == "workspace/symbol" {
+                let reloaded = req.method == "textDocument/diagnostic"
+                    && (req.analysis_generation != b.analysis_generation
+                        || !b.quiescent
+                        || b.analysis_error.is_some());
+                if reloaded || changed_origin || changed_buffer || req.method == "workspace/symbol"
+                {
                     msg = json!({"jsonrpc":"2.0","id":backend_req_id,"error":{"code":-32801,"message":"document changed during the query"}});
                 }
             }
@@ -4349,6 +4406,7 @@ impl Daemon {
                         .pointer("/params/textDocument/uri")
                         .and_then(Value::as_str),
                     &w.buffers,
+                    req.method == "textDocument/diagnostic",
                 );
                 reply["id"] = w.client_req_id;
                 if let Some(c) = self.clients.get_mut(&w.client_id) {
@@ -4394,10 +4452,26 @@ impl Daemon {
                     .pointer("/params/quiescent")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let mut became_ready = false;
                 if let Some(b) = self.backends.get_mut(&bid) {
                     let was_busy = !b.quiescent;
-                    b.quiescent = quiescent;
+                    let error = (msg.pointer("/params/health").and_then(Value::as_str)
+                        == Some("error"))
+                    .then(|| {
+                        msg.pointer("/params/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("workspace failed to load")
+                            .to_owned()
+                    });
+                    if b.analysis_error != error {
+                        b.analysis_generation += 1;
+                        b.generation += 1;
+                        b.analysis_error = error;
+                    }
+                    if quiescent {
+                        b.quiescent = true;
+                    } else {
+                        b.mark_loading();
+                    }
                     if !quiescent {
                         for folder in b.loaded_folders.values_mut() {
                             if folder.sent && !folder.ready {
@@ -4413,12 +4487,11 @@ impl Daemon {
                                         && folder.added_at.elapsed() >= Duration::from_millis(250)))
                             {
                                 folder.ready = true;
-                                became_ready = true;
                             }
                         }
                     }
                 }
-                if became_ready {
+                if quiescent {
                     self.flush_ready_queue(bid);
                 }
             }
@@ -4540,45 +4613,21 @@ impl Daemon {
     }
 
     fn flush_ready_queue(&mut self, bid: BackendId) {
-        let queued: Vec<(QueuedReadyMsg, bool)> = {
-            let Some(b) = self.backends.get_mut(&bid) else {
-                return;
-            };
-            let mut ready = Vec::new();
-            let mut keep = VecDeque::new();
-            while let Some(item) = b.pending_folder_ready.pop_front() {
-                let folder = b.loaded_folders.get(&item.workspace_root);
-                let is_ready = folder.is_none_or(FolderState::is_ready_or_timed_out);
-                let timed_out = folder.is_some_and(|f| !f.ready && f.is_ready_or_timed_out());
-                if is_ready {
-                    ready.push((item, timed_out));
-                } else {
-                    keep.push_back(item);
-                }
-            }
-            b.pending_folder_ready = keep;
-            ready
+        let Some(b) = self.backends.get_mut(&bid) else {
+            return;
         };
-        for (item, timed_out) in queued {
-            let Some(c) = self.clients.get(&item.client_id) else {
-                continue;
-            };
-            if timed_out
-                && c.is_cli
-                && item.msg.get("method").and_then(Value::as_str) == Some("textDocument/diagnostic")
-                && let Some(req_id) = item.msg.get("id").cloned()
-            {
-                c.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32001,
-                        "message": "rust-analyzer workspace analysis did not finish within ready timeout"
-                    }
-                }));
-                continue;
+        let mut ready = Vec::new();
+        for item in std::mem::take(&mut b.pending_folder_ready) {
+            if b.can_query(&item.workspace_root, item.diagnostic) {
+                ready.push(item);
+            } else {
+                b.pending_folder_ready.push_back(item);
             }
-            self.send_request_or_notif(bid, item.client_id, item.msg);
+        }
+        for item in ready {
+            if self.clients.contains_key(&item.client_id) {
+                self.send_request(bid, item.client_id, item.msg, item.retries_left);
+            }
         }
     }
 

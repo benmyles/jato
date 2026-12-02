@@ -9675,6 +9675,19 @@ fn edited_split_debug_units_keep_the_companions_referenced_by_the_linked_program
 
 #[cfg(target_os = "linux")]
 #[test]
+fn cli_diagnostics_reject_incomplete_or_outdated_answers() {
+    let dir = scratch();
+    success(
+        Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ra_diag_freshness.py"))
+            .arg(env!("CARGO_BIN_EXE_jato"))
+            .arg(dir.path())
+            .arg(env!("CARGO")),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cli_queries_distinguish_clean_and_unsaved_editor_buffers() {
     let jato = env!("CARGO_BIN_EXE_jato");
     if !Command::new(jato)

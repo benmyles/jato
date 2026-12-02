@@ -19,9 +19,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -33,8 +34,9 @@ const MAX_TIMEOUT_SECS: u64 = 86_400;
 const DIAG_HELP: &str = "\
 Usage: jato diag [OPTIONS] [FILE...]
 
-Instant file or workspace diagnostics from the warm `jato rust-analyzer` daemon.
-Exits with status 0 when no errors are found, 1 when errors are present.
+File or workspace diagnostics from the shared rust-analyzer, including unresolved names.
+Exit 0 means the analyzer reported no errors in the selected files. Use --check for
+a compiler verdict. An incomplete or timed-out request exits nonzero.
 
 Options:
   --workspace, --all          Check all `.rs` files in the workspace
@@ -133,6 +135,25 @@ fn next_flag_value<'a>(args: &'a [OsString], i: &mut usize, flag: &str) -> Resul
 
 // ---- thin LSP client over the shared daemon socket -------------------------
 
+#[derive(Debug)]
+struct RpcError {
+    method: String,
+    code: i64,
+    message: String,
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rust-analyzer `{}` failed ({}): {}",
+            self.method, self.code, self.message
+        )
+    }
+}
+
+impl std::error::Error for RpcError {}
+
 struct CliLspSession {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -140,6 +161,7 @@ struct CliLspSession {
     deadline: Instant,
     timeout_secs: u64,
     opened: HashSet<String>,
+    disk_stamps: BTreeMap<PathBuf, crate::observe::Stamp>,
     lines: LineCache,
     editor_buffers: BTreeSet<PathBuf>,
     closed: bool,
@@ -205,6 +227,7 @@ impl CliLspSession {
             deadline,
             timeout_secs,
             opened: HashSet::new(),
+            disk_stamps: BTreeMap::new(),
             lines: LineCache::new(),
             editor_buffers: BTreeSet::new(),
             closed: false,
@@ -267,20 +290,128 @@ impl CliLspSession {
     }
 
     fn open_file(&mut self, path: &Path) -> Result<String> {
+        self.open_snapshot(path, true)
+    }
+
+    fn open_snapshot(&mut self, path: &Path, keep_lines: bool) -> Result<String> {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let uri = path_to_uri(&canon);
         if self.opened.contains(&uri) {
             return Ok(uri);
         }
-        let text =
-            super::view::disk_text(&uri).with_context(|| format!("reading {}", canon.display()))?;
+        let (text, stamp) = super::view::disk_snapshot(&uri)
+            .with_context(|| format!("reading a stable snapshot of {}", canon.display()))?;
         self.notify(
             "textDocument/didOpen",
             json!({"textDocument":{"uri":uri,"languageId":"rust","version":1,"text":text}}),
         )?;
-        self.lines.remember(canon, &text);
+        self.disk_stamps.insert(canon.clone(), stamp);
+        if keep_lines {
+            self.lines.remember(canon, &text);
+        }
         self.opened.insert(uri.clone());
         Ok(uri)
+    }
+
+    fn check_disk_snapshots(&self) -> Result<()> {
+        for (path, stamp) in &self.disk_stamps {
+            if !fs::metadata(path).is_ok_and(|m| crate::observe::Stamp::of(&m) == *stamp) {
+                bail!(
+                    "{} changed on disk during diagnostics. Run `jato diag` again.",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn confirm_removals(&mut self, removed: &BTreeSet<PathBuf>) -> Result<()> {
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let changes: Vec<_> = removed
+            .iter()
+            .map(|p| json!({"uri": path_to_uri(p), "type": 3}))
+            .collect();
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes": changes}),
+        )?;
+        for path in removed {
+            let uri = path_to_uri(path);
+            let missing = format!("file not found: {}", path.display());
+            let mut backoff = Duration::from_millis(10);
+            loop {
+                if path.try_exists()? {
+                    bail!(
+                        "{} reappeared during diagnostics. Run `jato diag` again.",
+                        path.display()
+                    );
+                }
+                match self.request("rust-analyzer/viewFileText", json!({"uri": uri})) {
+                    Err(e)
+                        if e.downcast_ref::<RpcError>()
+                            .is_some_and(|r| r.message.ends_with(&missing)) =>
+                    {
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("confirming deletion of {}", path.display()));
+                    }
+                    Ok(_) if Instant::now() >= self.deadline => bail!(
+                        "timed out waiting for rust-analyzer to release deleted file {}",
+                        path.display()
+                    ),
+                    Ok(_) => {
+                        thread::sleep(
+                            backoff.min(self.deadline.saturating_duration_since(Instant::now())),
+                        );
+                        backoff = (backoff * 2).min(Duration::from_millis(250));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pull_diagnostics(
+        &mut self,
+        path: &Path,
+        uri: &str,
+        base: &Path,
+        max_sev: u8,
+        out: &mut Vec<DiagItem>,
+    ) -> Result<()> {
+        let report = self
+            .request(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": uri } }),
+            )
+            .with_context(|| format!("analyzing {}", path.display()))?;
+        // We send no previousResultId. Only a full report can supply this
+        // invocation's diagnostics. Null, unchanged or missing items are not a pass.
+        let items = report
+            .get("items")
+            .and_then(Value::as_array)
+            .filter(|_| report.get("kind").and_then(Value::as_str) == Some("full"))
+            .with_context(|| {
+                format!(
+                    "rust-analyzer did not provide a full diagnostic report for {}",
+                    path.display()
+                )
+            })?;
+        if items
+            .iter()
+            .any(|item| item.get("code").and_then(Value::as_str) == Some("unlinked-file"))
+        {
+            bail!(
+                "rust-analyzer could not associate {} with a crate. Check the package and its features with Cargo.",
+                path.display()
+            );
+        }
+        push_pull_diags(items, path, base, max_sev, &mut self.lines, out);
+        Ok(())
     }
 
     fn buffer_notes(&self, base: &Path, json_out: bool) -> Vec<String> {
@@ -359,7 +490,12 @@ impl CliLspSession {
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown LSP error");
-                    bail!("rust-analyzer `{method}` failed ({code}): {m}");
+                    return Err(RpcError {
+                        method: method.to_owned(),
+                        code,
+                        message: m.to_owned(),
+                    }
+                    .into());
                 }
                 if method == "shutdown" {
                     return Ok(Value::Null);
@@ -631,66 +767,81 @@ fn resolve_workspace_root(hint: Option<&Path>) -> Result<PathBuf> {
         .unwrap_or(start))
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries = fs::read_dir(dir)
+        .with_context(|| format!("listing Rust files in {}", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str == "target" || name_str == ".git" || name_str.starts_with('.') {
+        if name == "target" || name.as_bytes().starts_with(b".") {
             continue;
         }
         let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+        let ft = entry
+            .file_type()
+            .with_context(|| format!("examining {}", path.display()))?;
         if ft.is_dir() {
-            collect_rs_files(&path, out);
+            collect_rs_files(&path, out)?;
         } else if ft.is_file() && path.extension().is_some_and(|e| e == "rs") {
             out.push(fs::canonicalize(&path).unwrap_or(path));
         }
     }
+    Ok(())
 }
 
-fn parse_git_porcelain_z(stdout: &[u8], repo_root: &Path, workspace_root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut iter = stdout.split(|&b| b == 0);
-    while let Some(entry) = iter.next() {
+#[derive(Default, PartialEq, Eq)]
+struct GitChanges {
+    present: BTreeSet<PathBuf>,
+    removed: BTreeSet<PathBuf>,
+}
+
+fn parse_git_porcelain_z(stdout: &[u8], repo_root: &Path, workspace_root: &Path) -> GitChanges {
+    let mut changes = GitChanges::default();
+    let mut record = |name: &[u8]| {
+        let path = repo_root.join(OsStr::from_bytes(name));
+        if !path.extension().is_some_and(|e| e == "rs") || !path.starts_with(workspace_root) {
+            return;
+        }
+        match fs::canonicalize(&path) {
+            Ok(p) if p.starts_with(workspace_root) && p.is_file() => {
+                changes.present.insert(p);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                changes.removed.insert(path);
+            }
+            _ => {}
+        }
+    };
+    let mut entries = stdout.split(|&b| b == 0);
+    while let Some(entry) = entries.next() {
         if entry.len() < 4 {
             continue;
         }
+        record(&entry[3..]);
         let status = &entry[..2];
-        // Renames/copies always emit a second NUL-terminated old path; consume
-        // it BEFORE filtering out deleted entries (`RD`/`CD`).
-        if matches!(status[0], b'R' | b'C') || matches!(status[1], b'R' | b'C') {
-            let _ = iter.next();
-        }
-        if status[0] == b'D' || status[1] == b'D' {
-            continue;
-        }
-        let rel = Path::new(OsStr::from_bytes(&entry[3..]));
-        let full = repo_root.join(rel);
-        if full.extension().is_some_and(|e| e == "rs")
-            && full.is_file()
-            && let Ok(canon) = fs::canonicalize(&full)
-            && canon.starts_with(workspace_root)
+        // -z emits destination, then source. A copy leaves the source in place.
+        if status.iter().any(|s| matches!(s, b'R' | b'C'))
+            && let Some(old) = entries.next()
+            && status.contains(&b'R')
         {
-            files.push(canon);
+            record(old);
         }
     }
-    files.sort();
-    files.dedup();
-    files
+    changes
 }
 
-fn git_modified_rs_files(workspace_root: &Path) -> Option<Vec<PathBuf>> {
+fn git_modified_rs_files(workspace_root: &Path) -> Option<GitChanges> {
     let out = Command::new("git")
-        .args(["status", "--porcelain", "-z", "--untracked-files=all"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            "*.rs",
+        ])
         .current_dir(workspace_root)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1070,6 +1221,8 @@ fn run_cargo_check_diags(
     timeout_secs: u64,
 ) -> Result<(Vec<DiagItem>, bool, bool)> {
     let exe = super::own_jato_exe().context("locating current jato binary")?;
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
     let mut cmd = Command::new(&exe);
     cmd.arg("check")
         .arg("--workspace")
@@ -1077,41 +1230,34 @@ fn run_cargo_check_diags(
         .arg("--message-format=json")
         .current_dir(workspace_root)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .process_group(0)
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?);
     if let Some(mp) = manifest_path {
         cmd.arg("--manifest-path").arg(mp);
     }
     let mut child = cmd
         .spawn()
         .context("spawning `jato check` for diagnostics")?;
-    let mut out_pipe = child.stdout.take().unwrap();
-    let mut err_pipe = child.stderr.take().unwrap();
-    let out_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
-    });
     let status = loop {
         if let Some(st) = child.try_wait()? {
             break st;
         }
         if Instant::now() >= deadline {
+            // The child is unreaped and owns this process group. Compilers
+            // and build scripts should release the target and their permits.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
-            let _ = out_reader.join();
-            let _ = err_reader.join();
-            bail!("timed out after {timeout_secs} s waiting for `jato check`");
+            bail!(
+                "timed out after {timeout_secs} s checking the workspace. Use `jato check -p PACKAGE --all-targets` for a targeted compiler check."
+            );
         }
         thread::sleep(Duration::from_millis(25));
     };
-    let stdout_bytes = out_reader.join().unwrap_or_default();
-    let stderr_bytes = err_reader.join().unwrap_or_default();
+    // An inherited writer cannot keep this CLI waiting for pipe EOF.
+    let stdout_len = stdout.metadata()?.len();
+    stdout.rewind()?;
 
     let filter_set: HashSet<PathBuf> = filter_files
         .iter()
@@ -1121,9 +1267,8 @@ fn run_cargo_check_diags(
     let mut diags = Vec::new();
     let mut saw_filtered_error = false;
     let mut saw_other_error = false;
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    for line in stdout.lines() {
-        let Ok(val) = serde_json::from_str::<Value>(line) else {
+    for line in BufReader::new(stdout.take(stdout_len)).split(b'\n') {
+        let Ok(val) = serde_json::from_slice::<Value>(&line?) else {
             continue;
         };
         if val.get("reason").and_then(Value::as_str) != Some("compiler-message") {
@@ -1238,6 +1383,10 @@ fn run_cargo_check_diags(
     diags.sort();
     diags.dedup();
     if !status.success() && !saw_filtered_error && !saw_other_error {
+        let length = stderr.metadata()?.len();
+        stderr.rewind()?;
+        let mut stderr_bytes = Vec::new();
+        stderr.take(length).read_to_end(&mut stderr_bytes)?;
         let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         if stderr.is_empty() {
             bail!("`jato check` failed with {status}");
@@ -1331,7 +1480,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         }
         let canon = fs::canonicalize(&abs).unwrap_or(abs);
         if canon.is_dir() {
-            collect_rs_files(&canon, &mut target_files);
+            collect_rs_files(&canon, &mut target_files)?;
         } else {
             target_files.push(canon);
         }
@@ -1351,87 +1500,55 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             timeout_secs,
         )?
     } else {
-        let modified_in_git = git_modified_rs_files(&workspace_root).unwrap_or_default();
+        let modified = git_modified_rs_files(&workspace_root);
+        let tracked = modified.is_some();
+        let modified = modified.unwrap_or_default();
         if target_files.is_empty() {
             if workspace_all {
-                collect_rs_files(&workspace_root, &mut target_files);
-            } else if !modified_in_git.is_empty() {
-                target_files = modified_in_git.clone();
+                collect_rs_files(&workspace_root, &mut target_files)?;
+            } else if !modified.present.is_empty() {
+                target_files.extend(modified.present.iter().cloned());
             } else {
                 let fallback_dir = manifest_path
                     .as_deref()
                     .and_then(Path::parent)
                     .unwrap_or(&canon_cwd);
                 let crate_root = nearest_crate_root(fallback_dir);
-                collect_rs_files(&crate_root, &mut target_files);
+                collect_rs_files(&crate_root, &mut target_files)?;
             }
         }
         let mut collected = Vec::new();
         if !target_files.is_empty() {
             let mut sess = CliLspSession::connect(&workspace_root, deadline, timeout_secs)?;
-
-            // Notify rust-analyzer synchronously of any sibling git-modified
-            // `.rs` files outside `target_files` so inter-file diagnostics
-            // never miss a recent disk edit awaiting inotify debounce.
-            let target_set: HashSet<&Path> = target_files.iter().map(PathBuf::as_path).collect();
-            let watched_changes: Vec<Value> = modified_in_git
-                .iter()
-                .filter(|p| !target_set.contains(p.as_path()))
-                .map(|p| json!({ "uri": path_to_uri(p), "type": 2 }))
-                .collect();
-            if !watched_changes.is_empty() {
-                let _ = sess.notify(
-                    "workspace/didChangeWatchedFiles",
-                    json!({ "changes": watched_changes }),
-                );
+            // Watched-file changes are asynchronous in rust-analyzer. Sending
+            // saved text on this connection orders the edits before every pull.
+            for path in &modified.present {
+                // A diagnostic's positions only need line text for queried
+                // files. Do not retain a second copy of all edited siblings.
+                sess.open_snapshot(path, false)?;
             }
-
-            if target_files.len() <= 16 {
-                // Open all target files first so cross-file edits among them
-                // are visible before pulling diagnostics on any single file.
-                let mut uris = Vec::with_capacity(target_files.len());
-                for file in &target_files {
-                    let uri = sess.open_file(file)?;
-                    uris.push((file, uri));
+            sess.confirm_removals(&modified.removed)?;
+            let small_batch = target_files.len() <= 16;
+            if small_batch {
+                for path in &target_files {
+                    sess.open_file(path)?;
                 }
-                for (file, uri) in uris {
-                    let res = sess.request(
-                        "textDocument/diagnostic",
-                        json!({ "textDocument": { "uri": uri } }),
-                    )?;
-                    if let Some(items) = res.get("items").and_then(Value::as_array) {
-                        push_pull_diags(
-                            items,
-                            file,
-                            &canon_cwd,
-                            max_sev,
-                            &mut sess.lines,
-                            &mut collected,
-                        );
-                    }
-                }
-            } else {
-                for file in &target_files {
-                    let uri = sess.open_file(file)?;
-                    let res = sess.request(
-                        "textDocument/diagnostic",
-                        json!({ "textDocument": { "uri": uri } }),
-                    )?;
-                    if let Some(items) = res.get("items").and_then(Value::as_array) {
-                        push_pull_diags(
-                            items,
-                            file,
-                            &canon_cwd,
-                            max_sev,
-                            &mut sess.lines,
-                            &mut collected,
-                        );
-                    }
+            }
+            for path in &target_files {
+                let uri = sess.open_file(path)?;
+                sess.pull_diagnostics(path, &uri, &canon_cwd, max_sev, &mut collected)?;
+                if !small_batch && !modified.present.contains(path) {
                     sess.close_file(&uri);
                 }
             }
-            buffers = sess.buffer_notes(&canon_cwd, json_out);
             sess.close();
+            if tracked && git_modified_rs_files(&workspace_root).as_ref() != Some(&modified) {
+                bail!(
+                    "The set of edited Rust files changed during diagnostics. Run `jato diag` again."
+                );
+            }
+            sess.check_disk_snapshots()?;
+            buffers = sess.buffer_notes(&canon_cwd, json_out);
         }
         collected.sort();
         collected.dedup();
@@ -1447,6 +1564,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             json!({
                 "workspace": workspace_root,
                 "mode": if use_check { "check" } else { "rust-analyzer" },
+                "compiler_check": if !use_check { "not_run" } else if check_failed { "failed" } else { "passed" },
                 "files_checked": if use_check && target_files.is_empty() { Value::Null } else { json!(target_files.len()) },
                 "errors": errors,
                 "warnings": warnings,
@@ -1470,11 +1588,22 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 .unwrap_or_default();
             println!("{loc}{}{code}: {}", d.severity, d.message);
         }
-        if diags.is_empty() {
-            println!("0 errors, 0 warnings ({elapsed_ms} ms)");
-        } else {
+        if use_check && check_failed && errors == 0 {
+            println!("Workspace compiler check failed ({elapsed_ms} ms).");
+        } else if !use_check && target_files.is_empty() {
+            println!("No Rust files selected for analysis ({elapsed_ms} ms).");
+        } else if !use_check && diags.is_empty() {
+            let selected = match target_files.as_slice() {
+                [path] => display_path(path, &canon_cwd),
+                paths => format!("{} selected files", paths.len()),
+            };
             println!(
-                "{errors} {}, {warnings} {} ({elapsed_ms} ms)",
+                "rust-analyzer reported no diagnostics for {selected} ({elapsed_ms} ms). For a compiler check, run `jato diag --check`."
+            );
+        } else {
+            let source = if use_check { "rustc" } else { "rust-analyzer" };
+            println!(
+                "{source}: {errors} {}, {warnings} {} ({elapsed_ms} ms)",
                 if errors == 1 { "error" } else { "errors" },
                 if warnings == 1 { "warning" } else { "warnings" }
             );
@@ -2046,6 +2175,10 @@ mod tests {
         // followed by a normal modified entry ` M src/kept.rs`.
         let raw = b"RD src/gone.rs\0src/old.rs\0 M src/kept.rs\0";
         let got = parse_git_porcelain_z(raw, &ws, &ws);
-        assert_eq!(got, vec![kept]);
+        assert_eq!(got.present, BTreeSet::from([kept]));
+        assert_eq!(
+            got.removed,
+            BTreeSet::from([ws.join("src/gone.rs"), ws.join("src/old.rs")])
+        );
     }
 }

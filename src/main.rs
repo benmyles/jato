@@ -122,7 +122,7 @@ Usage
   jato dev [ACTION] [ARGS...]       Use the fast development profile (default build)
   jato watch [OPTIONS]             Check on save, with changed packages first
   jato rust-analyzer [CMD]         Share cache-backed rust-analyzer across sessions & worktrees (Linux)
-  jato diag [OPTIONS] [FILE...]    Instant typecheck diagnostics via warm rust-analyzer (Linux)
+  jato diag [OPTIONS] [FILE...]    Query rust-analyzer for diagnostics (--check runs rustc, Linux)
   jato def <FILE:LINE:COL>         Go to definition / type / impl via warm rust-analyzer (Linux)
   jato refs <FILE:LINE:COL>        Find references via warm rust-analyzer (Linux)
   jato hover <FILE:LINE:COL>       Show type signature and docs via warm rust-analyzer (Linux)

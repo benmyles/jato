@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-02 — diagnostic freshness and coverage
+
+- At ShiftUp commit `ceb313236`, Jato 0.20.9 reported zero errors for `staff_runs.rs` after a 167-second cold load and again in 41 ms warm. Rustc reported E0599 at line 107. Enabling rust-analyzer’s experimental diagnostics reproduced E0599 on that line and E0425 for removed names in a small crate.
+- Independently held a clean pull across an atomic disk edit and sent a query to an already-warm backend during a reload. Both returned zero on 0.20.9. CLI pulls now wait for ready analysis, reject incomplete responses, synchronize edited source text and check for rewrites before printing. Compiler-check deadlines cancel the check’s process group.
+
 ## 2026-12-02 — Ruff development benchmarks
 
 - Compared Jato 0.20.9, Kache 2.4.0 and sccache 0.20.1 on Ruff 0.17.6. Three synchronized trials built the 314-compilation CLI and checked its edited output, then six matched trials checked the parser in linked Git worktrees and ran all 811 parser tests. The fresh-worktree parser check took a median 78.5 ms, 3.60 s and 5.93 s respectively. sccache had the fastest cold CLI build.

@@ -38,6 +38,10 @@ pub(super) fn disk_text(uri: &str) -> Option<String> {
     read_disk(uri, None).map(|(text, _)| text)
 }
 
+pub(super) fn disk_snapshot(uri: &str) -> Option<(String, Stamp)> {
+    read_disk(uri, None)
+}
+
 pub(super) fn matching_stamp(uri: &str, text: &str) -> Option<Stamp> {
     let (disk, stamp) = read_disk(uri, Some(text.len()))?;
     (disk == text).then_some(stamp)
@@ -45,7 +49,12 @@ pub(super) fn matching_stamp(uri: &str, text: &str) -> Option<Stamp> {
 
 /// Include only the lines needed to display this response. A dirty query
 /// origin is identified even when a search returns no locations.
-pub(super) fn annotate(reply: &mut Value, origin: Option<&str>, buffers: &Buffers) {
+pub(super) fn annotate(
+    reply: &mut Value,
+    origin: Option<&str>,
+    buffers: &Buffers,
+    include_siblings: bool,
+) {
     if buffers.is_empty() {
         return;
     }
@@ -53,7 +62,7 @@ pub(super) fn annotate(reply: &mut Value, origin: Option<&str>, buffers: &Buffer
     if let Some((uri, _)) = origin.and_then(|u| buffers.get_key_value(u)) {
         wanted.entry(uri).or_default();
     }
-    if origin.is_none() {
+    if origin.is_none() || include_siblings {
         for uri in buffers.keys() {
             wanted.entry(uri).or_default();
         }

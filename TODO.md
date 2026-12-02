@@ -141,6 +141,10 @@
 
 - [x] Finish test preparation when a Jato install overlaps two builds sharing one target. Keep the test runner attached to its original supervisor and identify the executable and system call when a build's filesystem view cannot be verified.
 
+## 0.20.10
+
+- [x] Report unresolved Rust names and associated items in native diagnostics. Reject outdated and incomplete reports, honor the CLI deadline during reloads, identify analyzer and compiler verdicts, and release a timed-out compiler check.
+
 ## Planned enhancements and measurements
 
 - [x] Publish a three-way public-workspace comparison covering real build edits, linked worktrees, repeated tests, terminal diagnostics, editor memory, and save-to-error latency. [Ruff measurements](bench/README.md#ruff)
