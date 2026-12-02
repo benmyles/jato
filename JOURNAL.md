@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-02 — Ruff development benchmarks
+
+- Compared Jato 0.20.9, Kache 2.4.0 and sccache 0.20.1 on Ruff 0.17.6. Three synchronized trials built the 314-compilation CLI and checked its edited output, then six matched trials checked the parser in linked Git worktrees and ran all 811 parser tests. The fresh-worktree parser check took a median 78.5 ms, 3.60 s and 5.93 s respectively. sccache had the fastest cold CLI build.
+- Measured saved diagnostics, navigation, watch feedback and two live editors against the same rust-analyzer directly. A terminal definition took 5.6 ms warm. Two editors in different Ruff worktrees held 0.96 GiB proportional resident memory through Jato and 2.43 GiB with standalone analyzers. A separate fixture check confirmed that changing only a Python input invalidates a stored pass. [Samples and reproduction](bench/README.md#ruff)
+
 ## 2026-12-02 — test verification during a Jato installation
 
 - ShiftUp’s test began at 22:57 UTC and stopped at 23:05. The 0.20.7 installation landed at 22:59:49. Lint and test passed when sharing one target. Replacing the Jato executable during a compiler feature probe reproduced the exact verification error on 0.20.8, including with no lint running. The original log did not name the caller.

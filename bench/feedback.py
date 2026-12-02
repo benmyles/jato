@@ -14,13 +14,18 @@ from threading import Thread
 import time
 
 
-def idle_tree_pss(pid):
-    """Account for shared code pages only once across the idle view and watcher."""
-    pending = [pid]
+def idle_tree_pss(*pids):
+    """Sum proportional resident memory, including each descendant only once."""
+    pending = list(pids)
+    seen = set()
     total = 0
     try:
         while pending:
-            proc = Path("/proc") / str(pending.pop())
+            pid = pending.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            proc = Path("/proc") / str(pid)
             rollup = (proc / "smaps_rollup").read_text().splitlines()
             total += int(next(line.split()[1] for line in rollup if line.startswith("Pss:")))
             for children in (proc / "task").glob("*/children"):

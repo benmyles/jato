@@ -26,11 +26,15 @@ for the first contender. Times are wall-clock seconds; cpu is user plus
 system time of everything the step started, including a daemon's share.
 """
 import argparse
+import hashlib
 import json
+import multiprocessing
+from multiprocessing.connection import wait
 import os
 from pathlib import Path
 import platform
 import resource
+import re
 import shlex
 import shutil
 import statistics
@@ -109,9 +113,10 @@ def extents(root):
     return dict(total=total, exclusive=exclusive, shared=shared)
 
 
-def main():
+def arguments():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--project", type=Path, required=True, help="a Cargo project with a Cargo.lock; it is copied, never changed")
+    parser.add_argument("--git-worktrees", action="store_true", help="benchmark committed HEAD in private Git clones and linked worktrees")
     parser.add_argument("--package", action="append", default=[], help="build this workspace package (repeatable)")
     parser.add_argument("--command", choices=["build", "check"], default="build", help="the Cargo command each contender runs")
     parser.add_argument("--c-compilers", choices=["alone", "own"], default="alone",
@@ -120,10 +125,16 @@ def main():
                              "Jato through the names it puts on PATH")
     parser.add_argument("--cargo-args", nargs=argparse.REMAINDER, default=[], help="further arguments for the Cargo command, last on the line")
     parser.add_argument("--edit", required=True, help="a source file, relative to the project, to append a line to")
+    parser.add_argument("--edit-output", metavar="TEXT", help="edit a unique string in the source and verify the corresponding change in the program's stdout")
     parser.add_argument("--verify", type=shlex.split, metavar="COMMAND",
                         help="a program under the profile directory to run after each step, with its arguments, as one word")
     parser.add_argument("--profile-dir", default="debug")
     parser.add_argument("--tools", nargs="+", choices=TOOLS, default=["cargo", "jato", "kache"])
+    parser.add_argument("--parallel", action="store_true", help="start each timed step together in independent processes on a shared host")
+    parser.add_argument("--sccache-worktrees", action="store_true", help="enable sccache's cross-checkout paths and caching of incremental crates (0.20.1+)")
+    tests = parser.add_mutually_exclusive_group()
+    tests.add_argument("--test-lib", metavar="PACKAGE", help="also time this package's library tests once and three more times in the same target")
+    tests.add_argument("--test-package", metavar="PACKAGE", help="time the whole package's tests, including integration tests and doctests")
     parser.add_argument("--jato", default="jato")
     parser.add_argument("--kache", default="kache")
     parser.add_argument("--sccache", default="sccache")
@@ -136,6 +147,16 @@ def main():
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--scratch", default=os.environ.get("TMPDIR") or "/var/tmp", help="a directory on disk, not in memory")
     options = parser.parse_args()
+    if options.edit_output and not options.verify:
+        parser.error("--edit-output needs --verify")
+    if options.parallel and options.no_rebuilds:
+        parser.error("--parallel needs the same build steps for every contender")
+    if options.runs < 1 or options.edits < 1 or len(set(options.tools)) != len(options.tools):
+        parser.error("runs and edits must be positive, and each tool must appear once")
+    return options
+
+
+def measure(options, rendezvous=None):
 
     def program(name):
         return Path(shutil.which(name) or name).resolve(strict=True)
@@ -145,7 +166,8 @@ def main():
                 "sccache": program(options.sccache) if "sccache" in options.tools else None}
     source = options.project.resolve(strict=True)
     if not (source / "Cargo.lock").is_file():
-        parser.error("the project needs a Cargo.lock")
+        raise ValueError("the project needs a Cargo.lock")
+    revision = subprocess.run(["git", "-C", source, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     # The toolchain the project selects, found once so that no contender pays for rustup.
     rustc = Path(subprocess.check_output(["rustc", "--print", "sysroot"], cwd=source, text=True).strip()) / "bin/rustc"
     cargo = rustc.with_name("cargo")
@@ -157,7 +179,9 @@ def main():
     build = [options.command, "--locked", *[a for p in options.package for a in ("-p", p)], *options.cargo_args]
     if options.jobs:
         build += ["-j", str(options.jobs)]
-    samples = {tool: {step: [] for step in STEPS} for tool in options.tools}
+    test_package = options.test_package or options.test_lib
+    steps = STEPS + (["test_first", "test_repeat"] if test_package else [])
+    samples = {tool: {step: [] for step in steps} for tool in options.tools}
     details = {tool: [] for tool in options.tools}
     expected = None
 
@@ -180,7 +204,18 @@ def main():
         if options.offline:
             base["CARGO_NET_OFFLINE"] = "true"
 
-        def copy_project(to):
+        def copy_project(to, donor=None):
+            if options.git_worktrees:
+                if donor:
+                    subprocess.run(["git", "-C", donor, "worktree", "add", "--quiet", "--detach", to, "HEAD"], check=True)
+                else:
+                    # A source worktree's .git file points outside it. Give the
+                    # contender its own repository before adding any worktrees.
+                    subprocess.run(["git", "-c", "advice.detachedHead=false", "clone", "--quiet",
+                                    "--no-local", source.as_uri(), to], check=True)
+                    if subprocess.check_output(["git", "-C", to, "rev-parse", "HEAD"], text=True).strip() != revision:
+                        raise ValueError("the private clone does not match the selected revision")
+                return
             subprocess.run(["cp", "-a", "--reflink=auto", source, to], check=True)
             shutil.rmtree(to / "target", ignore_errors=True)
 
@@ -200,6 +235,11 @@ def main():
                            SCCACHE_SERVER_UDS=str(private / "s.sock"), SCCACHE_CONF=str(empty))
                 kind = tool.split("-")[0]
                 exe = programs.get(kind)
+                if kind == "sccache" and options.sccache_worktrees:
+                    roots = [project, copy, private / "third/project", private / "fourth/project"]
+                    env.update(SCCACHE_ALLOW_INCREMENTAL="cache",
+                               SCCACHE_BASEDIRS=os.pathsep.join(map(str, roots)),
+                               SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS="CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH")
                 if options.c_compilers == "own":
                     for name in ["CC", "CXX", "HOST_CC", "HOST_CXX"]:
                         compiler = "c++" if name.endswith("CXX") else "cc"
@@ -217,6 +257,7 @@ def main():
                     shim = private / "cargo"
                     shim.symlink_to(exe)
                     env["KACHE_REAL_CARGO"] = str(cargo)
+                    env["RUSTC_WRAPPER"] = str(exe)
                     command = [str(shim), *build]
                 elif exe:
                     env["RUSTC_WRAPPER"] = str(exe)
@@ -224,14 +265,24 @@ def main():
                           "kache": (["daemon", "start"], ["daemon", "stop"])}.get(kind)
                 detail = {}
 
-                def step(name, where, target):
+                def step(name, where, target, edit=None):
                     """Time one build of the project at `where` into `target`, then run what it built."""
                     cfg = dict(env, CARGO_TARGET_DIR=str(target))
+                    testing = name.startswith("test_")
+                    invocation = command
+                    if testing:
+                        invocation = [command[0], "test", "--locked", "-p", test_package]
+                        if options.test_lib:
+                            invocation.append("--lib")
+                        if options.jobs:
+                            invocation += ["-j", str(options.jobs)]
+                    if rendezvous is not None:
+                        rendezvous.wait()
                     before = resource.getrusage(resource.RUSAGE_CHILDREN)
                     served = daemon_cpu(private)
                     load = os.getloadavg()[0]
                     start = time.perf_counter()
-                    done = subprocess.run(command, cwd=where, env=cfg, capture_output=True)
+                    done = subprocess.run(invocation, cwd=where, env=cfg, capture_output=True)
                     elapsed = time.perf_counter() - start
                     after = resource.getrusage(resource.RUSAGE_CHILDREN)
                     if done.returncode:
@@ -240,16 +291,39 @@ def main():
                     cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime) + daemon_cpu(private) - served
                     sample = dict(seconds=round(elapsed, 3), cpu=round(cpu, 2), load=round(load, 1),
                                   compiled=done.stderr.count(b"Compiling "))
-                    if options.verify:
+                    if testing:
+                        totals = re.findall(rb"test result: ok\. (\d+) passed; 0 failed", done.stdout)
+                        if not sum(map(int, totals)):
+                            raise ValueError(f"{tool} at {name}: missing passing tests")
+                        sample["tests_passed"] = sum(map(int, totals))
+                    elif options.verify:
                         nonlocal expected
                         ran = subprocess.run([target / options.profile_dir / options.verify[0], *options.verify[1:]],
                                              cwd=where, env=cfg, capture_output=True)
+                        if options.edit_output:
+                            ran.check_returncode()
                         printed = (ran.returncode, ran.stdout)
                         if expected is None:
                             expected = printed
-                        if printed != expected:
+                        wanted_code, wanted = expected
+                        if options.edit_output:
+                            token = options.edit_output.encode()
+                            if wanted.count(token) != 1:
+                                raise ValueError("--edit-output must occur once in verification stdout")
+                            if edit:
+                                wanted = wanted.replace(token, token + edit.encode())
+                        if printed != (wanted_code, wanted):
                             raise SystemExit(f"{tool} at {name}: the built program printed something else")
                     return sample
+
+                def change(path, original, label):
+                    if options.edit_output:
+                        token = options.edit_output.encode()
+                        if original.count(token) != 1:
+                            raise ValueError("--edit-output must occur once in the source file")
+                        path.write_bytes(original.replace(token, token + label.encode()))
+                    else:
+                        path.write_bytes(original + f"\npub fn {label}() -> u64 {{ {trial} }}\n".encode())
 
                 if server:
                     subprocess.run([exe, *server[0]], env=env, cwd=project, check=True, capture_output=True)
@@ -268,39 +342,47 @@ def main():
                         record("restore", step("restore", project, one))
                         record("new_target", step("new_target", project, two))
                         copy.parent.mkdir()
-                        copy_project(copy)
+                        copy_project(copy, project)
                         record("copy", step("copy", copy, copy / "target"))
                         changed = copy / options.edit
-                        changed.write_bytes(changed.read_bytes() + f"\npub fn changed_in_the_copy_{trial}() -> u64 {{ {time.time_ns()} }}\n".encode())
-                        record("copy_edit", step("copy_edit", copy, copy / "target"))
+                        label = f"changed_in_the_copy_{trial}"
+                        change(changed, changed.read_bytes(), label)
+                        record("copy_edit", step("copy_edit", copy, copy / "target", label))
                         third = private / "third" / "project"
                         third.parent.mkdir()
-                        copy_project(third)
+                        copy_project(third, project)
                         changed = third / options.edit
-                        changed.write_bytes(changed.read_bytes() + f"\npub fn changed_before_any_build_{trial}() -> u64 {{ {time.time_ns()} }}\n".encode())
-                        record("copy_new", step("copy_new", third, third / "target"))
+                        label = f"changed_before_any_build_{trial}"
+                        change(changed, changed.read_bytes(), label)
+                        record("copy_new", step("copy_new", third, third / "target", label))
                         fourth = private / "fourth" / "project"
                         fourth.parent.mkdir()
-                        copy_project(fourth)
+                        copy_project(fourth, project)
                         # The manifest of the package the edited file is in.
                         package = next(d for d in (fourth / options.edit).parents if (d / "Cargo.toml").exists())
                         manifest = package / "Cargo.toml"
-                        manifest.write_bytes(manifest.read_bytes() + f"\n[package.metadata.changed]\nat = {time.time_ns()}\n".encode())
+                        manifest.write_bytes(manifest.read_bytes() + f"\n[package.metadata.changed]\ntrial = {trial}\n".encode())
                         record("copy_manifest", step("copy_manifest", fourth, fourth / "target"))
                     edited = project / options.edit
                     original = edited.read_bytes()
                     later = []
                     for n in range(options.edits + 1):
-                        edited.write_bytes(original + f"\npub fn changed_{trial}_{n}() -> u64 {{ {time.time_ns()} }}\n".encode())
-                        sample = step("edit", project, one)
+                        label = f"changed_{trial}_{n}"
+                        change(edited, original, label)
+                        sample = step("edit", project, one, label)
                         if n == 0:
                             record("edit_first", sample)
                         else:
                             later.append(sample)
                     middle = sorted(later, key=lambda s: s["seconds"])[len(later) // 2]
+                    detail["further_edits"] = later
                     record("edit", middle)
                     edited.write_bytes(original)
                     record("undo", step("undo", project, one))
+                    if test_package:
+                        record("test_first", step("test_first", project, one))
+                        for _ in range(3):
+                            record("test_repeat", step("test_repeat", project, one))
                     detail["daemon_rss_kib"] = daemon_rss(private)
                     detail["store_bytes_end"] = tree_bytes(store)
                     if kind == "jato":
@@ -315,14 +397,71 @@ def main():
     median = {tool: {step: {key: statistics.median(s[key] for s in rows) for key in ("seconds", "cpu")}
                      for step, rows in steps.items() if rows} for tool, steps in samples.items()}
     filesystem = subprocess.run(["findmnt", "-no", "FSTYPE", "-T", options.scratch], capture_output=True, text=True).stdout.strip()
-    print(json.dumps(dict(project=source.name, command=options.command, c_compilers=options.c_compilers,
+    return dict(project=source.name, revision=revision or None, command=options.command, c_compilers=options.c_compilers,
                           packages=options.package, cargo_args=options.cargo_args, edit=options.edit,
                           versions=versions, runs=options.runs, jobs=options.jobs, processors=os.cpu_count(),
                           kernel=platform.release(), filesystem=filesystem, median=median, samples=samples,
-                          details=details), indent=2))
+                          edit_output=options.edit_output, verify=options.verify, test_lib=options.test_lib,
+                          test_package=options.test_package, git_worktrees=options.git_worktrees,
+                          verified_stdout_sha256=hashlib.sha256(expected[1]).hexdigest() if expected is not None else None,
+                          verified_exit_code=expected[0] if expected is not None else None,
+                          sccache_worktrees=options.sccache_worktrees, parallel=options.parallel, details=details)
+
+
+def lane(options, tool, barrier, result):
+    try:
+        options.tools = [tool]
+        result.write_text(json.dumps(measure(options, barrier)))
+    except BaseException:
+        barrier.abort()
+        raise
+
+
+def main():
+    options = arguments()
+    if options.parallel:
+        ctx = multiprocessing.get_context("fork")
+        barrier = ctx.Barrier(len(options.tools))
+        with tempfile.TemporaryDirectory(dir=options.scratch) as tmp:
+            paths = [Path(tmp) / tool for tool in options.tools]
+            children = [ctx.Process(target=lane, args=(options, tool, barrier, path))
+                        for tool, path in zip(options.tools, paths)]
+            for child in children:
+                child.start()
+            try:
+                live = {child.sentinel: child for child in children}
+                while live:
+                    for sentinel in wait(live):
+                        child = live.pop(sentinel)
+                        child.join()
+                        if child.exitcode:
+                            barrier.abort()
+            finally:
+                barrier.abort()
+                for child in children:
+                    if child.is_alive():
+                        child.terminate()
+                    child.join()
+            if any(child.exitcode for child in children):
+                raise SystemExit("a benchmark contender failed; see its stderr")
+            results = [json.loads(path.read_text()) for path in paths]
+        if len({(r["verified_exit_code"], r["verified_stdout_sha256"]) for r in results}) != 1:
+            raise ValueError("the contenders' executables produce different output")
+        result = dict(results[0])
+        for key in ("median", "samples", "details", "versions"):
+            result[key] = {k: v for r in results for k, v in r[key].items()}
+    else:
+        result = measure(options)
+    if options.test_lib or options.test_package:
+        counts = {s["tests_passed"] for steps in result["samples"].values()
+                  for key in ("test_first", "test_repeat") for s in steps[key]}
+        if len(counts) != 1:
+            raise ValueError("the contenders ran different numbers of tests")
+    print(json.dumps(result, indent=2))
+    median = result["median"]
     width = max(len(t) for t in options.tools) + 2
     print("".ljust(12) + "".join(t.rjust(width) for t in options.tools), file=sys.stderr)
-    for name in STEPS:
+    for name in result["samples"][options.tools[0]]:
         cells = [f"{median[t][name]['seconds']:.2f}" if name in median[t] else "-" for t in options.tools]
         print(name.ljust(12) + "".join(c.rjust(width) for c in cells), file=sys.stderr)
 

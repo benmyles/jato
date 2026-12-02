@@ -1,0 +1,1830 @@
+{
+  "revision": "a7ba68b4919e56b6af949a42b2da38fe4eec67a9",
+  "kernel": "7.3.4-200.fc44.x86_64",
+  "cpu_count": 64,
+  "file": "crates/ruff_source_file/src/lib.rs",
+  "cycles": 5,
+  "analyzer_threads": 4,
+  "cargo_jobs": 8,
+  "versions": {
+    "jato": "jato 0.20.9",
+    "rust-analyzer": "rust-analyzer 1.100.0 (0ef1bc3 2026-11-09)",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+  },
+  "samples": {
+    "editor": [
+      [
+        {
+          "task": "cold_error",
+          "ms": 9170.14,
+          "attempts": 34,
+          "load": 58.89
+        },
+        {
+          "task": "repeat_error",
+          "ms": 1084.59,
+          "attempts": 1,
+          "load": 63.37
+        },
+        {
+          "task": "repair",
+          "ms": 162.14,
+          "attempts": 1,
+          "load": 63.37
+        },
+        {
+          "task": "def",
+          "ms": 3.44,
+          "attempts": 1,
+          "load": 63.37
+        },
+        {
+          "task": "refs",
+          "ms": 25683.61,
+          "attempts": 1,
+          "load": 63.37
+        },
+        {
+          "task": "hover",
+          "ms": 38.56,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "symbols",
+          "ms": 3.75,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "edit_error",
+          "ms": 250.44,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "repeat_error",
+          "ms": 5.61,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "repair",
+          "ms": 59.33,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "def",
+          "ms": 1.43,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "refs",
+          "ms": 96.55,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "hover",
+          "ms": 2.79,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "symbols",
+          "ms": 7.51,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "edit_error",
+          "ms": 45.8,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "repeat_error",
+          "ms": 5.17,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "repair",
+          "ms": 50.59,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "def",
+          "ms": 2.29,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "refs",
+          "ms": 77.98,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "hover",
+          "ms": 7.36,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "symbols",
+          "ms": 3.04,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "edit_error",
+          "ms": 55.59,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "repeat_error",
+          "ms": 13.14,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "repair",
+          "ms": 48.26,
+          "attempts": 1,
+          "load": 78.58
+        },
+        {
+          "task": "def",
+          "ms": 1.32,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "refs",
+          "ms": 110.04,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "hover",
+          "ms": 1.3,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "symbols",
+          "ms": 12.57,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "edit_error",
+          "ms": 55.58,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "repeat_error",
+          "ms": 9.94,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "repair",
+          "ms": 70.81,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "def",
+          "ms": 0.81,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "refs",
+          "ms": 94.99,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "hover",
+          "ms": 1.89,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "symbols",
+          "ms": 18.1,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "edit_error",
+          "ms": 51.6,
+          "attempts": 1,
+          "load": 77.89
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 7977.93,
+          "attempts": 23,
+          "load": 81.49
+        },
+        {
+          "task": "repeat_error",
+          "ms": 869.8,
+          "attempts": 1,
+          "load": 70.88
+        },
+        {
+          "task": "repair",
+          "ms": 144.72,
+          "attempts": 1,
+          "load": 70.88
+        },
+        {
+          "task": "def",
+          "ms": 0.78,
+          "attempts": 1,
+          "load": 70.88
+        },
+        {
+          "task": "refs",
+          "ms": 18029.17,
+          "attempts": 1,
+          "load": 70.88
+        },
+        {
+          "task": "hover",
+          "ms": 21.85,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "symbols",
+          "ms": 9.19,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "edit_error",
+          "ms": 633.84,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "repeat_error",
+          "ms": 9.39,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "repair",
+          "ms": 110.42,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "def",
+          "ms": 1.17,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "refs",
+          "ms": 121.26,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "hover",
+          "ms": 2.81,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "symbols",
+          "ms": 8.87,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "edit_error",
+          "ms": 88.04,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "repeat_error",
+          "ms": 23.02,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "repair",
+          "ms": 87.4,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "def",
+          "ms": 0.9,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "refs",
+          "ms": 102.63,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "hover",
+          "ms": 1.28,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "symbols",
+          "ms": 21.45,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "edit_error",
+          "ms": 52.8,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "repeat_error",
+          "ms": 8.22,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "repair",
+          "ms": 146.06,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "def",
+          "ms": 0.89,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "refs",
+          "ms": 73.14,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "hover",
+          "ms": 5.66,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "symbols",
+          "ms": 8.49,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "edit_error",
+          "ms": 79.77,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "repeat_error",
+          "ms": 15.75,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "repair",
+          "ms": 69.62,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "def",
+          "ms": 1.75,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "refs",
+          "ms": 120.99,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "hover",
+          "ms": 14.01,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "symbols",
+          "ms": 3.44,
+          "attempts": 1,
+          "load": 63.3
+        },
+        {
+          "task": "edit_error",
+          "ms": 65.12,
+          "attempts": 1,
+          "load": 63.3
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 6706.51,
+          "attempts": 18,
+          "load": 58.73
+        },
+        {
+          "task": "repeat_error",
+          "ms": 924.74,
+          "attempts": 1,
+          "load": 54.84
+        },
+        {
+          "task": "repair",
+          "ms": 164.72,
+          "attempts": 1,
+          "load": 54.84
+        },
+        {
+          "task": "def",
+          "ms": 1.03,
+          "attempts": 1,
+          "load": 54.84
+        },
+        {
+          "task": "refs",
+          "ms": 20700.13,
+          "attempts": 1,
+          "load": 54.84
+        },
+        {
+          "task": "hover",
+          "ms": 36.84,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "symbols",
+          "ms": 3.26,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "edit_error",
+          "ms": 213.42,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "repeat_error",
+          "ms": 8.27,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "repair",
+          "ms": 39.73,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "def",
+          "ms": 0.75,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "refs",
+          "ms": 138.06,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "hover",
+          "ms": 1.0,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "symbols",
+          "ms": 2.44,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "edit_error",
+          "ms": 53.38,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "repeat_error",
+          "ms": 3.98,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "repair",
+          "ms": 42.69,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "def",
+          "ms": 0.95,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "refs",
+          "ms": 53.2,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "hover",
+          "ms": 0.89,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "symbols",
+          "ms": 2.1,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "edit_error",
+          "ms": 35.92,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "repeat_error",
+          "ms": 3.87,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "repair",
+          "ms": 30.94,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "def",
+          "ms": 0.72,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "refs",
+          "ms": 56.78,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "hover",
+          "ms": 0.61,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "symbols",
+          "ms": 1.64,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "edit_error",
+          "ms": 40.14,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "repeat_error",
+          "ms": 2.48,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "repair",
+          "ms": 29.69,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "def",
+          "ms": 0.52,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "refs",
+          "ms": 58.29,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "hover",
+          "ms": 1.25,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "symbols",
+          "ms": 1.96,
+          "attempts": 1,
+          "load": 53.51
+        },
+        {
+          "task": "edit_error",
+          "ms": 36.46,
+          "attempts": 1,
+          "load": 53.51
+        }
+      ]
+    ],
+    "cargo": [
+      [
+        {
+          "task": "cold_error",
+          "ms": 726.01,
+          "attempts": 1,
+          "load": 77.89
+        },
+        {
+          "task": "repeat_error",
+          "ms": 328.22,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "repair",
+          "ms": 1046.54,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "edit_error",
+          "ms": 255.71,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "repeat_error",
+          "ms": 273.61,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "repair",
+          "ms": 282.88,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "edit_error",
+          "ms": 287.46,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "repeat_error",
+          "ms": 248.94,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "repair",
+          "ms": 244.84,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "edit_error",
+          "ms": 270.7,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "repeat_error",
+          "ms": 268.95,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "repair",
+          "ms": 255.96,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "edit_error",
+          "ms": 253.2,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "repeat_error",
+          "ms": 288.45,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "repair",
+          "ms": 239.9,
+          "attempts": 1,
+          "load": 76.86
+        },
+        {
+          "task": "edit_error",
+          "ms": 335.25,
+          "attempts": 1,
+          "load": 76.86
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 556.66,
+          "attempts": 1,
+          "load": 58.76
+        },
+        {
+          "task": "repeat_error",
+          "ms": 280.91,
+          "attempts": 1,
+          "load": 58.76
+        },
+        {
+          "task": "repair",
+          "ms": 266.16,
+          "attempts": 1,
+          "load": 58.76
+        },
+        {
+          "task": "edit_error",
+          "ms": 220.91,
+          "attempts": 1,
+          "load": 58.76
+        },
+        {
+          "task": "repeat_error",
+          "ms": 205.21,
+          "attempts": 1,
+          "load": 58.76
+        },
+        {
+          "task": "repair",
+          "ms": 183.12,
+          "attempts": 1,
+          "load": 58.76
+        },
+        {
+          "task": "edit_error",
+          "ms": 223.67,
+          "attempts": 1,
+          "load": 58.76
+        },
+        {
+          "task": "repeat_error",
+          "ms": 223.36,
+          "attempts": 1,
+          "load": 56.46
+        },
+        {
+          "task": "repair",
+          "ms": 209.18,
+          "attempts": 1,
+          "load": 56.46
+        },
+        {
+          "task": "edit_error",
+          "ms": 247.66,
+          "attempts": 1,
+          "load": 56.46
+        },
+        {
+          "task": "repeat_error",
+          "ms": 240.26,
+          "attempts": 1,
+          "load": 56.46
+        },
+        {
+          "task": "repair",
+          "ms": 255.79,
+          "attempts": 1,
+          "load": 56.46
+        },
+        {
+          "task": "edit_error",
+          "ms": 278.21,
+          "attempts": 1,
+          "load": 56.46
+        },
+        {
+          "task": "repeat_error",
+          "ms": 262.78,
+          "attempts": 1,
+          "load": 56.46
+        },
+        {
+          "task": "repair",
+          "ms": 260.57,
+          "attempts": 1,
+          "load": 56.46
+        },
+        {
+          "task": "edit_error",
+          "ms": 284.01,
+          "attempts": 1,
+          "load": 56.46
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 462.22,
+          "attempts": 1,
+          "load": 53.07
+        },
+        {
+          "task": "repeat_error",
+          "ms": 258.97,
+          "attempts": 1,
+          "load": 53.07
+        },
+        {
+          "task": "repair",
+          "ms": 261.0,
+          "attempts": 1,
+          "load": 53.07
+        },
+        {
+          "task": "edit_error",
+          "ms": 252.11,
+          "attempts": 1,
+          "load": 53.07
+        },
+        {
+          "task": "repeat_error",
+          "ms": 228.27,
+          "attempts": 1,
+          "load": 53.07
+        },
+        {
+          "task": "repair",
+          "ms": 218.7,
+          "attempts": 1,
+          "load": 53.07
+        },
+        {
+          "task": "edit_error",
+          "ms": 213.91,
+          "attempts": 1,
+          "load": 53.07
+        },
+        {
+          "task": "repeat_error",
+          "ms": 253.69,
+          "attempts": 1,
+          "load": 52.18
+        },
+        {
+          "task": "repair",
+          "ms": 220.52,
+          "attempts": 1,
+          "load": 52.18
+        },
+        {
+          "task": "edit_error",
+          "ms": 254.32,
+          "attempts": 1,
+          "load": 52.18
+        },
+        {
+          "task": "repeat_error",
+          "ms": 240.85,
+          "attempts": 1,
+          "load": 52.18
+        },
+        {
+          "task": "repair",
+          "ms": 224.63,
+          "attempts": 1,
+          "load": 52.18
+        },
+        {
+          "task": "edit_error",
+          "ms": 342.03,
+          "attempts": 1,
+          "load": 52.18
+        },
+        {
+          "task": "repeat_error",
+          "ms": 244.56,
+          "attempts": 1,
+          "load": 52.18
+        },
+        {
+          "task": "repair",
+          "ms": 272.41,
+          "attempts": 1,
+          "load": 52.18
+        },
+        {
+          "task": "edit_error",
+          "ms": 224.64,
+          "attempts": 1,
+          "load": 52.18
+        }
+      ]
+    ],
+    "watch": [
+      [
+        {
+          "task": "cold_error",
+          "ms": 1071.94,
+          "attempts": 1,
+          "load": 80.08
+        },
+        {
+          "task": "repair",
+          "ms": 426.45,
+          "attempts": 1,
+          "load": 80.08
+        },
+        {
+          "task": "edit_error",
+          "ms": 348.28,
+          "attempts": 1,
+          "load": 80.08
+        },
+        {
+          "task": "repair",
+          "ms": 21.17,
+          "attempts": 1,
+          "load": 80.08
+        },
+        {
+          "task": "edit_error",
+          "ms": 340.5,
+          "attempts": 1,
+          "load": 80.08
+        },
+        {
+          "task": "repair",
+          "ms": 22.25,
+          "attempts": 1,
+          "load": 80.08
+        },
+        {
+          "task": "edit_error",
+          "ms": 343.09,
+          "attempts": 1,
+          "load": 80.08
+        },
+        {
+          "task": "repair",
+          "ms": 23.46,
+          "attempts": 1,
+          "load": 80.47
+        },
+        {
+          "task": "edit_error",
+          "ms": 356.65,
+          "attempts": 1,
+          "load": 80.47
+        },
+        {
+          "task": "repair",
+          "ms": 17.2,
+          "attempts": 1,
+          "load": 80.47
+        },
+        {
+          "task": "edit_error",
+          "ms": 377.29,
+          "attempts": 1,
+          "load": 80.47
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 1074.45,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "repair",
+          "ms": 425.99,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "edit_error",
+          "ms": 514.02,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "repair",
+          "ms": 25.8,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "edit_error",
+          "ms": 331.01,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "repair",
+          "ms": 21.3,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "edit_error",
+          "ms": 363.87,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "repair",
+          "ms": 26.19,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "edit_error",
+          "ms": 467.32,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "repair",
+          "ms": 35.91,
+          "attempts": 1,
+          "load": 57.94
+        },
+        {
+          "task": "edit_error",
+          "ms": 377.36,
+          "attempts": 1,
+          "load": 57.94
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 897.2,
+          "attempts": 1,
+          "load": 62.24
+        },
+        {
+          "task": "repair",
+          "ms": 468.01,
+          "attempts": 1,
+          "load": 62.24
+        },
+        {
+          "task": "edit_error",
+          "ms": 287.35,
+          "attempts": 1,
+          "load": 62.3
+        },
+        {
+          "task": "repair",
+          "ms": 18.62,
+          "attempts": 1,
+          "load": 62.3
+        },
+        {
+          "task": "edit_error",
+          "ms": 277.38,
+          "attempts": 1,
+          "load": 62.3
+        },
+        {
+          "task": "repair",
+          "ms": 15.78,
+          "attempts": 1,
+          "load": 62.3
+        },
+        {
+          "task": "edit_error",
+          "ms": 287.66,
+          "attempts": 1,
+          "load": 62.3
+        },
+        {
+          "task": "repair",
+          "ms": 17.17,
+          "attempts": 1,
+          "load": 62.3
+        },
+        {
+          "task": "edit_error",
+          "ms": 314.54,
+          "attempts": 1,
+          "load": 62.3
+        },
+        {
+          "task": "repair",
+          "ms": 18.02,
+          "attempts": 1,
+          "load": 62.3
+        },
+        {
+          "task": "edit_error",
+          "ms": 394.18,
+          "attempts": 1,
+          "load": 62.3
+        }
+      ]
+    ],
+    "jato": [
+      [
+        {
+          "task": "cold_error",
+          "ms": 37701.22,
+          "attempts": 1,
+          "load": 80.47
+        },
+        {
+          "task": "repeat_error",
+          "ms": 37.26,
+          "attempts": 1,
+          "load": 69.04
+        },
+        {
+          "task": "repair",
+          "ms": 114.88,
+          "attempts": 1,
+          "load": 69.04
+        },
+        {
+          "task": "def",
+          "ms": 4.4,
+          "attempts": 1,
+          "load": 69.04
+        },
+        {
+          "task": "refs",
+          "ms": 16735.73,
+          "attempts": 1,
+          "load": 69.04
+        },
+        {
+          "task": "hover",
+          "ms": 42.84,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "symbols",
+          "ms": 13.83,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "edit_error",
+          "ms": 216.7,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "repeat_error",
+          "ms": 35.91,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "repair",
+          "ms": 50.66,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "def",
+          "ms": 6.18,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "refs",
+          "ms": 115.06,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "hover",
+          "ms": 9.48,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "symbols",
+          "ms": 5.08,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "edit_error",
+          "ms": 59.9,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "repeat_error",
+          "ms": 55.8,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "repair",
+          "ms": 52.59,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "def",
+          "ms": 5.6,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "refs",
+          "ms": 81.67,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "hover",
+          "ms": 7.91,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "symbols",
+          "ms": 5.71,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "edit_error",
+          "ms": 57.71,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "repeat_error",
+          "ms": 49.19,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "repair",
+          "ms": 64.59,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "def",
+          "ms": 50.62,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "refs",
+          "ms": 65.59,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "hover",
+          "ms": 4.48,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "symbols",
+          "ms": 4.82,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "edit_error",
+          "ms": 50.21,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "repeat_error",
+          "ms": 45.77,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "repair",
+          "ms": 48.2,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "def",
+          "ms": 3.98,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "refs",
+          "ms": 70.84,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "hover",
+          "ms": 4.79,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "symbols",
+          "ms": 4.76,
+          "attempts": 1,
+          "load": 60.66
+        },
+        {
+          "task": "edit_error",
+          "ms": 56.19,
+          "attempts": 1,
+          "load": 60.66
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 45090.95,
+          "attempts": 1,
+          "load": 58.91
+        },
+        {
+          "task": "repeat_error",
+          "ms": 511.29,
+          "attempts": 1,
+          "load": 87.53
+        },
+        {
+          "task": "repair",
+          "ms": 147.86,
+          "attempts": 1,
+          "load": 87.53
+        },
+        {
+          "task": "def",
+          "ms": 5.23,
+          "attempts": 1,
+          "load": 87.53
+        },
+        {
+          "task": "refs",
+          "ms": 19652.38,
+          "attempts": 1,
+          "load": 87.53
+        },
+        {
+          "task": "hover",
+          "ms": 43.98,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "symbols",
+          "ms": 14.57,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "edit_error",
+          "ms": 269.37,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "repeat_error",
+          "ms": 62.48,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "repair",
+          "ms": 88.17,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "def",
+          "ms": 8.2,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "refs",
+          "ms": 139.96,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "hover",
+          "ms": 16.62,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "symbols",
+          "ms": 10.74,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "edit_error",
+          "ms": 97.26,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "repeat_error",
+          "ms": 109.28,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "repair",
+          "ms": 124.66,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "def",
+          "ms": 19.21,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "refs",
+          "ms": 204.63,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "hover",
+          "ms": 13.73,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "symbols",
+          "ms": 15.83,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "edit_error",
+          "ms": 196.21,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "repeat_error",
+          "ms": 100.96,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "repair",
+          "ms": 92.36,
+          "attempts": 1,
+          "load": 78.84
+        },
+        {
+          "task": "def",
+          "ms": 8.12,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "refs",
+          "ms": 129.8,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "hover",
+          "ms": 28.54,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "symbols",
+          "ms": 10.48,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "edit_error",
+          "ms": 94.63,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "repeat_error",
+          "ms": 109.24,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "repair",
+          "ms": 135.06,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "def",
+          "ms": 7.43,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "refs",
+          "ms": 88.7,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "hover",
+          "ms": 10.63,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "symbols",
+          "ms": 10.33,
+          "attempts": 1,
+          "load": 80.14
+        },
+        {
+          "task": "edit_error",
+          "ms": 101.83,
+          "attempts": 1,
+          "load": 80.14
+        }
+      ],
+      [
+        {
+          "task": "cold_error",
+          "ms": 33231.96,
+          "attempts": 1,
+          "load": 62.3
+        },
+        {
+          "task": "repeat_error",
+          "ms": 46.9,
+          "attempts": 1,
+          "load": 58.85
+        },
+        {
+          "task": "repair",
+          "ms": 169.01,
+          "attempts": 1,
+          "load": 58.85
+        },
+        {
+          "task": "def",
+          "ms": 4.86,
+          "attempts": 1,
+          "load": 58.85
+        },
+        {
+          "task": "refs",
+          "ms": 22424.03,
+          "attempts": 1,
+          "load": 58.85
+        },
+        {
+          "task": "hover",
+          "ms": 57.54,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "symbols",
+          "ms": 7.44,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "edit_error",
+          "ms": 215.88,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "repeat_error",
+          "ms": 47.65,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "repair",
+          "ms": 62.28,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "def",
+          "ms": 6.57,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "refs",
+          "ms": 154.48,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "hover",
+          "ms": 5.52,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "symbols",
+          "ms": 5.1,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "edit_error",
+          "ms": 56.15,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "repeat_error",
+          "ms": 36.87,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "repair",
+          "ms": 61.95,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "def",
+          "ms": 4.55,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "refs",
+          "ms": 58.74,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "hover",
+          "ms": 5.52,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "symbols",
+          "ms": 5.59,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "edit_error",
+          "ms": 58.05,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "repeat_error",
+          "ms": 53.29,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "repair",
+          "ms": 60.58,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "def",
+          "ms": 4.28,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "refs",
+          "ms": 79.62,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "hover",
+          "ms": 3.96,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "symbols",
+          "ms": 5.28,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "edit_error",
+          "ms": 57.89,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "repeat_error",
+          "ms": 41.11,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "repair",
+          "ms": 56.66,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "def",
+          "ms": 4.24,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "refs",
+          "ms": 62.67,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "hover",
+          "ms": 4.26,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "symbols",
+          "ms": 4.98,
+          "attempts": 1,
+          "load": 60.54
+        },
+        {
+          "task": "edit_error",
+          "ms": 71.83,
+          "attempts": 1,
+          "load": 60.54
+        }
+      ]
+    ]
+  }
+}

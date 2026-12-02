@@ -1,28 +1,28 @@
 # Jato
 
-Jato is a build and test cache for Rust projects that use Cargo. If you built a branch yesterday and open a second checkout of the same code today, Jato can restore the compiled files directly into the new `target/` directory.
+Jato is a Cargo build and test cache with a shared Rust language server for Linux. Use it to check the line you just edited, rerun a suite, or pick up a build in a new checkout.
 
-## Why choose Jato over kache or sccache?
+- **Get an answer from the terminal.** `jato diag` reports errors in edited Rust files. `jato def`, `jato refs`, and `jato hover` use the same running rust-analyzer as your other Jato sessions. An editor and a coding agent can work in separate Git worktrees and share one language server.
+- **Bring a build to a new checkout.** `jato build` and `jato check` can restore a whole Cargo command into an empty target directory when its inputs match. After an edit, Cargo can build on the dependencies and compiler state Jato kept.
+- **Reuse a passing test.** `jato test` checks the test executable and the files, fixtures, and subprocesses it used. It can replay the recorded pass or run the binary again. `jato why` shows which happened.
 
-With kache or sccache, you run Cargo as usual and it asks the cache for each compilation. Both support Linux, macOS, and Windows. Kache can also reuse eligible build-script runs. [Kache guide](https://github.com/kunobi-ninja/kache#why-use-kache) · [sccache guide](https://github.com/mozilla/sccache#usage)
-
-Choose Jato if you often repeat a whole build or test suite on Linux. When the inputs match, `jato build` can restore the finished build without starting Cargo. If a test reads a fixture file, `jato test` can reuse its passing result and run it again when that file changes.
-
-Here's one comparison for ripgrep 14.1.1. Times are seconds, measured on a 16-CPU Linux machine with Btrfs using Rust 1.100's default development profile. Each value is the median of three runs at load averages of 21–30. [Benchmark and raw samples](bench/README.md#ripgrep)
-
-| Build | Jato 0.12.0 | kache 2.3.0 | sccache 0.19.0 |
-| --- | ---: | ---: | ---: |
-| First build with an empty cache | 10.93 | 7.33 | 8.53 |
-| Same sources in an unused target directory | 0.34 | 0.61 | 8.09 |
-| Further edits to one source file | 0.52 | 0.53 | 0.47 |
+After a first check of **Ruff’s parser**, repeating it in a fresh Git worktree took **79 ms** with Jato, **3.60 s** with Kache, and **5.93 s** with sccache. From the terminal, Jato reported a newly saved type error in **72 ms** and found a method’s definition in **5.6 ms** once rust-analyzer was warm. [Measurements on Ruff 0.17.6](bench/README.md#ruff)
 
 ## Install
 
-### Download the Linux binary
+With Rust 1.89 or newer and a C compiler, install Jato for your user.
 
-Run `uname -m` and download the matching archive (`x86_64` or `aarch64`) and `SHA256SUMS` from the [latest GitHub release](https://github.com/benmyles/jato/releases/latest). The binaries are built on Ubuntu 22.04 for systems with glibc 2.35 or newer. Jato's build cache requires Linux kernel 5.5 or newer.
+```sh
+cargo install --locked --git https://github.com/benmyles/jato
+jato --version
+```
 
-From the directory containing the downloads, verify the archive, install Jato for your user, and check the version.
+Prebuilt Linux binaries are available for x86_64 and aarch64. They require glibc 2.35 or newer. Build caching requires Linux kernel 5.5 or newer. [Download the latest release](https://github.com/benmyles/jato/releases/latest)
+
+<details>
+<summary>Install the Linux binary and verify its checksum</summary>
+
+Download the archive for the architecture printed by `uname -m` and the release's `SHA256SUMS`. From the download directory, run the following.
 
 ```sh
 archive="jato-linux-$(uname -m).tar.gz"
@@ -35,24 +35,50 @@ grep -F "  $archive" SHA256SUMS | sha256sum --check - &&
 
 Add `$HOME/.local/bin` to your `PATH` to run `jato` by name.
 
-### Build from source
+</details>
 
-With Rust 1.89 or newer and a C compiler installed, you can also build Jato with Cargo.
-
-```sh
-cargo install --locked --git https://github.com/benmyles/jato
-```
-
-If you've already cloned Jato, run `cargo install --locked --path .` from the Jato checkout.
-
-Check the installation and see where Jato stores your builds.
+For diagnostics and code navigation, install rust-analyzer and the Rust standard library sources for your project's toolchain. With rustup, run this in the project.
 
 ```sh
-jato --version
-jato stats
+rustup component add rust-analyzer rust-src
 ```
 
-## Try it
+## Get feedback on an edit
+
+From a Rust checkout, run `jato diag` to check the Rust files you changed, or pass the path to one file. The first query starts rust-analyzer and loads the project. Later commands can use that same process, even from another terminal.
+
+For example, in Ruff 0.17.6, line 90 of `crates/ruff_source_file/src/lib.rs` calls `line_count`. These commands take you from the call to its definition and the code that uses it.
+
+```sh
+file=crates/ruff_source_file/src/lib.rs
+jato diag "$file"
+jato def "$file:90:20"
+jato refs "$file:90:20"
+jato hover "$file:90:20"
+jato symbols "$file"
+```
+
+The definition is in `line_index.rs` at line 222. Changing the call to `false` makes `jato diag "$file"` report that line 90 must return a `usize`. Use `jato check -p ruff_source_file` for rustc's checks, including borrow checking, or leave `jato watch` running to check on save. The terminal commands start the service automatically. Use `jato rust-analyzer shim install` to connect your editor too.
+
+A standalone editor with a warm rust-analyzer answered the same go-to-definition request in 0.95 ms. Starting from an empty cache, the first correct type error took 37.7 s through Jato and 8.0 s in the standalone editor. Two editors working in separate Ruff worktrees used **0.96 GiB** with Jato’s shared analyzer and **2.43 GiB** with separate analyzers. Both reported the error from their own worktree. [Diagnostic and memory measurements](bench/README.md#from-a-saved-edit-to-an-answer)
+
+## Jato, Kache, and sccache on Ruff
+
+Ruff is a Python linter and formatter written in Rust. Its CLI took 314 compilations to build from scratch. These are median wall times with Rust 1.100 on a shared 64-thread Linux server, using Ruff’s development profile, private local caches, and eight Cargo jobs per tool. [Pinned Ruff source](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
+
+| Median seconds | Jato 0.20.9 | Kache 2.4.0 | sccache 0.20.1 |
+| --- | ---: | ---: | ---: |
+| Check the parser in a worktree edited before its first build | 0.76 | 4.18 | 6.11 |
+| Check the parser after undoing an edit | 0.05 | 0.63 | 0.28 |
+| Rerun all 811 parser tests | 0.57 | 0.80 | 0.76 |
+| Build the CLI after deleting its target | 4.08 | 4.54 | 19.76 |
+| Build the CLI in another checkout | 31.25 | 30.14 | 55.71 |
+| Build after further edits to the CLI | 2.03 | 2.07 | 2.00 |
+| First CLI build, empty cache and target | 82.86 | 79.10 | 64.48 |
+
+Kache also reuses compiler outputs and seeds new target directories. sccache had the fastest cold CLI build here. Jato’s biggest gain was restoring the parser check across worktrees. For the full CLI, `jato why` showed that Ruff and its allocator embedded the previous target path, so those compilations ran again. [All scenarios, raw samples, and reproduction commands](bench/README.md#ruff)
+
+## Try a build restore
 
 From an existing Cargo project, build the same code into two fresh target directories.
 
@@ -63,9 +89,7 @@ jato build --target-dir "$build_dirs/second"
 jato why
 ```
 
-On the first build, Cargo compiles your project and Jato records what the build reads and writes. On the second, Jato checks those inputs again. If it can reuse the whole build, `jato why` reports `[cargo] restored the complete build`. For a project with a binary, you'll find it under `$build_dirs/second/debug/`.
-
-The fresh directories matter on a first run. If Cargo already considers a crate up to date, Jato has no compilation to observe. A build first recorded in a populated `target/` may only be reusable there.
+On the first build, Cargo compiles your project and Jato records what the build reads and writes. On the second, Jato checks those inputs again. If it can restore the whole build, `jato why` reports `[cargo] restored the complete build`. For a project with a binary, you'll find it under `$build_dirs/second/debug/`.
 
 ## Common commands
 
@@ -100,6 +124,8 @@ Cargo groups tests into executables. `jato test` can run several of them in para
 
 Before reusing a pass, Jato checks the executable, arguments, environment, and files the tests used. It skips recording a run that contacts an external service, leaves changes on disk, or leaves a child process running.
 
+On Ruff, changing only the Python input of a previously cached parser test made that test run and fail. Restoring the input brought back its original pass. [Four runs with the same Rust test binary](bench/README.md#a-test-pass-after-a-fixture-changes)
+
 Jato can replay a pass even for a test that reads the clock or draws a random number. To exercise those tests again, force a fresh run.
 
 ```sh
@@ -132,18 +158,15 @@ Jato normally stores its cache in `~/.cache/jato`, or in `$XDG_CACHE_HOME/jato` 
 
 Run `jato limit` to see the budget or `jato limit 64GiB` to set it to 64 GiB. If multiple machines have access to a shared directory, `jato remote file:///mnt/shared/jato-cache` lets them exchange recorded results.
 
-## Watch, editors, and coding agents
+## Editors and coding agents
 
-- **Check on save.** Run `jato watch` to check the edited package first and then the workspace. To run tests on save, use `jato watch -- test`.
-- **Share an editor service.** If you use `rust-analyzer`, run `jato rust-analyzer shim install` to let editors and worktrees share one Rust language server per repository. Run `jato rust-analyzer status` to see connected editors or `jato rust-analyzer shim uninstall` to remove the wrapper.
-- **Look up code from the terminal.** Run `jato diag src/lib.rs` for diagnostics or `jato def src/lib.rs:42:9` to find the definition at a line and column. Use `jato diag --check` for compiler diagnostics on saved files.
-- **Set up coding agents.** From a Jato checkout, run `./scripts/install-skill` to install the guide for Claude Code, Codex, and Antigravity. [Jato skill](skills/jato/SKILL.md)
+Run `jato rust-analyzer status` to see the connected editors and worktrees. Use `jato diag --check FILE` to get rustc diagnostics for a saved file, and add `--json` to semantic queries when another tool needs the result. To run your tests on save, use `jato watch -- test`.
+
+From a Jato checkout, run `./scripts/install-skill` to install the guide for Claude Code, Codex, and Antigravity. [Jato skill](skills/jato/SKILL.md)
 
 ## Benchmarks, help, and license
 
 Run `jato --help` for commands and cache settings, or `jato rust-analyzer --help` for editor integration.
-
-On a 32-CPU Linux server with ext4, Jato 0.19 built Olo's 121-package workspace in 257 seconds and restored it to a fresh target in 1.25 seconds. These were single development-profile runs at load averages of 15 and 28, respectively. [Measurements and reproduction steps](bench/README.md#the-whole-olo-workspace-on-a-build-server-0190-vs-0180)
 
 Contributors can find the test and release commands in the [development guidelines](AGENTS.md).
 

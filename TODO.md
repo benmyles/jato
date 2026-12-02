@@ -143,6 +143,8 @@
 
 ## Planned enhancements and measurements
 
+- [x] Publish a three-way public-workspace comparison covering real build edits, linked worktrees, repeated tests, terminal diagnostics, editor memory, and save-to-error latency. [Ruff measurements](bench/README.md#ruff)
+
 - [ ] What a compiler writes is still reported by the kernel one call at a time, and rustc writes hundreds of files into the directory of its saved state, which Jato does not record. A check of `olo-system` is down from about 2,600 reported calls to 160; a full build of a crate has many more. The library in watched programs could make those calls unreported for directories Jato names to it, if the filter let more than reads through from its address.
 - [ ] With programs telling of their own reads, a compilation of `olo-system` watched and unwatched in alternation at a load of 38 to 46 took the same time within what runs differ by (8 to 17 s for 7 processor-seconds). Whether compilations in a built target still need to go unwatched on a busy machine wants the same comparison for the edits of the whole workspace, side by side.
 - [ ] A crate from beside the workspace gets a different name from Cargo in every checkout, so its compilations and those of its dependents are not shared between checkouts, only whole builds are.
