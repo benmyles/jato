@@ -86,7 +86,9 @@ from pathlib import Path
 if '--crate-name' in sys.argv and sys.argv[sys.argv.index('--crate-name')+1] == 'consumer':
     dep = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('leaf='))
     root = Path(__file__).parent
-    (root / 'extern').write_text(dep)
+    marker = root / f'extern-{os.getpid()}.tmp'
+    marker.write_text(dep)
+    marker.replace(root / 'extern')
     deadline = time.monotonic()+90
     while not (root / 'release').exists() and time.monotonic()<deadline: time.sleep(.025)
 os.execvp(sys.argv[1], sys.argv[1:])

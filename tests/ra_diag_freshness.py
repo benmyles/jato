@@ -51,6 +51,11 @@ def backend(state):
             # Group-wide quiescence can be true although this file is unseen.
             status(False)
             status(True)
+        if method == "$/cancelRequest" and (state / "silent-id").exists():
+            if str(msg["params"]["id"]) == (state / "silent-id").read_text():
+                (state / "cancelled").touch()
+                # A late result must not answer a subsequent editor snapshot request.
+                send({"id": msg["params"]["id"], "result": {"kind": "full", "items": []}})
         if method == "exit":
             return
         if "id" not in msg or method is None:
@@ -60,6 +65,15 @@ def backend(state):
             result = {"capabilities": {"textDocumentSync": 1}}
         elif method == "textDocument/diagnostic":
             mode = (state / "reply").read_text()
+            if mode in ("cancel", "retry", "cancel-always"):
+                if mode == "retry":
+                    (state / "reply").write_text("problem")
+                send({"id": msg["id"], "error": {"code": -32802, "message": "server cancelled the request",
+                      "data": {"retriggerRequest": mode != "cancel"}}})
+                continue
+            if mode == "silent":
+                (state / "silent-id").write_text(str(msg["id"]))
+                continue
             items = []
             if mode in ("problem", "inference"):
                 items.append({"severity": 1, "code": "E0282" if mode == "inference" else "E0308", "message": "new analysis",
@@ -148,6 +162,30 @@ def locations(jato, root, cargo):
         plain = subprocess.run([jato, "diag", "src/unreferenced.rs"], cwd=sibling, env=env,
                                capture_output=True, text=True, timeout=50)
         assert plain.returncode == 2 and "Diagnostics incomplete" in plain.stderr and "no diagnostics" not in plain.stdout, plain
+
+        # A retriggerable pull can still answer from the analyzer. A final
+        # cancellation and a silent backend both get an independent compiler verdict.
+        reply.write_text("retry")
+        result = run("diag", "src/lib.rs", "--json")
+        v = json.loads(result.stdout)
+        assert result.returncode == 1 and v["compiler_check"] == "not_run" and not v.get("analyzer_fallback"), v
+        assert any(d["message"] == "new analysis" for d in v["diagnostics"]), v
+        for mode in ("cancel", "cancel-always", "silent"):
+            src.write_text('fn probe() { let _: u32 = "s"; not_a_fn_at_all(); }')
+            reply.write_text(mode)
+            result = run("diag", "src/lib.rs", "--json", "--timeout", "20")
+            assert result.stdout, (mode, result.returncode, result.stderr)
+            v = json.loads(result.stdout)
+            assert result.returncode == 1 and v["compiler_check"] == "failed", (result, v)
+            assert v["analyzer_fallback"]["file"] == "src/lib.rs" and "rustc" in result.stderr, (result, v)
+            assert {"E0308", "E0425"} <= {d["code"] for d in v["diagnostics"] if d["source"] == "rustc"}, v
+        wait(lambda: (root / "cancelled").exists())
+        src.write_text("pub fn repaired() {}")
+        reply.write_text("cancel")
+        result = run("diag", "src/lib.rs", "--json")
+        v = json.loads(result.stdout)
+        assert result.returncode == 0 and v["compiler_check"] == "passed" and not v["unverified_files"], v
+        reply.write_text("clean")
 
         # The Git change list is identical before and after the second write.
         src.write_text("pub fn before() {}")

@@ -249,6 +249,7 @@ def trial(mode, project, env, jato, analyzer, cycles):
     watcher = None
     events = queue.Queue()
     verifies_inference = False
+    last_diagnostic = {}
 
     def cli(name, arg):
         run = command([jato, name, str(arg), "--json", "--timeout", str(TIMEOUT)],
@@ -291,9 +292,21 @@ def trial(mode, project, env, jato, analyzer, cycles):
         if mode == "jato":
             result = cli("diag", FILE)
             verifies_inference = "unverified_inference" in result
+            last_diagnostic.update(
+                compiler_check=result["compiler_check"],
+                error_sources=sorted({d["source"] for d in result["diagnostics"] if d["severity"] == "error"}),
+                analyzer_fallback=result.get("analyzer_fallback"),
+            )
             if not broken and "unverified_files" in result:
                 if result["compiler_check"] != "passed" or result["unverified_files"]:
                     raise RuntimeError(f"repair was not compiler-verified: {result}")
+            if broken and result["compiler_check"] == "failed" and any(
+                d["severity"] == "error" and d["source"] == "rustc" and d["code"] == "E0308"
+                and d["file"] == str(FILE) and d["line"] == line for d in result["diagnostics"]
+            ):
+                # Rustc puts the expected and actual types in span labels. Its
+                # primary E0308 message at this exact edit is "mismatched types".
+                return True
             errors = [(d["line"], d["code"], d["message"]) for d in result["diagnostics"] if d["severity"] == "error"]
         else:
             report = editor.query("diagnostic")
@@ -333,8 +346,10 @@ def trial(mode, project, env, jato, analyzer, cycles):
                 raise RuntimeError(f"{mode} did not return the expected {name} for {FILE}:{line}")
             attempts += 1
             time.sleep(0.1)
-        samples.append(dict(task=name, ms=round((now() - start) * 1000, 2), attempts=attempts,
-                            load=round(load, 2)))
+        sample = dict(task=name, ms=round((now() - start) * 1000, 2), attempts=attempts, load=round(load, 2))
+        if mode == "jato" and name in ("cold_error", "edit_error", "repeat_error", "repair"):
+            sample.update(last_diagnostic)
+        samples.append(sample)
 
     try:
         load, start = os.getloadavg()[0], now()

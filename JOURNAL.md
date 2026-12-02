@@ -1,9 +1,14 @@
 # Work journal
 
+## 2026-12-02 — cancelled diagnostics in a shared analyzer
+
+- ShiftUp’s `steps.rs` diagnostic returned a server cancellation in one worktree and took 392 seconds in another. The toolchain requests a retry when changes cancel a diagnostic. Jato already retried up to twelve times, then passed the final cancellation through. The CLI now gives the analyzer five seconds across the batch, cancels only its own request when that time expires, and verifies the remaining files with rustc. It keeps the original deadline, editor buffers and per-file coverage checks.
+- Packed-storage CI read the target-lock fixture’s ready file between its creation and its first write. The wrapper now renames the complete dependency path into place before the reader can proceed.
+
 ## 2026-12-02 — Ruff measurements with Jato 0.20.13
 
 - Built Ruff 0.17.6 with Jato, Kache and sccache, using private caches and eight Cargo jobs per tool. In three fresh checkouts the CLI build took a median 1.90 s, 33.39 s and 63.19 s respectively. The harness ran the executable after each build and checked edited and restored output.
-- Extended the diagnostic benchmark to require compiler coverage for a repaired file and to check the precise source line of a moving E0282. All 15 inference probes returned the compiler error on the edited line. [Times, samples and reproduction commands](bench/README.md#ruff)
+- Extended the diagnostic benchmark to require compiler coverage for a repaired file and to check the precise source line of a moving E0282. All 15 inference probes returned the compiler error on the edited line. [CLI build samples](bench/ruff-0.20.13/cli-build.json) · [Diagnostic samples](bench/ruff-0.20.13/feedback.json)
 
 ## 2026-12-02 — empty diagnostics in a shared worktree
 

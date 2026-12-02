@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.20.14
+
+- [x] Give a cancelled or stalled CLI diagnostic pull a compiler check on the selected source view, with a bounded analyzer wait and the original command deadline.
+
 ## 0.20.13
 
 - [x] Verify empty analyzer reports against the selected worktree and report uncovered files as incomplete.

@@ -98,7 +98,10 @@ impl CompilerCheck<'_> {
         // The previous daemon already identifies dirty buffers on each
         // pull. Its saved-file clients can verify immediately on upgrade.
         let before = if sess.supports_snapshots {
-            editor_snapshots(sess)?
+            let snapshots = editor_snapshots(sess)?;
+            sess.editor_buffers
+                .extend(snapshots.keys().filter_map(|uri| uri_to_path(uri)));
+            snapshots
         } else {
             BTreeMap::new()
         };
@@ -156,6 +159,7 @@ impl CompilerCheck<'_> {
                 self.base,
                 max_sev,
                 &mut Vec::new(),
+                sess.deadline,
             )?;
             !sess.editor_buffers.is_empty()
         } else {

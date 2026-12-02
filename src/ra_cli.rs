@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -32,14 +32,16 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const DIAG_TIMEOUT_SECS: u64 = 600;
+const DIAG_ANALYZER_WAIT: Duration = Duration::from_secs(5);
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 const DIAG_HELP: &str = "\
 Usage: jato diag [OPTIONS] [FILE...]
 
 File or workspace diagnostics from the shared rust-analyzer. Jato uses rustc to
-verify empty reports and type-inference errors in the affected packages. Exit 0 means the selected
-files have no reported errors. Incomplete verification exits nonzero. Use --check
+verify empty reports and type-inference errors in the affected packages. If a
+diagnostic pull is cancelled or the analyzer takes over five seconds, Jato checks
+the remaining files with rustc. Incomplete verification exits nonzero. Use --check
 for a compiler check on every run.
 
 Options:
@@ -389,11 +391,13 @@ impl CliLspSession {
         base: &Path,
         max_sev: u8,
         out: &mut Vec<DiagItem>,
+        until: Instant,
     ) -> Result<()> {
         let report = self
-            .request(
+            .request_until(
                 "textDocument/diagnostic",
                 json!({ "textDocument": { "uri": uri } }),
+                until,
             )
             .with_context(|| format!("analyzing {}", path.display()))?;
         // We send no previousResultId. Only a full report can supply this
@@ -450,6 +454,10 @@ impl CliLspSession {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.request_until(method, params, self.deadline)
+    }
+
+    fn request_until(&mut self, method: &str, params: Value, until: Instant) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let char_col = params
@@ -467,6 +475,34 @@ impl CliLspSession {
                     self.timeout_secs
                 );
             };
+            if until < self.deadline {
+                let wait = until.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    self.notify("$/cancelRequest", json!({"id": id}))?;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Jato waited five seconds for analyzer diagnostics",
+                    )
+                    .into());
+                }
+                // Apply the short wait only at a frame boundary. Once a frame starts,
+                // finish reading it so the same socket can safely request editor text.
+                self.reader.get_ref().set_read_timeout(Some(wait))?;
+                match self.reader.fill_buf() {
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e).context("waiting for the next LSP frame"),
+                }
+            }
             let _ = self
                 .reader
                 .get_ref()
@@ -1336,6 +1372,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let mut compiler_ran = use_check;
     let mut unverified = Vec::new();
     let mut unverified_files = Vec::new();
+    let mut analyzer_fallback = None;
     let (diags, check_failed, other_files_failed) = if use_check {
         let mut selection = Vec::new();
         if packages.is_empty() {
@@ -1385,9 +1422,37 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     sess.open_file(path)?;
                 }
             }
+            let analyzer_until = if sess.supports_snapshots {
+                (Instant::now() + DIAG_ANALYZER_WAIT).min(deadline)
+            } else {
+                deadline
+            };
             for path in &target_files {
                 let uri = sess.open_file(path)?;
-                sess.pull_diagnostics(path, &uri, &canon_cwd, max_sev, &mut collected)?;
+                if analyzer_fallback.is_none()
+                    && let Err(error) = sess.pull_diagnostics(
+                        path,
+                        &uri,
+                        &canon_cwd,
+                        max_sev,
+                        &mut collected,
+                        analyzer_until,
+                    )
+                {
+                    let reason = error.root_cause();
+                    let cancelled = reason
+                        .downcast_ref::<RpcError>()
+                        .is_some_and(|rpc| matches!(rpc.code, -32801 | -32802));
+                    let timed_out = reason
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut);
+                    if !sess.supports_snapshots || !(cancelled || timed_out) {
+                        return Err(error);
+                    }
+                    let file = display_path(path, &canon_cwd);
+                    eprintln!("jato: {file}: {reason}. Checking the remaining files with rustc.");
+                    analyzer_fallback = Some(json!({"file":file,"reason":reason.to_string()}));
+                }
                 if !small_batch && !modified.present.contains(path) {
                     sess.close_file(&uri);
                 }
@@ -1426,6 +1491,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 "packages": packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
                 "unverified_inference": unverified,
                 "unverified_files": unverified_files,
+                "analyzer_fallback": analyzer_fallback,
                 "compiler_check": if !compiler_ran { "not_run" } else if check_failed { "failed" } else { "passed" },
                 "files_checked": if use_check && target_files.is_empty() { Value::Null } else { json!(target_files.len()) },
                 "errors": errors,
