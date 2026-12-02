@@ -1,0 +1,9 @@
+diff --git a/crates/hir-ty/src/next_solver/interner.rs b/crates/hir-ty/src/next_solver/interner.rs
+index 32a77b5..6264ec0 100644
+--- a/crates/hir-ty/src/next_solver/interner.rs
++++ b/crates/hir-ty/src/next_solver/interner.rs
+@@ -1214,3 +1214,3 @@ impl<'db> Interner for DbInterner<'db> {
+     fn recursion_limit(self) -> usize {
+-        50
++        128
+     }

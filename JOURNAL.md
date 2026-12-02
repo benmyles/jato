@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-02 — false inference error on a route
+
+- Standalone rust-analyzer and Jato both reported E0282 on a route that rustc accepted. A standard-library example reproduced it by asking for a generic handler with deeply nested state. Raising the November 30 analyzer's trait-solver depth from 50 to 128 cleared the unedited route and the example. The same analyzer reported a deliberately ambiguous `Vec::new()` in the real route file and cleared it on repair. Jato already selects alternate backends by executable path. [Patch and reproduction](bench/ra-inference/README.md)
+
 ## 2026-12-02 — native dependencies and cold diagnostics
 
 - Ruff's parallel allocator build left the old target directory in the debug strings of 53 of 62 archive members. Jato now supplies the C compiler's debug-path mapping on the pass-through path, with the original stdin attached. The enclosing build script still verifies its inputs. A second miss in native crates came from expecting a relative path ending in `..` to be a symlink. Jato now checks the absolute symlink and the relative directory separately.
