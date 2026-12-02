@@ -10439,8 +10439,8 @@ fn env_and_bin_work() {
     let cwd = std::env::current_dir().unwrap().display().to_string();
     assert_eq!(mdir, cwd);
     assert_eq!(std::env::var("DIRECT_BUILD_VAL").unwrap(), "baked42");
-    let bin = std::env::var("CARGO_BIN_EXE_app").unwrap();
-    let out = std::process::Command::new(&bin)
+    let bin = env!("CARGO_BIN_EXE_app");
+    let out = std::process::Command::new(bin)
         .args(["from-it"])
         .output()
         .unwrap();

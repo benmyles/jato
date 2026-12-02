@@ -140,7 +140,7 @@ jato rust-analyzer shim install
 jato rust-analyzer status
 ```
 
-Use the same warm daemon from your terminal or coding agent between full builds:
+Use direct incremental compiler diagnostics (`jato diag`) and the warm shared daemon (`jato def`/`refs`/`hover`/`symbols`) from your terminal or coding agent between full builds:
 
 ```bash
 jato diag                                # Direct incremental rustc check on git-edited Rust files
