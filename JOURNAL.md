@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-02 — empty diagnostics in a shared worktree
+
+- A complete LSP report with an empty item list can also be rust-analyzer’s fallback when it skips a file. The shared backend’s ready notification applies to the group. Jato now uses the package compiler verification for selected files that returned no findings, checks coverage of each file, and reports an incomplete result if coverage is missing. A regression holds the backend ready and returns an empty report for a broken sibling worktree, then for a repaired module and an uncompiled file. Compiler failures and incomplete checks both exit nonzero.
+
 ## 2026-12-02 — false inference error on a route
 
 - Standalone rust-analyzer and Jato both reported E0282 on a route that rustc accepted. A standard-library example reproduced it by asking for a generic handler with deeply nested state. An isolated experiment traced it to the analyzer's trait-solver depth limit. In 0.20.12, ordinary CLI diagnostics ask the stock compiler to verify inference findings. The compiler accepted the unchanged route, reported a real missing annotation added to the same file, and accepted the repair. [Reproduction](bench/ra-inference/README.md)

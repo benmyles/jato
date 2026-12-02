@@ -47,6 +47,10 @@ def backend(state):
             status(False)
             status(True)
             threading.Thread(target=controls, daemon=True).start()
+        if method == "workspace/didChangeWorkspaceFolders":
+            # Group-wide quiescence can be true although this file is unseen.
+            status(False)
+            status(True)
         if method == "exit":
             return
         if "id" not in msg or method is None:
@@ -119,6 +123,32 @@ def locations(jato, root, cargo):
 
     try:
         assert run("diag", "src/lib.rs").returncode == 0
+        # A backend can report quiescence and still return a full empty
+        # fallback for a file in a newly attached linked worktree.
+        sibling = root / "sibling"
+        subprocess.run(["git", "worktree", "add", "-q", "--detach", sibling, "HEAD"],
+                       cwd=project, check=True)
+        probe = sibling / "src/lib.rs"
+        probe.write_text('fn probe() { let _x: u32 = "s"; not_a_fn_at_all(); }')
+        def sibling_diag(*args):
+            return subprocess.run([jato, "diag", *args, "--json"], cwd=sibling, env=env,
+                                  capture_output=True, text=True, timeout=50)
+        r = sibling_diag("src/lib.rs")
+        v = json.loads(r.stdout)
+        assert r.returncode == 1 and v["compiler_check"] == "failed", (r, v)
+        assert {"E0308", "E0425"} <= {d["code"] for d in v["diagnostics"] if d["source"] == "rustc"}, v
+        probe.write_text("pub fn repaired() {}")
+        r = sibling_diag("src/lib.rs")
+        assert r.returncode == 0 and json.loads(r.stdout)["compiler_check"] == "passed", r
+        unused = sibling / "src/unreferenced.rs"
+        unused.write_text('fn unseen() { not_a_fn_at_all(); }')
+        r = sibling_diag("src/lib.rs", "src/unreferenced.rs")
+        v = json.loads(r.stdout)
+        assert r.returncode == 2 and v["unverified_files"] == ["src/unreferenced.rs"], (r, v)
+        plain = subprocess.run([jato, "diag", "src/unreferenced.rs"], cwd=sibling, env=env,
+                               capture_output=True, text=True, timeout=50)
+        assert plain.returncode == 2 and "Diagnostics incomplete" in plain.stderr and "no diagnostics" not in plain.stdout, plain
+
         # The Git change list is identical before and after the second write.
         src.write_text("pub fn before() {}")
         child = held()

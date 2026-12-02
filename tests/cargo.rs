@@ -9011,7 +9011,9 @@ pub fn run_calc(n: i32) -> i32 {
     );
     let diag_json: Value = serde_json::from_slice(&diag_clean.stdout).unwrap();
     assert_eq!(diag_json["errors"], 0, "{diag_json}");
-    assert_eq!(diag_json["mode"], "rust-analyzer");
+    assert_eq!(diag_json["mode"], "rust-analyzer+check");
+    assert_eq!(diag_json["compiler_check"], "passed");
+    assert_eq!(diag_json["unverified_files"], serde_json::json!([]));
 
     // Verify daemon status reflects cache-backed, jato-check, pre-seeded target, and CLI query count!
     let status_out = success(Command::new(jato).env("JATO_CACHE_DIR", &cache).args([

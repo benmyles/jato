@@ -176,7 +176,7 @@ try:
     def pull(code=None):
         reply = cli("diag", "src/lib.rs", "--errors-only", "--json")
         result = json.loads(reply.stdout)
-        assert result["compiler_check"] == "not_run"
+        assert result["compiler_check"] == ("not_run" if code else "passed"), result
         assert reply.returncode == (1 if code else 0), (result, reply.stderr)
         assert code is None or any(d["code"] == code for d in result["diagnostics"]), result
         return result
@@ -199,7 +199,13 @@ try:
         ed.send("textDocument/didOpen", {"textDocument": {"uri": dep.as_uri(), "languageId": "rust",
                                                          "version": 1, "text": api}})
         ed.request("textDocument/documentSymbol", {"textDocument": {"uri": dep.as_uri()}})
-        assert pull().get("editor_buffers") == ["src/scope.rs"]
+        checked = cli("diag", "src/lib.rs", "--json")
+        view = json.loads(checked.stdout)
+        assert view["editor_buffers"] == ["src/scope.rs"], view
+        if checked.returncode == 2:
+            assert view["unverified_files"] == ["src/lib.rs"], view
+        else:
+            assert checked.returncode == 0 and view["compiler_check"] == "passed", view
     finally:
         ed.close()
     pull("E0599")
@@ -207,7 +213,7 @@ try:
     pull("E0583")
     dep.write_text(api)
     pull()
-    assert "rust-analyzer reported no diagnostics" in cli("diag", "src/lib.rs").stdout
+    assert "rust-analyzer + rustc: 0 errors" in cli("diag", "src/lib.rs").stdout
     checked = cli("diag", "--check", "src/lib.rs", "--json")
     assert checked.returncode == 0 and json.loads(checked.stdout)["compiler_check"] == "passed", checked
     # The saved file passes. A compiler confirming an editor inference

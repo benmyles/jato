@@ -38,7 +38,7 @@ const DIAG_HELP: &str = "\
 Usage: jato diag [OPTIONS] [FILE...]
 
 File or workspace diagnostics from the shared rust-analyzer. Jato uses rustc to
-verify type-inference errors in the affected packages. Exit 0 means the selected
+verify empty reports and type-inference errors in the affected packages. Exit 0 means the selected
 files have no reported errors. Incomplete verification exits nonzero. Use --check
 for a compiler check on every run.
 
@@ -1335,6 +1335,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let mut buffers = Vec::new();
     let mut compiler_ran = use_check;
     let mut unverified = Vec::new();
+    let mut unverified_files = Vec::new();
     let (diags, check_failed, other_files_failed) = if use_check {
         let mut selection = Vec::new();
         if packages.is_empty() {
@@ -1392,12 +1393,13 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 }
             }
             let verification =
-                compiler.verify_inference(&mut sess, &mut collected, &target_files, max_sev)?;
+                compiler.verify_diagnostics(&mut sess, &mut collected, &target_files, max_sev)?;
             packages = verification.packages;
             compiler_ran = !packages.is_empty();
             failed = verification.failed;
             other_failed = verification.other_failed;
             unverified = verification.unverified;
+            unverified_files = verification.unverified_files;
             sess.close();
             if tracked && git_modified_rs_files(&workspace_root).as_ref() != Some(&modified) {
                 bail!(
@@ -1423,6 +1425,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 "mode": if use_check { "check" } else if compiler_ran { "rust-analyzer+check" } else { "rust-analyzer" },
                 "packages": packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
                 "unverified_inference": unverified,
+                "unverified_files": unverified_files,
                 "compiler_check": if !compiler_ran { "not_run" } else if check_failed { "failed" } else { "passed" },
                 "files_checked": if use_check && target_files.is_empty() { Value::Null } else { json!(target_files.len()) },
                 "errors": errors,
@@ -1460,11 +1463,20 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         if !unverified.is_empty() {
             eprintln!("Inference check incomplete: rustc did not verify this source view.");
         }
+        for file in &unverified_files {
+            eprintln!(
+                "Diagnostics incomplete for {file}: the analyzer returned no findings and rustc could not confirm coverage of this source view."
+            );
+        }
         if compiler_ran && check_failed && errors == 0 {
             println!("Workspace compiler check failed ({elapsed_ms} ms).");
         } else if !use_check && target_files.is_empty() {
             println!("No Rust files selected for analysis ({elapsed_ms} ms).");
-        } else if !compiler_ran && diags.is_empty() && unverified.is_empty() {
+        } else if !compiler_ran
+            && diags.is_empty()
+            && unverified.is_empty()
+            && unverified_files.is_empty()
+        {
             let selected = match target_files.as_slice() {
                 [path] => display_path(path, &canon_cwd),
                 paths => format!("{} selected files", paths.len()),
@@ -1472,7 +1484,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             println!(
                 "rust-analyzer reported no diagnostics for {selected} ({elapsed_ms} ms). For a compiler check, run `jato diag --check`."
             );
-        } else if !diags.is_empty() || unverified.is_empty() {
+        } else if !diags.is_empty() || (unverified.is_empty() && unverified_files.is_empty()) {
             let source = if use_check {
                 "rustc"
             } else if compiler_ran {
@@ -1492,7 +1504,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     }
     Ok(if errors > 0 || check_failed {
         1
-    } else if !unverified.is_empty() {
+    } else if !unverified.is_empty() || !unverified_files.is_empty() {
         2
     } else {
         0

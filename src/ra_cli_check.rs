@@ -19,6 +19,7 @@ pub(super) struct Verification {
     pub(super) failed: bool,
     pub(super) other_failed: bool,
     pub(super) unverified: Vec<DiagItem>,
+    pub(super) unverified_files: Vec<String>,
 }
 
 pub(super) struct CompilerCheck<'a> {
@@ -62,7 +63,7 @@ impl CompilerCheck<'_> {
         Ok((status, stdout, stderr))
     }
 
-    pub(super) fn verify_inference(
+    pub(super) fn verify_diagnostics(
         &self,
         sess: &mut CliLspSession,
         items: &mut Vec<DiagItem>,
@@ -70,15 +71,29 @@ impl CompilerCheck<'_> {
         max_sev: u8,
     ) -> Result<Verification> {
         let mut verification = Verification::default();
-        let suspects: BTreeSet<_> = items
+        // A full, empty LSP report is also rust-analyzer's fallback for a
+        // file missing from its VFS or classified as a library. A global
+        // ready notification cannot establish coverage of this worktree.
+        let reported: BTreeSet<_> = items.iter().map(|d| self.base.join(&d.file)).collect();
+        let empty: BTreeSet<_> = target_files
             .iter()
-            .filter(|d| d.inference_error())
-            .map(|d| self.base.join(&d.file))
+            .filter(|p| !reported.contains(*p))
+            .cloned()
+            .collect();
+        let suspects: BTreeSet<_> = empty
+            .iter()
+            .cloned()
+            .chain(
+                items
+                    .iter()
+                    .filter(|d| d.inference_error())
+                    .map(|d| self.base.join(&d.file)),
+            )
             .collect();
         if suspects.is_empty() {
             return Ok(verification);
         }
-        let mut scope = InferenceScope::default();
+        let mut scope = CheckScope::default();
         let mut compiler = Vec::new();
         // The previous daemon already identifies dirty buffers on each
         // pull. Its saved-file clients can verify immediately on upgrade.
@@ -95,7 +110,7 @@ impl CompilerCheck<'_> {
             snapshot.is_some()
         };
         if can_check {
-            scope = self.inference_scope(&suspects)?;
+            scope = self.package_scope(&suspects)?;
             verification.packages.extend(scope.packages.iter().cloned());
             if !verification.packages.is_empty() {
                 let selection = verification
@@ -149,17 +164,24 @@ impl CompilerCheck<'_> {
         if changed {
             bail!("an editor buffer changed during compiler verification. Run `jato diag` again.");
         }
+        let errors_here: BTreeSet<_> = compiler
+            .iter()
+            .filter(|d| d.severity == "error")
+            .map(|d| self.base.join(&d.file))
+            .collect();
+        verification.unverified_files = empty
+            .iter()
+            .filter(|p| !scope.covered.contains(*p) && !errors_here.contains(*p))
+            .map(|p| display_path(p, self.base))
+            .collect();
         items.retain(|d| {
             if !d.inference_error() {
                 return true;
             }
             // A diagnostic in this file proves rustc reached it, even when
             // the crate failed before Cargo emitted a completed artifact.
-            if !scope.covered.contains(&self.base.join(&d.file))
-                && !compiler
-                    .iter()
-                    .any(|c| c.file == d.file && c.severity == "error")
-            {
+            let file = self.base.join(&d.file);
+            if !scope.covered.contains(&file) && !errors_here.contains(&file) {
                 verification.unverified.push(d.clone());
             }
             false
@@ -168,7 +190,7 @@ impl CompilerCheck<'_> {
         Ok(verification)
     }
 
-    fn inference_scope(&self, files: &BTreeSet<PathBuf>) -> Result<InferenceScope> {
+    fn package_scope(&self, files: &BTreeSet<PathBuf>) -> Result<CheckScope> {
         let mut cmd = crate::cargo_command(&[], crate::CargoOptions::default())?;
         cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
         let (status, out, err) = self.capture(cmd)?;
@@ -182,7 +204,7 @@ impl CompilerCheck<'_> {
         let members = metadata["packages"]
             .as_array()
             .context("missing Cargo packages")?;
-        let mut scope = InferenceScope::default();
+        let mut scope = CheckScope::default();
         for file in files {
             let owner = members
                 .iter()
@@ -217,7 +239,7 @@ impl CompilerCheck<'_> {
         selection: &[OsString],
         filter_files: &[PathBuf],
         max_sev: u8,
-        mut scope: Option<&mut InferenceScope>,
+        mut scope: Option<&mut CheckScope>,
         snapshot: Option<&EditorFiles>,
     ) -> Result<(Vec<DiagItem>, bool, bool)> {
         let mut cmd =
@@ -388,13 +410,13 @@ impl CompilerCheck<'_> {
 // A passing check of some other target cannot disprove an analyzer finding.
 // Only consider sources of the selected package's artifacts in this check.
 #[derive(Default)]
-pub(super) struct InferenceScope {
+pub(super) struct CheckScope {
     packages: BTreeSet<OsString>,
     by_manifest: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     covered: BTreeSet<PathBuf>,
 }
 
-impl InferenceScope {
+impl CheckScope {
     fn record_artifact(&mut self, artifact: &Value, workspace: &Path) {
         let Some(manifest) = artifact["manifest_path"].as_str().map(Path::new) else {
             return;

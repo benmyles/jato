@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.20.13
+
+- [x] Verify empty analyzer reports against the selected worktree and report uncovered files as incomplete.
+
 ## 0.20.12
 
 - [x] Verify rust-analyzer inference findings automatically with the stock compiler, preserve editor buffer contents and report incomplete checks explicitly.
