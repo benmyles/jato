@@ -179,6 +179,8 @@ Two editors working in separate Ruff worktrees used **1.00 GiB** of proportional
 
 Run `jato rust-analyzer status` to see the connected editors and worktrees. Use `jato diag --check FILE` to get rustc diagnostics for a saved file, and add `--json` to semantic queries when another tool needs the result. To run your tests on save, use `jato watch -- test`.
 
+When many worktrees share an analyzer, loading another worktree can start background Cargo checks in every attached worktree. Run `JATO_RA_CHECK_ON_SAVE=0 jato diag FILE` to turn those automatic checks off for that client. Diagnostics, navigation, and compiler verification on demand still work. Export the variable before starting your editor or agent to use the same setting across its sessions. To keep checks on save in an editor and limit them to the package that owns the saved file, set `rust-analyzer.check.workspace` to `false`.
+
 From a Jato checkout, run `./scripts/install-skill` to install the guide for Claude Code, Codex, and Antigravity. [Jato skill](skills/jato/SKILL.md)
 
 ## Benchmarks, help, and license

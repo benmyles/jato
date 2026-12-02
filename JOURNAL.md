@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-02 — background checks on shared worktrees
+
+- Observed seven workspace checks using one analyzer target, six waiting for its lock. In an isolated two-worktree project, attaching the second editor started checks in both worktrees without a save. With `check.workspace=false`, saving a file ran Cargo with `-p` for its package. With `JATO_RA_CHECK_ON_SAVE=0`, the editor still returned the type error and neither automatic check ran.
+
 ## 2026-12-02 — Ruff measurements with Jato 0.20.14
 
 - Built Ruff’s CLI in three new checkouts with warm caches. Median build times were 1.90 s for Jato, 38.35 s for Kache and 69.72 s for sccache. With empty caches and targets, the same tools took 138.11 s, 120.03 s and 96.31 s. The harness checked the CLI’s output after every build, edit and undo.
