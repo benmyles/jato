@@ -1,5 +1,12 @@
 # Jato checklist
 
+## 0.20.15
+
+- [x] Move remembered file-digest stamps into a separate auto-vacuuming `stamps-v1.sqlite3` database capped by age (7 d) and row count (`JATO_MAX_STAMPS`, default 1M) and replace full-table `preload_stamps()` with targeted per-inode `prefetch_stamps()`, eliminating multi-gigabyte per-process preload memory and stalls.
+- [x] Add lock-safe automatic incremental session sweeping (`src/sweep.rs`) keeping the newest `JATO_KEEP_INCREMENTAL` (default 2) `<crate>-<hash>` folders per crate with a 1-hour grace window (`JATO_INCREMENTAL_GRACE`) in both project target directories and `<cache>-ra-targets/`, expire abandoned shared analyzer target directories (`JATO_RA_TARGET_MAX_AGE`, default 7 d), and report surviving external incremental usage and swept totals in `jato stats`.
+- [x] Add throttled automatic cache housekeeping (`JATO_MAINTAIN_SECS`, default 10 min) cleaning `stamps-v1.sqlite3`, stale `ran`/`builds`/legacy `stamps` rows, rotating orphan object shards, dead temp/lock files, and incremental SQLite freelist pages; guard filesystem headroom during eviction (`JATO_MIN_FREE`); and compact `index-v2.sqlite3` / `<cache>-ra-targets` in `jato gc`.
+- [x] Scope explicit-file `jato diag` git synchronization and stale-view checks to owning packages and transitive local dependencies, avoid `--all-targets` when a targeted check suffices (escalating automatically if uncovered), condense secondary incomplete-file spam on failing compilations, raise default `JATO_RA_IDLE_SECS` to 1800 s, and launch the shared `rust-analyzer` daemon in its own transient systemd user scope (`JATO_RA_SYSTEMD_SCOPE`).
+
 ## 0.20.14
 
 - [x] Give a cancelled or stalled CLI diagnostic pull a compiler check on the selected source view, with a bounded analyzer wait and the original command deadline.

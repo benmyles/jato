@@ -145,6 +145,30 @@ impl SharedStamps {
     }
 }
 
+/// Session-independent digest bit set on `Stamp.dev` for incremental `.rlib`
+/// archives so they never collide with raw file digests in `stamps`.
+pub const RLIB_STAMP_BIT: u64 = 1 << 62;
+
+/// Maximum remembered file digest stamps kept in `stamps-v1.sqlite3` by
+/// default (`JATO_MAX_STAMPS`, `0` disables the row cap).
+const DEFAULT_MAX_STAMPS: u64 = 1_000_000;
+/// Forget remembered file stamps untouched for longer than this (7 days).
+const STAMPS_MAX_AGE_US: i64 = 7 * 86_400_000_000;
+/// Forget recent-edit markers untouched for longer than this (14 days).
+const RAN_MAX_AGE_US: i64 = 14 * 86_400_000_000;
+/// Default interval between periodic automatic cache maintenance passes (10 min).
+const DEFAULT_MAINTAIN_SECS: u64 = 600;
+/// Floor below which filesystem headroom protection will not evict the cache.
+const HEADROOM_MIN_KEEP: u64 = 1 << 30;
+
+const STAMPS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS stamps(
+    dev INTEGER NOT NULL, ino INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+    ctime INTEGER NOT NULL, digest BLOB NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(dev, ino)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS stamps_by_seen ON stamps(seen);
+";
+
 const SCHEMA_VERSION: u32 = 2;
 const SCHEMA_BUILDS: &str = "
 CREATE TABLE IF NOT EXISTS builds(
@@ -180,6 +204,9 @@ CREATE TABLE builds(
     outputs INTEGER NOT NULL, env_tag BLOB NOT NULL, kind INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX builds_by_tag ON builds(env_tag, used DESC);
+CREATE TABLE targets(
+    path TEXT PRIMARY KEY, dirs INTEGER NOT NULL, bytes INTEGER NOT NULL, updated INTEGER NOT NULL
+) WITHOUT ROWID;
 ";
 
 /// Results kept for one command line. Older source states of a crate under
@@ -285,6 +312,10 @@ struct WriteTransaction<'a> {
 
 impl<'a> WriteTransaction<'a> {
     fn begin(conn: &'a Connection, dir: &Path) -> Result<Self> {
+        Self::begin_with_lock(conn, dir, "index-writer.lock")
+    }
+
+    fn begin_with_lock(conn: &'a Connection, dir: &Path, lock_name: &str) -> Result<Self> {
         ensure!(
             conn.is_autocommit(),
             "cache writer still has an open transaction"
@@ -293,7 +324,7 @@ impl<'a> WriteTransaction<'a> {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join("index-writer.lock"))
+            .open(dir.join(lock_name))
             .context("opening the cache writer lock")?;
         loop {
             match turn.lock() {
@@ -329,6 +360,165 @@ impl<'a> WriteTransaction<'a> {
             .commit()
             .context("committing the cache write transaction")
     }
+}
+
+/// Remove newly moved object files if a commit transaction rolls back before
+/// publishing them in SQLite, preventing orphaned files under `objects/`.
+struct CommitGuard {
+    moved: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl CommitGuard {
+    fn new() -> Self {
+        Self {
+            moved: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.moved.push(path);
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for CommitGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            for path in &self.moved {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn open_stamps_db(dir: &Path) -> Result<Connection> {
+    let open = || -> Result<Connection> {
+        let conn = Connection::open(dir.join("stamps-v1.sqlite3"))?;
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+        conn.set_prepared_statement_cache_capacity(16);
+        conn.busy_handler(Some(wait_for_writer))?;
+        let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version == 0 {
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("stamps-init.lock"))?;
+            lock.lock()?;
+            let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version == 0 {
+                conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;")?;
+                conn.execute_batch(&format!(
+                    "BEGIN IMMEDIATE; {STAMPS_SCHEMA} PRAGMA user_version=1; COMMIT;"
+                ))?;
+            }
+        }
+        conn.execute_batch(
+            "PRAGMA cache_size=-4096; PRAGMA mmap_size=134217728;
+             PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=128;
+             PRAGMA journal_size_limit=4194304;",
+        )?;
+        Ok(conn)
+    };
+    match open() {
+        Err(e) if damaged_index(&e) => {
+            reset_stamps_db(dir);
+            open()
+        }
+        other => other,
+    }
+}
+
+fn reset_stamps_db(dir: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(dir.join(format!("stamps-v1.sqlite3{suffix}")));
+    }
+}
+
+fn max_stamps_limit() -> u64 {
+    env::var("JATO_MAX_STAMPS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_MAX_STAMPS)
+}
+
+/// Minimum free space to preserve on the cache's filesystem before trimming
+/// large caches below their configured budget (`JATO_MIN_FREE`, `0` disables).
+fn min_free_bytes(dir: &Path) -> u64 {
+    if let Ok(raw) = env::var("JATO_MIN_FREE") {
+        let trimmed = raw.trim();
+        if trimmed == "0" {
+            return 0;
+        }
+        if let Ok(n) = parse_size(trimmed) {
+            return n;
+        }
+    }
+    const GIB: u64 = 1 << 30;
+    #[allow(clippy::unnecessary_cast)]
+    let total = filesystem(dir).map_or(0, |info| {
+        (info.f_blocks as u64).saturating_mul(info.f_bsize as u64)
+    });
+    if total < 40 * GIB {
+        return 0;
+    }
+    (total / 20).clamp(2 * GIB, 50 * GIB)
+}
+
+fn maintain_interval_secs() -> u64 {
+    env::var("JATO_MAINTAIN_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_MAINTAIN_SECS)
+}
+
+fn prune_stamps_db(dir: &Path, conn: &Connection, full: bool) -> Result<u64> {
+    let max_stamps = max_stamps_limit();
+    let cutoff = now() - STAMPS_MAX_AGE_US;
+    let batch: i64 = if full { i64::MAX } else { 100_000 };
+    let mut removed = 0u64;
+    {
+        let tx = WriteTransaction::begin_with_lock(conn, dir, "stamps-writer.lock")?;
+        let old = tx.execute(
+            "DELETE FROM stamps WHERE (dev, ino) IN (
+                 SELECT dev, ino FROM stamps WHERE seen < ?1 ORDER BY seen ASC LIMIT ?2
+             )",
+            params![cutoff, batch],
+        )?;
+        removed += old as u64;
+        if max_stamps > 0 {
+            let count: u64 = tx
+                .query_row("SELECT count(*) FROM stamps", [], |r| r.get::<_, i64>(0))?
+                .max(0) as u64;
+            if count > max_stamps {
+                let target = max_stamps.saturating_mul(3) / 4;
+                let excess = (count - target).min(batch as u64) as i64;
+                let trimmed = tx.execute(
+                    "DELETE FROM stamps WHERE (dev, ino) IN (
+                         SELECT dev, ino FROM stamps ORDER BY seen ASC LIMIT ?1
+                     )",
+                    [excess],
+                )?;
+                removed += trimmed as u64;
+            }
+        }
+        tx.commit()?;
+    }
+    if full {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);");
+    } else if removed > 0 {
+        let _ =
+            conn.execute_batch("PRAGMA incremental_vacuum(512); PRAGMA wal_checkpoint(PASSIVE);");
+    }
+    Ok(removed)
 }
 
 impl<'a> std::ops::Deref for WriteTransaction<'a> {
@@ -378,6 +568,21 @@ fn fine_grained_times() -> bool {
 }
 
 #[derive(Serialize)]
+pub struct TargetIncremental {
+    pub path: String,
+    pub dirs: u64,
+    pub bytes: u64,
+    pub updated_unix_seconds: u64,
+}
+
+pub struct PruneReport {
+    pub evicted: u64,
+    pub earlier_bytes: u64,
+    pub stamps_removed: u64,
+    pub ra_sweep: crate::sweep::SweepSummary,
+}
+
+#[derive(Serialize)]
 pub struct Stats {
     pub permits: crate::jobs::PermitStats,
     pub directory: PathBuf,
@@ -391,6 +596,8 @@ pub struct Stats {
     pub disk_sample: Option<storage::DiskSample>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recent_storage: Option<storage::Recent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub targets_incremental: Vec<TargetIncremental>,
     pub database_bytes: u64,
     pub entries: u64,
     pub objects: u64,
@@ -477,7 +684,7 @@ pub struct Store {
     /// Whether `JATO_STORAGE=packed` explicitly disables uncompressed objects.
     force_packed: bool,
     known: HashMap<(u64, u64), (Stamp, Digest)>,
-    stamps_loaded: bool,
+    stamps: Option<Connection>,
     shared: Option<Arc<SharedStamps>>,
     learned: Vec<(Stamp, Digest)>,
     counts: BTreeMap<String, i64>,
@@ -1283,7 +1490,7 @@ impl Store {
         conn.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048; PRAGMA mmap_size=268435456;
              PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=128;
-             PRAGMA journal_size_limit=1048576;",
+             PRAGMA journal_size_limit=4194304;",
         )?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
@@ -1299,7 +1506,7 @@ impl Store {
             lock.lock()?;
             let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             if version == 0 {
-                conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+                conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;")?;
                 conn.execute_batch(&format!(
                     "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;"
                 ))?;
@@ -1329,6 +1536,17 @@ impl Store {
         )? {
             conn.execute_batch(storage::SCHEMA)?;
         }
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='targets')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            let tx = WriteTransaction::begin(&conn, &dir)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS targets(path TEXT PRIMARY KEY, dirs INTEGER NOT NULL, bytes INTEGER NOT NULL, updated INTEGER NOT NULL) WITHOUT ROWID;",
+            )?;
+            tx.commit()?;
+        }
         // Btrfs checksums every block it returns. Elsewhere a damaged
         // object would go unnoticed unless its bytes are read back.
         const BTRFS: i64 = 0x9123_683e;
@@ -1343,7 +1561,7 @@ impl Store {
             clone: true,
             force_packed: false,
             known: HashMap::new(),
-            stamps_loaded: false,
+            stamps: None,
             shared: None,
             learned: Vec::new(),
             counts: BTreeMap::new(),
@@ -1629,6 +1847,7 @@ impl Store {
         let metadata = ENTRY_OVERHEAD + (manifest_bytes.len() + detail.len()) as u64;
         let mut charge = metadata;
         let mut inserted = HashMap::new();
+        let mut guard = CommitGuard::new();
         for (digest, tmp, size, stored, packed) in fetched.drain(..) {
             let known: bool = tx
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE digest=?1)")?
@@ -1645,6 +1864,7 @@ impl Store {
                     let _ = fs::remove_file(&tmp);
                     return Err(e.into());
                 }
+                guard.track(path);
                 tx.execute(
                     "INSERT INTO objects VALUES(?1,?2,?3,?4)",
                     params![digest, size, stored, packed],
@@ -1673,8 +1893,9 @@ impl Store {
             record,
             inserted,
         )?;
-        evict(&tx, &dir, limit, limit - limit / 10)?;
+        evict(&tx, &dir, limit, limit - limit / 10, true)?;
         tx.commit()?;
+        guard.commit();
         Ok(true)
     }
 
@@ -1742,49 +1963,128 @@ impl Store {
         current < mem
     }
 
-    /// Bulk-load remembered file stamps into memory in one sequential scan so
-    /// parallel manifest checks need zero SQLite queries per input.
-    pub fn preload_stamps(&mut self) {
-        if self.stamps_loaded {
+    fn stamps_conn(&mut self) -> Option<&Connection> {
+        if self.stamps.is_none() {
+            match open_stamps_db(&self.dir) {
+                Ok(conn) => self.stamps = Some(conn),
+                Err(e) => {
+                    crate::command::log("cache", format_args!("could not open stamps db: {e:#}"));
+                    return None;
+                }
+            }
+        }
+        self.stamps.as_ref()
+    }
+
+    /// Look up remembered file stamps for a specific set of `(dev, ino)` pairs
+    /// using sorted primary-key lookups in one read transaction. Never scans
+    /// the whole `stamps` table so memory and latency stay strictly O(N) in
+    /// the number of files checked by this build.
+    pub fn prefetch_stamps(&mut self, inodes: &[(u64, u64)]) {
+        if inodes.is_empty() {
             return;
         }
-        self.stamps_loaded = true;
-        if let Ok(count) = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM stamps", [], |r| r.get::<_, i64>(0))
-            && count > 0
+        let mut missing: Vec<(u64, u64)> = Vec::new();
+        for &(dev, ino) in inodes {
+            if self.known.contains_key(&(dev, ino)) {
+                continue;
+            }
+            if let Some(shared) = &self.shared
+                && let Some(entry) = shared.get_inode(dev, ino)
+            {
+                self.known.insert((dev, ino), entry);
+                continue;
+            }
+            missing.push((dev, ino));
+        }
+        if missing.is_empty() {
+            return;
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        let dir = self.dir.clone();
+        if self.stamps.is_none() {
+            match open_stamps_db(&dir) {
+                Ok(conn) => self.stamps = Some(conn),
+                Err(e) => {
+                    crate::command::log("cache", format_args!("could not open stamps db: {e:#}"));
+                    return;
+                }
+            }
+        }
+        let Some(conn) = self.stamps.as_ref() else {
+            return;
+        };
+        let tx = conn.unchecked_transaction().ok();
+        let mut fetched: Vec<(Stamp, Digest)> = Vec::new();
+        if let Ok(mut stmt) = conn
+            .prepare_cached("SELECT size,mtime,ctime,digest FROM stamps WHERE dev=?1 AND ino=?2")
         {
-            self.known.reserve(count as usize);
+            for (dev, ino) in missing {
+                if let Ok(Some((size, mtime, ctime, digest))) = stmt
+                    .query_row(params![dev as i64, ino as i64], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Digest>(3)?,
+                        ))
+                    })
+                    .optional()
+                {
+                    fetched.push((
+                        Stamp {
+                            dev,
+                            ino,
+                            size: size as u64,
+                            mtime,
+                            ctime,
+                        },
+                        digest,
+                    ));
+                }
+            }
         }
-        let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT dev,ino,size,mtime,ctime,digest FROM stamps")
-        else {
-            return;
-        };
-        let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                Stamp {
-                    dev: r.get::<_, i64>(0)? as u64,
-                    ino: r.get::<_, i64>(1)? as u64,
-                    size: r.get::<_, i64>(2)? as u64,
-                    mtime: r.get(3)?,
-                    ctime: r.get(4)?,
-                },
-                r.get::<_, Digest>(5)?,
-            ))
-        }) else {
-            return;
-        };
-        for (stamp, digest) in rows.flatten() {
-            self.known
-                .entry((stamp.dev, stamp.ino))
-                .or_insert((stamp, digest));
+        if let Some(tx) = tx {
+            let _ = tx.commit();
+        }
+        for (stamp, digest) in fetched {
+            self.known.insert((stamp.dev, stamp.ino), (stamp, digest));
+            if let Some(shared) = &self.shared {
+                shared.put(stamp, digest);
+            }
         }
     }
 
     pub fn known_stamps(&self) -> &HashMap<(u64, u64), (Stamp, Digest)> {
         &self.known
+    }
+
+    /// Record the surviving incremental directory count and allocated bytes for
+    /// a target directory so `jato stats` can report growth outside the cache.
+    pub fn record_target_incremental(&mut self, target: &Path, dirs: u64, bytes: u64) {
+        let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let Some(path_str) = canonical.to_str() else {
+            return;
+        };
+        let updated = now() / 1_000_000;
+        let _ = (|| -> Result<()> {
+            let tx = WriteTransaction::begin(&self.conn, &self.dir)?;
+            if dirs == 0 && bytes == 0 {
+                tx.execute("DELETE FROM targets WHERE path=?1", [path_str])?;
+            } else {
+                tx.execute(
+                    "INSERT INTO targets VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(path) DO UPDATE SET dirs=excluded.dirs, bytes=excluded.bytes, updated=excluded.updated",
+                    params![path_str, dirs as i64, bytes as i64, updated],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM targets WHERE updated < ?1",
+                [updated - 7 * 86_400],
+            )?;
+            tx.commit()
+        })();
     }
 
     pub fn remember_many(&mut self, learned: Vec<(Stamp, Digest)>, hashed_bytes: u64) {
@@ -1839,8 +2139,8 @@ impl Store {
             self.known.insert((stamp.dev, stamp.ino), (*stamp, digest));
             return Some(digest);
         }
-        let (size, mtime, ctime, digest) = self
-            .conn
+        let conn = self.stamps_conn()?;
+        let (size, mtime, ctime, digest) = conn
             .prepare_cached("SELECT size,mtime,ctime,digest FROM stamps WHERE dev=?1 AND ino=?2")
             .and_then(|mut s| {
                 s.query_row(params![stamp.dev as i64, stamp.ino as i64], |r| {
@@ -1882,8 +2182,8 @@ impl Store {
             self.known.insert((stamp.dev, stamp.ino), (known, digest));
             return matches(&known).then_some(digest);
         }
-        let (size, mtime, ctime, digest) = self
-            .conn
+        let conn = self.stamps_conn()?;
+        let (size, mtime, ctime, digest) = conn
             .prepare_cached("SELECT size,mtime,ctime,digest FROM stamps WHERE dev=?1 AND ino=?2")
             .and_then(|mut s| {
                 s.query_row(params![stamp.dev as i64, stamp.ino as i64], |r| {
@@ -1985,7 +2285,6 @@ impl Store {
         // Incremental `.rlib` archives get a session-independent digest
         // cached under a distinct virtual device-id bit so it never
         // collides with the raw file digest used for object storage.
-        const RLIB_STAMP_BIT: u64 = 1 << 62;
         if path.extension() == Some(std::ffi::OsStr::new("rlib")) && stamp.dev & RLIB_STAMP_BIT == 0
         {
             let tagged = Stamp {
@@ -2086,7 +2385,6 @@ pub fn digest_for_check(
     known: &HashMap<(u64, u64), (Stamp, Digest)>,
     shared: Option<&SharedStamps>,
 ) -> io::Result<CheckDigest> {
-    const RLIB_STAMP_BIT: u64 = 1 << 62;
     let recall = |s: &Stamp| -> Option<Digest> {
         known
             .get(&(s.dev, s.ino))
@@ -2344,17 +2642,53 @@ impl Store {
             todo
         } else if dests.len() >= 128 {
             // Parallel `holds` check for existing targets (e.g. `fresh` and
-            // `undo` on a 14k-file workspace): eliminates single-threaded
-            // hashing of modified gigabyte binaries, and deduplicates
-            // hardlinked twin binaries via `SharedStamps` singleflight.
-            self.preload_stamps();
+            // `undo` on a 14k-file workspace): pre-stat in parallel, prefetch
+            // only the candidate inodes from `stamps-v1.sqlite3`, and verify
+            // without a second stat or full-table stamp scan.
+            let threads = most.clamp(2, 16);
+            let each = dests.len().div_ceil(threads);
+            let dests_ref = &dests;
+            let pre_metas: Vec<Option<fs::Metadata>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for chunk_start in (0..dests_ref.len()).step_by(each) {
+                    let chunk_end = (chunk_start + each).min(dests_ref.len());
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk_end - chunk_start);
+                        for (offset, dest) in dests_ref[chunk_start..chunk_end].iter().enumerate() {
+                            if left(chunk_start + offset) {
+                                out.push(None);
+                            } else {
+                                out.push(fs::symlink_metadata(dest).ok());
+                            }
+                        }
+                        out
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            let mut inodes = Vec::with_capacity(dests.len());
+            for (i, meta) in pre_metas.iter().enumerate() {
+                if let Some(m) = meta {
+                    let output = &manifest.outputs[i];
+                    if output.encoding == Encoding::Raw
+                        && m.is_file()
+                        && m.permissions().mode() & 0o777 == output.mode & 0o777
+                        && m.len() == output.size
+                    {
+                        let s = Stamp::of(m);
+                        inodes.push((s.dev, s.ino));
+                    }
+                }
+            }
+            self.prefetch_stamps(&inodes);
             let known = self.known_stamps();
             let local_shared = SharedStamps::new();
             let shared = self.shared.as_deref().unwrap_or(&local_shared);
-            let threads = most.clamp(2, 16);
-            let each = dests.len().div_ceil(threads);
+            let pre_metas_ref = &pre_metas;
             type HoldsLane = (Vec<usize>, Vec<(Stamp, Digest)>, u64);
-            let dests_ref = &dests;
             let lanes: Vec<HoldsLane> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(threads);
                 for chunk_start in (0..dests_ref.len()).step_by(each) {
@@ -2370,6 +2704,7 @@ impl Store {
                             let (ok, learned, bytes) = holds_readonly(
                                 &manifest.outputs[i],
                                 &dests_ref[i],
+                                pre_metas_ref[i].as_ref(),
                                 roots,
                                 known,
                                 Some(shared),
@@ -3326,28 +3661,78 @@ impl Store {
             }
             return true;
         }
-        self.preload_stamps();
-        let known = &self.known;
-        let shared = self.shared.as_deref();
         let most = std::thread::available_parallelism().map_or(8, |n| n.get());
         let threads = most.clamp(2, 16).min(checks.len() / 64 + 1);
         let each = checks.len().div_ceil(threads);
         let mismatch = std::sync::atomic::AtomicBool::new(false);
+        let pre_metas: Vec<Option<fs::Metadata>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = checks
+                .chunks(each)
+                .map(|chunk| {
+                    let mismatch = &mismatch;
+                    scope.spawn(move || {
+                        let mut metas = Vec::with_capacity(chunk.len());
+                        for (i, dest) in chunk {
+                            if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
+                                metas.push(None);
+                                continue;
+                            }
+                            let meta = fs::symlink_metadata(dest).ok();
+                            let output = &outputs[*i];
+                            let ok = meta.as_ref().is_some_and(|m| {
+                                m.is_file()
+                                    && m.permissions().mode() & 0o777 == output.mode & 0o777
+                                    && (output.encoding != Encoding::Raw || m.len() == output.size)
+                            });
+                            if !ok {
+                                mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            metas.push(meta);
+                        }
+                        metas
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let mut inodes = Vec::with_capacity(checks.len());
+        for ((i, _), meta) in checks.iter().zip(&pre_metas) {
+            if outputs[*i].encoding == Encoding::Raw
+                && let Some(m) = meta
+            {
+                let s = Stamp::of(m);
+                inodes.push((s.dev, s.ino));
+            }
+        }
+        self.prefetch_stamps(&inodes);
+        let known = &self.known;
+        let shared = self.shared.as_deref();
+        let paired: Vec<(usize, &PathBuf, Option<&fs::Metadata>)> = checks
+            .iter()
+            .zip(&pre_metas)
+            .map(|((i, dest), meta)| (*i, dest, meta.as_ref()))
+            .collect();
         type HoldsLane = (bool, Vec<(Stamp, Digest)>, u64);
         let lanes: Vec<HoldsLane> = std::thread::scope(|scope| {
-            let handles: Vec<_> = checks
+            let handles: Vec<_> = paired
                 .chunks(each)
                 .map(|chunk| {
                     let mismatch = &mismatch;
                     scope.spawn(move || {
                         let mut learned = Vec::new();
                         let mut hashed = 0u64;
-                        for (i, dest) in chunk {
+                        for &(i, dest, meta) in chunk {
                             if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
                                 return (false, learned, hashed);
                             }
                             let (ok, l, h) =
-                                holds_readonly(&outputs[*i], dest, roots, known, shared);
+                                holds_readonly(&outputs[i], dest, meta, roots, known, shared);
                             if let Some(pair) = l {
                                 learned.push(pair);
                             }
@@ -3541,19 +3926,12 @@ impl Store {
                 "UPDATE entries SET used=?1 WHERE key=?2",
                 params![time, key],
             )?;
-            write_bookkeeping(
-                &tx,
-                &self.learned,
-                &self.counts,
-                &self.used,
-                &self.noted,
-                time,
-            )?;
+            write_bookkeeping(&tx, &self.counts, &self.used, &self.noted, time)?;
             tx.commit()?;
-            self.learned.clear();
             self.counts.clear();
             self.used.clear();
             self.noted.clear();
+            self.flush_stamps(time);
             return Ok(Some(key));
         }
         let entry = tx.last_insert_rowid();
@@ -3561,6 +3939,7 @@ impl Store {
         let mut charge = metadata;
         let mut inserted = HashMap::new();
         let mut verified_objs: HashSet<Digest> = HashSet::with_capacity(staged.len());
+        let mut guard = CommitGuard::new();
         for output in staged.iter_mut() {
             let known: bool = verified_objs.contains(&output.digest)
                 || tx
@@ -3580,6 +3959,7 @@ impl Store {
                             let _ = fs::remove_file(&temp);
                             return Err(e.into());
                         }
+                        guard.track(path);
                     }
                     // The file was found in place when the output was read.
                     None => ensure!(path.is_file(), "a stored output went away"),
@@ -3622,20 +4002,15 @@ impl Store {
         for id in surplus {
             remove_entry(&tx, &dir, id)?;
         }
-        evict(&tx, &dir, limit, limit - limit / 10)?;
-        write_bookkeeping(
-            &tx,
-            &self.learned,
-            &self.counts,
-            &self.used,
-            &self.noted,
-            time,
-        )?;
+        evict(&tx, &dir, limit, limit - limit / 10, true)?;
+        write_bookkeeping(&tx, &self.counts, &self.used, &self.noted, time)?;
         tx.commit()?;
-        self.learned.clear();
+        guard.commit();
         self.counts.clear();
         self.used.clear();
         self.noted.clear();
+        self.flush_stamps(time);
+        self.maybe_maintain();
         if let Some(remote) = self.remote.clone()
             && !remote.readonly
         {
@@ -3650,37 +4025,82 @@ impl Store {
 
     // ---- bookkeeping ------------------------------------------------------
 
-    /// Publish pending bookkeeping and checkpoint what existing readers allow.
+    /// Publish pending bookkeeping, checkpoint what existing readers allow,
+    /// and run bounded periodic housekeeping when due.
     /// TRUNCATE can hold the WAL writer while waiting for another build's
     /// read snapshot. PASSIVE never waits for those readers to finish.
     pub fn settle(&mut self) {
         self.flush();
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+        if let Some(conn) = &self.stamps {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+        }
+        self.maybe_maintain();
+    }
+
+    fn flush_stamps(&mut self, time: i64) {
+        if self.learned.is_empty() {
+            return;
+        }
+        let dir = self.dir.clone();
+        if self.stamps.is_none() {
+            match open_stamps_db(&dir) {
+                Ok(conn) => self.stamps = Some(conn),
+                Err(e) => {
+                    crate::command::log("cache", format_args!("could not open stamps db: {e:#}"));
+                    self.learned.clear();
+                    return;
+                }
+            }
+        }
+        let result = (|| -> Result<()> {
+            let conn = self.stamps.as_ref().unwrap();
+            let tx = WriteTransaction::begin_with_lock(conn, &dir, "stamps-writer.lock")?;
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO stamps VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(dev,ino) DO UPDATE SET
+                 size=excluded.size,mtime=excluded.mtime,ctime=excluded.ctime,
+                 digest=excluded.digest,seen=excluded.seen",
+            )?;
+            for (stamp, digest) in &self.learned {
+                stmt.execute(params![
+                    stamp.dev as i64,
+                    stamp.ino as i64,
+                    stamp.size as i64,
+                    stamp.mtime,
+                    stamp.ctime,
+                    digest,
+                    time
+                ])?;
+            }
+            drop(stmt);
+            tx.commit()
+        })();
+        match result {
+            Ok(()) => self.learned.clear(),
+            Err(e) => {
+                if damaged_index(&e) {
+                    self.stamps = None;
+                    reset_stamps_db(&dir);
+                }
+                self.learned.clear();
+                crate::command::log("cache", format_args!("could not flush stamps: {e:#}"));
+            }
+        }
     }
 
     pub fn flush(&mut self) {
-        if self.learned.is_empty()
-            && self.counts.is_empty()
-            && self.used.is_empty()
-            && self.noted.is_empty()
-        {
+        let time = now();
+        self.flush_stamps(time);
+        if self.counts.is_empty() && self.used.is_empty() && self.noted.is_empty() {
             return;
         }
         let result = (|| -> Result<()> {
             let tx = WriteTransaction::begin(&self.conn, &self.dir)?;
-            write_bookkeeping(
-                &tx,
-                &self.learned,
-                &self.counts,
-                &self.used,
-                &self.noted,
-                now(),
-            )?;
+            write_bookkeeping(&tx, &self.counts, &self.used, &self.noted, time)?;
             tx.commit()
         })();
         match result {
             Ok(()) => {
-                self.learned.clear();
                 self.counts.clear();
                 self.used.clear();
                 self.noted.clear();
@@ -3691,34 +4111,168 @@ impl Store {
         }
     }
 
-    /// Evict down to `requested` bytes, or to the budget, and clear out
-    /// whatever interrupted commands and earlier versions left behind.
-    pub fn prune(&mut self, requested: Option<u64>) -> Result<(u64, u64)> {
+    /// Periodic bounded maintenance, throttled across processes so active
+    /// builds never pay more than one `stat()` between runs and only one
+    /// process cleans at a time.
+    pub fn maybe_maintain(&mut self) {
+        let interval = maintain_interval_secs();
+        if interval == 0 {
+            return;
+        }
+        let locks_dir = self.dir.join("locks");
+        let stamp_path = locks_dir.join("maintain.stamp");
+        let now_sys = SystemTime::now();
+        if let Ok(meta) = fs::metadata(&stamp_path)
+            && let Ok(mtime) = meta.modified()
+            && now_sys.duration_since(mtime).unwrap_or_default() < Duration::from_secs(interval)
+        {
+            return;
+        }
+        let _ = fs::create_dir_all(&locks_dir);
+        let Ok(lock) = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(locks_dir.join("maintain.lock"))
+        else {
+            return;
+        };
+        if lock.try_lock().is_err() {
+            return;
+        }
+        // Re-check stamp after acquiring lock so concurrent waiters don't repeat.
+        if let Ok(meta) = fs::metadata(&stamp_path)
+            && let Ok(mtime) = meta.modified()
+            && now_sys.duration_since(mtime).unwrap_or_default() < Duration::from_secs(interval)
+        {
+            return;
+        }
+        let _ = fs::write(&stamp_path, b"");
+        let dir = self.dir.clone();
+
+        // 1. Prune bounded `stamps-v1.sqlite3` (age + row cap + incremental vacuum).
+        if dir.join("stamps-v1.sqlite3").is_file()
+            && let Some(conn) = self.stamps_conn()
+        {
+            let _ = prune_stamps_db(&dir, conn, false);
+        }
+
+        // 2. Short index maintenance: old `ran`, dead `builds`, any legacy
+        //    `stamps` rows left from older versions, and 4 rotating object shards.
+        let mut swept_index = false;
+        if let Ok(tx) = WriteTransaction::begin(&self.conn, &dir) {
+            let _ = tx.execute("DELETE FROM ran WHERE at < ?1", [now() - RAN_MAX_AGE_US]);
+            let _ = tx.execute(
+                "DELETE FROM builds WHERE key NOT IN (SELECT key FROM entries)",
+                [],
+            );
+            // Gradually drain any legacy `stamps` rows left in index-v2.sqlite3.
+            let has_legacy: bool = tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM stamps LIMIT 1)", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(false);
+            if has_legacy {
+                let _ = tx.execute(
+                    "DELETE FROM stamps WHERE (dev, ino) IN (SELECT dev, ino FROM stamps LIMIT 50000)",
+                    [],
+                );
+            }
+            let start_shard: u32 = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE name='sweep_shard'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                .rem_euclid(256) as u32;
+            let _ = sweep_object_shards(&tx, &dir, start_shard, 4, Some(600));
+            let next_shard = ((start_shard + 4) % 256) as i64;
+            let _ = tx.execute(
+                "INSERT INTO settings VALUES('sweep_shard',?1)
+                 ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                [next_shard],
+            );
+            if tx.commit().is_ok() {
+                swept_index = true;
+            }
+        }
+        if swept_index {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA incremental_vacuum(512); PRAGMA wal_checkpoint(PASSIVE);");
+        }
+
+        // 3. Sweep dead temp staging files in `objects/` and stale `locks/`.
+        sweep_temp_objects(&dir);
+        sweep_stale_locks(&dir, Some(4096));
+    }
+
+    /// Evict down to `requested` bytes, or to the budget, compact SQLite
+    /// databases, and clear out whatever interrupted commands, old RA targets,
+    /// and earlier versions left behind.
+    pub fn prune(&mut self, requested: Option<u64>) -> Result<PruneReport> {
         let limit = match requested {
             Some(limit) => limit,
             None => self.budget()?,
         };
         let dir = self.dir.clone();
-        let tx = WriteTransaction::begin(&self.conn, &self.dir)?;
-        let before: u64 = tx.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
-        evict(&tx, &dir, limit, limit)?;
-        tx.execute(
-            "DELETE FROM stamps WHERE seen < ?1",
-            [now() - 45 * 86_400_000_000i64],
-        )?;
-        tx.execute(
-            "DELETE FROM ran WHERE at < ?1",
-            [now() - 45 * 86_400_000_000i64],
-        )?;
-        tx.execute(
-            "DELETE FROM builds WHERE key NOT IN (SELECT key FROM entries)",
-            [],
-        )?;
-        let after: u64 = tx.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
-        sweep_strays(&tx, &dir)?;
-        tx.commit()?;
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-        Ok((before - after, remove_earlier_formats(&dir)))
+        let (evicted, need_vacuum) = {
+            let tx = WriteTransaction::begin(&self.conn, &self.dir)?;
+            let before: u64 = tx.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
+            evict(&tx, &dir, limit, limit, false)?;
+            // Drain any legacy stamps rows from index-v2.sqlite3.
+            let _ = tx.execute("DELETE FROM stamps", []);
+            tx.execute("DELETE FROM ran WHERE at < ?1", [now() - RAN_MAX_AGE_US])?;
+            tx.execute(
+                "DELETE FROM builds WHERE key NOT IN (SELECT key FROM entries)",
+                [],
+            )?;
+            let after: u64 = tx.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
+            sweep_strays(&tx, &dir)?;
+            tx.commit()?;
+            let auto_vacuum: i64 = self
+                .conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap_or(0);
+            let freelist: i64 = self
+                .conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap_or(0);
+            (before - after, auto_vacuum == 0 || freelist > 16_384)
+        };
+        if need_vacuum {
+            let _turn = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("index-writer.lock"));
+            let _locked = _turn.as_ref().ok().and_then(|f| f.lock().ok());
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
+        } else {
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum;");
+        }
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        let stamps_removed = if dir.join("stamps-v1.sqlite3").is_file() {
+            self.stamps_conn()
+                .and_then(|conn| prune_stamps_db(&dir, conn, true).ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let ra_sweep = crate::sweep::sweep_ra_targets(&dir, &HashSet::new());
+        Ok(PruneReport {
+            evicted,
+            earlier_bytes: remove_earlier_formats(&dir),
+            stamps_removed,
+            ra_sweep,
+        })
     }
 
     pub fn measure_disk(&self, helper: &[std::ffi::OsString]) -> Result<()> {
@@ -3747,11 +4301,47 @@ impl Store {
                 .unwrap_or(0)
                 .max(0) as u64)
         };
-        let database_bytes = ["index-v2.sqlite3", "index-v2.sqlite3-wal"]
-            .iter()
-            .filter_map(|n| fs::metadata(self.dir.join(n)).ok())
-            .map(|m| m.len())
-            .sum();
+        let database_bytes = [
+            "index-v2.sqlite3",
+            "index-v2.sqlite3-wal",
+            "stamps-v1.sqlite3",
+            "stamps-v1.sqlite3-wal",
+        ]
+        .iter()
+        .filter_map(|n| fs::metadata(self.dir.join(n)).ok())
+        .map(|m| m.len())
+        .sum();
+        let remembered_files = if self.dir.join("stamps-v1.sqlite3").is_file() {
+            open_stamps_db(&self.dir)
+                .ok()
+                .and_then(|c| {
+                    c.query_row("SELECT count(*) FROM stamps", [], |r| r.get::<_, i64>(0))
+                        .ok()
+                })
+                .unwrap_or(0)
+                .max(0) as u64
+        } else {
+            0
+        };
+        let mut targets_incremental = Vec::new();
+        if let Ok(mut tstmt) = self
+            .conn
+            .prepare("SELECT path,dirs,bytes,updated FROM targets ORDER BY bytes DESC, path ASC")
+            && let Ok(rows) = tstmt.query_map([], |r| {
+                Ok(TargetIncremental {
+                    path: r.get(0)?,
+                    dirs: r.get::<_, i64>(1)?.max(0) as u64,
+                    bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                    updated_unix_seconds: r.get::<_, i64>(3)?.max(0) as u64,
+                })
+            })
+        {
+            for row in rows.flatten() {
+                if Path::new(&row.path).is_dir() {
+                    targets_incremental.push(row);
+                }
+            }
+        }
         let disk_sample: Option<String> = self
             .conn
             .query_row(
@@ -3774,6 +4364,7 @@ impl Store {
             recent_storage: recent
                 .then(|| storage::recent(&self.conn, now()))
                 .transpose()?,
+            targets_incremental,
             #[allow(clippy::unnecessary_cast)]
             filesystem_available_bytes: filesystem(&self.dir)
                 .map(|s| (s.f_bavail as u64).saturating_mul(s.f_bsize as u64)),
@@ -3782,7 +4373,7 @@ impl Store {
             database_bytes,
             entries: one("SELECT count(*) FROM entries")?,
             objects,
-            remembered_files: one("SELECT count(*) FROM stamps")?,
+            remembered_files,
             counters,
             unrecorded: self.noted("unrecorded"),
             only_there: self.noted("only_there"),
@@ -3840,17 +4431,26 @@ impl Drop for Store {
 }
 
 /// Lock-free mirror of `Store::holds` for parallel existing-target restore
-/// checks (`fresh` and `undo`). Returns `(holds, optional_learned_stamp,
-/// newly_hashed_bytes)`.
+/// checks (`fresh` and `undo`). Accepts pre-fetched metadata to avoid double
+/// `stat()` calls and returns `(holds, optional_learned_stamp, newly_hashed_bytes)`.
 fn holds_readonly(
     output: &crate::manifest::Output,
     dest: &Path,
+    pre_meta: Option<&fs::Metadata>,
     roots: &Roots,
     known: &HashMap<(u64, u64), (Stamp, Digest)>,
     shared: Option<&SharedStamps>,
 ) -> (bool, Option<(Stamp, Digest)>, u64) {
-    let Ok(meta) = fs::symlink_metadata(dest) else {
-        return (false, None, 0);
+    let owned_meta;
+    let meta = match pre_meta {
+        Some(m) => m,
+        None => match fs::symlink_metadata(dest) {
+            Ok(m) => {
+                owned_meta = m;
+                &owned_meta
+            }
+            Err(_) => return (false, None, 0),
+        },
     };
     if !meta.is_file() || meta.permissions().mode() & 0o777 != output.mode & 0o777 {
         return (false, None, 0);
@@ -3876,7 +4476,7 @@ fn holds_readonly(
     if meta.len() != output.size {
         return (false, None, 0);
     }
-    let stamp = Stamp::of(&meta);
+    let stamp = Stamp::of(meta);
     if let Some((_, d)) = known
         .get(&(stamp.dev, stamp.ino))
         .filter(|(k, _)| k == &stamp)
@@ -3905,30 +4505,11 @@ fn holds_readonly(
 
 fn write_bookkeeping(
     tx: &Transaction<'_>,
-    learned: &[(Stamp, Digest)],
     counts: &BTreeMap<String, i64>,
     used: &[Digest],
     noted: &[Digest],
     time: i64,
 ) -> Result<()> {
-    if !learned.is_empty() {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO stamps VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(dev,ino) DO UPDATE SET
-             size=excluded.size,mtime=excluded.mtime,ctime=excluded.ctime,
-             digest=excluded.digest,seen=excluded.seen",
-        )?;
-        for (stamp, digest) in learned {
-            stmt.execute(params![
-                stamp.dev as i64,
-                stamp.ino as i64,
-                stamp.size as i64,
-                stamp.mtime,
-                stamp.ctime,
-                digest,
-                time
-            ])?;
-        }
-    }
     if !used.is_empty() {
         let mut stmt = tx.prepare_cached("UPDATE entries SET used=?1 WHERE key=?2")?;
         for key in used {
@@ -3955,21 +4536,24 @@ fn add(tx: &Transaction<'_>, name: &str, value: i64) -> Result<()> {
     Ok(())
 }
 
-/// Remove an entry, and every object only it referred to.
+/// Remove an entry, any whole-build seed pointing to it, and every object only
+/// it referred to.
 fn remove_entry(tx: &Transaction<'_>, dir: &Path, id: i64) -> Result<()> {
     let objects: Vec<Digest> = tx
         .prepare_cached("SELECT DISTINCT object FROM outputs WHERE entry=?1")?
         .query_map([id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let size: Option<i64> = tx
+    let removed: Option<(Digest, i64)> = tx
         .prepare_cached(
-            "DELETE FROM entries WHERE id=?1 RETURNING length(manifest)+length(detail)",
+            "DELETE FROM entries WHERE id=?1 RETURNING key, length(manifest)+length(detail)",
         )?
-        .query_row([id], |r| r.get(0))
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let Some(size) = size else {
+    let Some((key, size)) = removed else {
         return Ok(());
     };
+    tx.prepare_cached("DELETE FROM builds WHERE key=?1")?
+        .execute([&key])?;
     let mut freed = ENTRY_OVERHEAD as i64 + size;
     for digest in objects {
         let gone: Option<(i64, bool)> = tx
@@ -4003,19 +4587,46 @@ fn reason_bucket(recipe: &Digest) -> i64 {
     u16::from_le_bytes([recipe[0], recipe[1]]) as i64
 }
 
-/// When more than `limit` is stored, remove the least valuable older entries
+/// When more than `limit` is stored — or when filesystem free space drops below
+/// `JATO_MIN_FREE` for a large cache — remove the least valuable older entries
 /// until no more than `target` is. Entries used within the last minute follow
 /// strict recency; older entries receive up to one hour of protection scaled
 /// by the build time they saved (`cost_ms`).
-fn evict(tx: &Transaction<'_>, dir: &Path, limit: u64, target: u64) -> Result<()> {
+fn evict(
+    tx: &Transaction<'_>,
+    dir: &Path,
+    limit: u64,
+    target: u64,
+    enforce_headroom: bool,
+) -> Result<()> {
     let mut used = usage(tx)?;
-    if used <= limit {
+    let mut effective_limit = limit;
+    let mut effective_target = target;
+    if enforce_headroom && used > HEADROOM_MIN_KEEP {
+        let min_free = min_free_bytes(dir);
+        #[allow(clippy::unnecessary_cast)]
+        if min_free > 0
+            && let Some(info) = filesystem(dir)
+        {
+            let avail = (info.f_bavail as u64).saturating_mul(info.f_bsize as u64);
+            if avail < min_free {
+                let deficit = min_free - avail;
+                let headroom_limit = used.saturating_sub(deficit).max(HEADROOM_MIN_KEEP);
+                if headroom_limit < effective_limit {
+                    effective_limit = headroom_limit;
+                    effective_target =
+                        effective_target.min(effective_limit.saturating_sub(effective_limit / 10));
+                }
+            }
+        }
+    }
+    if used <= effective_limit {
         return Ok(());
     }
     let before = used;
     let mut evicted = 0i64;
     let cutoff = now() - 60_000_000;
-    while used > target {
+    while used > effective_target {
         let batch: Vec<(i64, Digest)> = tx
             .prepare_cached(
                 "SELECT id,recipe FROM entries
@@ -4034,7 +4645,7 @@ fn evict(tx: &Transaction<'_>, dir: &Path, limit: u64, target: u64) -> Result<()
             remove_entry(tx, dir, id)?;
             evicted += 1;
             used = usage(tx)?;
-            if used <= target {
+            if used <= effective_target {
                 break;
             }
         }
@@ -4046,45 +4657,115 @@ fn evict(tx: &Transaction<'_>, dir: &Path, limit: u64, target: u64) -> Result<()
     Ok(())
 }
 
-/// Remove what interrupted commands left: object files the index does not
-/// know, and old lock files.
-fn sweep_strays(tx: &Transaction<'_>, dir: &Path) -> Result<()> {
-    let old = |entry: &fs::DirEntry, age: u64| {
-        entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t < SystemTime::now() - Duration::from_secs(age))
-    };
-    for lock in fs::read_dir(dir.join("locks"))
+fn entry_older_than(entry: &fs::DirEntry, age_secs: u64, now: SystemTime) -> bool {
+    entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| now.duration_since(t).unwrap_or_default() >= Duration::from_secs(age_secs))
+}
+
+fn temp_pid_dead(name: &str) -> bool {
+    let rest = name
+        .strip_prefix("tmp-clone-")
+        .or_else(|| name.strip_prefix("tmp-"))
+        .or_else(|| name.strip_prefix("remote-"))
+        .or_else(|| name.strip_prefix("probe-"));
+    rest.and_then(|s| s.split('-').next())
+        .and_then(|p| p.parse::<u32>().ok())
+        .is_some_and(|pid| !crate::sweep::pid_alive(pid))
+}
+
+/// Remove orphaned staging temp files (`tmp-*`, `remote-*`) directly under
+/// `objects/`.
+fn sweep_temp_objects(dir: &Path) {
+    let now = SystemTime::now();
+    for entry in fs::read_dir(dir.join("objects"))
         .into_iter()
         .flatten()
         .flatten()
     {
-        if old(&lock, 86_400) {
-            // What an interrupted look at the compiler left behind is a
-            // directory; a lock is a file, and so are the places in `jobs`,
-            // which stay.
-            if lock.file_name().to_string_lossy().starts_with("probe-") {
-                let _ = fs::remove_dir_all(lock.path());
-            } else {
-                let _ = fs::remove_file(lock.path());
-            }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if (name.starts_with("tmp-") || name.starts_with("remote-"))
+            && (entry_older_than(&entry, 7200, now)
+                || (entry_older_than(&entry, 3600, now) && temp_pid_dead(&name)))
+        {
+            let _ = fs::remove_file(entry.path());
         }
     }
-    for shard in fs::read_dir(dir.join("objects"))
+}
+
+/// Remove stale lock and probe files under `locks/` without disturbing active
+/// locks, `jobs/`, or maintenance markers.
+fn sweep_stale_locks(dir: &Path, max_removals: Option<usize>) {
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in fs::read_dir(dir.join("locks"))
         .into_iter()
         .flatten()
         .flatten()
     {
-        let name = shard.file_name();
+        if let Some(cap) = max_removals
+            && removed >= cap
+        {
+            break;
+        }
+        let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("tmp-") {
-            if old(&shard, 3600) {
-                let _ = fs::remove_file(shard.path());
-            }
+        if name == "jobs"
+            || name.starts_with("maintain.")
+            || name.starts_with("target-")
+            || name.starts_with("maps-")
+            || name.starts_with("held-")
+            || name.starts_with("turn-")
+        {
             continue;
         }
-        for file in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+        if name.starts_with("probe-") {
+            if entry_older_than(&entry, 86_400, now)
+                || (entry_older_than(&entry, 3600, now) && temp_pid_dead(&name))
+            {
+                let _ = fs::remove_dir_all(entry.path());
+                removed += 1;
+            }
+        } else if name.starts_with("mark-") {
+            let is_tmp = name.contains(".tmp-");
+            let age = if is_tmp { 3600 } else { 14 * 86_400 };
+            if entry_older_than(&entry, age, now) {
+                let _ = fs::remove_file(entry.path());
+                removed += 1;
+            }
+        } else if name.len() == 40
+            && name.bytes().all(|b| b.is_ascii_hexdigit())
+            && entry_older_than(&entry, 86_400, now)
+        {
+            let _ = fs::remove_file(entry.path());
+            removed += 1;
+        }
+    }
+}
+
+/// Remove unknown object files in `count` hex shards starting at `start_shard`.
+/// If `min_age_secs` is `Some`, only removes files older than that threshold.
+fn sweep_object_shards(
+    tx: &Transaction<'_>,
+    dir: &Path,
+    start_shard: u32,
+    count: u32,
+    min_age_secs: Option<u64>,
+) -> Result<()> {
+    let now = SystemTime::now();
+    let objects_dir = dir.join("objects");
+    for offset in 0..count {
+        let shard_num = (start_shard + offset) % 256;
+        let name = format!("{shard_num:02x}");
+        let shard_path = objects_dir.join(&name);
+        for file in fs::read_dir(&shard_path).into_iter().flatten().flatten() {
+            if let Some(min_age) = min_age_secs
+                && !entry_older_than(&file, min_age, now)
+            {
+                continue;
+            }
             let rest = file.file_name();
             let rest = rest.to_string_lossy();
             let text = format!("{name}{}", rest.trim_end_matches(".zst"));
@@ -4105,6 +4786,14 @@ fn sweep_strays(tx: &Transaction<'_>, dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Remove what interrupted commands left: object files the index does not
+/// know, and old lock files.
+fn sweep_strays(tx: &Transaction<'_>, dir: &Path) -> Result<()> {
+    sweep_stale_locks(dir, None);
+    sweep_temp_objects(dir);
+    sweep_object_shards(tx, dir, 0, 256, None)
 }
 
 /// Remove the files of cache formats before this one, which nothing can
@@ -4413,5 +5102,222 @@ mod tests {
         let mb2 = fs::metadata(&b).unwrap();
         assert_eq!((ma2.dev(), ma2.ino()), (mb2.dev(), mb2.ino()));
         assert_eq!(ma2.nlink(), 2);
+    }
+
+    #[test]
+    fn stamps_db_prefetches_only_requested_inodes_and_prunes_by_age_and_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone()).unwrap();
+        let now_us = now();
+        // Seed 60 stamps: 20 older than 7 days, 40 recent.
+        {
+            let conn = store.stamps_conn().unwrap();
+            let tx = WriteTransaction::begin_with_lock(conn, &cache, "stamps-writer.lock").unwrap();
+            for i in 0..60u64 {
+                let seen = if i < 20 {
+                    now_us - STAMPS_MAX_AGE_US - 10_000_000 - i as i64
+                } else {
+                    now_us - (60 - i) as i64 * 1_000
+                };
+                tx.execute(
+                    "INSERT INTO stamps VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![1i64, i as i64, 100i64, 1i64, 1i64, [i as u8; 32], seen],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        // prefetch_stamps must load ONLY the 3 requested inodes, never all 60.
+        store.prefetch_stamps(&[(1, 5), (1, 25), (1, 59), (1, 999)]);
+        assert_eq!(store.known.len(), 3);
+        assert!(store.known.contains_key(&(1, 5)));
+        assert!(store.known.contains_key(&(1, 25)));
+        assert!(store.known.contains_key(&(1, 59)));
+        assert!(!store.known.contains_key(&(1, 30)));
+
+        // Verify prune removes the 20 stale rows (> 7 days) and keeps the 40 fresh ones.
+        let conn = store.stamps_conn().unwrap();
+        let removed = prune_stamps_db(&cache, conn, true).unwrap();
+        assert_eq!(removed, 20);
+        let remaining: u64 = conn
+            .query_row("SELECT count(*) FROM stamps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 40);
+        let auto_vacuum: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2, "stamps db must use INCREMENTAL auto_vacuum");
+    }
+
+    #[test]
+    fn remove_entry_cleans_builds_and_failed_commit_leaves_no_orphan_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone()).unwrap();
+        store.clone = false;
+        store.force_packed = true;
+        let roots = Roots::default();
+        let src = dir.path().join("a.bin");
+        fs::write(&src, b"hello object").unwrap();
+        let mut staged = vec![store.stage(&src, &roots).unwrap()];
+        let digest = staged[0].digest;
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let mut manifest = Manifest::default();
+        manifest.outputs.push(crate::manifest::Output {
+            root: crate::roots::ABSOLUTE,
+            path: dir.path().join("out/a.bin"),
+            digest,
+            size: staged[0].size,
+            mode: staged[0].mode,
+            encoding: staged[0].encoding,
+        });
+        manifest.detail = *blake3::hash(&detail).as_bytes();
+        let recipe = [3u8; 32];
+        let key = store
+            .commit("whole build", &recipe, &manifest, &detail, 10, &mut staged)
+            .unwrap()
+            .unwrap();
+        store.note_whole_build(&recipe, &key, 1, &[4u8; 32], 1);
+        let builds_before: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM builds WHERE key=?1", [&key], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(builds_before, 1);
+
+        // Retiring the entry must also remove its `builds` row.
+        store.retire(&key);
+        let builds_after: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM builds WHERE key=?1", [&key], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(builds_after, 0);
+
+        // A failed commit referencing a missing second object must roll back
+        // and clean up the first staged object file it moved into `objects/`.
+        let src2 = dir.path().join("b.bin");
+        fs::write(&src2, b"second staged object").unwrap();
+        let mut staged2 = vec![store.stage(&src2, &roots).unwrap()];
+        let digest2 = staged2[0].digest;
+        let packed2 = staged2[0].packed;
+        let mut bad_manifest = Manifest::default();
+        bad_manifest.outputs.push(crate::manifest::Output {
+            root: crate::roots::ABSOLUTE,
+            path: dir.path().join("out/b.bin"),
+            digest: digest2,
+            size: staged2[0].size,
+            mode: staged2[0].mode,
+            encoding: staged2[0].encoding,
+        });
+        // Missing object digest not in `objects` or `staged2`.
+        bad_manifest.outputs.push(crate::manifest::Output {
+            root: crate::roots::ABSOLUTE,
+            path: dir.path().join("out/missing.bin"),
+            digest: [0xee; 32],
+            size: 10,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        });
+        bad_manifest.detail = *blake3::hash(&detail).as_bytes();
+        let err = store.commit(
+            "compiler",
+            &[5u8; 32],
+            &bad_manifest,
+            &detail,
+            1,
+            &mut staged2,
+        );
+        assert!(err.is_err());
+        assert!(
+            !object_path(&cache, &digest2, packed2).exists(),
+            "failed commit must not leave moved object file orphaned"
+        );
+    }
+
+    #[test]
+    fn maintenance_and_gc_clean_strays_legacy_stamps_and_reclaim_freelist() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone()).unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        let set_old = |p: &Path| {
+            let d = old_time.duration_since(UNIX_EPOCH).unwrap();
+            let ts = libc::timespec {
+                tv_sec: d.as_secs() as _,
+                tv_nsec: 0,
+            };
+            let times = [ts, ts];
+            let cp = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe { libc::utimensat(libc::AT_FDCWD, cp.as_ptr(), times.as_ptr(), 0) },
+                0
+            );
+        };
+
+        // Plant strays: dead-PID tmp object, orphan shard object, stale 40-hex lock,
+        // stale probe dir, stale mark file, and active target lock (must survive).
+        let stray_tmp = cache.join("objects/tmp-999999-0");
+        fs::write(&stray_tmp, b"leaked staging").unwrap();
+        set_old(&stray_tmp);
+
+        let shard = cache.join("objects/00");
+        fs::create_dir_all(&shard).unwrap();
+        let orphan_obj = shard.join("a".repeat(62));
+        fs::write(&orphan_obj, b"orphan").unwrap();
+        set_old(&orphan_obj);
+
+        let stale_lock = cache.join("locks").join("a".repeat(40));
+        fs::write(&stale_lock, b"").unwrap();
+        set_old(&stale_lock);
+
+        let stale_probe = cache.join("locks/probe-999999-0");
+        fs::create_dir_all(&stale_probe).unwrap();
+        set_old(&stale_probe);
+
+        let target_lock = cache.join("locks/target-0123456789abcdef0123456789abcdef");
+        fs::write(&target_lock, b"").unwrap();
+        set_old(&target_lock);
+
+        // Plant legacy stamps rows in index-v2.sqlite3.
+        {
+            let tx = WriteTransaction::begin(&store.conn, &cache).unwrap();
+            for i in 0..50i64 {
+                tx.execute(
+                    "INSERT INTO stamps VALUES(1,?1,10,1,1,?2,1)",
+                    params![i, [1u8; 32]],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // Run automatic periodic maintenance.
+        store.maybe_maintain();
+        assert!(!stray_tmp.exists());
+        assert!(
+            !orphan_obj.exists(),
+            "shard 00 should be swept on first pass"
+        );
+        assert!(!stale_lock.exists());
+        assert!(!stale_probe.exists());
+        assert!(target_lock.exists(), "target locks must stay intact");
+        let legacy_left: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM stamps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy_left, 0);
+
+        // Verify gc preserves INCREMENTAL auto_vacuum.
+        let report = store.prune(None).unwrap();
+        assert_eq!(report.evicted, 0);
+        let av: i64 = store
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(av, 2);
     }
 }

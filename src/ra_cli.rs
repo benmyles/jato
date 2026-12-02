@@ -33,6 +33,24 @@ use std::time::{Duration, Instant};
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const DIAG_TIMEOUT_SECS: u64 = 600;
 const DIAG_ANALYZER_WAIT: Duration = Duration::from_secs(5);
+fn diag_analyzer_wait() -> Duration {
+    let secs = env::var("JATO_DIAG_ANALYZER_WAIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DIAG_ANALYZER_WAIT.as_secs());
+    Duration::from_secs(secs)
+}
+
+fn filter_git_changes(changes: &mut GitChanges, dirs: &[PathBuf]) {
+    changes
+        .present
+        .retain(|p| dirs.iter().any(|d| p.starts_with(d)));
+    changes
+        .removed
+        .retain(|p| dirs.iter().any(|d| p.starts_with(d)));
+}
+
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 const DIAG_HELP: &str = "\
@@ -479,11 +497,13 @@ impl CliLspSession {
                 let wait = until.saturating_duration_since(Instant::now());
                 if wait.is_zero() {
                     self.notify("$/cancelRequest", json!({"id": id}))?;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Jato waited five seconds for analyzer diagnostics",
-                    )
-                    .into());
+                    let wait_secs = diag_analyzer_wait().as_secs();
+                    let msg = if wait_secs == 5 {
+                        "Jato waited five seconds for analyzer diagnostics".to_owned()
+                    } else {
+                        format!("Jato waited {wait_secs} seconds for analyzer diagnostics")
+                    };
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg).into());
                 }
                 // Apply the short wait only at a frame boundary. Once a frame starts,
                 // finish reading it so the same socket can safely request editor text.
@@ -1362,12 +1382,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     target_files.sort();
     target_files.dedup();
 
-    let compiler = CompilerCheck {
-        workspace: &workspace_root,
-        base: &canon_cwd,
-        deadline,
-        timeout_secs,
-    };
+    let compiler = CompilerCheck::new(&workspace_root, &canon_cwd, deadline, timeout_secs);
     let mut buffers = Vec::new();
     let mut compiler_ran = use_check;
     let mut unverified = Vec::new();
@@ -1384,11 +1399,34 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         if let Some(mp) = &manifest_path {
             selection.extend([OsString::from("--manifest-path"), mp.as_os_str().to_owned()]);
         }
-        compiler.run(&selection, &target_files, max_sev, None, None)?
+        compiler.run(&selection, true, &target_files, max_sev, None, None)?
     } else {
+        let explicit_files = !files_arg.is_empty();
         let modified = git_modified_rs_files(&workspace_root);
         let tracked = modified.is_some();
-        let modified = modified.unwrap_or_default();
+        let mut modified = modified.unwrap_or_default();
+        let scope_dirs: Option<Vec<PathBuf>> = if explicit_files && tracked {
+            let immediate: Vec<PathBuf> = target_files
+                .iter()
+                .map(|p| nearest_crate_root(p.parent().unwrap_or(p)))
+                .collect();
+            // In a single-crate workspace where the crate root is the workspace
+            // root itself, scoping changes nothing and avoids spawning metadata.
+            let dirs = if immediate.iter().any(|d| d == &workspace_root) {
+                None
+            } else {
+                compiler
+                    .relevant_dirs(&target_files)
+                    .ok()
+                    .filter(|d| !d.is_empty())
+            };
+            if let Some(ref d) = dirs {
+                filter_git_changes(&mut modified, d);
+            }
+            dirs
+        } else {
+            None
+        };
         if target_files.is_empty() {
             if workspace_all {
                 collect_rs_files(&workspace_root, &mut target_files)?;
@@ -1423,7 +1461,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 }
             }
             let analyzer_until = if sess.supports_snapshots {
-                (Instant::now() + DIAG_ANALYZER_WAIT).min(deadline)
+                (Instant::now() + diag_analyzer_wait()).min(deadline)
             } else {
                 deadline
             };
@@ -1466,10 +1504,16 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             unverified = verification.unverified;
             unverified_files = verification.unverified_files;
             sess.close();
-            if tracked && git_modified_rs_files(&workspace_root).as_ref() != Some(&modified) {
-                bail!(
-                    "The set of edited Rust files changed during diagnostics. Run `jato diag` again."
-                );
+            if tracked {
+                let mut after = git_modified_rs_files(&workspace_root);
+                if let (Some(ch), Some(dirs)) = (&mut after, &scope_dirs) {
+                    filter_git_changes(ch, dirs);
+                }
+                if after.as_ref() != Some(&modified) {
+                    bail!(
+                        "The set of edited Rust files changed during diagnostics. Run `jato diag` again."
+                    );
+                }
             }
             sess.check_disk_snapshots()?;
             buffers = sess.buffer_notes(&canon_cwd, json_out);
@@ -1529,10 +1573,24 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         if !unverified.is_empty() {
             eprintln!("Inference check incomplete: rustc did not verify this source view.");
         }
-        for file in &unverified_files {
-            eprintln!(
-                "Diagnostics incomplete for {file}: the analyzer returned no findings and rustc could not confirm coverage of this source view."
-            );
+        if errors > 0 || check_failed {
+            if !unverified_files.is_empty() {
+                eprintln!(
+                    "note: {} other selected {} could not be verified because compilation failed",
+                    unverified_files.len(),
+                    if unverified_files.len() == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    }
+                );
+            }
+        } else {
+            for file in &unverified_files {
+                eprintln!(
+                    "Diagnostics incomplete for {file}: the analyzer returned no findings and rustc could not confirm coverage of this source view."
+                );
+            }
         }
         if compiler_ran && check_failed && errors == 0 {
             println!("Workspace compiler check failed ({elapsed_ms} ms).");

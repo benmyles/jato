@@ -78,7 +78,7 @@ etc.) pass straight through to the real rust-analyzer binary.
 Environment
   JATO_RA_MEMORY          Total RSS budget across backends (default: 25% RAM, 4–32 GiB; 0 disables)
   JATO_RA_MAX_BACKENDS    Max concurrent rust-analyzer processes (default: 8; 0 unlimited)
-  JATO_RA_IDLE_SECS       Idle seconds before hibernating a worktree/backend (default: 600; 0 disables)
+  JATO_RA_IDLE_SECS       Idle seconds before hibernating a worktree/backend (default: 1800; 0 disables)
   JATO_RA_SHARE_WORKTREES 1 (default) shares one backend across git worktrees of a repo; 0 isolates
   JATO_RA_LAZY            1 (default) defers spawning until first file open/query; 0 spawns on init
   JATO_RA_THREADS         Worker threads per backend (default: 4–8)
@@ -90,12 +90,15 @@ Environment
   JATO_RA_SEED            1 (default) pre-seeds an empty shared cargo.targetDir from Jato's cache; 0 disables
   JATO_RA_CHECK_JATO      1 (default) routes checkOnSave through `jato check --message-format=json`; 0 disables
   JATO_RA_CHECK_ON_SAVE   0 or 1 to override rust-analyzer checkOnSave
+  JATO_RA_SYSTEMD_SCOPE   1 (default) runs daemon in its own transient systemd user scope when available; 0 disables
   JATO_RUST_ANALYZER      Explicit path to the real rust-analyzer binary
   JATO_RA_PASSTHROUGH=1   Bypass multiplexing and exec the real rust-analyzer directly
 ";
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const RSS_REFRESH_TICKS: u64 = 5;
+const RA_SWEEP_FIRST_TICK: u64 = 60;
+const RA_SWEEP_TICKS: u64 = 600;
 const RETRY_DELAY: Duration = Duration::from_millis(300);
 const MAX_CONTENT_MODIFIED_RETRIES: u8 = 12;
 const WORKSPACE_READY_WAIT: Duration = Duration::from_secs(25);
@@ -779,6 +782,63 @@ fn connect_existing(cache: &Path) -> Option<UnixStream> {
     Some(stream)
 }
 
+fn try_spawn_daemon_in_systemd_scope(exe: &Path, cache: &Path, log: Option<File>) -> Option<Child> {
+    if env::var("JATO_RA_SYSTEMD_SCOPE").as_deref() == Ok("0") {
+        return None;
+    }
+    let has_bus = env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+    let uid = unsafe { libc::geteuid() };
+    let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+    let bus_socket = runtime_dir.join("bus");
+    if !has_bus && !bus_socket.exists() {
+        return None;
+    }
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--description=Jato shared rust-analyzer daemon",
+        "--",
+    ])
+    .arg(exe)
+    .args(["rust-analyzer", "__daemon"])
+    .env("JATO_CACHE_DIR", cache)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(log.map_or_else(Stdio::null, Stdio::from));
+    if env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) && bus_socket.exists() {
+        cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().ok()
+}
+
+fn spawn_daemon_direct(exe: &Path, cache: &Path, log: Option<File>) -> Result<()> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["rust-analyzer", "__daemon"])
+        .env("JATO_CACHE_DIR", cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log.map_or_else(Stdio::null, Stdio::from));
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().context("spawning jato rust-analyzer daemon")?;
+    Ok(())
+}
+
 fn connect_or_start_daemon(cache: &Path) -> Result<UnixStream> {
     connect_or_start_daemon_until(cache, Instant::now() + Duration::from_secs(10))
 }
@@ -811,28 +871,27 @@ fn connect_or_start_daemon_until(cache: &Path, deadline: Instant) -> Result<Unix
     }
 
     let exe = own_jato_exe().context("locating current jato binary")?;
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("daemon.log"))
-        .ok();
-    let mut cmd = Command::new(&exe);
-    cmd.args(["rust-analyzer", "__daemon"])
-        .env("JATO_CACHE_DIR", cache)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log.map_or_else(Stdio::null, Stdio::from));
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
+    let open_log = || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("daemon.log"))
+            .ok()
+    };
+    let mut scoped_child = try_spawn_daemon_in_systemd_scope(&exe, cache, open_log());
+    if scoped_child.is_none() {
+        spawn_daemon_direct(&exe, cache, open_log())?;
     }
-    cmd.spawn().context("spawning jato rust-analyzer daemon")?;
 
     while Instant::now() < deadline {
         if let Some(stream) = connect_existing(cache) {
             return Ok(stream);
+        }
+        if let Some(child) = scoped_child.as_mut()
+            && child.try_wait().ok().flatten().is_some()
+        {
+            scoped_child = None;
+            spawn_daemon_direct(&exe, cache, open_log())?;
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -1737,7 +1796,7 @@ impl DaemonConfig {
         let idle_secs = env::var("JATO_RA_IDLE_SECS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(600);
+            .unwrap_or(1800);
         let parse_bool = |k: &str, default: bool| {
             env::var(k)
                 .ok()
@@ -1748,14 +1807,7 @@ impl DaemonConfig {
                 })
                 .unwrap_or(default)
         };
-        let target_name = format!(
-            "{}-ra-targets",
-            cache_dir
-                .file_name()
-                .and_then(OsStr::to_str)
-                .unwrap_or("jato")
-        );
-        let target_root = cache_dir.with_file_name(target_name);
+        let target_root = crate::sweep::ra_target_root(&cache_dir);
         Self {
             cache_dir,
             target_root,
@@ -2608,6 +2660,7 @@ struct Daemon {
     seeded_files_total: u64,
     cli_queries: u64,
     tick_count: u64,
+    sweep_busy: Arc<AtomicBool>,
     shutdown: bool,
     stop_reply: Option<UnixStream>,
 }
@@ -2636,6 +2689,7 @@ impl Daemon {
             seeded_files_total: 0,
             cli_queries: 0,
             tick_count: 0,
+            sweep_busy: Arc::new(AtomicBool::new(false)),
             shutdown: false,
             stop_reply: None,
         }
@@ -5056,7 +5110,55 @@ impl Daemon {
             }
         }
 
-        // 5. Auto-exit when no clients and no backends remain past empty grace.
+        // 5. Periodically sweep stale incremental dirs and abandoned shared
+        //    target directories in `<cache>-ra-targets` on a background thread.
+        if (self.tick_count == RA_SWEEP_FIRST_TICK
+            || self.tick_count.is_multiple_of(RA_SWEEP_TICKS))
+            && self
+                .sweep_busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let busy = Arc::clone(&self.sweep_busy);
+            let cache_dir = self.cfg.cache_dir.clone();
+            let mut active_targets: HashSet<PathBuf> = HashSet::new();
+            for b in self.backends.values() {
+                if let Some(dir) = &b.target_dir {
+                    active_targets.insert(dir.clone());
+                    active_targets.insert(sibling_check_target_dir(dir));
+                }
+            }
+            thread::spawn(move || {
+                struct Reset(Arc<AtomicBool>);
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = Reset(busy);
+                let summary = crate::sweep::sweep_ra_targets(&cache_dir, &active_targets);
+                if let Ok(mut store) = crate::cas::Store::open_at(cache_dir.clone()) {
+                    if summary.removed_dirs > 0 || summary.targets_removed > 0 {
+                        store.count(
+                            "incremental_swept_dirs",
+                            summary.removed_dirs + summary.targets_removed,
+                        );
+                        store.count("incremental_swept_bytes", summary.reclaimed_bytes);
+                    }
+                    let ra_root = crate::sweep::ra_target_root(&cache_dir);
+                    if summary.remaining_dirs > 0 || summary.removed_dirs > 0 {
+                        store.record_target_incremental(
+                            &ra_root,
+                            summary.remaining_dirs,
+                            summary.remaining_bytes,
+                        );
+                    }
+                    store.flush();
+                }
+            });
+        }
+
+        // 6. Auto-exit when no clients and no backends remain past empty grace.
         if self.clients.is_empty() && self.backends.is_empty() {
             let since = *self.empty_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= EMPTY_DAEMON_GRACE {

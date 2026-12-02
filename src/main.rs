@@ -49,6 +49,7 @@ mod roots;
 mod scan;
 #[cfg(target_os = "linux")]
 mod scripts_cache;
+mod sweep;
 #[cfg(not(target_os = "linux"))]
 mod scripts_cache {
     use anyhow::Result;
@@ -151,6 +152,21 @@ recorded and restored only by the commands above.
 Environment
   JATO_CACHE_DIR      Private local cache, default $XDG_CACHE_HOME/jato
   JATO_MAX_SIZE       Cache budget when none is stored with `jato limit`
+  JATO_MIN_FREE       Filesystem headroom to preserve before trimming large caches
+                      (default 5% of filesystem up to 50GiB; 0 disables)
+  JATO_MAX_STAMPS     Max remembered file digest stamps in stamps-v1.sqlite3
+                      (default 1000000; 0 disables row cap)
+  JATO_MAINTAIN_SECS  Interval between automatic background cache housekeeping
+                      passes in seconds (default 600; 0 disables)
+  JATO_KEEP_INCREMENTAL
+                      Newest `<crate>-<hash>` incremental dirs kept per crate
+                      in each target profile (default 2; 0 disables sweeping)
+  JATO_INCREMENTAL_GRACE
+                      Minimum age in seconds before an excess incremental dir
+                      may be reclaimed (default 3600)
+  JATO_RA_TARGET_MAX_AGE
+                      Max idle seconds before unowned `<cache>-ra-targets` dirs
+                      are removed (default 604800 = 7d; 0 disables)
   JATO_MEMORY         RAM budget for hot uncompressed objects & SQLite cache
                       (e.g. 64GiB on a 128GiB server); also `jato memory`
   JATO_JOBS           Compilers running at once across all builds using this
@@ -1003,6 +1019,35 @@ fn report(stats: &cas::Stats) -> String {
     if let Some(free) = stats.filesystem_available_bytes {
         let _ = writeln!(out, "Filesystem {} available", mib(free));
     }
+    if !stats.targets_incremental.is_empty() {
+        let total_bytes: u64 = stats.targets_incremental.iter().map(|t| t.bytes).sum();
+        let total_dirs: u64 = stats.targets_incremental.iter().map(|t| t.dirs).sum();
+        let _ = writeln!(
+            out,
+            "Targets    {} incremental across {} target(s) ({} crate dirs)",
+            mib(total_bytes),
+            stats.targets_incremental.len(),
+            total_dirs
+        );
+        for target in stats.targets_incremental.iter().take(5) {
+            let _ = writeln!(
+                out,
+                "           {}  {} ({} dirs)",
+                mib(target.bytes),
+                target.path.escape_debug(),
+                target.dirs
+            );
+        }
+    }
+    let swept_dirs = count("incremental_swept_dirs");
+    let swept_bytes = count("incremental_swept_bytes");
+    if swept_dirs > 0 {
+        let _ = writeln!(
+            out,
+            "Swept      {swept_dirs} old incremental dirs ({} reclaimed)",
+            mib(swept_bytes)
+        );
+    }
     if let Some(recent) = &stats.recent_storage {
         use std::collections::BTreeMap;
         let _ = writeln!(
@@ -1085,6 +1130,8 @@ fn report(stats: &cas::Stats) -> String {
         "test_uncacheable",
         "remote_hit",
         "remote_push",
+        "incremental_swept_dirs",
+        "incremental_swept_bytes",
     ];
     for (name, value) in &stats.counters {
         if !SHOWN.contains(&name.as_str()) {
@@ -1253,10 +1300,27 @@ fn run() -> Result<i32> {
                 .get(1)
                 .map(|a| parse_size(a.to_str().context("size must be UTF-8")?))
                 .transpose()?;
-            let (evicted, earlier) = Store::open()?.prune(limit)?;
-            println!("Evicted {evicted} results");
-            if earlier > 0 {
-                println!("Removed {} left by earlier versions of Jato", mib(earlier));
+            let report = Store::open()?.prune(limit)?;
+            println!("Evicted {} results", report.evicted);
+            if report.earlier_bytes > 0 {
+                println!(
+                    "Removed {} left by earlier versions of Jato",
+                    mib(report.earlier_bytes)
+                );
+            }
+            if report.stamps_removed > 0 {
+                println!(
+                    "Pruned {} old remembered file digests",
+                    report.stamps_removed
+                );
+            }
+            if report.ra_sweep.removed_dirs > 0 || report.ra_sweep.targets_removed > 0 {
+                println!(
+                    "Reclaimed {} from rust-analyzer targets ({} targets, {} incremental dirs)",
+                    mib(report.ra_sweep.reclaimed_bytes),
+                    report.ra_sweep.targets_removed,
+                    report.ra_sweep.removed_dirs
+                );
             }
         }
         None => return say(HELP),

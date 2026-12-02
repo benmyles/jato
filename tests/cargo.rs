@@ -108,6 +108,13 @@ impl Project {
             .env_remove("JATO_DISABLE")
             .env_remove("JATO_LOG")
             .env_remove("JATO_MAX_SIZE")
+            .env_remove("JATO_MIN_FREE")
+            .env_remove("JATO_MAX_STAMPS")
+            .env_remove("JATO_MAINTAIN_SECS")
+            .env_remove("JATO_KEEP_INCREMENTAL")
+            .env_remove("JATO_INCREMENTAL_GRACE")
+            .env_remove("JATO_SWEEP_INTERVAL")
+            .env_remove("JATO_RA_TARGET_MAX_AGE")
             .env_remove("JATO_MEMORY")
             .env_remove("JATO_KEY_ENV")
             .env_remove("JATO_OBSERVED")
@@ -8997,6 +9004,7 @@ pub fn run_calc(n: i32) -> i32 {
     let diag_clean = Command::new(jato)
         .current_dir(&repo)
         .env("JATO_CACHE_DIR", &cache)
+        .env("CARGO_TARGET_DIR", &target)
         .env("JATO_WHOLE_BUILDS", "1")
         .env("JATO_EDIT_WINDOW", "0")
         .env("JATO_BUSY", "0")
@@ -9045,6 +9053,7 @@ pub fn run_calc(n: i32) -> i32 {
     let diag_err = Command::new(jato)
         .current_dir(&repo)
         .env("JATO_CACHE_DIR", &cache)
+        .env("CARGO_TARGET_DIR", &target)
         .args(["diag", "--json"])
         .output()
         .unwrap();
@@ -9074,6 +9083,7 @@ pub fn run_calc(n: i32) -> i32 {
     let diag_fixed = Command::new(jato)
         .current_dir(&repo)
         .env("JATO_CACHE_DIR", &cache)
+        .env("CARGO_TARGET_DIR", &target)
         .args(["diag", "src/lib.rs"])
         .output()
         .unwrap();
@@ -9124,6 +9134,7 @@ pub fn run_calc(n: i32) -> i32 {
         let mut child = Command::new(jato)
             .current_dir(&repo)
             .env("JATO_CACHE_DIR", &cache)
+            .env_remove("CARGO_TARGET_DIR")
             .env("JATO_WHOLE_BUILDS", "1")
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_BUSY", "0")
@@ -9826,4 +9837,266 @@ fn orphaned_test_output_never_blocks_the_next_binary() {
             .arg(dir.path())
             .arg(env!("CARGO")),
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn automatic_incremental_sweep_bounds_target_dirs_and_reports_in_stats() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let p = Project::whole();
+    // Run an initial build so target/debug/incremental exists.
+    success(
+        p.command()
+            .env("CARGO_INCREMENTAL", "1")
+            .args(["build", "-q"]),
+    );
+    let inc = p.root.join("target/debug/incremental");
+    fs::create_dir_all(&inc).unwrap();
+
+    let set_age = |path: &Path, secs_ago: u64| {
+        let t = (SystemTime::now() - Duration::from_secs(secs_ago))
+            .duration_since(UNIX_EPOCH)
+            .unwrap();
+        let ts = libc::timespec {
+            tv_sec: t.as_secs() as _,
+            tv_nsec: 0,
+        };
+        let times = [ts, ts];
+        let cp = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, cp.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+    };
+    let plant = |name: &str, secs_ago: u64, working: bool| {
+        let dir = inc.join(name);
+        let sess = dir.join(if working {
+            "s-abc-def-working"
+        } else {
+            "s-abc-def-finalized"
+        });
+        fs::create_dir_all(&sess).unwrap();
+        let data = sess.join("dep-graph.bin");
+        fs::write(&data, vec![42u8; 32 * 1024]).unwrap();
+        let lock = dir.join("s-abc-def.lock");
+        fs::write(&lock, b"").unwrap();
+        set_age(&data, secs_ago);
+        set_age(&sess, secs_ago);
+        set_age(&lock, secs_ago);
+        set_age(&dir, secs_ago);
+        dir
+    };
+
+    let keep1 = plant("synthetic_crate-00000001a", 120, false);
+    let keep2 = plant("synthetic_crate-00000002b", 240, false);
+    let recent = plant("synthetic_crate-00000003c", 1800, false);
+    let stale1 = plant("synthetic_crate-00000004d", 7200, false);
+    let stale2 = plant("synthetic_crate-00000005e", 10800, false);
+    let active = plant("synthetic_crate-00000006f", 7200, true);
+
+    // Run a subsequent build with immediate sweep throttling enabled.
+    success(
+        p.command()
+            .env("CARGO_INCREMENTAL", "1")
+            .env("JATO_SWEEP_INTERVAL", "0")
+            .env("JATO_KEEP_INCREMENTAL", "2")
+            .env("JATO_INCREMENTAL_GRACE", "3600")
+            .args(["build", "-q"]),
+    );
+
+    assert!(keep1.exists());
+    assert!(keep2.exists());
+    assert!(recent.exists(), "dir within 1h grace must be kept");
+    assert!(active.exists(), "-working dir must never be swept");
+    assert!(!stale1.exists(), "oldest excess dir must be swept");
+    assert!(!stale2.exists(), "second oldest excess dir must be swept");
+
+    let stats = p.stats();
+    assert!(
+        stats["counters"]["incremental_swept_dirs"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "{stats}"
+    );
+    assert!(
+        stats["targets_incremental"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "{stats}"
+    );
+    let text = String::from_utf8(p.run(&["stats"]).stdout).unwrap();
+    assert!(text.contains("Targets    "), "{text}");
+    assert!(text.contains("Swept      "), "{text}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn diag_explicit_files_scope_git_changes_and_targets() {
+    let dir = scratch();
+    let ws = dir.path().join("ws");
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers=['crates/alpha','crates/beta']\nresolver='2'\n",
+    );
+    write(
+        ws.join("crates/alpha/Cargo.toml"),
+        "[package]\nname='alpha'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        ws.join("crates/alpha/src/lib.rs"),
+        "pub fn ok() -> u32 { 1 }\n",
+    );
+    write(
+        ws.join("crates/alpha/tests/broken_integ.rs"),
+        "#[test]\nfn broken() { let _: u32 = \"nope\"; }\n",
+    );
+    write(
+        ws.join("crates/beta/Cargo.toml"),
+        "[package]\nname='beta'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(ws.join("crates/beta/src/lib.rs"), "pub fn beta() {}\n");
+
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    ] {
+        success(Command::new("git").args(args).current_dir(&ws));
+    }
+
+    let state = dir.path().join("ra-state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("control"), "").unwrap();
+    fs::write(state.join("reply"), "cancel").unwrap();
+
+    let mock_ra = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ra_diag_freshness.py");
+    let jato = env!("CARGO_BIN_EXE_jato");
+    let base_cmd = || {
+        let mut cmd = Command::new(jato);
+        cmd.current_dir(&ws)
+            .env("JATO_CACHE_DIR", dir.path().join("cache"))
+            .env("CARGO_TARGET_DIR", dir.path().join("target"))
+            .env("CARGO_HOME", dir.path().join("cargo-home"))
+            .env("CARGO", env!("CARGO"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("JATO_RA_SEED", "0")
+            .env("JATO_RA_LAZY", "0")
+            .env("JATO_RA_CHECK_ON_SAVE", "0")
+            .env("JATO_RA_SYSTEMD_SCOPE", "0")
+            .env("DIAG_TEST_STATE", &state)
+            .env("JATO_RUST_ANALYZER", &mock_ra);
+        cmd
+    };
+
+    // 1. Checking alpha/src/lib.rs verifies via default lib target without
+    //    building the unrelated broken integration test.
+    let out = base_cmd()
+        .args(["diag", "crates/alpha/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["compiler_check"], "passed", "{val}");
+    assert_eq!(val["unverified_files"], serde_json::json!([]), "{val}");
+
+    // 2. Explicitly querying the broken integration test targets that test and
+    //    reports its error.
+    let out = base_cmd()
+        .args(["diag", "crates/alpha/tests/broken_integ.rs", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["compiler_check"], "failed", "{val}");
+    assert_eq!(val["errors"], 1, "{val}");
+
+    // 3. Modifying an unrelated package (`beta`) while `diag crates/alpha/src/lib.rs`
+    //    is in flight does not invalidate the run; modifying `alpha` does.
+    fs::write(state.join("reply"), "clean").unwrap();
+    let hold = state.join("hold");
+    let waiting = state.join("waiting");
+    let _ = fs::remove_file(&waiting);
+    fs::write(&hold, b"").unwrap();
+    let child = base_cmd()
+        .args([
+            "diag",
+            "crates/alpha/src/lib.rs",
+            "--json",
+            "--timeout",
+            "30",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..400 {
+        if waiting.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(waiting.exists(), "mock analyzer did not receive pull");
+    write(
+        ws.join("crates/beta/src/extra.rs"),
+        "pub fn unrelated() {}\n",
+    );
+    let _ = fs::remove_file(&hold);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "unrelated package edit should not abort diag: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = fs::remove_file(&waiting);
+    fs::write(&hold, b"").unwrap();
+    let child = base_cmd()
+        .args([
+            "diag",
+            "crates/alpha/src/lib.rs",
+            "--json",
+            "--timeout",
+            "30",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..400 {
+        if waiting.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(waiting.exists());
+    write(
+        ws.join("crates/alpha/src/extra.rs"),
+        "pub fn same_pkg() {}\n",
+    );
+    let _ = fs::remove_file(&hold);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("edited Rust files changed"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = base_cmd().args(["rust-analyzer", "stop"]).status();
 }

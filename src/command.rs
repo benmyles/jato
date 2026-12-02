@@ -4190,14 +4190,36 @@ pub fn record(
         dep_error: Option<String>,
     }
     let mut prepped: Vec<Option<PathPrep>> = if job.scope == Scope::Build && paths.len() >= 512 {
-        store.preload_stamps();
         let mut prelim_made = made.clone();
-        for (path, access) in &paths {
+        let mut inodes: Vec<(u64, u64)> = Vec::new();
+        for &(path, access) in &paths {
             if access.written && !job.state(path) {
                 let (root, rel) = roots.split(path);
                 prelim_made.insert((root, rel.to_owned()));
             }
         }
+        for &(path, access) in &paths {
+            if !job.state(path)
+                && !access.written
+                && !access.removed
+                && !access.created
+                && !access.executed
+                && access.kind == Kind::File
+                && let Some(stamp) = access.stamp
+            {
+                let (root, rel) = roots.split(path);
+                if !prelim_made.contains(&(root, rel.to_owned())) {
+                    inodes.push((stamp.dev, stamp.ino));
+                    if root == roots::TARGET
+                        && path.extension() == Some(OsStr::new("rlib"))
+                        && stamp.dev & crate::cas::RLIB_STAMP_BIT == 0
+                    {
+                        inodes.push((stamp.dev | crate::cas::RLIB_STAMP_BIT, stamp.ino));
+                    }
+                }
+            }
+        }
+        store.prefetch_stamps(&inodes);
         let known_stamps = store.known_stamps();
         let shared_stamps = store.shared_stamps().map(|s| s.as_ref());
         let most = std::thread::available_parallelism().map_or(8, |n| n.get());

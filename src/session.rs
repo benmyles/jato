@@ -1470,6 +1470,12 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             let elapsed = begun.elapsed().as_secs_f64();
             let colour = io::stderr().is_terminal();
             io::stderr().write_all(&replayed(&outcome.stderr, elapsed, quiet, colour))?;
+            if let (Some(target), Some(lock)) =
+                (job.roots.path(crate::roots::TARGET), target_lock.as_ref())
+            {
+                crate::sweep::maybe_sweep_target(target, Some(lock), &mut store);
+            }
+            store.settle();
             return Ok(outcome.code);
         }
         Ok(None) => (),
@@ -1486,14 +1492,30 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         {
             let again = copy_of(&cmd);
             let prepared = Prepared { job, store, recipe };
-            return match supervise(cmd, prepared, name, begun, true, Some(start))? {
+            return match supervise(
+                cmd,
+                prepared,
+                name,
+                begun,
+                true,
+                Some(start),
+                target_lock.as_ref(),
+            )? {
                 Supervised::Ran(code) => Ok(code),
                 Supervised::Unwatched(cmd) => {
                     drop(target_lock);
                     command::passthrough(cmd)
                 }
                 Supervised::Doubted => match prepare(&again, name)? {
-                    Some(prepared) => match supervise(again, prepared, name, begun, true, None)? {
+                    Some(prepared) => match supervise(
+                        again,
+                        prepared,
+                        name,
+                        begun,
+                        true,
+                        None,
+                        target_lock.as_ref(),
+                    )? {
                         Supervised::Ran(code) => Ok(code),
                         Supervised::Unwatched(cmd) => {
                             drop(target_lock);
@@ -1513,10 +1535,18 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             "the target is already built: leaving this build to Cargo",
         );
         store.count("build_left_to_cargo", 1);
-        return supervise_unwatched(cmd, job, store);
+        return supervise_unwatched(cmd, job, store, target_lock.as_ref());
     }
     let prepared = Prepared { job, store, recipe };
-    match make(cmd, prepared, name, begun, true, Some(&mut cache))? {
+    match make(
+        cmd,
+        prepared,
+        name,
+        begun,
+        true,
+        Some(&mut cache),
+        target_lock.as_ref(),
+    )? {
         Supervised::Ran(code) => Ok(code),
         Supervised::Unwatched(cmd) => {
             drop(target_lock);
@@ -1531,7 +1561,12 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
 /// that pools SQLite connections, deduplicates large-file hashing across
 /// concurrent crates, and runs unit recording asynchronously behind a bounded
 /// worker pool.
-fn supervise_unwatched(mut cmd: Command, job: Job, mut store: Store) -> Result<i32> {
+fn supervise_unwatched(
+    mut cmd: Command,
+    job: Job,
+    mut store: Store,
+    target_lock: Option<&std::fs::File>,
+) -> Result<i32> {
     let socket = format!(
         "jato-{}-{:x}",
         std::process::id(),
@@ -1600,6 +1635,9 @@ fn supervise_unwatched(mut cmd: Command, job: Job, mut store: Store) -> Result<i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    if let (Some(target), Some(lock)) = (job.roots.path(crate::roots::TARGET), target_lock) {
+        crate::sweep::maybe_sweep_target(target, Some(lock), &mut store);
+    }
     store.settle();
     Ok(command::exit_code(status))
 }
@@ -1616,6 +1654,7 @@ fn make(
     begun: Instant,
     whole: bool,
     cache: Option<&mut LookupCache>,
+    target_lock: Option<&std::fs::File>,
 ) -> Result<Supervised> {
     let Prepared {
         job,
@@ -1627,13 +1666,13 @@ fn make(
         .or_else(|| command::seed_from(&job, &mut store, &recipe));
     let again = (start.is_some() || job.test_build()).then(|| copy_of(&cmd));
     let prepared = Prepared { job, store, recipe };
-    match supervise(cmd, prepared, name, begun, whole, start)? {
+    match supervise(cmd, prepared, name, begun, whole, start, target_lock)? {
         Supervised::Doubted => {
             let Some(cmd) = again else {
                 bail!("the build could not be started again");
             };
             match prepare(&cmd, name)? {
-                Some(prepared) => supervise(cmd, prepared, name, begun, whole, None),
+                Some(prepared) => supervise(cmd, prepared, name, begun, whole, None, target_lock),
                 None => Ok(Supervised::Unwatched(cmd)),
             }
         }
@@ -1672,10 +1711,18 @@ pub fn ready(cmd: Command, name: &str) -> Result<Option<i32>> {
     else {
         return Ok(None);
     };
-    let _target_lock = lock_target(&mut store, &job, name);
+    let target_lock = lock_target(&mut store, &job, name);
     let mut cache = LookupCache::new(&job.roots);
     match command::reuse_cached(&job, &mut store, &recipe, true, Some(&mut cache)) {
-        Ok(Some(_)) => return Ok(None),
+        Ok(Some(_)) => {
+            if let (Some(target), Some(lock)) =
+                (job.roots.path(crate::roots::TARGET), target_lock.as_ref())
+            {
+                crate::sweep::maybe_sweep_target(target, Some(lock), &mut store);
+            }
+            store.settle();
+            return Ok(None);
+        }
         Ok(None) => (),
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
     }
@@ -1685,9 +1732,25 @@ pub fn ready(cmd: Command, name: &str) -> Result<Option<i32>> {
         {
             let again = copy_of(&cmd);
             let prepared = Prepared { job, store, recipe };
-            let res = match supervise(cmd, prepared, name, begun, false, Some(start)) {
+            let res = match supervise(
+                cmd,
+                prepared,
+                name,
+                begun,
+                false,
+                Some(start),
+                target_lock.as_ref(),
+            ) {
                 Ok(Supervised::Doubted) => prepare(&again, name).and_then(|p| match p {
-                    Some(prepared) => supervise(again, prepared, name, begun, false, None),
+                    Some(prepared) => supervise(
+                        again,
+                        prepared,
+                        name,
+                        begun,
+                        false,
+                        None,
+                        target_lock.as_ref(),
+                    ),
                     None => Ok(Supervised::Unwatched(again)),
                 }),
                 other => other,
@@ -1706,7 +1769,15 @@ pub fn ready(cmd: Command, name: &str) -> Result<Option<i32>> {
     }
     let verify_tests = job.test_build();
     let prepared = Prepared { job, store, recipe };
-    let code = match make(cmd, prepared, name, begun, false, Some(&mut cache)) {
+    let code = match make(
+        cmd,
+        prepared,
+        name,
+        begun,
+        false,
+        Some(&mut cache),
+        target_lock.as_ref(),
+    ) {
         Err(e) if verify_tests => return Err(e),
         Ok(Supervised::Doubted) if verify_tests => {
             bail!("Cargo could not verify the prepared test artifacts")
@@ -1756,6 +1827,7 @@ fn supervise(
     begun: Instant,
     whole: bool,
     start: Option<command::Start>,
+    target_lock: Option<&std::fs::File>,
 ) -> Result<Supervised> {
     let Prepared {
         job,
@@ -2039,6 +2111,9 @@ fn supervise(
         let _ = command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts));
     }
     drop(parts);
+    if let (Some(target), Some(lock)) = (job.roots.path(crate::roots::TARGET), target_lock) {
+        crate::sweep::maybe_sweep_target(target, Some(lock), &mut store);
+    }
     store.settle();
     Ok(Supervised::Ran(ran.code))
 }

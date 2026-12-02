@@ -27,11 +27,44 @@ pub(super) struct CompilerCheck<'a> {
     pub(super) base: &'a Path,
     pub(super) deadline: Instant,
     pub(super) timeout_secs: u64,
+    metadata: std::cell::OnceCell<Value>,
 }
 
-// Use files so a verbose Cargo child cannot block on pipe capacity or leave
-// the caller hanging if a descendant inherits its output descriptors.
-impl CompilerCheck<'_> {
+impl<'a> CompilerCheck<'a> {
+    pub(super) fn new(
+        workspace: &'a Path,
+        base: &'a Path,
+        deadline: Instant,
+        timeout_secs: u64,
+    ) -> Self {
+        Self {
+            workspace,
+            base,
+            deadline,
+            timeout_secs,
+            metadata: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn workspace_metadata(&self) -> Result<&Value> {
+        if let Some(m) = self.metadata.get() {
+            return Ok(m);
+        }
+        let mut cmd = crate::cargo_command(&[], crate::CargoOptions::default())?;
+        cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
+        let (status, out, err) = self.capture(cmd)?;
+        if !status.success() {
+            bail!(
+                "could not identify the Cargo packages for compiler verification: {}",
+                std::io::read_to_string(err)?
+            );
+        }
+        let metadata: Value = serde_json::from_reader(out)?;
+        let _ = self.metadata.set(metadata);
+        Ok(self.metadata.get().unwrap())
+    }
+    // Use files so a verbose Cargo child cannot block on pipe capacity or leave
+    // the caller hanging if a descendant inherits its output descriptors.
     fn capture(&self, mut cmd: Command) -> Result<(ExitStatus, fs::File, fs::File)> {
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
@@ -116,13 +149,16 @@ impl CompilerCheck<'_> {
             scope = self.package_scope(&suspects)?;
             verification.packages.extend(scope.packages.iter().cloned());
             if !verification.packages.is_empty() {
-                let selection = verification
+                let pkg_selection = verification
                     .packages
                     .iter()
                     .flat_map(|p| [OsString::from("-p"), p.clone()])
                     .collect::<Vec<_>>();
+                let (first_selection, first_all_targets) =
+                    scope.initial_check_args(&suspects, &pkg_selection, &before);
                 let result = self.run(
-                    &selection,
+                    &first_selection,
+                    first_all_targets,
                     target_files,
                     max_sev,
                     Some(&mut scope),
@@ -133,6 +169,40 @@ impl CompilerCheck<'_> {
                         compiler = items;
                         verification.failed = failed;
                         verification.other_failed = other;
+                        // If a targeted check (lib/bins or single test) passed
+                        // without covering every suspect file (for example a
+                        // helper module included only under `#[cfg(test)]` or
+                        // an unreferenced file), escalate once to `--all-targets`
+                        // so coverage remains sound.
+                        if !first_all_targets && !failed {
+                            let errors_so_far: BTreeSet<_> = compiler
+                                .iter()
+                                .filter(|d| d.severity == "error")
+                                .map(|d| self.base.join(&d.file))
+                                .collect();
+                            let uncovered = suspects
+                                .iter()
+                                .any(|p| !scope.covered.contains(p) && !errors_so_far.contains(p));
+                            if uncovered {
+                                match self.run(
+                                    &pkg_selection,
+                                    true,
+                                    target_files,
+                                    max_sev,
+                                    Some(&mut scope),
+                                    snapshot.as_ref(),
+                                ) {
+                                    Ok((more_items, more_failed, more_other)) => {
+                                        compiler.extend(more_items);
+                                        compiler.sort();
+                                        compiler.dedup();
+                                        verification.failed |= more_failed;
+                                        verification.other_failed |= more_other;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
                     }
                     Err(e)
                         if snapshot.is_some()
@@ -194,17 +264,80 @@ impl CompilerCheck<'_> {
         Ok(verification)
     }
 
-    fn package_scope(&self, files: &BTreeSet<PathBuf>) -> Result<CheckScope> {
-        let mut cmd = crate::cargo_command(&[], crate::CargoOptions::default())?;
-        cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
-        let (status, out, err) = self.capture(cmd)?;
-        if !status.success() {
-            bail!(
-                "could not identify the Cargo packages for compiler verification: {}",
-                std::io::read_to_string(err)?
-            );
+    /// Package directories owning `files`, plus transitive local workspace
+    /// path-dependency package directories. Used to scope `git status`
+    /// synchronization and stale-view detection when explicit files are queried.
+    pub(super) fn relevant_dirs(&self, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let metadata = self.workspace_metadata()?;
+        let members = metadata["packages"]
+            .as_array()
+            .context("missing Cargo packages")?;
+        let mut dir_by_name: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut deps_by_dir: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+        let mut pkg_entries: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        for pkg in members {
+            let Some(manifest) = pkg["manifest_path"].as_str().map(Path::new) else {
+                continue;
+            };
+            let Some(dir) = manifest.parent() else {
+                continue;
+            };
+            let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if let Some(name) = pkg["name"].as_str() {
+                dir_by_name.insert(name.to_owned(), canon_dir.clone());
+            }
+            let target_srcs: Vec<PathBuf> = pkg["targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t["src_path"].as_str())
+                .map(|p| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)))
+                .collect();
+            pkg_entries.push((canon_dir.clone(), target_srcs));
+            let mut dep_dirs = Vec::new();
+            for dep in pkg["dependencies"].as_array().into_iter().flatten() {
+                if let Some(path) = dep["path"].as_str() {
+                    let p = PathBuf::from(path);
+                    dep_dirs.push(fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+            deps_by_dir.insert(canon_dir, dep_dirs);
         }
-        let metadata: Value = serde_json::from_reader(out)?;
+        // Also resolve any workspace dependencies named without explicit `path`
+        // (though `--no-deps` populates `path` for all path deps).
+        let _ = dir_by_name;
+        let mut queue: Vec<PathBuf> = Vec::new();
+        let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+        for file in files {
+            let owner = pkg_entries
+                .iter()
+                .filter_map(|(dir, srcs)| {
+                    let exact = srcs.iter().any(|p| p == file);
+                    (exact || file.starts_with(dir))
+                        .then_some(((exact, dir.components().count()), dir))
+                })
+                .max_by_key(|(rank, _)| *rank)
+                .map(|(_, dir)| dir.clone());
+            if let Some(dir) = owner
+                && seen.insert(dir.clone())
+            {
+                queue.push(dir);
+            }
+        }
+        while let Some(dir) = queue.pop() {
+            if let Some(deps) = deps_by_dir.get(&dir) {
+                for dep in deps {
+                    if seen.insert(dep.clone()) {
+                        queue.push(dep.clone());
+                    }
+                }
+            }
+        }
+        Ok(seen.into_iter().collect())
+    }
+
+    fn package_scope(&self, files: &BTreeSet<PathBuf>) -> Result<CheckScope> {
+        let metadata = self.workspace_metadata()?;
         let members = metadata["packages"]
             .as_array()
             .context("missing Cargo packages")?;
@@ -222,17 +355,37 @@ impl CompilerCheck<'_> {
                     (target || file.starts_with(dir)).then_some((
                         (target, dir.components().count()),
                         manifest,
+                        dir,
                         pkg["name"].as_str()?,
+                        pkg["targets"].as_array()?,
                     ))
                 })
-                .max_by_key(|(rank, _, _)| *rank);
-            if let Some((_, manifest, name)) = owner {
+                .max_by_key(|(rank, ..)| *rank);
+            if let Some((_, manifest, dir, name, targets)) = owner {
                 scope.packages.insert(OsString::from(name));
                 scope
                     .by_manifest
                     .entry(manifest.to_owned())
                     .or_default()
                     .insert(file.clone());
+                scope.pkg_dir_by_file.insert(file.clone(), dir.to_owned());
+                if let Some(exact) = targets.iter().find_map(|t| {
+                    let src = Path::new(t["src_path"].as_str()?);
+                    if src != file {
+                        return None;
+                    }
+                    let tname = t["name"].as_str()?;
+                    let kind = t["kind"].as_array()?.first()?.as_str()?;
+                    let flag = match kind {
+                        "test" => "--test",
+                        "example" => "--example",
+                        "bench" => "--bench",
+                        _ => return None,
+                    };
+                    Some((OsString::from(name), flag, OsString::from(tname)))
+                }) {
+                    scope.exact_target_by_file.insert(file.clone(), exact);
+                }
             }
         }
         Ok(scope)
@@ -241,6 +394,7 @@ impl CompilerCheck<'_> {
     pub(super) fn run(
         &self,
         selection: &[OsString],
+        all_targets: bool,
         filter_files: &[PathBuf],
         max_sev: u8,
         mut scope: Option<&mut CheckScope>,
@@ -248,9 +402,11 @@ impl CompilerCheck<'_> {
     ) -> Result<(Vec<DiagItem>, bool, bool)> {
         let mut cmd =
             Command::new(crate::ra::own_jato_exe().context("locating current jato binary")?);
-        cmd.arg("check")
-            .args(selection)
-            .args(["--all-targets", "--message-format=json"]);
+        cmd.arg("check").args(selection);
+        if all_targets {
+            cmd.arg("--all-targets");
+        }
+        cmd.arg("--message-format=json");
         if let Some(files) = snapshot {
             files.apply(&mut cmd)?;
         }
@@ -417,10 +573,65 @@ impl CompilerCheck<'_> {
 pub(super) struct CheckScope {
     packages: BTreeSet<OsString>,
     by_manifest: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    pkg_dir_by_file: BTreeMap<PathBuf, PathBuf>,
+    exact_target_by_file: BTreeMap<PathBuf, (OsString, &'static str, OsString)>,
     covered: BTreeSet<PathBuf>,
 }
 
 impl CheckScope {
+    /// Choose the cheapest sound initial `jato check` target selection for
+    /// `suspects`:
+    /// - If every suspect maps to explicit `--test`/`--example`/`--bench`
+    ///   targets inside a single package, check only those targets.
+    /// - If no suspect lives in `tests/`/`examples/`/`benches/` and none
+    ///   contains `cfg(test)` or `#[test]`, check Cargo's default targets
+    ///   (library + binaries, skipping integration tests, benches, examples,
+    ///   and dev-dependencies); the caller escalates to `--all-targets` if any
+    ///   suspect remains uncovered.
+    /// - Otherwise check `--all-targets` directly.
+    fn initial_check_args(
+        &self,
+        suspects: &BTreeSet<PathBuf>,
+        pkg_selection: &[OsString],
+        editor_buffers: &BTreeMap<String, String>,
+    ) -> (Vec<OsString>, bool) {
+        if self.packages.len() == 1
+            && !suspects.is_empty()
+            && suspects
+                .iter()
+                .all(|f| self.exact_target_by_file.contains_key(f))
+        {
+            let mut args = vec![
+                OsString::from("-p"),
+                self.packages.iter().next().unwrap().clone(),
+            ];
+            let mut seen = BTreeSet::new();
+            for f in suspects {
+                if let Some((_, flag, name)) = self.exact_target_by_file.get(f)
+                    && seen.insert((*flag, name.clone()))
+                {
+                    args.push(OsString::from(*flag));
+                    args.push(name.clone());
+                }
+            }
+            return (args, false);
+        }
+        let need_all = suspects.iter().any(|f| {
+            if let Some(pkg_dir) = self.pkg_dir_by_file.get(f)
+                && let Ok(rel) = f.strip_prefix(pkg_dir)
+                && let Some(first) = rel.components().next()
+                && matches!(
+                    first.as_os_str().to_str(),
+                    Some("tests" | "examples" | "benches")
+                )
+            {
+                return true;
+            }
+            file_has_inline_tests(f, editor_buffers)
+        });
+        (pkg_selection.to_vec(), need_all)
+    }
+
     fn record_artifact(&mut self, artifact: &Value, workspace: &Path) {
         let Some(manifest) = artifact["manifest_path"].as_str().map(Path::new) else {
             return;
@@ -490,6 +701,25 @@ impl CheckScope {
             }
         }
     }
+}
+
+fn file_has_inline_tests(path: &Path, editor_buffers: &BTreeMap<String, String>) -> bool {
+    let uri = super::path_to_uri(path);
+    let owned;
+    let text = match editor_buffers.get(&uri) {
+        Some(buf) => buf.as_str(),
+        None => match fs::read_to_string(path) {
+            Ok(s) => {
+                owned = s;
+                owned.as_str()
+            }
+            Err(_) => return true,
+        },
+    };
+    text.contains("cfg(test)")
+        || text.contains("#[test]")
+        || text.contains("::test]")
+        || text.contains("::test(")
 }
 
 fn editor_snapshots(sess: &mut CliLspSession) -> Result<BTreeMap<String, String>> {
