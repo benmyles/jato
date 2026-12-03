@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-03 — 0.22.5 fix relocated `jato diag` upstream `.rmeta` shadowing, stale `overlay/target/`, and `Cargo.lock` guard fallback loops
+
+- **Fixed relocated `CheckPlan` stale upstream `.rmeta` shadowing (`src/diag.rs`):**
+  - When a downstream crate ran from a relocated `SCOPE_REPO` `CheckPlan` (captured in another worktree with the same Cargo metadata hash) while a clean upstream workspace crate already matched its fresh `produced_rmeta_digest` on disk (`live_ok == true`), Step 4 previously fell back to comparing live disk against the relocated downstream plan's older `target_deps` digest and materialized the other worktree's stale `.rmeta` from CAS into `overlay/target/`, shadowing the checkout's own fresh `target/` metadata (causing false missing-item errors and `E0460` fallbacks in sibling worktrees).
+  - Step 2 now walks both `--extern` args and transitive workspace `target_deps` into `closure`/`rev_deps`/waves (restricting `workspace_crates` to `lib`/`proc-macro` targets), records verified clean on-disk workspace artifacts in `verified_live_ws_deps` so Step 4 never overrides them with relocated `target_deps`, marks clean intermediate crates dirty when their recorded `target_deps` digest differs from a newer live upstream `.rmeta` (preventing `E0460` and stale re-exports), forces rebuilds on relocated legacy plans without `produced_rmeta_digest`, and feeds `verified_live_ws_deps` into `diag_unit_fingerprint()`.
+  - Cleans `overlay/target/` on every `jato diag` run (alongside `overlay/deps/`, preserving `inc/` and `cache/`) so previously materialized `.rmeta`s can never linger on `-L dependency=<overlay>/target/...`.
+- **Eliminated `diag_fb_guard` `Cargo.lock` thrashing & repeat fallback loops (`src/diag.rs`, `src/cas.rs`):**
+  - Keyed `SCOPE_REPO` `CheckPlan`s by `(plan_key_hash, guard_hash)` (53-byte key, bounded to `REPO_GUARD_VARIANTS = 6` most recent epochs per `(repo, target_stem)` via `put_check_plans_with_deletes`) so concurrent worktrees on different `Cargo.lock`/manifest commits no longer clobber each other's repo-scoped plans.
+  - Added `refresh_fresh_plans()` in `run_cargo_once()`: whenever a Cargo fallback reports `"reason": "compiler-artifact"` with `"fresh": true`, verifies compiler stamp, `watched_env`, `!plan_sources_changed`, and exact live `.rmeta` BLAKE3 match on disk before refreshing that clean upstream crate's `guard_files` digest, ending infinite `diag_fb_guard` fallback loops after `Cargo.lock` merges.
+- **Added regression test coverage (`tests/cargo.rs`):**
+  - `diag_relocated_plan_respects_live_upstream_divergent_worktrees_and_lockfile_refresh` exercises the exact relocated-downstream + fresh-live-upstream bug (direct and transitive `A -> B -> C`), divergent upstream edits across two worktrees in both orders, single-worktree `A -> B -> A` oscillation, and `Cargo.lock` guard refresh across two concurrent lockfile epochs.
+
 ## 2026-12-03 — 0.22.4 widen link-gate concurrency, seed `jato diag` incremental overlays, and cache upstream `diag` `.rmeta`s
 
 - **Widened `link-gate` concurrency & added wait-queue telemetry (`src/jobs.rs`, `src/main.rs`):**

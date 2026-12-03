@@ -1362,11 +1362,18 @@ impl Store {
     }
 
     pub fn put_check_plans(&self, items: &[(&[u8], &[u8])]) {
-        if items.is_empty() {
+        self.put_check_plans_with_deletes(items, &[]);
+    }
+
+    pub fn put_check_plans_with_deletes(&self, items: &[(&[u8], &[u8])], deletes: &[&[u8]]) {
+        if items.is_empty() && deletes.is_empty() {
             return;
         }
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            for &k in deletes {
+                let _ = wg.tx.del(self.tables.check_plans, k);
+            }
             for &(k, v) in items {
                 wg.tx.put(self.tables.check_plans, k, v)?;
             }
@@ -1385,6 +1392,14 @@ impl Store {
 
     /// Read all serialized `CheckPlan` entries whose key starts with `prefix`.
     pub fn list_check_plans(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        self.list_check_plan_entries(prefix)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// Read all `(key, value)` `CheckPlan` entries whose key starts with `prefix`.
+    pub fn list_check_plan_entries(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         let Ok(ro) = self.env.begin_ro() else {
             return Vec::new();
         };
@@ -1397,7 +1412,7 @@ impl Store {
             if !k.starts_with(prefix) {
                 break;
             }
-            out.push(v.to_vec());
+            out.push((k.to_vec(), v.to_vec()));
             item = cur.next().ok().flatten();
         }
         out

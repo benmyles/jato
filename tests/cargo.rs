@@ -11300,3 +11300,282 @@ fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_mod
         "jato stats should show upstream rmeta hits:\n{s}"
     );
 }
+
+#[test]
+fn diag_relocated_plan_respects_live_upstream_divergent_worktrees_and_lockfile_refresh() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let wt1 = temp.path().join("wt1");
+    let wt2 = temp.path().join("wt2");
+    let cache = temp.path().join("cache");
+    for pkg in ["core_lib", "mid_lib", "app_pkg", "other_pkg"] {
+        fs::create_dir_all(wt1.join(pkg).join("src")).unwrap();
+    }
+    fs::write(
+        wt1.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"core_lib\", \"mid_lib\", \"app_pkg\", \"other_pkg\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("core_lib/src/lib.rs"),
+        "pub fn base(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("mid_lib/Cargo.toml"),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("mid_lib/src/lib.rs"),
+        "pub fn wrap(x: i32) -> i32 { core_lib::base(x) }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("app_pkg/Cargo.toml"),
+        "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nmid_lib = { path = \"../mid_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("app_pkg/src/lib.rs"),
+        "pub fn run(x: i32) -> i32 { mid_lib::wrap(x) }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("other_pkg/Cargo.toml"),
+        "[package]\nname = \"other_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("other_pkg/src/lib.rs"),
+        "pub fn other() -> i32 { 0 }\n",
+    )
+    .unwrap();
+
+    let git = |dir: &Path, args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "jato")
+            .env("GIT_AUTHOR_EMAIL", "jato@example.com")
+            .env("GIT_COMMITTER_NAME", "jato")
+            .env("GIT_COMMITTER_EMAIL", "jato@example.com")
+            .args(args);
+        success(&mut cmd);
+    };
+    let jato_cmd = |dir: &Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(dir)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .args(args);
+        cmd
+    };
+    let run_diag_json = |dir: &Path, rel: &str| -> (bool, serde_json::Value) {
+        let out = jato_cmd(dir, &["diag", "--json", rel]).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "diag --json parse failed ({e}): status={:?} stdout={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.success(), v)
+    };
+    let counter_val = |name: &str| {
+        let mut cmd = jato_cmd(&wt1, &["stats", "--json"]);
+        let out = success(&mut cmd);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["counters"][name].as_u64().unwrap_or(0)
+    };
+
+    // Generate Cargo.lock before initial commit so both worktrees share it,
+    // and initialize git BEFORE `jato check --workspace` so `SCOPE_REPO` records plans.
+    let mut lock_cmd = Command::new("cargo");
+    lock_cmd.current_dir(&wt1).args(["generate-lockfile"]);
+    success(&mut lock_cmd);
+    git(&wt1, &["init", "-q"]);
+    git(
+        &wt1,
+        &[
+            "add",
+            "Cargo.toml",
+            "Cargo.lock",
+            "core_lib",
+            "mid_lib",
+            "app_pkg",
+            "other_pkg",
+        ],
+    );
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    );
+
+    // 1. Exact builder-16 reproducer:
+    //    - `wt1` checks the whole workspace (recording `mid_lib` and `app_pkg`
+    //      into `SCOPE_REPO` with `target_deps` holding `wt1`'s `core_lib`
+    //      digest WITHOUT `probe_b16`).
+    //    - `wt2` adds `probe_b16()` to `core_lib` and checks ONLY `-p core_lib`
+    //      so `wt2` has a fresh `SCOPE_WORKSPACE` `core_lib` plan + fresh
+    //      `wt2/target/.../libcore_lib.rmeta`, while inheriting `wt1`'s
+    //      relocated `SCOPE_REPO` plans for `mid_lib` and `app_pkg`.
+    //    - `wt2` calls `probe_b16()` in `mid_lib` and runs `jato diag` on
+    //      `mid_lib` and `app_pkg`: Step 4 MUST use `wt2`'s verified live
+    //      `core_lib.rmeta` and NEVER materialize `wt1`'s stale `core_lib.rmeta`
+    //      from the relocated plan's `target_deps`!
+    success(&mut jato_cmd(&wt1, &["check", "--workspace"]));
+    fs::write(
+        wt2.join("core_lib/src/lib.rs"),
+        "pub fn base(x: i32) -> i32 { x + 1 }\npub fn probe_b16() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    success(&mut jato_cmd(&wt2, &["check", "-p", "core_lib"]));
+    fs::write(
+        wt2.join("mid_lib/src/lib.rs"),
+        "pub fn wrap(x: i32) -> i32 { core_lib::base(x) + core_lib::probe_b16() }\n",
+    )
+    .unwrap();
+    let (ok, v) = run_diag_json(&wt2, "mid_lib/src/lib.rs");
+    assert!(
+        ok && v["mode"] == "rustc-direct" && v["compiler_check"] == "passed",
+        "relocated downstream plan must NOT shadow wt2's fresh live upstream core_lib: {v}"
+    );
+    let (ok, v) = run_diag_json(&wt2, "app_pkg/src/lib.rs");
+    assert!(
+        ok && v["mode"] == "rustc-direct" && v["compiler_check"] == "passed",
+        "transitive app_pkg diag must rebuild mid_lib cleanly against wt2's live core_lib: {v}"
+    );
+
+    // 2. Divergent upstream edits in wt1 vs wt2 (both orders) + A -> B -> A oscillation:
+    //    wt1: `probe()` takes 0 args (caller passes)
+    //    wt2: `probe(x: i32)` takes 1 arg (same caller fails with E0061)
+    let caller = "pub fn wrap(_x: i32) -> i32 { core_lib::probe() }\n";
+    let sig_a = "pub fn base(x: i32) -> i32 { x + 1 }\npub fn probe() -> i32 { 1 }\n";
+    let sig_b = "pub fn base(x: i32) -> i32 { x + 1 }\npub fn probe(x: i32) -> i32 { x }\n";
+    fs::write(wt1.join("core_lib/src/lib.rs"), sig_a).unwrap();
+    fs::write(wt1.join("mid_lib/src/lib.rs"), caller).unwrap();
+    fs::write(wt2.join("core_lib/src/lib.rs"), sig_b).unwrap();
+    fs::write(wt2.join("mid_lib/src/lib.rs"), caller).unwrap();
+
+    // Order 1: wt1 (pass) -> wt2 (fail E0061) -> wt1 (pass) -> wt2 (fail E0061)
+    let (ok, v) = run_diag_json(&wt1, "mid_lib/src/lib.rs");
+    assert!(
+        ok && v["mode"] == "rustc-direct",
+        "wt1 sig_a should pass direct: {v}"
+    );
+    let (ok, v) = run_diag_json(&wt2, "mid_lib/src/lib.rs");
+    assert!(
+        !ok && v["mode"] == "rustc-direct",
+        "wt2 sig_b should fail direct: {v}"
+    );
+    assert!(
+        v.to_string().contains("E0061"),
+        "expected E0061 in wt2: {v}"
+    );
+    let (ok, v) = run_diag_json(&wt1, "mid_lib/src/lib.rs");
+    assert!(
+        ok && v["mode"] == "rustc-direct",
+        "wt1 sig_a repeat should pass direct: {v}"
+    );
+    let (ok, v) = run_diag_json(&wt2, "mid_lib/src/lib.rs");
+    assert!(
+        !ok && v["mode"] == "rustc-direct",
+        "wt2 sig_b repeat should fail direct: {v}"
+    );
+
+    // Single worktree A -> B -> A oscillation in wt1:
+    fs::write(wt1.join("core_lib/src/lib.rs"), sig_b).unwrap();
+    let (ok, v) = run_diag_json(&wt1, "mid_lib/src/lib.rs");
+    assert!(
+        !ok && v["mode"] == "rustc-direct",
+        "wt1 A->B should fail direct: {v}"
+    );
+    assert!(
+        v.to_string().contains("E0061"),
+        "expected E0061 on A->B: {v}"
+    );
+    fs::write(wt1.join("core_lib/src/lib.rs"), sig_a).unwrap();
+    let (ok, v) = run_diag_json(&wt1, "mid_lib/src/lib.rs");
+    assert!(
+        ok && v["mode"] == "rustc-direct",
+        "wt1 B->A should pass direct: {v}"
+    );
+
+    // 3. `Cargo.lock` change on unrelated package (`other_pkg` 0.1.0 -> 0.2.0):
+    //    - First `jato diag` in wt1 falls back ONCE (`diag_fb_guard`), Cargo
+    //      reports `core_lib` & `mid_lib` as `"fresh": true`, and
+    //      `refresh_fresh_plans` updates their `Cargo.lock` guard.
+    //    - Second `jato diag` after editing `app_pkg` in wt1 MUST run
+    //      `rustc-direct` (zero second guard fallback!).
+    //    - Meanwhile `wt2` (still on old `Cargo.lock`) ALSO stays `rustc-direct`
+    //      thanks to multi-guard `SCOPE_REPO`!
+    fs::write(wt1.join("core_lib/src/lib.rs"), sig_a).unwrap();
+    fs::write(wt1.join("mid_lib/src/lib.rs"), caller).unwrap();
+    success(&mut jato_cmd(&wt1, &["check", "--workspace"]));
+    fs::write(wt2.join("core_lib/src/lib.rs"), sig_a).unwrap();
+    fs::write(wt2.join("mid_lib/src/lib.rs"), caller).unwrap();
+    success(&mut jato_cmd(&wt2, &["check", "--workspace"]));
+
+    fs::write(
+        wt1.join("other_pkg/Cargo.toml"),
+        "[package]\nname = \"other_pkg\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // Update wt1's Cargo.lock (via cargo metadata) without rebuilding core_lib/mid_lib!
+    let mut meta_cmd = Command::new("cargo");
+    meta_cmd
+        .current_dir(&wt1)
+        .args(["metadata", "--format-version=1"]);
+    success(&mut meta_cmd);
+
+    let guard_fb_before = counter_val("diag_fb_guard");
+    fs::write(
+        wt1.join("app_pkg/src/lib.rs"),
+        "pub fn run(x: i32) -> i32 { mid_lib::wrap(x) + 1 }\n",
+    )
+    .unwrap();
+    let (ok, v) = run_diag_json(&wt1, "app_pkg/src/lib.rs");
+    assert!(ok, "wt1 diag after Cargo.lock change should succeed: {v}");
+    assert_eq!(
+        v["mode"], "check",
+        "first diag after Cargo.lock change must fallback once: {v}"
+    );
+    assert_eq!(counter_val("diag_fb_guard"), guard_fb_before + 1);
+
+    // Second edit to app_pkg in wt1 MUST now take the direct path (clean
+    // upstream `core_lib` & `mid_lib` had their `Cargo.lock` guard refreshed)!
+    fs::write(
+        wt1.join("app_pkg/src/lib.rs"),
+        "pub fn run(x: i32) -> i32 { mid_lib::wrap(x) + 2 }\n",
+    )
+    .unwrap();
+    let (ok, v) = run_diag_json(&wt1, "app_pkg/src/lib.rs");
+    assert!(
+        ok && v["mode"] == "rustc-direct",
+        "second diag after Cargo.lock fallback must be direct (not looping on guard): {v}"
+    );
+    assert_eq!(counter_val("diag_fb_guard"), guard_fb_before + 1);
+
+    // wt2 (still on old Cargo.lock) must ALSO remain direct with zero guard fallback!
+    fs::write(
+        wt2.join("app_pkg/src/lib.rs"),
+        "pub fn run(x: i32) -> i32 { mid_lib::wrap(x) + 3 }\n",
+    )
+    .unwrap();
+    let (ok, v) = run_diag_json(&wt2, "app_pkg/src/lib.rs");
+    assert!(
+        ok && v["mode"] == "rustc-direct",
+        "wt2 on previous Cargo.lock must remain direct via multi-guard SCOPE_REPO: {v}"
+    );
+    assert_eq!(counter_val("diag_fb_guard"), guard_fb_before + 1);
+}

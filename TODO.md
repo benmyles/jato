@@ -1,5 +1,11 @@
 # Jato checklist
 
+## 0.22.5
+
+- [x] Fix relocated `SCOPE_REPO` downstream `CheckPlan`s overriding verified live on-disk upstream workspace `.rmeta`s during Step 4 CAS materialization (`src/diag.rs`): extend closure/wave discovery to transitive workspace `target_deps`, track `verified_live_ws_deps`, mark intermediate clean crates dirty when their recorded upstream digest differs from live disk (`stale_downstreams`), clean `overlay/target/` on every run, and require rebuilds for relocated legacy plans without `produced_rmeta_digest`.
+- [x] Eliminate `diag_fb_guard` `Cargo.lock` thrashing & repeat fallback loops (`src/diag.rs`, `src/cas.rs`): key `SCOPE_REPO` plans by `(plan_key_hash, guard_hash)` capped at `REPO_GUARD_VARIANTS = 6` via `put_check_plans_with_deletes`, and refresh `guard_files` for Cargo `"fresh": true` clean upstream workspace artifacts after verifying compiler stamp, `watched_env`, unchanged sources, and exact live `.rmeta` BLAKE3 digest.
+- [x] Add integration regression test covering relocated-downstream + live-upstream shadowing, divergent two-worktree upstream edits (both orders), single-worktree `A -> B -> A` oscillation, and multi-epoch `Cargo.lock` guard refresh (`tests/cargo.rs`).
+
 ## 0.22.4
 
 - [x] Widen `Priority::HeavyLink` link-gate concurrency from `(limit / 16).clamp(1, 4)` to `(limit / 3).clamp(2, 24)` (`21` on 64-core) in `src/jobs.rs` so multi-test `jato test --workspace` runs stop serializing behind 4 codegen+link slots while CPU slots sit idle, and expose `link_waiting` in `PermitStats` and `jato stats`.
