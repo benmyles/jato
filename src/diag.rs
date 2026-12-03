@@ -1637,6 +1637,42 @@ struct DiagIncIdentity {
     mark: [u8; 8],
 }
 
+/// Minimal warning-free Rust probe source that compiles under strict lints
+/// (`-D warnings`, `-D missing_docs`, `-D unreachable_pub`, `-D clippy::all`)
+/// for every crate type (`lib`, `rlib`, `proc-macro`, `--test`, and `bin`).
+fn diag_probe_source(plan: &CheckPlan) -> &'static str {
+    let mut has_test = false;
+    let mut has_bin = false;
+    let mut has_any_crate_type = false;
+    let mut i = 0;
+    while i < plan.args.len() {
+        let arg = plan.args[i].as_slice();
+        if arg == b"--test" {
+            has_test = true;
+        } else if arg == b"--crate-type" {
+            has_any_crate_type = true;
+            if let Some(val) = plan.args.get(i + 1)
+                && val.split(|&b| b == b',').any(|t| t == b"bin")
+            {
+                has_bin = true;
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix(b"--crate-type=") {
+            has_any_crate_type = true;
+            if val.split(|&b| b == b',').any(|t| t == b"bin") {
+                has_bin = true;
+            }
+        }
+        i += 1;
+    }
+    if !has_test && (has_bin || !has_any_crate_type) {
+        "//! Probe.\n/// Main.\nfn main() {}\n"
+    } else {
+        "//! Probe.\n"
+    }
+}
+
 fn build_diag_probe_args(
     plan: &CheckPlan,
     reloc_roots: &Roots,
@@ -1872,7 +1908,7 @@ fn diag_inc_identity(
         .ok()?;
     let scratch = scratch_dir.path();
     let probe_src = scratch.join("probe.rs");
-    fs::write(&probe_src, "//! Probe.\n/// Main.\npub fn main() {}\n").ok()?;
+    fs::write(&probe_src, diag_probe_source(plan)).ok()?;
     let base_argv = build_diag_probe_args(
         plan,
         reloc_roots,
