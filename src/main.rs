@@ -1110,6 +1110,16 @@ fn report(stats: &cas::Stats) -> String {
             count("queued_ms") as f64 / count("queued") as f64
         );
     }
+    let coalesce_waits = count("coalesce_waits");
+    if coalesce_waits > 0 {
+        let coalesce_wait_ms = count("coalesce_wait_ms");
+        let _ = writeln!(
+            out,
+            "Coalescing {coalesce_waits} waits on recipes.lock, {:.1} s total ({} hits)",
+            coalesce_wait_ms as f64 / 1000.0,
+            count("coalesced"),
+        );
+    }
     let _ = writeln!(
         out,
         "Results    {} stored, {} distinct files",

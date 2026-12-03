@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-03 — 0.22.7 fix `SCOPE_REPO` vendored-crate poisoning in `jato diag` and `recipes.lock` false coalescing across divergent worktrees
+
+- **Fixed cross-worktree `SCOPE_REPO` `workspace_crates` poisoning (`src/diag.rs`):**
+  - Previously, when one sibling worktree temporarily vendored an otherwise external crates.io dependency (e.g. `vendor/sqlx-core`), its `CheckPlan` was written into shared `SCOPE_REPO` and every other worktree unconditionally inserted `plan.crate_name` into `workspace_crates`, causing every downstream crate with a direct `--extern` to that crates.io dependency to fail `"missing upstream workspace CheckPlan"` in an infinite Cargo fallback loop.
+  - `load_workspace_plans()` now ignores relocated `SCOPE_REPO` plans whose `crate_root` or `package_manifest` does not exist on disk in the current `workspace_root`, and `try_direct_diag()` applies the same on-disk existence check before populating `workspace_crates` (also protecting a worktree after it removes a temporary vendored crate).
+- **Eliminated `recipes.lock` false coalescing serialization across divergent branches/worktrees (`src/command.rs`):**
+  - Previously, `queue()` hashed only `(recipe, digest_of_crate_root_file)` (e.g. `src/lib.rs`). When many sibling worktrees or a merge gate compiled the same multi-file crate (`check`, `clippy`, or `test`) on different branches, their command-line `recipe` and untouched `src/lib.rs` matched identically, serializing all divergent builds single-file behind `fcntl_setlk` on `recipes.lock` for tens of minutes while CPU permits sat idle.
+  - Replaced `queue()`'s key with `coalesce_key()` (`"jato recipe coalesce v2"`), fingerprinting `recipe`, crate root, every `--extern <name>=<path>` artifact via `store.digest_placed()` (O(1) mmap `stamps-v3.cache` lookup and session-independent for `.rlib`), and for workspace crates all sibling `.rs` files in `source_dir` / `src/` + `Cargo.toml` (capped at 1024 files) and `OUT_DIR` files (capped at 64 files), gracefully skipping the lock above the cap. Added lock-free atomic counters `coalesce_waits` and `coalesce_wait_ms` surfaced in `jato stats` (`Coalescing` line) and `jato stats --json`. Identical concurrent compilations still coalesce (`stored == 2, hit == 6`); divergent branches compile fully in parallel.
+- **Added deterministic regression tests (`tests/cargo.rs`):**
+  - `diag_ignores_vendored_crate_plans_from_sibling_worktree` reproduces the exact sibling-worktree vendored crate scenario (and removal in the vendoring worktree), asserting `rustc-direct` with `diag_fb_upstream_plan == 0`.
+  - `divergent_worktrees_compile_same_crate_in_parallel_without_false_coalescing` enforces a simultaneous `rustc`-entry barrier across two worktrees for both Case A (identical `src/lib.rs`, different submodule `src/sub.rs`) and Case B (identical `app` sources, different upstream `leaf` `--extern` `.rmeta`), proving parallel execution with zero timing flakiness.
+
 ## 2026-12-03 — 0.22.6 fix `jato diag` first-run incremental seeding across checkouts and vendored `upstream_plan` fallbacks
 
 - **Made the first `jato diag` after `jato check` / `merge main` / whole-build restore genuinely warm incrementally (`src/diag.rs`, `src/command.rs`, `src/stamps.rs`, `src/main.rs`):**

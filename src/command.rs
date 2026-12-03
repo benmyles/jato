@@ -6558,21 +6558,232 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
     SavedState::None
 }
 
-/// Wait for another process that is running this same command on the same
-/// source, so that its result can be reused. Uses a byte-range OFD lock in
-/// `<cache>/locks/recipes.lock` so zero per-key lock files accumulate.
-fn queue(
-    store: &mut Store,
-    recipe: &Digest,
-    source: Option<Digest>,
-) -> Option<(crate::ofd_lock::OfdLock, bool)> {
+/// Walk regular files under `dir` (skipping `.git`, `target`, `node_modules`
+/// and symlinks), keeping only `.rs` files when `rs_only` is true. Returns
+/// `None` if the walk exceeds `limit` files so coalescing gracefully skips
+/// huge trees instead of stalling or risking false serialization.
+fn collect_coalesce_files(
+    dir: &Path,
+    base: &Path,
+    rs_only: bool,
+    limit: usize,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if matches!(
+                name.as_os_str().as_bytes(),
+                b".git" | b"target" | b"node_modules"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                if rs_only && path.extension() != Some(OsStr::new("rs")) {
+                    continue;
+                }
+                if out.len() >= limit {
+                    return false;
+                }
+                let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+                out.push((rel, path));
+            }
+        }
+    }
+    true
+}
+
+/// Build an input-aware coalescing key for `recipes.lock` so identical
+/// concurrent compilations coalesce while divergent worktrees/branches (which
+/// share the same command-line `recipe` and untouched `src/lib.rs`, but differ
+/// in upstream `--extern` artifacts, submodule `.rs` files, `Cargo.toml`, or
+/// `OUT_DIR` generated files) run in parallel instead of serializing single-file.
+///
+/// Purely a concurrency hint (cache soundness is still enforced by `reuse()`
+/// checking every observed input). Returns `None` to skip locking when
+/// `JATO_COALESCE=0` or a workspace crate exceeds the fast-walk file cap.
+fn coalesce_key(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Digest> {
+    const MAX_COALESCE_RS_FILES: usize = 1024;
+    const MAX_COALESCE_OUT_FILES: usize = 64;
+
     if env::var_os("JATO_COALESCE").is_some_and(|v| v == "0") {
         return None;
     }
-    let mut key = [0u8; 64];
-    key[..32].copy_from_slice(recipe);
-    key[32..].copy_from_slice(&source.unwrap_or_default());
-    let offset = crate::ofd_lock::key_offset("jato recipe coalesce v1", &key);
+    let mut h = blake3::Hasher::new_derive_key("jato recipe coalesce v2");
+    h.update(recipe);
+    if let Some(source_path) = job.facts.source.as_deref() {
+        h.update(&[1]);
+        if let Ok(meta) = fs::metadata(source_path)
+            && let Ok(digest) = store.digest_known(source_path, Stamp::of(&meta))
+        {
+            h.update(&digest);
+        } else {
+            h.update(&[0]);
+        }
+    } else {
+        h.update(&[0]);
+    }
+    if job.tool || !job.facts.compiles() {
+        return Some(*h.finalize().as_bytes());
+    }
+
+    // Include every `--extern <name>=<path>` artifact's digest (O(1) mmap
+    // stamp lookup; session-independent for incremental `.rlib`s) so branches
+    // compiling downstream crates against different upstream builds never
+    // serialize behind each other.
+    let args = &job.request.args;
+    let mut i = 0;
+    while i < args.len() {
+        let spec = if args[i] == OsStr::new("--extern") {
+            let next = args.get(i + 1).map(OsString::as_os_str);
+            i += 2;
+            next
+        } else if let Some(rest) = args[i].as_bytes().strip_prefix(b"--extern=") {
+            i += 1;
+            Some(OsStr::from_bytes(rest))
+        } else {
+            i += 1;
+            continue;
+        };
+        let Some(spec_bytes) = spec.map(OsStr::as_bytes) else {
+            continue;
+        };
+        let Some(eq) = spec_bytes.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let ename = &spec_bytes[..eq];
+        let epath = Path::new(OsStr::from_bytes(&spec_bytes[eq + 1..]));
+        let full = job.request.cwd.join(epath);
+        h.update(&(ename.len() as u64).to_le_bytes());
+        h.update(ename);
+        if let Ok(meta) = fs::metadata(&full)
+            && meta.is_file()
+            && let Ok(digest) = store.digest_placed(&full, Stamp::of(&meta), &job.roots)
+        {
+            h.update(&[1]);
+            h.update(&digest);
+        } else {
+            h.update(&[0]);
+        }
+    }
+
+    // For workspace crates, also fingerprint sibling `.rs` files in the crate's
+    // source directory (and `src/` + `Cargo.toml` + `OUT_DIR` generated files)
+    // so concurrent lanes editing different submodules run in parallel.
+    if !is_external_cargo_crate(job) {
+        let manifest_dir = job
+            .request
+            .env
+            .get(OsStr::new("CARGO_MANIFEST_DIR"))
+            .map(PathBuf::from);
+        let source_dir = job
+            .facts
+            .source
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let base_dir = manifest_dir
+            .as_deref()
+            .or(source_dir.as_deref())
+            .unwrap_or(job.request.cwd.as_path());
+        let mut rs_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+        if let Some(ref sdir) = source_dir
+            && !collect_coalesce_files(sdir, base_dir, true, MAX_COALESCE_RS_FILES, &mut rs_files)
+        {
+            return None;
+        }
+        if let Some(ref mdir) = manifest_dir {
+            let src_dir = mdir.join("src");
+            if source_dir.as_deref() != Some(src_dir.as_path())
+                && src_dir.is_dir()
+                && !collect_coalesce_files(
+                    &src_dir,
+                    base_dir,
+                    true,
+                    MAX_COALESCE_RS_FILES,
+                    &mut rs_files,
+                )
+            {
+                return None;
+            }
+            let manifest_file = mdir.join("Cargo.toml");
+            if manifest_file.is_file() {
+                rs_files.push((PathBuf::from("Cargo.toml"), manifest_file));
+            }
+        }
+        rs_files.sort_by(|a, b| a.0.cmp(&b.0));
+        rs_files.dedup_by(|a, b| a.0 == b.0);
+        h.update(&(rs_files.len() as u64).to_le_bytes());
+        for (rel, full) in &rs_files {
+            let rb = rel.as_os_str().as_bytes();
+            h.update(&(rb.len() as u64).to_le_bytes());
+            h.update(rb);
+            if let Ok(meta) = fs::metadata(full)
+                && meta.is_file()
+                && let Ok(digest) = store.digest_known(full, Stamp::of(&meta))
+            {
+                h.update(&[1]);
+                h.update(&digest);
+            } else {
+                h.update(&[0]);
+            }
+        }
+
+        if let Some(out_dir) = job.request.env.get(OsStr::new("OUT_DIR")).map(Path::new)
+            && out_dir.is_dir()
+        {
+            let mut out_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+            if !collect_coalesce_files(
+                out_dir,
+                out_dir,
+                false,
+                MAX_COALESCE_OUT_FILES,
+                &mut out_files,
+            ) {
+                return None;
+            }
+            out_files.sort_by(|a, b| a.0.cmp(&b.0));
+            h.update(&(out_files.len() as u64).to_le_bytes());
+            for (rel, full) in &out_files {
+                let rb = rel.as_os_str().as_bytes();
+                h.update(&(rb.len() as u64).to_le_bytes());
+                h.update(rb);
+                if let Ok(meta) = fs::metadata(full)
+                    && meta.is_file()
+                    && let Ok(digest) = store.digest_placed(full, Stamp::of(&meta), &job.roots)
+                {
+                    h.update(&[1]);
+                    h.update(&digest);
+                } else {
+                    h.update(&[0]);
+                }
+            }
+        }
+    }
+
+    Some(*h.finalize().as_bytes())
+}
+
+/// Wait for another process that is running this same command on the same
+/// inputs, so that its result can be reused. Uses a byte-range OFD lock in
+/// `<cache>/locks/recipes.lock` so zero per-key lock files accumulate.
+fn queue(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+) -> Option<(crate::ofd_lock::OfdLock, bool)> {
+    let key = coalesce_key(job, store, recipe)?;
+    let offset = crate::ofd_lock::key_offset("jato recipe coalesce v2", &key);
     let dir = store.dir.clone();
     crate::ofd_lock::OfdLock::lock_with_wait_hook(&dir, "recipes", offset, || store.flush()).ok()
 }
@@ -6587,18 +6798,18 @@ pub fn before_running(
     Option<crate::ofd_lock::OfdLock>,
     Option<(Outcome, Manifest)>,
 ) {
-    let source = job.facts.source.as_ref().and_then(|path| {
-        store
-            .digest_known(path, Stamp::of(&fs::metadata(path).ok()?))
-            .ok()
-    });
     let version = store.data_version();
     let before_keys: Vec<Digest> = store
         .candidates(recipe)
         .map(|c| c.into_iter().map(|x| x.key).collect())
         .unwrap_or_default();
-    let lock = queue(store, recipe, source);
+    let wait_start = std::time::Instant::now();
+    let lock = queue(job, store, recipe);
     let waited = lock.as_ref().is_some_and(|(_, waited)| *waited);
+    if waited {
+        store.count("coalesce_waits", 1);
+        store.count("coalesce_wait_ms", wait_start.elapsed().as_millis() as u64);
+    }
     let lock = lock.map(|(file, _)| file);
     let new_candidate = !waited
         && store.data_version() != version

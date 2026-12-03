@@ -1,5 +1,11 @@
 # Jato checklist
 
+## 0.22.7
+
+- [x] Fix `SCOPE_REPO` `workspace_crates` poisoning across sibling worktrees (`src/diag.rs`): skip relocated `SCOPE_REPO` plans whose `crate_root` or `package_manifest` does not exist on disk in the current `workspace_root` and require on-disk existence before adding a crate to `workspace_crates`.
+- [x] Fix `recipes.lock` false coalescing serialization across divergent worktrees (`src/command.rs`): fingerprint `recipe`, root source, every `--extern` artifact (`store.digest_placed`), and workspace crate `.rs` files / `Cargo.toml` / `OUT_DIR` files (via O(1) `stamps-v3.cache`, capped at 1024 / 64 files) so identical concurrent builds still coalesce while divergent branches compile in parallel.
+- [x] Add deterministic regression tests `diag_ignores_vendored_crate_plans_from_sibling_worktree` and `divergent_worktrees_compile_same_crate_in_parallel_without_false_coalescing` (`tests/cargo.rs`).
+
 ## 0.22.6
 
 - [x] Make first `jato diag` after `jato check --workspace --all-targets`, `merge main`, or whole-build restore genuinely warm incrementally (`src/diag.rs`, `src/command.rs`, `src/stamps.rs`, `src/main.rs`): omit unused 3rd `--remap-path-prefix=<overlay_target>` flag unless `OUT_DIR` is materialized, probe & cache exact `<crate>-<base36>` dir + `RSIC` header + 8-byte `options_mark` (`diag_inc_identity` in `AUX_KIND_MARK`), stage `.bin`-only query tables with sibling `<stem>.lock`, verify `RSIC` header + `nlink == 1` (`adopt_dep_graph_mark`), seed local newer sessions + `captured_target_dir` + BLAKE3-verified CAS `saved state` (`CheckPlan.state_recipe`) + sibling diag overlays, and track `diag_inc_seeded` in `jato stats`.

@@ -2709,6 +2709,8 @@ fn load_workspace_plans(
             if let Some(plan) = CheckPlan::decode(&blob)
                 && plan.is_clippy == want_clippy
                 && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+                && workspace_root.join(&plan.crate_root).is_file()
+                && workspace_root.join(&plan.package_manifest).is_file()
             {
                 candidates.push((true, plan));
             }
@@ -3171,7 +3173,11 @@ fn try_direct_diag(
     let mut workspace_crates: HashSet<String> = HashSet::new();
     for (idx, item) in loaded.iter().enumerate() {
         let plan = &item.plan;
-        if !plan.test_harness && matches!(plan.target_kind.as_str(), "lib" | "proc-macro") {
+        if !plan.test_harness
+            && matches!(plan.target_kind.as_str(), "lib" | "proc-macro")
+            && workspace_root.join(&plan.crate_root).is_file()
+            && workspace_root.join(&plan.package_manifest).is_file()
+        {
             workspace_crates.insert(plan.crate_name.clone());
             workspace_crates.insert(plan.package_name.replace('-', "_"));
         }

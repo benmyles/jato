@@ -122,6 +122,8 @@ pub const COUNTER_NAMES: &[&str] = &[
     "diag_fb_forced",
     "diag_rmeta_hit",
     "diag_inc_seeded",
+    "coalesce_waits",
+    "coalesce_wait_ms",
 ];
 
 const MAX_COUNTERS: usize = 96;

@@ -11855,3 +11855,341 @@ fn diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich()
         "jato stats should report inc seeds:\n{stats_out}"
     );
 }
+
+#[test]
+fn diag_ignores_vendored_crate_plans_from_sibling_worktree() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let external = dir.path().join("external/ext_dep");
+    let wt1 = dir.path().join("wt1");
+    let wt2 = dir.path().join("wt2");
+
+    // External dependency living outside the workspace (mirrors a crates.io dep
+    // like `sqlx-core` that has no CheckPlan in `wt1`).
+    write(
+        external.join("Cargo.toml"),
+        "[package]\nname = \"ext_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        external.join("src/lib.rs"),
+        "pub fn ext_val() -> i32 { 7 }\n",
+    );
+
+    write(
+        wt1.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n",
+    );
+    write(
+        wt1.join("app/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\next_dep = {{ path = \"{}\" }}\n",
+            external.display()
+        ),
+    );
+    write(
+        wt1.join("app/src/lib.rs"),
+        "pub fn run() -> i32 { ext_dep::ext_val() }\n",
+    );
+
+    let mut lock_cmd = Command::new(env!("CARGO"));
+    lock_cmd.current_dir(&wt1).args(["generate-lockfile"]);
+    success(&mut lock_cmd);
+    git(&wt1, &["init", "-q"]);
+    git(&wt1, &["add", "Cargo.toml", "Cargo.lock", "app"]);
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    );
+
+    let jato_cmd = |work: &Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(work)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env_remove("CI")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .args(args);
+        cmd
+    };
+
+    // 1. Warm `wt1` against the external `ext_dep` (no CheckPlan for `ext_dep`).
+    success(&mut jato_cmd(&wt1, &["check", "--workspace"]));
+
+    // 2. In sibling worktree `wt2` ONLY, vendor `vendor/ext_dep` inside the
+    //    workspace and check it — recording `ext_dep` into shared `SCOPE_REPO`.
+    write(
+        wt2.join("vendor/ext_dep/Cargo.toml"),
+        "[package]\nname = \"ext_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        wt2.join("vendor/ext_dep/src/lib.rs"),
+        "pub fn ext_val() -> i32 { 7 }\n",
+    );
+    write(
+        wt2.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\next_dep = { path = \"../vendor/ext_dep\" }\n",
+    );
+    success(&mut jato_cmd(&wt2, &["check", "--workspace"]));
+
+    // 3. Back in `wt1` (where `vendor/ext_dep` does NOT exist!), edit `app` and
+    //    run `jato diag`. `wt2`'s vendored `SCOPE_REPO` plan for `ext_dep` MUST
+    //    NOT poison `wt1`'s `workspace_crates` or trigger an `upstream_plan`
+    //    fallback loop.
+    write(
+        wt1.join("app/src/lib.rs"),
+        "pub fn run() -> i32 { ext_dep::ext_val() + 1 }\n",
+    );
+    let out = jato_cmd(&wt1, &["diag", "--json", "app/src/lib.rs"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        out.status.success() && v["mode"] == "rustc-direct",
+        "wt1 diag must stay rustc-direct despite sibling vendored ext_dep: {v}"
+    );
+    let stats: serde_json::Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&wt1, &["stats", "--json"])).stdout).unwrap();
+    assert_eq!(
+        stats["counters"]["diag_fb_upstream_plan"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "sibling vendored crate must not cause upstream_plan fallback: {stats}"
+    );
+
+    // 4. Even in `wt2` itself after removing `vendor/ext_dep` and switching back
+    //    to the external dep, `wt2`'s old `SCOPE_WORKSPACE` plan for `ext_dep`
+    //    must not poison `wt2` either.
+    fs::remove_dir_all(wt2.join("vendor")).unwrap();
+    write(
+        wt2.join("app/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\next_dep = {{ path = \"{}\" }}\n",
+            external.display()
+        ),
+    );
+    success(&mut jato_cmd(&wt2, &["check", "--workspace"]));
+    write(
+        wt2.join("app/src/lib.rs"),
+        "pub fn run() -> i32 { ext_dep::ext_val() + 2 }\n",
+    );
+    let out2 = jato_cmd(&wt2, &["diag", "--json", "app/src/lib.rs"])
+        .output()
+        .unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert!(
+        out2.status.success() && v2["mode"] == "rustc-direct",
+        "wt2 diag after removing vendor/ext_dep must stay rustc-direct: {v2}"
+    );
+}
+
+#[test]
+fn divergent_worktrees_compile_same_crate_in_parallel_without_false_coalescing() {
+    if !observes() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let wt1 = dir.path().join("wt1");
+    let wt2 = dir.path().join("wt2");
+    let real_rustc = String::from_utf8(
+        Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+            .unwrap_or_else(|| Command::new("which").arg("rustc").output().unwrap().stdout),
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    // Wrapper that enforces simultaneous entry into `rustc` for `--crate-name app`
+    // across `wt1` and `wt2`. If `wt1` and `wt2` falsely serialize on `recipes.lock`,
+    // the holder waits 12 s for the waiter that can never enter, and fails!
+    let wrapper = dir.path().join("barrier-rustc.sh");
+    write(
+        &wrapper,
+        &format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             is_app=0\n\
+             prev=\"\"\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = \"--crate-name\" ] && [ \"$a\" = \"app\" ]; then is_app=1; fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             if [ \"$is_app\" = \"1\" ] && [ -n \"${{JATO_TEST_BARRIER_DIR:-}}\" ] && [ -n \"${{JATO_TEST_PEER:-}}\" ]; then\n\
+               touch \"$JATO_TEST_BARRIER_DIR/entered-$JATO_TEST_SELF\"\n\
+               deadline=$(( $(date +%s) + 12 ))\n\
+               while [ ! -f \"$JATO_TEST_BARRIER_DIR/entered-$JATO_TEST_PEER\" ]; do\n\
+                 if [ \"$(date +%s)\" -ge \"$deadline\" ]; then\n\
+                   echo \"FALSE_COALESCE_SERIALIZED: $JATO_TEST_SELF waited 12s for $JATO_TEST_PEER\" >&2\n\
+                   exit 42\n\
+                 fi\n\
+                 sleep 0.05\n\
+               done\n\
+             fi\n\
+             exec \"{real_rustc}\" \"$@\"\n"
+        ),
+    );
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for wt in [&wt1, &wt2] {
+        write(
+            wt.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"leaf\", \"app\"]\n",
+        );
+        write(
+            wt.join("leaf/Cargo.toml"),
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(wt.join("leaf/src/lib.rs"), "pub fn v() -> i32 { 10 }\n");
+        write(
+            wt.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = { path = \"../leaf\" }\n",
+        );
+        // Identical crate root `app/src/lib.rs` in BOTH worktrees!
+        write(
+            wt.join("app/src/lib.rs"),
+            "mod sub;\npub fn total() -> i32 { leaf::v() + sub::s() }\n",
+        );
+        write(wt.join("app/src/sub.rs"), "pub fn s() -> i32 { 1 }\n");
+    }
+    let mut lock_cmd = Command::new(env!("CARGO"));
+    lock_cmd.current_dir(&wt1).args(["generate-lockfile"]);
+    success(&mut lock_cmd);
+    fs::copy(wt1.join("Cargo.lock"), wt2.join("Cargo.lock")).unwrap();
+
+    let run_jato = |work: &Path,
+                    cargo_home: &Path,
+                    barrier: Option<(&Path, &str, &str)>,
+                    args: &[&str]|
+     -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(work)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("CARGO_HOME", cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_JOBS", "8")
+            .env("RUSTC", &wrapper)
+            .env_remove("CI")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .args(args);
+        if let Some((bdir, me, peer)) = barrier {
+            cmd.env("JATO_TEST_BARRIER_DIR", bdir)
+                .env("JATO_TEST_SELF", me)
+                .env("JATO_TEST_PEER", peer);
+        } else {
+            cmd.env_remove("JATO_TEST_BARRIER_DIR")
+                .env_remove("JATO_TEST_SELF")
+                .env_remove("JATO_TEST_PEER");
+        }
+        cmd
+    };
+    let ch1 = dir.path().join("cargo-home-1");
+    let ch2 = dir.path().join("cargo-home-2");
+
+    // Case A: identical `leaf` and identical `app/src/lib.rs`, DIFFERENT submodule `app/src/sub.rs`.
+    write(wt1.join("app/src/sub.rs"), "pub fn s() -> i32 { 101 }\n");
+    write(wt2.join("app/src/sub.rs"), "pub fn s() -> i32 { 202 }\n");
+    // Pre-build `leaf` so both `app` checks start immediately on `app`.
+    success(&mut run_jato(&wt1, &ch1, None, &["check", "-p", "leaf"]));
+    success(&mut run_jato(&wt2, &ch2, None, &["check", "-p", "leaf"]));
+
+    let barrier_a = dir.path().join("barrier-a");
+    fs::create_dir_all(&barrier_a).unwrap();
+    let c1 = run_jato(
+        &wt1,
+        &ch1,
+        Some((&barrier_a, "wt1", "wt2")),
+        &["check", "-p", "app"],
+    )
+    .spawn()
+    .unwrap();
+    let c2 = run_jato(
+        &wt2,
+        &ch2,
+        Some((&barrier_a, "wt2", "wt1")),
+        &["check", "-p", "app"],
+    )
+    .spawn()
+    .unwrap();
+    let o1 = c1.wait_with_output().unwrap();
+    let o2 = c2.wait_with_output().unwrap();
+    assert!(
+        o1.status.success() && o2.status.success(),
+        "Case A (different submodule) must compile in parallel without false coalescing!\nwt1={}\nwt2={}",
+        String::from_utf8_lossy(&o1.stderr),
+        String::from_utf8_lossy(&o2.stderr)
+    );
+
+    // Case B: IDENTICAL `app/src/lib.rs` AND `app/src/sub.rs`, DIFFERENT upstream `leaf` `--extern` `.rmeta`!
+    write(wt1.join("app/src/sub.rs"), "pub fn s() -> i32 { 777 }\n");
+    write(wt2.join("app/src/sub.rs"), "pub fn s() -> i32 { 777 }\n");
+    write(wt1.join("leaf/src/lib.rs"), "pub fn v() -> i32 { 111 }\n");
+    write(wt2.join("leaf/src/lib.rs"), "pub fn v() -> i32 { 222 }\n");
+    success(&mut run_jato(&wt1, &ch1, None, &["check", "-p", "leaf"]));
+    success(&mut run_jato(&wt2, &ch2, None, &["check", "-p", "leaf"]));
+
+    let barrier_b = dir.path().join("barrier-b");
+    fs::create_dir_all(&barrier_b).unwrap();
+    let c1 = run_jato(
+        &wt1,
+        &ch1,
+        Some((&barrier_b, "wt1", "wt2")),
+        &["check", "-p", "app"],
+    )
+    .spawn()
+    .unwrap();
+    let c2 = run_jato(
+        &wt2,
+        &ch2,
+        Some((&barrier_b, "wt2", "wt1")),
+        &["check", "-p", "app"],
+    )
+    .spawn()
+    .unwrap();
+    let o1 = c1.wait_with_output().unwrap();
+    let o2 = c2.wait_with_output().unwrap();
+    assert!(
+        o1.status.success() && o2.status.success(),
+        "Case B (different upstream --extern) must compile in parallel without false coalescing!\nwt1={}\nwt2={}",
+        String::from_utf8_lossy(&o1.stderr),
+        String::from_utf8_lossy(&o2.stderr)
+    );
+}
