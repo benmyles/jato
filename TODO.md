@@ -1,5 +1,11 @@
 # Jato checklist
 
+## 0.22.6
+
+- [x] Make first `jato diag` after `jato check --workspace --all-targets`, `merge main`, or whole-build restore genuinely warm incrementally (`src/diag.rs`, `src/command.rs`, `src/stamps.rs`, `src/main.rs`): omit unused 3rd `--remap-path-prefix=<overlay_target>` flag unless `OUT_DIR` is materialized, probe & cache exact `<crate>-<base36>` dir + `RSIC` header + 8-byte `options_mark` (`diag_inc_identity` in `AUX_KIND_MARK`), stage `.bin`-only query tables with sibling `<stem>.lock`, verify `RSIC` header + `nlink == 1` (`adopt_dep_graph_mark`), seed local newer sessions + `captured_target_dir` + BLAKE3-verified CAS `saved state` (`CheckPlan.state_recipe`) + sibling diag overlays, and track `diag_inc_seeded` in `jato stats`.
+- [x] Fix spurious `diag_fb_upstream_plan` fallbacks on untouched vendored/patched crates behind crates.io deps (`src/diag.rs`) while keeping direct workspace `--extern` edges strict.
+- [x] Qualify same-worktree and cross-worktree CAS incremental seeding with `adopt_dep_graph_mark_rejects_header_mismatch_and_hardlinks` (`src/diag.rs`) and `diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich` (`tests/cargo.rs`, `-Zincremental-info -Zincremental-verify-ich` under `JATO_TEST_NIGHTLY`).
+
 ## 0.22.5
 
 - [x] Fix relocated `SCOPE_REPO` downstream `CheckPlan`s overriding verified live on-disk upstream workspace `.rmeta`s during Step 4 CAS materialization (`src/diag.rs`): extend closure/wave discovery to transitive workspace `target_deps`, track `verified_live_ws_deps`, mark intermediate clean crates dirty when their recorded upstream digest differs from live disk (`stale_downstreams`), clean `overlay/target/` on every run, and require rebuilds for relocated legacy plans without `produced_rmeta_digest`.

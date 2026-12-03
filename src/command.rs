@@ -856,7 +856,7 @@ impl Job {
     }
 
     /// Whether what the compiler saves here is of use anywhere else.
-    fn state_travels(&self) -> bool {
+    pub(crate) fn state_travels(&self) -> bool {
         self.aliased_out_dir().is_some()
     }
 
@@ -1377,7 +1377,7 @@ fn search(
         store.count("restored_bytes", restored.bytes);
         if job.scope == Scope::Unit && !job.tool {
             #[cfg(target_os = "linux")]
-            crate::diag::refresh_from_hit(job, store, &manifest);
+            crate::diag::refresh_from_hit(job, store, &manifest, recipe);
         }
         if tree {
             job.explain("restored the complete build");
@@ -5927,7 +5927,7 @@ fn finished_session(crate_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Identifies the saved state of a command for one output directory.
-fn state_recipe(job: &Job, recipe: &Digest) -> Digest {
+pub(crate) fn state_recipe(job: &Job, recipe: &Digest) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key("jato saved state v1");
     hash.update(recipe);
     hash.update(&job.out_dir_given());
@@ -6237,7 +6237,7 @@ pub fn keep_state(
 /// The start of a file of rustc's saved state: a mark, a format number
 /// and the compiler's version, then eight bytes that stand for the options
 /// the compiler was given. Returns the two parts.
-fn state_header(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn state_header(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     if bytes.len() < 7 || &bytes[..4] != b"RSIC" {
         return None;
     }
@@ -6801,7 +6801,7 @@ pub fn finish(
             );
             if job.scope == Scope::Unit && !job.tool {
                 #[cfg(target_os = "linux")]
-                crate::diag::record_from_unit(job, store, manifest, Some(report));
+                crate::diag::record_from_unit(job, store, manifest, Some(report), recipe);
             }
             if job.scope == Scope::Build {
                 // What a later build could start from this one by.

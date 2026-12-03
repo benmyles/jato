@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-03 — 0.22.6 fix `jato diag` first-run incremental seeding across checkouts and vendored `upstream_plan` fallbacks
+
+- **Made the first `jato diag` after `jato check` / `merge main` / whole-build restore genuinely warm incrementally (`src/diag.rs`, `src/command.rs`, `src/stamps.rs`, `src/main.rs`):**
+  - Removed the unconditional 3rd `--remap-path-prefix=<overlay_target>=/proc/self/cwd/target` flag when `!has_out_dir_materialized`: `rustc` tolerates different `--out-dir`, prepended `-L dependency=`, and `--error-format=json`, but hashes every `--remap-path-prefix=` flag into `dep-graph.bin`'s `tracked_options_hash`, which previously caused `rustc` to ignore seeded `target/<profile>/incremental/` sessions on Call 1.
+  - Added `diag_inc_identity()` (cached in `AUX_KIND_MARK`): runs two live 1-line `rustc` probes (`same` vs `other` with one dummy `--remap-path-prefix`, verifying `header == other_header && mark != other_mark`) to learn the exact `<crate>-<base36>` incremental directory name (never picking a newer `--test` dir after `--all-targets` when checking `lib`), exact `RSIC` compiler-version header prefix, and exact 8-byte option mark.
+  - Updated `seed_overlay_inc_for_crate()` to stage ONLY `*.bin` query/dep-graph tables (`dep-graph.bin`, `query-cache.bin`, `work-products.bin` — never `.rmeta` or `.o`), create the sibling empty `<stem>.lock` file required by `rustc`, strictly verify `RSIC` header bytes and `nlink == 1` (`adopt_dep_graph_mark`) before adopting ONLY the 8-byte option mark when needed, and seed in priority order: (1) same worktree's `effective_target/<profile>/incremental/<inc_dir_name>` whenever newer than `overlay/inc/` (auto-refreshing after every `merge main` + `jato check`), then when cold (2a) `plan.captured_target_dir`, (2b) Jato's BLAKE3-verified CAS `saved state` via `CheckPlan.state_recipe` (`Manifest::decode_verified` + `materialize_raw_object`), or (2c) sibling diag overlays. Added atomic counter `diag_inc_seeded` surfaced in `jato stats` (`inc seeds`).
+- **Fixed spurious `diag_fb_upstream_plan` fallbacks on untouched vendored/patched crates behind crates.io deps (`src/diag.rs`):**
+  - Direct workspace `--extern` edges still strictly fall back on any missing `CheckPlan`, while transitive `target_deps`-only crates behind third-party registry dependencies (e.g. `tracing -> vendor/tracing-core`) now only fall back when a plan for that crate has changed sources.
+- **Added nightly `-Zincremental-verify-ich` qualification & header/hardlink rejection tests (`src/diag.rs`, `tests/cargo.rs`):**
+  - `adopt_dep_graph_mark_rejects_header_mismatch_and_hardlinks` proves mismatched `RSIC` compiler headers and hardlinks (`nlink > 1`) are rejected untouched.
+  - `diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich` qualifies both same-worktree `--all-targets` seeding and cross-worktree CAS `saved state` seeding (after deleting `wt1/target/` and editing an upstream signature in restored `wt2`) under `JATO_TEST_NIGHTLY` with `-Zincremental-info -Zincremental-verify-ich`, asserting zero `ignoring cache` / lock-file warnings and immediate `E0061` detection.
+
 ## 2026-12-03 — 0.22.5 fix relocated `jato diag` upstream `.rmeta` shadowing, stale `overlay/target/`, and `Cargo.lock` guard fallback loops
 
 - **Fixed relocated `CheckPlan` stale upstream `.rmeta` shadowing (`src/diag.rs`):**

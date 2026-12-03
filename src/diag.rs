@@ -163,6 +163,11 @@ struct CheckPlan {
     guard_files: Vec<GuardFile>,
     watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     captured_target_dir: PathBuf,
+    /// `command::state_recipe` key for Jato's CAS-stored `rustc` incremental
+    /// saved state, allowing cold/restored sibling worktrees to seed `.bin`
+    /// query tables even if `captured_target_dir` was removed.
+    #[serde(default)]
+    state_recipe: Option<Digest>,
 }
 
 impl CheckPlan {
@@ -496,16 +501,22 @@ fn is_inside_cargo_target_dir(
 /// `clippy-driver` compilation succeeds. Negligible overhead (~200 µs, ~1-2 KiB)
 /// and skipped automatically for third-party registry/git dependencies and build
 /// scripts.
-pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: Option<&Report>) {
-    record_from_unit_inner(job, store, manifest, report, false);
+pub fn record_from_unit(
+    job: &Job,
+    store: &Store,
+    manifest: &Manifest,
+    report: Option<&Report>,
+    recipe: &Digest,
+) {
+    record_from_unit_inner(job, store, manifest, report, recipe, false);
 }
 
 /// On a `Scope::Unit` cache hit for a workspace crate, refresh its workspace
 /// `CheckPlan` ONLY if missing or its structural guards no longer match (e.g.
 /// after merging `Cargo.lock`/`Cargo.toml` when Cargo gets a 100% cache hit),
 /// keeping steady-state hits 100% read-only.
-pub fn refresh_from_hit(job: &Job, store: &Store, manifest: &Manifest) {
-    record_from_unit_inner(job, store, manifest, None, true);
+pub fn refresh_from_hit(job: &Job, store: &Store, manifest: &Manifest, recipe: &Digest) {
+    record_from_unit_inner(job, store, manifest, None, recipe, true);
 }
 
 fn record_from_unit_inner(
@@ -513,6 +524,7 @@ fn record_from_unit_inner(
     store: &Store,
     manifest: &Manifest,
     report: Option<&Report>,
+    recipe: &Digest,
     only_if_missing_or_stale: bool,
 ) {
     if job.scope != Scope::Unit
@@ -1093,6 +1105,9 @@ fn record_from_unit_inner(
         guard_files,
         watched_env,
         captured_target_dir: canon_target.clone(),
+        state_recipe: job
+            .state_travels()
+            .then(|| crate::command::state_recipe(job, recipe)),
     };
 
     let pkey = plan.plan_key_hash();
@@ -1573,127 +1588,750 @@ fn profile_dir_of(profile_deps_rel: &Path) -> PathBuf {
     }
 }
 
-fn dir_has_completed_session(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        e.path().is_dir()
-            && e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("s-") && !n.ends_with("-working"))
-    })
-}
-
-fn dir_regular_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
+fn newest_completed_session(dir: &Path) -> Option<(SystemTime, OsString, PathBuf)> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut best: Option<(SystemTime, OsString, PathBuf)> = None;
     for e in entries.flatten() {
-        let p = e.path();
-        if let Ok(m) = fs::symlink_metadata(&p) {
-            if m.is_dir() {
-                total = total.saturating_add(dir_regular_bytes(&p));
-            } else if m.is_file() {
-                total = total.saturating_add(m.len());
-            }
-        }
-    }
-    total
-}
-
-/// Seed a cold `overlay/inc/` directory for `plan.crate_name` by cloning
-/// completed `s-*` incremental session directories from the checkout's own
-/// Cargo `target/<profile>/incremental/` (or `captured_target_dir` for cold
-/// sibling worktrees). Copy-on-write (`FICLONE`) on Btrfs/XFS takes <5 ms and
-/// zero extra disk bytes while never mutating `target/`; on non-cloning
-/// filesystems, caps copied state at `DIAG_INC_COPY_CAP_BYTES`.
-fn seed_overlay_inc_for_crate(
-    overlay_inc: &Path,
-    effective_target: &Path,
-    plan: &CheckPlan,
-    clones: bool,
-) {
-    let prefix = format!("{}-", plan.crate_name);
-    if let Ok(entries) = fs::read_dir(overlay_inc)
-        && entries.flatten().any(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with(&prefix))
-                && dir_has_completed_session(&e.path())
-        })
-    {
-        return;
-    }
-
-    let profile = profile_dir_of(&plan.profile_deps_rel);
-    let mut candidates: Vec<(SystemTime, PathBuf, OsString)> = Vec::new();
-    for base in [effective_target, plan.captured_target_dir.as_path()] {
-        let inc_root = base.join(&profile).join("incremental");
-        let Ok(entries) = fs::read_dir(&inc_root) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let name = e.file_name();
-            if !name.to_str().is_some_and(|n| n.starts_with(&prefix)) {
-                continue;
-            }
-            let p = e.path();
-            if !p.is_dir() || !dir_has_completed_session(&p) {
-                continue;
-            }
-            let mtime = fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
-            candidates.push((mtime, p, name));
-        }
-        if !candidates.is_empty() {
-            break;
-        }
-    }
-    let Some((_, src_crate_dir, dir_name)) =
-        candidates.into_iter().max_by_key(|(mtime, _, _)| *mtime)
-    else {
-        return;
-    };
-    if !clones && dir_regular_bytes(&src_crate_dir) > DIAG_INC_COPY_CAP_BYTES {
-        return;
-    }
-    let dst_crate_dir = overlay_inc.join(&dir_name);
-    let Ok(sessions) = fs::read_dir(&src_crate_dir) else {
-        return;
-    };
-    for sess in sessions.flatten() {
-        let sname = sess.file_name();
+        let sname = e.file_name();
         let Some(sname_str) = sname.to_str() else {
             continue;
         };
         if !sname_str.starts_with("s-") || sname_str.ends_with("-working") {
             continue;
         }
-        let src_sess = sess.path();
-        if !src_sess.is_dir() {
+        let p = e.path();
+        let dg = p.join("dep-graph.bin");
+        if !p.is_dir() || !dg.is_file() {
             continue;
         }
-        let dst_sess = dst_crate_dir.join(&sname);
-        if fs::create_dir_all(&dst_sess).is_err() {
+        let mtime = fs::metadata(&dg)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(bt, _, _)| mtime > *bt) {
+            best = Some((mtime, sname, p));
+        }
+    }
+    best
+}
+
+fn session_bin_bytes(sess_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(sess_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension() == Some(OsStr::new("bin"))
+            && let Ok(m) = fs::symlink_metadata(&p)
+            && m.is_file()
+        {
+            total = total.saturating_add(m.len());
+        }
+    }
+    total
+}
+
+struct DiagIncIdentity {
+    dir_name: String,
+    header: Vec<u8>,
+    mark: [u8; 8],
+}
+
+fn build_diag_probe_args(
+    plan: &CheckPlan,
+    reloc_roots: &Roots,
+    workspace_root: &Path,
+    effective_target: &Path,
+    overlay_target: &Path,
+    has_out_dir_materialized: bool,
+    probe_src: &Path,
+) -> Option<Vec<OsString>> {
+    let mut argv: Vec<OsString> = Vec::with_capacity(plan.args.len() + 12);
+    let mut a_idx = 0;
+    if plan.is_clippy
+        && let Some(first) = plan.args.first()
+        && !first.starts_with(b"-")
+        && Path::new(OsStr::from_bytes(first))
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|n| n.contains("rustc"))
+    {
+        let unm = reloc_roots
+            .unmark(first)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|| first.clone());
+        argv.push(OsString::from_vec(unm));
+        a_idx = 1;
+    }
+
+    for (path, alias) in [
+        (workspace_root, "/proc/self/cwd"),
+        (effective_target, "/proc/self/cwd/target"),
+    ] {
+        let mut map = OsString::from("--remap-path-prefix=");
+        map.push(path);
+        map.push("=");
+        map.push(alias);
+        argv.push(map);
+    }
+    if has_out_dir_materialized {
+        let mut map = OsString::from("--remap-path-prefix=");
+        map.push(overlay_target);
+        map.push("=/proc/self/cwd/target");
+        argv.push(map);
+    }
+
+    let abs_crate_root = workspace_root.join(&plan.crate_root);
+    let mut replaced_src = false;
+    while a_idx < plan.args.len() {
+        let raw_arg = &plan.args[a_idx];
+        let s = std::str::from_utf8(raw_arg).ok();
+        // `--extern` and `-L` do not affect `rustc`'s incremental directory
+        // hash or `dep-graph.bin` option hash, and omitting them lets the
+        // 1-line probe run in ~15 ms without touching any dependency files.
+        if matches!(s, Some("--extern" | "-L")) {
+            a_idx += 2;
             continue;
         }
-        let Ok(files) = fs::read_dir(&src_sess) else {
+        if raw_arg.starts_with(b"--extern=") || raw_arg.starts_with(b"-L") {
+            a_idx += 1;
             continue;
-        };
-        for f in files.flatten() {
-            let fname = f.file_name();
-            if fname.to_str().is_some_and(|n| n.ends_with(".lock")) {
+        }
+        let takes_val = matches!(
+            s,
+            Some(
+                "--crate-name"
+                    | "--crate-type"
+                    | "--edition"
+                    | "--cfg"
+                    | "--check-cfg"
+                    | "--cap-lints"
+                    | "-C"
+                    | "--codegen"
+                    | "-l"
+                    | "-W"
+                    | "-A"
+                    | "-D"
+                    | "-F"
+                    | "--allow"
+                    | "--warn"
+                    | "--deny"
+                    | "--forbid"
+                    | "--remap-path-prefix"
+                    | "--target"
+                    | "--sysroot"
+                    | "--crate-attr"
+                    | "-Z"
+            )
+        );
+        if takes_val {
+            let unm = reloc_roots
+                .unmark(raw_arg)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|| raw_arg.clone());
+            argv.push(OsString::from_vec(unm));
+            if let Some(val) = plan.args.get(a_idx + 1) {
+                let unm_v = reloc_roots
+                    .unmark(val)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|| val.clone());
+                argv.push(OsString::from_vec(unm_v));
+            }
+            a_idx += 2;
+            continue;
+        }
+        let unm = reloc_roots
+            .unmark(raw_arg)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|| raw_arg.clone());
+        if !replaced_src && !unm.starts_with(b"-") {
+            let p = Path::new(OsStr::from_bytes(&unm));
+            if p == plan.crate_root || p == abs_crate_root || p.ends_with(&plan.crate_root) {
+                argv.push(probe_src.as_os_str().to_owned());
+                replaced_src = true;
+                a_idx += 1;
                 continue;
             }
-            let src_file = f.path();
-            if fs::symlink_metadata(&src_file).is_ok_and(|m| m.is_file()) {
-                let _ = crate::cas::clone_or_copy_file(&src_file, &dst_sess.join(&fname));
+        }
+        argv.push(OsString::from_vec(unm));
+        a_idx += 1;
+    }
+    if !replaced_src {
+        return None;
+    }
+    argv.push(OsString::from("--emit=dep-info,metadata"));
+    argv.push(OsString::from("--error-format=json"));
+    Some(argv)
+}
+
+fn diag_inc_mark_key(plan: &CheckPlan, probe_argv: &[OsString], workspace_root: &Path) -> String {
+    let mut h = blake3::Hasher::new_derive_key("jato diag inc mark v1");
+    let feed = |h: &mut blake3::Hasher, b: &[u8]| {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    };
+    feed(&mut h, plan.program.as_os_str().as_bytes());
+    for word in plan.rustc_stamp {
+        h.update(&word.to_le_bytes());
+    }
+    h.update(&[u8::from(plan.is_clippy)]);
+    feed(&mut h, workspace_root.as_os_str().as_bytes());
+    feed(&mut h, plan.cwd.as_os_str().as_bytes());
+    h.update(&(probe_argv.len() as u64).to_le_bytes());
+    for arg in probe_argv {
+        feed(&mut h, arg.as_os_str().as_bytes());
+    }
+    h.update(&(plan.env.len() as u64).to_le_bytes());
+    for (k, v) in &plan.env {
+        feed(&mut h, k);
+        feed(&mut h, v);
+    }
+    format!("diag-{}", &h.finalize().to_hex().as_str()[..24])
+}
+
+fn decode_diag_inc_identity(bytes: &[u8]) -> Option<DiagIncIdentity> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let dlen = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    let rest = bytes.get(2..)?;
+    let dir_name = std::str::from_utf8(rest.get(..dlen)?).ok()?.to_owned();
+    let rest = rest.get(dlen..)?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let hlen = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+    let rest = rest.get(2..)?;
+    if rest.len() != hlen + 8 || hlen < 7 || rest.get(..4) != Some(b"RSIC") {
+        return None;
+    }
+    let header = rest[..hlen].to_vec();
+    let mark: [u8; 8] = rest[hlen..].try_into().ok()?;
+    Some(DiagIncIdentity {
+        dir_name,
+        header,
+        mark,
+    })
+}
+
+fn encode_diag_inc_identity(id: &DiagIncIdentity) -> Option<Vec<u8>> {
+    let dbytes = id.dir_name.as_bytes();
+    if dbytes.len() > u16::MAX as usize || id.header.len() > u16::MAX as usize {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(4 + dbytes.len() + id.header.len() + 8);
+    buf.extend_from_slice(&(dbytes.len() as u16).to_le_bytes());
+    buf.extend_from_slice(dbytes);
+    buf.extend_from_slice(&(id.header.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&id.header);
+    buf.extend_from_slice(&id.mark);
+    Some(buf)
+}
+
+/// Learn (and cache in `AUX_KIND_MARK`) the exact `<crate>-<base36>` incremental
+/// directory name, `RSIC` compiler header prefix, and 8-byte `tracked_options_hash`
+/// for `plan` by running two 1-line `rustc` probes (`same` vs `other` with one
+/// extra dummy `--remap-path-prefix`), confirming `header == other_header` and
+/// `mark != other_mark` just like `command::options_mark`.
+#[allow(clippy::too_many_arguments)]
+fn diag_inc_identity(
+    store: &Store,
+    plan: &CheckPlan,
+    reloc_roots: &Roots,
+    overlay_roots: &Roots,
+    workspace_root: &Path,
+    effective_target: &Path,
+    overlay_target: &Path,
+    has_out_dir_materialized: bool,
+) -> Option<DiagIncIdentity> {
+    let dummy_src = Path::new("/jato/diag-probe.rs");
+    let key_argv = build_diag_probe_args(
+        plan,
+        reloc_roots,
+        workspace_root,
+        effective_target,
+        overlay_target,
+        has_out_dir_materialized,
+        dummy_src,
+    )?;
+    let cache_key = diag_inc_mark_key(plan, &key_argv, workspace_root);
+    if let Some((_, bytes)) = store.get_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes())
+        && let Some(id) = decode_diag_inc_identity(&bytes)
+    {
+        return Some(id);
+    }
+
+    let scratch_dir = tempfile::Builder::new()
+        .prefix("jato-diag-mark-")
+        .tempdir()
+        .or_else(|_| {
+            tempfile::Builder::new()
+                .prefix("jato-diag-mark-")
+                .tempdir_in(&store.dir)
+        })
+        .ok()?;
+    let scratch = scratch_dir.path();
+    let probe_src = scratch.join("probe.rs");
+    fs::write(&probe_src, "//! Probe.\n/// Main.\npub fn main() {}\n").ok()?;
+    let base_argv = build_diag_probe_args(
+        plan,
+        reloc_roots,
+        workspace_root,
+        effective_target,
+        overlay_target,
+        has_out_dir_materialized,
+        &probe_src,
+    )?;
+    let run_cwd = if plan.cwd.as_os_str().is_empty() {
+        workspace_root.to_path_buf()
+    } else {
+        workspace_root.join(&plan.cwd)
+    };
+
+    let mut running = Vec::with_capacity(2);
+    for other in [false, true] {
+        let dir = scratch.join(if other { "other" } else { "same" });
+        let out = dir.join("out");
+        let state = dir.join("state");
+        fs::create_dir_all(&out).ok()?;
+        fs::create_dir_all(&state).ok()?;
+        let mut cmd = Command::new(&plan.program);
+        cmd.env_clear();
+        for (k, v) in &plan.env {
+            let roots_for_val = if k == b"OUT_DIR" && has_out_dir_materialized {
+                overlay_roots
+            } else {
+                reloc_roots
+            };
+            let unm = roots_for_val
+                .unmark(v)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|| v.clone());
+            cmd.env(OsStr::from_bytes(k), OsStr::from_bytes(&unm));
+        }
+        cmd.args(&base_argv);
+        if other {
+            cmd.arg("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
+        }
+        cmd.arg("--out-dir")
+            .arg(&out)
+            .arg("-C")
+            .arg(format!("incremental={}", state.display()))
+            .current_dir(&run_cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().ok()?;
+        running.push((child, state));
+    }
+
+    let mut parsed: Vec<(String, Vec<u8>)> = Vec::with_capacity(2);
+    let mut failed = false;
+    for (mut child, state) in running {
+        failed |= !child.wait().is_ok_and(|st| st.success());
+        if failed {
+            continue;
+        }
+        let read_one = || -> Option<(String, Vec<u8>)> {
+            let mut dirs = fs::read_dir(&state)
+                .ok()?
+                .flatten()
+                .filter(|e| e.path().is_dir());
+            let entry = dirs.next()?;
+            if dirs.next().is_some() {
+                return None;
+            }
+            let dir_name = entry.file_name().to_str()?.to_owned();
+            let (_, _, sess) = newest_completed_session(&entry.path())?;
+            let mut start = vec![0u8; 7 + 255 + 8];
+            let n = File::open(sess.join("dep-graph.bin"))
+                .ok()?
+                .read(&mut start)
+                .ok()?;
+            start.truncate(n);
+            Some((dir_name, start))
+        };
+        if let Some(item) = read_one() {
+            parsed.push(item);
+        } else {
+            failed = true;
+        }
+    }
+    if failed || parsed.len() != 2 {
+        return None;
+    }
+    let (dir_same, start_same) = &parsed[0];
+    let (dir_other, start_other) = &parsed[1];
+    if dir_same != dir_other {
+        return None;
+    }
+    let (header, mark) = crate::command::state_header(start_same)?;
+    let (other_header, other_mark) = crate::command::state_header(start_other)?;
+    if header != other_header || mark == other_mark {
+        return None;
+    }
+    let id = DiagIncIdentity {
+        dir_name: dir_same.clone(),
+        header: header.to_vec(),
+        mark: mark.try_into().ok()?,
+    };
+    if let Some(encoded) = encode_diag_inc_identity(&id) {
+        store.put_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes(), &encoded);
+    }
+    Some(id)
+}
+
+/// Verify `dep-graph.bin`'s `RSIC` header matches `id.header` byte-for-byte and
+/// adopt `id.mark` at offset `id.header.len()` when needed (never mutating a
+/// hardlinked file). Returns `false` if the header does not match.
+fn adopt_dep_graph_mark(dg_path: &Path, id: &DiagIncIdentity) -> bool {
+    use std::os::unix::fs::{FileExt, PermissionsExt};
+    let Ok(meta) = fs::symlink_metadata(dg_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.nlink() != 1 {
+        return false;
+    }
+    let hlen = id.header.len();
+    let mut start = vec![0u8; hlen + 8];
+    let Ok(f) = File::open(dg_path) else {
+        return false;
+    };
+    if f.read_exact_at(&mut start, 0).is_err() {
+        return false;
+    }
+    if start[..hlen] != id.header[..] {
+        return false;
+    }
+    if start[hlen..hlen + 8] == id.mark {
+        return true;
+    }
+    drop(f);
+    let _ = fs::set_permissions(dg_path, fs::Permissions::from_mode(0o600));
+    let Ok(wf) = fs::OpenOptions::new().read(true).write(true).open(dg_path) else {
+        return false;
+    };
+    wf.write_all_at(&id.mark, hlen as u64).is_ok()
+}
+
+fn finalize_staged_inc_session(dst_crate_dir: &Path, tmp_dir: &Path, sname: &OsStr) -> bool {
+    let Some(sname_str) = sname.to_str() else {
+        let _ = fs::remove_dir_all(tmp_dir);
+        return false;
+    };
+    let Some((stem, _)) = sname_str.rsplit_once('-') else {
+        let _ = fs::remove_dir_all(tmp_dir);
+        return false;
+    };
+    let dst_sess = dst_crate_dir.join(sname);
+    let lock_name = format!("{stem}.lock");
+    let lock_path = dst_crate_dir.join(&lock_name);
+    if dst_sess.exists() {
+        let _ = fs::remove_dir_all(&dst_sess);
+    }
+    if fs::rename(tmp_dir, &dst_sess).is_err() {
+        let _ = fs::remove_dir_all(tmp_dir);
+        return false;
+    }
+    if File::create(&lock_path).is_err() {
+        let _ = fs::remove_dir_all(&dst_sess);
+        return false;
+    }
+    // Clean any superseded session dirs / lock files in `dst_crate_dir` so
+    // `rustc` deterministically loads the freshly seeded session.
+    if let Ok(entries) = fs::read_dir(dst_crate_dir) {
+        for e in entries.flatten() {
+            let en = e.file_name();
+            if en == sname || en == OsStr::new(&lock_name) {
+                continue;
+            }
+            if en.to_str().is_some_and(|n| n.starts_with("s-")) {
+                let p = e.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
             }
         }
     }
+    true
+}
+
+/// Stage ONLY `*.bin` query/dep-graph tables (`dep-graph.bin`, `query-cache.bin`,
+/// `work-products.bin` — never `.rmeta` or `.o`) from `src_sess` into
+/// `dst_crate_dir`, creating the sibling `.lock` file and verifying/adopting
+/// `dep-graph.bin`'s `RSIC` header + 8-byte option mark.
+fn stage_inc_session_from_dir(
+    src_sess: &Path,
+    sname: &OsStr,
+    dst_crate_dir: &Path,
+    id: &DiagIncIdentity,
+    clones: bool,
+) -> bool {
+    if !clones && session_bin_bytes(src_sess) > DIAG_INC_COPY_CAP_BYTES {
+        return false;
+    }
+    if fs::create_dir_all(dst_crate_dir).is_err() {
+        return false;
+    }
+    let Ok(tmp) = tempfile::Builder::new()
+        .prefix(".jato-inc-seed-")
+        .tempdir_in(dst_crate_dir)
+    else {
+        return false;
+    };
+    let tmp_path = tmp.keep();
+    let mut copied_dg = false;
+    let Ok(files) = fs::read_dir(src_sess) else {
+        let _ = fs::remove_dir_all(&tmp_path);
+        return false;
+    };
+    for f in files.flatten() {
+        let fname = f.file_name();
+        let src_file = f.path();
+        if src_file.extension() != Some(OsStr::new("bin")) {
+            continue;
+        }
+        if !fs::symlink_metadata(&src_file).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        if crate::cas::clone_or_copy_file(&src_file, &tmp_path.join(&fname)).is_err() {
+            let _ = fs::remove_dir_all(&tmp_path);
+            return false;
+        }
+        if fname == OsStr::new("dep-graph.bin") {
+            copied_dg = true;
+        }
+    }
+    if !copied_dg || !adopt_dep_graph_mark(&tmp_path.join("dep-graph.bin"), id) {
+        let _ = fs::remove_dir_all(&tmp_path);
+        return false;
+    }
+    finalize_staged_inc_session(dst_crate_dir, &tmp_path, sname)
+}
+
+/// Stage ONLY `*.bin` query/dep-graph tables from Jato's BLAKE3-verified CAS
+/// `saved state` (`plan.state_recipe`) when the target directory has no local
+/// incremental session yet (e.g. a restored sibling worktree whose original
+/// checkout was deleted).
+fn stage_inc_session_from_cas(
+    store: &Store,
+    state_recipe: &Digest,
+    dst_crate_dir: &Path,
+    id: &DiagIncIdentity,
+    clones: bool,
+) -> bool {
+    let Ok(candidates) = store.candidates(state_recipe) else {
+        return false;
+    };
+    let mut lots: Vec<Manifest> = candidates
+        .iter()
+        .filter_map(|c| {
+            let stored = store.record(c)?;
+            Manifest::decode_verified(&stored, state_recipe, &c.key).ok()
+        })
+        .collect();
+    lots.sort_by_key(|m| std::cmp::Reverse(m.saved_at));
+    for manifest in &lots {
+        let mut sname: Option<OsString> = None;
+        let mut bin_files: Vec<(&crate::manifest::Output, OsString)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut matches_dir = true;
+        for file in &manifest.saved {
+            let Some(fname) = file.path.file_name() else {
+                matches_dir = false;
+                break;
+            };
+            let Some(sess_dir) = file.path.parent() else {
+                matches_dir = false;
+                break;
+            };
+            let Some(crate_dir) = sess_dir.parent() else {
+                matches_dir = false;
+                break;
+            };
+            if crate_dir.file_name() != Some(OsStr::new(&id.dir_name)) {
+                matches_dir = false;
+                break;
+            }
+            let Some(sn) = sess_dir.file_name() else {
+                matches_dir = false;
+                break;
+            };
+            if !sn
+                .to_str()
+                .is_some_and(|s| s.starts_with("s-") && !s.ends_with("-working"))
+            {
+                matches_dir = false;
+                break;
+            }
+            if let Some(ref prev) = sname {
+                if prev != sn {
+                    matches_dir = false;
+                    break;
+                }
+            } else {
+                sname = Some(sn.to_os_string());
+            }
+            if file.path.extension() == Some(OsStr::new("bin")) {
+                total_bytes = total_bytes.saturating_add(file.size);
+                bin_files.push((file, fname.to_os_string()));
+            }
+        }
+        let Some(sname) = sname else {
+            continue;
+        };
+        if !matches_dir || bin_files.is_empty() {
+            continue;
+        }
+        if !clones && total_bytes > DIAG_INC_COPY_CAP_BYTES {
+            continue;
+        }
+        if fs::create_dir_all(dst_crate_dir).is_err() {
+            return false;
+        }
+        let Ok(tmp) = tempfile::Builder::new()
+            .prefix(".jato-inc-cas-")
+            .tempdir_in(dst_crate_dir)
+        else {
+            return false;
+        };
+        let tmp_path = tmp.keep();
+        let mut ok = true;
+        let mut has_dg = false;
+        for (file, fname) in &bin_files {
+            if fname == OsStr::new("dep-graph.bin") {
+                has_dg = true;
+            }
+            let dest = tmp_path.join(fname);
+            if !store
+                .materialize_raw_object(&file.digest, file.size, 0o600, &dest)
+                .unwrap_or(false)
+            {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || !has_dg || !adopt_dep_graph_mark(&tmp_path.join("dep-graph.bin"), id) {
+            let _ = fs::remove_dir_all(&tmp_path);
+            continue;
+        }
+        if finalize_staged_inc_session(dst_crate_dir, &tmp_path, &sname) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Seed `overlay/inc/<inc_dir_name>` with `.bin` incremental query tables
+/// (never `.rmeta` or `.o`) matching `plan`'s exact probed `<crate>-<base36>`
+/// directory and `RSIC` compiler header:
+/// 1. Same worktree's `effective_target/<profile>/incremental/<inc_dir_name>`
+///    whenever newer than `overlay/inc/` (covers cold first-diag AND post-merge
+///    refresh after `jato check`).
+/// 2. When `overlay/inc/<inc_dir_name>` has no session yet (e.g. a restored
+///    sibling worktree): `plan.captured_target_dir`, Jato's BLAKE3-verified CAS
+///    `saved state` (`plan.state_recipe`), or a sibling worktree's diag overlay
+///    — adopting ONLY the verified 8-byte `options_mark` after confirming the
+///    exact `RSIC` compiler-version header.
+#[allow(clippy::too_many_arguments)]
+fn seed_overlay_inc_for_crate(
+    store: &Store,
+    overlay_inc: &Path,
+    effective_target: &Path,
+    overlay_target: &Path,
+    workspace_root: &Path,
+    reloc_roots: &Roots,
+    overlay_roots: &Roots,
+    plan: &CheckPlan,
+    has_out_dir_materialized: bool,
+    clones: bool,
+) -> bool {
+    let Some(id) = diag_inc_identity(
+        store,
+        plan,
+        reloc_roots,
+        overlay_roots,
+        workspace_root,
+        effective_target,
+        overlay_target,
+        has_out_dir_materialized,
+    ) else {
+        return false;
+    };
+
+    let dst_crate_dir = overlay_inc.join(&id.dir_name);
+    let existing_mtime = newest_completed_session(&dst_crate_dir).map(|(mt, _, _)| mt);
+    let profile = profile_dir_of(&plan.profile_deps_rel);
+
+    // Priority 1: local checkout's Cargo incremental session for this exact
+    // `<crate>-<base36>` dir whenever newer than `overlay/inc/`.
+    let local_src_dir = effective_target
+        .join(&profile)
+        .join("incremental")
+        .join(&id.dir_name);
+    if let Some((src_mt, sname, src_sess)) = newest_completed_session(&local_src_dir)
+        && existing_mtime.is_none_or(|em| src_mt > em)
+        && stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, clones)
+    {
+        return true;
+    }
+
+    if existing_mtime.is_some() {
+        return false;
+    }
+
+    // Priority 2a: sibling worktree's `captured_target_dir` if still on disk.
+    if plan.captured_target_dir != effective_target {
+        let cap_src_dir = plan
+            .captured_target_dir
+            .join(&profile)
+            .join("incremental")
+            .join(&id.dir_name);
+        if let Some((_, sname, src_sess)) = newest_completed_session(&cap_src_dir)
+            && stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, clones)
+        {
+            return true;
+        }
+    }
+
+    // Priority 2b: Jato's BLAKE3-verified CAS `saved state` (`plan.state_recipe`).
+    if let Some(ref srecipe) = plan.state_recipe
+        && stage_inc_session_from_cas(store, srecipe, &dst_crate_dir, &id, clones)
+    {
+        return true;
+    }
+
+    // Priority 2c: newest completed session in any sibling diag overlay for
+    // this exact `<crate>-<base36>` directory.
+    let diag_root = store.dir.join("diag");
+    let mut best_sibling: Option<(SystemTime, OsString, PathBuf)> = None;
+    if let Ok(entries) = fs::read_dir(&diag_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == OsStr::new("shared") {
+                continue;
+            }
+            let sib_inc = entry.path().join("inc");
+            if sib_inc == overlay_inc {
+                continue;
+            }
+            let cand_dir = sib_inc.join(&id.dir_name);
+            if let Some((mt, sname, sess)) = newest_completed_session(&cand_dir)
+                && best_sibling.as_ref().is_none_or(|(bt, _, _)| mt > *bt)
+            {
+                best_sibling = Some((mt, sname, sess));
+            }
+        }
+    }
+    if let Some((_, sname, src_sess)) = best_sibling
+        && stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, clones)
+    {
+        return true;
+    }
+
+    false
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2686,9 +3324,21 @@ fn try_direct_diag(
                         walk.push(up_idx);
                     }
                 } else if workspace_crates.contains(cname) {
-                    return Ok(DirectOutcome::Fallback(
-                        "missing upstream workspace CheckPlan",
-                    ));
+                    // For a transitive `target_deps`-only crate (typically a
+                    // vendored/patched crate behind a crates.io dep like
+                    // `tracing -> vendor/tracing-core`), only fall back when
+                    // its sources actually changed; direct workspace edges are
+                    // always checked strictly via `plans[idx].externs` above.
+                    let cname_dirty = plans.iter().any(|p| {
+                        !p.test_harness
+                            && (p.crate_name == cname || p.package_name.replace('-', "_") == cname)
+                            && plan_sources_changed(p, workspace_root, stamps, editor_buffers)
+                    });
+                    if cname_dirty {
+                        return Ok(DirectOutcome::Fallback(
+                            "missing upstream workspace CheckPlan",
+                        ));
+                    }
                 }
             }
         }
@@ -3012,6 +3662,7 @@ fn try_direct_diag(
     let mut produced_rmeta: HashMap<String, PathBuf> = HashMap::new();
     let mut produced_rmeta_digests: HashMap<String, Digest> = HashMap::new();
     let mut total_rmeta_hits: u64 = 0;
+    let mut total_inc_seeded: u64 = 0;
 
     let reloc_roots = Roots {
         work: Root::new(workspace_root),
@@ -3106,14 +3757,34 @@ fn try_direct_diag(
         if to_compile.is_empty() {
             continue;
         }
-        // Seed cold `overlay/inc/` directories for crates in `to_compile` via
-        // copy-on-write reflink from `target/<profile>/incremental/` so the
-        // very first `jato diag` in a worktree runs warm incrementally.
-        let mut seeded_crates: HashSet<&str> = HashSet::new();
+        // Seed `overlay/inc/<inc_dir_name>` for crates in `to_compile` via
+        // `.bin`-only copy-on-write reflinks (local Cargo `target/<profile>/
+        // incremental/`, sibling `captured_target_dir`, Jato CAS `saved state`,
+        // or sibling diag overlay) with strict `RSIC` header verification and
+        // 2-probe `options_mark` adoption so the first `jato diag` after a
+        // merge or restore runs warm incrementally.
+        let mut seeded_stems: HashSet<&str> = HashSet::new();
         for &idx in &to_compile {
             let plan = &plans[idx];
-            if seeded_crates.insert(plan.crate_name.as_str()) {
-                seed_overlay_inc_for_crate(&overlay_inc, &effective_target, plan, store_clones);
+            if seeded_stems.insert(plan.produced_stem.as_str()) {
+                let has_out_dir_mat = plan
+                    .out_dir_rel
+                    .as_deref()
+                    .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
+                if seed_overlay_inc_for_crate(
+                    store,
+                    &overlay_inc,
+                    &effective_target,
+                    &overlay_target,
+                    workspace_root,
+                    &reloc_roots,
+                    &overlay_roots,
+                    plan,
+                    has_out_dir_mat,
+                    store_clones,
+                ) {
+                    total_inc_seeded += 1;
+                }
             }
         }
 
@@ -3184,17 +3855,23 @@ fn try_direct_diag(
             }
             // Remap checkout and target prefixes identically to `command.rs`
             // (before user args so any user `--remap-path-prefix` still wins).
-            // This keeps emitted `.rmeta`s portable across sibling worktrees
-            // and matches Cargo's seeded `target/<profile>/incremental/` flags.
+            // Only add `overlay_target` when `OUT_DIR` was materialized there;
+            // omitting an unused 3rd remap keeps `dep-graph.bin`'s option hash
+            // identical to Cargo's `jato check` incremental sessions!
             for (path, alias) in [
                 (workspace_root, "/proc/self/cwd"),
                 (effective_target.as_path(), "/proc/self/cwd/target"),
-                (overlay_target.as_path(), "/proc/self/cwd/target"),
             ] {
                 let mut map = OsString::from("--remap-path-prefix=");
                 map.push(path);
                 map.push("=");
                 map.push(alias);
+                cmd.arg(map);
+            }
+            if has_out_dir_materialized {
+                let mut map = OsString::from("--remap-path-prefix=");
+                map.push(&overlay_target);
+                map.push("=/proc/self/cwd/target");
                 cmd.arg(map);
             }
 
@@ -3391,6 +4068,9 @@ fn try_direct_diag(
     }
     if total_rmeta_hits > 0 {
         store.count("diag_rmeta_hit", total_rmeta_hits);
+    }
+    if total_inc_seeded > 0 {
+        store.count("diag_inc_seeded", total_inc_seeded);
     }
     store.count("diag_direct", 1);
     Ok(DirectOutcome::Complete(DiagRunResult {
@@ -4310,6 +4990,7 @@ mod tests {
             guard_files: Vec::new(),
             watched_env: Vec::new(),
             captured_target_dir: ws.join("target"),
+            state_recipe: None,
         };
         let encoded = plan.encode().unwrap();
         let tid = plan.target_id_hash();
@@ -4422,6 +5103,7 @@ mod tests {
             guard_files: Vec::new(),
             watched_env: vec![(b"APP_RULES".to_vec(), Some(b"deadbeef".to_vec()))],
             captured_target_dir: target.clone(),
+            state_recipe: None,
         };
         let store = Store::at(ws.join("cache")).unwrap();
         assert!(plan_guards_valid(
@@ -4456,5 +5138,52 @@ mod tests {
         let raw = b"?? target-lint/debug/build/foo/out/gen.rs\0 M crates/a/src/lib.rs\0";
         let got = parse_git_porcelain_z(raw, &ws, &ws);
         assert_eq!(got, BTreeSet::from([real_rs]));
+    }
+
+    #[test]
+    fn adopt_dep_graph_mark_rejects_header_mismatch_and_hardlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let header = b"RSIC\x00\x00\x051.999".to_vec();
+        let old_mark = *b"OLDMARK!";
+        let new_mark = *b"NEWMARK!";
+        let id = DiagIncIdentity {
+            dir_name: "demo-1234567890abc".to_owned(),
+            header: header.clone(),
+            mark: new_mark,
+        };
+        let encoded = encode_diag_inc_identity(&id).unwrap();
+        let decoded = decode_diag_inc_identity(&encoded).unwrap();
+        assert_eq!(decoded.dir_name, id.dir_name);
+        assert_eq!(decoded.header, id.header);
+        assert_eq!(decoded.mark, id.mark);
+
+        // 1. Mismatched RSIC compiler-version header MUST be rejected untouched.
+        let bad_dg = tmp.path().join("bad-dep-graph.bin");
+        let mut bad_bytes = b"RSIC\x00\x00\x051.888".to_vec();
+        bad_bytes.extend_from_slice(&old_mark);
+        bad_bytes.extend_from_slice(b"payload");
+        fs::write(&bad_dg, &bad_bytes).unwrap();
+        assert!(!adopt_dep_graph_mark(&bad_dg, &id));
+        assert_eq!(fs::read(&bad_dg).unwrap(), bad_bytes);
+
+        // 2. Hardlinked file (`nlink > 1`) MUST be rejected untouched.
+        let good_dg = tmp.path().join("good-dep-graph.bin");
+        let mut good_bytes = header.clone();
+        good_bytes.extend_from_slice(&old_mark);
+        good_bytes.extend_from_slice(b"payload");
+        fs::write(&good_dg, &good_bytes).unwrap();
+        let link = tmp.path().join("hardlink.bin");
+        fs::hard_link(&good_dg, &link).unwrap();
+        assert!(!adopt_dep_graph_mark(&good_dg, &id));
+        assert_eq!(fs::read(&link).unwrap(), good_bytes);
+
+        // 3. Unlinked private copy (`nlink == 1`) with matching RSIC header
+        //    adopts ONLY the 8-byte option mark and preserves payload verbatim.
+        fs::remove_file(&link).unwrap();
+        assert!(adopt_dep_graph_mark(&good_dg, &id));
+        let mut expected = header;
+        expected.extend_from_slice(&new_mark);
+        expected.extend_from_slice(b"payload");
+        assert_eq!(fs::read(&good_dg).unwrap(), expected);
     }
 }

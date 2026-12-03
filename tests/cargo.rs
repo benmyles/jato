@@ -11579,3 +11579,269 @@ fn diag_relocated_plan_respects_live_upstream_divergent_worktrees_and_lockfile_r
     );
     assert_eq!(counter_val("diag_fb_guard"), guard_fb_before + 1);
 }
+
+#[test]
+fn diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let wt1 = temp.path().join("wt1");
+    let wt2 = temp.path().join("wt2");
+    let cache = temp.path().join("cache");
+    fs::create_dir_all(wt1.join("core_lib/src")).unwrap();
+    fs::create_dir_all(wt1.join("mid_lib/src")).unwrap();
+
+    fs::write(
+        wt1.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"core_lib\", \"mid_lib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("core_lib/src/lib.rs"),
+        "pub mod keep;\npub mod edit;\npub fn api(x: i32) -> i32 { keep::k() + edit::e(x) }\n\
+         #[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(super::api(1), 11); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("core_lib/src/keep.rs"),
+        "pub fn k() -> i32 { 10 }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("core_lib/src/edit.rs"),
+        "pub fn e(x: i32) -> i32 { x }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("mid_lib/Cargo.toml"),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt1.join("mid_lib/src/lib.rs"),
+        "pub fn caller(x: i32) -> i32 { core_lib::api(x) }\n\
+         #[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(super::caller(2), 12); } }\n",
+    )
+    .unwrap();
+
+    // When `JATO_TEST_NIGHTLY` is set, wrap the nightly `rustc` so every direct
+    // `jato diag` invocation tees its stderr to `inc_log` while `-Zincremental-info
+    // -Zincremental-verify-ich` verifies every reused incremental query and reports
+    // if the compiler ever turns a seeded session down (`ignoring cache`).
+    let nightly = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from);
+    let inc_log = temp.path().join("nightly-inc.log");
+    let wrapped_rustc = nightly.as_ref().map(|real| {
+        let p = temp.path().join("log-rustc");
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\n\
+                 if [ -n \"$JATO_SESSION\" ] || [ -n \"$CARGO\" ]; then\n\
+                   exec '{}' \"$@\"\n\
+                 fi\n\
+                 case \"$*\" in\n\
+                   *probe.rs*) exec '{}' \"$@\" ;;\n\
+                 esac\n\
+                 tmp=\"$(mktemp)\"\n\
+                 '{}' \"$@\" 2>\"$tmp\"\n\
+                 rc=$?\n\
+                 cat \"$tmp\" >> '{}'\n\
+                 cat \"$tmp\" >&2\n\
+                 rm -f \"$tmp\"\n\
+                 exit $rc\n",
+                real.display(),
+                real.display(),
+                real.display(),
+                inc_log.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        p
+    });
+    let nightly_cargo = nightly.as_ref().map(|r| r.with_file_name("cargo"));
+
+    let git = |dir: &Path, args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "jato")
+            .env("GIT_AUTHOR_EMAIL", "jato@example.com")
+            .env("GIT_COMMITTER_NAME", "jato")
+            .env("GIT_COMMITTER_EMAIL", "jato@example.com")
+            .args(args);
+        success(&mut cmd);
+    };
+    let mut lock_cmd = Command::new(
+        nightly_cargo
+            .as_deref()
+            .unwrap_or_else(|| Path::new("cargo")),
+    );
+    lock_cmd.current_dir(&wt1).args(["generate-lockfile"]);
+    if nightly.is_some() {
+        lock_cmd.env_remove("RUSTUP_TOOLCHAIN");
+    }
+    success(&mut lock_cmd);
+    git(&wt1, &["init", "-q"]);
+    git(
+        &wt1,
+        &["add", "Cargo.toml", "Cargo.lock", "core_lib", "mid_lib"],
+    );
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    );
+
+    let jato_cmd = |dir: &Path, whole: bool, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(dir)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_STATE_MIN_MS", "0")
+            .env("JATO_KEEP_FOR", "0")
+            .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
+            .args(args);
+        if let (Some(cargo), Some(rustc)) = (&nightly_cargo, &wrapped_rustc) {
+            cmd.env("CARGO", cargo)
+                .env("RUSTC", rustc)
+                .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich")
+                .env_remove("RUSTUP_TOOLCHAIN");
+        }
+        cmd
+    };
+    let run_diag_json = |dir: &Path, rel: &str| -> (bool, serde_json::Value) {
+        let out = jato_cmd(dir, false, &["diag", "--json", rel])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "diag --json parse failed ({e}): status={:?} stdout={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.success(), v)
+    };
+    let stats_json = || -> serde_json::Value {
+        let out = success(&mut jato_cmd(&wt2, false, &["stats", "--json"]));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let counter_val = |name: &str| stats_json()["counters"][name].as_u64().unwrap_or(0);
+
+    // 1. Warm `wt1` with `--all-targets` (producing BOTH lib AND newer --test
+    //    incremental dirs, plus whole-build record + CAS `saved state`).
+    success(&mut jato_cmd(
+        &wt1,
+        true,
+        &["check", "--workspace", "--all-targets"],
+    ));
+    assert!(
+        counter_val("state_saved") >= 2,
+        "expected saved state for workspace libs: {}",
+        stats_json()
+    );
+
+    // 2. Same-worktree first `jato diag` after `--all-targets`: MUST seed the
+    //    exact `lib` incremental dir (not the newer `--test` dir!), create the
+    //    sibling `.lock` file, and pass nightly `-Zincremental-verify-ich` with
+    //    ZERO `ignoring cache`!
+    let _ = fs::remove_file(&inc_log);
+    fs::write(
+        wt1.join("core_lib/src/edit.rs"),
+        "pub fn e(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    let (ok, v) = run_diag_json(&wt1, "core_lib/src/edit.rs");
+    assert!(
+        ok && v["mode"] == "rustc-direct",
+        "wt1 first diag should pass direct: {v}"
+    );
+    assert!(
+        counter_val("diag_inc_seeded") >= 1,
+        "wt1 first diag must seed overlay/inc from target/debug/incremental: {}",
+        stats_json()
+    );
+    if nightly.is_some() {
+        let log = fs::read_to_string(&inc_log).unwrap_or_default();
+        assert!(
+            log.contains("[incremental]"),
+            "expected nightly incremental info: {log}"
+        );
+        assert!(
+            !log.contains("ignoring cache"),
+            "same-worktree seeded incremental cache must be accepted by rustc:\n{log}"
+        );
+        assert!(
+            !log.contains("lock file"),
+            "seeded incremental session must have sibling .lock file:\n{log}"
+        );
+    }
+
+    // 3. Whole-build restore `wt2` (`build_hit == 1`, so `wt2/target/debug/incremental/`
+    //    is completely empty!), then REMOVE `wt1/target` so Priority 2a is gone and
+    //    `wt2` MUST seed from Jato's BLAKE3-verified CAS `saved state` (Priority 2b)!
+    //    Then edit upstream `core_lib` signature in `wt2` so `mid_lib` fails with E0061.
+    success(&mut jato_cmd(
+        &wt2,
+        true,
+        &["check", "--workspace", "--all-targets"],
+    ));
+    assert_eq!(
+        counter_val("build_hit"),
+        1,
+        "wt2 should restore whole build"
+    );
+    fs::remove_dir_all(wt1.join("target")).unwrap();
+
+    let seeds_before_wt2 = counter_val("diag_inc_seeded");
+    let _ = fs::remove_file(&inc_log);
+    fs::write(
+        wt2.join("core_lib/src/lib.rs"),
+        "pub mod keep;\npub mod edit;\npub fn api(x: i32, y: i32) -> i32 { keep::k() + edit::e(x) + y }\n\
+         #[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(super::api(1, 0), 11); } }\n",
+    )
+    .unwrap();
+    let (ok, v) = run_diag_json(&wt2, "mid_lib/src/lib.rs");
+    assert!(
+        !ok && v["mode"] == "rustc-direct" && v["compiler_check"] == "failed",
+        "restored wt2 with edited upstream signature MUST fail direct with E0061: {v}"
+    );
+    assert!(
+        v.to_string().contains("E0061"),
+        "expected E0061 in wt2: {v}"
+    );
+    assert!(
+        counter_val("diag_inc_seeded") >= seeds_before_wt2 + 2,
+        "restored wt2 must seed both core_lib and mid_lib from CAS saved state: {}",
+        stats_json()
+    );
+    if nightly.is_some() {
+        let log = fs::read_to_string(&inc_log).unwrap_or_default();
+        assert!(
+            log.contains("[incremental]"),
+            "expected nightly incremental info: {log}"
+        );
+        assert!(
+            !log.contains("ignoring cache"),
+            "cross-worktree CAS-seeded incremental cache must be accepted & verified by nightly rustc:\n{log}"
+        );
+        assert!(
+            !log.contains("lock file"),
+            "CAS-seeded incremental session must have sibling .lock file:\n{log}"
+        );
+    }
+
+    // 4. Verify `jato stats` reports `inc seeds`.
+    let stats_out =
+        String::from_utf8(success(&mut jato_cmd(&wt2, false, &["stats"])).stdout).unwrap();
+    assert!(
+        stats_out.contains("inc seeds"),
+        "jato stats should report inc seeds:\n{stats_out}"
+    );
+}

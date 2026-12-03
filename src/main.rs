@@ -981,10 +981,19 @@ fn report(stats: &cas::Stats) -> String {
     let (diag_direct, diag_cargo) = (count("diag_direct"), count("diag_cargo"));
     if diag_direct + diag_cargo > 0 {
         let diag_rmeta = count("diag_rmeta_hit");
+        let diag_inc = count("diag_inc_seeded");
+        let mut diag_details: Vec<String> = Vec::new();
         if diag_rmeta > 0 {
+            diag_details.push(format!("{diag_rmeta} upstream rmeta hits"));
+        }
+        if diag_inc > 0 {
+            diag_details.push(format!("{diag_inc} inc seeds"));
+        }
+        if !diag_details.is_empty() {
             let _ = writeln!(
                 out,
-                "Diag       {diag_direct} direct incremental rustc checks ({diag_rmeta} upstream rmeta hits), {diag_cargo} Cargo replan fallbacks"
+                "Diag       {diag_direct} direct incremental rustc checks ({}), {diag_cargo} Cargo replan fallbacks",
+                diag_details.join(", ")
             );
         } else {
             let _ = writeln!(
