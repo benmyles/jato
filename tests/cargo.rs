@@ -11088,3 +11088,215 @@ fn main() {
     assert_eq!(p.count("script_miss"), misses_before + 1, "{}", p.stats());
     assert_eq!(p.count("script_stored"), stored_before + 1, "{}", p.stats());
 }
+
+#[test]
+fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_modules() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = temp.path().join("repo");
+    let wt2 = temp.path().join("wt2");
+    let cache = temp.path().join("cache");
+    fs::create_dir_all(repo.join("core_lib/src")).unwrap();
+    fs::create_dir_all(repo.join("mid_lib/src")).unwrap();
+    fs::create_dir_all(repo.join("app_pkg/src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"core_lib\", \"mid_lib\", \"app_pkg\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("core_lib/src/lib.rs"),
+        "pub fn base(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("mid_lib/Cargo.toml"),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("mid_lib/src/lib.rs"),
+        "pub fn wrap(x: i32) -> i32 { core_lib::base(x) }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("app_pkg/Cargo.toml"),
+        "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nmid_lib = { path = \"../mid_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("app_pkg/src/lib.rs"),
+        "pub fn run(x: i32) -> i32 { mid_lib::wrap(x) }\n",
+    )
+    .unwrap();
+
+    let git = |dir: &Path, args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "jato")
+            .env("GIT_AUTHOR_EMAIL", "jato@example.com")
+            .env("GIT_COMMITTER_NAME", "jato")
+            .env("GIT_COMMITTER_EMAIL", "jato@example.com")
+            .args(args);
+        success(&mut cmd);
+    };
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    );
+
+    let jato_cmd = |dir: &Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(dir)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .args(args);
+        cmd
+    };
+    let stats_text = || {
+        let mut cmd = jato_cmd(&repo, &["stats"]);
+        String::from_utf8(success(&mut cmd).stdout).unwrap()
+    };
+    let counter_val = |name: &str| {
+        let mut cmd = jato_cmd(&repo, &["stats", "--json"]);
+        let out = success(&mut cmd);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["counters"][name].as_u64().unwrap_or(0)
+    };
+    let run_diag_json = |dir: &Path, rel: &str| -> (bool, serde_json::Value) {
+        let out = jato_cmd(dir, &["diag", "--json", rel]).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "diag --json parse failed ({e}): status={:?} stdout={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.success(), v)
+    };
+
+    // 1. Warm repo with Cargo so CheckPlans + target/debug/incremental exist.
+    success(&mut jato_cmd(
+        &repo,
+        &["check", "--workspace", "--all-targets"],
+    ));
+    assert_eq!(counter_val("diag_rmeta_hit"), 0);
+
+    // 2. Edit core_lib and run `jato diag core_lib/src/lib.rs`: compiles
+    //    core_lib (seeding overlay/inc/ from target/debug/incremental/) and
+    //    publishes its portable `.rmeta` to overlay/cache/ and diag/shared/.
+    let core_v2 = "pub fn base(x: i32) -> i32 { x + 1 }\npub fn added(x: i32) -> i32 { x * 2 }\n";
+    fs::write(repo.join("core_lib/src/lib.rs"), core_v2).unwrap();
+    let (ok, v) = run_diag_json(&repo, "core_lib/src/lib.rs");
+    assert!(ok, "core_lib diag should pass: {v}");
+    assert_eq!(v["mode"], "rustc-direct");
+    assert_eq!(v["compiler_check"], "passed");
+    assert_eq!(counter_val("diag_rmeta_hit"), 0);
+
+    // 3. Edit mid_lib to call `core_lib::added` and diag mid_lib: MUST reuse
+    //    core_lib's cached `.rmeta` without recompiling core_lib (+1 hit).
+    let mid_v2 = "pub fn wrap(x: i32) -> i32 { core_lib::added(x) }\n";
+    fs::write(repo.join("mid_lib/src/lib.rs"), mid_v2).unwrap();
+    let (ok, v) = run_diag_json(&repo, "mid_lib/src/lib.rs");
+    assert!(ok, "mid_lib diag should pass: {v}");
+    assert_eq!(v["mode"], "rustc-direct");
+    assert_eq!(v["compiler_check"], "passed");
+    assert_eq!(
+        counter_val("diag_rmeta_hit"),
+        1,
+        "mid_lib diag should reuse core_lib rmeta:\n{}",
+        stats_text()
+    );
+
+    // 4. Edit app_pkg and diag app_pkg: MUST reuse BOTH core_lib and mid_lib
+    //    cached `.rmeta`s (+2 hits -> total 3).
+    let app_v2 = "pub fn run(x: i32) -> i32 { mid_lib::wrap(x) + 10 }\n";
+    fs::write(repo.join("app_pkg/src/lib.rs"), app_v2).unwrap();
+    let (ok, v) = run_diag_json(&repo, "app_pkg/src/lib.rs");
+    assert!(ok, "app_pkg diag should pass: {v}");
+    assert_eq!(v["mode"], "rustc-direct");
+    assert_eq!(v["compiler_check"], "passed");
+    assert_eq!(
+        counter_val("diag_rmeta_hit"),
+        3,
+        "app_pkg diag should reuse core_lib and mid_lib rmetas:\n{}",
+        stats_text()
+    );
+
+    // 5. Apply the same edits in cold sibling worktree `wt2` (no target/ and
+    //    no prior diag overlay) and diag app_pkg: MUST hit `<cache>/diag/shared/`
+    //    for BOTH core_lib and mid_lib (+2 hits -> total 5)!
+    fs::write(wt2.join("core_lib/src/lib.rs"), core_v2).unwrap();
+    fs::write(wt2.join("mid_lib/src/lib.rs"), mid_v2).unwrap();
+    fs::write(wt2.join("app_pkg/src/lib.rs"), app_v2).unwrap();
+    let (ok, v) = run_diag_json(&wt2, "app_pkg/src/lib.rs");
+    assert!(ok, "wt2 app_pkg diag should pass: {v}");
+    assert_eq!(v["mode"], "rustc-direct");
+    assert_eq!(v["compiler_check"], "passed");
+    assert_eq!(
+        counter_val("diag_rmeta_hit"),
+        5,
+        "cold sibling worktree should reuse portable shared rmetas for core_lib and mid_lib:\n{}",
+        stats_text()
+    );
+
+    // 6. Add a brand-new module file `core_lib/src/extra.rs` (not in
+    //    `plan.sources` yet!), warm cache via `core_lib` + `app_pkg`, then
+    //    break ONLY `core_lib/src/extra.rs` without touching `core_lib/src/lib.rs`.
+    //    `diag` MUST detect the changed `extra_sources` entry, invalidate the
+    //    cached `.rmeta`, and report failure!
+    fs::write(
+        repo.join("core_lib/src/extra.rs"),
+        "pub fn extra(x: i32) -> i32 { x + 7 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("core_lib/src/lib.rs"),
+        "pub mod extra;\npub fn base(x: i32) -> i32 { x + 1 }\npub fn added(x: i32) -> i32 { extra::extra(x) }\n",
+    )
+    .unwrap();
+    let (ok, v) = run_diag_json(&repo, "core_lib/src/lib.rs");
+    assert!(ok, "core_lib with extra.rs should pass: {v}");
+    assert_eq!(v["mode"], "rustc-direct");
+    let hits_before_extra = counter_val("diag_rmeta_hit");
+    let (ok, v) = run_diag_json(&repo, "app_pkg/src/lib.rs");
+    assert!(ok, "app_pkg with extra.rs should pass: {v}");
+    assert_eq!(v["mode"], "rustc-direct");
+    assert!(
+        counter_val("diag_rmeta_hit") > hits_before_extra,
+        "app_pkg should reuse core_lib rmeta when extra.rs is unchanged"
+    );
+
+    // Break ONLY extra.rs: must NOT reuse stale cached core_lib `.rmeta`!
+    fs::write(
+        repo.join("core_lib/src/extra.rs"),
+        "pub fn extra(x: i32) -> i32 { \"not_an_i32\" }\n",
+    )
+    .unwrap();
+    let (ok, v) = run_diag_json(&repo, "app_pkg/src/lib.rs");
+    assert!(
+        !ok && v["compiler_check"] == "failed",
+        "editing newly added module extra.rs must invalidate cached core_lib rmeta: {v}"
+    );
+    assert_eq!(v["mode"], "rustc-direct");
+
+    // Verify `jato stats` surfaces the new upstream rmeta hits metric.
+    let s = stats_text();
+    assert!(
+        s.contains("upstream rmeta hits"),
+        "jato stats should show upstream rmeta hits:\n{s}"
+    );
+}

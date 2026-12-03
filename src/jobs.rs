@@ -67,13 +67,17 @@ fn fast_lane_slots(limit: usize) -> usize {
     }
 }
 
-/// Bounded concurrent heavy-link slots (`1..=4` scaling with CPU count, e.g.
-/// 4 on a 64-core host, 2 on 32-core, 1 on 4..16-core).
+/// Bounded concurrent heavy-link compiler slots (`2..=24` scaling as
+/// `limit / 3` on >=4-core hosts, e.g. 21 on 64-core, 10 on 32-core, 5 on
+/// 16-core, 2 on 4..8-core): wide enough that workspace `cargo test` builds
+/// run LLVM codegen in parallel instead of choking behind 4 slots, while
+/// capping worst-case concurrent link memory and combining with dynamic
+/// `mold --threads=N` scaling to prevent CPU oversubscription.
 pub fn link_slots(limit: usize) -> usize {
     if limit < 4 {
         0
     } else {
-        (limit / 16).clamp(1, 4)
+        (limit / 3).clamp(2, 24)
     }
 }
 
@@ -794,6 +798,7 @@ pub struct PermitStats {
     pub fast_held: Option<usize>,
     pub link_minted: usize,
     pub link_held: Option<usize>,
+    pub link_waiting: Option<usize>,
 }
 
 pub fn stats(cache: &Path) -> PermitStats {
@@ -801,13 +806,21 @@ pub fn stats(cache: &Path) -> PermitStats {
     let minted = limit();
     let fast_minted = fast_lane_slots(minted);
     let link_minted = link_slots(minted);
-    let sample = || -> io::Result<(usize, usize, usize, usize)> {
+    let sample = || -> io::Result<(usize, usize, usize, usize, usize)> {
         let link_held = held_link_slots(&dir, link_minted)?;
+        let link_waiting = if dir.join("link-waiting").is_dir() {
+            let lguard = open_lock(&dir.join("link-admission.lock"))?;
+            lock(&lguard)?;
+            waiters(&dir.join("link-waiting"))?.total_waiting()
+        } else {
+            0
+        };
         if !dir.join("waiting").is_dir() {
             return Ok((
                 held_slots(&dir, minted)?,
                 held_fast_slots(&dir, fast_minted)?,
                 link_held,
+                link_waiting,
                 0,
             ));
         }
@@ -816,11 +829,11 @@ pub fn stats(cache: &Path) -> PermitStats {
         let held = held_slots(&dir, minted)?;
         let fast_held = held_fast_slots(&dir, fast_minted)?;
         let waiting = waiters(&dir.join("waiting"))?.total_waiting();
-        Ok((held, fast_held, link_held, waiting))
+        Ok((held, fast_held, link_held, link_waiting, waiting))
     };
-    let (held, fast_held, link_held, waiting) = match sample() {
-        Ok((h, fh, lh, w)) => (Some(h), Some(fh), Some(lh), Some(w)),
-        Err(_) => (None, None, None, None),
+    let (held, fast_held, link_held, link_waiting, waiting) = match sample() {
+        Ok((h, fh, lh, lw, w)) => (Some(h), Some(fh), Some(lh), Some(lw), Some(w)),
+        Err(_) => (None, None, None, None, None),
     };
     let legacy_pipe_bytes = fs::OpenOptions::new()
         .read(true)
@@ -844,6 +857,7 @@ pub fn stats(cache: &Path) -> PermitStats {
         fast_held,
         link_minted,
         link_held,
+        link_waiting,
     }
 }
 
@@ -1464,9 +1478,10 @@ mod tests {
             let _ = sleeper.wait();
             return;
         }
-        assert_eq!(link_slots(64), 4);
-        assert_eq!(link_slots(32), 2);
-        assert_eq!(link_slots(16), 1);
+        assert_eq!(link_slots(64), 21);
+        assert_eq!(link_slots(32), 10);
+        assert_eq!(link_slots(16), 5);
+        assert_eq!(link_slots(4), 2);
         assert_eq!(link_slots(2), 0);
 
         let idle = Place {

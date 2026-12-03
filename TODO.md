@@ -1,5 +1,11 @@
 # Jato checklist
 
+## 0.22.4
+
+- [x] Widen `Priority::HeavyLink` link-gate concurrency from `(limit / 16).clamp(1, 4)` to `(limit / 3).clamp(2, 24)` (`21` on 64-core) in `src/jobs.rs` so multi-test `jato test --workspace` runs stop serializing behind 4 codegen+link slots while CPU slots sit idle, and expose `link_waiting` in `PermitStats` and `jato stats`.
+- [x] Seed cold `jato diag` `overlay/inc/` directories via copy-on-write `FICLONE` from `target/<profile>/incremental/` (or `plan.captured_target_dir` for cold sibling worktrees, capped at `64 MiB` on non-cloning filesystems) and pass canonical `--remap-path-prefix=<WORK>=/proc/self/cwd` / `<TARGET>=/proc/self/cwd/target` before user args (`src/diag.rs`, `src/cas.rs`).
+- [x] Cache rebuilt upstream `.rmeta`s across consecutive `jato diag` calls (`overlay/cache/`) and across sibling worktrees (`<cache>/diag/shared/`, auto-pruned `<= 256` entries / `<= 2 GiB` / `<= 7 d`, portable-only via `scan::digest_file`) keyed by exact `diag_unit_fingerprint()` + `.d` depfile `extra_sources`, with lock-free atomic `diag_rmeta_hit` telemetry in `stamps-v3.cache` and `jato stats` (`src/diag.rs`, `src/stamps.rs`, `src/main.rs`).
+
 ## 0.22.3
 
 - [x] Fix `jato diag` upstream metadata soundness (`src/diag.rs`): key `CheckPlan`s by `plan_key_hash()` (`target_id_hash + produced_stem`) so feature-unified test/lib stems never overwrite each other, walk the full transitive workspace DAG (`closure` + `rev_deps`) with forward dirty propagation (`A -> B -> C`), fall back cleanly on any unresolved workspace `--extern` stem (`missing upstream workspace CheckPlan`) instead of silently reading stale `target/` metadata, verify `produced_rmeta_digest` against disk/CAS, track non-`.rs` workspace inputs in `sources`, and clean stale `overlay/deps/` `.rmeta` files between runs while preserving `overlay/inc/`.

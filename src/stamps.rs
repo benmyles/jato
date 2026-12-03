@@ -120,6 +120,7 @@ pub const COUNTER_NAMES: &[&str] = &[
     "diag_fb_rustc_failed",
     "diag_fb_uncovered",
     "diag_fb_forced",
+    "diag_rmeta_hit",
 ];
 
 const MAX_COUNTERS: usize = 96;

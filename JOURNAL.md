@@ -1,5 +1,16 @@
 # Work journal
 
+## 2026-12-03 — 0.22.4 widen link-gate concurrency, seed `jato diag` incremental overlays, and cache upstream `diag` `.rmeta`s
+
+- **Widened `link-gate` concurrency & added wait-queue telemetry (`src/jobs.rs`, `src/main.rs`):**
+  - Raised `link_slots(limit)` from `(limit / 16).clamp(1, 4)` (`4` on 64-core) to `(limit / 3).clamp(2, 24)` (`21` on 64-core, `10` on 32-core, `5` on 16-core, `2` on 4–8-core). Because `Priority::HeavyLink` holds its link slot across the full `rustc` codegen+link lifetime (up to minutes for large test binaries, not just the 5–12 s `ld.mold` phase), capping at 4 serialized 60-test `jato test --workspace` runs while leaving >60% of CPU slots idle. Dynamic `mold --threads=N` scaling (32 idle -> 4 busy) keeps parallel linking bounded without starving CPUs.
+  - Added `link_waiting` to `PermitStats` and `jato stats` (`+21 link-gate, N held, M waiting` when queued) so link-gate queuing is immediately visible alongside CPU slot waits.
+- **Seeded cold `jato diag` incremental overlays via copy-on-write reflinks (`src/diag.rs`, `src/cas.rs`):**
+  - Added `seed_overlay_inc_for_crate()` to `FICLONE` completed `s-*` session directories (skipping `.lock` and `*-working`, capping ext4 copies at `64 MiB`) from `target/<profile>/incremental/` (or `plan.captured_target_dir` for cold sibling worktrees) into cold `<cache>/diag/<hash>/inc/` directories before compiling, and prepended Jato's canonical `--remap-path-prefix=<WORK>=/proc/self/cwd` and `--remap-path-prefix=<TARGET>=/proc/self/cwd/target` flags before user args so seeded incremental sessions match Cargo's flags and emitted `.rmeta`s stay path-portable.
+- **Cached rebuilt upstream `.rmeta`s across consecutive `jato diag` calls and sibling worktrees (`src/diag.rs`, `src/stamps.rs`, `src/main.rs`):**
+  - Keyed upstream `.rmeta` reuse by content-addressed `diag_unit_fingerprint()` (`plan_key_hash`, `rustc_stamp`, `args`, `cwd`, `env`, `guard_files`, `watched_env`, live `sources`, exact `--extern` and transitive non-extern `.rmeta`/`target_deps` digests) plus `.d` depfile `extra_sources` (catching edits or deletions to newly added `mod foo;` files and skipping persistence on out-of-workspace `include*!()` paths).
+  - Reuses Tier-1 per-worktree `overlay/cache/<stem>.{meta,rmeta}` across consecutive downstream `jato diag` calls and Tier-2 portable `<cache>/diag/shared/<xx>/<fp>.{meta,rmeta}` across sibling worktrees when `scan::digest_file` confirms neither checkout nor target path is embedded (auto-pruned to `<= 256` entries / `<= 2 GiB` / `<= 7 d`). Added lock-free atomic counter `diag_rmeta_hit` surfaced in `jato stats` (`upstream rmeta hits`) and `jato stats --json`.
+
 ## 2026-12-03 — 0.22.3 fix `jato diag` upstream metadata soundness, fallback loops, build-script env reuse, and `ar` / pipelined `.rmeta` whole-build recording
 
 - **Fixed `jato diag` upstream metadata soundness (`src/diag.rs`):**

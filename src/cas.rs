@@ -500,7 +500,7 @@ pub fn set_aside(dir: &Path) {
     }
 }
 
-fn clone_file(source: &File, dest: &File) -> io::Result<()> {
+pub(crate) fn clone_file(source: &File, dest: &File) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         if unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE as _, source.as_raw_fd()) } == 0 {
@@ -513,6 +513,24 @@ fn clone_file(source: &File, dest: &File) -> io::Result<()> {
         let _ = (source, dest);
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+}
+
+/// Atomically copy `src` to `dst`, using copy-on-write extent cloning (`FICLONE`)
+/// when the filesystem supports it and falling back to streaming copy otherwise.
+pub(crate) fn clone_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut reader = File::open(src)?;
+    let parent = dst.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(".jato-clone-")
+        .tempfile_in(parent)?;
+    if clone_file(&reader, temp.as_file()).is_err() {
+        io::copy(&mut reader, temp.as_file_mut())?;
+    }
+    temp.persist(dst).map_err(|e| e.error)?;
+    Ok(())
 }
 
 fn hex(digest: &Digest) -> String {
@@ -969,7 +987,7 @@ fn compress_single_pass(
 /// Update `path`'s mtime to `NOW` (leaving atime untouched) so an inline stray
 /// sweep never unlinks an existing object file that a concurrent `stage_file`
 /// just chose to reuse before `commit()`.
-fn touch_path_now(path: &Path) {
+pub(crate) fn touch_path_now(path: &Path) {
     if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
         let times = [
             libc::timespec {
@@ -1339,6 +1357,10 @@ impl Store {
 
     /// Store one or more serialized `CheckPlan` entries into `check_plans` in a
     /// single transaction (e.g., workspace key + git repo key).
+    pub fn supports_clones(&self) -> bool {
+        self.clone
+    }
+
     pub fn put_check_plans(&self, items: &[(&[u8], &[u8])]) {
         if items.is_empty() {
             return;

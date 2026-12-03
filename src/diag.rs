@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -44,11 +44,15 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHECK_PLAN_VERSION: u32 = 1;
+const DIAG_RMETA_VERSION: u32 = 1;
 const DIAG_TIMEOUT_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
 const DIAG_OVERLAY_MAX_AGE_SECS: u64 = 7 * 86_400;
 const DIAG_OVERLAY_MAX_DIRS: usize = 64;
+const DIAG_SHARED_MAX_ENTRIES: usize = 256;
+const DIAG_SHARED_MAX_BYTES: u64 = 2 << 30;
+const DIAG_INC_COPY_CAP_BYTES: u64 = 64 << 20;
 
 const SCOPE_WORKSPACE: u8 = 0;
 const SCOPE_REPO: u8 = 1;
@@ -1366,7 +1370,7 @@ pub fn prune_diag_overlays(cache_dir: &Path, diag_root: &Path, skip_name: Option
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if skip_name == Some(name_str) {
+        if skip_name == Some(name_str) || name_str == "shared" {
             continue;
         }
         if let Some(rest) = name_str.strip_prefix("tmp-") {
@@ -1398,6 +1402,485 @@ pub fn prune_diag_overlays(cache_dir: &Path, diag_root: &Path, skip_name: Option
             let _ = fs::remove_dir_all(&path);
         }
     }
+    prune_diag_shared(&diag_root.join("shared"), now, max_age);
+}
+
+/// Auto-prune `<cache>/diag/shared/` portable upstream `.rmeta` cache by LRU
+/// `mtime`, entry count (`DIAG_SHARED_MAX_ENTRIES`), total byte budget
+/// (`DIAG_SHARED_MAX_BYTES`), and idle age (`DIAG_OVERLAY_MAX_AGE_SECS`).
+fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
+    let Ok(shards) = fs::read_dir(shared_root) else {
+        return;
+    };
+    let mut items: Vec<(SystemTime, u64, PathBuf, PathBuf)> = Vec::new();
+    for shard in shards.flatten() {
+        let shard_path = shard.path();
+        if !shard_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&shard_path) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let path = f.path();
+            if path.extension() != Some(OsStr::new("rmeta")) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(now);
+            let meta_path = path.with_extension("meta");
+            items.push((mtime, meta.len(), path, meta_path));
+        }
+    }
+    items.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut total_bytes: u64 = 0;
+    for (idx, (mtime, size, rmeta, meta)) in items.into_iter().enumerate() {
+        total_bytes = total_bytes.saturating_add(size);
+        let over_entries = idx >= DIAG_SHARED_MAX_ENTRIES;
+        let over_bytes = total_bytes > DIAG_SHARED_MAX_BYTES;
+        let aged_out = now.duration_since(mtime).unwrap_or_default() >= max_age;
+        if over_entries || over_bytes || aged_out {
+            let _ = fs::remove_file(&rmeta);
+            let _ = fs::remove_file(&meta);
+        }
+    }
+}
+
+/// Extract the Cargo profile prefix (e.g. `debug`, `release`,
+/// `x86_64-unknown-linux-gnu/debug`) from `profile_deps_rel` (such as
+/// `debug/deps` or `debug/build/<pkg>/<hash>/out`).
+fn profile_dir_of(profile_deps_rel: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in profile_deps_rel.components() {
+        let s = comp.as_os_str();
+        if s == "deps" || s == "build" {
+            break;
+        }
+        out.push(comp);
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("debug")
+    } else {
+        out
+    }
+}
+
+fn dir_has_completed_session(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_dir()
+            && e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("s-") && !n.ends_with("-working"))
+    })
+}
+
+fn dir_regular_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for e in entries.flatten() {
+        let p = e.path();
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if m.is_dir() {
+                total = total.saturating_add(dir_regular_bytes(&p));
+            } else if m.is_file() {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+/// Seed a cold `overlay/inc/` directory for `plan.crate_name` by cloning
+/// completed `s-*` incremental session directories from the checkout's own
+/// Cargo `target/<profile>/incremental/` (or `captured_target_dir` for cold
+/// sibling worktrees). Copy-on-write (`FICLONE`) on Btrfs/XFS takes <5 ms and
+/// zero extra disk bytes while never mutating `target/`; on non-cloning
+/// filesystems, caps copied state at `DIAG_INC_COPY_CAP_BYTES`.
+fn seed_overlay_inc_for_crate(
+    overlay_inc: &Path,
+    effective_target: &Path,
+    plan: &CheckPlan,
+    clones: bool,
+) {
+    let prefix = format!("{}-", plan.crate_name);
+    if let Ok(entries) = fs::read_dir(overlay_inc)
+        && entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&prefix))
+                && dir_has_completed_session(&e.path())
+        })
+    {
+        return;
+    }
+
+    let profile = profile_dir_of(&plan.profile_deps_rel);
+    let mut candidates: Vec<(SystemTime, PathBuf, OsString)> = Vec::new();
+    for base in [effective_target, plan.captured_target_dir.as_path()] {
+        let inc_root = base.join(&profile).join("incremental");
+        let Ok(entries) = fs::read_dir(&inc_root) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if !name.to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                continue;
+            }
+            let p = e.path();
+            if !p.is_dir() || !dir_has_completed_session(&p) {
+                continue;
+            }
+            let mtime = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            candidates.push((mtime, p, name));
+        }
+        if !candidates.is_empty() {
+            break;
+        }
+    }
+    let Some((_, src_crate_dir, dir_name)) =
+        candidates.into_iter().max_by_key(|(mtime, _, _)| *mtime)
+    else {
+        return;
+    };
+    if !clones && dir_regular_bytes(&src_crate_dir) > DIAG_INC_COPY_CAP_BYTES {
+        return;
+    }
+    let dst_crate_dir = overlay_inc.join(&dir_name);
+    let Ok(sessions) = fs::read_dir(&src_crate_dir) else {
+        return;
+    };
+    for sess in sessions.flatten() {
+        let sname = sess.file_name();
+        let Some(sname_str) = sname.to_str() else {
+            continue;
+        };
+        if !sname_str.starts_with("s-") || sname_str.ends_with("-working") {
+            continue;
+        }
+        let src_sess = sess.path();
+        if !src_sess.is_dir() {
+            continue;
+        }
+        let dst_sess = dst_crate_dir.join(&sname);
+        if fs::create_dir_all(&dst_sess).is_err() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&src_sess) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let fname = f.file_name();
+            if fname.to_str().is_some_and(|n| n.ends_with(".lock")) {
+                continue;
+            }
+            let src_file = f.path();
+            if fs::symlink_metadata(&src_file).is_ok_and(|m| m.is_file()) {
+                let _ = crate::cas::clone_or_copy_file(&src_file, &dst_sess.join(&fname));
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct DiagRmetaMeta {
+    version: u32,
+    fingerprint: Digest,
+    rmeta_digest: Digest,
+    rmeta_size: u64,
+    /// Workspace-relative files read by `rustc` (from `.d` depfile) that were
+    /// not already listed in `plan.sources` (such as newly added modules),
+    /// verified against live disk/editor bytes on every reuse hit.
+    extra_sources: Vec<(PathBuf, Digest)>,
+}
+
+fn live_file_digest(
+    workspace_root: &Path,
+    rel: &Path,
+    stamps: &crate::stamps::StampCache,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+) -> Option<Digest> {
+    let full = workspace_root.join(rel);
+    if let Some(buf) = editor_buffers.get(&full) {
+        return Some(*blake3::hash(buf.as_bytes()).as_bytes());
+    }
+    digest_file_fast(&full, stamps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diag_unit_fingerprint(
+    plan: &CheckPlan,
+    workspace_root: &Path,
+    effective_target: &Path,
+    stamps: &crate::stamps::StampCache,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+    produced_rmeta_digests: &HashMap<String, Digest>,
+    expected_ws_rmeta: &HashMap<PathBuf, (Digest, u64, u32)>,
+    materialized_digests: &HashMap<PathBuf, Digest>,
+    rebuilt_stems: &HashSet<&str>,
+) -> Option<Digest> {
+    let mut h = blake3::Hasher::new_derive_key("jato diag rmeta v1");
+    let feed = |h: &mut blake3::Hasher, b: &[u8]| {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    };
+    h.update(&plan.plan_key_hash());
+    for word in plan.rustc_stamp {
+        h.update(&word.to_le_bytes());
+    }
+    h.update(&(plan.args.len() as u64).to_le_bytes());
+    for arg in &plan.args {
+        feed(&mut h, arg);
+    }
+    feed(&mut h, plan.cwd.as_os_str().as_bytes());
+    h.update(&(plan.env.len() as u64).to_le_bytes());
+    for (k, v) in &plan.env {
+        feed(&mut h, k);
+        feed(&mut h, v);
+    }
+    h.update(&(plan.guard_files.len() as u64).to_le_bytes());
+    for g in &plan.guard_files {
+        feed(&mut h, g.rel_path.as_os_str().as_bytes());
+        match g.digest {
+            Some(d) => {
+                h.update(&[1]);
+                h.update(&d);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    h.update(&(plan.watched_env.len() as u64).to_le_bytes());
+    for (k, v) in &plan.watched_env {
+        feed(&mut h, k);
+        match v {
+            Some(val) => {
+                h.update(&[1]);
+                feed(&mut h, val);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    h.update(&(plan.sources.len() as u64).to_le_bytes());
+    for src in &plan.sources {
+        feed(&mut h, src.rel_path.as_os_str().as_bytes());
+        let d = live_file_digest(workspace_root, &src.rel_path, stamps, editor_buffers)?;
+        h.update(&d);
+    }
+    h.update(&(plan.externs.len() as u64).to_le_bytes());
+    let mut extern_rels: HashSet<&Path> = HashSet::new();
+    for ext in &plan.externs {
+        extern_rels.insert(ext.target_rel.as_path());
+        feed(&mut h, ext.name.as_bytes());
+        feed(&mut h, ext.stem.as_bytes());
+        let d = if rebuilt_stems.contains(ext.stem.as_str()) {
+            *produced_rmeta_digests.get(&ext.stem)?
+        } else {
+            produced_rmeta_digests
+                .get(&ext.stem)
+                .copied()
+                .or_else(|| expected_ws_rmeta.get(&ext.target_rel).map(|x| x.0))
+                .or_else(|| materialized_digests.get(&ext.target_rel).copied())
+                .or_else(|| {
+                    let p = effective_target.join(&ext.target_rel);
+                    digest_file_fast(&p, stamps).or_else(|| {
+                        (p.extension() == Some(OsStr::new("rlib")))
+                            .then(|| digest_file_fast(&p.with_extension("rmeta"), stamps))
+                            .flatten()
+                    })
+                })?
+        };
+        h.update(&d);
+    }
+    // Include all remaining non-extern target deps (OUT_DIR generated files,
+    // proc-macro `.so`s, transitive workspace/registry crates), substituting
+    // fresh digests for any rebuilt transitive upstream crates.
+    let mut non_extern_deps: Vec<&TargetDep> = plan
+        .target_deps
+        .iter()
+        .filter(|dep| !extern_rels.contains(dep.rel_path.as_path()))
+        .collect();
+    non_extern_deps.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    h.update(&(non_extern_deps.len() as u64).to_le_bytes());
+    for dep in non_extern_deps {
+        feed(&mut h, dep.rel_path.as_os_str().as_bytes());
+        let stem = dep.rel_path.file_stem().and_then(OsStr::to_str);
+        let d = if let Some(st) = stem
+            && rebuilt_stems.contains(st)
+        {
+            *produced_rmeta_digests.get(st)?
+        } else {
+            expected_ws_rmeta
+                .get(&dep.rel_path)
+                .map(|x| x.0)
+                .or_else(|| materialized_digests.get(&dep.rel_path).copied())
+                .unwrap_or(dep.digest)
+        };
+        h.update(&d);
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+fn diag_fp_hex(fp: &Digest) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for b in fp {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn try_reuse_cached_rmeta(
+    meta_path: &Path,
+    rmeta_src: &Path,
+    expected_fp: Digest,
+    rmeta_dest: &Path,
+    workspace_root: &Path,
+    stamps: &crate::stamps::StampCache,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+) -> Option<Digest> {
+    let raw = fs::read(meta_path).ok()?;
+    let meta: DiagRmetaMeta = serde_json::from_slice(&raw).ok()?;
+    if meta.version != DIAG_RMETA_VERSION || meta.fingerprint != expected_fp {
+        return None;
+    }
+    for (rel, expected_d) in &meta.extra_sources {
+        if live_file_digest(workspace_root, rel, stamps, editor_buffers) != Some(*expected_d) {
+            return None;
+        }
+    }
+    let st = fs::symlink_metadata(rmeta_src).ok()?;
+    if !st.is_file() || st.len() != meta.rmeta_size {
+        return None;
+    }
+    if digest_file_fast(rmeta_src, stamps) != Some(meta.rmeta_digest) {
+        return None;
+    }
+    crate::cas::clone_or_copy_file(rmeta_src, rmeta_dest).ok()?;
+    crate::cas::touch_path_now(rmeta_src);
+    crate::cas::touch_path_now(meta_path);
+    Some(meta.rmeta_digest)
+}
+
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(".jato-meta-")
+        .tempfile_in(parent)?;
+    io::Write::write_all(temp.as_file_mut(), bytes)?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_cached_rmeta(
+    plan: &CheckPlan,
+    fp: Digest,
+    rmeta_path: &Path,
+    depfile: &Path,
+    overlay_cache_dir: &Path,
+    shared_root: &Path,
+    workspace_root: &Path,
+    effective_target: &Path,
+    overlay_target: &Path,
+    stamps: &crate::stamps::StampCache,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+    allow_shared: bool,
+) -> Option<Digest> {
+    let work_bytes = workspace_root.as_os_str().as_bytes();
+    let target_bytes = effective_target.as_os_str().as_bytes();
+    let (rmeta_digest, rmeta_stamp, names) =
+        scan::digest_file(rmeta_path, &[work_bytes, target_bytes]).ok()?;
+    stamps.put(&rmeta_stamp, rmeta_digest);
+
+    let mut dep_files: HashSet<PathBuf> = HashSet::new();
+    parse_depfile_sources(depfile, workspace_root, &mut dep_files);
+    if dep_files.is_empty() {
+        return Some(rmeta_digest);
+    }
+    let known: HashSet<&Path> = plan.sources.iter().map(|s| s.rel_path.as_path()).collect();
+    let mut target_dir_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut extra_sources: Vec<(PathBuf, Digest)> = Vec::new();
+    for f in dep_files {
+        let Ok(rel) = f.strip_prefix(workspace_root) else {
+            if f.starts_with(effective_target) || f.starts_with(overlay_target) {
+                continue;
+            }
+            // Out-of-workspace include*!() dependency: skip persisting to cache
+            // so edits outside the workspace can never produce a stale hit.
+            return Some(rmeta_digest);
+        };
+        if known.contains(rel)
+            || rel
+                .components()
+                .any(|c| c.as_os_str() == OsStr::new(".git"))
+            || is_inside_cargo_target_dir(&f, workspace_root, &mut target_dir_cache)
+        {
+            continue;
+        }
+        let Some(d) = live_file_digest(workspace_root, rel, stamps, editor_buffers) else {
+            return Some(rmeta_digest);
+        };
+        extra_sources.push((rel.to_path_buf(), d));
+    }
+    extra_sources.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let rmeta_size = rmeta_stamp.size;
+    let portable = allow_shared && !names[0] && !names[1];
+
+    let meta = DiagRmetaMeta {
+        version: DIAG_RMETA_VERSION,
+        fingerprint: fp,
+        rmeta_digest,
+        rmeta_size,
+        extra_sources,
+    };
+    let meta_bytes = serde_json::to_vec(&meta).ok()?;
+
+    // 1. Always save into the per-worktree overlay cache for instant reuse on
+    //    subsequent `jato diag` calls against downstream crates.
+    let local_rmeta = overlay_cache_dir.join(format!("{}.rmeta", plan.produced_stem));
+    let local_meta = overlay_cache_dir.join(format!("{}.meta", plan.produced_stem));
+    if crate::cas::clone_or_copy_file(rmeta_path, &local_rmeta).is_ok() {
+        let _ = write_atomic_bytes(&local_meta, &meta_bytes);
+    }
+
+    // 2. When portable (no embedded checkout/target paths and no unsaved editor
+    //    buffers), also publish into `<cache>/diag/shared/` so sibling worktrees
+    //    at the same upstream content reflink it in <1 ms!
+    if portable {
+        let hex = diag_fp_hex(&fp);
+        let shard = shared_root.join(&hex[..2]);
+        let shared_rmeta = shard.join(format!("{hex}.rmeta"));
+        let shared_meta = shard.join(format!("{hex}.meta"));
+        if !shared_rmeta.is_file() || !shared_meta.is_file() {
+            if crate::cas::clone_or_copy_file(rmeta_path, &shared_rmeta).is_ok() {
+                let _ = write_atomic_bytes(&shared_meta, &meta_bytes);
+            }
+        } else {
+            crate::cas::touch_path_now(&shared_rmeta);
+            crate::cas::touch_path_now(&shared_meta);
+        }
+    }
+
+    Some(rmeta_digest)
 }
 
 // ---- direct rustc / clippy-driver engine -----------------------------------
@@ -2088,9 +2571,11 @@ fn try_direct_diag(
     let overlay_deps = overlay.dir.join("deps");
     let overlay_inc = overlay.dir.join("inc");
     let overlay_target = overlay.dir.join("target");
+    let overlay_cache = overlay.dir.join("cache");
+    let shared_rmeta_root = store.dir.join("diag/shared");
     // Remove stale `.rmeta`/`.d` files left by previous `jato diag` runs in
-    // this overlay (preserving `inc/` for fast incremental reuse) so an older
-    // overlay `.rmeta` can never shadow `target/` after a source revert.
+    // `overlay/deps` (preserving `inc/` and `cache/`!) so an older overlay
+    // `.rmeta` can never shadow `target/` after a source revert.
     if let Ok(entries) = fs::read_dir(&overlay_deps) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -2106,6 +2591,7 @@ fn try_direct_diag(
         .collect();
 
     let mut materialized_rel: HashSet<PathBuf> = HashSet::new();
+    let mut materialized_digests: HashMap<PathBuf, Digest> = HashMap::new();
     let mut materialized_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for &idx in &to_run {
         let plan = &plans[idx];
@@ -2157,6 +2643,7 @@ fn try_direct_diag(
             if let Some(parent) = dep.rel_path.parent() {
                 materialized_dirs.insert(parent.to_path_buf());
             }
+            materialized_digests.insert(dep.rel_path.clone(), want_digest);
             materialized_rel.insert(dep.rel_path.clone());
         }
     }
@@ -2215,6 +2702,8 @@ fn try_direct_diag(
     let mut any_other_failed = false;
     let mut covered_files: HashSet<PathBuf> = HashSet::new();
     let mut produced_rmeta: HashMap<String, PathBuf> = HashMap::new();
+    let mut produced_rmeta_digests: HashMap<String, Digest> = HashMap::new();
+    let mut total_rmeta_hits: u64 = 0;
 
     let reloc_roots = Roots {
         work: Root::new(workspace_root),
@@ -2225,6 +2714,7 @@ fn try_direct_diag(
         target: Root::target(&overlay_target),
     };
     let cache_dir_ref = &store.dir;
+    let store_clones = store.supports_clones();
     let max_threads = thread::available_parallelism().map_or(8, |n| n.get());
 
     for wave in waves {
@@ -2234,6 +2724,90 @@ fn try_direct_diag(
                 timeout_secs
             );
         }
+
+        // Compute content-addressed fingerprints for this wave and reuse
+        // previously rebuilt upstream `.rmeta`s (from `overlay/cache/` or
+        // `<cache>/diag/shared/` across sibling worktrees) without re-running
+        // `rustc`! Selected target crates always run `rustc` so every
+        // diagnostic on the requested files/packages is reported verbatim.
+        let mut wave_fps: HashMap<usize, Digest> = HashMap::new();
+        let mut to_compile: Vec<usize> = Vec::with_capacity(wave.len());
+        let mut rmeta_hits = 0u64;
+        for idx in wave {
+            let plan = &plans[idx];
+            let fp = if !plan.test_harness {
+                diag_unit_fingerprint(
+                    plan,
+                    workspace_root,
+                    &effective_target,
+                    stamps,
+                    editor_buffers,
+                    &produced_rmeta_digests,
+                    &expected_ws_rmeta,
+                    &materialized_digests,
+                    &rebuilt_stems,
+                )
+            } else {
+                None
+            };
+            if let Some(fp) = fp {
+                wave_fps.insert(idx, fp);
+                if !selected.contains(&idx) {
+                    let rmeta_dest = overlay_deps.join(&plan.produced_rmeta_name);
+                    let local_meta = overlay_cache.join(format!("{}.meta", plan.produced_stem));
+                    let local_rmeta = overlay_cache.join(format!("{}.rmeta", plan.produced_stem));
+                    let reused = try_reuse_cached_rmeta(
+                        &local_meta,
+                        &local_rmeta,
+                        fp,
+                        &rmeta_dest,
+                        workspace_root,
+                        stamps,
+                        editor_buffers,
+                    )
+                    .or_else(|| {
+                        if editor_overlay.is_some() {
+                            return None;
+                        }
+                        let hex = diag_fp_hex(&fp);
+                        let shard = shared_rmeta_root.join(&hex[..2]);
+                        try_reuse_cached_rmeta(
+                            &shard.join(format!("{hex}.meta")),
+                            &shard.join(format!("{hex}.rmeta")),
+                            fp,
+                            &rmeta_dest,
+                            workspace_root,
+                            stamps,
+                            editor_buffers,
+                        )
+                    });
+                    if let Some(rmeta_digest) = reused {
+                        produced_rmeta.insert(plan.produced_stem.clone(), rmeta_dest);
+                        produced_rmeta_digests.insert(plan.produced_stem.clone(), rmeta_digest);
+                        rmeta_hits += 1;
+                        continue;
+                    }
+                }
+            }
+            to_compile.push(idx);
+        }
+        if rmeta_hits > 0 {
+            total_rmeta_hits += rmeta_hits;
+        }
+        if to_compile.is_empty() {
+            continue;
+        }
+        // Seed cold `overlay/inc/` directories for crates in `to_compile` via
+        // copy-on-write reflink from `target/<profile>/incremental/` so the
+        // very first `jato diag` in a worktree runs warm incrementally.
+        let mut seeded_crates: HashSet<&str> = HashSet::new();
+        for &idx in &to_compile {
+            let plan = &plans[idx];
+            if seeded_crates.insert(plan.crate_name.as_str()) {
+                seed_overlay_inc_for_crate(&overlay_inc, &effective_target, plan, store_clones);
+            }
+        }
+
         struct WaveItemResult {
             idx: usize,
             success: bool,
@@ -2298,6 +2872,21 @@ fn try_direct_diag(
                 if d.is_dir() {
                     cmd.arg("-L").arg(format!("dependency={}", d.display()));
                 }
+            }
+            // Remap checkout and target prefixes identically to `command.rs`
+            // (before user args so any user `--remap-path-prefix` still wins).
+            // This keeps emitted `.rmeta`s portable across sibling worktrees
+            // and matches Cargo's seeded `target/<profile>/incremental/` flags.
+            for (path, alias) in [
+                (workspace_root, "/proc/self/cwd"),
+                (effective_target.as_path(), "/proc/self/cwd/target"),
+                (overlay_target.as_path(), "/proc/self/cwd/target"),
+            ] {
+                let mut map = OsString::from("--remap-path-prefix=");
+                map.push(path);
+                map.push("=");
+                map.push(alias);
+                cmd.arg(map);
             }
 
             while a_idx < plan.args.len() {
@@ -2383,11 +2972,11 @@ fn try_direct_diag(
             })
         };
 
-        let wave_results: Vec<Result<WaveItemResult>> = if wave.len() <= 1 {
-            wave.into_iter().map(run_one).collect()
+        let wave_results: Vec<Result<WaveItemResult>> = if to_compile.len() <= 1 {
+            to_compile.into_iter().map(run_one).collect()
         } else {
-            let workers = wave.len().min(max_threads);
-            let queue = std::sync::Mutex::new(wave.into_iter());
+            let workers = to_compile.len().min(max_threads);
+            let queue = std::sync::Mutex::new(to_compile.into_iter());
             thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
@@ -2425,10 +3014,29 @@ fn try_direct_diag(
             }
             if item.success {
                 if item.rmeta_path.is_file() {
-                    produced_rmeta.insert(
-                        plans[item.idx].produced_stem.clone(),
-                        item.rmeta_path.clone(),
-                    );
+                    let plan = &plans[item.idx];
+                    produced_rmeta.insert(plan.produced_stem.clone(), item.rmeta_path.clone());
+                    let rmeta_digest = if let Some(&fp) = wave_fps.get(&item.idx) {
+                        save_cached_rmeta(
+                            plan,
+                            fp,
+                            &item.rmeta_path,
+                            &item.depfile,
+                            &overlay_cache,
+                            &shared_rmeta_root,
+                            workspace_root,
+                            &effective_target,
+                            &overlay_target,
+                            stamps,
+                            editor_buffers,
+                            editor_overlay.is_none(),
+                        )
+                    } else {
+                        digest_file_fast(&item.rmeta_path, stamps)
+                    };
+                    if let Some(d) = rmeta_digest {
+                        produced_rmeta_digests.insert(plan.produced_stem.clone(), d);
+                    }
                 }
                 parse_depfile_sources(&item.depfile, workspace_root, &mut covered_files);
             } else {
@@ -2471,6 +3079,9 @@ fn try_direct_diag(
     let mut checked_pkgs: BTreeSet<String> = BTreeSet::new();
     for &idx in &to_run {
         checked_pkgs.insert(plans[idx].package_name.clone());
+    }
+    if total_rmeta_hits > 0 {
+        store.count("diag_rmeta_hit", total_rmeta_hits);
     }
     store.count("diag_direct", 1);
     Ok(DirectOutcome::Complete(DiagRunResult {

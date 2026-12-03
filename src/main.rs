@@ -980,10 +980,18 @@ fn report(stats: &cas::Stats) -> String {
     }
     let (diag_direct, diag_cargo) = (count("diag_direct"), count("diag_cargo"));
     if diag_direct + diag_cargo > 0 {
-        let _ = writeln!(
-            out,
-            "Diag       {diag_direct} direct incremental rustc checks, {diag_cargo} Cargo replan fallbacks"
-        );
+        let diag_rmeta = count("diag_rmeta_hit");
+        if diag_rmeta > 0 {
+            let _ = writeln!(
+                out,
+                "Diag       {diag_direct} direct incremental rustc checks ({diag_rmeta} upstream rmeta hits), {diag_cargo} Cargo replan fallbacks"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Diag       {diag_direct} direct incremental rustc checks, {diag_cargo} Cargo replan fallbacks"
+            );
+        }
         const DIAG_FB: &[(&str, &str)] = &[
             ("diag_fb_guard", "guard"),
             ("diag_fb_upstream_plan", "upstream_plan"),
@@ -1040,11 +1048,21 @@ fn report(stats: &cas::Stats) -> String {
             String::new()
         };
         let link_suffix = if permits.link_minted > 0 {
-            format!(
-                " (+{} link-gate, {} held)",
-                permits.link_minted,
-                permits.link_held.unwrap_or(0)
-            )
+            let lw = permits.link_waiting.unwrap_or(0);
+            if lw > 0 {
+                format!(
+                    " (+{} link-gate, {} held, {} waiting)",
+                    permits.link_minted,
+                    permits.link_held.unwrap_or(0),
+                    lw
+                )
+            } else {
+                format!(
+                    " (+{} link-gate, {} held)",
+                    permits.link_minted,
+                    permits.link_held.unwrap_or(0)
+                )
+            }
         } else {
             String::new()
         };
