@@ -1380,6 +1380,8 @@ fn search(
             crate::diag::refresh_from_hit(job, store, &manifest, recipe);
         }
         if tree {
+            #[cfg(target_os = "linux")]
+            crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest);
             job.explain("restored the complete build");
             note_build(&job.roots, recipe, &candidate.key);
             let [looked, written, placed] = restored.took.map(|took| took.as_millis());

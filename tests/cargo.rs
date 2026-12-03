@@ -12339,3 +12339,451 @@ fn diag_relocated_plan_prefers_matching_stem_affinity_over_newer_sibling_feature
         "wt2 must stay pinned to default-feature Stem A (not hijacked to wt3 Stem B): {v2}"
     );
 }
+
+#[test]
+fn diag_never_seeds_link_dep_graph_into_metadata_and_reports_unchecked_crates() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let ws = dir.path().join("ws");
+
+    // Mirror `pdf-inspector` (excluded vendored path crate with opt-level=2
+    // and a generic `pages(impl IntoIterator<Item = u32>)`) -> `mid_pdf` -> `top_app`.
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"mid_pdf\", \"top_app\"]\n\
+         exclude = [\"vendor/pdf_up\"]\n\
+         [profile.dev.package.\"*\"]\nopt-level = 2\ndebug = false\n",
+    );
+    write(
+        ws.join("vendor/pdf_up/Cargo.toml"),
+        "[package]\nname = \"pdf_up\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        ws.join("vendor/pdf_up/src/lib.rs"),
+        "pub struct PdfOptions { pub pages: Option<Vec<u32>> }\n\
+         impl PdfOptions {\n\
+             pub fn new() -> Self { Self { pages: None } }\n\
+             pub fn pages(mut self, pages: impl IntoIterator<Item = u32>) -> Self {\n\
+                 self.pages = Some(pages.into_iter().collect());\n\
+                 self\n\
+             }\n\
+         }\n",
+    );
+    write(
+        ws.join("mid_pdf/Cargo.toml"),
+        "[package]\nname = \"mid_pdf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\npdf_up = { path = \"../vendor/pdf_up\" }\n",
+    );
+    write(
+        ws.join("mid_pdf/src/lib.rs"),
+        "pub fn extract(max: u32) -> usize {\n\
+             let opts = pdf_up::PdfOptions::new().pages(1..=max);\n\
+             opts.pages.map_or(0, |v| v.len())\n\
+         }\n",
+    );
+    write(
+        ws.join("top_app/Cargo.toml"),
+        "[package]\nname = \"top_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nmid_pdf = { path = \"../mid_pdf\" }\n",
+    );
+    write(
+        ws.join("top_app/src/lib.rs"),
+        "pub fn run(n: u32) -> usize { mid_pdf::extract(n) }\n",
+    );
+
+    let jato_cmd = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(&ws)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env_remove("CI")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .args(args);
+        cmd
+    };
+
+    // 1. Run `jato build --workspace` (`--emit=dep-info,metadata,link`).
+    //    `target/debug/incremental/mid_pdf-*` now holds a `--emit=link`
+    //    `dep-graph.bin` referencing `optimized_mir(pdf_up::PdfOptions::pages)`.
+    success(&mut jato_cmd(&["build", "--workspace"]));
+
+    // 2. Touch `pdf_up` so `jato diag` rebuilds `pdf_up` with `--emit=metadata`
+    //    (omitting optimized MIR), AND plant a real type error (`E0308`) in `top_app`.
+    write(
+        ws.join("vendor/pdf_up/src/lib.rs"),
+        "// touched comment\n\
+         pub struct PdfOptions { pub pages: Option<Vec<u32>> }\n\
+         impl PdfOptions {\n\
+             pub fn new() -> Self { Self { pages: None } }\n\
+             pub fn pages(mut self, pages: impl IntoIterator<Item = u32>) -> Self {\n\
+                 self.pages = Some(pages.into_iter().collect());\n\
+                 self\n\
+             }\n\
+         }\n",
+    );
+    write(
+        ws.join("top_app/src/lib.rs"),
+        "pub fn run(n: u32) -> usize { let _: usize = \"planted_error\"; mid_pdf::extract(n) }\n",
+    );
+
+    // 3. `jato diag -p top_app --json` MUST NOT adopt `mid_pdf`'s `--emit=link`
+    //    `dep-graph.bin`, MUST NOT fail with `missing optimized MIR`, and MUST
+    //    reach `top_app` and report the planted `E0308` error!
+    let out1 = jato_cmd(&["diag", "-p", "top_app", "--errors-only", "--json"])
+        .output()
+        .unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert!(
+        !out1.status.success() && v1["mode"] == "rustc-direct" && v1["compiler_check"] == "failed",
+        "diag must run rustc-direct and fail on planted top_app error: {v1}"
+    );
+    let s1 = v1.to_string();
+    assert!(
+        !s1.contains("missing optimized MIR"),
+        "diag must never seed a --emit=link dep-graph into --emit=metadata: {v1}"
+    );
+    assert!(
+        s1.contains("E0308"),
+        "planted E0308 in downstream top_app must be reported: {v1}"
+    );
+    assert!(
+        v1.get("unchecked_packages").is_none(),
+        "top_app was checked, so unchecked_packages must be absent: {v1}"
+    );
+
+    // 4. Plant a REAL compile error in upstream `mid_pdf` while keeping the
+    //    planted error in `top_app`. When `jato diag -p top_app` halts on
+    //    `mid_pdf`, it MUST explicitly report `top_app` as unchecked in BOTH
+    //    `--json` (`unchecked_packages`) and text output (`not checked:`).
+    write(
+        ws.join("mid_pdf/src/lib.rs"),
+        "pub fn extract(max: u32) -> usize { let _: u32 = \"upstream_err\"; max as usize }\n",
+    );
+    let out2 = jato_cmd(&["diag", "-p", "top_app", "--errors-only", "--json"])
+        .output()
+        .unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert!(
+        !out2.status.success() && v2["mode"] == "rustc-direct",
+        "diag must run rustc-direct on upstream error: {v2}"
+    );
+    assert_eq!(
+        v2["unchecked_packages"],
+        serde_json::json!(["top_app"]),
+        "halting on upstream mid_pdf must name top_app in unchecked_packages: {v2}"
+    );
+    let out2_txt = jato_cmd(&["diag", "-p", "top_app", "--errors-only"])
+        .output()
+        .unwrap();
+    let txt2 = String::from_utf8_lossy(&out2_txt.stdout);
+    assert!(
+        txt2.contains("not checked: top_app"),
+        "text diag output must explicitly state unchecked crates:\n{txt2}"
+    );
+
+    // 5. Verify `.jato-inc-v2` self-cleaning: fix `mid_pdf`, plant a poisoned
+    //    pre-0.22.9 `overlay/inc/` (missing `.jato-inc-v2` marker) with a dummy
+    //    file, and confirm `jato diag` wipes it, stamps `.jato-inc-v2`, and
+    //    reports `top_app`'s planted `E0308` cleanly.
+    write(
+        ws.join("mid_pdf/src/lib.rs"),
+        "pub fn extract(max: u32) -> usize {\n\
+             let opts = pdf_up::PdfOptions::new().pages(1..=max);\n\
+             opts.pages.map_or(0, |v| v.len())\n\
+         }\n",
+    );
+    let mut cleaned_any = false;
+    for entry in fs::read_dir(cache.join("diag")).unwrap().flatten() {
+        let inc = entry.path().join("inc");
+        if inc.is_dir() {
+            let _ = fs::remove_file(inc.join(".jato-inc-v2"));
+            write(inc.join("stale-pre-0229.marker"), "poison");
+            let _ = fs::remove_dir_all(entry.path().join("cache"));
+            cleaned_any = true;
+        }
+    }
+    let _ = fs::remove_dir_all(cache.join("diag/shared"));
+    assert!(cleaned_any, "expected diag overlay inc dir to exist");
+    let out3 = jato_cmd(&["diag", "-p", "top_app", "--errors-only", "--json"])
+        .output()
+        .unwrap();
+    let v3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert!(
+        !out3.status.success()
+            && v3["mode"] == "rustc-direct"
+            && v3.to_string().contains("E0308")
+            && !v3.to_string().contains("missing optimized MIR"),
+        "diag must self-clean pre-0.22.9 overlay/inc and report E0308: {v3}"
+    );
+    for entry in fs::read_dir(cache.join("diag")).unwrap().flatten() {
+        let inc = entry.path().join("inc");
+        if inc.is_dir() {
+            assert!(inc.join(".jato-inc-v2").is_file());
+            assert!(!inc.join("stale-pre-0229.marker").exists());
+        }
+    }
+
+    // 6. Defense-in-depth (`diag_fb_rustc_inc`): even if a `dep-graph.bin` inside
+    //    `overlay/inc/mid_pdf-*` is forcibly replaced with the `--emit=link`
+    //    `dep-graph.bin` (carrying the overlay's own 8-byte option mark), `jato diag`
+    //    must catch `missing optimized MIR`, wipe `overlay/inc/mid_pdf-*`, fall
+    //    back cleanly to Cargo (`diag_fb_rustc_inc == 1`), STILL report the
+    //    planted `E0308` in `top_app`, and recover to `rustc-direct` on the next run!
+    let mut poisoned_mid = false;
+    let link_inc_root = ws.join("target/debug/incremental");
+    let link_mid_dir = fs::read_dir(&link_inc_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("mid_pdf-"))
+        })
+        .expect("expected link-build mid_pdf incremental dir");
+    let link_sess = fs::read_dir(&link_mid_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("s-") && !n.ends_with("-working"))
+        })
+        .expect("expected completed link session for mid_pdf");
+    let link_dg = fs::read(link_sess.join("dep-graph.bin")).unwrap();
+    let link_qc = fs::read(link_sess.join("query-cache.bin")).unwrap();
+    let hlen = 7 + link_dg[6] as usize;
+    for entry in fs::read_dir(cache.join("diag")).unwrap().flatten() {
+        let ov_mid = entry
+            .path()
+            .join("inc")
+            .join(link_mid_dir.file_name().unwrap());
+        if !ov_mid.is_dir() {
+            continue;
+        }
+        let ov_sess = fs::read_dir(&ov_mid)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("s-") && !n.ends_with("-working"))
+            })
+            .expect("expected overlay mid_pdf session");
+        let ov_dg = fs::read(ov_sess.join("dep-graph.bin")).unwrap();
+        let meta_mark = &ov_dg[hlen..hlen + 8];
+        let mut forged = link_dg.clone();
+        forged[hlen..hlen + 8].copy_from_slice(meta_mark);
+        fs::write(ov_sess.join("dep-graph.bin"), &forged).unwrap();
+        fs::write(ov_sess.join("query-cache.bin"), &link_qc).unwrap();
+        let _ = fs::remove_file(ov_sess.join("work-products.bin"));
+        let _ = fs::remove_file(ov_sess.join("metadata.rmeta"));
+        let _ = fs::remove_dir_all(entry.path().join("cache"));
+        poisoned_mid = true;
+    }
+    let _ = fs::remove_dir_all(cache.join("diag/shared"));
+    assert!(poisoned_mid, "expected to poison overlay mid_pdf session");
+
+    let out4 = jato_cmd(&["diag", "-p", "top_app", "--errors-only", "--json"])
+        .output()
+        .unwrap();
+    let v4: serde_json::Value = serde_json::from_slice(&out4.stdout).unwrap();
+    assert!(
+        !out4.status.success()
+            && v4["source"] == "cargo-check"
+            && v4["fallback_reason"] == "direct rustc reported incremental/MIR cache mismatch"
+            && v4.to_string().contains("E0308")
+            && !v4.to_string().contains("missing optimized MIR"),
+        "poisoned MIR error must trigger clean diag_fb_rustc_inc Cargo fallback and report E0308: {v4}"
+    );
+    let stats4: serde_json::Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&["stats", "--json"])).stdout).unwrap();
+    assert_eq!(
+        stats4["counters"]["diag_fb_rustc_inc"]
+            .as_u64()
+            .unwrap_or(0),
+        1,
+        "diag_fb_rustc_inc must be incremented: {stats4}"
+    );
+    let stats_text = String::from_utf8(success(&mut jato_cmd(&["stats"])).stdout).unwrap();
+    assert!(
+        stats_text.contains("rustc_inc=1"),
+        "jato stats must display rustc_inc=1:\n{stats_text}"
+    );
+    // Next diag must run `rustc-direct` cleanly because `overlay/inc/mid_pdf-*` was wiped!
+    let out5 = jato_cmd(&["diag", "-p", "top_app", "--errors-only", "--json"])
+        .output()
+        .unwrap();
+    let v5: serde_json::Value = serde_json::from_slice(&out5.stdout).unwrap();
+    assert!(
+        !out5.status.success()
+            && v5["mode"] == "rustc-direct"
+            && v5.to_string().contains("E0308")
+            && !v5.to_string().contains("missing optimized MIR"),
+        "subsequent diag after rustc_inc wipe must recover to rustc-direct: {v5}"
+    );
+}
+
+#[test]
+fn diag_whole_build_restore_adopts_workspace_plans_immune_to_sibling_branch_edits() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let wt1 = dir.path().join("wt1");
+    let wt2 = dir.path().join("wt2");
+    let wt3 = dir.path().join("wt3");
+
+    write(
+        wt1.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core_lib\", \"mid_lib\", \"app_lib\"]\n",
+    );
+    write(
+        wt1.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        wt1.join("core_lib/src/lib.rs"),
+        "pub fn base() -> i32 { 1 }\n",
+    );
+    write(
+        wt1.join("mid_lib/Cargo.toml"),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    );
+    write(
+        wt1.join("mid_lib/src/lib.rs"),
+        "pub fn mid() -> i32 { core_lib::base() + 10 }\n",
+    );
+    write(
+        wt1.join("app_lib/Cargo.toml"),
+        "[package]\nname = \"app_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nmid_lib = { path = \"../mid_lib\" }\n",
+    );
+    write(
+        wt1.join("app_lib/src/lib.rs"),
+        "pub fn app() -> i32 { mid_lib::mid() + 100 }\n",
+    );
+
+    let mut lock_cmd = Command::new(env!("CARGO"));
+    lock_cmd.current_dir(&wt1).args(["generate-lockfile"]);
+    success(&mut lock_cmd);
+    git(&wt1, &["init", "-q"]);
+    git(
+        &wt1,
+        &[
+            "add",
+            "Cargo.toml",
+            "Cargo.lock",
+            "core_lib",
+            "mid_lib",
+            "app_lib",
+        ],
+    );
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    );
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt3", wt3.to_str().unwrap()],
+    );
+
+    let jato_cmd = |work: &Path, whole: bool, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(work)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
+            .env("JATO_STATE_MIN_MS", "0")
+            .env_remove("CI")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .args(args);
+        cmd
+    };
+
+    // 1. `wt1` checks `--workspace` and records the whole build + metadata-only CheckPlans.
+    success(&mut jato_cmd(&wt1, true, &["check", "--workspace"]));
+
+    // 2. Sibling branch `wt3` edits `core_lib` (same Cargo.lock!) and checks `--workspace`
+    //    at a strictly newer timestamp — previously clobbering `SCOPE_REPO` for `core_lib`.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(
+        wt3.join("core_lib/src/lib.rs"),
+        "pub fn base() -> i32 { 999 }\n",
+    );
+    success(&mut jato_cmd(&wt3, false, &["check", "--workspace"]));
+
+    // 3. `wt2` (same commit as `wt1`) gets a whole-build restore from `wt1`.
+    success(&mut jato_cmd(&wt2, true, &["check", "--workspace"]));
+    let stats_after_restore: serde_json::Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&wt2, false, &["stats", "--json"])).stdout)
+            .unwrap();
+    assert!(
+        stats_after_restore["counters"]["build_hit"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "wt2 must hit whole-build restore: {stats_after_restore}"
+    );
+
+    // 4. `wt2` edits ONLY `app_lib` and runs `jato diag -p app_lib --json`.
+    //    `wt2` must keep `wt1`'s adopted `core_lib` and `mid_lib` plans (NEVER
+    //    rebuilding `core_lib` or `mid_lib` because of `wt3`'s edit!) and seed
+    //    `app_lib` warm from `wt1`.
+    write(
+        wt2.join("app_lib/src/lib.rs"),
+        "pub fn app() -> i32 { mid_lib::mid() + 200 }\n",
+    );
+    let out = jato_cmd(&wt2, false, &["diag", "-p", "app_lib", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        out.status.success() && v["mode"] == "rustc-direct",
+        "wt2 diag after whole-build restore must run rustc-direct: {v}"
+    );
+    assert_eq!(
+        v["packages"],
+        serde_json::json!(["app_lib"]),
+        "wt2 must NOT rebuild untouched upstream core_lib/mid_lib due to sibling wt3 edit: {v}"
+    );
+    let stats_after_diag: serde_json::Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&wt2, false, &["stats", "--json"])).stdout)
+            .unwrap();
+    assert!(
+        stats_after_diag["counters"]["diag_inc_seeded"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "wt2 must warm-seed app_lib incremental state from wt1 after whole-build restore: {stats_after_diag}"
+    );
+}

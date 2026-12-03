@@ -1,5 +1,12 @@
 # Jato checklist
 
+## 0.22.9
+
+- [x] Fix `jato diag` false `"missing optimized MIR"` errors caused by adopting `--emit=link` `dep-graph.bin` files into `--emit=metadata` compilations (`src/diag.rs`, `src/stamps.rs`, `src/main.rs`): record `is_metadata_only` and `captured_inc_mark` in `CheckPlan`, enforce `MarkAdoption` (`ExactOrCaptured` for `target/` and `captured_target_dir`; `SameOptionsDifferentRoot` only for metadata-only CAS `state_recipe` and `.jato-inc-v2` sibling diag overlays whose `.jato-opts` matches `diag_inc_opts_hash`), self-clean pre-0.22.9 `overlay/inc/` directories via `.jato-inc-v2`, prefer `is_metadata_only` plans in `PrimaryPlanRank`, and fall back cleanly to Cargo with dedicated counter `diag_fb_rustc_inc` (`rustc_inc=<N>` in `jato stats`) if `rustc` ever emits `"missing optimized MIR"` or `"incremental compilation error"` (wiping that crate's `overlay/inc/` dir).
+- [x] Report unchecked downstream crates explicitly when `jato diag` halts on an upstream wave error (`src/diag.rs`): populate `"unchecked_packages"` in `--json`, add skipped target files to `"unverified_files"`, and print `note: stopped after an upstream crate failed; not checked: ...` in text output.
+- [x] Fix cold full-workspace `jato diag` rebuilds after whole-build restores (`src/diag.rs`, `src/command.rs`): mix `produced_rmeta_digest` into `SCOPE_REPO`'s variant key (`repo_variant_hash`, `REPO_GUARD_VARIANTS = 16`), rank `live_rmeta_matches` in `load_workspace_plans()`, adopt matching `SCOPE_REPO` plans into `SCOPE_WORKSPACE` on `Scope::Build` whole-build restores (`adopt_plans_after_whole_build_restore`), and isolate rebuilt `.rmeta` outputs into per-stem `overlay/deps/<produced_stem>/` directories with per-plan transitive `-L dependency=` flags.
+- [x] Add regression tests `diag_never_seeds_link_dep_graph_into_metadata_and_reports_unchecked_crates` and `diag_whole_build_restore_adopts_workspace_plans_immune_to_sibling_branch_edits` (`tests/cargo.rs`, `src/diag.rs`).
+
 ## 0.22.8
 
 - [x] Fix `rustc` discarding seeded incremental query caches on Call 1 (`src/diag.rs`): stage ONLY `dep-graph.bin` and `query-cache.bin` (`is_diag_inc_table`), omitting `work-products.bin` alongside `.rmeta`/`.o` so `rustc` never hits `could not find file for work product: metadata.rmeta`; assert zero work-product warnings under nightly `-Zincremental-info -Zincremental-verify-ich` (`tests/cargo.rs`, `src/diag.rs`).

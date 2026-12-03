@@ -1011,6 +1011,7 @@ fn report(stats: &cas::Stats) -> String {
             ("diag_fb_proc_macro", "proc_macro"),
             ("diag_fb_missing_cas", "missing_cas"),
             ("diag_fb_rustc_extern", "rustc_extern"),
+            ("diag_fb_rustc_inc", "rustc_inc"),
             ("diag_fb_rustc_failed", "rustc_failed"),
             ("diag_fb_uncovered", "uncovered"),
             ("diag_fb_forced", "forced"),

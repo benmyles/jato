@@ -53,7 +53,9 @@ const DIAG_OVERLAY_MAX_DIRS: usize = 64;
 const DIAG_SHARED_MAX_ENTRIES: usize = 256;
 const DIAG_SHARED_MAX_BYTES: u64 = 2 << 30;
 const DIAG_INC_COPY_CAP_BYTES: u64 = 64 << 20;
-const REPO_GUARD_VARIANTS: usize = 6;
+const DIAG_INC_VERSION_MARKER: &str = ".jato-inc-v2";
+const DIAG_INC_OPTS_FILE: &str = ".jato-opts";
+const REPO_GUARD_VARIANTS: usize = 16;
 
 const SCOPE_WORKSPACE: u8 = 0;
 const SCOPE_REPO: u8 = 1;
@@ -164,10 +166,26 @@ struct CheckPlan {
     watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     captured_target_dir: PathBuf,
     /// `command::state_recipe` key for Jato's CAS-stored `rustc` incremental
-    /// saved state, allowing cold/restored sibling worktrees to seed `.bin`
-    /// query tables even if `captured_target_dir` was removed.
+    /// saved state (populated only when `is_metadata_only` is true), allowing
+    /// cold/restored sibling worktrees to seed `.bin` query tables even if
+    /// `captured_target_dir` was removed.
     #[serde(default)]
     state_recipe: Option<Digest>,
+    /// True when the recorded compilation emitted ONLY `metadata` / `dep-info`
+    /// (`cargo check` / `clippy`, with no `link`/`obj`/`llvm-ir`/`llvm-bc`/
+    /// `asm`/`mir`). Only metadata-only plans may seed `overlay/inc/` from
+    /// Cargo's incremental dir or CAS `saved state`, because `--emit=link`
+    /// `dep-graph.bin` files carry codegen/monomorphization edges (such as
+    /// `optimized_mir`) that fail with `missing optimized MIR` when replayed
+    /// against metadata-only upstream `.rmeta`s.
+    #[serde(default)]
+    is_metadata_only: bool,
+    /// Exact 8-byte `tracked_options_hash` read from `dep-graph.bin` when this
+    /// metadata-only plan was recorded in `captured_target_dir`. Authenticates
+    /// that a seeded `dep-graph.bin` came from this exact metadata-only command
+    /// (differing at most in `--remap-path-prefix`) before adopting `id.mark`.
+    #[serde(default)]
+    captured_inc_mark: Option<[u8; 8]>,
 }
 
 impl CheckPlan {
@@ -228,6 +246,25 @@ impl CheckPlan {
                 None => {
                     h.update(&[0]);
                 }
+            }
+        }
+        h.finalize().as_bytes()[..4].try_into().unwrap()
+    }
+
+    /// Repo-wide variant hash mixing structural guards (`guard_hash`) AND
+    /// `produced_rmeta_digest` so sibling branches editing `.rs` files under
+    /// the same `Cargo.lock` never overwrite `main`'s `CheckPlan` in
+    /// `SCOPE_REPO`.
+    fn repo_variant_hash(&self) -> [u8; 4] {
+        let mut h = blake3::Hasher::new_derive_key("jato check_plan repo variant v1");
+        h.update(&self.guard_hash());
+        match self.produced_rmeta_digest {
+            Some(d) => {
+                h.update(&[1]);
+                h.update(&d);
+            }
+            None => {
+                h.update(&[0]);
             }
         }
         h.finalize().as_bytes()[..4].try_into().unwrap()
@@ -330,7 +367,8 @@ fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
     );
     if let Some(git_dir) = crate::ra::git_common_dir(canon_work) {
         let repo_prefix = plan_db_key(SCOPE_REPO, &git_dir, &pkey);
-        let repo_key = plan_db_key_with_guard(SCOPE_REPO, &git_dir, &pkey, &plan.guard_hash());
+        let repo_key =
+            plan_db_key_with_guard(SCOPE_REPO, &git_dir, &pkey, &plan.repo_variant_hash());
         let existing = store.list_check_plan_entries(&repo_prefix);
         let mut keep_others: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut deletes: Vec<Vec<u8>> = Vec::new();
@@ -519,6 +557,103 @@ pub fn refresh_from_hit(job: &Job, store: &Store, manifest: &Manifest, recipe: &
     record_from_unit_inner(job, store, manifest, None, recipe, true);
 }
 
+/// After a `Scope::Build` whole-build restore populates `TARGET` without
+/// running `rustc`, adopt the matching `SCOPE_REPO` `CheckPlan`s whose
+/// `produced_rmeta_digest` and sources match this restored worktree verbatim
+/// into `SCOPE_WORKSPACE` (keeping the original `captured_target_dir`,
+/// `captured_inc_mark`, and `state_recipe` so `jato diag` can seed incremental
+/// query tables warm and is never clobbered by sibling branches).
+pub fn adopt_plans_after_whole_build_restore(job: &Job, store: &Store, manifest: &Manifest) {
+    let (Some(work), Some(target)) = (job.roots.path(roots::WORK), job.roots.path(roots::TARGET))
+    else {
+        return;
+    };
+    let canon_work = fs::canonicalize(work).unwrap_or_else(|_| work.to_path_buf());
+    let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let Some(git_dir) = crate::ra::git_common_dir(&canon_work) else {
+        return;
+    };
+    let mut restored_rmetas: HashMap<PathBuf, Digest> = HashMap::new();
+    for out in &manifest.outputs {
+        if out.root == roots::TARGET
+            && out.path.extension() == Some(OsStr::new("rmeta"))
+            && out.encoding == crate::manifest::Encoding::Raw
+        {
+            restored_rmetas.insert(out.path.clone(), out.digest);
+        }
+    }
+    if restored_rmetas.is_empty() {
+        return;
+    }
+    let now = now_secs();
+    let stamps = store.stamps();
+    let empty_bufs = BTreeMap::new();
+    let mut best: HashMap<[u8; 16], CheckPlan> = HashMap::new();
+    for blob in store.list_check_plans(&scope_prefix(SCOPE_REPO, &git_dir)) {
+        let Some(plan) = CheckPlan::decode(&blob) else {
+            continue;
+        };
+        if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
+            continue;
+        }
+        let Some(expected_rmeta) = plan.produced_rmeta_digest else {
+            continue;
+        };
+        let rmeta_rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
+        if restored_rmetas.get(&rmeta_rel) != Some(&expected_rmeta) {
+            continue;
+        }
+        if !canon_work.join(&plan.crate_root).is_file()
+            || !canon_work.join(&plan.package_manifest).is_file()
+        {
+            continue;
+        }
+        if !plan_guards_valid(&plan, &canon_work, &canon_target, stamps, true) {
+            continue;
+        }
+        if plan_sources_changed(&plan, &canon_work, stamps, &empty_bufs) {
+            continue;
+        }
+        let pkey = plan.plan_key_hash();
+        let rank = (
+            plan.is_metadata_only,
+            plan.captured_inc_mark.is_some(),
+            plan.state_recipe.is_some(),
+            plan.recorded_at_secs,
+        );
+        match best.get(&pkey) {
+            Some(prev)
+                if (
+                    prev.is_metadata_only,
+                    prev.captured_inc_mark.is_some(),
+                    prev.state_recipe.is_some(),
+                    prev.recorded_at_secs,
+                ) >= rank => {}
+            _ => {
+                best.insert(pkey, plan);
+            }
+        }
+    }
+    if best.is_empty() {
+        return;
+    }
+    let mut encoded_pairs: Vec<([u8; 49], Vec<u8>)> = Vec::with_capacity(best.len());
+    for (pkey, mut plan) in best {
+        plan.recorded_at_secs = now;
+        if let Ok(encoded) = plan.encode() {
+            let ws_key = plan_db_key(SCOPE_WORKSPACE, &canon_work, &pkey);
+            encoded_pairs.push((ws_key, encoded));
+        }
+    }
+    if !encoded_pairs.is_empty() {
+        let refs: Vec<(&[u8], &[u8])> = encoded_pairs
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        store.put_check_plans(&refs);
+    }
+}
+
 fn record_from_unit_inner(
     job: &Job,
     store: &Store,
@@ -608,28 +743,45 @@ fn record_from_unit_inner(
         });
 
     // Parse & normalize args: strip flags controlled by `diag`, extract
-    // crate_type, extra_filename, and `--extern` mappings.
+    // crate_type, extra_filename, `--emit` kind, and `--extern` mappings.
     let mut cleaned_args: Vec<Vec<u8>> = Vec::with_capacity(job.request.args.len());
     let mut externs: Vec<PlanExtern> = Vec::new();
     let mut crate_types: Vec<String> = Vec::new();
     let mut extra_filename = String::new();
+    let mut saw_emit = false;
+    let mut emits_non_meta = false;
+    let mut record_emit = |val: &str| {
+        saw_emit = true;
+        for item in val.split(',') {
+            let kind = item.split_once('=').map_or(item, |(k, _)| k);
+            if !matches!(kind, "dep-info" | "metadata") {
+                emits_non_meta = true;
+            }
+        }
+    };
     let raw_args = &job.request.args;
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
         let s = arg.to_str();
-        // Strip `--out-dir`, `-o`, `--emit`, `--error-format`, `--json`,
+        if s == Some("--emit") {
+            if let Some(val) = raw_args.get(i + 1).and_then(|v| v.to_str()) {
+                record_emit(val);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s.and_then(|a| a.strip_prefix("--emit=")) {
+            record_emit(val);
+            i += 1;
+            continue;
+        }
+        // Strip `--out-dir`, `-o`, `--error-format`, `--json`,
         // `--diagnostic-width`, `--color`, and `-C incremental=...`.
         if matches!(
             s,
             Some(
-                "--out-dir"
-                    | "-o"
-                    | "--emit"
-                    | "--error-format"
-                    | "--json"
-                    | "--diagnostic-width"
-                    | "--color"
+                "--out-dir" | "-o" | "--error-format" | "--json" | "--diagnostic-width" | "--color"
             )
         ) {
             i += 2;
@@ -637,7 +789,6 @@ fn record_from_unit_inner(
         }
         if s.is_some_and(|a| {
             a.starts_with("--out-dir=")
-                || a.starts_with("--emit=")
                 || a.starts_with("--error-format=")
                 || a.starts_with("--json=")
                 || a.starts_with("--diagnostic-width=")
@@ -1078,6 +1229,13 @@ fn record_from_unit_inner(
         .cloned()
         .collect();
 
+    let is_metadata_only = saw_emit && !emits_non_meta;
+    let captured_inc_mark = if is_metadata_only {
+        capture_unit_inc_mark(job, report, &crate_name)
+    } else {
+        None
+    };
+
     let plan = CheckPlan {
         version: CHECK_PLAN_VERSION,
         recorded_at_secs: now_secs(),
@@ -1105,9 +1263,10 @@ fn record_from_unit_inner(
         guard_files,
         watched_env,
         captured_target_dir: canon_target.clone(),
-        state_recipe: job
-            .state_travels()
+        state_recipe: (is_metadata_only && job.state_travels())
             .then(|| crate::command::state_recipe(job, recipe)),
+        is_metadata_only,
+        captured_inc_mark,
     };
 
     let pkey = plan.plan_key_hash();
@@ -1120,12 +1279,52 @@ fn record_from_unit_inner(
             .saturating_sub(existing.recorded_at_secs)
             < 3600
         && existing.produced_rmeta_digest == plan.produced_rmeta_digest
+        && existing.is_metadata_only == plan.is_metadata_only
         && plan_guards_valid(&existing, &canon_work, &canon_target, stamps, false)
     {
         return;
     }
 
     store_check_plan(store, &canon_work, &plan);
+}
+
+/// Read the exact 8-byte `tracked_options_hash` written into `dep-graph.bin` by
+/// a just-completed metadata-only `rustc` compilation.
+fn capture_unit_inc_mark(job: &Job, report: Option<&Report>, crate_name: &str) -> Option<[u8; 8]> {
+    let inc_dir = job.facts.incremental.as_deref()?;
+    let report = report?;
+    let canon_inc = fs::canonicalize(inc_dir).unwrap_or_else(|_| inc_dir.to_path_buf());
+    let prefix = format!("{crate_name}-");
+    let mut crate_dirs: BTreeSet<OsString> = BTreeSet::new();
+    for (path, access) in &report.paths {
+        if access.wrote == 0 {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(inc_dir)
+            .or_else(|_| path.strip_prefix(&canon_inc))
+            .ok();
+        let Some(first) = rel.and_then(|r| r.components().next()) else {
+            continue;
+        };
+        let name = first.as_os_str();
+        if name.to_string_lossy().starts_with(&prefix) {
+            crate_dirs.insert(name.to_os_string());
+        }
+    }
+    if crate_dirs.len() != 1 {
+        return None;
+    }
+    let dir_name = crate_dirs.into_iter().next()?;
+    let (_, _, sess) = newest_completed_session(&canon_inc.join(&dir_name))?;
+    let mut start = vec![0u8; 7 + 255 + 8];
+    let n = File::open(sess.join("dep-graph.bin"))
+        .ok()?
+        .read(&mut start)
+        .ok()?;
+    start.truncate(n);
+    let (_, mark) = crate::command::state_header(&start)?;
+    mark.try_into().ok()
 }
 
 /// Fast lock-free BLAKE3 file digest backed by `stamps-v3.cache` (~30 ns on hit).
@@ -2030,10 +2229,77 @@ fn diag_inc_identity(
     Some(id)
 }
 
+/// Content-addressed fingerprint of all compiler options affecting `rustc`'s
+/// incremental `dep-graph.bin` EXCEPT `--remap-path-prefix`, `-L`, and
+/// `--extern`. Used to authenticate `.jato-inc-v2` sibling diag overlays
+/// before adopting their `dep-graph.bin` across checkouts.
+fn diag_inc_opts_hash(plan: &CheckPlan) -> Digest {
+    let mut h = blake3::Hasher::new_derive_key("jato diag inc opts v1");
+    let feed = |h: &mut blake3::Hasher, b: &[u8]| {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    };
+    feed(&mut h, plan.program.as_os_str().as_bytes());
+    for word in plan.rustc_stamp {
+        h.update(&word.to_le_bytes());
+    }
+    h.update(&[u8::from(plan.is_clippy), u8::from(plan.test_harness)]);
+    feed(&mut h, plan.crate_name.as_bytes());
+    feed(&mut h, plan.target_kind.as_bytes());
+    feed(&mut h, plan.produced_stem.as_bytes());
+    feed(&mut h, plan.cwd.as_os_str().as_bytes());
+    let mut i = 0;
+    while i < plan.args.len() {
+        let arg = plan.args[i].as_slice();
+        if matches!(arg, b"--extern" | b"-L" | b"--remap-path-prefix") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with(b"--extern=")
+            || arg.starts_with(b"-L")
+            || arg.starts_with(b"--remap-path-prefix=")
+        {
+            i += 1;
+            continue;
+        }
+        feed(&mut h, arg);
+        i += 1;
+    }
+    let mut env_sorted: Vec<(&[u8], &[u8])> = plan
+        .env
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_slice(), b"PATH" | b"HOME" | b"LD_LIBRARY_PATH"))
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    env_sorted.sort_unstable();
+    h.update(&(env_sorted.len() as u64).to_le_bytes());
+    for (k, v) in env_sorted {
+        feed(&mut h, k);
+        feed(&mut h, v);
+    }
+    *h.finalize().as_bytes()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkAdoption {
+    /// Accept ONLY when `dep-graph.bin`'s existing 8-byte `tracked_options_hash`
+    /// already equals `id.mark` (zero rewrite) OR equals `Some(expected)`
+    /// (observed when this exact metadata-only `CheckPlan` was recorded).
+    /// Rejects `--emit=link` and any option-mismatched incremental sessions.
+    ExactOrCaptured(Option<[u8; 8]>),
+    /// Rewrite the 8-byte mark after verifying the `RSIC` compiler header.
+    /// ONLY sound when the caller has already authenticated identical compiler
+    /// options differing at most in `--remap-path-prefix` (CAS `state_recipe`
+    /// of a metadata-only plan, or a `.jato-inc-v2` sibling diag overlay whose
+    /// `.jato-opts` matches `diag_inc_opts_hash`).
+    SameOptionsDifferentRoot,
+}
+
 /// Verify `dep-graph.bin`'s `RSIC` header matches `id.header` byte-for-byte and
-/// adopt `id.mark` at offset `id.header.len()` when needed (never mutating a
-/// hardlinked file). Returns `false` if the header does not match.
-fn adopt_dep_graph_mark(dg_path: &Path, id: &DiagIncIdentity) -> bool {
+/// adopt `id.mark` at offset `id.header.len()` ONLY when permitted by `mode`
+/// (never mutating a hardlinked file). Returns `false` if the header or mark
+/// check fails.
+fn adopt_dep_graph_mark(dg_path: &Path, id: &DiagIncIdentity, mode: MarkAdoption) -> bool {
     use std::os::unix::fs::{FileExt, PermissionsExt};
     let Ok(meta) = fs::symlink_metadata(dg_path) else {
         return false;
@@ -2052,8 +2318,14 @@ fn adopt_dep_graph_mark(dg_path: &Path, id: &DiagIncIdentity) -> bool {
     if start[..hlen] != id.header[..] {
         return false;
     }
-    if start[hlen..hlen + 8] == id.mark {
+    let cur_mark = &start[hlen..hlen + 8];
+    if cur_mark == id.mark {
         return true;
+    }
+    match mode {
+        MarkAdoption::ExactOrCaptured(Some(expected)) if cur_mark == expected => {}
+        MarkAdoption::ExactOrCaptured(_) => return false,
+        MarkAdoption::SameOptionsDifferentRoot => {}
     }
     drop(f);
     let _ = fs::set_permissions(dg_path, fs::Permissions::from_mode(0o600));
@@ -2110,12 +2382,13 @@ fn finalize_staged_inc_session(dst_crate_dir: &Path, tmp_dir: &Path, sname: &OsS
 /// Stage ONLY `dep-graph.bin` and `query-cache.bin` (never `work-products.bin`,
 /// `.rmeta`, or `.o`) from `src_sess` into `dst_crate_dir`, creating the
 /// sibling `.lock` file and verifying/adopting `dep-graph.bin`'s `RSIC` header
-/// + 8-byte option mark.
+/// + 8-byte option mark according to `mode`.
 fn stage_inc_session_from_dir(
     src_sess: &Path,
     sname: &OsStr,
     dst_crate_dir: &Path,
     id: &DiagIncIdentity,
+    mode: MarkAdoption,
     clones: bool,
 ) -> bool {
     if !clones && session_bin_bytes(src_sess) > DIAG_INC_COPY_CAP_BYTES {
@@ -2153,7 +2426,7 @@ fn stage_inc_session_from_dir(
             copied_dg = true;
         }
     }
-    if !copied_dg || !adopt_dep_graph_mark(&tmp_path.join("dep-graph.bin"), id) {
+    if !copied_dg || !adopt_dep_graph_mark(&tmp_path.join("dep-graph.bin"), id, mode) {
         let _ = fs::remove_dir_all(&tmp_path);
         return false;
     }
@@ -2263,7 +2536,14 @@ fn stage_inc_session_from_cas(
                 break;
             }
         }
-        if !ok || !has_dg || !adopt_dep_graph_mark(&tmp_path.join("dep-graph.bin"), id) {
+        if !ok
+            || !has_dg
+            || !adopt_dep_graph_mark(
+                &tmp_path.join("dep-graph.bin"),
+                id,
+                MarkAdoption::SameOptionsDifferentRoot,
+            )
+        {
             let _ = fs::remove_dir_all(&tmp_path);
             continue;
         }
@@ -2275,16 +2555,22 @@ fn stage_inc_session_from_cas(
 }
 
 /// Seed `overlay/inc/<inc_dir_name>` with `.bin` incremental query tables
-/// (never `.rmeta` or `.o`) matching `plan`'s exact probed `<crate>-<base36>`
-/// directory and `RSIC` compiler header:
+/// (never `work-products.bin`, `.rmeta`, or `.o`) matching `plan`'s exact
+/// probed `<crate>-<base36>` directory, `RSIC` compiler header, and metadata-only
+/// compiler options:
 /// 1. Same worktree's `effective_target/<profile>/incremental/<inc_dir_name>`
-///    whenever newer than `overlay/inc/` (covers cold first-diag AND post-merge
-///    refresh after `jato check`).
-/// 2. When `overlay/inc/<inc_dir_name>` has no session yet (e.g. a restored
-///    sibling worktree): `plan.captured_target_dir`, Jato's BLAKE3-verified CAS
-///    `saved state` (`plan.state_recipe`), or a sibling worktree's diag overlay
-///    — adopting ONLY the verified 8-byte `options_mark` after confirming the
-///    exact `RSIC` compiler-version header.
+///    whenever newer than `overlay/inc/`, ONLY if `dep-graph.bin`'s 8-byte mark
+///    already matches `id.mark` (or `plan.captured_inc_mark` for a local
+///    metadata-only plan), rejecting `--emit=link` and option-mismatched dirs.
+/// 2. When `overlay/inc/<inc_dir_name>` has no valid session yet:
+///    - (2a) `plan.captured_target_dir` when `plan.is_metadata_only` and
+///      `dep-graph.bin`'s mark matches `plan.captured_inc_mark`,
+///    - (2b) Jato's BLAKE3-verified CAS `saved state` (`plan.state_recipe`) when
+///      `plan.is_metadata_only`,
+///    - (2c) a `.jato-inc-v2` sibling diag overlay whose `.jato-opts` matches
+///      `diag_inc_opts_hash(plan)`.
+///
+/// Returns `Some((dir_name, seeded))` when `diag_inc_identity` succeeds.
 #[allow(clippy::too_many_arguments)]
 fn seed_overlay_inc_for_crate(
     store: &Store,
@@ -2297,8 +2583,8 @@ fn seed_overlay_inc_for_crate(
     plan: &CheckPlan,
     has_out_dir_materialized: bool,
     clones: bool,
-) -> bool {
-    let Some(id) = diag_inc_identity(
+) -> Option<(String, bool)> {
+    let id = diag_inc_identity(
         store,
         plan,
         reloc_roots,
@@ -2307,54 +2593,89 @@ fn seed_overlay_inc_for_crate(
         effective_target,
         overlay_target,
         has_out_dir_materialized,
-    ) else {
-        return false;
+    )?;
+
+    let opts_hash = diag_inc_opts_hash(plan);
+    let dst_crate_dir = overlay_inc.join(&id.dir_name);
+    let existing_mtime = newest_completed_session(&dst_crate_dir).and_then(|(mt, _, _)| {
+        if fs::read(dst_crate_dir.join(DIAG_INC_OPTS_FILE))
+            .ok()
+            .as_deref()
+            == Some(opts_hash.as_slice())
+        {
+            Some(mt)
+        } else {
+            let _ = fs::remove_dir_all(&dst_crate_dir);
+            None
+        }
+    });
+    let profile = profile_dir_of(&plan.profile_deps_rel);
+    let write_opts = |dir: &Path| {
+        let _ = write_atomic_bytes(&dir.join(DIAG_INC_OPTS_FILE), &opts_hash);
     };
 
-    let dst_crate_dir = overlay_inc.join(&id.dir_name);
-    let existing_mtime = newest_completed_session(&dst_crate_dir).map(|(mt, _, _)| mt);
-    let profile = profile_dir_of(&plan.profile_deps_rel);
-
     // Priority 1: local checkout's Cargo incremental session for this exact
-    // `<crate>-<base36>` dir whenever newer than `overlay/inc/`.
+    // `<crate>-<base36>` dir whenever newer than `overlay/inc/` AND its 8-byte
+    // mark proves it came from metadata-only compilation with the same options.
     let local_src_dir = effective_target
         .join(&profile)
         .join("incremental")
         .join(&id.dir_name);
+    let local_mode = MarkAdoption::ExactOrCaptured(
+        (plan.is_metadata_only && plan.captured_target_dir == effective_target)
+            .then_some(plan.captured_inc_mark)
+            .flatten(),
+    );
     if let Some((src_mt, sname, src_sess)) = newest_completed_session(&local_src_dir)
         && existing_mtime.is_none_or(|em| src_mt > em)
-        && stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, clones)
+        && stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, local_mode, clones)
     {
-        return true;
+        write_opts(&dst_crate_dir);
+        return Some((id.dir_name, true));
     }
 
     if existing_mtime.is_some() {
-        return false;
+        return Some((id.dir_name, false));
     }
 
-    // Priority 2a: sibling worktree's `captured_target_dir` if still on disk.
-    if plan.captured_target_dir != effective_target {
+    // Priority 2a: sibling worktree's `captured_target_dir` if still on disk,
+    // strictly gated on metadata-only plan + matching `captured_inc_mark`.
+    if plan.is_metadata_only
+        && plan.captured_inc_mark.is_some()
+        && plan.captured_target_dir != effective_target
+    {
         let cap_src_dir = plan
             .captured_target_dir
             .join(&profile)
             .join("incremental")
             .join(&id.dir_name);
         if let Some((_, sname, src_sess)) = newest_completed_session(&cap_src_dir)
-            && stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, clones)
+            && stage_inc_session_from_dir(
+                &src_sess,
+                &sname,
+                &dst_crate_dir,
+                &id,
+                MarkAdoption::ExactOrCaptured(plan.captured_inc_mark),
+                clones,
+            )
         {
-            return true;
+            write_opts(&dst_crate_dir);
+            return Some((id.dir_name, true));
         }
     }
 
-    // Priority 2b: Jato's BLAKE3-verified CAS `saved state` (`plan.state_recipe`).
-    if let Some(ref srecipe) = plan.state_recipe
+    // Priority 2b: Jato's BLAKE3-verified CAS `saved state` (`plan.state_recipe`),
+    // strictly gated on `plan.is_metadata_only`.
+    if plan.is_metadata_only
+        && let Some(ref srecipe) = plan.state_recipe
         && stage_inc_session_from_cas(store, srecipe, &dst_crate_dir, &id, clones)
     {
-        return true;
+        write_opts(&dst_crate_dir);
+        return Some((id.dir_name, true));
     }
 
-    // Priority 2c: newest completed session in any sibling diag overlay for
-    // this exact `<crate>-<base36>` directory.
+    // Priority 2c: newest completed session in a `.jato-inc-v2` sibling diag
+    // overlay whose `.jato-opts` matches `opts_hash` byte-for-byte.
     let diag_root = store.dir.join("diag");
     let mut best_sibling: Option<(SystemTime, OsString, PathBuf)> = None;
     if let Ok(entries) = fs::read_dir(&diag_root) {
@@ -2364,10 +2685,15 @@ fn seed_overlay_inc_for_crate(
                 continue;
             }
             let sib_inc = entry.path().join("inc");
-            if sib_inc == overlay_inc {
+            if sib_inc == overlay_inc || !sib_inc.join(DIAG_INC_VERSION_MARKER).is_file() {
                 continue;
             }
             let cand_dir = sib_inc.join(&id.dir_name);
+            if fs::read(cand_dir.join(DIAG_INC_OPTS_FILE)).ok().as_deref()
+                != Some(opts_hash.as_slice())
+            {
+                continue;
+            }
             if let Some((mt, sname, sess)) = newest_completed_session(&cand_dir)
                 && best_sibling.as_ref().is_none_or(|(bt, _, _)| mt > *bt)
             {
@@ -2376,12 +2702,20 @@ fn seed_overlay_inc_for_crate(
         }
     }
     if let Some((_, sname, src_sess)) = best_sibling
-        && stage_inc_session_from_dir(&src_sess, &sname, &dst_crate_dir, &id, clones)
+        && stage_inc_session_from_dir(
+            &src_sess,
+            &sname,
+            &dst_crate_dir,
+            &id,
+            MarkAdoption::SameOptionsDifferentRoot,
+            clones,
+        )
     {
-        return true;
+        write_opts(&dst_crate_dir);
+        return Some((id.dir_name, true));
     }
 
-    false
+    Some((id.dir_name, false))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2684,6 +3018,7 @@ struct DiagRunResult {
     failed: bool,
     other_failed: bool,
     packages: Vec<String>,
+    unchecked_packages: Vec<String>,
     unverified_files: Vec<String>,
     source_tag: &'static str,
     mode_tag: &'static str,
@@ -2730,38 +3065,51 @@ fn load_workspace_plans(
             }
         }
     }
-    let mut best: HashMap<([u8; 16], String), LoadedPlan> = HashMap::new();
+    let mut best: HashMap<([u8; 16], String), (bool, LoadedPlan)> = HashMap::new();
     for (relocated, plan) in candidates {
         let guards_valid =
             plan_guards_valid(&plan, workspace_root, effective_target, stamps, relocated);
+        let live_rmeta_matches = plan.produced_rmeta_digest.is_some_and(|expected| {
+            let live = effective_target
+                .join(&plan.profile_deps_rel)
+                .join(&plan.produced_rmeta_name);
+            digest_file_fast(&live, stamps) == Some(expected)
+        });
         let dedup_key = (plan.target_id_hash(), plan.produced_stem.clone());
         let rank = (
             guards_valid,
             !relocated,
+            live_rmeta_matches,
             plan.produced_rmeta_digest.is_some(),
+            plan.is_metadata_only,
             plan.recorded_at_secs,
         );
         match best.get(&dedup_key) {
-            Some(prev)
+            Some((prev_live, prev))
                 if (
                     prev.guards_valid,
                     !prev.relocated,
+                    *prev_live,
                     prev.plan.produced_rmeta_digest.is_some(),
+                    prev.plan.is_metadata_only,
                     prev.plan.recorded_at_secs,
                 ) >= rank => {}
             _ => {
                 best.insert(
                     dedup_key,
-                    LoadedPlan {
-                        plan,
-                        relocated,
-                        guards_valid,
-                    },
+                    (
+                        live_rmeta_matches,
+                        LoadedPlan {
+                            plan,
+                            relocated,
+                            guards_valid,
+                        },
+                    ),
                 );
             }
         }
     }
-    best.into_values().collect()
+    best.into_values().map(|(_, lp)| lp).collect()
 }
 
 fn plan_watched_env_valid(plan: &CheckPlan, effective_target: &Path) -> bool {
@@ -2909,6 +3257,9 @@ fn refresh_fresh_plans(
             g.digest = digest_file_fast(&workspace_root.join(&g.rel_path), stamps);
         }
         updated.recorded_at_secs = now_secs();
+        if updated.captured_target_dir != effective_target {
+            updated.captured_inc_mark = None;
+        }
         updated.captured_target_dir = effective_target.to_path_buf();
         store_check_plan(store, workspace_root, &updated);
     }
@@ -2950,6 +3301,13 @@ fn resolve_target_dir(workspace_root: &Path) -> PathBuf {
     fs::canonicalize(&default).unwrap_or(default)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RustcFallback {
+    None,
+    Extern,
+    Incremental,
+}
+
 fn parse_rustc_json_diagnostics(
     stderr_bytes: &[u8],
     workspace_root: &Path,
@@ -2957,11 +3315,11 @@ fn parse_rustc_json_diagnostics(
     filter_set: &HashSet<PathBuf>,
     max_sev: u8,
     source_label: &str,
-) -> (Vec<DiagItem>, bool, bool, bool) {
+) -> (Vec<DiagItem>, bool, bool, RustcFallback) {
     let mut diags = Vec::new();
     let mut saw_filtered_error = false;
     let mut saw_other_error = false;
-    let mut needs_cargo_fallback = false;
+    let mut fallback = RustcFallback::None;
 
     for line in stderr_bytes.split(|&b| b == b'\n') {
         if line.is_empty() {
@@ -2988,12 +3346,18 @@ fn parse_rustc_json_diagnostics(
             .pointer("/code/code")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if sev_num == 1
-            && (matches!(code.as_deref(), Some("E0463" | "E0514" | "E0460" | "E0464"))
-                || text.contains("couldn't read") && text.contains("/out/")
-                || text.contains("can't find crate"))
-        {
-            needs_cargo_fallback = true;
+        if sev_num == 1 {
+            if text.contains("missing optimized MIR")
+                || text.contains("incremental compilation error")
+            {
+                fallback = RustcFallback::Incremental;
+            } else if fallback == RustcFallback::None
+                && (matches!(code.as_deref(), Some("E0463" | "E0514" | "E0460" | "E0464"))
+                    || text.contains("couldn't read") && text.contains("/out/")
+                    || text.contains("can't find crate"))
+            {
+                fallback = RustcFallback::Extern;
+            }
         }
         let spans = msg
             .get("spans")
@@ -3083,12 +3447,7 @@ fn parse_rustc_json_diagnostics(
             message: full_msg,
         });
     }
-    (
-        diags,
-        saw_filtered_error,
-        saw_other_error,
-        needs_cargo_fallback,
-    )
+    (diags, saw_filtered_error, saw_other_error, fallback)
 }
 
 fn parse_depfile_sources(depfile: &Path, workspace_root: &Path, covered: &mut HashSet<PathBuf>) {
@@ -3252,6 +3611,7 @@ fn try_direct_diag(
         has_rmeta_digest: bool,
         all_externs_backed: bool,
         self_present: bool,
+        is_metadata_only: bool,
         target_present: u32,
         overlay_cached: bool,
         recorded_at_secs: u64,
@@ -3293,6 +3653,7 @@ fn try_direct_diag(
             has_rmeta_digest: plan.produced_rmeta_digest.is_some(),
             all_externs_backed,
             self_present,
+            is_metadata_only: plan.is_metadata_only,
             target_present,
             overlay_cached,
             recorded_at_secs: plan.recorded_at_secs,
@@ -3622,17 +3983,25 @@ fn try_direct_diag(
     let overlay_target = overlay.dir.join("target");
     let overlay_cache = overlay.dir.join("cache");
     let shared_rmeta_root = store.dir.join("diag/shared");
-    // Remove stale `.rmeta`/`.d` files from `overlay/deps` AND stale CAS-
-    // materialized files from `overlay/target` (preserving `inc/` and `cache/`!)
-    // so older overlay artifacts can never shadow `target/` on `-L dependency=`.
-    if let Ok(entries) = fs::read_dir(&overlay_deps) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                let _ = fs::remove_file(p);
-            }
+    // Self-clean any pre-0.22.9 `overlay/inc/` directories that may still carry
+    // `--emit=link` dep-graph edges (which cause `missing optimized MIR`), then
+    // stamp `.jato-inc-v2` so clean sessions persist across subsequent calls.
+    let inc_v2_marker = overlay_inc.join(DIAG_INC_VERSION_MARKER);
+    if !inc_v2_marker.is_file() {
+        if overlay_inc.exists() {
+            let _ = fs::remove_dir_all(&overlay_inc);
         }
+        fs::create_dir_all(&overlay_inc)?;
+        let _ = fs::write(&inc_v2_marker, b"v2\n");
     }
+    // Remove stale `.rmeta`/`.d` files (and per-stem subdirs) from
+    // `overlay/deps` AND stale CAS-materialized files from `overlay/target`
+    // (preserving `inc/` and `cache/`!) so older overlay artifacts can never
+    // shadow `target/` on `-L dependency=`.
+    if overlay_deps.exists() {
+        let _ = fs::remove_dir_all(&overlay_deps);
+    }
+    fs::create_dir_all(&overlay_deps)?;
     if overlay_target.exists() {
         let _ = fs::remove_dir_all(&overlay_target);
     }
@@ -3710,9 +4079,12 @@ fn try_direct_diag(
     }
 
     // 5. Partition `to_run` into topological waves (honoring both `--extern`
-    //    edges and transitive workspace `target_deps` edges).
+    //    edges and transitive workspace `target_deps` edges) and record
+    //    per-plan upstream sets so each crate only receives `-L dependency=`
+    //    for its own transitive upstream stems (never unrelated feature stems).
     let mut in_degree: HashMap<usize, usize> = HashMap::new();
     let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut direct_up: HashMap<usize, Vec<usize>> = HashMap::new();
     for &idx in &to_run {
         let mut deg = 0usize;
         let mut seen_up = HashSet::new();
@@ -3724,6 +4096,7 @@ fn try_direct_diag(
             {
                 deg += 1;
                 dependents.entry(up_idx).or_default().push(idx);
+                direct_up.entry(idx).or_default().push(up_idx);
             }
         }
         for dep in &plans[idx].target_deps {
@@ -3735,9 +4108,38 @@ fn try_direct_diag(
             {
                 deg += 1;
                 dependents.entry(up_idx).or_default().push(idx);
+                direct_up.entry(idx).or_default().push(up_idx);
             }
         }
         in_degree.insert(idx, deg);
+    }
+    let mut plan_up_stems: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    let mut plan_mat_dirs: HashMap<usize, BTreeSet<PathBuf>> = HashMap::new();
+    for &idx in &to_run {
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut stack = vec![idx];
+        let mut stems: BTreeSet<String> = BTreeSet::new();
+        let mut mdirs: BTreeSet<PathBuf> = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if cur != idx {
+                stems.insert(plans[cur].produced_stem.clone());
+            }
+            for dep in &plans[cur].target_deps {
+                if materialized_rel.contains(&dep.rel_path)
+                    && let Some(parent) = dep.rel_path.parent()
+                {
+                    mdirs.insert(parent.to_path_buf());
+                }
+            }
+            if let Some(ups) = direct_up.get(&cur) {
+                stack.extend(ups.iter().copied());
+            }
+        }
+        plan_up_stems.insert(idx, stems);
+        plan_mat_dirs.insert(idx, mdirs);
     }
     let mut waves: Vec<Vec<usize>> = Vec::new();
     let mut remaining = in_degree.len();
@@ -3774,6 +4176,7 @@ fn try_direct_diag(
     let mut any_failed = false;
     let mut any_other_failed = false;
     let mut covered_files: HashSet<PathBuf> = HashSet::new();
+    let mut executed: BTreeSet<usize> = BTreeSet::new();
     let mut produced_rmeta: HashMap<String, PathBuf> = HashMap::new();
     let mut produced_rmeta_digests: HashMap<String, Digest> = HashMap::new();
     let mut total_rmeta_hits: u64 = 0;
@@ -3828,7 +4231,9 @@ fn try_direct_diag(
             if let Some(fp) = fp {
                 wave_fps.insert(idx, fp);
                 if !selected.contains(&idx) {
-                    let rmeta_dest = overlay_deps.join(&plan.produced_rmeta_name);
+                    let stem_out_dir = overlay_deps.join(&plan.produced_stem);
+                    let _ = fs::create_dir_all(&stem_out_dir);
+                    let rmeta_dest = stem_out_dir.join(&plan.produced_rmeta_name);
                     let local_meta = overlay_cache.join(format!("{}.meta", plan.produced_stem));
                     let local_rmeta = overlay_cache.join(format!("{}.rmeta", plan.produced_stem));
                     let reused = try_reuse_cached_rmeta(
@@ -3857,6 +4262,7 @@ fn try_direct_diag(
                         )
                     });
                     if let Some(rmeta_digest) = reused {
+                        executed.insert(idx);
                         produced_rmeta.insert(plan.produced_stem.clone(), rmeta_dest);
                         produced_rmeta_digests.insert(plan.produced_stem.clone(), rmeta_digest);
                         rmeta_hits += 1;
@@ -3873,12 +4279,13 @@ fn try_direct_diag(
             continue;
         }
         // Seed `overlay/inc/<inc_dir_name>` for crates in `to_compile` via
-        // `.bin`-only copy-on-write reflinks (local Cargo `target/<profile>/
-        // incremental/`, sibling `captured_target_dir`, Jato CAS `saved state`,
-        // or sibling diag overlay) with strict `RSIC` header verification and
-        // 2-probe `options_mark` adoption so the first `jato diag` after a
-        // merge or restore runs warm incrementally.
+        // `.bin`-only copy-on-write reflinks from authenticated metadata-only
+        // sources (exact/captured `options_mark`, metadata-only CAS `saved
+        // state`, or `.jato-inc-v2` sibling overlays with matching `.jato-opts`)
+        // so the first `jato diag` after a merge or restore runs warm while
+        // never importing `--emit=link` dep-graphs.
         let mut seeded_stems: HashSet<&str> = HashSet::new();
+        let mut inc_dir_by_stem: HashMap<String, String> = HashMap::new();
         for &idx in &to_compile {
             let plan = &plans[idx];
             if seeded_stems.insert(plan.produced_stem.as_str()) {
@@ -3886,7 +4293,7 @@ fn try_direct_diag(
                     .out_dir_rel
                     .as_deref()
                     .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
-                if seed_overlay_inc_for_crate(
+                if let Some((dir_name, seeded)) = seed_overlay_inc_for_crate(
                     store,
                     &overlay_inc,
                     &effective_target,
@@ -3898,7 +4305,10 @@ fn try_direct_diag(
                     has_out_dir_mat,
                     store_clones,
                 ) {
-                    total_inc_seeded += 1;
+                    inc_dir_by_stem.insert(plan.produced_stem.clone(), dir_name);
+                    if seeded {
+                        total_inc_seeded += 1;
+                    }
                 }
             }
         }
@@ -3909,7 +4319,7 @@ fn try_direct_diag(
             diags: Vec<DiagItem>,
             saw_filtered_error: bool,
             saw_other_error: bool,
-            needs_fallback: bool,
+            fallback: RustcFallback,
             depfile: PathBuf,
             rmeta_path: PathBuf,
         }
@@ -3957,12 +4367,23 @@ fn try_direct_diag(
                 a_idx = 1;
             }
 
-            // Prepend `-L dependency=<overlay>/deps` (and materialized overlay
-            // deps dirs) BEFORE Cargo's `-L` flags so freshly emitted `.rmeta`s
-            // shadow older artifacts in `target/`.
-            cmd.arg("-L")
-                .arg(format!("dependency={}", overlay_deps.display()));
-            for dir_rel in &materialized_dirs {
+            // Prepend per-stem `-L dependency=<overlay>/deps/<stem>` ONLY for
+            // this plan's transitive rebuilt upstream stems (and materialized
+            // overlay target dirs for this plan) BEFORE Cargo's `-L` flags so
+            // freshly emitted `.rmeta`s shadow `target/` without exposing
+            // unrelated feature-unification stems to `rustc`.
+            if let Some(up_stems) = plan_up_stems.get(&idx) {
+                for stem in up_stems {
+                    if produced_rmeta.contains_key(stem) {
+                        let d = overlay_deps.join(stem);
+                        if d.is_dir() {
+                            cmd.arg("-L").arg(format!("dependency={}", d.display()));
+                        }
+                    }
+                }
+            }
+            let mat_dirs_for_plan = plan_mat_dirs.get(&idx).unwrap_or(&materialized_dirs);
+            for dir_rel in mat_dirs_for_plan {
                 let d = overlay_target.join(dir_rel);
                 if d.is_dir() {
                     cmd.arg("-L").arg(format!("dependency={}", d.display()));
@@ -4031,9 +4452,11 @@ fn try_direct_diag(
                 a_idx += 1;
             }
 
+            let stem_out_dir = overlay_deps.join(&plan.produced_stem);
+            fs::create_dir_all(&stem_out_dir)?;
             cmd.arg("--emit=dep-info,metadata")
                 .arg("--out-dir")
-                .arg(&overlay_deps)
+                .arg(&stem_out_dir)
                 .arg("-C")
                 .arg(format!("incremental={}", overlay_inc.display()))
                 .arg("--error-format=json");
@@ -4049,7 +4472,7 @@ fn try_direct_diag(
             };
             let (status, _stdout, stderr) =
                 capture_command_with_deadline(cmd, &run_cwd, deadline, timeout_secs)?;
-            let (diags, saw_filtered_error, saw_other_error, needs_fallback) =
+            let (diags, saw_filtered_error, saw_other_error, mut fallback) =
                 parse_rustc_json_diagnostics(
                     &stderr,
                     workspace_root,
@@ -4058,16 +4481,24 @@ fn try_direct_diag(
                     max_sev,
                     source_label,
                 );
+            if !status.success() && fallback == RustcFallback::None {
+                let raw = String::from_utf8_lossy(&stderr);
+                if raw.contains("missing optimized MIR")
+                    || raw.contains("incremental compilation error")
+                {
+                    fallback = RustcFallback::Incremental;
+                }
+            }
             let dep_stem = format!("{}{}", plan.crate_name, plan.extra_filename);
-            let depfile = overlay_deps.join(format!("{dep_stem}.d"));
-            let rmeta_path = overlay_deps.join(&plan.produced_rmeta_name);
+            let depfile = stem_out_dir.join(format!("{dep_stem}.d"));
+            let rmeta_path = stem_out_dir.join(&plan.produced_rmeta_name);
             Ok(WaveItemResult {
                 idx,
                 success: status.success(),
                 diags,
                 saw_filtered_error,
                 saw_other_error,
-                needs_fallback,
+                fallback,
                 depfile,
                 rmeta_path,
             })
@@ -4101,10 +4532,22 @@ fn try_direct_diag(
 
         for res in wave_results {
             let item = res?;
-            if item.needs_fallback {
-                return Ok(DirectOutcome::Fallback(
-                    "direct rustc reported missing extern/metadata",
-                ));
+            executed.insert(item.idx);
+            match item.fallback {
+                RustcFallback::Incremental => {
+                    if let Some(dir_name) = inc_dir_by_stem.get(&plans[item.idx].produced_stem) {
+                        let _ = fs::remove_dir_all(overlay_inc.join(dir_name));
+                    }
+                    return Ok(DirectOutcome::Fallback(
+                        "direct rustc reported incremental/MIR cache mismatch",
+                    ));
+                }
+                RustcFallback::Extern => {
+                    return Ok(DirectOutcome::Fallback(
+                        "direct rustc reported missing extern/metadata",
+                    ));
+                }
+                RustcFallback::None => {}
             }
             if !item.success && !item.saw_filtered_error && !item.saw_other_error {
                 // Unexpected failure with no parsed compiler error (e.g. missing
@@ -4114,8 +4557,17 @@ fn try_direct_diag(
                 ));
             }
             if item.success {
+                let plan = &plans[item.idx];
+                if let Some(dir_name) = inc_dir_by_stem.get(&plan.produced_stem) {
+                    let crate_inc = overlay_inc.join(dir_name);
+                    if crate_inc.is_dir() {
+                        let _ = write_atomic_bytes(
+                            &crate_inc.join(DIAG_INC_OPTS_FILE),
+                            &diag_inc_opts_hash(plan),
+                        );
+                    }
+                }
                 if item.rmeta_path.is_file() {
-                    let plan = &plans[item.idx];
                     produced_rmeta.insert(plan.produced_stem.clone(), item.rmeta_path.clone());
                     let rmeta_digest = if let Some(&fp) = wave_fps.get(&item.idx) {
                         save_cached_rmeta(
@@ -4178,8 +4630,22 @@ fn try_direct_diag(
     }
 
     let mut checked_pkgs: BTreeSet<String> = BTreeSet::new();
+    let mut unchecked_pkgs: BTreeSet<String> = BTreeSet::new();
     for &idx in &to_run {
-        checked_pkgs.insert(plans[idx].package_name.clone());
+        if executed.contains(&idx) {
+            checked_pkgs.insert(plans[idx].package_name.clone());
+        } else {
+            unchecked_pkgs.insert(plans[idx].package_name.clone());
+        }
+    }
+    let mut unverified_files: Vec<String> = Vec::new();
+    if any_failed && !filter_set.is_empty() && !unchecked_pkgs.is_empty() {
+        for f in target_files {
+            let canon = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+            if !covered_files.contains(&canon) && !errors_here.contains(&canon) {
+                unverified_files.push(display_path(&canon, canon_cwd));
+            }
+        }
     }
     if total_rmeta_hits > 0 {
         store.count("diag_rmeta_hit", total_rmeta_hits);
@@ -4193,7 +4659,8 @@ fn try_direct_diag(
         failed: any_failed,
         other_failed: any_other_failed,
         packages: checked_pkgs.into_iter().collect(),
-        unverified_files: Vec::new(),
+        unchecked_packages: unchecked_pkgs.into_iter().collect(),
+        unverified_files,
         source_tag: if want_clippy {
             "clippy-direct"
         } else {
@@ -4582,6 +5049,7 @@ fn fallback_counter(reason: &str) -> &'static str {
         "structural guard file changed" => "diag_fb_guard",
         "missing dependency object in CAS" => "diag_fb_missing_cas",
         "direct rustc reported missing extern/metadata" => "diag_fb_rustc_extern",
+        "direct rustc reported incremental/MIR cache mismatch" => "diag_fb_rustc_inc",
         "requested file not covered by CheckPlan depfile" => "diag_fb_uncovered",
         _ => "diag_fb_rustc_failed",
     }
@@ -4732,6 +5200,7 @@ fn run_cargo_diag(
         failed,
         other_failed,
         packages: checked_packages,
+        unchecked_packages: Vec::new(),
         unverified_files,
         source_tag: if want_clippy {
             "cargo-clippy"
@@ -4999,6 +5468,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         if !used_editor_buffers.is_empty() {
             payload["editor_buffers"] = json!(used_editor_buffers);
         }
+        if !run.unchecked_packages.is_empty() {
+            payload["unchecked_packages"] = json!(run.unchecked_packages);
+        }
         if let Some(reason) = run.fallback_reason {
             payload["fallback_reason"] = json!(reason);
         }
@@ -5040,6 +5512,12 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     "Diagnostics incomplete for {file}: rustc did not compile this file in any target."
                 );
             }
+        }
+        if !run.unchecked_packages.is_empty() {
+            println!(
+                "note: stopped after an upstream crate failed; not checked: {}",
+                run.unchecked_packages.join(", ")
+            );
         }
         if run.failed && errors == 0 {
             println!("Workspace compiler check failed ({elapsed_ms} ms).");
@@ -5106,6 +5584,8 @@ mod tests {
             watched_env: Vec::new(),
             captured_target_dir: ws.join("target"),
             state_recipe: None,
+            is_metadata_only: true,
+            captured_inc_mark: Some(*b"12345678"),
         };
         let encoded = plan.encode().unwrap();
         let tid = plan.target_id_hash();
@@ -5146,11 +5626,49 @@ mod tests {
         let (diags, saw_f, _, fallback) =
             parse_rustc_json_diagnostics(raw.as_bytes(), ws, ws, &HashSet::new(), 2, "rustc");
         assert!(saw_f);
-        assert!(fallback, "E0463 must trigger automatic Cargo fallback");
+        assert_eq!(
+            fallback,
+            RustcFallback::Extern,
+            "E0463 must trigger automatic Cargo extern fallback"
+        );
         assert_eq!(diags[0].code.as_deref(), Some("E0308"));
         assert_eq!(diags[0].file, "src/lib.rs");
         assert_eq!(diags[0].line, 4);
         assert_eq!(diags[0].col, 10);
+
+        // Missing optimized MIR and incremental ICEs MUST map to `RustcFallback::Incremental`
+        // (`diag_fb_rustc_inc`), distinct from `diag_fb_rustc_extern`.
+        let mir_line = json!({
+            "message": "missing optimized MIR for `PdfOptions::pages::<RangeInclusive<u32>>` in the crate `pdf_inspector`",
+            "code": null,
+            "level": "error",
+            "spans": []
+        });
+        let (_, _, _, mir_fb) = parse_rustc_json_diagnostics(
+            format!("{mir_line}\n").as_bytes(),
+            ws,
+            ws,
+            &HashSet::new(),
+            2,
+            "rustc",
+        );
+        assert_eq!(mir_fb, RustcFallback::Incremental);
+
+        let ice_line = json!({
+            "message": "encountered incremental compilation error with shallow_lint_levels_on(foo[16ec])",
+            "code": null,
+            "level": "error: internal compiler error",
+            "spans": []
+        });
+        let (_, _, _, ice_fb) = parse_rustc_json_diagnostics(
+            format!("{ice_line}\n").as_bytes(),
+            ws,
+            ws,
+            &HashSet::new(),
+            2,
+            "rustc",
+        );
+        assert_eq!(ice_fb, RustcFallback::Incremental);
     }
 
     #[test]
@@ -5219,6 +5737,8 @@ mod tests {
             watched_env: vec![(b"APP_RULES".to_vec(), Some(b"deadbeef".to_vec()))],
             captured_target_dir: target.clone(),
             state_recipe: None,
+            is_metadata_only: true,
+            captured_inc_mark: None,
         };
         let store = Store::at(ws.join("cache")).unwrap();
         assert!(plan_guards_valid(
@@ -5278,7 +5798,11 @@ mod tests {
         bad_bytes.extend_from_slice(&old_mark);
         bad_bytes.extend_from_slice(b"payload");
         fs::write(&bad_dg, &bad_bytes).unwrap();
-        assert!(!adopt_dep_graph_mark(&bad_dg, &id));
+        assert!(!adopt_dep_graph_mark(
+            &bad_dg,
+            &id,
+            MarkAdoption::SameOptionsDifferentRoot
+        ));
         assert_eq!(fs::read(&bad_dg).unwrap(), bad_bytes);
 
         // 2. Hardlinked file (`nlink > 1`) MUST be rejected untouched.
@@ -5289,19 +5813,48 @@ mod tests {
         fs::write(&good_dg, &good_bytes).unwrap();
         let link = tmp.path().join("hardlink.bin");
         fs::hard_link(&good_dg, &link).unwrap();
-        assert!(!adopt_dep_graph_mark(&good_dg, &id));
+        assert!(!adopt_dep_graph_mark(
+            &good_dg,
+            &id,
+            MarkAdoption::SameOptionsDifferentRoot
+        ));
         assert_eq!(fs::read(&link).unwrap(), good_bytes);
 
-        // 3. Unlinked private copy (`nlink == 1`) with matching RSIC header
-        //    adopts ONLY the 8-byte option mark and preserves payload verbatim.
+        // 3. `MarkAdoption::ExactOrCaptured` MUST reject a different mark
+        //    (such as `--emit=link` or a lint-flag mismatch) while accepting
+        //    either an exact match (`id.mark`) or the exact captured mark.
         fs::remove_file(&link).unwrap();
-        assert!(adopt_dep_graph_mark(&good_dg, &id));
+        assert!(!adopt_dep_graph_mark(
+            &good_dg,
+            &id,
+            MarkAdoption::ExactOrCaptured(None)
+        ));
+        assert!(!adopt_dep_graph_mark(
+            &good_dg,
+            &id,
+            MarkAdoption::ExactOrCaptured(Some(*b"WRONGMK!"))
+        ));
+        assert_eq!(fs::read(&good_dg).unwrap(), good_bytes);
+
+        // 4. Matching `ExactOrCaptured(Some(old_mark))` adopts ONLY the 8-byte
+        //    option mark and preserves payload verbatim.
+        assert!(adopt_dep_graph_mark(
+            &good_dg,
+            &id,
+            MarkAdoption::ExactOrCaptured(Some(old_mark))
+        ));
         let mut expected = header;
         expected.extend_from_slice(&new_mark);
         expected.extend_from_slice(b"payload");
         assert_eq!(fs::read(&good_dg).unwrap(), expected);
+        // Once equal to `id.mark`, even `ExactOrCaptured(None)` succeeds without rewrite.
+        assert!(adopt_dep_graph_mark(
+            &good_dg,
+            &id,
+            MarkAdoption::ExactOrCaptured(None)
+        ));
 
-        // 4. `stage_inc_session_from_dir` MUST stage ONLY `dep-graph.bin` and
+        // 5. `stage_inc_session_from_dir` MUST stage ONLY `dep-graph.bin` and
         //    `query-cache.bin` (omitting `work-products.bin`, `metadata.rmeta`,
         //    and `*.o` so rustc never discards the cache on missing work products)
         //    and create the sibling `.lock` file.
@@ -5313,11 +5866,20 @@ mod tests {
         fs::write(src_sess.join("metadata.rmeta"), b"stale-rmeta").unwrap();
         fs::write(src_sess.join("cgu.rcgu.o"), b"stale-obj").unwrap();
         let dst_crate = tmp.path().join("dst/demo-1234567890abc");
+        assert!(!stage_inc_session_from_dir(
+            &src_sess,
+            OsStr::new("s-123456-abc-xyz"),
+            &dst_crate,
+            &id,
+            MarkAdoption::ExactOrCaptured(None),
+            false
+        ));
         assert!(stage_inc_session_from_dir(
             &src_sess,
             OsStr::new("s-123456-abc-xyz"),
             &dst_crate,
             &id,
+            MarkAdoption::ExactOrCaptured(Some(old_mark)),
             false
         ));
         let dst_sess = dst_crate.join("s-123456-abc-xyz");
