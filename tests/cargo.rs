@@ -13157,3 +13157,439 @@ fn diag_unit_hit_preserves_transitive_target_deps_and_captured_inc_mark() {
         "cold wt3 must seed incremental state via preserved captured_inc_mark (Priority 2a): {stats_wt3}"
     );
 }
+
+#[test]
+fn diag_near_build_adopts_workspace_plans_and_live_rmeta_beats_stale_workspace_plan() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let wt1 = dir.path().join("wt1");
+    let wt2 = dir.path().join("wt2");
+    let wt3 = dir.path().join("wt3");
+
+    write(
+        wt1.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"base_lib\", \"mid_lib\", \"app_lib\"]\n",
+    );
+    write(
+        wt1.join("base_lib/Cargo.toml"),
+        "[package]\nname = \"base_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        wt1.join("base_lib/src/lib.rs"),
+        "pub fn val() -> i32 { 1 }\n",
+    );
+    write(
+        wt1.join("mid_lib/Cargo.toml"),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nbase_lib = { path = \"../base_lib\" }\n",
+    );
+    write(
+        wt1.join("mid_lib/src/lib.rs"),
+        "pub fn mid() -> i32 { base_lib::val() + 10 }\n",
+    );
+    write(
+        wt1.join("app_lib/Cargo.toml"),
+        "[package]\nname = \"app_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nmid_lib = { path = \"../mid_lib\" }\n",
+    );
+    write(
+        wt1.join("app_lib/src/lib.rs"),
+        "pub fn app() -> i32 { mid_lib::mid() + 100 }\n",
+    );
+
+    let mut lock_cmd = Command::new(env!("CARGO"));
+    lock_cmd.current_dir(&wt1).args(["generate-lockfile"]);
+    success(&mut lock_cmd);
+    git(&wt1, &["init", "-q"]);
+    git(
+        &wt1,
+        &[
+            "add",
+            "Cargo.toml",
+            "Cargo.lock",
+            "base_lib",
+            "mid_lib",
+            "app_lib",
+        ],
+    );
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    );
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt3", wt3.to_str().unwrap()],
+    );
+
+    let jato_cmd = |ws: &Path, whole: bool, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(ws)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
+            .env_remove("CI")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .args(args);
+        cmd
+    };
+
+    // 1. Warm BOTH persistent worktrees `wt1` and `wt2` on commit v1 so both
+    //    have v1 `SCOPE_WORKSPACE` plans recorded for `base_lib`, `mid_lib`, `app_lib`.
+    success(&mut jato_cmd(&wt1, true, &["check", "--workspace"]));
+    success(&mut jato_cmd(&wt2, true, &["check", "--workspace"]));
+
+    // 2. Simulate an upstream `.rs`-only merge on `main` (same `Cargo.lock`!):
+    //    `wt1` edits `base_lib` to v2 and records a new whole build + `SCOPE_REPO` plans.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(
+        wt1.join("base_lib/src/lib.rs"),
+        "pub fn val() -> i32 { 2 }\npub fn extra() -> i32 { 3 }\n",
+    );
+    fs::remove_dir_all(wt1.join("target")).unwrap();
+    success(&mut jato_cmd(&wt1, true, &["check", "--workspace"]));
+
+    // 3. Persistent lane `wt2` merges the same `.rs`-only `base_lib` v2 change,
+    //    keeps a local edit in `app_lib`, and gets a `build_near` restore into a
+    //    fresh target (restoring `base_lib` v2 and `mid_lib` v2 without invoking
+    //    `rustc` on them, only compiling `app_lib`).
+    fs::remove_dir_all(wt2.join("target")).unwrap();
+    write(
+        wt2.join("base_lib/src/lib.rs"),
+        "pub fn val() -> i32 { 2 }\npub fn extra() -> i32 { 3 }\n",
+    );
+    write(
+        wt2.join("app_lib/src/lib.rs"),
+        "pub fn app() -> i32 { mid_lib::mid() + 200 }\n",
+    );
+    success(&mut jato_cmd(&wt2, true, &["check", "--workspace"]));
+    let stats_after_near: serde_json::Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&wt2, false, &["stats", "--json"])).stdout)
+            .unwrap();
+    assert!(
+        stats_after_near["counters"]["build_near"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "wt2 must start from wt1's recorded whole build via build_near: {stats_after_near}"
+    );
+
+    // 4. Edit `app_lib` in `wt2` and run `jato diag`. Because `build_near`
+    //    adopted the restored `base_lib`/`mid_lib` plans AND `load_workspace_plans`
+    //    ranks `live_rmeta_matches` above `!relocated`, `jato diag` MUST NOT
+    //    rebuild untouched `base_lib` or `mid_lib`!
+    write(
+        wt2.join("app_lib/src/lib.rs"),
+        "pub fn app() -> i32 { mid_lib::mid() + 201 }\n",
+    );
+    let out2 = jato_cmd(&wt2, false, &["diag", "--json", "app_lib/src/lib.rs"])
+        .output()
+        .unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert!(
+        out2.status.success() && v2["mode"] == "rustc-direct",
+        "wt2 diag after build_near must succeed rustc-direct: {v2}"
+    );
+    assert_eq!(
+        v2["packages"],
+        serde_json::json!(["app_lib"]),
+        "wt2 diag must NOT rebuild untouched base_lib/mid_lib restored by build_near: {v2}"
+    );
+    assert_eq!(
+        v2["targets_checked"],
+        serde_json::json!(["app_lib (lib)"]),
+        "{v2}"
+    );
+
+    // 5. Cold worktree `wt3` (empty target/, never built!) receives the same
+    //    v2 `base_lib` + edited `app_lib`. Even though `SCOPE_REPO` holds BOTH
+    //    v1 and v2 variants under the same `Cargo.lock`, `sources_match` +
+    //    multi-variant clean CAS digest matching MUST materialize clean v2
+    //    `base_lib`/`mid_lib` from CAS without rebuilding them!
+    write(
+        wt3.join("base_lib/src/lib.rs"),
+        "pub fn val() -> i32 { 2 }\npub fn extra() -> i32 { 3 }\n",
+    );
+    write(
+        wt3.join("app_lib/src/lib.rs"),
+        "pub fn app() -> i32 { mid_lib::mid() + 300 }\n",
+    );
+    let out3 = jato_cmd(&wt3, false, &["diag", "--json", "app_lib/src/lib.rs"])
+        .output()
+        .unwrap();
+    let v3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert!(
+        out3.status.success() && v3["mode"] == "rustc-direct",
+        "cold wt3 diag must succeed rustc-direct: {v3}"
+    );
+    assert_eq!(
+        v3["packages"],
+        serde_json::json!(["app_lib"]),
+        "cold wt3 diag must materialize clean v2 upstream crates from CAS without rebuilding them: {v3}"
+    );
+}
+
+#[test]
+fn diag_package_scope_matches_cargo_check_and_reports_checked_unchecked_and_skipped_targets() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let ws = dir.path().join("ws");
+
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core_lib\", \"app_pkg\"]\n",
+    );
+    write(
+        ws.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        ws.join("core_lib/src/lib.rs"),
+        "pub fn base() -> i32 { 1 }\n",
+    );
+    write(
+        ws.join("app_pkg/Cargo.toml"),
+        "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    );
+    write(
+        ws.join("app_pkg/src/lib.rs"),
+        "pub fn lib_val() -> i32 { core_lib::base() + 1 }\n\
+         #[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(super::lib_val(), 2); } }\n",
+    );
+    write(
+        ws.join("app_pkg/src/bin/cli.rs"),
+        "fn main() { let _ = app_pkg::lib_val(); }\n",
+    );
+    write(
+        ws.join("app_pkg/tests/integ.rs"),
+        "#[test]\nfn integ_ok() { assert_eq!(app_pkg::lib_val(), 2); }\n",
+    );
+
+    let jato_cmd = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(&ws)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env_remove("CI")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .args(args);
+        cmd
+    };
+
+    // 1. Warm all targets (lib, bin:cli, lib tests, bin:cli tests, test:integ).
+    success(&mut jato_cmd(&["check", "--workspace", "--all-targets"]));
+
+    // 2. Plant a type error ONLY in `tests/integ.rs` while lib + bin stay clean.
+    write(
+        ws.join("app_pkg/tests/integ.rs"),
+        "#[test]\nfn integ_broken() { let _: i32 = \"broken_test\"; }\n",
+    );
+
+    // 3. `jato diag -p app_pkg` WITHOUT `--all-targets` MUST match `jato check -p app_pkg`
+    //    on BOTH direct and Cargo fallback paths: check lib + bin:cli only, pass,
+    //    and report both `targets_checked` and `targets_skipped` in JSON and text.
+    for (label, extra_args, expected_source) in [
+        (
+            "direct",
+            &["diag", "-p", "app_pkg", "--json"][..],
+            "rustc-direct",
+        ),
+        (
+            "cargo-fallback",
+            &["diag", "--check", "-p", "app_pkg", "--json"][..],
+            "cargo-check",
+        ),
+    ] {
+        let out = jato_cmd(extra_args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{label}: -p app_pkg without --all-targets must ignore tests/integ.rs error: {out:?}"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["source"], expected_source, "{label}: {v}");
+        assert!(
+            v.get("unchecked_packages").is_none(),
+            "{label}: passing -p must not populate unchecked_packages: {v}"
+        );
+        let checked: Vec<&str> = v["targets_checked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert!(
+            checked.contains(&"app_pkg (lib)") && checked.contains(&"app_pkg (bin:cli)"),
+            "{label}: targets_checked must include lib and bin:cli: {v}"
+        );
+        assert!(
+            !checked.contains(&"app_pkg (test:integ)"),
+            "{label}: targets_checked must NOT include test:integ without --all-targets: {v}"
+        );
+        let skipped: Vec<&str> = v["targets_skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert!(
+            skipped.contains(&"app_pkg (test:integ)") && skipped.contains(&"app_pkg (lib tests)"),
+            "{label}: targets_skipped must name excluded test targets: {v}"
+        );
+    }
+    for (label, text_args) in [
+        ("direct-text", &["diag", "-p", "app_pkg"][..]),
+        ("cargo-text", &["diag", "--check", "-p", "app_pkg"][..]),
+    ] {
+        let out = jato_cmd(text_args).output().unwrap();
+        assert!(out.status.success(), "{label}: {out:?}");
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains("checked targets:")
+                && txt.contains("app_pkg (lib)")
+                && txt.contains("app_pkg (bin:cli)")
+                && txt.contains("skipped (pass --all-targets to include):")
+                && txt.contains("app_pkg (test:integ)")
+                && !txt.contains("not checked"),
+            "{label}: text output must show checked & skipped targets without saying 'not checked':\n{txt}"
+        );
+    }
+
+    // 4. With `--all-targets`, BOTH direct and Cargo fallback MUST catch the
+    //    error in `tests/integ.rs` and have no `targets_skipped`.
+    for (label, args, expected_source) in [
+        (
+            "direct-all",
+            &["diag", "-p", "app_pkg", "--all-targets", "--json"][..],
+            "rustc-direct",
+        ),
+        (
+            "cargo-all",
+            &[
+                "diag",
+                "--check",
+                "-p",
+                "app_pkg",
+                "--all-targets",
+                "--json",
+            ][..],
+            "cargo-check",
+        ),
+    ] {
+        let out = jato_cmd(args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "{label}: --all-targets must fail on tests/integ.rs error"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["source"], expected_source, "{label}: {v}");
+        assert!(
+            v.get("targets_skipped").is_none(),
+            "{label}: --all-targets must have no skipped targets: {v}"
+        );
+        assert!(
+            v["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "E0308" && d["file"] == "app_pkg/tests/integ.rs"),
+            "{label}: expected E0308 in tests/integ.rs: {v}"
+        );
+    }
+
+    // 5. Same-package halt overlap (Q2): break `app_pkg/src/lib.rs` so
+    //    `app_pkg (lib)` fails before `app_pkg (bin:cli)` runs. BOTH direct and
+    //    Cargo fallback MUST report `app_pkg` in BOTH `packages` and
+    //    `unchecked_packages`, with `targets_checked` naming `app_pkg (lib)` and
+    //    `targets_unchecked` naming `app_pkg (bin:cli)`.
+    write(
+        ws.join("app_pkg/src/lib.rs"),
+        "pub fn lib_val() -> i32 { \"broken_lib\" }\n",
+    );
+    for (label, args, expected_source) in [
+        (
+            "direct-halt",
+            &["diag", "-p", "app_pkg", "--json"][..],
+            "rustc-direct",
+        ),
+        (
+            "cargo-halt",
+            &["diag", "--check", "-p", "app_pkg", "--json"][..],
+            "cargo-check",
+        ),
+    ] {
+        let out = jato_cmd(args).output().unwrap();
+        assert!(!out.status.success(), "{label}: must fail on lib.rs error");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["source"], expected_source, "{label}: {v}");
+        assert!(
+            v["packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "app_pkg"),
+            "{label}: packages must include failed app_pkg: {v}"
+        );
+        assert!(
+            v["unchecked_packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "app_pkg"),
+            "{label}: unchecked_packages must include app_pkg because bin:cli did not run: {v}"
+        );
+        assert!(
+            v["targets_checked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "app_pkg (lib)"),
+            "{label}: targets_checked must name app_pkg (lib): {v}"
+        );
+        assert!(
+            v["targets_unchecked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "app_pkg (bin:cli)"),
+            "{label}: targets_unchecked must name app_pkg (bin:cli): {v}"
+        );
+    }
+    let txt_halt = String::from_utf8_lossy(
+        &jato_cmd(&["diag", "-p", "app_pkg"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .into_owned();
+    assert!(
+        txt_halt.contains("not checked: app_pkg")
+            && txt_halt.contains("unchecked targets: app_pkg (bin:cli)"),
+        "halted text output must print both not checked package and unchecked target:\n{txt_halt}"
+    );
+}

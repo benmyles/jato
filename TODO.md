@@ -1,5 +1,12 @@
 # Jato checklist
 
+## 0.22.11
+
+- [x] Adopt matching `SCOPE_REPO` `CheckPlan`s into `SCOPE_WORKSPACE` on all partial whole-build restores (`start_from_cached` / `build_near`, `continue_from_cached` / `build_continued`, and `seed_from` / `build_seeded`, respecting `leave`) in addition to full `build_hit`, skipping unchanged up-to-date entries (`src/diag.rs`, `src/command.rs`).
+- [x] Fix `load_workspace_plans()`, `by_stem`, `PrimaryPlanRank`, and `refresh_fresh_plans()` ranking so verified live on-disk `.rmeta` matches (`live_rmeta_matches`) and matching sources (`sources_match` on cold stems) beat stale pre-merge `SCOPE_WORKSPACE` plans (`!relocated`), and add multi-variant clean CAS digest matching (`by_stem_digest`) so cold upstream stems materialize matching CAS `.rmeta`s instead of cascade-rebuilding when multiple valid `SCOPE_REPO` digests coexist (`src/diag.rs`).
+- [x] Align `jato diag -p PKG` and `--workspace` target scope with `jato check` (lib + bin targets by default, adding `--all-targets` for tests/examples/benches) identically on both direct and Cargo fallback paths, keep `unchecked_packages` strictly "any target that did not run" (even when overlapping `packages`), and report exact target names (`targets_checked`, `targets_unchecked`, `targets_skipped`) in both `--json` and text output (`src/diag.rs`).
+- [x] Add regression tests `diag_near_build_adopts_workspace_plans_and_live_rmeta_beats_stale_workspace_plan`, `diag_package_scope_matches_cargo_check_and_reports_checked_unchecked_and_skipped_targets`, and `target_label_formatting_matches_direct_and_cargo_conventions` (`tests/cargo.rs`, `src/diag.rs`).
+
 ## 0.22.10
 
 - [x] Surface blocking upstream crate error diagnostics in both `--json` (`diagnostics` + `errors`) and text output whenever `jato diag` halts before selected downstream targets run (both direct and Cargo fallback paths, `src/diag.rs`).

@@ -1381,7 +1381,7 @@ fn search(
         }
         if tree {
             #[cfg(target_os = "linux")]
-            crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest);
+            crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, None);
             job.explain("restored the complete build");
             note_build(&job.roots, recipe, &candidate.key);
             let [looked, written, placed] = restored.took.map(|took| took.as_millis());
@@ -2621,6 +2621,8 @@ pub fn start_from_cached(
         .collect();
     store.count("build_near", 1);
     store.count("restored_bytes", restored.bytes);
+    #[cfg(target_os = "linux")]
+    crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, Some(&leave));
     let first = differences
         .first()
         .map(|difference| manifest.named(difference.input, &job.roots));
@@ -2981,6 +2983,8 @@ fn continue_in_target(
         })
         .collect();
     store.count("build_continued", 1);
+    #[cfg(target_os = "linux")]
+    crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, Some(&leave));
     if !replanned.is_empty() {
         store.count("build_replanned", 1);
     }
@@ -3479,6 +3483,8 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
         .collect();
     store.count("build_seeded", 1);
     store.count("restored_bytes", restored.bytes);
+    #[cfg(target_os = "linux")]
+    crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, Some(&leave));
     log(
         job.name(),
         format_args!(

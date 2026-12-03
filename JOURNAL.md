@@ -1,5 +1,18 @@
 # Work journal
 
+## 2026-12-03 — 0.22.11 fix stale `SCOPE_WORKSPACE` plans after `build_near`, multi-variant CAS matching, and `-p`/`--all-targets` parity with target reporting
+
+- **Adopted matching `SCOPE_REPO` `CheckPlan`s on partial whole-build restores & fixed `live_rmeta_matches` / `sources_match` precedence (`src/command.rs`, `src/diag.rs`):**
+  - Previously, `adopt_plans_after_whole_build_restore()` only ran on full `build_hit` restores — never on `start_from_cached` (`build_near`), `continue_from_cached` (`build_continued`), or `seed_from` (`build_seeded`) — and `load_workspace_plans()` / `by_stem` / `PrimaryPlanRank` ranked `!relocated` above `live_rmeta_matches` (and did not check `sources_match` on cold stems). Whenever a persistent worktree merged a `.rs`-only upstream change (same `Cargo.lock`, same stems) and got a `build_near`, Cargo skipped compiling the restored upstream crates, leaving `SCOPE_WORKSPACE` stuck on stale pre-merge plans that shadowed the matching `SCOPE_REPO` plans and triggered full upstream rebuilds (invalidating downstream incremental query caches in `jato diag`).
+  - Extended `adopt_plans_after_whole_build_restore(job, store, manifest, leave)` to run on full `build_hit`, `start_from_cached`, `continue_from_cached`, and `seed_from` for all kept (`!leave[idx]`) `.rmeta` outputs (skipping redundant writes when `SCOPE_WORKSPACE` already matches).
+  - Updated `load_workspace_plans()`, `by_stem`, `PrimaryPlanRank`, and `refresh_fresh_plans()` (with per-call file-digest caches to keep lookups fast) so `live_rmeta_matches` and `sources_match` rank ahead of stale `!relocated` plans, and added clean CAS-backed `(stem, digest)` variant resolution (`by_stem_digest`) so cold upstream stems select the exact clean `SCOPE_REPO` `.rmeta` digest referenced by downstream `target_deps` instead of cascade-rebuilding when multiple valid digests coexist in `SCOPE_REPO`.
+- **Aligned `jato diag -p PKG` / `--workspace` with `jato check` + `--all-targets` and added target-level reporting (`src/diag.rs`):**
+  - Added `--all-targets` to `jato diag`. Without `--all-targets`, both direct (`try_direct_diag`) and Cargo fallback (`run_cargo_diag`) check default lib + bin targets (`is_default_check_target`), avoiding pulling unrelated `--all-targets` test stems on `-p PKG` while ensuring direct and Cargo fallback paths always check the exact same target set.
+  - Kept `"unchecked_packages"` strictly "any target that did not run" (even when overlapping `"packages"` if one target of a package failed before a sibling target ran) and added `"targets_checked"`, `"targets_unchecked"` (on halted runs), and `"targets_skipped"` (on non-`--all-targets` `-p`/`--workspace` runs) to `--json` and text output across both direct and Cargo fallback paths.
+- **Added regression tests (`src/diag.rs`, `tests/cargo.rs`):**
+  - Added unit test `target_label_formatting_matches_direct_and_cargo_conventions` (`src/diag.rs`).
+  - Added `diag_near_build_adopts_workspace_plans_and_live_rmeta_beats_stale_workspace_plan` (verifying zero untouched upstream rebuilds after a `.rs`-only upstream merge + `build_near` in a persistent worktree and in a cold 3rd worktree with multi-variant `SCOPE_REPO`) and `diag_package_scope_matches_cargo_check_and_reports_checked_unchecked_and_skipped_targets` (verifying `-p PKG`, `-p PKG --all-targets`, skipped/checked/unchecked target reporting, and same-package halt overlap across both direct and Cargo fallback paths).
+
 ## 2026-12-03 — 0.22.10 surface halted upstream errors, Cargo-fallback `unchecked_packages`, transitive `target_deps` & `captured_inc_mark` preservation, and zero-valued JSON counters
 
 - **Surfaced blocking upstream crate diagnostics on halted `jato diag` runs (`src/diag.rs`):**

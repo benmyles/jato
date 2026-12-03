@@ -146,7 +146,7 @@ Use direct incremental compiler diagnostics (`jato diag`) and the warm shared da
 jato diag                                # Direct incremental rustc check on git-edited Rust files
 jato diag src/lib.rs --json              # Structured compiler diagnostics for specific files
 jato diag --clippy src/lib.rs            # Direct incremental clippy-driver diagnostics
-jato diag -p my-crate                    # Direct package check (auto-replans via Cargo if needed)
+jato diag -p my-crate                    # Direct package check (lib + bins; add --all-targets for tests)
 jato def src/lib.rs:42:12                # Go to definition (--type / --impl)
 jato refs src/lib.rs:42:12               # Find all references across the workspace
 jato hover src/lib.rs:42:12              # Type signature & doc comments
