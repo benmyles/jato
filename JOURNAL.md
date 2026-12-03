@@ -1,5 +1,18 @@
 # Work journal
 
+## 2026-12-03 — 0.22.8 fix `jato diag` Call-1 `work-products.bin` cache discard and `SCOPE_REPO` feature-stem hijacking
+
+- **Fixed `rustc` discarding seeded `dep-graph.bin` + `query-cache.bin` on Call 1 (`src/diag.rs`):**
+  - Previously (`0.22.6`–`0.22.7`), `stage_inc_session_from_dir()` and `stage_inc_session_from_cas()` copied all `*.bin` files — including `work-products.bin` — while intentionally omitting `metadata.rmeta` and `*.o`. When `rustc` loaded `work-products.bin` and found `metadata.rmeta` missing (`incremental: could not find file for work product: metadata.rmeta`), it discarded the entire seeded query cache and re-typechecked every module cold (`type_check_crate` ~22× slower, total ~4.7× slower on stable `rustc`).
+  - Added `is_diag_inc_table()` so seeding stages **only** `dep-graph.bin` and `query-cache.bin` (never `work-products.bin`, `.rmeta`, or `.o`). Both stable and pinned nightly (`-Zincremental-info -Zincremental-verify-ich`) immediately reuse unedited modules warm on Call 1 with zero warnings.
+- **Fixed relocated `SCOPE_REPO` feature-unification stem hijacking (`src/diag.rs`):**
+  - Previously, `primary_by_target` ranked relocated `SCOPE_REPO` plans solely by `recorded_at_secs`. When a sibling worktree recorded a newer plan under a different feature-unification stem (e.g. `--features ...` or `--all-targets` vs `-p <pkg>`), an active worktree jumped mid-session to the sibling's stem set, discarding all cached `.rmeta`s in `overlay/cache/` and risking `diag_fb_rustc_extern` fallbacks on unbacked externs.
+  - Updated `primary_by_target` to rank by `(guards_valid, !relocated, produced_rmeta_digest.is_some(), all_externs_backed, self_present, target_present, overlay_cached, recorded_at_secs)`, keeping worktrees pinned to complete plans matching artifacts already in `effective_target` or `overlay/cache/`.
+- **Strengthened regression test coverage (`src/diag.rs`, `tests/cargo.rs`):**
+  - Extended `adopt_dep_graph_mark_rejects_header_mismatch_and_hardlinks` to assert `stage_inc_session_from_dir` omits `work-products.bin`, `metadata.rmeta`, and `*.o` while creating `<stem>.lock`.
+  - Added `!log.contains("could not find file for work product")` assertions on both local-target and CAS `saved state` seeding in `diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich`.
+  - Added `diag_relocated_plan_prefers_matching_stem_affinity_over_newer_sibling_feature_stem` proving a newer sibling `--features extra` `SCOPE_REPO` plan never hijacks a worktree whose `target/` / `overlay/cache/` matches the default-feature stem.
+
 ## 2026-12-03 — 0.22.7 fix `SCOPE_REPO` vendored-crate poisoning in `jato diag` and `recipes.lock` false coalescing across divergent worktrees
 
 - **Fixed cross-worktree `SCOPE_REPO` `workspace_crates` poisoning (`src/diag.rs`):**

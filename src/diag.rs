@@ -1426,14 +1426,18 @@ struct DiagOverlay {
     ephemeral: bool,
 }
 
+fn overlay_dir_name(workspace: &Path, is_clippy: bool) -> String {
+    let mut h = blake3::Hasher::new_derive_key("jato diag overlay v1");
+    h.update(&[u8::from(is_clippy)]);
+    h.update(workspace.as_os_str().as_bytes());
+    h.finalize().to_hex()[..16].to_owned()
+}
+
 impl DiagOverlay {
     fn acquire(cache_dir: &Path, workspace: &Path, is_clippy: bool) -> Result<Self> {
         let root = cache_dir.join("diag");
         fs::create_dir_all(&root)?;
-        let mut h = blake3::Hasher::new_derive_key("jato diag overlay v1");
-        h.update(&[u8::from(is_clippy)]);
-        h.update(workspace.as_os_str().as_bytes());
-        let name = h.finalize().to_hex()[..16].to_owned();
+        let name = overlay_dir_name(workspace, is_clippy);
         let offset = key_offset("jato diag overlay lock v1", name.as_bytes());
         if let Ok(Some(lock)) = OfdLock::try_lock(cache_dir, "diag-overlay", offset) {
             let dir = root.join(&name);
@@ -1614,6 +1618,15 @@ fn newest_completed_session(dir: &Path) -> Option<(SystemTime, OsString, PathBuf
     best
 }
 
+/// Only `dep-graph.bin` and `query-cache.bin` are staged into `overlay/inc/`.
+/// `work-products.bin` MUST be omitted alongside `.rmeta` / `.o`: if
+/// `work-products.bin` lists `metadata.rmeta` or `*.o` that we did not stage,
+/// `rustc` logs `could not find file for work product` and discards the entire
+/// incremental query cache on the first diag run!
+fn is_diag_inc_table(name: &OsStr) -> bool {
+    name == OsStr::new("dep-graph.bin") || name == OsStr::new("query-cache.bin")
+}
+
 fn session_bin_bytes(sess_dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(sess_dir) else {
         return 0;
@@ -1621,7 +1634,7 @@ fn session_bin_bytes(sess_dir: &Path) -> u64 {
     let mut total = 0u64;
     for e in entries.flatten() {
         let p = e.path();
-        if p.extension() == Some(OsStr::new("bin"))
+        if is_diag_inc_table(&e.file_name())
             && let Ok(m) = fs::symlink_metadata(&p)
             && m.is_file()
         {
@@ -2094,10 +2107,10 @@ fn finalize_staged_inc_session(dst_crate_dir: &Path, tmp_dir: &Path, sname: &OsS
     true
 }
 
-/// Stage ONLY `*.bin` query/dep-graph tables (`dep-graph.bin`, `query-cache.bin`,
-/// `work-products.bin` — never `.rmeta` or `.o`) from `src_sess` into
-/// `dst_crate_dir`, creating the sibling `.lock` file and verifying/adopting
-/// `dep-graph.bin`'s `RSIC` header + 8-byte option mark.
+/// Stage ONLY `dep-graph.bin` and `query-cache.bin` (never `work-products.bin`,
+/// `.rmeta`, or `.o`) from `src_sess` into `dst_crate_dir`, creating the
+/// sibling `.lock` file and verifying/adopting `dep-graph.bin`'s `RSIC` header
+/// + 8-byte option mark.
 fn stage_inc_session_from_dir(
     src_sess: &Path,
     sname: &OsStr,
@@ -2126,7 +2139,7 @@ fn stage_inc_session_from_dir(
     for f in files.flatten() {
         let fname = f.file_name();
         let src_file = f.path();
-        if src_file.extension() != Some(OsStr::new("bin")) {
+        if !is_diag_inc_table(&fname) {
             continue;
         }
         if !fs::symlink_metadata(&src_file).is_ok_and(|m| m.is_file()) {
@@ -2147,10 +2160,11 @@ fn stage_inc_session_from_dir(
     finalize_staged_inc_session(dst_crate_dir, &tmp_path, sname)
 }
 
-/// Stage ONLY `*.bin` query/dep-graph tables from Jato's BLAKE3-verified CAS
-/// `saved state` (`plan.state_recipe`) when the target directory has no local
-/// incremental session yet (e.g. a restored sibling worktree whose original
-/// checkout was deleted).
+/// Stage ONLY `dep-graph.bin` and `query-cache.bin` (never `work-products.bin`,
+/// `.rmeta`, or `.o`) from Jato's BLAKE3-verified CAS `saved state`
+/// (`plan.state_recipe`) when the target directory has no local incremental
+/// session yet (e.g. a restored sibling worktree whose original checkout was
+/// deleted).
 fn stage_inc_session_from_cas(
     store: &Store,
     state_recipe: &Digest,
@@ -2210,7 +2224,7 @@ fn stage_inc_session_from_cas(
             } else {
                 sname = Some(sn.to_os_string());
             }
-            if file.path.extension() == Some(OsStr::new("bin")) {
+            if is_diag_inc_table(fname) {
                 total_bytes = total_bytes.saturating_add(file.size);
                 bin_files.push((file, fname.to_os_string()));
             }
@@ -3182,26 +3196,6 @@ fn try_direct_diag(
             workspace_crates.insert(plan.package_name.replace('-', "_"));
         }
 
-        let tid = plan.target_id_hash();
-        let rank = (
-            item.guards_valid,
-            !item.relocated,
-            plan.produced_rmeta_digest.is_some(),
-            plan.recorded_at_secs,
-        );
-        match primary_by_target.get(&tid).copied() {
-            Some(prev_idx)
-                if (
-                    loaded[prev_idx].guards_valid,
-                    !loaded[prev_idx].relocated,
-                    loaded[prev_idx].plan.produced_rmeta_digest.is_some(),
-                    loaded[prev_idx].plan.recorded_at_secs,
-                ) >= rank => {}
-            _ => {
-                primary_by_target.insert(tid, idx);
-            }
-        }
-
         if !plan.test_harness {
             let is_lib = matches!(plan.target_kind.as_str(), "lib" | "proc-macro");
             let stem_rank = (
@@ -3227,6 +3221,85 @@ fn try_direct_diag(
                     by_stem.insert(plan.produced_stem.clone(), idx);
                 }
             }
+        }
+    }
+
+    // Rank logical target plans preferring complete extern backing and local
+    // target / overlay affinity before `recorded_at_secs`, so a sibling lane
+    // recording a different feature-unification stem in `SCOPE_REPO` never
+    // hijacks this worktree's active stem set mid-session.
+    let overlay_cache_probe = store
+        .dir
+        .join("diag")
+        .join(overlay_dir_name(workspace_root, want_clippy))
+        .join("cache");
+    let mut target_exists_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut target_file_present = |rel: &Path| -> bool {
+        if let Some(&hit) = target_exists_cache.get(rel) {
+            return hit;
+        }
+        let full = effective_target.join(rel);
+        let ok = full.is_file()
+            || (full.extension() == Some(OsStr::new("rlib"))
+                && full.with_extension("rmeta").is_file());
+        target_exists_cache.insert(rel.to_path_buf(), ok);
+        ok
+    };
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct PrimaryPlanRank {
+        guards_valid: bool,
+        local: bool,
+        has_rmeta_digest: bool,
+        all_externs_backed: bool,
+        self_present: bool,
+        target_present: u32,
+        overlay_cached: bool,
+        recorded_at_secs: u64,
+    }
+    let mut primary_ranks: HashMap<[u8; 16], PrimaryPlanRank> = HashMap::new();
+    for (idx, item) in loaded.iter().enumerate() {
+        let plan = &item.plan;
+        let tid = plan.target_id_hash();
+        let dep_rels: HashSet<&Path> = plan
+            .target_deps
+            .iter()
+            .map(|d| d.rel_path.as_path())
+            .collect();
+        let mut all_externs_backed = true;
+        let mut target_present = 0u32;
+        for ext in &plan.externs {
+            let on_disk = target_file_present(&ext.target_rel);
+            if on_disk {
+                target_present = target_present.saturating_add(1);
+                continue;
+            }
+            if by_stem.contains_key(&ext.stem)
+                || dep_rels.contains(ext.target_rel.as_path())
+                || (ext.target_rel.extension() == Some(OsStr::new("rlib"))
+                    && dep_rels.contains(ext.target_rel.with_extension("rmeta").as_path()))
+            {
+                continue;
+            }
+            all_externs_backed = false;
+        }
+        let self_rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
+        let self_present = target_file_present(&self_rel);
+        let overlay_cached = overlay_cache_probe
+            .join(format!("{}.meta", plan.produced_stem))
+            .is_file();
+        let rank = PrimaryPlanRank {
+            guards_valid: item.guards_valid,
+            local: !item.relocated,
+            has_rmeta_digest: plan.produced_rmeta_digest.is_some(),
+            all_externs_backed,
+            self_present,
+            target_present,
+            overlay_cached,
+            recorded_at_secs: plan.recorded_at_secs,
+        };
+        if primary_ranks.get(&tid).is_none_or(|prev| rank > *prev) {
+            primary_ranks.insert(tid, rank);
+            primary_by_target.insert(tid, idx);
         }
     }
     let mut primary_indices: Vec<usize> = primary_by_target.into_values().collect();
@@ -5227,5 +5300,35 @@ mod tests {
         expected.extend_from_slice(&new_mark);
         expected.extend_from_slice(b"payload");
         assert_eq!(fs::read(&good_dg).unwrap(), expected);
+
+        // 4. `stage_inc_session_from_dir` MUST stage ONLY `dep-graph.bin` and
+        //    `query-cache.bin` (omitting `work-products.bin`, `metadata.rmeta`,
+        //    and `*.o` so rustc never discards the cache on missing work products)
+        //    and create the sibling `.lock` file.
+        let src_sess = tmp.path().join("src/s-123456-abc-xyz");
+        fs::create_dir_all(&src_sess).unwrap();
+        fs::write(src_sess.join("dep-graph.bin"), &good_bytes).unwrap();
+        fs::write(src_sess.join("query-cache.bin"), b"qcache").unwrap();
+        fs::write(src_sess.join("work-products.bin"), b"wp-metadata.rmeta").unwrap();
+        fs::write(src_sess.join("metadata.rmeta"), b"stale-rmeta").unwrap();
+        fs::write(src_sess.join("cgu.rcgu.o"), b"stale-obj").unwrap();
+        let dst_crate = tmp.path().join("dst/demo-1234567890abc");
+        assert!(stage_inc_session_from_dir(
+            &src_sess,
+            OsStr::new("s-123456-abc-xyz"),
+            &dst_crate,
+            &id,
+            false
+        ));
+        let dst_sess = dst_crate.join("s-123456-abc-xyz");
+        assert_eq!(fs::read(dst_sess.join("dep-graph.bin")).unwrap(), expected);
+        assert_eq!(
+            fs::read(dst_sess.join("query-cache.bin")).unwrap(),
+            b"qcache"
+        );
+        assert!(!dst_sess.join("work-products.bin").exists());
+        assert!(!dst_sess.join("metadata.rmeta").exists());
+        assert!(!dst_sess.join("cgu.rcgu.o").exists());
+        assert!(dst_crate.join("s-123456-abc.lock").is_file());
     }
 }

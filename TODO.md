@@ -1,5 +1,10 @@
 # Jato checklist
 
+## 0.22.8
+
+- [x] Fix `rustc` discarding seeded incremental query caches on Call 1 (`src/diag.rs`): stage ONLY `dep-graph.bin` and `query-cache.bin` (`is_diag_inc_table`), omitting `work-products.bin` alongside `.rmeta`/`.o` so `rustc` never hits `could not find file for work product: metadata.rmeta`; assert zero work-product warnings under nightly `-Zincremental-info -Zincremental-verify-ich` (`tests/cargo.rs`, `src/diag.rs`).
+- [x] Fix relocated `SCOPE_REPO` feature-unification stem hijacking (`src/diag.rs`): rank `primary_by_target` by `(guards_valid, !relocated, produced_rmeta_digest.is_some(), all_externs_backed, self_present, target_present, overlay_cached, recorded_at_secs)`, covered by `diag_relocated_plan_prefers_matching_stem_affinity_over_newer_sibling_feature_stem` (`tests/cargo.rs`).
+
 ## 0.22.7
 
 - [x] Fix `SCOPE_REPO` `workspace_crates` poisoning across sibling worktrees (`src/diag.rs`): skip relocated `SCOPE_REPO` plans whose `crate_root` or `package_manifest` does not exist on disk in the current `workspace_root` and require on-disk existence before adding a crate to `workspace_crates`.

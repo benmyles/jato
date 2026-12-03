@@ -11791,6 +11791,10 @@ fn diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich()
             !log.contains("lock file"),
             "seeded incremental session must have sibling .lock file:\n{log}"
         );
+        assert!(
+            !log.contains("could not find file for work product"),
+            "seeded incremental session must omit work-products.bin so rustc reuses dep-graph:\n{log}"
+        );
     }
 
     // 3. Whole-build restore `wt2` (`build_hit == 1`, so `wt2/target/debug/incremental/`
@@ -11844,6 +11848,10 @@ fn diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich()
         assert!(
             !log.contains("lock file"),
             "CAS-seeded incremental session must have sibling .lock file:\n{log}"
+        );
+        assert!(
+            !log.contains("could not find file for work product"),
+            "CAS-seeded incremental session must omit work-products.bin so rustc reuses dep-graph:\n{log}"
         );
     }
 
@@ -12191,5 +12199,143 @@ fn divergent_worktrees_compile_same_crate_in_parallel_without_false_coalescing()
         "Case B (different upstream --extern) must compile in parallel without false coalescing!\nwt1={}\nwt2={}",
         String::from_utf8_lossy(&o1.stderr),
         String::from_utf8_lossy(&o2.stderr)
+    );
+}
+
+#[test]
+fn diag_relocated_plan_prefers_matching_stem_affinity_over_newer_sibling_feature_stem() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let wt1 = dir.path().join("wt1");
+    let wt2 = dir.path().join("wt2");
+    let wt3 = dir.path().join("wt3");
+
+    write(
+        wt1.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core_lib\", \"app\"]\n",
+    );
+    write(
+        wt1.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [features]\nextra = []\n",
+    );
+    write(
+        wt1.join("core_lib/src/lib.rs"),
+        "pub fn base() -> i32 { 1 }\n\
+         #[cfg(feature = \"extra\")]\npub fn extra_only() -> i32 { 99 }\n",
+    );
+    write(
+        wt1.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [features]\nextra = [\"core_lib/extra\"]\n\
+         [dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    );
+    write(
+        wt1.join("app/src/lib.rs"),
+        "pub fn call() -> i32 { core_lib::base() }\n",
+    );
+
+    let mut lock_cmd = Command::new(env!("CARGO"));
+    lock_cmd.current_dir(&wt1).args(["generate-lockfile"]);
+    success(&mut lock_cmd);
+    git(&wt1, &["init", "-q"]);
+    git(
+        &wt1,
+        &["add", "Cargo.toml", "Cargo.lock", "core_lib", "app"],
+    );
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    );
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt3", wt3.to_str().unwrap()],
+    );
+
+    let jato_cmd = |work: &Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(work)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env_remove("CI")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .args(args);
+        cmd
+    };
+
+    // 1. `wt1` checks `app` with default features (Stem A) into shared `SCOPE_REPO`.
+    success(&mut jato_cmd(&wt1, &["check", "-p", "app"]));
+
+    // 2. `wt2` adds a new public fn upstream and checks `core_lib` ONLY with
+    //    default features (matching Stem A's `core_lib` stem on disk in `wt2/target`),
+    //    then runs `jato diag` on `app` — pinning `wt2`'s overlay to Stem A.
+    write(
+        wt2.join("core_lib/src/lib.rs"),
+        "pub fn base() -> i32 { 1 }\npub fn probe() -> i32 { 42 }\n\
+         #[cfg(feature = \"extra\")]\npub fn extra_only() -> i32 { 99 }\n",
+    );
+    success(&mut jato_cmd(&wt2, &["check", "-p", "core_lib"]));
+    write(
+        wt2.join("app/src/lib.rs"),
+        "pub fn call() -> i32 { core_lib::base() + core_lib::probe() }\n",
+    );
+    let out1 = jato_cmd(&wt2, &["diag", "--json", "app/src/lib.rs"])
+        .output()
+        .unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert!(
+        out1.status.success() && v1["mode"] == "rustc-direct",
+        "wt2 initial diag must pass direct on Stem A: {v1}"
+    );
+
+    // 3. Wait 1s so `wt3` gets a strictly newer `recorded_at_secs`, then `wt3`
+    //    checks `app --features extra` (a DIFFERENT feature-unification Stem B!)
+    //    into shared `SCOPE_REPO`.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    success(&mut jato_cmd(
+        &wt3,
+        &["check", "-p", "app", "--features", "extra"],
+    ));
+
+    // 4. Back in `wt2`, change `probe()` signature so `app` fails with E0061
+    //    AND keep a second check verifying `app` stays on Stem A (where
+    //    `cfg(feature = "extra")` is OFF — if `wt2` were hijacked onto `wt3`'s
+    //    newer Stem B, `cfg(feature = "extra")` would turn ON!).
+    write(
+        wt2.join("core_lib/src/lib.rs"),
+        "pub fn base() -> i32 { 1 }\npub fn probe(x: i32) -> i32 { x }\n\
+         #[cfg(feature = \"extra\")]\npub fn extra_only() -> i32 { 99 }\n",
+    );
+    write(
+        wt2.join("app/src/lib.rs"),
+        "#[cfg(feature = \"extra\")]\ncompile_error!(\"HIJACKED_TO_WT3_STEM_B\");\n\
+         pub fn call() -> i32 { core_lib::base() + core_lib::probe() }\n",
+    );
+    let out2 = jato_cmd(&wt2, &["diag", "--json", "app/src/lib.rs"])
+        .output()
+        .unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert!(
+        !out2.status.success() && v2["mode"] == "rustc-direct" && v2["compiler_check"] == "failed",
+        "wt2 diag must stay direct and report E0061 without switching to wt3 Stem B: {v2}"
+    );
+    let s2 = v2.to_string();
+    assert!(
+        s2.contains("E0061") && !s2.contains("HIJACKED_TO_WT3_STEM_B"),
+        "wt2 must stay pinned to default-feature Stem A (not hijacked to wt3 Stem B): {v2}"
     );
 }
