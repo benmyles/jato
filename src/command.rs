@@ -1787,7 +1787,7 @@ fn cargo_env_deps(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 /// The environment variables a build script asked Cargo to watch, from
 /// what the script printed.
-fn script_env_deps(printed: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn script_env_deps(printed: &[u8]) -> Vec<Vec<u8>> {
     printed
         .split(|b| *b == b'\n')
         .filter_map(|line| {
@@ -4316,12 +4316,16 @@ pub fn record(
                                             )),
                                             Ok(meta) => {
                                                 let stamp = Stamp::of(&meta);
-                                                let renamed = Stamp {
-                                                    ctime: first.ctime,
-                                                    ..stamp
-                                                } == first
-                                                    && std::os::unix::fs::MetadataExt::nlink(&meta)
-                                                        != access.links;
+                                                let renamed = first.same_contents(&stamp)
+                                                    && (std::os::unix::fs::MetadataExt::nlink(&meta)
+                                                        != access.links
+                                                        || (root == roots::TARGET
+                                                            && stamp.ctime >= first.ctime
+                                                            && matches!(
+                                                                path.extension()
+                                                                    .and_then(OsStr::to_str),
+                                                                Some("rmeta" | "rlib" | "so")
+                                                            )));
                                                 if stamp != first && !renamed {
                                                     Err(format!(
                                                         "{} changed while it ran",
@@ -4602,12 +4606,18 @@ pub fn record(
                     };
                     let stamp = Stamp::of(&meta);
                     // rustc and Cargo give a finished file a second name, which
-                    // moves its change time and nothing else.
-                    let renamed = Stamp {
-                        ctime: first.ctime,
-                        ..stamp
-                    } == first
-                        && std::os::unix::fs::MetadataExt::nlink(&meta) != access.links;
+                    // moves its change time and nothing else. During pipelined
+                    // builds, Cargo can also hardlink + unlink a `.rmeta`/`.rlib`
+                    // artifact so `ctime` advances while `(dev, ino, size, mtime)`
+                    // stay identical and `nlink` returns to its starting value.
+                    let renamed = first.same_contents(&stamp)
+                        && (std::os::unix::fs::MetadataExt::nlink(&meta) != access.links
+                            || (root == roots::TARGET
+                                && stamp.ctime >= first.ctime
+                                && matches!(
+                                    path.extension().and_then(OsStr::to_str),
+                                    Some("rmeta" | "rlib" | "so")
+                                )));
                     if stamp != first && !renamed {
                         return Err(format!("{} changed while it ran", path.display()));
                     }

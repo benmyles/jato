@@ -1,5 +1,12 @@
 # Jato checklist
 
+## 0.22.3
+
+- [x] Fix `jato diag` upstream metadata soundness (`src/diag.rs`): key `CheckPlan`s by `plan_key_hash()` (`target_id_hash + produced_stem`) so feature-unified test/lib stems never overwrite each other, walk the full transitive workspace DAG (`closure` + `rev_deps`) with forward dirty propagation (`A -> B -> C`), fall back cleanly on any unresolved workspace `--extern` stem (`missing upstream workspace CheckPlan`) instead of silently reading stale `target/` metadata, verify `produced_rmeta_digest` against disk/CAS, track non-`.rs` workspace inputs in `sources`, and clean stale `overlay/deps/` `.rmeta` files between runs while preserving `overlay/inc/`.
+- [x] Fix `jato diag` non-test stale `test_harness` fallback loop and add per-reason `diag_fb_*` atomic telemetry counters (`src/diag.rs`, `src/stamps.rs`, `src/main.rs`) summarized under `Diag` in `jato stats` and exposed in `jato stats --json`.
+- [x] Fix build-script and test cache env busting across agent lanes (`src/scripts_cache.rs` `SCRIPT_EPOCH` v6, `src/tests_cache.rs` `TEST_EPOCH` v7): align `script_recipe()` with `script_keyed_env()` + `JATO_KEY_ENV` + `manifest.which` (omitting `PATH`) and record emitted `cargo:rerun-if-env-changed=` vars in `manifest.env`; exclude ephemeral agent-session/invocation harness IDs from `tests_cache::excluded_env()`.
+- [x] Fix whole-build & build-script recording blockers (`src/observe.rs`, `src/command.rs`): do not mark `access.probed` on `ENOENT` probes after `Use::Remove` (`cc-rs` `remove_file` + `ar cqD` on `libpsm_s.a` / `libaws_lc_*_crypto.a`), and allow pipelined `TARGET` `.rmeta`/`.rlib`/`.so` `ctime`-only hardlink uplifts (`same_contents`) without false `"changed while it ran"` errors.
+
 ## 0.22.2
 
 - [x] Fix `jato diag` Cargo fallbacks on workspaces with `cargo:rustc-env=` build scripts (`src/diag.rs`, `src/command.rs`): parse Cargo's build-script stdout (`run/stdout` and legacy `output`) so `cargo:rustc-env=` vars are excluded from shell `watched_env` (with lazy backward-compatible support for existing `CheckPlan`s), merge `SCOPE_WORKSPACE` + `SCOPE_REPO` plans ranking valid workspace > valid repo > newest stale, refresh stale workspace plans on `Scope::Unit` hits (`refresh_from_hit`), ignore Cargo target dirs (`CACHEDIR.TAG`) in git-modified `.rs` discovery, normalize `--remap-path-prefix=<WORK>=/proc/self/cwd`, and emit `"fallback_reason"` in `jato diag --json`.

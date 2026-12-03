@@ -165,11 +165,17 @@ impl Access {
             (self.clone(), part)
         };
         // What the later one found was the command's own work only if the
-        // file had been made by then.
+        // file had been made by then. Similarly, if the earlier part removed
+        // the path and the later part observed it absent, the later probe only
+        // saw the command's own removal, not what was on disk before.
         let own = whole.created && whole.made <= later.first;
+        let saw_own_removal =
+            whole.removed && !whole.created && later.kind == Kind::Absent && !later.appeared;
         if !own {
             whole.read |= later.read;
-            whole.probed |= later.probed;
+            if !saw_own_removal {
+                whole.probed |= later.probed;
+            }
             whole.appeared |= later.appeared;
             whole.updated |= later.updated;
             if whole.listing.is_none() {
@@ -1527,8 +1533,17 @@ mod imp {
             // A program that was run was run, whoever made it and whenever.
             access.executed |= matches!(how, Use::Execute);
             match how {
-                // What the command removed is no longer there to be read.
-                Use::Read | Use::Execute if access.removed => access.probed = true,
+                // What the command already removed is gone by its own hand: a
+                // subsequent stat/read (such as `ar` calling `stat` after `cc`
+                // called `remove_file`) only sees ENOENT from that removal, not
+                // what was on disk before the command started — unless an
+                // external writer recreated the path in between.
+                Use::Probe | Use::Read | Use::Execute if access.removed => {
+                    if fs::symlink_metadata(path).is_ok() {
+                        access.probed = true;
+                        access.appeared = true;
+                    }
+                }
                 Use::Read | Use::Execute if access.kind == Kind::Absent && !access.written => {
                     access.probed = true;
                     access.appeared |= fs::symlink_metadata(path).is_ok();
@@ -3013,6 +3028,21 @@ mod tests {
         whole.absorb(part, 0);
         let shared = &whole.paths["/nowhere/shared".as_ref() as &Path];
         assert!(shared.stray && shared.by == [3]);
+
+        // Removing an existing file and having a later part see it absent
+        // (such as `cc` calling `remove_file` before `ar` probes and creates
+        // an archive) must not mark the path as probed before writing.
+        let mut removed = Access {
+            removed: true,
+            ..seen(1, true)
+        };
+        let mut later_create = Access {
+            probed: true,
+            ..made(5, false, 7)
+        };
+        later_create.wrote = 2;
+        removed.absorb(later_create);
+        assert!(removed.written && removed.created && !removed.probed);
     }
 
     #[test]

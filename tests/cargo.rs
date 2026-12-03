@@ -10722,3 +10722,369 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
         "{val}"
     );
 }
+
+#[test]
+fn diag_upstream_feature_unified_transitive_edits_and_fallback_stats() {
+    if !observes() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let ws = tmp.path().join("ws");
+
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_lib\", \"crates/mid_lib\", \"crates/app_pkg\"]\n",
+    );
+    write(
+        ws.join("crates/core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+    );
+    write(
+        ws.join("crates/core_lib/src/lib.rs"),
+        "pub type Out = i32;\npub fn compute(x: i32) -> Out { x + 1 }\n",
+    );
+    write(
+        ws.join("crates/mid_lib/Cargo.toml"),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    );
+    write(
+        ws.join("crates/mid_lib/src/lib.rs"),
+        "pub type MidOut = core_lib::Out;\npub fn wrap(x: i32) -> MidOut { core_lib::compute(x) }\n",
+    );
+    write(
+        ws.join("crates/app_pkg/Cargo.toml"),
+        "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmid_lib = { path = \"../mid_lib\" }\n\n[dev-dependencies]\ncore_lib = { path = \"../core_lib\", features = [\"extra\"] }\n",
+    );
+    write(
+        ws.join("crates/app_pkg/src/lib.rs"),
+        "pub fn run() -> i32 { mid_lib::wrap(1) }\n",
+    );
+    write(
+        ws.join("crates/app_pkg/tests/integration.rs"),
+        "#[test]\nfn checks_core_and_mid() {\n    let a: i32 = core_lib::compute(1);\n    let b: i32 = mid_lib::wrap(a);\n    assert_eq!(b, 3);\n}\n",
+    );
+
+    let cmd = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jato"));
+        c.current_dir(&ws)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_BUSY", "0")
+            .env("JATO_KEEP_FOR", "0")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE");
+        c
+    };
+
+    // 1. Warm all targets (records feature-unified `core_lib` + `mid_lib` stems
+    //    for `tests/integration.rs` AND plain lib stems for `app_pkg`), then run
+    //    plain `jato check -p core_lib` (which must NOT overwrite the test-feature
+    //    `core_lib` CheckPlan).
+    success(cmd().args(["check", "--workspace", "--all-targets"]));
+    success(cmd().args(["check", "-p", "core_lib"]));
+
+    // 2. Lane 16 exact bug: change `core_lib::compute` signature to 2 args and
+    //    update `mid_lib` + `app_pkg/tests/integration.rs`, check `core_lib` with
+    //    `jato diag`, then check `tests/integration.rs`. Must pass directly
+    //    without false E0061 against stale `core_lib` metadata!
+    write(
+        ws.join("crates/core_lib/src/lib.rs"),
+        "pub type Out = i32;\npub fn compute(x: i32, y: i32) -> Out { x + y }\n",
+    );
+    write(
+        ws.join("crates/mid_lib/src/lib.rs"),
+        "pub type MidOut = core_lib::Out;\npub fn wrap(x: i32) -> MidOut { core_lib::compute(x, 2) }\n",
+    );
+    write(
+        ws.join("crates/app_pkg/tests/integration.rs"),
+        "#[test]\nfn checks_core_and_mid() {\n    let a: i32 = core_lib::compute(1, 2);\n    let b: i32 = mid_lib::wrap(a);\n    assert_eq!(b, 5);\n}\n",
+    );
+    let out = cmd()
+        .args(["diag", "crates/core_lib/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["mode"], "rustc-direct", "{val}");
+
+    let out = cmd()
+        .args(["diag", "crates/app_pkg/tests/integration.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "integration test must see new core_lib signature: {out:?}"
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["mode"], "rustc-direct", "{val}");
+    assert_eq!(val["errors"], 0, "{val}");
+
+    // 3. Opposite soundness check (false-pass prevention on transitive A -> B -> C):
+    //    change `core_lib::Out` from `i32` to `&'static str` so `core_lib` and
+    //    `mid_lib` still compile cleanly, while `app_pkg/src/lib.rs` (which ONLY
+    //    depends on `mid_lib`, NOT `core_lib` directly!) now has a type error!
+    write(
+        ws.join("crates/core_lib/src/lib.rs"),
+        "pub type Out = &'static str;\npub fn compute(_x: i32, _y: i32) -> Out { \"ok\" }\n",
+    );
+    let out = cmd()
+        .args(["diag", "crates/app_pkg/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "transitive upstream edit A -> B -> C must NEVER falsely pass: {out:?}"
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["mode"], "rustc-direct", "{val}");
+    assert!(
+        val["errors"].as_u64().unwrap_or(0) >= 1,
+        "must report E0308 type mismatch in app_pkg/src/lib.rs: {val}"
+    );
+
+    // Also verify `tests/integration.rs` catches the error when its upstream
+    // `app_pkg` fails (`other_files_failed: true`), AND catches the direct type
+    // error inside `tests/integration.rs` itself once `app_pkg/src/lib.rs` is
+    // updated to `mid_lib::MidOut` (never falsely passing against stale
+    // `core_lib` or `mid_lib` metadata).
+    let out = cmd()
+        .args(["diag", "crates/app_pkg/tests/integration.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "integration test must not falsely pass when upstream app_pkg fails: {out:?}"
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["mode"], "rustc-direct", "{val}");
+    assert_eq!(val["compiler_check"], "failed", "{val}");
+    assert_eq!(val["other_files_failed"], true, "{val}");
+
+    write(
+        ws.join("crates/app_pkg/src/lib.rs"),
+        "pub fn run() -> mid_lib::MidOut { mid_lib::wrap(1) }\n",
+    );
+    let out = cmd()
+        .args(["diag", "crates/app_pkg/tests/integration.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "integration test must catch upstream type change directly: {out:?}"
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["mode"], "rustc-direct", "{val}");
+    assert!(val["errors"].as_u64().unwrap_or(0) >= 1, "{val}");
+
+    // Restore valid `core_lib::Out = i32` and `app_pkg/src/lib.rs` and verify
+    // reverting cleans stale overlay `.rmeta`s so `app_pkg/src/lib.rs` passes
+    // cleanly again.
+    write(
+        ws.join("crates/core_lib/src/lib.rs"),
+        "pub type Out = i32;\npub fn compute(x: i32, y: i32) -> Out { x + y }\n",
+    );
+    write(
+        ws.join("crates/app_pkg/src/lib.rs"),
+        "pub fn run() -> i32 { mid_lib::wrap(1) }\n",
+    );
+    let out = cmd()
+        .args(["diag", "crates/app_pkg/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["mode"], "rustc-direct", "{val}");
+    assert_eq!(val["errors"], 0, "{val}");
+
+    // 4. Lane 17 infinite fallback loop check + `jato stats` fallback telemetry:
+    //    touch root `Cargo.toml` so ALL plans (both `test=False` and `test=True`)
+    //    have stale guards. First `jato diag crates/app_pkg/src/lib.rs` falls
+    //    back ONCE (running plain `jato check -p app_pkg`, leaving `test=True`
+    //    stale). A second `jato diag crates/app_pkg/src/lib.rs` (no inline tests)
+    //    must NOT drag in the stale `test=True` plan and must run `rustc-direct`!
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_lib\", \"crates/mid_lib\", \"crates/app_pkg\"]\n# guard bump\n",
+    );
+    let out1 = cmd()
+        .args(["diag", "crates/app_pkg/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{out1:?}");
+    let val1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(val1["mode"], "check", "{val1}");
+    assert_eq!(val1["fallback_reason"], "structural guard file changed");
+
+    write(
+        ws.join("crates/app_pkg/src/lib.rs"),
+        "pub fn run() -> i32 { mid_lib::wrap(42) }\n",
+    );
+    let out2 = cmd()
+        .args(["diag", "crates/app_pkg/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{out2:?}");
+    let val2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(
+        val2["mode"], "rustc-direct",
+        "non-test file edit must not loop on stale test_harness CheckPlan: {val2}"
+    );
+
+    let stats_text = String::from_utf8(success(cmd().args(["stats"])).stdout).unwrap();
+    assert!(
+        stats_text.contains("fallbacks: guard=1"),
+        "stats must show per-reason fallback counts:\n{stats_text}"
+    );
+    let stats_json: Value =
+        serde_json::from_slice(&success(cmd().args(["stats", "--json"])).stdout).unwrap();
+    assert_eq!(stats_json["counters"]["diag_fb_guard"], 1, "{stats_json}");
+}
+
+#[test]
+fn build_script_remove_then_ar_records_whole_build_and_ignores_ambient_env() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let setup = |root: &Path, val: &str| {
+        write(root.join("leaf/input.txt"), val);
+        write(
+            root.join("leaf/build.rs"),
+            r#"use std::process::Command;
+fn main() {
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let flag = std::env::var("CUSTOM_SCRIPT_FLAG").unwrap_or_else(|_| "default".into());
+    let text = std::fs::read_to_string("input.txt").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=input.txt");
+    println!("cargo:rerun-if-env-changed=CUSTOM_SCRIPT_FLAG");
+
+    // Mimic `cc-rs` (`psm` / `aws-lc-sys`): remove any pre-existing archive in
+    // OUT_DIR, then invoke `ar cqD` + `ar sD` (which `stat()`s the just-removed
+    // archive path before creating it).
+    let c_src = out.join("stub.c");
+    let obj = out.join("stub.o");
+    let archive = out.join("libstub.a");
+    std::fs::write(&c_src, "int jato_stub_value(void) { return 7; }\n").unwrap();
+    assert!(Command::new("cc")
+        .args(["-c", c_src.to_str().unwrap(), "-o", obj.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let _ = std::fs::remove_file(&archive);
+    assert!(Command::new("ar")
+        .args(["cqD", archive.to_str().unwrap(), obj.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("ar")
+        .args(["sD", archive.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=stub");
+    println!("cargo:rustc-env=LEAF_MSG={}:{}", text.trim(), flag);
+}
+"#,
+        );
+        write(
+            root.join("leaf/src/lib.rs"),
+            "unsafe extern \"C\" { fn jato_stub_value() -> i32; }\npub fn answer() -> String { format!(\"{}:{}\", env!(\"LEAF_MSG\"), unsafe { jato_stub_value() }) }\n",
+        );
+        write(
+            root.join("src/main.rs"),
+            "fn main() { println!(\"{}\", leaf::answer()); }\n",
+        );
+    };
+
+    setup(&p.root, "v1");
+    let out1 = String::from_utf8(p.run(&["run", "-q"]).stdout).unwrap();
+    assert_eq!(out1.trim(), "v1:default:7");
+    assert_eq!(p.count("script_stored"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+
+    // Change `input.txt` and run `jato test --no-run` (which runs supervised
+    // even in an already-built target, just like ShiftUp's BDD test builds) in
+    // the SAME reused target where `OUT_DIR/libstub.a` ALREADY exists on disk:
+    // `remove_file` + `ar cqD` must NOT fail with `examined .../libstub.a
+    // before writing it` for either the build script or the whole build!
+    write(p.root.join("leaf/input.txt"), "v2");
+    success(p.command().env("JATO_NEAR", "0").args(["test", "--no-run"]));
+    assert_eq!(
+        p.count("script_uncacheable"),
+        0,
+        "remove_file + ar cqD in reused target must remain script-cacheable:\n{}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("build_uncacheable"),
+        0,
+        "remove_file + ar cqD in reused target must remain whole-build-cacheable:\n{}",
+        p.stats()
+    );
+    assert_eq!(p.count("script_stored"), 2, "{}", p.stats());
+    assert_eq!(p.count("build_stored"), 2, "{}", p.stats());
+
+    // In a second checkout with completely different agent/session/app env vars
+    // and an extra unrelated PATH prefix, the cached build script MUST hit!
+    let hits_before = p.count("script_hit");
+    let second = p.temp.path().join("second");
+    populate(&second);
+    setup(&second, "v2");
+    fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+    let extra_bin = p.temp.path().join("unused-bin");
+    fs::create_dir_all(&extra_bin).unwrap();
+    let new_path = format!(
+        "{}:{}",
+        extra_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out3 = String::from_utf8(
+        success(
+            p.command_in(&second)
+                .env("JATO_NEAR", "0")
+                .env("PATH", &new_path)
+                .env("CLAUDE_CODE_SESSION_ID", "session-b2")
+                .env("CODEX_TOOL_CALL_ID", "call-99999")
+                .env("REX_BLOCK", "block-b2")
+                .env("DATABASE_URL", "postgres://localhost:5433/lane2")
+                .env("SHIFTUP_WEB_PORT", "4002")
+                .args(["run", "-q"]),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(out3.trim(), "v2:default:7");
+    assert_eq!(
+        p.count("script_hit"),
+        hits_before + 1,
+        "ambient agent/instance env vars and unused PATH entries must not bust build-script cache:\n{}",
+        p.stats()
+    );
+
+    // Changing the `cargo:rerun-if-env-changed=CUSTOM_SCRIPT_FLAG` variable
+    // MUST invalidate the cached build script and produce the new output!
+    let misses_before = p.count("script_miss");
+    let stored_before = p.count("script_stored");
+    let third = p.temp.path().join("third");
+    populate(&third);
+    setup(&third, "v2");
+    fs::copy(p.root.join("Cargo.lock"), third.join("Cargo.lock")).unwrap();
+    let out4 = String::from_utf8(
+        success(
+            p.command_in(&third)
+                .env("JATO_NEAR", "0")
+                .env("CUSTOM_SCRIPT_FLAG", "custom-v3")
+                .args(["run", "-q"]),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(out4.trim(), "v2:custom-v3:7");
+    assert_eq!(p.count("script_miss"), misses_before + 1, "{}", p.stats());
+    assert_eq!(p.count("script_stored"), stored_before + 1, "{}", p.stats());
+}

@@ -984,6 +984,35 @@ fn report(stats: &cas::Stats) -> String {
             out,
             "Diag       {diag_direct} direct incremental rustc checks, {diag_cargo} Cargo replan fallbacks"
         );
+        const DIAG_FB: &[(&str, &str)] = &[
+            ("diag_fb_guard", "guard"),
+            ("diag_fb_upstream_plan", "upstream_plan"),
+            ("diag_fb_no_plan", "no_plan"),
+            ("diag_fb_missing_pkg", "missing_pkg"),
+            ("diag_fb_unmapped", "unmapped"),
+            ("diag_fb_test_harness", "test_harness"),
+            ("diag_fb_proc_macro", "proc_macro"),
+            ("diag_fb_missing_cas", "missing_cas"),
+            ("diag_fb_rustc_extern", "rustc_extern"),
+            ("diag_fb_rustc_failed", "rustc_failed"),
+            ("diag_fb_uncovered", "uncovered"),
+            ("diag_fb_forced", "forced"),
+        ];
+        let mut fb_parts: Vec<(u64, &str)> = DIAG_FB
+            .iter()
+            .filter_map(|&(key, label)| {
+                let n = count(key);
+                (n > 0).then_some((n, label))
+            })
+            .collect();
+        fb_parts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        if !fb_parts.is_empty() {
+            let summary: Vec<String> = fb_parts
+                .into_iter()
+                .map(|(n, label)| format!("{label}={n}"))
+                .collect();
+            let _ = writeln!(out, "           fallbacks: {}", summary.join(", "));
+        }
     }
     let direct_exec = count("direct_exec");
     if direct_exec > 0 {

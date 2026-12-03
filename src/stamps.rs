@@ -108,6 +108,18 @@ pub const COUNTER_NAMES: &[&str] = &[
     "diag_direct",
     "diag_cargo",
     "direct_exec",
+    "diag_fb_no_plan",
+    "diag_fb_missing_pkg",
+    "diag_fb_unmapped",
+    "diag_fb_test_harness",
+    "diag_fb_upstream_plan",
+    "diag_fb_proc_macro",
+    "diag_fb_guard",
+    "diag_fb_missing_cas",
+    "diag_fb_rustc_extern",
+    "diag_fb_rustc_failed",
+    "diag_fb_uncovered",
+    "diag_fb_forced",
 ];
 
 const MAX_COUNTERS: usize = 96;

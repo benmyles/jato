@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v5 arm64 open flags"
+    "jato build script v6 arm64 open flags"
 } else {
-    "jato build script v5"
+    "jato build script v6"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -164,19 +164,109 @@ pub struct ScriptChildren {
     pub parts: Vec<(Manifest, Roots)>,
 }
 
-fn excluded_env(name: &[u8]) -> bool {
-    (name.starts_with(b"JATO_") && !matches!(name, b"JATO_REMAP" | b"JATO_RELOCATE"))
+/// Environment variables included in a build script's recipe key.
+///
+/// Mirrors Cargo + Jato whole-build semantics: key on toolchain, Cargo,
+/// compiler, linker, and native-sys build variables (plus `JATO_KEY_ENV`),
+/// while leaving unrelated shell/agent/session/runtime variables out of the
+/// recipe and recording every `cargo:rerun-if-env-changed=` variable the script
+/// emits in `manifest.env`. `PATH` is omitted because `manifest.which` records
+/// and verifies every `PATH` lookup; `LD_LIBRARY_PATH` is verified via
+/// loader-equivalence in `manifest.env`.
+fn script_keyed_env(name: &[u8]) -> bool {
+    if (name.starts_with(b"JATO_") && !matches!(name, b"JATO_REMAP" | b"JATO_RELOCATE"))
         || name == b"LD_PRELOAD"
-        || name == b"PWD"
-        || name == b"OLDPWD"
-        || name == b"SHLVL"
-        || name == b"_"
-        || name == b"CARGO_MAKEFLAGS"
-        || name == b"MAKEFLAGS"
-        || name == b"MFLAGS"
-        || name == b"RUSTC_WRAPPER"
         || name == crate::manifest::LIBRARY_PATH
+        || matches!(
+            name,
+            b"PWD"
+                | b"OLDPWD"
+                | b"SHLVL"
+                | b"_"
+                | b"PATH"
+                | b"NUM_JOBS"
+                | b"CARGO_MAKEFLAGS"
+                | b"MAKEFLAGS"
+                | b"MFLAGS"
+                | b"RUSTC_WRAPPER"
+                | b"RUSTC_WORKSPACE_WRAPPER"
+                | b"CARGO_TARGET_DIR"
+                | b"CARGO_BUILD_TARGET_DIR"
+                | b"CARGO_BUILD_BUILD_DIR"
+                | b"CARGO_BUILD_JOBS"
+                | b"CARGO_INCREMENTAL"
+                | b"CARGO_PRIMARY_PACKAGE"
+                | b"CARGO_LOG"
+                | b"RUSTC_LOG"
+                | b"RUST_LOG"
+                | b"RUST_BACKTRACE"
+                | b"RUST_LIB_BACKTRACE"
+                | b"RUST_TEST_THREADS"
+        )
         || (name.starts_with(b"CARGO_TARGET_") && name.ends_with(b"_RUNNER"))
+        || name.starts_with(b"CARGO_TERM_")
+        || name.starts_with(b"CARGO_PROFILE_")
+        || name.starts_with(b"CARGO_ALIAS_")
+    {
+        return false;
+    }
+    if crate::facts::keyed(name) {
+        return true;
+    }
+    const EXTRA_EXACT: &[&[u8]] = &[
+        b"CI",
+        b"NO_COLOR",
+        b"CLICOLOR",
+        b"CLICOLOR_FORCE",
+        b"TMPDIR",
+        b"TMP",
+        b"TEMP",
+        b"TEMPDIR",
+        b"AS",
+        b"ASFLAGS",
+        b"RANLIB",
+        b"NM",
+        b"STRIP",
+        b"OBJCOPY",
+        b"DLLTOOL",
+        b"SSL_CERT_FILE",
+        b"SSL_CERT_DIR",
+        b"TZ",
+    ];
+    const EXTRA_PREFIXES: &[&[u8]] = &[
+        b"HOST_",
+        b"TARGET_",
+        b"CXXFLAGS",
+        b"CMAKE_",
+        b"NINJA",
+        b"NASM",
+        b"YASM",
+        b"CLANG_",
+        b"LIBCLANG_",
+        b"LLVM_",
+        b"BINDGEN_",
+        b"PROTOC",
+        b"OPENSSL_",
+        b"BORING_",
+        b"AWS_LC_",
+        b"RING_",
+        b"ZSTD_",
+        b"ZLIB_",
+        b"LIBZ_",
+        b"SQLITE",
+        b"PQ_",
+        b"LIBPQ_",
+        b"SQLX_",
+        b"PYO3_",
+        b"PYTHON",
+        b"CROSS_",
+        b"VCPKG_",
+        b"CONDA_",
+        b"NIX_",
+        b"SYSROOT",
+        b"MACOSX_",
+    ];
+    EXTRA_EXACT.contains(&name) || EXTRA_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 pub fn script_roots(req: &ScriptRequest, target: Option<&Path>) -> Roots {
@@ -206,20 +296,24 @@ pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest)
     for arg in &req.args {
         field(&mut hash, &roots.mark_os(arg));
     }
-    let stand_ins = req.env.get(OsStr::new(crate::tools::DIRECTORY));
     field(&mut hash, b"environment");
     for (name, value) in &req.env {
-        if excluded_env(name.as_bytes()) {
+        if !script_keyed_env(name.as_bytes()) {
             continue;
         }
         field(&mut hash, name.as_bytes());
-        if name == "PATH"
-            && let Some(dir) = stand_ins
-        {
-            let cleaned = crate::tools::without(value, dir);
-            field(&mut hash, &roots.mark_os(&cleaned));
-        } else {
-            field(&mut hash, &roots.mark_os(value));
+        field(&mut hash, &roots.mark_os(value));
+    }
+    if let Some(extra) = req.env.get(OsStr::new("JATO_KEY_ENV")) {
+        for name in extra.as_bytes().split(|b| *b == b',') {
+            if name.is_empty() {
+                continue;
+            }
+            field(&mut hash, name);
+            match req.env.get(OsStr::from_bytes(name)) {
+                Some(value) => field(&mut hash, &roots.mark_os(value)),
+                None => field(&mut hash, b"\0unset"),
+            }
         }
     }
     field(&mut hash, &umask().to_le_bytes());
@@ -674,13 +768,23 @@ pub fn record(
         manifest.which.push((name.as_bytes().to_vec(), found));
     }
 
-    // Record LD_LIBRARY_PATH using loader-equivalence semantics.
+    // Record LD_LIBRARY_PATH using loader-equivalence semantics, plus every
+    // `cargo:rerun-if-env-changed=<VAR>` variable the build script emitted.
     let lib_var = crate::manifest::LIBRARY_PATH;
     let lib_val = req
         .env
         .get(OsStr::from_bytes(lib_var))
         .map(|v| roots.mark_os(v).into_owned());
     manifest.env.push((lib_var.to_vec(), lib_val));
+    for name in command::script_env_deps(stdout) {
+        if !manifest.env.iter().any(|(n, _)| *n == name) {
+            let value = req
+                .env
+                .get(OsStr::from_bytes(&name))
+                .map(|v| roots.mark_os(v).into_owned());
+            manifest.env.push((name, value));
+        }
+    }
 
     // Record twins for files beside the workspace so checkout-adjacent files
     // cannot cross-contaminate.

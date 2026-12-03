@@ -34,11 +34,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-// Earlier records could omit the test binary’s ELF interpreter.
+// Earlier records could omit the test binary’s ELF interpreter or key on
+// ephemeral agent-session harness IDs.
 const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v6 arm64 open flags"
+    "jato test result v7 arm64 open flags"
 } else {
-    "jato test result v6"
+    "jato test result v7"
 };
 const DONE: u8 = 0;
 const DECLINE: u8 = 1;
@@ -713,6 +714,20 @@ fn excluded_env(name: &[u8]) -> bool {
         || name == b"MFLAGS"
         || name == b"RUSTC_WRAPPER"
         || name == crate::manifest::LIBRARY_PATH
+        // Ephemeral agent-session/invocation harness IDs that change per
+        // session or per shell command and are never inputs of hermetic tests.
+        || matches!(
+            name,
+            b"CLAUDE_PID"
+                | b"CLAUDE_CODE_SESSION_ID"
+                | b"CLAUDE_CODE_CHILD_NOTES_DIR"
+                | b"CODEX_TOOL_CALL_ID"
+                | b"CODEX_THREAD_ID"
+                | b"CODEX_SESSION_ID"
+                | b"INVOCATION_ID"
+        )
+        || name.starts_with(b"CLAUDE_CODE_MESSAGING_")
+        || name.starts_with(b"ANTIGRAVITY_")
 }
 
 fn test_roots(req: &TestRequest) -> Roots {

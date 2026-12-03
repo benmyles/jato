@@ -1,5 +1,20 @@
 # Work journal
 
+## 2026-12-03 — 0.22.3 fix `jato diag` upstream metadata soundness, fallback loops, build-script env reuse, and `ar` / pipelined `.rmeta` whole-build recording
+
+- **Fixed `jato diag` upstream metadata soundness (`src/diag.rs`):**
+  - Keyed `CheckPlan` storage by `plan_key_hash()` (`target_id_hash + produced_stem`) instead of `target_id_hash()` alone so feature-unified library stems (e.g. plain `cargo check` vs `--all-targets` / `cargo test` dev-dependency unification) never overwrite each other in `check_plans`.
+  - Replaced single-hop upstream checks with a full transitive workspace closure (`closure` + `rev_deps`) and forward dirty propagation (`A -> B -> C`), rejecting any unresolved workspace `--extern` stem (`"missing upstream workspace CheckPlan"`) instead of silently reading stale `target/` metadata, verifying upstream `produced_rmeta_digest` against disk/CAS, recording all observed non-`.rs` workspace inputs (`include_str!`, `include_bytes!`, proc-macro files) in `sources`, validating guards across the entire closure, and clearing stale `.rmeta`/`.d` files in `overlay/deps/` before Wave 0 while preserving `overlay/inc/`.
+- **Fixed `jato diag` non-test fallback loop & added per-reason telemetry (`src/diag.rs`, `src/stamps.rs`, `src/main.rs`):**
+  - Filtered sibling `test_harness` plans out when checking explicit non-test files (`!has_inline_tests`) that already match a non-test target so stale `test=True` plans never trigger infinite plain `jato check -p` fallback loops, and passed `--all-targets` automatically when falling back for `"missing upstream workspace CheckPlan"` or `"missing test-harness CheckPlan"`.
+  - Added 12 lock-free atomic `diag_fb_*` counters in spare `stamps-v3.cache` header slots (`MAX_COUNTERS = 96`, rolling-upgrade safe), summarized under `Diag` in `jato stats` (`fallbacks: ...`) and exposed in `jato stats --json`.
+- **Fixed build-script & test cache env busting across agent lanes (`src/scripts_cache.rs`, `src/tests_cache.rs`, `src/command.rs`):**
+  - Aligned `scripts_cache::script_recipe()` (`SCRIPT_EPOCH` v6) with Cargo + Jato whole-build env semantics (`script_keyed_env()` + `JATO_KEY_ENV`, omitting `PATH` since `manifest.which` already verifies every `PATH` lookup) and recorded all emitted `cargo:rerun-if-env-changed=` vars in `manifest.env` (`command::script_env_deps()`), stopping per-lane agent/session/instance env vars (`CLAUDE_*`, `CODEX_TOOL_CALL_ID`, `REX_*`, `DATABASE_URL`, etc.) from breaking cross-worktree build-script reuse.
+  - Excluded ephemeral agent-session/invocation harness IDs (`CLAUDE_PID`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_MESSAGING_*`, `CODEX_*`, `ANTIGRAVITY_*`, `INVOCATION_ID`) from `tests_cache::excluded_env()` (`TEST_EPOCH` v7).
+- **Fixed whole-build and build-script recording blockers (`src/observe.rs`, `src/command.rs`):**
+  - Stopped `Use::Probe | Use::Read | Use::Execute` on an already-removed path (`access.removed && symlink_metadata().is_err()`) and `Access::absorb` (`saw_own_removal`) from setting `access.probed = true`, fixing false `"it examined .../out/libpsm_s.a before writing it"` / `libaws_lc_*_crypto.a` rejections whenever `cc-rs` calls `fs::remove_file(dst)` before `ar cqD` calls `stat(dst)` in a reused target.
+  - Allowed pipelined `TARGET` `.rmeta`/`.rlib`/`.so` hardlink-uplift + unlink (`first.same_contents(&stamp) && stamp.ctime >= first.ctime`) in `command::record()` without false `"changed while it ran"` errors.
+
 ## 2026-12-03 — 0.22.2 fix `jato diag` build-script fallbacks, cache eviction storm, and parallel linker oversubscription
 
 - **Eliminated `jato diag` 86% Cargo fallback rate on multi-worktree workspaces (`src/diag.rs`, `src/command.rs`):**

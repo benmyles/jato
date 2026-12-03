@@ -134,6 +134,10 @@ struct CheckPlan {
     produced_rmeta_name: String,
     /// File stem of produced artifact without extension (e.g. `libfoo-abc`).
     produced_stem: String,
+    /// Raw BLAKE3 digest of the `.rmeta` emitted when this plan was captured,
+    /// used to verify that downstream crates read matching upstream metadata.
+    #[serde(default)]
+    produced_rmeta_digest: Option<Digest>,
     /// Profile deps relative directory inside `TARGET` (e.g. `debug/deps`).
     profile_deps_rel: PathBuf,
     program: PathBuf,
@@ -167,6 +171,17 @@ impl CheckPlan {
         h.update(self.target_kind.as_bytes());
         h.update(&[0]);
         h.update(self.crate_root.as_os_str().as_bytes());
+        h.finalize().as_bytes()[..16].try_into().unwrap()
+    }
+
+    /// Storage key hash distinguishing feature-unified variants of the same
+    /// logical target (e.g. plain `cargo check` vs `--all-targets` test builds
+    /// that produce different `-C metadata=` stems for the same library crate).
+    fn plan_key_hash(&self) -> [u8; 16] {
+        let mut h = blake3::Hasher::new_derive_key("jato check_plan key v2");
+        h.update(&self.target_id_hash());
+        h.update(&[0]);
+        h.update(self.produced_stem.as_bytes());
         h.finalize().as_bytes()[..16].try_into().unwrap()
     }
 
@@ -627,6 +642,26 @@ fn record_from_unit_inner(
         })
         .unwrap_or_else(|| PathBuf::from("debug/deps"));
 
+    let stamps = store.stamps();
+    let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let produced_rmeta_digest = manifest
+        .outputs
+        .iter()
+        .filter(|o| o.root == roots::TARGET)
+        .find_map(|o| {
+            (o.path.extension() == Some(OsStr::new("rmeta"))
+                && o.encoding == crate::manifest::Encoding::Raw)
+                .then_some(o.digest)
+        })
+        .or_else(|| {
+            digest_file_fast(
+                &canon_target
+                    .join(&profile_deps_rel)
+                    .join(&produced_rmeta_name),
+                stamps,
+            )
+        });
+
     let cwd_rel = fs::canonicalize(&job.request.cwd)
         .unwrap_or_else(|_| job.request.cwd.clone())
         .strip_prefix(&canon_work)
@@ -663,11 +698,16 @@ fn record_from_unit_inner(
         env_pairs.push((kb.to_vec(), job.roots.mark(v.as_bytes()).into_owned()));
     }
 
-    // Collect observed workspace `.rs` sources + their digests.
+    // Collect all observed workspace input files (`.rs` sources as well as
+    // `include_str!()` / `include_bytes!()` / proc-macro workspace files) so
+    // upstream dirty detection never misses non-`.rs` edits.
     let mut sources_map: BTreeMap<PathBuf, Digest> = BTreeMap::new();
     for inp in &manifest.inputs {
         if inp.root == roots::WORK
-            && inp.path.extension() == Some(OsStr::new("rs"))
+            && !inp
+                .path
+                .components()
+                .any(|c| c.as_os_str() == OsStr::new(".git"))
             && let State::File(digest) = inp.state
         {
             sources_map.insert(inp.path.clone(), digest);
@@ -687,8 +727,6 @@ fn record_from_unit_inner(
     // `OUT_DIR` generated files, etc.) with its raw CAS object digest so cold
     // sibling worktrees can reflink them straight from `objects/`!
     let mut target_deps_map: BTreeMap<PathBuf, TargetDep> = BTreeMap::new();
-    let stamps = store.stamps();
-    let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     if let Some(report) = report {
         for (path, access) in &report.paths {
             if !access.read {
@@ -911,6 +949,7 @@ fn record_from_unit_inner(
         extra_filename,
         produced_rmeta_name,
         produced_stem,
+        produced_rmeta_digest,
         profile_deps_rel,
         program,
         rustc_stamp,
@@ -926,8 +965,8 @@ fn record_from_unit_inner(
         captured_target_dir: canon_target.clone(),
     };
 
-    let tid = plan.target_id_hash();
-    let ws_key = plan_db_key(SCOPE_WORKSPACE, &canon_work, &tid);
+    let pkey = plan.plan_key_hash();
+    let ws_key = plan_db_key(SCOPE_WORKSPACE, &canon_work, &pkey);
     if only_if_missing_or_stale
         && let Some(existing_bytes) = store.get_check_plan(&ws_key)
         && let Some(existing) = CheckPlan::decode(&existing_bytes)
@@ -935,6 +974,7 @@ fn record_from_unit_inner(
             .recorded_at_secs
             .saturating_sub(existing.recorded_at_secs)
             < 3600
+        && existing.produced_rmeta_digest == plan.produced_rmeta_digest
         && plan_guards_valid(&existing, &canon_work, &canon_target, stamps, false)
     {
         return;
@@ -959,7 +999,7 @@ fn record_from_unit_inner(
         ),
     );
     if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
-        let repo_key = plan_db_key(SCOPE_REPO, &git_dir, &tid);
+        let repo_key = plan_db_key(SCOPE_REPO, &git_dir, &pkey);
         store.put_check_plans(&[(&ws_key, &encoded), (&repo_key, &encoded)]);
     } else {
         store.put_check_plans(&[(&ws_key, &encoded)]);
@@ -1411,22 +1451,28 @@ fn load_workspace_plans(
             }
         }
     }
-    let mut best: HashMap<[u8; 16], LoadedPlan> = HashMap::new();
+    let mut best: HashMap<([u8; 16], String), LoadedPlan> = HashMap::new();
     for (relocated, plan) in candidates {
         let guards_valid =
             plan_guards_valid(&plan, workspace_root, effective_target, stamps, relocated);
-        let tid = plan.target_id_hash();
-        let rank = (guards_valid, !relocated, plan.recorded_at_secs);
-        match best.get(&tid) {
+        let dedup_key = (plan.target_id_hash(), plan.produced_stem.clone());
+        let rank = (
+            guards_valid,
+            !relocated,
+            plan.produced_rmeta_digest.is_some(),
+            plan.recorded_at_secs,
+        );
+        match best.get(&dedup_key) {
             Some(prev)
                 if (
                     prev.guards_valid,
                     !prev.relocated,
+                    prev.plan.produced_rmeta_digest.is_some(),
                     prev.plan.recorded_at_secs,
                 ) >= rank => {}
             _ => {
                 best.insert(
-                    tid,
+                    dedup_key,
                     LoadedPlan {
                         plan,
                         relocated,
@@ -1761,18 +1807,73 @@ fn try_direct_diag(
     let plans: Vec<CheckPlan> = loaded.iter().map(|l| l.plan.clone()).collect();
     let guards_ok: Vec<bool> = loaded.iter().map(|l| l.guards_valid).collect();
 
-    // Index plans by index & produced stem for DAG resolution.
+    // For target selection (`--workspace`, `-p`, `FILE...`), pick the single
+    // best plan per logical target so stale old-metadata stems never shadow a
+    // fresh valid plan. For upstream `--extern` DAG resolution, keep ALL
+    // distinct feature-unified stems indexed in `by_stem` so `--all-targets` /
+    // test plans always resolve their exact upstream library stem.
+    let mut primary_by_target: HashMap<[u8; 16], usize> = HashMap::new();
     let mut by_stem: HashMap<String, usize> = HashMap::new();
-    for (idx, plan) in plans.iter().enumerate() {
+    let mut workspace_crates: HashSet<String> = HashSet::new();
+    for (idx, item) in loaded.iter().enumerate() {
+        let plan = &item.plan;
+        workspace_crates.insert(plan.crate_name.clone());
+        workspace_crates.insert(plan.package_name.replace('-', "_"));
+
+        let tid = plan.target_id_hash();
+        let rank = (
+            item.guards_valid,
+            !item.relocated,
+            plan.produced_rmeta_digest.is_some(),
+            plan.recorded_at_secs,
+        );
+        match primary_by_target.get(&tid).copied() {
+            Some(prev_idx)
+                if (
+                    loaded[prev_idx].guards_valid,
+                    !loaded[prev_idx].relocated,
+                    loaded[prev_idx].plan.produced_rmeta_digest.is_some(),
+                    loaded[prev_idx].plan.recorded_at_secs,
+                ) >= rank => {}
+            _ => {
+                primary_by_target.insert(tid, idx);
+            }
+        }
+
         if !plan.test_harness {
-            by_stem.insert(plan.produced_stem.clone(), idx);
+            let is_lib = matches!(plan.target_kind.as_str(), "lib" | "proc-macro");
+            let stem_rank = (
+                item.guards_valid,
+                is_lib,
+                !item.relocated,
+                plan.produced_rmeta_digest.is_some(),
+                plan.recorded_at_secs,
+            );
+            match by_stem.get(&plan.produced_stem).copied() {
+                Some(prev_idx)
+                    if (
+                        loaded[prev_idx].guards_valid,
+                        matches!(
+                            loaded[prev_idx].plan.target_kind.as_str(),
+                            "lib" | "proc-macro"
+                        ),
+                        !loaded[prev_idx].relocated,
+                        loaded[prev_idx].plan.produced_rmeta_digest.is_some(),
+                        loaded[prev_idx].plan.recorded_at_secs,
+                    ) >= stem_rank => {}
+                _ => {
+                    by_stem.insert(plan.produced_stem.clone(), idx);
+                }
+            }
         }
     }
+    let mut primary_indices: Vec<usize> = primary_by_target.into_values().collect();
+    primary_indices.sort_unstable();
 
     // 1. Select initially requested plans.
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     if workspace_all && target_files.is_empty() {
-        for idx in 0..plans.len() {
+        for &idx in &primary_indices {
             selected.insert(idx);
         }
     } else if !packages.is_empty() {
@@ -1781,7 +1882,8 @@ fn try_direct_diag(
             .filter_map(|p| p.to_str().map(str::to_owned))
             .collect();
         let mut found_pkgs: HashSet<String> = HashSet::new();
-        for (idx, plan) in plans.iter().enumerate() {
+        for &idx in &primary_indices {
+            let plan = &plans[idx];
             if want_pkgs.contains(&plan.package_name) {
                 found_pkgs.insert(plan.package_name.clone());
                 selected.insert(idx);
@@ -1797,19 +1899,19 @@ fn try_direct_diag(
             let Ok(rel) = file.strip_prefix(workspace_root) else {
                 return Ok(DirectOutcome::Fallback("file outside workspace"));
             };
-            let mut matched: Vec<usize> = plans
+            let has_inline_tests = file_has_inline_tests(file, editor_buffers);
+            let mut matched: Vec<usize> = primary_indices
                 .iter()
-                .enumerate()
-                .filter(|(_, p)| p.sources.iter().any(|s| s.rel_path == rel))
-                .map(|(idx, _)| idx)
+                .copied()
+                .filter(|&idx| plans[idx].sources.iter().any(|s| s.rel_path == rel))
                 .collect();
             if matched.is_empty() {
                 // Newly added module under `<pkg>/src/` (not `src/bin/`)?
-                let owner_pkg_plans: Vec<usize> = plans
+                let owner_pkg_plans: Vec<usize> = primary_indices
                     .iter()
-                    .enumerate()
-                    .filter(|(_, p)| {
-                        let pkg_dir = p.package_dir();
+                    .copied()
+                    .filter(|&idx| {
+                        let pkg_dir = plans[idx].package_dir();
                         if let Ok(in_pkg) = rel.strip_prefix(pkg_dir) {
                             let mut comps = in_pkg.components();
                             let first = comps.next().and_then(|c| c.as_os_str().to_str());
@@ -1819,14 +1921,19 @@ fn try_direct_diag(
                             false
                         }
                     })
-                    .map(|(idx, _)| idx)
                     .collect();
                 if owner_pkg_plans.is_empty() {
                     return Ok(DirectOutcome::Fallback("unmapped file or new target"));
                 }
                 matched = owner_pkg_plans;
             }
-            let has_inline_tests = file_has_inline_tests(file, editor_buffers);
+            // When editing a regular source file without inline tests, do not
+            // drag in a sibling `test_harness` plan if a normal target covers
+            // the file: plain `jato check -p <pkg>` fallbacks do not rebuild
+            // `--tests`, so an old stale test plan would loop forever.
+            if !has_inline_tests && matched.iter().any(|&idx| !plans[idx].test_harness) {
+                matched.retain(|&idx| !plans[idx].test_harness);
+            }
             if has_inline_tests {
                 let mut need_test_harness = false;
                 let mut extra_tests = Vec::new();
@@ -1835,13 +1942,14 @@ fn try_direct_diag(
                     if p.test_harness {
                         continue;
                     }
-                    let sibling_test = plans.iter().enumerate().find(|(_, cand)| {
+                    let sibling_test = primary_indices.iter().copied().find(|&cidx| {
+                        let cand = &plans[cidx];
                         cand.test_harness
                             && cand.package_name == p.package_name
                             && cand.crate_root == p.crate_root
                     });
                     match sibling_test {
-                        Some((tidx, _)) => extra_tests.push(tidx),
+                        Some(tidx) => extra_tests.push(tidx),
                         None => need_test_harness = true,
                     }
                 }
@@ -1860,45 +1968,117 @@ fn try_direct_diag(
         return Ok(DirectOutcome::Fallback("no plans matched"));
     }
 
-    // 2. Pull in any dirty or unbuilt upstream workspace dependencies so
-    //    multi-crate edits compile cleanly in topological order.
+    // 2. Discover the FULL transitive workspace dependency closure of `selected`,
+    //    rejecting any unresolved workspace `--extern` stem immediately so
+    //    direct diag NEVER compiles against stale metadata on disk.
     let stamps = store.stamps();
-    let mut to_run: BTreeSet<usize> = selected.clone();
-    let mut queue: Vec<usize> = selected.iter().copied().collect();
-    let mut visited: HashSet<usize> = selected.iter().copied().collect();
-    while let Some(idx) = queue.pop() {
-        let plan = &plans[idx];
-        for ext in &plan.externs {
-            let Some(&up_idx) = by_stem.get(&ext.stem) else {
-                continue;
-            };
-            if to_run.contains(&up_idx) {
-                continue;
-            }
-            let up = &plans[up_idx];
-            let up_changed = plan_sources_changed(up, workspace_root, stamps, editor_buffers);
-            let up_present = effective_target.join(&ext.target_rel).is_file()
-                || plan
-                    .target_deps
-                    .iter()
-                    .any(|d| d.rel_path == ext.target_rel);
-            if up_changed || !up_present {
-                to_run.insert(up_idx);
-                if visited.insert(up_idx) {
-                    queue.push(up_idx);
+    let mut closure: BTreeSet<usize> = selected.clone();
+    let mut rev_deps: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut walk: Vec<usize> = selected.iter().copied().collect();
+    while let Some(idx) = walk.pop() {
+        for ext in &plans[idx].externs {
+            if let Some(&up_idx) = by_stem.get(&ext.stem) {
+                if up_idx == idx {
+                    continue;
                 }
+                rev_deps.entry(up_idx).or_default().push(idx);
+                if closure.insert(up_idx) {
+                    walk.push(up_idx);
+                }
+            } else if workspace_crates.contains(&ext.name) {
+                return Ok(DirectOutcome::Fallback(
+                    "missing upstream workspace CheckPlan",
+                ));
             }
         }
     }
 
-    // 3. Validate guards & proc-macro exclusions across the whole runnable subgraph.
-    for &idx in &to_run {
-        let plan = &plans[idx];
-        if plan.target_kind == "proc-macro" {
-            return Ok(DirectOutcome::Fallback("proc-macro crate requires Cargo"));
-        }
+    // Validate structural guards across the entire workspace closure (including
+    // clean upstream crates whose `Cargo.toml`/`build.rs` may have changed).
+    for &idx in &closure {
         if !guards_ok[idx] {
             return Ok(DirectOutcome::Fallback("structural guard file changed"));
+        }
+    }
+
+    // Mark every node dirty if it is selected, its workspace sources changed,
+    // or the `.rmeta` that a dependent would read does not match the upstream
+    // plan's verified `produced_rmeta_digest`. Then propagate dirtiness forward
+    // along `rev_deps` so transitive `A -> B -> C` edits rebuild `C -> B -> A`.
+    let mut dirty: BTreeSet<usize> = selected.clone();
+    let mut expected_ws_rmeta: HashMap<PathBuf, (Digest, u64, u32)> = HashMap::new();
+    for &idx in &closure {
+        if dirty.contains(&idx) {
+            continue;
+        }
+        let up = &plans[idx];
+        if plan_sources_changed(up, workspace_root, stamps, editor_buffers) {
+            dirty.insert(idx);
+            continue;
+        }
+        let mut needs_rebuild = false;
+        if let Some(deps) = rev_deps.get(&idx) {
+            for &dep_idx in deps {
+                for ext in &plans[dep_idx].externs {
+                    if ext.stem != up.produced_stem {
+                        continue;
+                    }
+                    match up.produced_rmeta_digest {
+                        Some(expected_digest) => {
+                            let live_path = effective_target.join(&ext.target_rel);
+                            let live_ok =
+                                digest_file_fast(&live_path, stamps) == Some(expected_digest);
+                            if !live_ok {
+                                let dep_entry = plans[dep_idx].target_deps.iter().find(|d| {
+                                    d.rel_path == ext.target_rel && d.digest == expected_digest
+                                });
+                                if let Some(d) = dep_entry
+                                    && store.has_object(&expected_digest)
+                                {
+                                    expected_ws_rmeta
+                                        .insert(ext.target_rel.clone(), (d.digest, d.size, d.mode));
+                                } else {
+                                    needs_rebuild = true;
+                                }
+                            }
+                        }
+                        None => {
+                            let live_ok = effective_target.join(&ext.target_rel).is_file();
+                            let cas_ok = plans[dep_idx]
+                                .target_deps
+                                .iter()
+                                .any(|d| d.rel_path == ext.target_rel);
+                            if (!live_ok && !cas_ok)
+                                || up.recorded_at_secs > plans[dep_idx].recorded_at_secs
+                            {
+                                needs_rebuild = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if needs_rebuild {
+            dirty.insert(idx);
+        }
+    }
+    let mut prop: Vec<usize> = dirty.iter().copied().collect();
+    while let Some(u) = prop.pop() {
+        if let Some(downstreams) = rev_deps.get(&u) {
+            for &d in downstreams {
+                if dirty.insert(d) {
+                    prop.push(d);
+                }
+            }
+        }
+    }
+    let to_run = dirty;
+
+    // 3. Reject proc-macro crates that must be rebuilt (clean proc-macros stay
+    //    outside `to_run` and keep using their existing compiled `.so`).
+    for &idx in &to_run {
+        if plans[idx].target_kind == "proc-macro" {
+            return Ok(DirectOutcome::Fallback("proc-macro crate requires Cargo"));
         }
     }
 
@@ -1908,6 +2088,17 @@ fn try_direct_diag(
     let overlay_deps = overlay.dir.join("deps");
     let overlay_inc = overlay.dir.join("inc");
     let overlay_target = overlay.dir.join("target");
+    // Remove stale `.rmeta`/`.d` files left by previous `jato diag` runs in
+    // this overlay (preserving `inc/` for fast incremental reuse) so an older
+    // overlay `.rmeta` can never shadow `target/` after a source revert.
+    if let Ok(entries) = fs::read_dir(&overlay_deps) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
 
     let rebuilt_stems: HashSet<&str> = to_run
         .iter()
@@ -1928,17 +2119,30 @@ fn try_direct_diag(
             if materialized_rel.contains(&dep.rel_path) {
                 continue;
             }
+            let (want_digest, want_size, want_mode, force_materialize) =
+                if let Some(&(d, sz, md)) = expected_ws_rmeta.get(&dep.rel_path) {
+                    (d, sz, md, true)
+                } else {
+                    (dep.digest, dep.size, dep.mode, false)
+                };
             // Check whether the checkout's own `effective_target` already has
             // this exact artifact on disk (30 ns stamp check).
             let live_path = effective_target.join(&dep.rel_path);
-            let live_matches = if let Ok(meta) = fs::symlink_metadata(&live_path)
+            let live_matches = if force_materialize {
+                false
+            } else if let Ok(meta) = fs::symlink_metadata(&live_path)
                 && meta.is_file()
-                && meta.len() == dep.size
+                && meta.len() == want_size
             {
                 let s = Stamp::of(&meta);
-                stamps.get(&s) == Some(dep.digest)
+                stamps.get(&s) == Some(want_digest)
                     || (effective_target == plan.captured_target_dir
-                        && dep.rel_path.extension() == Some(OsStr::new("rlib")))
+                        && dep.rel_path.extension() == Some(OsStr::new("rlib"))
+                        && dep
+                            .rel_path
+                            .file_stem()
+                            .and_then(OsStr::to_str)
+                            .is_none_or(|st| !by_stem.contains_key(st)))
             } else {
                 false
             };
@@ -1947,7 +2151,7 @@ fn try_direct_diag(
             }
             // Cold worktree or missing dep: materialize directly from CAS via reflink!
             let dest = overlay_target.join(&dep.rel_path);
-            if !store.materialize_raw_object(&dep.digest, dep.size, dep.mode, &dest)? {
+            if !store.materialize_raw_object(&want_digest, want_size, want_mode, &dest)? {
                 return Ok(DirectOutcome::Fallback("missing dependency object in CAS"));
             }
             if let Some(parent) = dep.rel_path.parent() {
@@ -2624,6 +2828,24 @@ fn run_cargo_once(
     Ok((diags, !status.success(), saw_other_error))
 }
 
+fn fallback_counter(reason: &str) -> &'static str {
+    match reason {
+        "no recorded CheckPlan" | "no plans matched" | "file outside workspace" => {
+            "diag_fb_no_plan"
+        }
+        "missing CheckPlan for requested package" => "diag_fb_missing_pkg",
+        "unmapped file or new target" => "diag_fb_unmapped",
+        "missing test-harness CheckPlan" => "diag_fb_test_harness",
+        "missing upstream workspace CheckPlan" => "diag_fb_upstream_plan",
+        "proc-macro crate requires Cargo" => "diag_fb_proc_macro",
+        "structural guard file changed" => "diag_fb_guard",
+        "missing dependency object in CAS" => "diag_fb_missing_cas",
+        "direct rustc reported missing extern/metadata" => "diag_fb_rustc_extern",
+        "requested file not covered by CheckPlan depfile" => "diag_fb_uncovered",
+        _ => "diag_fb_rustc_failed",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_cargo_diag(
     store: &mut Store,
@@ -2633,6 +2855,7 @@ fn run_cargo_diag(
     explicit_packages: &[OsString],
     manifest_path: Option<&Path>,
     force_check: bool,
+    force_all_targets: bool,
     want_clippy: bool,
     max_sev: u8,
     deadline: Instant,
@@ -2689,8 +2912,11 @@ fn run_cargo_diag(
                 .iter()
                 .flat_map(|p| [OsString::from("-p"), p.clone()])
                 .collect();
-            let (first_sel, first_all) =
-                scope.initial_check_args(target_files, &pkg_selection, editor_buffers);
+            let (first_sel, first_all) = if force_all_targets {
+                (pkg_selection.clone(), true)
+            } else {
+                scope.initial_check_args(target_files, &pkg_selection, editor_buffers)
+            };
             let (mut items, mut failed, mut other) = run_cargo_once(
                 workspace_root,
                 canon_cwd,
@@ -2940,7 +3166,12 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         )? {
             DirectOutcome::Complete(res) => res,
             DirectOutcome::Fallback(reason) => {
+                store.count(fallback_counter(reason), 1);
                 crate::command::log("diag", format_args!("Cargo fallback: {reason}"));
+                let force_all_targets = matches!(
+                    reason,
+                    "missing upstream workspace CheckPlan" | "missing test-harness CheckPlan"
+                );
                 let mut res = run_cargo_diag(
                     &mut store,
                     &workspace_root,
@@ -2949,6 +3180,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     &packages,
                     manifest_path.as_deref(),
                     false,
+                    force_all_targets,
                     want_clippy,
                     max_sev,
                     deadline,
@@ -2961,6 +3193,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             }
         }
     } else {
+        store.count("diag_fb_forced", 1);
         run_cargo_diag(
             &mut store,
             &workspace_root,
@@ -2968,6 +3201,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             &target_files,
             &packages,
             manifest_path.as_deref(),
+            true,
             true,
             want_clippy,
             max_sev,
@@ -3110,6 +3344,7 @@ mod tests {
             extra_filename: "-abc123".into(),
             produced_rmeta_name: "libdemo-abc123.rmeta".into(),
             produced_stem: "libdemo-abc123".into(),
+            produced_rmeta_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: PathBuf::from("/usr/bin/rustc"),
             rustc_stamp: [1, 2, 3, 4],
@@ -3224,6 +3459,7 @@ mod tests {
             extra_filename: "-abc".into(),
             produced_rmeta_name: "libdemo-abc.rmeta".into(),
             produced_stem: "libdemo-abc".into(),
+            produced_rmeta_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: fake_bin.clone(),
             rustc_stamp: program_stamp(&fake_bin).unwrap(),
