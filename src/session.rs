@@ -300,11 +300,12 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
 }
 
 /// A place among the machine's running compilers, for a command that is
-/// one. `0` = none, `1` = normal, `2` = fast metadata lane.
+/// one. `0` = none, `1` = normal, `2` = fast metadata lane, `3` = heavy link.
 fn place(kind: u8) -> Result<Option<crate::jobs::Place>> {
     let priority = match kind {
         0 => return Ok(None),
         2 => crate::jobs::Priority::FastMetadata,
+        3 => crate::jobs::Priority::HeavyLink,
         _ => crate::jobs::Priority::Normal,
     };
     Ok(Some(crate::jobs::take_with_priority(
@@ -318,6 +319,8 @@ fn slot_kind(job: &command::Job) -> u8 {
         0
     } else if !job.tool && job.facts.metadata_only() {
         2
+    } else if !job.tool && job.facts.heavy_link() {
+        3
     } else {
         1
     }

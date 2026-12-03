@@ -38,6 +38,10 @@ pub const HELD: &str = "JATO_JOB";
 pub enum Priority {
     Normal,
     FastMetadata,
+    /// Heavy executable/test/dylib link with a multi-threaded parallel linker
+    /// (`mold`/`lld`): bounded concurrency across builds plus dynamic thread
+    /// scaling so parallel linkers never oversubscribe the machine.
+    HeavyLink,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,10 +67,24 @@ fn fast_lane_slots(limit: usize) -> usize {
     }
 }
 
+/// Bounded concurrent heavy-link slots (`1..=4` scaling with CPU count, e.g.
+/// 4 on a 64-core host, 2 on 32-core, 1 on 4..16-core).
+pub fn link_slots(limit: usize) -> usize {
+    if limit < 4 {
+        0
+    } else {
+        (limit / 16).clamp(1, 4)
+    }
+}
+
 /// A compiler wrapper reserves a slot with flock. Just before exec the
 /// actual compiler converts that reservation to a process-owned POSIX lock.
 pub struct Place {
     slot: Option<(Slot, std::sync::Arc<File>)>,
+    link_slot: Option<std::sync::Arc<File>>,
+    pub heavy_link: bool,
+    pub held: usize,
+    pub limit: usize,
     pub waited: Duration,
 }
 
@@ -125,7 +143,149 @@ fn take_one_of_priority(cache: &Path, limit: usize, priority: Priority) -> io::R
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| unsafe { libc::getppid() as u32 });
-    take_for_group_with_priority(cache, limit, group, priority)
+    if priority == Priority::HeavyLink {
+        take_heavy_link_for_group(cache, limit, link_slots(limit), group)
+    } else {
+        take_for_group_with_priority(cache, limit, group, priority)
+    }
+}
+
+/// Acquire a bounded heavy-link slot first (fair-shared by build group), then
+/// acquire a normal compiler slot, strictly following `link_slot -> normal_slot`
+/// so a queued linker never wastes a compiler slot while waiting to link.
+fn take_heavy_link_for_group(
+    cache: &Path,
+    limit: usize,
+    max_links: usize,
+    group: u32,
+) -> io::Result<Place> {
+    if limit == 0 {
+        return Ok(Place::free());
+    }
+    let begun = Instant::now();
+    let link_slot = if max_links > 0 {
+        Some(take_link_slot(cache, max_links, group)?)
+    } else {
+        None
+    };
+    let mut place = take_for_group_with_priority(cache, limit, group, Priority::Normal)?;
+    let dir = cache.join("locks/jobs");
+    place.link_slot = link_slot;
+    place.heavy_link = true;
+    place.limit = limit;
+    place.held = held_slots(&dir, limit).unwrap_or(1).max(1);
+    place.waited = begun.elapsed();
+    Ok(place)
+}
+
+fn take_link_slot(cache: &Path, max_links: usize, group: u32) -> io::Result<std::sync::Arc<File>> {
+    let dir = cache.join("locks/jobs");
+    let queue = dir.join("link-waiting");
+    fs::create_dir_all(&queue)?;
+    let admission = open_lock(&dir.join("link-admission.lock"))?;
+    let gate_path = queue.join(format!("group-{group}"));
+    let mut gate: Option<File> = None;
+    let mut ticket: Option<tempfile::NamedTempFile> = None;
+
+    lock(&admission)?;
+    loop {
+        let mut demand = waiters(&queue)?;
+        let any_waiting = !demand.normal.is_empty();
+        let mut held: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut free_link: Option<File> = None;
+        let first = std::process::id() as usize % max_links;
+        for i in (first..max_links).chain(0..first) {
+            let mut file = open_lock(&dir.join(format!("link-{i}")))?;
+            if file.as_raw_fd() == crate::command::HELD_FD {
+                file = file.try_clone()?;
+            }
+            let occupied = match file.try_lock() {
+                Ok(()) => {
+                    slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16
+                }
+                Err(TryLockError::WouldBlock) => true,
+                Err(TryLockError::Error(e)) => return Err(e),
+            };
+            if occupied {
+                let mut owner = [0; 4];
+                if any_waiting && file.read_at(&mut owner, 0)? == owner.len() {
+                    *held.entry(u32::from_le_bytes(owner)).or_default() += 1;
+                }
+            } else if free_link.is_none() {
+                free_link = Some(file);
+                if !any_waiting {
+                    break;
+                }
+            }
+        }
+        demand.normal.entry(group).or_insert((u128::MAX, 0));
+        let winner = demand
+            .normal
+            .iter()
+            .min_by_key(|(g, (time, _))| (held.get(g).copied().unwrap_or(0), *time))
+            .map(|(&g, _)| g);
+        let won = if winner == Some(group) {
+            free_link.take()
+        } else {
+            None
+        };
+        drop(free_link);
+        if let Some(file) = won {
+            file.write_all_at(&group.to_le_bytes(), 0)?;
+            drop(ticket);
+            if demand.normal[&group].1 == 1 && gate.is_some() {
+                let _ = fs::remove_file(&gate_path);
+            }
+            return Ok(file.into());
+        }
+        if ticket.is_none() {
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let prefix = format!("{group}-{now_ns}-");
+            let f = tempfile::Builder::new()
+                .prefix(&prefix)
+                .tempfile_in(&queue)?;
+            lock(f.as_file())?;
+            ticket = Some(f);
+            let file = open_lock(&gate_path)?;
+            admission.unlock()?;
+            lock(&file)?;
+            gate = Some(file);
+        } else {
+            admission.unlock()?;
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        lock(&admission)?;
+    }
+}
+
+/// Auto-tuned thread count for `mold` based on live compiler permit pressure:
+/// uses full 32 threads on an idle host and scales smoothly down to 4..16
+/// threads under heavy contention so concurrent links + rustc never thrash.
+pub fn recommended_mold_threads(place: Option<&Place>) -> Option<usize> {
+    if let Ok(raw) = std::env::var("JATO_LINKER_THREADS") {
+        let trimmed = raw.trim();
+        if trimmed == "0" {
+            return None;
+        }
+        if let Ok(n) = trimmed.parse::<usize>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    let p = place?;
+    if !p.heavy_link || p.limit <= 4 {
+        return None;
+    }
+    if p.held <= p.limit / 4 {
+        Some(p.limit.min(32))
+    } else {
+        let avail = p.limit.saturating_sub(p.held);
+        Some(((avail + 8) / 2).clamp(4, 16))
+    }
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
@@ -357,6 +517,10 @@ fn take_for_group_with_priority(
             }
             return Ok(Place {
                 slot: Some((slot, file.into())),
+                link_slot: None,
+                heavy_link: false,
+                held: 0,
+                limit,
                 waited: begun.elapsed(),
             });
         }
@@ -388,6 +552,10 @@ impl Place {
     fn free() -> Self {
         Self {
             slot: None,
+            link_slot: None,
+            heavy_link: false,
+            held: 0,
+            limit: 0,
             waited: Duration::ZERO,
         }
     }
@@ -396,10 +564,16 @@ impl Place {
     /// this PID but is never inherited by a forked linker or daemon. The
     /// parent may die before or after handoff without duplicating a slot.
     pub fn attach(place: Option<&Self>, cmd: &mut Command) {
+        if let Some(threads) = recommended_mold_threads(place)
+            && let Some([a, b]) = crate::facts::mold_thread_args_for_cmd(cmd, threads)
+        {
+            cmd.arg(a).arg(b);
+        }
         let Some((slot, file)) = place.and_then(|p| p.slot.as_ref()) else {
             return;
         };
         let file = file.clone();
+        let link_file = place.and_then(|p| p.link_slot.clone());
         cmd.env(HELD, slot.marker(file.as_raw_fd()));
         unsafe {
             cmd.pre_exec(move || {
@@ -411,8 +585,28 @@ impl Place {
                 // Same open description as the wrapper. From now on only
                 // the process lock counts, even if the wrapper is still
                 // draining a pipe a grandchild kept open.
-                file.unlock()
+                file.unlock()?;
+                if let Some(ref lf) = link_file {
+                    let lfd = lf.as_raw_fd();
+                    if libc::fcntl(lfd, libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    slot_lock(lfd, libc::F_SETLKW)?;
+                    lf.unlock()?;
+                }
+                Ok(())
             });
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some((_, file)) = &self.slot {
+            let _ = file.unlock();
+        }
+        if let Some(file) = &self.link_slot {
+            let _ = file.unlock();
         }
     }
 }
@@ -556,6 +750,38 @@ fn held_fast_slots(dir: &Path, fast_limit: usize) -> io::Result<usize> {
     Ok(held)
 }
 
+fn held_link_slots(dir: &Path, link_limit: usize) -> io::Result<usize> {
+    if link_limit == 0 {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut held = 0;
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.strip_prefix("link-")?.parse::<usize>().ok())
+            .is_none_or(|n| n >= link_limit)
+        {
+            continue;
+        }
+        let file = File::open(entry.path())?;
+        held += match file.try_lock_shared() {
+            Ok(()) => usize::from(
+                slot_lock(file.as_raw_fd(), libc::F_GETLK)?.l_type != libc::F_UNLCK as i16,
+            ),
+            Err(TryLockError::WouldBlock) => 1,
+            Err(TryLockError::Error(e)) => return Err(e),
+        };
+    }
+    Ok(held)
+}
+
 #[derive(serde::Serialize)]
 pub struct PermitStats {
     pub minted: usize,
@@ -566,17 +792,22 @@ pub struct PermitStats {
     pub legacy_pipe_bytes: Option<usize>,
     pub fast_minted: usize,
     pub fast_held: Option<usize>,
+    pub link_minted: usize,
+    pub link_held: Option<usize>,
 }
 
 pub fn stats(cache: &Path) -> PermitStats {
     let dir = cache.join("locks/jobs");
     let minted = limit();
     let fast_minted = fast_lane_slots(minted);
-    let sample = || -> io::Result<(usize, usize, usize)> {
+    let link_minted = link_slots(minted);
+    let sample = || -> io::Result<(usize, usize, usize, usize)> {
+        let link_held = held_link_slots(&dir, link_minted)?;
         if !dir.join("waiting").is_dir() {
             return Ok((
                 held_slots(&dir, minted)?,
                 held_fast_slots(&dir, fast_minted)?,
+                link_held,
                 0,
             ));
         }
@@ -585,11 +816,11 @@ pub fn stats(cache: &Path) -> PermitStats {
         let held = held_slots(&dir, minted)?;
         let fast_held = held_fast_slots(&dir, fast_minted)?;
         let waiting = waiters(&dir.join("waiting"))?.total_waiting();
-        Ok((held, fast_held, waiting))
+        Ok((held, fast_held, link_held, waiting))
     };
-    let (held, fast_held, waiting) = match sample() {
-        Ok((h, fh, w)) => (Some(h), Some(fh), Some(w)),
-        Err(_) => (None, None, None),
+    let (held, fast_held, link_held, waiting) = match sample() {
+        Ok((h, fh, lh, w)) => (Some(h), Some(fh), Some(lh), Some(w)),
+        Err(_) => (None, None, None, None),
     };
     let legacy_pipe_bytes = fs::OpenOptions::new()
         .read(true)
@@ -611,6 +842,8 @@ pub fn stats(cache: &Path) -> PermitStats {
         legacy_pipe_bytes,
         fast_minted,
         fast_held,
+        link_minted,
+        link_held,
     }
 }
 
@@ -1214,5 +1447,77 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(held_fast_slots(&jobs, 2).unwrap(), 0);
+    }
+
+    #[test]
+    fn heavy_link_gate_caps_concurrency_and_sigkill_releases_link_slot() {
+        const CHILD: &str = "JATO_TEST_LINK_RESERVATION_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = Path::new(&dir);
+            let place = take_heavy_link_for_group(dir, 8, 1, 7).unwrap();
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("60");
+            Place::attach(Some(&place), &mut cmd);
+            let mut sleeper = cmd.spawn().unwrap();
+            drop(place);
+            fs::write(dir.join("child-pid"), sleeper.id().to_string()).unwrap();
+            let _ = sleeper.wait();
+            return;
+        }
+        assert_eq!(link_slots(64), 4);
+        assert_eq!(link_slots(32), 2);
+        assert_eq!(link_slots(16), 1);
+        assert_eq!(link_slots(2), 0);
+
+        let idle = Place {
+            slot: None,
+            link_slot: None,
+            heavy_link: true,
+            held: 2,
+            limit: 64,
+            waited: Duration::ZERO,
+        };
+        let busy = Place {
+            slot: None,
+            link_slot: None,
+            heavy_link: true,
+            held: 52,
+            limit: 64,
+            waited: Duration::ZERO,
+        };
+        assert_eq!(recommended_mold_threads(Some(&idle)), Some(32));
+        assert_eq!(recommended_mold_threads(Some(&busy)), Some(10));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "jobs::tests::heavy_link_gate_caps_concurrency_and_sigkill_releases_link_slot",
+            ])
+            .env(CHILD, dir.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let begun = Instant::now();
+        let pid_path = dir.path().join("child-pid");
+        while !pid_path.exists() {
+            assert!(begun.elapsed() < Duration::from_secs(30));
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let sleeper_pid: i32 = fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let jobs = dir.path().join("locks/jobs");
+        assert_eq!(held_link_slots(&jobs, 1).unwrap(), 1);
+        assert_eq!(held_slots(&jobs, 8).unwrap(), 1);
+
+        // SIGKILL the exec'd child directly -> kernel must release BOTH slots.
+        unsafe { libc::kill(sleeper_pid, libc::SIGKILL) };
+        child.wait().unwrap();
+        assert_eq!(held_link_slots(&jobs, 1).unwrap(), 0);
+        assert_eq!(held_slots(&jobs, 8).unwrap(), 0);
     }
 }

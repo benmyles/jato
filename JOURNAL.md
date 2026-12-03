@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-03 — 0.22.2 fix `jato diag` build-script fallbacks, cache eviction storm, and parallel linker oversubscription
+
+- **Eliminated `jato diag` 86% Cargo fallback rate on multi-worktree workspaces (`src/diag.rs`, `src/command.rs`):**
+  - Parsed Cargo's build-script output (`<target>/<out_dir>/../run/stdout` in modern Cargo build-dir layout and `output` in legacy layout) during `CheckPlan` capture and legacy plan guard verification so `cargo:rustc-env=` variables injected by `build.rs` are no longer checked against the caller's shell environment (`watched_env`), while still guarding `build.rs`, `OUT_DIR` deps read by `rustc`, and `rerun-if-changed` files when `build.rs` emits `rustc-cfg`/`rustc-flags` or `OUT_DIR` files.
+  - Merged `SCOPE_WORKSPACE` and `SCOPE_REPO` plans per target in `load_workspace_plans()`, ranking valid workspace > valid repo > newest stale so sibling worktrees immediately inherit fresh matching plans after `Cargo.lock`/`Cargo.toml` merges or vendored path-dependency edits, and added read-only-on-fresh `refresh_from_hit()` on `Scope::Unit` cache hits so cache-hit Cargo fallbacks update stale workspace plans.
+  - Filtered Cargo target directories (`target/` or any directory containing `CACHEDIR.TAG`) out of `git_modified_rs_files()` and `collect_rs_files()`, normalized `--remap-path-prefix=<WORK>=/proc/self/cwd` back to `workspace_root` in JSON diagnostics and `.d` depfiles, and exposed `"fallback_reason"` in `jato diag --json`.
+- **Stopped 768 GiB cache eviction storm & false `damaged` counts (`src/index.rs`, `src/cas.rs`):**
+  - Lowered LRU `used` refresh interval on cache hits from 60 minutes to 5 minutes (`LRU_TOUCH_INTERVAL_US`) so hot shared dependencies never age out before their first refresh under high multi-worktree turnover while keeping >99% of hits read-only.
+  - Upgraded `entries_by_lru` (backward-compatible 80-byte value alongside legacy 72-byte rows) to store each entry's exact stored byte footprint (`entry_stored_bytes`) and switched eviction protection to cost-density (`cost_ms / MiB`, capped at +60 min) so compact shared crates outrank multi-hundred-MiB single-lane WIP linked binaries.
+  - Replaced flat 24-variant history with size-aware `variants_for_bytes()` (`24` for `<32 MiB`, `12` for `32–128 MiB`, `6` for `128–512 MiB`, `3` for `>=512 MiB`) so giant binaries/rlibs stop consuming 78% of the cache budget.
+  - Verified `entry_still_present()` in `Store::restore()` before marking missing objects as `damaged`, stopping concurrent-eviction races from inflating `damaged` or triggering redundant `retire()` writes.
+- **Auto-tuned heavy parallel linker concurrency and `mold` thread count (`src/facts.rs`, `src/jobs.rs`, `src/session.rs`, `src/command.rs`, `src/main.rs`):**
+  - Detected heavy parallel links (`bin`/`test`/`dylib`/`cdylib` including `[[test]] harness = false` default-`bin` targets using `mold` or `lld`, excluding `.rlib` and metadata-only checks) and assigned them `Priority::HeavyLink` (`slot_kind = 3`, wire-compatible with `0.22.1` supervisors).
+  - Added a fair-shared bounded link gate (`locks/jobs/link-0..link-{K-1}`, `K = (limit / 16).clamp(1, 4)` = 4 on 64-core hosts, kernel POSIX lock handed across `exec` with strict `link_slot -> normal_slot` lock order and `SIGKILL` release) reported in `jato stats`.
+  - Dynamically appended `-C link-arg=-Wl,--threads=N` (or `--threads=N` for direct `-C linker=mold`) at `Command` spawn time without mutating cache recipes or explicit user thread flags (and skipped when `MOLD_DEBUG` is set): full 32 threads when idle (`held <= limit / 4`), scaling smoothly down to `4..16` threads under load (`JATO_LINKER_THREADS=0` disables).
+
 ## 2026-12-02 — 0.22.1 serialize `Env::sync()` under `write_mu` and `index-writer.lock`
 
 - Fixed an intra-process `libmdbx` crash (`dxb_sync_locked: Assertion 'legal4overwrite' failed`, exit 134) observed under heavy multi-threaded builds (`jato test --workspace`) on 0.22.0: because `index-v3.mdbx` is opened with `MDBX_NOSTICKYTHREADS`, `libmdbx`'s `env_owned_wrtxn()` treats any active write transaction in the same process (`basal_txn->owner != 0`) as owned by the caller of `mdbx_env_sync_ex()`, skipping `lck_txn_lock` and racing with a sibling thread's commit inside `dxb_sync_locked()`.

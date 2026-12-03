@@ -1,5 +1,11 @@
 # Jato checklist
 
+## 0.22.2
+
+- [x] Fix `jato diag` Cargo fallbacks on workspaces with `cargo:rustc-env=` build scripts (`src/diag.rs`, `src/command.rs`): parse Cargo's build-script stdout (`run/stdout` and legacy `output`) so `cargo:rustc-env=` vars are excluded from shell `watched_env` (with lazy backward-compatible support for existing `CheckPlan`s), merge `SCOPE_WORKSPACE` + `SCOPE_REPO` plans ranking valid workspace > valid repo > newest stale, refresh stale workspace plans on `Scope::Unit` hits (`refresh_from_hit`), ignore Cargo target dirs (`CACHEDIR.TAG`) in git-modified `.rs` discovery, normalize `--remap-path-prefix=<WORK>=/proc/self/cwd`, and emit `"fallback_reason"` in `jato diag --json`.
+- [x] Fix cache eviction thrashing & false `damaged` counts under high multi-worktree turnover (`src/index.rs`, `src/cas.rs`): lower hit LRU refresh threshold from 60 min to 5 min (`LRU_TOUCH_INTERVAL_US`), switch `evict_entries()` to cost-density protection (`cost_ms / MiB`, backward-compatible 80-byte `entries_by_lru` rows), apply size-aware `variants_for_bytes()` (`24`/`12`/`6`/`3`), and distinguish concurrent eviction from `damaged` in `Store::restore()`.
+- [x] Auto-tune heavy parallel linking (`mold`/`lld`) in `src/facts.rs` and `src/jobs.rs`: detect heavy binary/test/dylib links (including `[[test]] harness = false`), gate concurrent links to `(limit / 16).clamp(1, 4)` fair-shared kernel POSIX slots (`link-0..link-{K-1}`), and dynamically scale `mold` `--threads=N` at exec time (32 idle, 4..16 busy; byte-identical output, untouched recipe, respects explicit user flags and `MOLD_DEBUG`).
+
 ## 0.22.1
 
 - [x] Serialize `Env::sync()` under `write_mu` (`src/mdbx.rs`) and keep `index-writer.lock` held across steady sync (`WriteGuard::commit_synced` / `commit_and_sync_now` in `src/index.rs`, `src/cas.rs`) so `MDBX_NOSTICKYTHREADS` multi-threaded builds never race `mdbx_env_sync_ex()` against a sibling thread's write transaction (`dxb_sync_locked: Assertion 'legal4overwrite' failed`), covered by a 12-thread stress regression test.

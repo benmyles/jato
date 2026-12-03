@@ -1,6 +1,19 @@
 //! What a compiler command's arguments and environment say about it.
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+/// Parallel linker detected from a `rustc` command line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelLinker {
+    #[default]
+    None,
+    /// `mold` invoked through a C compiler driver (`-C link-arg=-fuse-ld=mold`).
+    MoldViaDriver,
+    /// `mold` invoked directly as `-C linker=mold` / `ld.mold`.
+    MoldDirect,
+    /// `lld` / `rust-lld`.
+    Lld,
+}
 
 /// What the arguments say about a rustc command. None of it decides whether
 /// a result is right; it only says where to look and what to leave out.
@@ -23,6 +36,8 @@ pub struct Facts {
     /// The command produces something other than a Rust library: a
     /// program, a test, or a library with other crates' code in it.
     pub links: bool,
+    /// Whether `--crate-type` was specified explicitly on the command line.
+    pub has_crate_type: bool,
     /// Whether `--emit` was specified explicitly on the command line.
     pub has_emit: bool,
     /// Whether `--emit` includes `link` (code generation / archive / binary)
@@ -31,6 +46,8 @@ pub struct Facts {
     /// rustc was asked to compile a test harness. Used for storage reporting.
     pub test_harness: bool,
     pub unpacked_debug: bool,
+    pub parallel_linker: ParallelLinker,
+    pub linker_threads_explicit: bool,
     /// Arguments left out of the command's identity, and the one whose
     /// colour setting is.
     pub skipped: Vec<usize>,
@@ -122,7 +139,10 @@ impl Facts {
             let tokens = if wide { vec![at, at + 1] } else { vec![at] };
             match flag {
                 "--crate-name" => facts.name = value.to_owned(),
-                "--crate-type" => facts.links |= !matches!(value, "lib" | "rlib"),
+                "--crate-type" => {
+                    facts.has_crate_type = true;
+                    facts.links |= !matches!(value, "lib" | "rlib");
+                }
                 "--emit" => {
                     facts.has_emit = true;
                     facts.emits_link |= value
@@ -156,6 +176,44 @@ impl Facts {
                         facts.native_cpu = true;
                     } else if value.starts_with("instrument-coverage") {
                         facts.keeps_real_paths = true;
+                    } else if let Some(la) = value
+                        .strip_prefix("link-arg=")
+                        .or_else(|| value.strip_prefix("link-args="))
+                    {
+                        for tok in la.split_whitespace() {
+                            if tok == "-fuse-ld=mold"
+                                || tok.starts_with("--ld-path=") && tok.ends_with("mold")
+                            {
+                                facts.parallel_linker = ParallelLinker::MoldViaDriver;
+                            } else if matches!(tok, "-fuse-ld=lld" | "-fuse-ld=rust-lld")
+                                && facts.parallel_linker == ParallelLinker::None
+                            {
+                                facts.parallel_linker = ParallelLinker::Lld;
+                            }
+                            if tok.contains("--threads")
+                                || tok.contains("--thread-count")
+                                || tok.contains("--no-threads")
+                            {
+                                facts.linker_threads_explicit = true;
+                            }
+                        }
+                    } else if let Some(linker) = value.strip_prefix("linker=") {
+                        let base = Path::new(linker)
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .unwrap_or(linker);
+                        if base == "mold" || base == "ld.mold" {
+                            facts.parallel_linker = ParallelLinker::MoldDirect;
+                        } else if (base == "lld" || base == "ld.lld" || base == "rust-lld")
+                            && facts.parallel_linker == ParallelLinker::None
+                        {
+                            facts.parallel_linker = ParallelLinker::Lld;
+                        }
+                    } else if value.starts_with("linker-flavor=")
+                        && value.contains("lld")
+                        && facts.parallel_linker == ParallelLinker::None
+                    {
+                        facts.parallel_linker = ParallelLinker::Lld;
                     }
                 }
                 "--cfg" if value == "trybuild" => facts.keeps_real_paths = true,
@@ -196,6 +254,51 @@ impl Facts {
     pub fn metadata_only(&self) -> bool {
         self.compiles() && self.has_emit && !self.emits_link
     }
+
+    /// A heavy executable/test/dylib link using a multi-threaded parallel linker
+    /// (`mold` or `lld`), as opposed to `.rlib` archiving or metadata checks.
+    /// When `--crate-type` is omitted (e.g. `[[test]] harness = false`), `rustc`
+    /// defaults to `bin`.
+    pub fn heavy_link(&self) -> bool {
+        self.compiles()
+            && self.emits_link
+            && (self.links || !self.has_crate_type)
+            && self.parallel_linker != ParallelLinker::None
+    }
+
+    /// Extra `-C link-arg=...` tokens to cap `mold`'s thread count at spawn time
+    /// without altering the user's explicit thread settings or cache recipe.
+    pub fn mold_thread_args(&self, threads: usize) -> Option<[OsString; 2]> {
+        if self.linker_threads_explicit || !self.heavy_link() || threads == 0 {
+            return None;
+        }
+        match self.parallel_linker {
+            ParallelLinker::MoldViaDriver => Some([
+                OsString::from("-C"),
+                OsString::from(format!("link-arg=-Wl,--threads={threads}")),
+            ]),
+            ParallelLinker::MoldDirect => Some([
+                OsString::from("-C"),
+                OsString::from(format!("link-arg=--threads={threads}")),
+            ]),
+            ParallelLinker::Lld | ParallelLinker::None => None,
+        }
+    }
+}
+
+/// Inspect a `Command` about to execute `rustc` and return `mold` thread cap
+/// args when applicable (`mold` detected, linking a binary/test/dylib, and no
+/// explicit user thread cap or `MOLD_DEBUG` set).
+pub fn mold_thread_args_for_cmd(
+    cmd: &std::process::Command,
+    threads: usize,
+) -> Option<[OsString; 2]> {
+    if std::env::var_os("MOLD_DEBUG").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let args: Vec<OsString> = cmd.get_args().map(OsStr::to_os_string).collect();
+    let facts = Facts::parse(&args, Path::new("."));
+    facts.mold_thread_args(threads)
 }
 
 /// Environment variables that are part of a command's identity. A proc
@@ -403,5 +506,116 @@ mod tests {
         ] {
             assert!(!keyed(name.as_bytes()), "{name}");
         }
+    }
+
+    #[test]
+    fn detects_mold_heavy_link_and_respects_explicit_thread_flags() {
+        // Explicit `--crate-type bin` with `-fuse-ld=mold`
+        let bin = Facts::parse(
+            &args(&[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--emit=dep-info,link",
+                "-C",
+                "link-arg=-fuse-ld=mold",
+                "src/main.rs",
+            ]),
+            Path::new("/w"),
+        );
+        assert!(bin.heavy_link());
+        assert_eq!(
+            bin.mold_thread_args(12),
+            Some([
+                OsString::from("-C"),
+                OsString::from("link-arg=-Wl,--threads=12")
+            ])
+        );
+
+        // `[[test]] harness = false` omits `--crate-type` and defaults to `bin`.
+        let bdd = Facts::parse(
+            &args(&[
+                "--crate-name",
+                "bdd",
+                "--emit=dep-info,link",
+                "-C",
+                "link-arg=-fuse-ld=mold",
+                "tests/bdd.rs",
+            ]),
+            Path::new("/w"),
+        );
+        assert!(bdd.heavy_link());
+
+        // Libraries (`.rlib`) and metadata-only checks are NOT heavy links.
+        let lib = Facts::parse(
+            &args(&[
+                "--crate-name",
+                "core",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+                "-C",
+                "link-arg=-fuse-ld=mold",
+                "src/lib.rs",
+            ]),
+            Path::new("/w"),
+        );
+        assert!(!lib.heavy_link());
+        assert_eq!(lib.mold_thread_args(12), None);
+
+        let check = Facts::parse(
+            &args(&[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--emit=dep-info,metadata",
+                "-C",
+                "link-arg=-fuse-ld=mold",
+                "src/main.rs",
+            ]),
+            Path::new("/w"),
+        );
+        assert!(!check.heavy_link());
+
+        // Explicit user `--threads` flag must never be overridden.
+        let explicit = Facts::parse(
+            &args(&[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--emit=dep-info,link",
+                "-C",
+                "link-arg=-fuse-ld=mold",
+                "-C",
+                "link-arg=-Wl,--threads=4",
+                "src/main.rs",
+            ]),
+            Path::new("/w"),
+        );
+        assert!(explicit.heavy_link());
+        assert_eq!(explicit.mold_thread_args(12), None);
+
+        // Direct `-C linker=mold` uses `--threads=N` without `-Wl,`.
+        let direct = Facts::parse(
+            &args(&[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--emit=dep-info,link",
+                "-C",
+                "linker=/usr/bin/mold",
+                "src/main.rs",
+            ]),
+            Path::new("/w"),
+        );
+        assert!(direct.heavy_link());
+        assert_eq!(
+            direct.mold_thread_args(8),
+            Some([OsString::from("-C"), OsString::from("link-arg=--threads=8")])
+        );
     }
 }

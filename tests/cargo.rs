@@ -10570,3 +10570,155 @@ fn other_case() {
         "bare `jato test` must not skip doctests: stderr={all_err}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let repo = dir.path().join("repo");
+    let wt2 = dir.path().join("wt2");
+    let jato = env!("CARGO_BIN_EXE_jato");
+
+    write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/db\", \"crates/app\"]\n",
+    );
+    write(
+        repo.join("crates/db/Cargo.toml"),
+        "[package]\nname = \"db\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        repo.join("crates/db/build.rs"),
+        "fn main() {\n    println!(\"cargo:rustc-env=DB_BUILD_TABLES=users posts\");\n}\n",
+    );
+    write(
+        repo.join("crates/db/src/lib.rs"),
+        "pub const TABLES: &str = env!(\"DB_BUILD_TABLES\");\npub fn count() -> usize { TABLES.len() }\n",
+    );
+    write(
+        repo.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndb = { path = \"../db\" }\n[[test]]\nname = \"bdd\"\npath = \"tests/bdd.rs\"\nharness = false\n",
+    );
+    write(
+        repo.join("crates/app/src/lib.rs"),
+        "pub fn run() -> usize { db::count() + 1 }\n",
+    );
+    write(
+        repo.join("crates/app/tests/bdd.rs"),
+        "fn main() { assert!(app::run() > 0); }\n",
+    );
+
+    // Initialize git repo + sibling worktree sharing `.git`.
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    ] {
+        success(Command::new("git").current_dir(&repo).args(args));
+    }
+
+    let cmd_in = |ws: &Path| {
+        let mut c = Command::new(jato);
+        c.current_dir(ws)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env_remove("DB_BUILD_TABLES");
+        c
+    };
+
+    // 1. Warm CheckPlans in `repo` via `jato check --workspace --all-targets`.
+    success(cmd_in(&repo).args(["check", "--workspace", "--all-targets"]));
+
+    // 2. Edit `db/src/lib.rs` (which uses `env!("DB_BUILD_TABLES")` from `build.rs`
+    //    `cargo:rustc-env=`) and run `jato diag` -> MUST hit `rustc-direct`, NOT
+    //    fall back to Cargo!
+    write(
+        repo.join("crates/db/src/lib.rs"),
+        "pub const TABLES: &str = env!(\"DB_BUILD_TABLES\");\npub fn count() -> usize { TABLES.len() + 2 }\n",
+    );
+    let out = cmd_in(&repo)
+        .args([
+            "diag",
+            "crates/db/src/lib.rs",
+            "crates/app/src/lib.rs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        val["mode"], "rustc-direct",
+        "cargo:rustc-env= must not invalidate direct CheckPlan: {val}"
+    );
+    assert!(val.get("fallback_reason").is_none(), "{val}");
+
+    // 3. Create an untracked Cargo target dir (`target-lint` with `CACHEDIR.TAG`)
+    //    holding a generated `.rs` file inside `wt2`, and edit `crates/app/src/lib.rs`
+    //    -> bare `jato diag --json` must ignore `target-lint/` and hit `rustc-direct`
+    //    using the sibling `SCOPE_REPO` CheckPlan!
+    write(
+        wt2.join("target-lint/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    write(
+        wt2.join("target-lint/debug/build/fake/out/gen.rs"),
+        "pub fn ignored() {}\n",
+    );
+    write(
+        wt2.join("crates/app/src/lib.rs"),
+        "pub fn run() -> usize { db::count() + 10 }\n",
+    );
+    let out = cmd_in(&wt2).args(["diag", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        val["mode"], "rustc-direct",
+        "sibling worktree with untracked target-lint/ must inherit REPO plan directly: {val}"
+    );
+
+    // 4. Stale workspace plan in `wt2` vs newer matching `SCOPE_REPO` plan in `repo`:
+    //    warm `wt2` workspace plan on old `Cargo.toml`, then update `Cargo.toml` comment
+    //    in BOTH `repo` and `wt2`, rebuild in `repo` (updating `SCOPE_REPO`), and run
+    //    `jato diag` in `wt2` -> must prefer the valid `SCOPE_REPO` plan over `wt2`'s
+    //    stale `SCOPE_WORKSPACE` plan and hit `rustc-direct`!
+    success(cmd_in(&wt2).args(["check", "-p", "app"]));
+    let updated_toml =
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/db\", \"crates/app\"]\n# merged main\n";
+    write(repo.join("Cargo.toml"), updated_toml);
+    write(wt2.join("Cargo.toml"), updated_toml);
+    success(cmd_in(&repo).args(["check", "--workspace", "--all-targets"]));
+    let out = cmd_in(&wt2)
+        .args(["diag", "crates/app/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        val["mode"], "rustc-direct",
+        "stale workspace plan must merge with valid sibling REPO plan: {val}"
+    );
+
+    // 5. Real `build.rs` change triggers fallback with `fallback_reason` reported in JSON.
+    write(
+        repo.join("crates/db/build.rs"),
+        "fn main() {\n    println!(\"cargo:rustc-env=DB_BUILD_TABLES=users posts items\");\n}\n",
+    );
+    let out = cmd_in(&repo)
+        .args(["diag", "crates/db/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["mode"], "check", "{val}");
+    assert_eq!(
+        val["fallback_reason"], "structural guard file changed",
+        "{val}"
+    );
+}

@@ -161,6 +161,26 @@ const DEFAULT_STRAY_GRACE_SECS: u64 = 600;
 /// Results kept for one command line. Older source states of a crate under
 /// edit fall out of the cache first.
 const VARIANTS: usize = 24;
+
+/// Size-aware per-recipe variant cap: keep all 24 variants for compact/medium
+/// crates across many worktrees, while bounding multi-hundred-MiB linked
+/// binaries / giant `.rlib`s so per-lane WIP binaries never evict shared deps.
+fn variants_for_bytes(stored_bytes: u64) -> usize {
+    if stored_bytes >= 512 << 20 {
+        3
+    } else if stored_bytes >= 128 << 20 {
+        6
+    } else if stored_bytes >= 32 << 20 {
+        12
+    } else {
+        VARIANTS
+    }
+}
+
+/// Refresh an entry's LRU timestamp on hit once it is older than 5 minutes so
+/// hot shared dependencies stay fresh even under high turnover, while still
+/// keeping >99% of hits strictly read-only.
+const LRU_TOUCH_INTERVAL_US: i64 = 300_000_000;
 /// Outputs up to this size are read whole to see whether they are text that
 /// names a root.
 const TEXT_LIMIT: u64 = 1 << 20;
@@ -1762,10 +1782,21 @@ impl Store {
                 linked_vec.push(output.digest);
             }
         }
-        ensure!(
-            index::link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?,
-            "an output was evicted while adopting a remote entry"
-        );
+        let Some(entry_stored_bytes) =
+            index::link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
+        else {
+            anyhow::bail!("an output was evicted while adopting a remote entry");
+        };
+        index::set_entry_lru_bytes(
+            &mut wg.tx,
+            &self.tables,
+            entry_id,
+            key,
+            recipe,
+            time,
+            cost_ms,
+            entry_stored_bytes,
+        )?;
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
         storage::note(
             &mut wg.tx,
@@ -1776,6 +1807,13 @@ impl Store {
             metadata,
             record,
             inserted,
+        )?;
+        index::trim_recipe_variants(
+            &mut wg.tx,
+            &self.tables,
+            &dir,
+            recipe,
+            variants_for_bytes(entry_stored_bytes),
         )?;
         let evicted = evict_with_headroom(
             &mut wg.tx,
@@ -2261,6 +2299,14 @@ impl Store {
     /// Short-lived MVCC reads in `libmdbx` are wait-free (~200 ns) and must
     /// never be held across long filesystem I/O so retired pages can be
     /// reclaimed immediately. These boundaries are therefore no-ops.
+    fn entry_still_present(&self, key: &Digest) -> bool {
+        self.env
+            .begin_ro()
+            .ok()
+            .and_then(|ro| ro.exists(self.tables.entries, key).ok())
+            .unwrap_or(true)
+    }
+
     pub fn begin_read(&self) {}
 
     pub fn end_read(&self) {}
@@ -2541,7 +2587,9 @@ impl Store {
                             located.insert(digest, pair);
                         }
                         None => {
-                            *damaged = true;
+                            if self.entry_still_present(&candidate.key) {
+                                *damaged = true;
+                            }
                             return Ok(None);
                         }
                     }
@@ -2573,7 +2621,9 @@ impl Store {
                         packed,
                     }),
                     None => {
-                        *damaged = true;
+                        if self.entry_still_present(&candidate.key) {
+                            *damaged = true;
+                        }
                         return Ok(None);
                     }
                 }
@@ -2821,7 +2871,9 @@ impl Store {
         };
         if !matches!(verdict, Ok(Some(true))) {
             give_up(&staged, &staging_target);
-            *damaged |= matches!(verdict, Ok(Some(false)));
+            if matches!(verdict, Ok(Some(false))) && self.entry_still_present(&candidate.key) {
+                *damaged = true;
+            }
             return verdict.map(|_| None);
         }
         if !target_missing {
@@ -2872,7 +2924,11 @@ impl Store {
                     }
                     if !matches!(res, Ok(Some(true))) {
                         give_up(&staged, &staging_target);
-                        *damaged |= matches!(res, Ok(Some(false)));
+                        if matches!(res, Ok(Some(false)))
+                            && self.entry_still_present(&candidate.key)
+                        {
+                            *damaged = true;
+                        }
                         return res.map(|_| None);
                     }
                 }
@@ -3131,9 +3187,10 @@ impl Store {
                 self.remember_output(stamp, &manifest.outputs[at]);
             }
         }
-        // Which results were used lately decides what is evicted. An hour
-        // is fine enough, and saves a write for every reuse in a build.
-        if now() - candidate.used > 3_600_000_000 {
+        // Which results were used lately decides what is evicted. Five minutes
+        // keeps hot shared dependencies fresh even under high churn while
+        // keeping repeated reuses read-only.
+        if now() - candidate.used > LRU_TOUCH_INTERVAL_US {
             self.used.push(candidate.key);
         }
         Ok(Some(Restored {
@@ -3724,10 +3781,21 @@ impl Store {
                 linked_vec.push(output.digest);
             }
         }
-        ensure!(
-            index::link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?,
-            "an output was evicted while it was being recorded"
-        );
+        let Some(entry_stored_bytes) =
+            index::link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
+        else {
+            anyhow::bail!("an output was evicted while it was being recorded");
+        };
+        index::set_entry_lru_bytes(
+            &mut wg.tx,
+            &self.tables,
+            entry_id,
+            &key,
+            recipe,
+            time,
+            cost_ms,
+            entry_stored_bytes,
+        )?;
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
         storage::note(
             &mut wg.tx,
@@ -3739,8 +3807,14 @@ impl Store {
             record,
             inserted,
         )?;
-        // Keep a bounded history for each command line.
-        index::trim_recipe_variants(&mut wg.tx, &self.tables, &dir, recipe, VARIANTS)?;
+        // Keep a size-aware bounded history for each command line.
+        index::trim_recipe_variants(
+            &mut wg.tx,
+            &self.tables,
+            &dir,
+            recipe,
+            variants_for_bytes(entry_stored_bytes),
+        )?;
         let evicted = evict_with_headroom(
             &mut wg.tx,
             &self.tables,
@@ -4972,6 +5046,142 @@ mod tests {
         assert_eq!(
             hashed, 0,
             "second worktree rlib must hit rlib_by_raw_key with 0 disk I/O"
+        );
+    }
+
+    #[test]
+    fn cost_density_eviction_variants_and_concurrent_eviction_not_damaged() {
+        assert_eq!(variants_for_bytes(1 << 20), 24);
+        assert_eq!(variants_for_bytes(32 << 20), 12);
+        assert_eq!(variants_for_bytes(128 << 20), 6);
+        assert_eq!(variants_for_bytes(512 << 20), 3);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let target = dir.path().join("target");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let roots = Roots {
+            work: crate::roots::Root::new(&work),
+            target: crate::roots::Root::new(&target),
+        };
+
+        // Create one compact expensive entry (1 MiB, 8000 ms => 8000 ms/MiB)
+        // and one large cheap entry (4 MiB, 1000 ms => 250 ms/MiB).
+        let small_path = target.join("small.rmeta");
+        let big_path = target.join("big.bin");
+        let small_data: Vec<u8> = (0..(1 << 20)).map(|i| (i * 31) as u8).collect();
+        let big_data: Vec<u8> = (0..(4 << 20)).map(|i| (i * 17 + 3) as u8).collect();
+        fs::write(&small_path, &small_data).unwrap();
+        fs::write(&big_path, &big_data).unwrap();
+
+        let mut small_staged = vec![store.stage(&small_path, &roots).unwrap()];
+        let mut big_staged = vec![store.stage(&big_path, &roots).unwrap()];
+
+        let small_recipe = *blake3::hash(b"small-recipe").as_bytes();
+        let big_recipe = *blake3::hash(b"big-recipe").as_bytes();
+
+        let make_manifest = |name: &str, st: &Staged| Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: PathBuf::from(name),
+                digest: st.digest,
+                size: st.size,
+                mode: st.mode,
+                encoding: Encoding::Raw,
+            }],
+            ..Default::default()
+        };
+
+        let small_manifest = make_manifest("small.rmeta", &small_staged[0]);
+        let big_manifest = make_manifest("big.bin", &big_staged[0]);
+
+        let small_key = store
+            .commit(
+                "test",
+                &small_recipe,
+                &small_manifest,
+                b"ok",
+                8000,
+                &mut small_staged,
+            )
+            .unwrap()
+            .unwrap();
+        let big_key = store
+            .commit(
+                "test",
+                &big_recipe,
+                &big_manifest,
+                b"ok",
+                1000,
+                &mut big_staged,
+            )
+            .unwrap()
+            .unwrap();
+
+        // Age both entries past the 60 s fresh cutoff so cost-density decides.
+        let old_ts = now() - 600_000_000;
+        {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir).unwrap();
+            index::touch_entry(&mut wg.tx, &store.tables, &small_key, old_ts).unwrap();
+            index::touch_entry(&mut wg.tx, &store.tables, &big_key, old_ts + 1).unwrap();
+            let evicted = index::evict_entries(
+                &mut wg.tx,
+                &store.tables,
+                &store.dir,
+                2 << 20,
+                2 << 20,
+                now(),
+            )
+            .unwrap();
+            assert!(evicted >= 1);
+            wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
+        }
+        assert!(
+            store.entry_still_present(&small_key),
+            "compact high-density entry must survive eviction ahead of large low-density blob"
+        );
+        assert!(
+            !store.entry_still_present(&big_key),
+            "large low-density blob must be evicted first"
+        );
+
+        // Restoring an entry that was concurrently evicted must NOT set `damaged`.
+        let ghost = Candidate {
+            key: big_key,
+            used: old_ts,
+        };
+        let ghost_manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: PathBuf::from("big.bin"),
+                digest: *blake3::hash(&big_data).as_bytes(),
+                size: big_data.len() as u64,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            }],
+            ..Default::default()
+        };
+        let mut damaged = false;
+        let res = store
+            .restore(
+                &ghost,
+                &ghost_manifest,
+                &roots,
+                Placing {
+                    tree: false,
+                    leave: None,
+                    time: None,
+                    remap_out: None,
+                },
+                &mut damaged,
+            )
+            .unwrap();
+        assert!(res.is_none());
+        assert!(
+            !damaged,
+            "concurrently evicted entry must not be counted as damaged"
         );
     }
 }

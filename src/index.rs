@@ -268,12 +268,27 @@ pub fn lru_idx_key(used: i64, id: u64) -> [u8; 16] {
     k
 }
 
-pub fn lru_idx_val(key: &Digest, recipe: &Digest, cost_ms: i64) -> [u8; 72] {
-    let mut v = [0u8; 72];
+pub fn lru_idx_val(key: &Digest, recipe: &Digest, cost_ms: i64, stored_bytes: u64) -> [u8; 80] {
+    let mut v = [0u8; 80];
     v[0..32].copy_from_slice(key);
     v[32..64].copy_from_slice(recipe);
     v[64..72].copy_from_slice(&cost_ms.to_le_bytes());
+    v[72..80].copy_from_slice(&stored_bytes.to_le_bytes());
     v
+}
+
+/// Sum the stored bytes of all unique objects referenced by `entry_id`.
+pub fn entry_stored_bytes(rw: &RwTxn<'_>, tables: &Tables, entry_id: u64) -> Result<u64> {
+    let Some(blob) = rw.get(tables.entry_outputs, &entry_id.to_be_bytes())? else {
+        return Ok(0);
+    };
+    let mut total = 0u64;
+    for chunk in blob.as_chunks::<32>().0 {
+        if let Some(obj) = rw.get(tables.objects, chunk)?.and_then(ObjectRow::decode) {
+            total = total.saturating_add(obj.stored);
+        }
+    }
+    Ok(total)
 }
 
 pub fn build_tag_key(env_tag: &Digest, inv: u64, recipe: &Digest) -> [u8; 72] {
@@ -415,11 +430,16 @@ pub fn touch_entry(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, new_used: 
         &recipe_idx_key(&row.recipe, new_used, row.id),
         &recipe_idx_val(key, new_used),
     )?;
-    rw.del(tables.entries_by_lru, &lru_idx_key(old_used, row.id))?;
+    let old_lru_key = lru_idx_key(old_used, row.id);
+    let stored_bytes = match rw.get(tables.entries_by_lru, &old_lru_key)? {
+        Some(v) if v.len() == 80 => u64::from_le_bytes(v[72..80].try_into().unwrap()),
+        _ => entry_stored_bytes(rw, tables, row.id)?,
+    };
+    rw.del(tables.entries_by_lru, &old_lru_key)?;
     rw.put(
         tables.entries_by_lru,
         &lru_idx_key(new_used, row.id),
-        &lru_idx_val(key, &row.recipe, row.cost_ms),
+        &lru_idx_val(key, &row.recipe, row.cost_ms, stored_bytes),
     )?;
     rw.put(tables.entries, key, &row.encode())
 }
@@ -591,27 +611,30 @@ pub fn insert_object(
 }
 
 /// Link a unique list of object digests to an entry, incrementing each
-/// object's inline refcount. Returns `false` if any object is missing.
+/// object's inline refcount. Returns `Some(total_stored_bytes)` on success,
+/// or `None` if any object is missing.
 pub fn link_entry_outputs(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
     entry_id: u64,
     digests: &[Digest],
-) -> Result<bool> {
+) -> Result<Option<u64>> {
     let mut blob = Vec::with_capacity(digests.len() * 32);
+    let mut total_stored = 0u64;
     for digest in digests {
         let Some(raw) = rw.get(tables.objects, digest)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(mut obj) = ObjectRow::decode(raw) else {
-            return Ok(false);
+            return Ok(None);
         };
         obj.refcount = obj.refcount.saturating_add(1);
+        total_stored = total_stored.saturating_add(obj.stored);
         rw.put(tables.objects, digest, &obj.encode())?;
         blob.extend_from_slice(digest);
     }
     rw.put(tables.entry_outputs, &entry_id.to_be_bytes(), &blob)?;
-    Ok(true)
+    Ok(Some(total_stored))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -645,10 +668,31 @@ pub fn insert_entry(
     rw.put(
         tables.entries_by_lru,
         &lru_idx_key(used, id),
-        &lru_idx_val(key, recipe, cost_ms as i64),
+        &lru_idx_val(key, recipe, cost_ms as i64, 0),
     )?;
     add_counter(rw, tables, b"_entry_count", 1)?;
     Ok(id)
+}
+
+/// Record the exact stored byte footprint on a newly inserted entry's LRU index
+/// row so cost-density eviction (`cost_ms / MiB`) runs in O(1) without rescanning
+/// `entry_outputs`.
+#[allow(clippy::too_many_arguments)]
+pub fn set_entry_lru_bytes(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    entry_id: u64,
+    key: &Digest,
+    recipe: &Digest,
+    used: i64,
+    cost_ms: u64,
+    stored_bytes: u64,
+) -> Result<()> {
+    rw.put(
+        tables.entries_by_lru,
+        &lru_idx_key(used, entry_id),
+        &lru_idx_val(key, recipe, cost_ms as i64, stored_bytes),
+    )
 }
 
 /// Remove an entry, its `builds` seeds, and every object whose refcount hits 0.
@@ -769,34 +813,51 @@ pub fn evict_entries(
     let cutoff = now_us - 60_000_000;
     while used > effective_target {
         // Sample the oldest 256 entries by `used` timestamp and rank them by
-        // the age-tiered `cost_ms` protection score (at most 1 hour boost).
-        let mut window: Vec<(i64, u64, Digest, Digest)> = Vec::with_capacity(256);
+        // cost-density (`cost_ms / MiB`, capped at +60 min) so compact shared
+        // dependencies outrank multi-hundred-MiB one-off linked binaries.
+        let mut raw_window: Vec<(i64, u64, Digest, Digest, i64, Option<u64>)> =
+            Vec::with_capacity(256);
         {
             let mut cur = rw.cursor(tables.entries_by_lru)?;
             let mut item = cur.first()?;
             while let Some((k, v)) = item {
-                if k.len() == 16 && v.len() == 72 {
+                if k.len() == 16 && (v.len() == 72 || v.len() == 80) {
                     let entry_used = u64::from_be_bytes(k[0..8].try_into().unwrap()) as i64;
                     let id = u64::from_be_bytes(k[8..16].try_into().unwrap());
                     let key: Digest = v[0..32].try_into().unwrap();
                     let recipe: Digest = v[32..64].try_into().unwrap();
                     let cost_ms = i64::from_le_bytes(v[64..72].try_into().unwrap());
-                    let score = if entry_used >= cutoff {
-                        entry_used
-                    } else {
-                        let bonus = cost_ms.max(0).saturating_mul(10_000).min(3_600_000_000);
-                        entry_used.saturating_add(bonus)
-                    };
-                    window.push((score, id, key, recipe));
-                    if window.len() >= 256 {
+                    let stored_bytes =
+                        (v.len() == 80).then(|| u64::from_le_bytes(v[72..80].try_into().unwrap()));
+                    raw_window.push((entry_used, id, key, recipe, cost_ms, stored_bytes));
+                    if raw_window.len() >= 256 {
                         break;
                     }
                 }
                 item = cur.next()?;
             }
         }
-        if window.is_empty() {
+        if raw_window.is_empty() {
             break;
+        }
+        let mut window: Vec<(i64, u64, Digest, Digest)> = Vec::with_capacity(raw_window.len());
+        for (entry_used, id, key, recipe, cost_ms, stored_opt) in raw_window {
+            let stored_bytes = match stored_opt {
+                Some(b) => b,
+                None => entry_stored_bytes(rw, tables, id)?,
+            };
+            let score = if entry_used >= cutoff {
+                entry_used
+            } else {
+                let mib = (stored_bytes.max(1 << 20) as u128) >> 20;
+                let density_ms_per_mib = (cost_ms.max(0) as u128) / mib;
+                // 1000 ms/MiB => +1000s (~16.7 min), capped at +3600s (1 hour).
+                let bonus = density_ms_per_mib
+                    .saturating_mul(1_000_000)
+                    .min(3_600_000_000) as i64;
+                entry_used.saturating_add(bonus)
+            };
+            window.push((score, id, key, recipe));
         }
         window.sort_unstable_by_key(|&(score, id, _, _)| (score, id));
         let mut removed_any = false;

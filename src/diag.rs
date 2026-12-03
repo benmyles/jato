@@ -249,13 +249,127 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+#[derive(Default)]
+struct BuildScriptMeta {
+    rustc_env_keys: HashSet<Vec<u8>>,
+    emits_cfg_or_flags: bool,
+    rerun_if_changed: Vec<PathBuf>,
+}
+
+/// Inspect Cargo's build-script stdout file (`<target>/<out_dir>/../run/stdout`
+/// in modern Cargo build-dir layout, or `<target>/<out_dir>/../output` in legacy
+/// layout) to distinguish `cargo:rustc-env=` variables (injected by Cargo from
+/// `build.rs`, never set in the caller's shell) from user shell `env!()` vars,
+/// and to collect `rerun-if-changed` paths when `build.rs` emits `rustc-cfg`/
+/// `rustc-flags` or generates `OUT_DIR` files read by `rustc`.
+fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -> BuildScriptMeta {
+    let mut meta = BuildScriptMeta::default();
+    let Some(parent) = target_dir.join(out_dir_rel).parent().map(Path::to_path_buf) else {
+        return meta;
+    };
+    let Ok(file) =
+        File::open(parent.join("run/stdout")).or_else(|_| File::open(parent.join("output")))
+    else {
+        return meta;
+    };
+    let mut buf = Vec::new();
+    if file.take(4 << 20).read_to_end(&mut buf).is_err() {
+        return meta;
+    }
+    for raw_line in buf.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(rest) = line
+            .strip_prefix(b"cargo::")
+            .or_else(|| line.strip_prefix(b"cargo:"))
+        else {
+            continue;
+        };
+        if let Some(env_kv) = rest.strip_prefix(b"rustc-env=") {
+            if let Some(eq) = env_kv.iter().position(|&b| b == b'=')
+                && eq > 0
+            {
+                meta.rustc_env_keys.insert(env_kv[..eq].to_vec());
+            }
+        } else if rest.starts_with(b"rustc-cfg=") || rest.starts_with(b"rustc-flags=") {
+            meta.emits_cfg_or_flags = true;
+        } else if let Some(path_bytes) = rest.strip_prefix(b"rerun-if-changed=")
+            && !path_bytes.is_empty()
+        {
+            meta.rerun_if_changed
+                .push(PathBuf::from(OsStr::from_bytes(path_bytes)));
+        }
+    }
+    meta
+}
+
+/// Normalize a `rustc` path from `--error-format=json` or `.d` depfiles,
+/// resolving `--remap-path-prefix=<WORK>=/proc/self/cwd` back to `workspace_root`
+/// instead of letting `/proc/self/cwd` follow `jato`'s own working directory.
+fn resolve_rustc_path(raw: &Path, workspace_root: &Path) -> PathBuf {
+    let joined = if let Ok(rel) = raw.strip_prefix("/proc/self/cwd") {
+        workspace_root.join(rel)
+    } else if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        workspace_root.join(raw)
+    };
+    fs::canonicalize(&joined).unwrap_or(joined)
+}
+
+/// True when `path` sits inside a Cargo target directory (`target/` or any
+/// ancestor containing `CACHEDIR.TAG`) under `workspace_root`.
+fn is_inside_cargo_target_dir(
+    path: &Path,
+    workspace_root: &Path,
+    cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == workspace_root || !dir.starts_with(workspace_root) {
+            break;
+        }
+        if let Some(&cached) = cache.get(dir) {
+            if cached {
+                return true;
+            }
+        } else {
+            let is_target =
+                dir.file_name() == Some(OsStr::new("target")) || dir.join("CACHEDIR.TAG").is_file();
+            cache.insert(dir.to_path_buf(), is_target);
+            if is_target {
+                return true;
+            }
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
 // ---- recording CheckPlan from observed workspace unit compilation ----------
 
 /// Record/update a `CheckPlan` in `index-v3.mdbx` when a workspace `rustc` or
 /// `clippy-driver` compilation succeeds. Negligible overhead (~200 µs, ~1-2 KiB)
 /// and skipped automatically for third-party registry/git dependencies and build
 /// scripts.
-pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: &Report) {
+pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: Option<&Report>) {
+    record_from_unit_inner(job, store, manifest, report, false);
+}
+
+/// On a `Scope::Unit` cache hit for a workspace crate, refresh its workspace
+/// `CheckPlan` ONLY if missing or its structural guards no longer match (e.g.
+/// after merging `Cargo.lock`/`Cargo.toml` when Cargo gets a 100% cache hit),
+/// keeping steady-state hits 100% read-only.
+pub fn refresh_from_hit(job: &Job, store: &Store, manifest: &Manifest) {
+    record_from_unit_inner(job, store, manifest, None, true);
+}
+
+fn record_from_unit_inner(
+    job: &Job,
+    store: &Store,
+    manifest: &Manifest,
+    report: Option<&Report>,
+    only_if_missing_or_stale: bool,
+) {
     if job.scope != Scope::Unit
         || job.tool
         || !job.facts.compiles()
@@ -574,72 +688,131 @@ pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: &
     // sibling worktrees can reflink them straight from `objects/`!
     let mut target_deps_map: BTreeMap<PathBuf, TargetDep> = BTreeMap::new();
     let stamps = store.stamps();
-    for (path, access) in &report.paths {
-        if !access.read {
-            continue;
-        }
-        let (r, rel) = job.roots.split(path);
-        if r != roots::TARGET {
-            continue;
-        }
-        if rel
-            .components()
-            .any(|c| c.as_os_str() == OsStr::new("incremental"))
-        {
-            continue;
-        }
-        let Some(stamp) = access.stamp else {
-            continue;
-        };
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let raw_digest = stamps
-            .get(&stamp)
-            .or_else(|| {
-                stamps
-                    .get_matching(stamp.dev, stamp.ino, |k| {
-                        k.same_contents(&stamp) && stamp.ctime >= k.ctime
-                    })
-                    .map(|(_, d)| d)
-            })
-            .or_else(|| {
-                if path.extension() == Some(OsStr::new("rlib")) {
-                    let s = Stamp::of(&meta);
-                    stamps.get(&s)
-                } else {
-                    manifest.inputs.iter().find_map(|inp| {
-                        if inp.root == roots::TARGET && inp.path == rel {
-                            if let State::File(d) = inp.state {
-                                Some(d)
+    let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if let Some(report) = report {
+        for (path, access) in &report.paths {
+            if !access.read {
+                continue;
+            }
+            let (r, rel) = job.roots.split(path);
+            if r != roots::TARGET {
+                continue;
+            }
+            if rel
+                .components()
+                .any(|c| c.as_os_str() == OsStr::new("incremental"))
+            {
+                continue;
+            }
+            let Some(stamp) = access.stamp else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let raw_digest = stamps
+                .get(&stamp)
+                .or_else(|| {
+                    stamps
+                        .get_matching(stamp.dev, stamp.ino, |k| {
+                            k.same_contents(&stamp) && stamp.ctime >= k.ctime
+                        })
+                        .map(|(_, d)| d)
+                })
+                .or_else(|| {
+                    if path.extension() == Some(OsStr::new("rlib")) {
+                        let s = Stamp::of(&meta);
+                        stamps.get(&s)
+                    } else {
+                        manifest.inputs.iter().find_map(|inp| {
+                            if inp.root == roots::TARGET && inp.path == rel {
+                                if let State::File(d) = inp.state {
+                                    Some(d)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
-                        } else {
-                            None
-                        }
-                    })
-                }
-            });
-        let Some(digest) = raw_digest else {
-            continue;
-        };
-        if !store.has_object(&digest) {
-            continue;
+                        })
+                    }
+                });
+            let Some(digest) = raw_digest else {
+                continue;
+            };
+            if !store.has_object(&digest) {
+                continue;
+            }
+            target_deps_map.insert(
+                rel.to_path_buf(),
+                TargetDep {
+                    rel_path: rel.to_path_buf(),
+                    digest,
+                    size: meta.len(),
+                    mode: meta.mode() & 0o777,
+                },
+            );
         }
-        target_deps_map.insert(
-            rel.to_path_buf(),
-            TargetDep {
-                rel_path: rel.to_path_buf(),
-                digest,
-                size: meta.len(),
-                mode: meta.mode() & 0o777,
-            },
-        );
+    } else {
+        for inp in &manifest.inputs {
+            if inp.root != roots::TARGET {
+                continue;
+            }
+            if inp
+                .path
+                .components()
+                .any(|c| c.as_os_str() == OsStr::new("incremental"))
+            {
+                continue;
+            }
+            let State::File(inp_digest) = inp.state else {
+                continue;
+            };
+            let full = canon_target.join(&inp.path);
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let raw_digest = if full.extension() == Some(OsStr::new("rlib")) {
+                let s = Stamp::of(&meta);
+                stamps.get(&s)
+            } else {
+                Some(inp_digest)
+            };
+            let Some(digest) = raw_digest else {
+                continue;
+            };
+            if !store.has_object(&digest) {
+                continue;
+            }
+            target_deps_map.insert(
+                inp.path.clone(),
+                TargetDep {
+                    rel_path: inp.path.clone(),
+                    digest,
+                    size: meta.len(),
+                    mode: meta.mode() & 0o777,
+                },
+            );
+        }
     }
+
+    // Parse Cargo's build-script `output` file (when this crate has an `OUT_DIR`)
+    // so `cargo:rustc-env=` variables aren't confused with shell env vars, and
+    // `rerun-if-changed` workspace files are guarded when `build.rs` emits
+    // `rustc-cfg`/`rustc-flags` or generates `OUT_DIR` files read by `rustc`.
+    let bs_meta = out_dir_rel
+        .as_deref()
+        .map(|out_rel| parse_build_script_output(&canon_target, out_rel))
+        .unwrap_or_default();
+    let has_out_dir_deps = out_dir_rel
+        .as_deref()
+        .is_some_and(|out_rel| target_deps_map.keys().any(|p| p.starts_with(out_rel)));
 
     // Build structural guard file list for <1 ms invalidation via `stamps-v3.cache`.
     let mut guard_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -663,6 +836,25 @@ pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: &
             pkg_dir.join("build.rs")
         };
         guard_paths.insert(build_rs);
+        if bs_meta.emits_cfg_or_flags || has_out_dir_deps {
+            let pkg_abs = canon_work.join(pkg_dir);
+            for raw_watch in &bs_meta.rerun_if_changed {
+                let abs = if raw_watch.is_absolute() {
+                    raw_watch.clone()
+                } else {
+                    pkg_abs.join(raw_watch)
+                };
+                let canon = fs::canonicalize(&abs).unwrap_or(abs);
+                if let Ok(rel) = canon.strip_prefix(&canon_work)
+                    && !rel
+                        .components()
+                        .any(|c| c.as_os_str() == OsStr::new(".git"))
+                    && canon.is_file()
+                {
+                    guard_paths.insert(rel.to_path_buf());
+                }
+            }
+        }
     }
     let mut guard_files = Vec::with_capacity(guard_paths.len());
     for rel in guard_paths {
@@ -677,12 +869,14 @@ pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: &
     // Only watch user-controlled env vars (e.g. `env!("FOO")`) against the
     // caller's shell environment; Cargo-synthesized env vars (`CARGO_*`,
     // `CLIPPY_*`, `OUT_DIR`, `TARGET`, `HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`,
-    // `RUSTC*`) are already captured and replayed verbatim in `plan.env`.
+    // `RUSTC*`) and `cargo:rustc-env=` vars emitted by `build.rs` are already
+    // captured and replayed verbatim in `plan.env`.
     let is_cargo_managed_env = |k: &[u8]| -> bool {
         k.starts_with(b"CARGO_")
             || k.starts_with(b"CLIPPY_")
             || k.starts_with(b"RUSTC")
             || k.starts_with(b"DEP_")
+            || bs_meta.rustc_env_keys.contains(k)
             || matches!(
                 k,
                 b"CARGO"
@@ -704,7 +898,6 @@ pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: &
         .cloned()
         .collect();
 
-    let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     let plan = CheckPlan {
         version: CHECK_PLAN_VERSION,
         recorded_at_secs: now_secs(),
@@ -730,8 +923,22 @@ pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: &
         target_deps: target_deps_map.into_values().collect(),
         guard_files,
         watched_env,
-        captured_target_dir: canon_target,
+        captured_target_dir: canon_target.clone(),
     };
+
+    let tid = plan.target_id_hash();
+    let ws_key = plan_db_key(SCOPE_WORKSPACE, &canon_work, &tid);
+    if only_if_missing_or_stale
+        && let Some(existing_bytes) = store.get_check_plan(&ws_key)
+        && let Some(existing) = CheckPlan::decode(&existing_bytes)
+        && plan
+            .recorded_at_secs
+            .saturating_sub(existing.recorded_at_secs)
+            < 3600
+        && plan_guards_valid(&existing, &canon_work, &canon_target, stamps, false)
+    {
+        return;
+    }
 
     let encoded = match plan.encode() {
         Ok(b) => b,
@@ -740,8 +947,6 @@ pub fn record_from_unit(job: &Job, store: &Store, manifest: &Manifest, report: &
             return;
         }
     };
-    let tid = plan.target_id_hash();
-    let ws_key = plan_db_key(SCOPE_WORKSPACE, &canon_work, &tid);
     crate::command::log(
         "diag-rec",
         format_args!(
@@ -898,6 +1103,9 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             .file_type()
             .with_context(|| format!("examining {}", path.display()))?;
         if ft.is_dir() {
+            if path.join("CACHEDIR.TAG").is_file() {
+                continue;
+            }
             collect_rs_files(&path, out)?;
         } else if ft.is_file() && path.extension().is_some_and(|e| e == "rs") {
             out.push(fs::canonicalize(&path).unwrap_or(path));
@@ -912,6 +1120,7 @@ fn parse_git_porcelain_z(
     workspace_root: &Path,
 ) -> BTreeSet<PathBuf> {
     let mut present = BTreeSet::new();
+    let mut target_dir_cache: HashMap<PathBuf, bool> = HashMap::new();
     let mut entries = stdout.split(|&b| b == 0);
     while let Some(entry) = entries.next() {
         if entry.len() < 4 {
@@ -924,6 +1133,7 @@ fn parse_git_porcelain_z(
             && let Ok(canon) = fs::canonicalize(&path)
             && canon.starts_with(workspace_root)
             && canon.is_file()
+            && !is_inside_cargo_target_dir(&canon, workspace_root, &mut target_dir_cache)
         {
             present.insert(canon);
         }
@@ -1160,6 +1370,7 @@ struct DiagRunResult {
     unverified_files: Vec<String>,
     source_tag: &'static str,
     mode_tag: &'static str,
+    fallback_reason: Option<&'static str>,
 }
 
 enum DirectOutcome {
@@ -1167,45 +1378,71 @@ enum DirectOutcome {
     Fallback(&'static str),
 }
 
+struct LoadedPlan {
+    plan: CheckPlan,
+    relocated: bool,
+    guards_valid: bool,
+}
+
 fn load_workspace_plans(
     store: &Store,
     workspace_root: &Path,
+    effective_target: &Path,
     want_clippy: bool,
-) -> (Vec<CheckPlan>, bool) {
+) -> Vec<LoadedPlan> {
     let now = now_secs();
-    let mut relocated = false;
-    let mut raw = store.list_check_plans(&scope_prefix(SCOPE_WORKSPACE, workspace_root));
-    if raw.is_empty()
-        && let Some(git_dir) = crate::ra::git_common_dir(workspace_root)
-    {
-        raw = store.list_check_plans(&scope_prefix(SCOPE_REPO, &git_dir));
-        relocated = !raw.is_empty();
+    let stamps = store.stamps();
+    let mut candidates: Vec<(bool, CheckPlan)> = Vec::new();
+    for blob in store.list_check_plans(&scope_prefix(SCOPE_WORKSPACE, workspace_root)) {
+        if let Some(plan) = CheckPlan::decode(&blob)
+            && plan.is_clippy == want_clippy
+            && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+        {
+            candidates.push((false, plan));
+        }
     }
-    let mut best: HashMap<[u8; 16], CheckPlan> = HashMap::new();
-    for blob in raw {
-        let Some(plan) = CheckPlan::decode(&blob) else {
-            continue;
-        };
-        if plan.is_clippy != want_clippy {
-            continue;
-        }
-        if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
-            continue;
-        }
-        let tid = plan.target_id_hash();
-        match best.get(&tid) {
-            Some(prev) if prev.recorded_at_secs >= plan.recorded_at_secs => (),
-            _ => {
-                best.insert(tid, plan);
+    if let Some(git_dir) = crate::ra::git_common_dir(workspace_root) {
+        for blob in store.list_check_plans(&scope_prefix(SCOPE_REPO, &git_dir)) {
+            if let Some(plan) = CheckPlan::decode(&blob)
+                && plan.is_clippy == want_clippy
+                && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+            {
+                candidates.push((true, plan));
             }
         }
     }
-    (best.into_values().collect(), relocated)
+    let mut best: HashMap<[u8; 16], LoadedPlan> = HashMap::new();
+    for (relocated, plan) in candidates {
+        let guards_valid =
+            plan_guards_valid(&plan, workspace_root, effective_target, stamps, relocated);
+        let tid = plan.target_id_hash();
+        let rank = (guards_valid, !relocated, plan.recorded_at_secs);
+        match best.get(&tid) {
+            Some(prev)
+                if (
+                    prev.guards_valid,
+                    !prev.relocated,
+                    prev.plan.recorded_at_secs,
+                ) >= rank => {}
+            _ => {
+                best.insert(
+                    tid,
+                    LoadedPlan {
+                        plan,
+                        relocated,
+                        guards_valid,
+                    },
+                );
+            }
+        }
+    }
+    best.into_values().collect()
 }
 
 fn plan_guards_valid(
     plan: &CheckPlan,
     workspace_root: &Path,
+    effective_target: &Path,
     stamps: &crate::stamps::StampCache,
     relocated: bool,
 ) -> bool {
@@ -1232,9 +1469,29 @@ fn plan_guards_valid(
         }
     }
     // 3. Verify `env!()` / `option_env!()` variables match current process env.
+    //    For pre-0.22.2 plans that inadvertently recorded `cargo:rustc-env=`
+    //    build-script variables in `watched_env`, consult `<out_dir>/../output`
+    //    lazily so existing plans work immediately without a cold replan wave.
+    let mut legacy_bs_env: Option<HashSet<Vec<u8>>> = None;
     for (k, expected) in &plan.watched_env {
         let cur = env::var_os(OsStr::from_bytes(k)).map(|v| v.as_bytes().to_vec());
         if &cur != expected {
+            if cur.is_none()
+                && expected.is_some()
+                && let Some(ref out_rel) = plan.out_dir_rel
+            {
+                let keys = legacy_bs_env.get_or_insert_with(|| {
+                    let mut m = parse_build_script_output(effective_target, out_rel).rustc_env_keys;
+                    if m.is_empty() && plan.captured_target_dir != effective_target {
+                        m = parse_build_script_output(&plan.captured_target_dir, out_rel)
+                            .rustc_env_keys;
+                    }
+                    m
+                });
+                if keys.contains(k) {
+                    continue;
+                }
+            }
             return false;
         }
     }
@@ -1363,15 +1620,7 @@ fn parse_rustc_json_diagnostics(
         let Some(fname) = span.get("file_name").and_then(Value::as_str) else {
             continue;
         };
-        let full_path = {
-            let p = Path::new(fname);
-            let joined = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                workspace_root.join(p)
-            };
-            fs::canonicalize(&joined).unwrap_or(joined)
-        };
+        let full_path = resolve_rustc_path(Path::new(fname), workspace_root);
         if !filter_set.is_empty() && !filter_set.contains(&full_path) {
             if sev_num == 1 {
                 saw_other_error = true;
@@ -1447,12 +1696,7 @@ fn parse_depfile_sources(depfile: &Path, workspace_root: &Path, covered: &mut Ha
             }
         }
         let p = Path::new(OsStr::from_bytes(&unescaped));
-        let full = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            workspace_root.join(p)
-        };
-        covered.insert(fs::canonicalize(&full).unwrap_or(full));
+        covered.insert(resolve_rustc_path(p, workspace_root));
     }
 }
 
@@ -1509,10 +1753,13 @@ fn try_direct_diag(
     editor_buffers: &BTreeMap<PathBuf, String>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<DirectOutcome> {
-    let (plans, relocated) = load_workspace_plans(store, workspace_root, want_clippy);
-    if plans.is_empty() {
+    let effective_target = resolve_target_dir(workspace_root);
+    let loaded = load_workspace_plans(store, workspace_root, &effective_target, want_clippy);
+    if loaded.is_empty() {
         return Ok(DirectOutcome::Fallback("no recorded CheckPlan"));
     }
+    let plans: Vec<CheckPlan> = loaded.iter().map(|l| l.plan.clone()).collect();
+    let guards_ok: Vec<bool> = loaded.iter().map(|l| l.guards_valid).collect();
 
     // Index plans by index & produced stem for DAG resolution.
     let mut by_stem: HashMap<String, usize> = HashMap::new();
@@ -1616,7 +1863,6 @@ fn try_direct_diag(
     // 2. Pull in any dirty or unbuilt upstream workspace dependencies so
     //    multi-crate edits compile cleanly in topological order.
     let stamps = store.stamps();
-    let effective_target = resolve_target_dir(workspace_root);
     let mut to_run: BTreeSet<usize> = selected.clone();
     let mut queue: Vec<usize> = selected.iter().copied().collect();
     let mut visited: HashSet<usize> = selected.iter().copied().collect();
@@ -1651,7 +1897,7 @@ fn try_direct_diag(
         if plan.target_kind == "proc-macro" {
             return Ok(DirectOutcome::Fallback("proc-macro crate requires Cargo"));
         }
-        if !plan_guards_valid(plan, workspace_root, stamps, relocated) {
+        if !guards_ok[idx] {
             return Ok(DirectOutcome::Fallback("structural guard file changed"));
         }
     }
@@ -2039,6 +2285,7 @@ fn try_direct_diag(
         } else {
             "rustc-direct"
         },
+        fallback_reason: None,
     }))
 }
 
@@ -2522,6 +2769,7 @@ fn run_cargo_diag(
             "cargo-check"
         },
         mode_tag: if want_clippy { "clippy" } else { "check" },
+        fallback_reason: None,
     })
 }
 
@@ -2693,7 +2941,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             DirectOutcome::Complete(res) => res,
             DirectOutcome::Fallback(reason) => {
                 crate::command::log("diag", format_args!("Cargo fallback: {reason}"));
-                run_cargo_diag(
+                let mut res = run_cargo_diag(
                     &mut store,
                     &workspace_root,
                     &canon_cwd,
@@ -2707,7 +2955,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     timeout_secs,
                     &editor_buffers,
                     editor_overlay.as_ref(),
-                )?
+                )?;
+                res.fallback_reason = Some(reason);
+                res
             }
         }
     } else {
@@ -2770,6 +3020,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         });
         if !used_editor_buffers.is_empty() {
             payload["editor_buffers"] = json!(used_editor_buffers);
+        }
+        if let Some(reason) = run.fallback_reason {
+            payload["fallback_reason"] = json!(reason);
         }
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -2879,12 +3132,12 @@ mod tests {
         let key = plan_db_key(SCOPE_WORKSPACE, &ws, &tid);
         store.put_check_plans(&[(&key, &encoded)]);
 
-        let (loaded, relocated) = load_workspace_plans(&store, &ws, false);
-        assert!(!relocated);
+        let loaded = load_workspace_plans(&store, &ws, &ws.join("target"), false);
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].package_name, "demo");
-        assert_eq!(loaded[0].produced_rmeta_name, "libdemo-abc123.rmeta");
-        assert!(load_workspace_plans(&store, &ws, true).0.is_empty());
+        assert!(!loaded[0].relocated);
+        assert_eq!(loaded[0].plan.package_name, "demo");
+        assert_eq!(loaded[0].plan.produced_rmeta_name, "libdemo-abc123.rmeta");
+        assert!(load_workspace_plans(&store, &ws, &ws.join("target"), true).is_empty());
     }
 
     #[test]
@@ -2931,5 +3184,92 @@ mod tests {
         let raw = b"RD src/gone.rs\0src/old.rs\0 M src/kept.rs\0";
         let got = parse_git_porcelain_z(raw, &ws, &ws);
         assert_eq!(got, BTreeSet::from([kept]));
+    }
+
+    #[test]
+    fn parse_build_script_output_and_legacy_guard_skip_rustc_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(tmp.path()).unwrap();
+        let target = ws.join("target");
+        let build_dir = target.join("debug/build/demo-abc");
+        let out_dir = build_dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            build_dir.join("output"),
+            "cargo:rerun-if-changed=src/rules.rs\ncargo:rustc-env=APP_RULES=deadbeef\ncargo::rustc-env=APP_TABLES=users posts\ncargo::rustc-cfg=feature_x\n",
+        )
+        .unwrap();
+
+        let meta = parse_build_script_output(&target, Path::new("debug/build/demo-abc/out"));
+        assert!(meta.rustc_env_keys.contains(&b"APP_RULES"[..]));
+        assert!(meta.rustc_env_keys.contains(&b"APP_TABLES"[..]));
+        assert!(meta.emits_cfg_or_flags);
+        assert_eq!(meta.rerun_if_changed, vec![PathBuf::from("src/rules.rs")]);
+
+        // Legacy pre-0.22.2 CheckPlan with `APP_RULES` in `watched_env` must
+        // pass `plan_guards_valid` when `<out_dir>/../output` declares it via
+        // `cargo:rustc-env=`, even though `APP_RULES` is unset in the shell.
+        let fake_bin = ws.join("rustc-bin");
+        fs::write(&fake_bin, b"bin").unwrap();
+        let plan = CheckPlan {
+            version: CHECK_PLAN_VERSION,
+            recorded_at_secs: now_secs(),
+            is_clippy: false,
+            package_name: "demo".into(),
+            package_manifest: PathBuf::from("Cargo.toml"),
+            crate_name: "demo".into(),
+            target_kind: "lib".into(),
+            test_harness: false,
+            crate_root: PathBuf::from("src/lib.rs"),
+            extra_filename: "-abc".into(),
+            produced_rmeta_name: "libdemo-abc.rmeta".into(),
+            produced_stem: "libdemo-abc".into(),
+            profile_deps_rel: PathBuf::from("debug/deps"),
+            program: fake_bin.clone(),
+            rustc_stamp: program_stamp(&fake_bin).unwrap(),
+            args: Vec::new(),
+            cwd: PathBuf::new(),
+            env: vec![(b"APP_RULES".to_vec(), b"deadbeef".to_vec())],
+            out_dir_rel: Some(PathBuf::from("debug/build/demo-abc/out")),
+            sources: Vec::new(),
+            externs: Vec::new(),
+            target_deps: Vec::new(),
+            guard_files: Vec::new(),
+            watched_env: vec![(b"APP_RULES".to_vec(), Some(b"deadbeef".to_vec()))],
+            captured_target_dir: target.clone(),
+        };
+        let store = Store::at(ws.join("cache")).unwrap();
+        assert!(plan_guards_valid(
+            &plan,
+            &ws,
+            &target,
+            store.stamps(),
+            false
+        ));
+    }
+
+    #[test]
+    fn resolve_rustc_path_maps_proc_self_cwd_and_git_skips_cargo_target_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(ws.join("crates/a/src")).unwrap();
+        fs::create_dir_all(ws.join("target-lint/debug/build/foo/out")).unwrap();
+        let real_rs = ws.join("crates/a/src/lib.rs");
+        let generated_rs = ws.join("target-lint/debug/build/foo/out/gen.rs");
+        fs::write(&real_rs, "pub fn a() {}\n").unwrap();
+        fs::write(&generated_rs, "pub fn gen() {}\n").unwrap();
+        fs::write(
+            ws.join("target-lint/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_rustc_path(Path::new("/proc/self/cwd/crates/a/src/lib.rs"), &ws),
+            real_rs
+        );
+        let raw = b"?? target-lint/debug/build/foo/out/gen.rs\0 M crates/a/src/lib.rs\0";
+        let got = parse_git_porcelain_z(raw, &ws, &ws);
+        assert_eq!(got, BTreeSet::from([real_rs]));
     }
 }

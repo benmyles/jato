@@ -1375,6 +1375,10 @@ fn search(
         store.count(job.counter("hit"), 1);
         store.count("saved_ms", restored.cost_ms);
         store.count("restored_bytes", restored.bytes);
+        if job.scope == Scope::Unit && !job.tool {
+            #[cfg(target_os = "linux")]
+            crate::diag::refresh_from_hit(job, store, &manifest);
+        }
         if tree {
             job.explain("restored the complete build");
             note_build(&job.roots, recipe, &candidate.key);
@@ -6787,7 +6791,7 @@ pub fn finish(
             );
             if job.scope == Scope::Unit && !job.tool {
                 #[cfg(target_os = "linux")]
-                crate::diag::record_from_unit(job, store, manifest, report);
+                crate::diag::record_from_unit(job, store, manifest, Some(report));
             }
             if job.scope == Scope::Build {
                 // What a later build could start from this one by.
@@ -6910,6 +6914,8 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         store.flush();
         let priority = if !job.tool && job.facts.metadata_only() {
             crate::jobs::Priority::FastMetadata
+        } else if !job.tool && job.facts.heavy_link() {
+            crate::jobs::Priority::HeavyLink
         } else {
             crate::jobs::Priority::Normal
         };

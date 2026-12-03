@@ -1010,9 +1010,18 @@ fn report(stats: &cas::Stats) -> String {
         } else {
             String::new()
         };
+        let link_suffix = if permits.link_minted > 0 {
+            format!(
+                " (+{} link-gate, {} held)",
+                permits.link_minted,
+                permits.link_held.unwrap_or(0)
+            )
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "Permits    {} configured, {} in shared pipe, {held} held, {free} available, {} waiting{fast_suffix}",
+            "Permits    {} configured, {} in shared pipe, {held} held, {free} available, {} waiting{fast_suffix}{link_suffix}",
             permits.minted,
             permits.in_pipe,
             permits
