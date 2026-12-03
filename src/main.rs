@@ -1278,7 +1278,7 @@ fn report(stats: &cas::Stats) -> String {
         "incremental_swept_bytes",
     ];
     for (name, value) in &stats.counters {
-        if !SHOWN.contains(&name.as_str()) {
+        if *value > 0 && !SHOWN.contains(&name.as_str()) {
             let _ = writeln!(out, "{name:<18} {value}");
         }
     }

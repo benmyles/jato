@@ -4015,6 +4015,9 @@ impl Store {
                 item = cur.next()?;
             }
         }
+        for &name in crate::stamps::COUNTER_NAMES {
+            counters.entry(name.to_owned()).or_insert(0);
+        }
         for (name, val) in self.stamps.read_counters() {
             *counters.entry(name.to_owned()).or_default() += val;
         }

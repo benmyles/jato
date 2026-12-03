@@ -1,5 +1,14 @@
 # Jato checklist
 
+## 0.22.10
+
+- [x] Surface blocking upstream crate error diagnostics in both `--json` (`diagnostics` + `errors`) and text output whenever `jato diag` halts before selected downstream targets run (both direct and Cargo fallback paths, `src/diag.rs`).
+- [x] Report `"unchecked_packages"`, failed upstream `"packages"`, `"unverified_files"`, and `note: stopped after an upstream crate failed; not checked: ...` on the Cargo fallback path (`run_cargo_once` / `run_cargo_diag`, skipping non-error `custom-build` events, `src/diag.rs`).
+- [x] Preserve observed transitive `target_deps` and `(captured_inc_mark, captured_target_dir)` across `refresh_from_hit()` and `store_check_plan()` (`enrich_plan_from_existing`), rank plans with transitive `target_deps` ahead of older truncated hit plans, and include materialized `-L` search directories from `plan.args` in `plan_mat_dirs` (`src/diag.rs`).
+- [x] Fix `capture_unit_inc_mark()` to read depth-1 crate dirs from `report.state` instead of `report.paths` (which ignores `incremental/`), and prefer the fresher of `.jato-inc-v2` sibling diag overlays vs CAS `state_recipe` in `seed_overlay_inc_for_crate()` (`src/diag.rs`).
+- [x] Emit all known `stamps::COUNTER_NAMES` at `0` in `jato stats --json` (`src/cas.rs`) while keeping zero-valued trailing counters omitted from human-readable `jato stats` (`src/main.rs`).
+- [x] Add regression tests `diag_halted_upstream_reports_diagnostics_and_unchecked_on_direct_and_cargo_paths` and `diag_unit_hit_preserves_transitive_target_deps_and_captured_inc_mark` (`tests/cargo.rs`, `src/diag.rs`).
+
 ## 0.22.9
 
 - [x] Fix `jato diag` false `"missing optimized MIR"` errors caused by adopting `--emit=link` `dep-graph.bin` files into `--emit=metadata` compilations (`src/diag.rs`, `src/stamps.rs`, `src/main.rs`): record `is_metadata_only` and `captured_inc_mark` in `CheckPlan`, enforce `MarkAdoption` (`ExactOrCaptured` for `target/` and `captured_target_dir`; `SameOptionsDifferentRoot` only for metadata-only CAS `state_recipe` and `.jato-inc-v2` sibling diag overlays whose `.jato-opts` matches `diag_inc_opts_hash`), self-clean pre-0.22.9 `overlay/inc/` directories via `.jato-inc-v2`, prefer `is_metadata_only` plans in `PrimaryPlanRank`, and fall back cleanly to Cargo with dedicated counter `diag_fb_rustc_inc` (`rustc_inc=<N>` in `jato stats`) if `rustc` ever emits `"missing optimized MIR"` or `"incremental compilation error"` (wiping that crate's `overlay/inc/` dir).

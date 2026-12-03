@@ -12787,3 +12787,373 @@ fn diag_whole_build_restore_adopts_workspace_plans_immune_to_sibling_branch_edit
         "wt2 must warm-seed app_lib incremental state from wt1 after whole-build restore: {stats_after_diag}"
     );
 }
+
+#[test]
+fn diag_halted_upstream_reports_diagnostics_and_unchecked_on_direct_and_cargo_paths() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let ws = dir.path().join("ws");
+
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core_lib\", \"mid_lib\", \"app_lib\"]\n",
+    );
+    write(
+        ws.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        ws.join("core_lib/src/lib.rs"),
+        "pub fn base() -> i32 { 1 }\n",
+    );
+    write(
+        ws.join("mid_lib/Cargo.toml"),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    );
+    write(
+        ws.join("mid_lib/src/lib.rs"),
+        "pub fn mid() -> i32 { core_lib::base() + 10 }\n",
+    );
+    write(
+        ws.join("app_lib/Cargo.toml"),
+        "[package]\nname = \"app_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nmid_lib = { path = \"../mid_lib\" }\n",
+    );
+    write(
+        ws.join("app_lib/build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+    );
+    write(
+        ws.join("app_lib/src/lib.rs"),
+        "pub fn app() -> i32 { mid_lib::mid() + 100 }\n",
+    );
+
+    let jato_cmd = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(&ws)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env_remove("CI")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .args(args);
+        cmd
+    };
+
+    // 1. Fresh cache `jato stats --json` MUST include zero-valued known counters
+    //    (e.g. `diag_fb_rustc_inc: 0`, `diag_fb_rustc_extern: 0`), while human
+    //    `jato stats` omits zero-valued trailing raw counters.
+    let fresh_json: serde_json::Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&["stats", "--json"])).stdout).unwrap();
+    assert_eq!(
+        fresh_json["counters"].get("diag_fb_rustc_inc"),
+        Some(&serde_json::json!(0)),
+        "jato stats --json must emit zero-valued diag_fb_rustc_inc: {fresh_json}"
+    );
+    assert_eq!(
+        fresh_json["counters"].get("diag_fb_rustc_extern"),
+        Some(&serde_json::json!(0)),
+        "jato stats --json must emit zero-valued diag_fb_rustc_extern: {fresh_json}"
+    );
+    assert_eq!(
+        fresh_json["counters"].get("coalesce_waits"),
+        Some(&serde_json::json!(0)),
+        "jato stats --json must emit zero-valued coalesce_waits: {fresh_json}"
+    );
+    let fresh_txt = String::from_utf8(success(&mut jato_cmd(&["stats"])).stdout).unwrap();
+    assert!(
+        !fresh_txt.contains("diag_fb_rustc_inc"),
+        "human `jato stats` must stay concise and omit zero trailing counters:\n{fresh_txt}"
+    );
+
+    // 2. Warm CheckPlans cleanly, then plant errors in BOTH upstream `core_lib`
+    //    and downstream `app_lib`.
+    success(&mut jato_cmd(&["check", "--workspace"]));
+    write(
+        ws.join("core_lib/src/lib.rs"),
+        "pub fn base() -> i32 { \"upstream_type_err\" }\n",
+    );
+    write(
+        ws.join("app_lib/src/lib.rs"),
+        "pub fn app() -> i32 { \"downstream_type_err\" }\n",
+    );
+
+    // 3. Direct path with explicit downstream file (`jato diag app_lib/src/lib.rs`):
+    //    MUST surface the blocking upstream `E0308` in `core_lib/src/lib.rs` in
+    //    both `--json` (`diagnostics`) and text output, alongside `unchecked_packages`
+    //    and `unverified_files`.
+    let out_direct = jato_cmd(&["diag", "--json", "app_lib/src/lib.rs"])
+        .output()
+        .unwrap();
+    assert!(
+        !out_direct.status.success(),
+        "direct diag must fail on upstream error"
+    );
+    let v_direct: serde_json::Value = serde_json::from_slice(&out_direct.stdout).unwrap();
+    assert_eq!(v_direct["mode"], "rustc-direct", "{v_direct}");
+    assert_eq!(v_direct["compiler_check"], "failed", "{v_direct}");
+    assert_eq!(
+        v_direct["packages"],
+        serde_json::json!(["core_lib"]),
+        "{v_direct}"
+    );
+    assert_eq!(
+        v_direct["unchecked_packages"],
+        serde_json::json!(["app_lib", "mid_lib"]),
+        "{v_direct}"
+    );
+    assert_eq!(
+        v_direct["unverified_files"],
+        serde_json::json!(["app_lib/src/lib.rs"]),
+        "{v_direct}"
+    );
+    assert_eq!(v_direct["other_files_failed"], true, "{v_direct}");
+    let diags_direct = v_direct["diagnostics"].as_array().unwrap();
+    assert!(
+        diags_direct
+            .iter()
+            .any(|d| d["code"] == "E0308" && d["file"] == "core_lib/src/lib.rs"),
+        "halted direct diag with explicit downstream file must include blocking upstream E0308: {v_direct}"
+    );
+    let out_direct_txt = jato_cmd(&["diag", "app_lib/src/lib.rs"]).output().unwrap();
+    let txt_direct = String::from_utf8_lossy(&out_direct_txt.stdout);
+    assert!(
+        txt_direct.contains("core_lib/src/lib.rs")
+            && txt_direct.contains("E0308")
+            && txt_direct.contains("not checked: app_lib, mid_lib"),
+        "direct text output must print upstream E0308 and unchecked crates:\n{txt_direct}"
+    );
+
+    // 4. Cargo fallback path with `-p app_lib` (`jato diag --check -p app_lib`):
+    //    even though `app_lib` has a `build.rs` (`custom-build` artifact), Cargo
+    //    never checked `app_lib`'s lib target, so `unchecked_packages` MUST list
+    //    `app_lib`, `packages` MUST list `core_lib`, and text MUST print `not checked:`.
+    let out_cargo_pkg = jato_cmd(&["diag", "--check", "--json", "-p", "app_lib"])
+        .output()
+        .unwrap();
+    assert!(
+        !out_cargo_pkg.status.success(),
+        "cargo diag -p app_lib must fail on upstream error"
+    );
+    let v_cargo_pkg: serde_json::Value = serde_json::from_slice(&out_cargo_pkg.stdout).unwrap();
+    assert_eq!(v_cargo_pkg["source"], "cargo-check", "{v_cargo_pkg}");
+    assert_eq!(
+        v_cargo_pkg["packages"],
+        serde_json::json!(["core_lib"]),
+        "cargo fallback must report the failed upstream crate, not unchecked app_lib: {v_cargo_pkg}"
+    );
+    assert_eq!(
+        v_cargo_pkg["unchecked_packages"],
+        serde_json::json!(["app_lib"]),
+        "cargo fallback must report app_lib as unchecked: {v_cargo_pkg}"
+    );
+    assert!(
+        v_cargo_pkg["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "E0308" && d["file"] == "core_lib/src/lib.rs"),
+        "cargo fallback -p must include upstream E0308: {v_cargo_pkg}"
+    );
+    let out_cargo_pkg_txt = jato_cmd(&["diag", "--check", "-p", "app_lib"])
+        .output()
+        .unwrap();
+    let txt_cargo_pkg = String::from_utf8_lossy(&out_cargo_pkg_txt.stdout);
+    assert!(
+        txt_cargo_pkg.contains("core_lib/src/lib.rs")
+            && txt_cargo_pkg.contains("E0308")
+            && txt_cargo_pkg.contains("not checked: app_lib"),
+        "cargo fallback text output must print upstream E0308 and not checked:\n{txt_cargo_pkg}"
+    );
+
+    // 5. Cargo fallback path with explicit downstream file (`jato diag --check app_lib/src/lib.rs`):
+    //    MUST report unchecked crates, unverified file, AND the blocking upstream E0308.
+    let out_cargo_file = jato_cmd(&["diag", "--check", "--json", "app_lib/src/lib.rs"])
+        .output()
+        .unwrap();
+    assert!(!out_cargo_file.status.success());
+    let v_cargo_file: serde_json::Value = serde_json::from_slice(&out_cargo_file.stdout).unwrap();
+    assert_eq!(v_cargo_file["source"], "cargo-check", "{v_cargo_file}");
+    assert!(
+        v_cargo_file["unchecked_packages"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x == "app_lib")),
+        "cargo fallback with file must list app_lib in unchecked_packages: {v_cargo_file}"
+    );
+    assert_eq!(
+        v_cargo_file["unverified_files"],
+        serde_json::json!(["app_lib/src/lib.rs"]),
+        "{v_cargo_file}"
+    );
+    assert!(
+        v_cargo_file["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "E0308" && d["file"] == "core_lib/src/lib.rs"),
+        "cargo fallback with file must surface blocking upstream E0308: {v_cargo_file}"
+    );
+}
+
+#[test]
+fn diag_unit_hit_preserves_transitive_target_deps_and_captured_inc_mark() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let ext_leaf = dir.path().join("ext_leaf");
+    let ext_mid = dir.path().join("ext_mid");
+    let wt1 = dir.path().join("wt1");
+    let wt2 = dir.path().join("wt2");
+    let wt3 = dir.path().join("wt3");
+
+    // External (non-workspace) 2-level dependency chain: `app_top -> ext_mid -> ext_leaf`.
+    // `app_top` calls `ext_mid::make()` returning `ext_leaf::Token`, forcing `rustc`
+    // to load transitive `libext_leaf-*.rmeta` via `-L dependency=` even though
+    // `ext_leaf` is NOT a direct `--extern` of `app_top`!
+    write(
+        ext_leaf.join("Cargo.toml"),
+        "[package]\nname = \"ext_leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        ext_leaf.join("src/lib.rs"),
+        "#[derive(Debug, Clone, Copy)]\npub struct Token(pub u32);\n",
+    );
+    write(
+        ext_mid.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"ext_mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\next_leaf = {{ path = {:?} }}\n",
+            ext_leaf.display()
+        ),
+    );
+    write(
+        ext_mid.join("src/lib.rs"),
+        "pub fn make(v: u32) -> ext_leaf::Token { ext_leaf::Token(v) }\n",
+    );
+
+    write(
+        wt1.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app_top\"]\n",
+    );
+    write(
+        wt1.join("app_top/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app_top\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\next_mid = {{ path = {:?} }}\n",
+            ext_mid.display()
+        ),
+    );
+    write(
+        wt1.join("app_top/src/lib.rs"),
+        "pub fn run(v: u32) -> u32 { let t = ext_mid::make(v); t.0 }\n",
+    );
+
+    let mut lock_cmd = Command::new(env!("CARGO"));
+    lock_cmd.current_dir(&wt1).args(["generate-lockfile"]);
+    success(&mut lock_cmd);
+    git(&wt1, &["init", "-q"]);
+    git(&wt1, &["add", "Cargo.toml", "Cargo.lock", "app_top"]);
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt2", wt2.to_str().unwrap()],
+    );
+    git(
+        &wt1,
+        &["worktree", "add", "-q", "-b", "wt3", wt3.to_str().unwrap()],
+    );
+
+    let jato_cmd = |work: &Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(work)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            // Disable CAS `state_recipe` (Priority 2b) so cold `wt3` can ONLY
+            // warm-seed via Priority 2a (`captured_target_dir` + `captured_inc_mark`
+            // captured from `report.state` in `wt1` and preserved across `wt2`'s hit!).
+            .env("JATO_STATE_MIN_MS", "999999999")
+            .env_remove("CI")
+            .env_remove("CARGO_INCREMENTAL")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_SESSION")
+            .env_remove("JATO_REMOTE")
+            .env_remove("JATO_DISABLE")
+            .args(args);
+        cmd
+    };
+
+    // 1. `wt1` compiles fresh (cache miss -> records full `target_deps` including
+    //    transitive `libext_leaf-*.rmeta`, AND `captured_inc_mark` via `report.state`).
+    success(&mut jato_cmd(&wt1, &["check", "--workspace"]));
+
+    // 2. `wt2` gets 100% Unit cache hits (`refresh_from_hit`, where `manifest.inputs`
+    //    omits transitive `libext_leaf-*.rmeta` and `report` is `None`). Previously
+    //    this truncated `SCOPE_REPO`'s `target_deps` and dropped `captured_inc_mark`!
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    success(&mut jato_cmd(&wt2, &["check", "--workspace"]));
+    let stats_wt2: serde_json::Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&wt2, &["stats", "--json"])).stdout).unwrap();
+    assert!(
+        stats_wt2["counters"]["hit"].as_u64().unwrap_or(0) >= 3,
+        "wt2 must hit unit cache for ext_leaf, ext_mid, and app_top: {stats_wt2}"
+    );
+    assert_eq!(
+        stats_wt2["counters"]["state_saved"].as_u64().unwrap_or(0),
+        0,
+        "CAS saved state must remain disabled for this Priority 2a test: {stats_wt2}"
+    );
+
+    // 3. Completely COLD `wt3` (empty target/, never built!) edits `app_top` and
+    //    runs `jato diag -p app_top --json`. It MUST:
+    //    - materialize transitive `libext_leaf-*.rmeta` from CAS (0 `diag_fb_rustc_extern`),
+    //    - run `rustc-direct` cleanly (no fallback), and
+    //    - warm-seed `overlay/inc/` via Priority 2a (`diag_inc_seeded >= 1`) using
+    //      the preserved `captured_inc_mark` + `wt1`'s `target/debug/incremental/`!
+    write(
+        wt3.join("app_top/src/lib.rs"),
+        "pub fn run(v: u32) -> u32 { let t = ext_mid::make(v); t.0 + 1 }\n",
+    );
+    let out3 = jato_cmd(&wt3, &["diag", "-p", "app_top", "--json"])
+        .output()
+        .unwrap();
+    let v3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert!(
+        out3.status.success() && v3["mode"] == "rustc-direct",
+        "cold wt3 diag must succeed rustc-direct using preserved transitive target_deps: {v3}"
+    );
+    let stats_wt3: serde_json::Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&wt3, &["stats", "--json"])).stdout).unwrap();
+    assert_eq!(
+        stats_wt3["counters"]["diag_fb_rustc_extern"],
+        serde_json::json!(0),
+        "cold wt3 must have zero diag_fb_rustc_extern fallbacks: {stats_wt3}"
+    );
+    assert!(
+        stats_wt3["counters"]["diag_inc_seeded"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "cold wt3 must seed incremental state via preserved captured_inc_mark (Priority 2a): {stats_wt3}"
+    );
+}
