@@ -45,6 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHECK_PLAN_VERSION: u32 = 1;
 const DIAG_RMETA_VERSION: u32 = 1;
+const DIAG_VERDICT_VERSION: u32 = 1;
 const DIAG_TIMEOUT_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
@@ -52,13 +53,20 @@ const DIAG_OVERLAY_MAX_AGE_SECS: u64 = 7 * 86_400;
 const DIAG_OVERLAY_MAX_DIRS: usize = 64;
 const DIAG_SHARED_MAX_ENTRIES: usize = 256;
 const DIAG_SHARED_MAX_BYTES: u64 = 2 << 30;
+const DIAG_SHARED_MAX_VERDICTS: usize = 1024;
+const DIAG_SHARED_MAX_VERDICT_BYTES: u64 = 64 << 20;
 const DIAG_INC_COPY_CAP_BYTES: u64 = 64 << 20;
 const DIAG_INC_VERSION_MARKER: &str = ".jato-inc-v2";
 const DIAG_INC_OPTS_FILE: &str = ".jato-opts";
-const REPO_GUARD_VARIANTS: usize = 16;
+const CHECK_PLAN_BIN_MAGIC: &[u8; 4] = b"JCP2";
+const REPO_GUARD_VARIANTS: usize = 48;
 
 const SCOPE_WORKSPACE: u8 = 0;
 const SCOPE_REPO: u8 = 1;
+const SCOPE_WORKSPACE_V2: u8 = 3;
+const SCOPE_REPO_V2: u8 = 4;
+const SCOPE_REPO_BY_RMETA: u8 = 5;
+const SCOPE_MIGRATED: u8 = 6;
 
 const DIAG_HELP: &str = "\
 Usage: jato diag [OPTIONS] [FILE...]
@@ -275,34 +283,441 @@ impl CheckPlan {
         self.package_manifest.parent().unwrap_or(Path::new(""))
     }
 
+    fn lock_hash(&self) -> [u8; 8] {
+        self.guard_files
+            .iter()
+            .find(|g| g.rel_path == Path::new("Cargo.lock"))
+            .and_then(|g| g.digest)
+            .map_or([0u8; 8], |d| d[..8].try_into().unwrap())
+    }
+
+    fn plan_rank(&self) -> (bool, bool, usize, bool, bool, u64) {
+        (
+            self.is_metadata_only,
+            self.target_deps.len() > self.externs.len(),
+            self.target_deps.len(),
+            self.captured_inc_mark.is_some(),
+            self.state_recipe.is_some(),
+            self.recorded_at_secs,
+        )
+    }
+
     fn encode(&self) -> Result<Vec<u8>> {
-        let json = serde_json::to_vec(self)?;
+        let mut buf = Vec::with_capacity(4096);
+        let push_bytes = |b: &mut Vec<u8>, data: &[u8]| {
+            b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            b.extend_from_slice(data);
+        };
+        let push_path = |b: &mut Vec<u8>, p: &Path| {
+            push_bytes(b, p.as_os_str().as_bytes());
+        };
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            push_bytes(b, s.as_bytes());
+        };
+        buf.extend_from_slice(CHECK_PLAN_BIN_MAGIC);
+        buf.extend_from_slice(&self.version.to_le_bytes());
+        buf.extend_from_slice(&self.recorded_at_secs.to_le_bytes());
+        let flags = u8::from(self.is_clippy)
+            | (u8::from(self.test_harness) << 1)
+            | (u8::from(self.is_metadata_only) << 2);
+        buf.push(flags);
+        push_str(&mut buf, &self.package_name);
+        push_path(&mut buf, &self.package_manifest);
+        push_str(&mut buf, &self.crate_name);
+        push_str(&mut buf, &self.target_kind);
+        push_path(&mut buf, &self.crate_root);
+        push_str(&mut buf, &self.extra_filename);
+        push_str(&mut buf, &self.produced_rmeta_name);
+        push_str(&mut buf, &self.produced_stem);
+        match self.produced_rmeta_digest {
+            Some(d) => {
+                buf.push(1);
+                buf.extend_from_slice(&d);
+            }
+            None => buf.push(0),
+        }
+        push_path(&mut buf, &self.profile_deps_rel);
+        push_path(&mut buf, &self.program);
+        for w in self.rustc_stamp {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.args.len() as u32).to_le_bytes());
+        for a in &self.args {
+            push_bytes(&mut buf, a);
+        }
+        push_path(&mut buf, &self.cwd);
+        buf.extend_from_slice(&(self.env.len() as u32).to_le_bytes());
+        for (k, v) in &self.env {
+            push_bytes(&mut buf, k);
+            push_bytes(&mut buf, v);
+        }
+        match &self.out_dir_rel {
+            Some(p) => {
+                buf.push(1);
+                push_path(&mut buf, p);
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&(self.sources.len() as u32).to_le_bytes());
+        for s in &self.sources {
+            push_path(&mut buf, &s.rel_path);
+            buf.extend_from_slice(&s.digest);
+        }
+        buf.extend_from_slice(&(self.externs.len() as u32).to_le_bytes());
+        for e in &self.externs {
+            push_str(&mut buf, &e.name);
+            push_path(&mut buf, &e.target_rel);
+            push_str(&mut buf, &e.stem);
+        }
+        buf.extend_from_slice(&(self.target_deps.len() as u32).to_le_bytes());
+        for d in &self.target_deps {
+            push_path(&mut buf, &d.rel_path);
+            buf.extend_from_slice(&d.digest);
+            buf.extend_from_slice(&d.size.to_le_bytes());
+            buf.extend_from_slice(&d.mode.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.guard_files.len() as u32).to_le_bytes());
+        for g in &self.guard_files {
+            push_path(&mut buf, &g.rel_path);
+            match g.digest {
+                Some(d) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&d);
+                }
+                None => buf.push(0),
+            }
+        }
+        buf.extend_from_slice(&(self.watched_env.len() as u32).to_le_bytes());
+        for (k, v) in &self.watched_env {
+            push_bytes(&mut buf, k);
+            match v {
+                Some(val) => {
+                    buf.push(1);
+                    push_bytes(&mut buf, val);
+                }
+                None => buf.push(0),
+            }
+        }
+        push_path(&mut buf, &self.captured_target_dir);
+        match self.state_recipe {
+            Some(d) => {
+                buf.push(1);
+                buf.extend_from_slice(&d);
+            }
+            None => buf.push(0),
+        }
+        match self.captured_inc_mark {
+            Some(m) => {
+                buf.push(1);
+                buf.extend_from_slice(&m);
+            }
+            None => buf.push(0),
+        }
         let mut comp = zstd::bulk::Compressor::new(1)?;
         comp.include_checksum(true)?;
-        Ok(comp.compress(&json)?)
+        Ok(comp.compress(&buf)?)
+    }
+
+    fn decode_bin(raw: &[u8]) -> Option<Self> {
+        let mut cur = raw.strip_prefix(CHECK_PLAN_BIN_MAGIC)?;
+        fn take<'a>(c: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            if c.len() < n {
+                return None;
+            }
+            let (head, tail) = c.split_at(n);
+            *c = tail;
+            Some(head)
+        }
+        fn u8_v(c: &mut &[u8]) -> Option<u8> {
+            Some(take(c, 1)?[0])
+        }
+        fn u32_v(c: &mut &[u8]) -> Option<u32> {
+            Some(u32::from_le_bytes(take(c, 4)?.try_into().ok()?))
+        }
+        fn u64_v(c: &mut &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(take(c, 8)?.try_into().ok()?))
+        }
+        fn bytes_v(c: &mut &[u8]) -> Option<Vec<u8>> {
+            let len = u32_v(c)? as usize;
+            Some(take(c, len)?.to_vec())
+        }
+        fn path_v(c: &mut &[u8]) -> Option<PathBuf> {
+            Some(PathBuf::from(OsString::from_vec(bytes_v(c)?)))
+        }
+        fn str_v(c: &mut &[u8]) -> Option<String> {
+            String::from_utf8(bytes_v(c)?).ok()
+        }
+        fn digest_v(c: &mut &[u8]) -> Option<Digest> {
+            take(c, 32)?.try_into().ok()
+        }
+
+        let version = u32_v(&mut cur)?;
+        if version != CHECK_PLAN_VERSION {
+            return None;
+        }
+        let recorded_at_secs = u64_v(&mut cur)?;
+        let flags = u8_v(&mut cur)?;
+        let is_clippy = flags & 1 != 0;
+        let test_harness = flags & 2 != 0;
+        let is_metadata_only = flags & 4 != 0;
+        let package_name = str_v(&mut cur)?;
+        let package_manifest = path_v(&mut cur)?;
+        let crate_name = str_v(&mut cur)?;
+        let target_kind = str_v(&mut cur)?;
+        let crate_root = path_v(&mut cur)?;
+        let extra_filename = str_v(&mut cur)?;
+        let produced_rmeta_name = str_v(&mut cur)?;
+        let produced_stem = str_v(&mut cur)?;
+        let produced_rmeta_digest = match u8_v(&mut cur)? {
+            0 => None,
+            1 => Some(digest_v(&mut cur)?),
+            _ => return None,
+        };
+        let profile_deps_rel = path_v(&mut cur)?;
+        let program = path_v(&mut cur)?;
+        let rustc_stamp = [
+            u64_v(&mut cur)?,
+            u64_v(&mut cur)?,
+            u64_v(&mut cur)?,
+            u64_v(&mut cur)?,
+        ];
+        let n_args = u32_v(&mut cur)? as usize;
+        let mut args = Vec::with_capacity(n_args.min(4096));
+        for _ in 0..n_args {
+            args.push(bytes_v(&mut cur)?);
+        }
+        let cwd = path_v(&mut cur)?;
+        let n_env = u32_v(&mut cur)? as usize;
+        let mut env = Vec::with_capacity(n_env.min(1024));
+        for _ in 0..n_env {
+            env.push((bytes_v(&mut cur)?, bytes_v(&mut cur)?));
+        }
+        let out_dir_rel = match u8_v(&mut cur)? {
+            0 => None,
+            1 => Some(path_v(&mut cur)?),
+            _ => return None,
+        };
+        let n_sources = u32_v(&mut cur)? as usize;
+        let mut sources = Vec::with_capacity(n_sources.min(4096));
+        for _ in 0..n_sources {
+            sources.push(SourceEntry {
+                rel_path: path_v(&mut cur)?,
+                digest: digest_v(&mut cur)?,
+            });
+        }
+        let n_externs = u32_v(&mut cur)? as usize;
+        let mut externs = Vec::with_capacity(n_externs.min(1024));
+        for _ in 0..n_externs {
+            externs.push(PlanExtern {
+                name: str_v(&mut cur)?,
+                target_rel: path_v(&mut cur)?,
+                stem: str_v(&mut cur)?,
+            });
+        }
+        let n_deps = u32_v(&mut cur)? as usize;
+        let mut target_deps = Vec::with_capacity(n_deps.min(4096));
+        for _ in 0..n_deps {
+            target_deps.push(TargetDep {
+                rel_path: path_v(&mut cur)?,
+                digest: digest_v(&mut cur)?,
+                size: u64_v(&mut cur)?,
+                mode: u32_v(&mut cur)?,
+            });
+        }
+        let n_guards = u32_v(&mut cur)? as usize;
+        let mut guard_files = Vec::with_capacity(n_guards.min(1024));
+        for _ in 0..n_guards {
+            let rel_path = path_v(&mut cur)?;
+            let digest = match u8_v(&mut cur)? {
+                0 => None,
+                1 => Some(digest_v(&mut cur)?),
+                _ => return None,
+            };
+            guard_files.push(GuardFile { rel_path, digest });
+        }
+        let n_watched = u32_v(&mut cur)? as usize;
+        let mut watched_env = Vec::with_capacity(n_watched.min(1024));
+        for _ in 0..n_watched {
+            let k = bytes_v(&mut cur)?;
+            let v = match u8_v(&mut cur)? {
+                0 => None,
+                1 => Some(bytes_v(&mut cur)?),
+                _ => return None,
+            };
+            watched_env.push((k, v));
+        }
+        let captured_target_dir = path_v(&mut cur)?;
+        let state_recipe = match u8_v(&mut cur)? {
+            0 => None,
+            1 => Some(digest_v(&mut cur)?),
+            _ => return None,
+        };
+        let captured_inc_mark = match u8_v(&mut cur)? {
+            0 => None,
+            1 => Some(take(&mut cur, 8)?.try_into().ok()?),
+            _ => return None,
+        };
+        Some(Self {
+            version,
+            recorded_at_secs,
+            is_clippy,
+            package_name,
+            package_manifest,
+            crate_name,
+            target_kind,
+            test_harness,
+            crate_root,
+            extra_filename,
+            produced_rmeta_name,
+            produced_stem,
+            produced_rmeta_digest,
+            profile_deps_rel,
+            program,
+            rustc_stamp,
+            args,
+            cwd,
+            env,
+            out_dir_rel,
+            sources,
+            externs,
+            target_deps,
+            guard_files,
+            watched_env,
+            captured_target_dir,
+            state_recipe,
+            is_metadata_only,
+            captured_inc_mark,
+        })
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let raw = zstd::bulk::decompress(bytes, 16 << 20).ok()?;
+        if raw.starts_with(CHECK_PLAN_BIN_MAGIC) {
+            return Self::decode_bin(&raw);
+        }
         let plan: Self = serde_json::from_slice(&raw).ok()?;
         (plan.version == CHECK_PLAN_VERSION).then_some(plan)
     }
+
+    /// Fast header-only peek of `recorded_at_secs` without deserializing full
+    /// `args`/`target_deps` vectors.
+    fn decode_recorded_at(bytes: &[u8]) -> u64 {
+        let Ok(raw) = zstd::bulk::decompress(bytes, 16 << 20) else {
+            return 0;
+        };
+        if raw.starts_with(CHECK_PLAN_BIN_MAGIC) && raw.len() >= 16 {
+            return u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        }
+        serde_json::from_slice::<Self>(&raw).map_or(0, |p| p.recorded_at_secs)
+    }
+}
+
+fn root_hash(ctx: &str, root: &Path) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key(ctx);
+    h.update(root.as_os_str().as_bytes());
+    *h.finalize().as_bytes()
 }
 
 fn scope_prefix(scope_tag: u8, root: &Path) -> [u8; 33] {
-    let ctx = if scope_tag == SCOPE_WORKSPACE {
+    let ctx = if scope_tag == SCOPE_WORKSPACE || scope_tag == SCOPE_WORKSPACE_V2 {
         "jato check_plan ws v1"
     } else {
         "jato check_plan repo v1"
     };
-    let mut h = blake3::Hasher::new_derive_key(ctx);
-    h.update(root.as_os_str().as_bytes());
     let mut out = [0u8; 33];
     out[0] = scope_tag;
-    out[1..33].copy_from_slice(h.finalize().as_bytes());
+    out[1..33].copy_from_slice(&root_hash(ctx, root));
     out
 }
 
+fn plan_ws_prefix_v2(work: &Path, is_clippy: bool) -> [u8; 34] {
+    let mut out = [0u8; 34];
+    out[0] = SCOPE_WORKSPACE_V2;
+    out[1..33].copy_from_slice(&root_hash("jato check_plan ws v1", work));
+    out[33] = u8::from(is_clippy);
+    out
+}
+
+fn plan_ws_key_v2(work: &Path, is_clippy: bool, pkey: &[u8; 16]) -> [u8; 50] {
+    let pref = plan_ws_prefix_v2(work, is_clippy);
+    let mut out = [0u8; 50];
+    out[0..34].copy_from_slice(&pref);
+    out[34..50].copy_from_slice(pkey);
+    out
+}
+
+fn plan_repo_mode_prefix_v2(git_dir: &Path, is_clippy: bool) -> [u8; 34] {
+    let mut out = [0u8; 34];
+    out[0] = SCOPE_REPO_V2;
+    out[1..33].copy_from_slice(&root_hash("jato check_plan repo v1", git_dir));
+    out[33] = u8::from(is_clippy);
+    out
+}
+
+fn plan_repo_epoch_prefix_v2(git_dir: &Path, is_clippy: bool, lock_hash: &[u8; 8]) -> [u8; 42] {
+    let mut out = [0u8; 42];
+    out[0..34].copy_from_slice(&plan_repo_mode_prefix_v2(git_dir, is_clippy));
+    out[34..42].copy_from_slice(lock_hash);
+    out
+}
+
+fn plan_repo_prefix_v2(
+    git_dir: &Path,
+    is_clippy: bool,
+    lock_hash: &[u8; 8],
+    pkey: &[u8; 16],
+) -> [u8; 58] {
+    let pref = plan_repo_epoch_prefix_v2(git_dir, is_clippy, lock_hash);
+    let mut out = [0u8; 58];
+    out[0..42].copy_from_slice(&pref);
+    out[42..58].copy_from_slice(pkey);
+    out
+}
+
+fn plan_repo_key_v2(
+    git_dir: &Path,
+    is_clippy: bool,
+    lock_hash: &[u8; 8],
+    pkey: &[u8; 16],
+    variant: &[u8; 4],
+) -> [u8; 62] {
+    let pref = plan_repo_prefix_v2(git_dir, is_clippy, lock_hash, pkey);
+    let mut out = [0u8; 62];
+    out[0..58].copy_from_slice(&pref);
+    out[58..62].copy_from_slice(variant);
+    out
+}
+
+fn plan_rmeta_key(git_dir: &Path, is_clippy: bool, rmeta_digest: &Digest) -> [u8; 66] {
+    let mut out = [0u8; 66];
+    out[0] = SCOPE_REPO_BY_RMETA;
+    out[1..33].copy_from_slice(&root_hash("jato check_plan repo v1", git_dir));
+    out[33] = u8::from(is_clippy);
+    out[34..66].copy_from_slice(rmeta_digest);
+    out
+}
+
+fn migrated_sentinel_key(is_repo: bool, root: &Path) -> [u8; 34] {
+    let ctx = if is_repo {
+        "jato check_plan repo v1"
+    } else {
+        "jato check_plan ws v1"
+    };
+    let mut out = [0u8; 34];
+    out[0] = SCOPE_MIGRATED;
+    out[1] = u8::from(is_repo);
+    out[2..34].copy_from_slice(&root_hash(ctx, root));
+    out
+}
+
+fn workspace_lock_hash(
+    workspace_root: &Path,
+    stamps: &crate::stamps::StampCache,
+) -> Option<[u8; 8]> {
+    digest_file_fast(&workspace_root.join("Cargo.lock"), stamps).map(|d| d[..8].try_into().unwrap())
+}
+
+#[cfg(test)]
 fn plan_db_key(scope_tag: u8, root: &Path, target_hash: &[u8; 16]) -> [u8; 49] {
     let pref = scope_prefix(scope_tag, root);
     let mut out = [0u8; 49];
@@ -311,17 +726,158 @@ fn plan_db_key(scope_tag: u8, root: &Path, target_hash: &[u8; 16]) -> [u8; 49] {
     out
 }
 
-fn plan_db_key_with_guard(
-    scope_tag: u8,
-    root: &Path,
-    target_hash: &[u8; 16],
-    guard_hash: &[u8; 4],
-) -> [u8; 53] {
-    let base = plan_db_key(scope_tag, root, target_hash);
-    let mut out = [0u8; 53];
-    out[0..49].copy_from_slice(&base);
-    out[49..53].copy_from_slice(guard_hash);
-    out
+/// One-time seamless migration of legacy JSON `SCOPE_WORKSPACE` (`tag=0`) and
+/// `SCOPE_REPO` (`tag=1`) plans into binary `SCOPE_WORKSPACE_V2`,
+/// `SCOPE_REPO_V2`, and `SCOPE_REPO_BY_RMETA`. Serialized across processes via
+/// an OFD lock so only a single process pays the one-time conversion per repo,
+/// avoiding cold starts on existing worktrees.
+fn ensure_plans_migrated(store: &Store, workspace_root: &Path, git_dir: Option<&Path>) {
+    let now = now_secs();
+    let ws_sentinel = migrated_sentinel_key(false, workspace_root);
+    if store.get_check_plan(&ws_sentinel).is_none() {
+        let legacy = store.list_check_plan_entries(&scope_prefix(SCOPE_WORKSPACE, workspace_root));
+        if legacy.is_empty() {
+            store.put_check_plans(&[(&ws_sentinel, &[1])]);
+        } else {
+            let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(legacy.len() + 1);
+            let mut deletes: Vec<Vec<u8>> = Vec::with_capacity(legacy.len());
+            for (k, v) in legacy {
+                deletes.push(k);
+                if let Some(plan) = CheckPlan::decode(&v)
+                    && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+                {
+                    let ws_key =
+                        plan_ws_key_v2(workspace_root, plan.is_clippy, &plan.plan_key_hash());
+                    if store.get_check_plan(&ws_key).is_none()
+                        && let Ok(enc) = plan.encode()
+                    {
+                        puts.push((ws_key.to_vec(), enc));
+                    }
+                }
+            }
+            puts.push((ws_sentinel.to_vec(), vec![1]));
+            let put_refs: Vec<(&[u8], &[u8])> = puts
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            let del_refs: Vec<&[u8]> = deletes.iter().map(Vec::as_slice).collect();
+            store.put_check_plans_with_deletes(&put_refs, &del_refs);
+        }
+    }
+
+    let Some(git_dir) = git_dir else {
+        return;
+    };
+    let repo_sentinel = migrated_sentinel_key(true, git_dir);
+    if store.get_check_plan(&repo_sentinel).is_some() {
+        return;
+    }
+    let _guard = OfdLock::lock(
+        &store.dir,
+        "plan-migrate",
+        key_offset("jato plan migrate v1", &repo_sentinel),
+    )
+    .ok();
+    if store.get_check_plan(&repo_sentinel).is_some() {
+        return;
+    }
+    let legacy = store.list_check_plan_entries(&scope_prefix(SCOPE_REPO, git_dir));
+    if legacy.is_empty() {
+        store.put_check_plans(&[(&repo_sentinel, &[1])]);
+        return;
+    }
+    let started = Instant::now();
+    let total_legacy = legacy.len();
+    type RepoBucketKey = (bool, [u8; 8], [u8; 16]);
+    let mut by_bucket: HashMap<RepoBucketKey, HashMap<[u8; 4], CheckPlan>> = HashMap::new();
+    let mut by_rmeta: HashMap<(bool, Digest), CheckPlan> = HashMap::new();
+    let mut deletes: Vec<Vec<u8>> = Vec::with_capacity(total_legacy);
+    for (k, v) in legacy {
+        deletes.push(k);
+        let Some(plan) = CheckPlan::decode(&v) else {
+            continue;
+        };
+        if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
+            continue;
+        }
+        let bkey = (plan.is_clippy, plan.lock_hash(), plan.plan_key_hash());
+        let var = plan.repo_variant_hash();
+        let entry = by_bucket.entry(bkey).or_default();
+        match entry.get_mut(&var) {
+            Some(prev) => {
+                if plan.plan_rank() > prev.plan_rank() {
+                    let mut newer = plan.clone();
+                    enrich_plan_from_existing(&mut newer, prev, store);
+                    *prev = newer;
+                } else {
+                    enrich_plan_from_existing(prev, &plan, store);
+                }
+            }
+            None => {
+                entry.insert(var, plan.clone());
+            }
+        }
+        if let Some(d) = plan.produced_rmeta_digest {
+            let rkey = (plan.is_clippy, d);
+            match by_rmeta.get_mut(&rkey) {
+                Some(prev) => {
+                    if plan.plan_rank() > prev.plan_rank() {
+                        let mut newer = plan;
+                        enrich_plan_from_existing(&mut newer, prev, store);
+                        *prev = newer;
+                    } else {
+                        enrich_plan_from_existing(prev, &plan, store);
+                    }
+                }
+                None => {
+                    by_rmeta.insert(rkey, plan);
+                }
+            }
+        }
+    }
+    let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for ((is_clippy, lock_hash, pkey), vars) in by_bucket {
+        let mut ranked: Vec<([u8; 4], CheckPlan)> = vars.into_iter().collect();
+        ranked.sort_by_key(|(_, p)| std::cmp::Reverse(p.recorded_at_secs));
+        for (var, plan) in ranked.into_iter().take(REPO_GUARD_VARIANTS) {
+            let key = plan_repo_key_v2(git_dir, is_clippy, &lock_hash, &pkey, &var);
+            if store.get_check_plan(&key).is_none()
+                && let Ok(enc) = plan.encode()
+            {
+                puts.push((key.to_vec(), enc));
+            }
+        }
+    }
+    for ((is_clippy, d), plan) in by_rmeta {
+        let key = plan_rmeta_key(git_dir, is_clippy, &d);
+        if store.get_check_plan(&key).is_none()
+            && let Ok(enc) = plan.encode()
+        {
+            puts.push((key.to_vec(), enc));
+        }
+    }
+    let migrated_count = puts.len();
+    for chunk in puts.chunks(256) {
+        let refs: Vec<(&[u8], &[u8])> = chunk
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        store.put_check_plans(&refs);
+    }
+    for chunk in deletes.chunks(512) {
+        let refs: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
+        store.put_check_plans_with_deletes(&[], &refs);
+    }
+    store.put_check_plans(&[(&repo_sentinel, &[1])]);
+    crate::command::log(
+        "diag-migrate",
+        format_args!(
+            "migrated {} legacy JSON plans into {} binary plans in {} ms",
+            total_legacy,
+            migrated_count,
+            started.elapsed().as_millis()
+        ),
+    );
 }
 
 /// Extract `(stem, crate_name)` from a `TARGET`-relative compiled crate
@@ -372,18 +928,24 @@ fn enrich_plan_from_existing(plan: &mut CheckPlan, existing: &CheckPlan, store: 
     }
 }
 
-/// Persist `plan` to `SCOPE_WORKSPACE` and (when in git) multi-guard
-/// `SCOPE_REPO`, keeping at most `REPO_GUARD_VARIANTS` distinct guard epochs
-/// per `(repo, plan_key_hash)` so concurrent lanes on different `Cargo.lock`
-/// commits never clobber one another.
+/// Persist `plan` to `SCOPE_WORKSPACE_V2` and (when in git) multi-guard
+/// `SCOPE_REPO_V2` + O(1) `SCOPE_REPO_BY_RMETA`, keeping at most
+/// `REPO_GUARD_VARIANTS` distinct guard/rmeta variants per
+/// `(repo, is_clippy, lock_hash, plan_key_hash)`.
 fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
     let mut plan = plan.clone();
     let pkey = plan.plan_key_hash();
-    let ws_key = plan_db_key(SCOPE_WORKSPACE, canon_work, &pkey);
+    let ws_key = plan_ws_key_v2(canon_work, plan.is_clippy, &pkey);
     if let Some(git_dir) = crate::ra::git_common_dir(canon_work) {
-        let repo_prefix = plan_db_key(SCOPE_REPO, &git_dir, &pkey);
-        let repo_key =
-            plan_db_key_with_guard(SCOPE_REPO, &git_dir, &pkey, &plan.repo_variant_hash());
+        let lock_hash = plan.lock_hash();
+        let repo_prefix = plan_repo_prefix_v2(&git_dir, plan.is_clippy, &lock_hash, &pkey);
+        let repo_key = plan_repo_key_v2(
+            &git_dir,
+            plan.is_clippy,
+            &lock_hash,
+            &pkey,
+            &plan.repo_variant_hash(),
+        );
         let existing = store.list_check_plan_entries(&repo_prefix);
         let mut keep_others: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut deletes: Vec<Vec<u8>> = Vec::new();
@@ -394,13 +956,20 @@ fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
                 }
                 continue;
             }
-            if k.len() != 53 {
-                // Retire legacy unguarded 49-byte repo key once replaced.
-                deletes.push(k);
-                continue;
-            }
-            let ts = CheckPlan::decode(&v).map_or(0, |p| p.recorded_at_secs);
+            let ts = CheckPlan::decode_recorded_at(&v);
             keep_others.push((ts, k));
+        }
+        let rmeta_key = plan
+            .produced_rmeta_digest
+            .map(|d| plan_rmeta_key(&git_dir, plan.is_clippy, &d));
+        let mut write_rmeta = rmeta_key.is_some();
+        if let Some(ref rk) = rmeta_key
+            && let Some(prev) = store.get_check_plan(rk).and_then(|b| CheckPlan::decode(&b))
+        {
+            enrich_plan_from_existing(&mut plan, &prev, store);
+            if prev.plan_rank() > plan.plan_rank() {
+                write_rmeta = false;
+            }
         }
         let encoded = match plan.encode() {
             Ok(b) => b,
@@ -427,8 +996,11 @@ fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
             }
         }
         let del_refs: Vec<&[u8]> = deletes.iter().map(Vec::as_slice).collect();
-        store
-            .put_check_plans_with_deletes(&[(&ws_key, &encoded), (&repo_key, &encoded)], &del_refs);
+        let mut puts: Vec<(&[u8], &[u8])> = vec![(&ws_key, &encoded), (&repo_key, &encoded)];
+        if write_rmeta && let Some(ref rk) = rmeta_key {
+            puts.push((rk, &encoded));
+        }
+        store.put_check_plans_with_deletes(&puts, &del_refs);
     } else {
         let encoded = match plan.encode() {
             Ok(b) => b,
@@ -649,66 +1221,58 @@ pub fn adopt_plans_after_whole_build_restore(
     if restored_rmetas.is_empty() {
         return;
     }
+    ensure_plans_migrated(store, &canon_work, Some(&git_dir));
     let now = now_secs();
     let stamps = store.stamps();
     let empty_bufs = BTreeMap::new();
     let mut src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
-    let mut best: HashMap<[u8; 16], CheckPlan> = HashMap::new();
-    for blob in store.list_check_plans(&scope_prefix(SCOPE_REPO, &git_dir)) {
-        let Some(plan) = CheckPlan::decode(&blob) else {
-            continue;
-        };
-        if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
-            continue;
-        }
-        let Some(expected_rmeta) = plan.produced_rmeta_digest else {
-            continue;
-        };
-        let rmeta_rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
-        if restored_rmetas.get(&rmeta_rel) != Some(&expected_rmeta) {
-            continue;
-        }
-        if !canon_work.join(&plan.crate_root).is_file()
-            || !canon_work.join(&plan.package_manifest).is_file()
-        {
-            continue;
-        }
-        if !plan_guards_valid(&plan, &canon_work, &canon_target, stamps, true) {
-            continue;
-        }
-        if plan_sources_changed_cached(&plan, &canon_work, stamps, &empty_bufs, &mut src_cache) {
-            continue;
-        }
-        let pkey = plan.plan_key_hash();
-        let rank = (
-            plan.is_metadata_only,
-            plan.target_deps.len() > plan.externs.len(),
-            plan.target_deps.len(),
-            plan.captured_inc_mark.is_some(),
-            plan.state_recipe.is_some(),
-            plan.recorded_at_secs,
-        );
-        match best.get(&pkey) {
-            Some(prev)
-                if (
-                    prev.is_metadata_only,
-                    prev.target_deps.len() > prev.externs.len(),
-                    prev.target_deps.len(),
-                    prev.captured_inc_mark.is_some(),
-                    prev.state_recipe.is_some(),
-                    prev.recorded_at_secs,
-                ) >= rank => {}
-            _ => {
-                best.insert(pkey, plan);
+    let mut best: HashMap<(bool, [u8; 16]), CheckPlan> = HashMap::new();
+    // O(1) point lookup per restored `.rmeta` via `SCOPE_REPO_BY_RMETA` —
+    // replaces the multi-second full `SCOPE_REPO` scan and never loses plans to
+    // variant-cap eviction.
+    for (rmeta_rel, expected_rmeta) in &restored_rmetas {
+        for is_clippy in [false, true] {
+            let rk = plan_rmeta_key(&git_dir, is_clippy, expected_rmeta);
+            let Some(blob) = store.get_check_plan(&rk) else {
+                continue;
+            };
+            let Some(plan) = CheckPlan::decode(&blob) else {
+                continue;
+            };
+            if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
+                continue;
+            }
+            if plan.profile_deps_rel.join(&plan.produced_rmeta_name) != *rmeta_rel {
+                continue;
+            }
+            if !canon_work.join(&plan.crate_root).is_file()
+                || !canon_work.join(&plan.package_manifest).is_file()
+            {
+                continue;
+            }
+            if !plan_guards_valid(&plan, &canon_work, &canon_target, stamps, true) {
+                continue;
+            }
+            if plan_sources_changed_cached(&plan, &canon_work, stamps, &empty_bufs, &mut src_cache)
+            {
+                continue;
+            }
+            let pkey = (plan.is_clippy, plan.plan_key_hash());
+            let rank = plan.plan_rank();
+            match best.get(&pkey) {
+                Some(prev) if prev.plan_rank() >= rank => {}
+                _ => {
+                    best.insert(pkey, plan);
+                }
             }
         }
     }
     if best.is_empty() {
         return;
     }
-    let mut encoded_pairs: Vec<([u8; 49], Vec<u8>)> = Vec::with_capacity(best.len());
-    for (pkey, mut plan) in best {
-        let ws_key = plan_db_key(SCOPE_WORKSPACE, &canon_work, &pkey);
+    let mut encoded_pairs: Vec<([u8; 50], Vec<u8>)> = Vec::with_capacity(best.len());
+    for ((is_clippy, pkey), mut plan) in best {
+        let ws_key = plan_ws_key_v2(&canon_work, is_clippy, &pkey);
         if let Some(existing) = store
             .get_check_plan(&ws_key)
             .and_then(|b| CheckPlan::decode(&b))
@@ -1351,7 +1915,7 @@ fn record_from_unit_inner(
 
     let mut plan = plan;
     let pkey = plan.plan_key_hash();
-    let ws_key = plan_db_key(SCOPE_WORKSPACE, &canon_work, &pkey);
+    let ws_key = plan_ws_key_v2(&canon_work, plan.is_clippy, &pkey);
     let existing_ws = store
         .get_check_plan(&ws_key)
         .and_then(|b| CheckPlan::decode(&b));
@@ -1373,7 +1937,15 @@ fn record_from_unit_inner(
             enrich_plan_from_existing(&mut plan, existing, store);
         }
         if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
-            let repo_prefix = plan_db_key(SCOPE_REPO, &git_dir, &pkey);
+            if let Some(d) = plan.produced_rmeta_digest
+                && let Some(by_rmeta) = store
+                    .get_check_plan(&plan_rmeta_key(&git_dir, plan.is_clippy, &d))
+                    .and_then(|b| CheckPlan::decode(&b))
+            {
+                enrich_plan_from_existing(&mut plan, &by_rmeta, store);
+            }
+            let repo_prefix =
+                plan_repo_prefix_v2(&git_dir, plan.is_clippy, &plan.lock_hash(), &pkey);
             let mut candidates: Vec<CheckPlan> = store
                 .list_check_plans(&repo_prefix)
                 .into_iter()
@@ -1834,6 +2406,7 @@ fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
         return;
     };
     let mut items: Vec<(SystemTime, u64, PathBuf, PathBuf)> = Vec::new();
+    let mut verdicts: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for shard in shards.flatten() {
         let shard_path = shard.path();
         if !shard_path.is_dir() {
@@ -1844,7 +2417,8 @@ fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
         };
         for f in files.flatten() {
             let path = f.path();
-            if path.extension() != Some(OsStr::new("rmeta")) {
+            let ext = path.extension().and_then(OsStr::to_str);
+            if !matches!(ext, Some("rmeta" | "verdict")) {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -1854,8 +2428,12 @@ fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
                 continue;
             }
             let mtime = meta.modified().unwrap_or(now);
-            let meta_path = path.with_extension("meta");
-            items.push((mtime, meta.len(), path, meta_path));
+            if ext == Some("verdict") {
+                verdicts.push((mtime, meta.len(), path));
+            } else {
+                let meta_path = path.with_extension("meta");
+                items.push((mtime, meta.len(), path, meta_path));
+            }
         }
     }
     items.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -1868,6 +2446,17 @@ fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
         if over_entries || over_bytes || aged_out {
             let _ = fs::remove_file(&rmeta);
             let _ = fs::remove_file(&meta);
+        }
+    }
+    verdicts.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut verdict_bytes: u64 = 0;
+    for (idx, (mtime, size, vpath)) in verdicts.into_iter().enumerate() {
+        verdict_bytes = verdict_bytes.saturating_add(size);
+        let over_entries = idx >= DIAG_SHARED_MAX_VERDICTS;
+        let over_bytes = verdict_bytes > DIAG_SHARED_MAX_VERDICT_BYTES;
+        let aged_out = now.duration_since(mtime).unwrap_or_default() >= max_age;
+        if over_entries || over_bytes || aged_out {
+            let _ = fs::remove_file(&vpath);
         }
     }
 }
@@ -2740,12 +3329,22 @@ fn seed_overlay_inc_for_crate(
         return Some((id.dir_name, true));
     }
 
-    if existing_mtime.is_some() {
+    // If `overlay/inc/` already has a session at least as new as this
+    // `CheckPlan` (e.g. from recent edits on this lane's branch), keep it
+    // untouched. Otherwise (empty overlay OR stale overlay predating a newer
+    // restored/merged `CheckPlan`), check authenticated metadata-only sources
+    // (`captured_target_dir`, sibling overlays, CAS `state_recipe`) and refresh
+    // whenever a strictly newer session exists.
+    let existing_secs = existing_mtime
+        .and_then(|mt| mt.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    if existing_mtime.is_some() && existing_secs >= plan.recorded_at_secs {
         return Some((id.dir_name, false));
     }
 
     // Priority 2a: sibling worktree's `captured_target_dir` if still on disk,
-    // strictly gated on metadata-only plan + matching `captured_inc_mark`.
+    // strictly gated on metadata-only plan + matching `captured_inc_mark`, and
+    // newer than any existing stale session in `overlay/inc/`.
     if plan.is_metadata_only
         && plan.captured_inc_mark.is_some()
         && plan.captured_target_dir != effective_target
@@ -2755,7 +3354,8 @@ fn seed_overlay_inc_for_crate(
             .join(&profile)
             .join("incremental")
             .join(&id.dir_name);
-        if let Some((_, sname, src_sess)) = newest_completed_session(&cap_src_dir)
+        if let Some((cap_mt, sname, src_sess)) = newest_completed_session(&cap_src_dir)
+            && existing_mtime.is_none_or(|em| cap_mt > em)
             && stage_inc_session_from_dir(
                 &src_sess,
                 &sname,
@@ -2775,7 +3375,8 @@ fn seed_overlay_inc_for_crate(
     // Jato's BLAKE3-verified CAS `saved state` (`plan.state_recipe`, gated on
     // `plan.is_metadata_only`), trying the fresher source first with automatic
     // fallback to the other so a minutes-old sibling diag overlay is never
-    // shadowed by an older CAS entry.
+    // shadowed by an older CAS entry (and only replacing an existing stale
+    // overlay session when strictly newer).
     let diag_root = store.dir.join("diag");
     let mut best_sibling: Option<(SystemTime, OsString, PathBuf)> = None;
     if let Ok(entries) = fs::read_dir(&diag_root) {
@@ -2795,6 +3396,7 @@ fn seed_overlay_inc_for_crate(
                 continue;
             }
             if let Some((mt, sname, sess)) = newest_completed_session(&cand_dir)
+                && existing_mtime.is_none_or(|em| mt > em)
                 && best_sibling.as_ref().is_none_or(|(bt, _, _)| mt > *bt)
             {
                 best_sibling = Some((mt, sname, sess));
@@ -2828,6 +3430,7 @@ fn seed_overlay_inc_for_crate(
     };
     let try_cas = || {
         !cas_manifests.is_empty()
+            && (existing_mtime.is_none() || cas_secs > existing_secs)
             && stage_inc_session_from_cas_manifests(
                 store,
                 &cas_manifests,
@@ -2889,13 +3492,16 @@ fn diag_unit_fingerprint(
     expected_ws_rmeta: &HashMap<PathBuf, (Digest, u64, u32)>,
     materialized_digests: &HashMap<PathBuf, Digest>,
     rebuilt_stems: &HashSet<&str>,
+    has_out_dir_materialized: bool,
 ) -> Option<Digest> {
-    let mut h = blake3::Hasher::new_derive_key("jato diag rmeta v1");
+    let mut h = blake3::Hasher::new_derive_key("jato diag rmeta v2");
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
     };
     h.update(&plan.plan_key_hash());
+    h.update(&[u8::from(has_out_dir_materialized)]);
+    feed(&mut h, plan.program.as_os_str().as_bytes());
     for word in plan.rustc_stamp {
         h.update(&word.to_le_bytes());
     }
@@ -2990,6 +3596,7 @@ fn diag_unit_fingerprint(
                 .copied()
                 .or_else(|| expected_ws_rmeta.get(&dep.rel_path).map(|x| x.0))
                 .or_else(|| materialized_digests.get(&dep.rel_path).copied())
+                .or_else(|| digest_file_fast(&effective_target.join(&dep.rel_path), stamps))
                 .unwrap_or(dep.digest)
         };
         h.update(&d);
@@ -3143,6 +3750,153 @@ fn save_cached_rmeta(
     }
 
     Some(rmeta_digest)
+}
+
+#[derive(Serialize, Deserialize)]
+struct DiagVerdict {
+    version: u32,
+    fingerprint: Digest,
+    success: bool,
+    /// Raw `rustc --error-format=json` stderr bytes; re-parsed against each
+    /// caller's live `filter_set`, `max_sev`, and `canon_cwd`.
+    stderr: Vec<u8>,
+    /// All workspace-relative files from `rustc`'s `.d` depfile with exact
+    /// BLAKE3 digests verified live on every reuse hit and added to
+    /// `covered_files` so Step 7 coverage checks stay 100% intact.
+    dep_sources: Vec<(PathBuf, Digest)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_reuse_cached_verdict(
+    verdict_path: &Path,
+    expected_fp: Digest,
+    workspace_root: &Path,
+    canon_cwd: &Path,
+    filter_set: &HashSet<PathBuf>,
+    max_sev: u8,
+    source_label: &str,
+    stamps: &crate::stamps::StampCache,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+) -> Option<(bool, ParsedRustcDiags, Vec<PathBuf>)> {
+    let raw = fs::read(verdict_path).ok()?;
+    let json = zstd::bulk::decompress(&raw, 16 << 20).ok()?;
+    let verdict: DiagVerdict = serde_json::from_slice(&json).ok()?;
+    if verdict.version != DIAG_VERDICT_VERSION
+        || verdict.fingerprint != expected_fp
+        || verdict.dep_sources.is_empty()
+    {
+        return None;
+    }
+    let mut covered = Vec::with_capacity(verdict.dep_sources.len());
+    for (rel, expected_d) in &verdict.dep_sources {
+        if live_file_digest(workspace_root, rel, stamps, editor_buffers) != Some(*expected_d) {
+            return None;
+        }
+        covered.push(workspace_root.join(rel));
+    }
+    let parsed = parse_rustc_json_diagnostics(
+        &verdict.stderr,
+        workspace_root,
+        canon_cwd,
+        filter_set,
+        max_sev,
+        source_label,
+    );
+    if parsed.fallback != RustcFallback::None {
+        return None;
+    }
+    if !verdict.success && !parsed.saw_filtered_error && !parsed.saw_other_error {
+        return None;
+    }
+    crate::cas::touch_path_now(verdict_path);
+    Some((verdict.success, parsed, covered))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_cached_verdict(
+    plan: &CheckPlan,
+    fp: Digest,
+    success: bool,
+    raw_stderr: &[u8],
+    depfile: &Path,
+    overlay_cache_dir: &Path,
+    shared_root: &Path,
+    workspace_root: &Path,
+    effective_target: &Path,
+    overlay_target: &Path,
+    stamps: &crate::stamps::StampCache,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+    allow_shared: bool,
+) {
+    let mut dep_files: HashSet<PathBuf> = HashSet::new();
+    parse_depfile_sources(depfile, workspace_root, &mut dep_files);
+    if dep_files.is_empty() {
+        return;
+    }
+    let mut target_dir_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut dep_sources: Vec<(PathBuf, Digest)> = Vec::new();
+    for f in dep_files {
+        let Ok(rel) = f.strip_prefix(workspace_root) else {
+            if f.starts_with(effective_target) || f.starts_with(overlay_target) {
+                continue;
+            }
+            // Out-of-workspace dependency: refuse to cache verdict so external
+            // edits can never produce a false pass.
+            return;
+        };
+        if rel
+            .components()
+            .any(|c| c.as_os_str() == OsStr::new(".git"))
+            || is_inside_cargo_target_dir(&f, workspace_root, &mut target_dir_cache)
+        {
+            continue;
+        }
+        let Some(d) = live_file_digest(workspace_root, rel, stamps, editor_buffers) else {
+            return;
+        };
+        dep_sources.push((rel.to_path_buf(), d));
+    }
+    if dep_sources.is_empty() {
+        return;
+    }
+    dep_sources.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let verdict = DiagVerdict {
+        version: DIAG_VERDICT_VERSION,
+        fingerprint: fp,
+        success,
+        stderr: raw_stderr.to_vec(),
+        dep_sources,
+    };
+    let Ok(json) = serde_json::to_vec(&verdict) else {
+        return;
+    };
+    let Ok(mut comp) = zstd::bulk::Compressor::new(1) else {
+        return;
+    };
+    let _ = comp.include_checksum(true);
+    let Ok(encoded) = comp.compress(&json) else {
+        return;
+    };
+
+    let local_verdict = overlay_cache_dir.join(format!("{}.verdict", plan.produced_stem));
+    let _ = write_atomic_bytes(&local_verdict, &encoded);
+
+    let work_bytes = workspace_root.as_os_str().as_bytes();
+    let target_bytes = effective_target.as_os_str().as_bytes();
+    let portable = allow_shared
+        && !scan::names_path(raw_stderr, work_bytes)
+        && !scan::names_path(raw_stderr, target_bytes);
+    if portable {
+        let hex = diag_fp_hex(&fp);
+        let shard = shared_root.join(&hex[..2]);
+        let shared_verdict = shard.join(format!("{hex}.verdict"));
+        if !shared_verdict.is_file() {
+            let _ = write_atomic_bytes(&shared_verdict, &encoded);
+        } else {
+            crate::cas::touch_path_now(&shared_verdict);
+        }
+    }
 }
 
 // ---- direct rustc / clippy-driver engine -----------------------------------
@@ -3346,8 +4100,10 @@ fn load_workspace_plans(
 ) -> Vec<LoadedPlan> {
     let now = now_secs();
     let stamps = store.stamps();
+    let git_dir = crate::ra::git_common_dir(workspace_root);
+    ensure_plans_migrated(store, workspace_root, git_dir.as_deref());
     let mut candidates: Vec<(bool, CheckPlan)> = Vec::new();
-    for blob in store.list_check_plans(&scope_prefix(SCOPE_WORKSPACE, workspace_root)) {
+    for blob in store.list_check_plans(&plan_ws_prefix_v2(workspace_root, want_clippy)) {
         if let Some(plan) = CheckPlan::decode(&blob)
             && plan.is_clippy == want_clippy
             && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
@@ -3355,8 +4111,17 @@ fn load_workspace_plans(
             candidates.push((false, plan));
         }
     }
-    if let Some(git_dir) = crate::ra::git_common_dir(workspace_root) {
-        for blob in store.list_check_plans(&scope_prefix(SCOPE_REPO, &git_dir)) {
+    if let Some(ref git_dir) = git_dir {
+        let blobs = if let Some(lock_hash) = workspace_lock_hash(workspace_root, stamps) {
+            store.list_check_plans(&plan_repo_epoch_prefix_v2(git_dir, want_clippy, &lock_hash))
+        } else {
+            // In library repos where `Cargo.lock` is gitignored, a fresh sibling
+            // worktree lacks `Cargo.lock` on disk; scan all binary `SCOPE_REPO_V2`
+            // epochs for this `want_clippy` mode so `plan_guards_valid` can inherit
+            // matching plans without a Cargo fallback.
+            store.list_check_plans(&plan_repo_mode_prefix_v2(git_dir, want_clippy))
+        };
+        for blob in blobs {
             if let Some(plan) = CheckPlan::decode(&blob)
                 && plan.is_clippy == want_clippy
                 && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
@@ -3368,6 +4133,48 @@ fn load_workspace_plans(
         }
     }
     let mut live_target_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
+    // O(1) rescue via `SCOPE_REPO_BY_RMETA`: for any crate whose live `.rmeta`
+    // on disk does not match any plan already loaded (e.g. evicted past
+    // `REPO_GUARD_VARIANTS` by concurrent lanes), look up the exact plan by
+    // live `.rmeta` digest so `warm 1` / sibling artifacts never force spurious
+    // upstream rebuilds.
+    if let Some(ref git_dir) = git_dir {
+        let mut matched_rels: HashSet<PathBuf> = HashSet::new();
+        let mut all_rels: Vec<PathBuf> = Vec::new();
+        let mut seen_rels: HashSet<PathBuf> = HashSet::new();
+        for (_, plan) in &candidates {
+            let rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
+            if seen_rels.insert(rel.clone()) {
+                all_rels.push(rel.clone());
+            }
+            let live_d = *live_target_cache
+                .entry(rel.clone())
+                .or_insert_with(|| digest_file_fast(&effective_target.join(&rel), stamps));
+            if let (Some(ld), Some(exp)) = (live_d, plan.produced_rmeta_digest)
+                && ld == exp
+            {
+                matched_rels.insert(rel);
+            }
+        }
+        let mut rescued_digests: HashSet<Digest> = HashSet::new();
+        for rel in all_rels {
+            if matched_rels.contains(&rel) {
+                continue;
+            }
+            if let Some(Some(live_d)) = live_target_cache.get(&rel).copied()
+                && rescued_digests.insert(live_d)
+                && let Some(blob) =
+                    store.get_check_plan(&plan_rmeta_key(git_dir, want_clippy, &live_d))
+                && let Some(plan) = CheckPlan::decode(&blob)
+                && plan.is_clippy == want_clippy
+                && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+                && workspace_root.join(&plan.crate_root).is_file()
+                && workspace_root.join(&plan.package_manifest).is_file()
+            {
+                candidates.push((true, plan));
+            }
+        }
+    }
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut has_obj_cache: HashMap<Digest, bool> = HashMap::new();
     let mut best: HashMap<([u8; 16], String, Option<Digest>), LoadedPlan> = HashMap::new();
@@ -3571,19 +4378,41 @@ fn refresh_fresh_plans(
         }
     }
     let stamps = store.stamps();
+    let git_dir = crate::ra::git_common_dir(workspace_root);
     let mut seen_stems: HashSet<&str> = HashSet::new();
     for (stem, artifact_path) in fresh_artifacts {
         if !seen_stems.insert(stem.as_str()) {
             continue;
         }
-        let Some(&idx) = best_by_stem.get(stem) else {
+        let rmeta_path = if artifact_path.extension() == Some(OsStr::new("rmeta")) {
+            artifact_path.clone()
+        } else {
+            artifact_path.with_extension("rmeta")
+        };
+        let live_digest = digest_file_fast(&rmeta_path, stamps);
+        let rescued_plan: Option<CheckPlan>;
+        let plan: &CheckPlan = if let Some(&idx) = best_by_stem.get(stem) {
+            let item = &loaded[idx];
+            if !item.relocated && item.guards_valid {
+                continue;
+            }
+            &item.plan
+        } else if let (Some(gd), Some(ld)) = (git_dir.as_deref(), live_digest) {
+            rescued_plan = store
+                .get_check_plan(&plan_rmeta_key(gd, want_clippy, &ld))
+                .and_then(|b| CheckPlan::decode(&b))
+                .filter(|p| {
+                    p.produced_stem == *stem
+                        && workspace_root.join(&p.crate_root).is_file()
+                        && workspace_root.join(&p.package_manifest).is_file()
+                });
+            let Some(ref p) = rescued_plan else {
+                continue;
+            };
+            p
+        } else {
             continue;
         };
-        let item = &loaded[idx];
-        if !item.relocated && item.guards_valid {
-            continue;
-        }
-        let plan = &item.plan;
         let Some(expected_digest) = plan.produced_rmeta_digest else {
             continue;
         };
@@ -3596,12 +4425,7 @@ fn refresh_fresh_plans(
         if plan_sources_changed(plan, workspace_root, stamps, &empty_bufs) {
             continue;
         }
-        let rmeta_path = if artifact_path.extension() == Some(OsStr::new("rmeta")) {
-            artifact_path.clone()
-        } else {
-            artifact_path.with_extension("rmeta")
-        };
-        if digest_file_fast(&rmeta_path, stamps) != Some(expected_digest) {
+        if live_digest != Some(expected_digest) {
             continue;
         }
         let mut updated = plan.clone();
@@ -4827,7 +5651,9 @@ fn try_direct_diag(
     let mut produced_rmeta: HashMap<String, PathBuf> = HashMap::new();
     let mut produced_rmeta_digests: HashMap<String, Digest> = HashMap::new();
     let mut total_rmeta_hits: u64 = 0;
+    let mut total_verdict_hits: u64 = 0;
     let mut total_inc_seeded: u64 = 0;
+    let verdict_cache_enabled = env::var_os("JATO_DIAG_VERDICT_CACHE").is_none_or(|v| v != "0");
 
     let cache_dir_ref = &store.dir;
     let store_clones = store.supports_clones();
@@ -4841,35 +5667,41 @@ fn try_direct_diag(
             );
         }
 
-        // Compute content-addressed fingerprints for this wave and reuse
-        // previously rebuilt upstream `.rmeta`s (from `overlay/cache/` or
-        // `<cache>/diag/shared/` across sibling worktrees) without re-running
-        // `rustc`! Selected target crates always run `rustc` so every
-        // diagnostic on the requested files/packages is reported verbatim.
+        // Compute content-addressed fingerprints for this wave and reuse:
+        // 1. Previously rebuilt upstream `.rmeta`s (from `overlay/cache/` or
+        //    `<cache>/diag/shared/` across sibling worktrees) without re-running
+        //    `rustc`.
+        // 2. Strictly-verified cached diagnostic verdicts (`DiagVerdict`) when
+        //    every source, `.d` depfile input, upstream `.rmeta`, guard file,
+        //    compiler stamp, flags, and watched env match bit-for-bit.
         let mut wave_fps: HashMap<usize, Digest> = HashMap::new();
         let mut to_compile: Vec<usize> = Vec::with_capacity(wave.len());
         let mut rmeta_hits = 0u64;
+        let mut verdict_hits = 0u64;
         for idx in wave {
             let plan = &plans[idx];
-            let fp = if !plan.test_harness {
-                diag_unit_fingerprint(
-                    plan,
-                    workspace_root,
-                    &effective_target,
-                    stamps,
-                    editor_buffers,
-                    &produced_rmeta_digests,
-                    &verified_live_ws_deps,
-                    &expected_ws_rmeta,
-                    &materialized_digests,
-                    &rebuilt_stems,
-                )
-            } else {
-                None
-            };
+            let has_out_dir_mat = plan
+                .out_dir_rel
+                .as_deref()
+                .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
+            let fp = diag_unit_fingerprint(
+                plan,
+                workspace_root,
+                &effective_target,
+                stamps,
+                editor_buffers,
+                &produced_rmeta_digests,
+                &verified_live_ws_deps,
+                &expected_ws_rmeta,
+                &materialized_digests,
+                &rebuilt_stems,
+                has_out_dir_mat,
+            );
             if let Some(fp) = fp {
                 wave_fps.insert(idx, fp);
-                if !selected.contains(&idx) {
+                let is_selected = selected.contains(&idx);
+                let has_downstreams = dependents.get(&idx).is_some_and(|d| !d.is_empty());
+                if !is_selected && !plan.test_harness {
                     let stem_out_dir = overlay_deps.join(&plan.produced_stem);
                     let _ = fs::create_dir_all(&stem_out_dir);
                     let rmeta_dest = stem_out_dir.join(&plan.produced_rmeta_name);
@@ -4907,6 +5739,103 @@ fn try_direct_diag(
                         rmeta_hits += 1;
                         continue;
                     }
+                } else if is_selected && verdict_cache_enabled {
+                    let local_verdict =
+                        overlay_cache.join(format!("{}.verdict", plan.produced_stem));
+                    let cached_verdict = try_reuse_cached_verdict(
+                        &local_verdict,
+                        fp,
+                        workspace_root,
+                        canon_cwd,
+                        &filter_set,
+                        max_sev,
+                        source_label,
+                        stamps,
+                        editor_buffers,
+                    )
+                    .or_else(|| {
+                        if editor_overlay.is_some() {
+                            return None;
+                        }
+                        let hex = diag_fp_hex(&fp);
+                        let shard = shared_rmeta_root.join(&hex[..2]);
+                        try_reuse_cached_verdict(
+                            &shard.join(format!("{hex}.verdict")),
+                            fp,
+                            workspace_root,
+                            canon_cwd,
+                            &filter_set,
+                            max_sev,
+                            source_label,
+                            stamps,
+                            editor_buffers,
+                        )
+                    });
+                    if let Some((success, parsed, covered)) = cached_verdict {
+                        // When this selected crate also feeds downstream crates
+                        // in `to_run` and passed, we also need its `.rmeta`
+                        // materialized for downstream waves before skipping rustc.
+                        let downstream_ready = if !success || !has_downstreams {
+                            true
+                        } else if !plan.test_harness {
+                            let stem_out_dir = overlay_deps.join(&plan.produced_stem);
+                            let _ = fs::create_dir_all(&stem_out_dir);
+                            let rmeta_dest = stem_out_dir.join(&plan.produced_rmeta_name);
+                            let local_meta =
+                                overlay_cache.join(format!("{}.meta", plan.produced_stem));
+                            let local_rmeta =
+                                overlay_cache.join(format!("{}.rmeta", plan.produced_stem));
+                            let reused = try_reuse_cached_rmeta(
+                                &local_meta,
+                                &local_rmeta,
+                                fp,
+                                &rmeta_dest,
+                                workspace_root,
+                                stamps,
+                                editor_buffers,
+                            )
+                            .or_else(|| {
+                                if editor_overlay.is_some() {
+                                    return None;
+                                }
+                                let hex = diag_fp_hex(&fp);
+                                let shard = shared_rmeta_root.join(&hex[..2]);
+                                try_reuse_cached_rmeta(
+                                    &shard.join(format!("{hex}.meta")),
+                                    &shard.join(format!("{hex}.rmeta")),
+                                    fp,
+                                    &rmeta_dest,
+                                    workspace_root,
+                                    stamps,
+                                    editor_buffers,
+                                )
+                            });
+                            if let Some(rmeta_digest) = reused {
+                                produced_rmeta.insert(plan.produced_stem.clone(), rmeta_dest);
+                                produced_rmeta_digests
+                                    .insert(plan.produced_stem.clone(), rmeta_digest);
+                                rmeta_hits += 1;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if downstream_ready {
+                            executed.insert(idx);
+                            if success {
+                                covered_files.extend(covered);
+                            } else {
+                                any_failed = true;
+                                any_other_failed |= parsed.saw_other_error;
+                                failed_other_errors.extend(parsed.other_errors);
+                            }
+                            all_diags.extend(parsed.diags);
+                            verdict_hits += 1;
+                            continue;
+                        }
+                    }
                 }
             }
             to_compile.push(idx);
@@ -4914,7 +5843,13 @@ fn try_direct_diag(
         if rmeta_hits > 0 {
             total_rmeta_hits += rmeta_hits;
         }
+        if verdict_hits > 0 {
+            total_verdict_hits += verdict_hits;
+        }
         if to_compile.is_empty() {
+            if any_failed {
+                break;
+            }
             continue;
         }
         // Seed `overlay/inc/<inc_dir_name>` for crates in `to_compile` via
@@ -4955,6 +5890,7 @@ fn try_direct_diag(
         struct WaveItemResult {
             idx: usize,
             success: bool,
+            raw_stderr: Vec<u8>,
             diags: Vec<DiagItem>,
             other_errors: Vec<DiagItem>,
             saw_filtered_error: bool,
@@ -5135,6 +6071,7 @@ fn try_direct_diag(
             Ok(WaveItemResult {
                 idx,
                 success: status.success(),
+                raw_stderr: stderr,
                 diags: parsed.diags,
                 other_errors: parsed.other_errors,
                 saw_filtered_error: parsed.saw_filtered_error,
@@ -5210,7 +6147,9 @@ fn try_direct_diag(
                 }
                 if item.rmeta_path.is_file() {
                     produced_rmeta.insert(plan.produced_stem.clone(), item.rmeta_path.clone());
-                    let rmeta_digest = if let Some(&fp) = wave_fps.get(&item.idx) {
+                    let rmeta_digest = if !plan.test_harness
+                        && let Some(&fp) = wave_fps.get(&item.idx)
+                    {
                         save_cached_rmeta(
                             plan,
                             fp,
@@ -5232,8 +6171,43 @@ fn try_direct_diag(
                         produced_rmeta_digests.insert(plan.produced_stem.clone(), d);
                     }
                 }
+                if verdict_cache_enabled && let Some(&fp) = wave_fps.get(&item.idx) {
+                    save_cached_verdict(
+                        plan,
+                        fp,
+                        true,
+                        &item.raw_stderr,
+                        &item.depfile,
+                        &overlay_cache,
+                        &shared_rmeta_root,
+                        workspace_root,
+                        &effective_target,
+                        &overlay_target,
+                        stamps,
+                        editor_buffers,
+                        editor_overlay.is_none(),
+                    );
+                }
                 parse_depfile_sources(&item.depfile, workspace_root, &mut covered_files);
             } else {
+                let plan = &plans[item.idx];
+                if verdict_cache_enabled && let Some(&fp) = wave_fps.get(&item.idx) {
+                    save_cached_verdict(
+                        plan,
+                        fp,
+                        false,
+                        &item.raw_stderr,
+                        &item.depfile,
+                        &overlay_cache,
+                        &shared_rmeta_root,
+                        workspace_root,
+                        &effective_target,
+                        &overlay_target,
+                        stamps,
+                        editor_buffers,
+                        editor_overlay.is_none(),
+                    );
+                }
                 any_failed = true;
                 any_other_failed |= item.saw_other_error;
                 failed_other_errors.extend(item.other_errors);
@@ -5324,6 +6298,9 @@ fn try_direct_diag(
     }
     if total_rmeta_hits > 0 {
         store.count("diag_rmeta_hit", total_rmeta_hits);
+    }
+    if total_verdict_hits > 0 {
+        store.count("diag_verdict_hit", total_verdict_hits);
     }
     if total_inc_seeded > 0 {
         store.count("diag_inc_seeded", total_inc_seeded);
@@ -7126,5 +8103,128 @@ mod tests {
         assert!(!dst_sess.join("metadata.rmeta").exists());
         assert!(!dst_sess.join("cgu.rcgu.o").exists());
         assert!(dst_crate.join("s-123456-abc.lock").is_file());
+    }
+
+    #[test]
+    fn check_plan_binary_roundtrip_legacy_json_migration_and_rmeta_rescue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let ws = fs::canonicalize(tmp.path()).unwrap().join("ws");
+        let target = ws.join("target");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("Cargo.lock"), "version = 3\n").unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        let rmeta_bytes = b"fake-rmeta-payload-v1";
+        let rmeta_path = target.join("debug/deps/libdemo-0123456789abcdef.rmeta");
+        fs::write(&rmeta_path, rmeta_bytes).unwrap();
+        let rmeta_digest = *blake3::hash(rmeta_bytes).as_bytes();
+
+        let store = Store::open_at(cache).unwrap();
+        let lock_digest = digest_file_fast(&ws.join("Cargo.lock"), store.stamps());
+        let src_digest = digest_file_fast(&ws.join("src/lib.rs"), store.stamps()).unwrap();
+        let exe = env::current_exe().unwrap();
+        let exe_stamp = program_stamp(&exe).unwrap();
+        let plan = CheckPlan {
+            version: CHECK_PLAN_VERSION,
+            recorded_at_secs: now_secs(),
+            is_clippy: false,
+            package_name: "demo".into(),
+            package_manifest: PathBuf::from("Cargo.toml"),
+            crate_name: "demo".into(),
+            target_kind: "lib".into(),
+            test_harness: false,
+            crate_root: PathBuf::from("src/lib.rs"),
+            extra_filename: "-0123456789abcdef".into(),
+            produced_rmeta_name: "libdemo-0123456789abcdef.rmeta".into(),
+            produced_stem: "libdemo-0123456789abcdef".into(),
+            produced_rmeta_digest: Some(rmeta_digest),
+            profile_deps_rel: PathBuf::from("debug/deps"),
+            program: exe,
+            rustc_stamp: exe_stamp,
+            args: vec![b"--crate-name".to_vec(), b"demo".to_vec()],
+            cwd: PathBuf::new(),
+            env: vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())],
+            out_dir_rel: None,
+            sources: vec![SourceEntry {
+                rel_path: PathBuf::from("src/lib.rs"),
+                digest: src_digest,
+            }],
+            externs: Vec::new(),
+            target_deps: Vec::new(),
+            guard_files: vec![GuardFile {
+                rel_path: PathBuf::from("Cargo.lock"),
+                digest: lock_digest,
+            }],
+            watched_env: Vec::new(),
+            captured_target_dir: target.clone(),
+            state_recipe: Some([0x33; 32]),
+            is_metadata_only: true,
+            captured_inc_mark: Some(*b"12345678"),
+        };
+
+        // 1. Binary JCP2 roundtrip & fast header timestamp peek.
+        let bin = plan.encode().unwrap();
+        let dec = CheckPlan::decode(&bin).unwrap();
+        assert_eq!(dec.package_name, plan.package_name);
+        assert_eq!(dec.produced_rmeta_digest, Some(rmeta_digest));
+        assert_eq!(dec.captured_inc_mark, Some(*b"12345678"));
+        assert_eq!(dec.state_recipe, Some([0x33; 32]));
+        assert_eq!(CheckPlan::decode_recorded_at(&bin), plan.recorded_at_secs);
+
+        // 2. Legacy 0.22.11 JSON plan in SCOPE_REPO seamlessly migrates into
+        //    SCOPE_REPO_V2 + SCOPE_REPO_BY_RMETA and deletes legacy key.
+        let json_raw = serde_json::to_vec(&plan).unwrap();
+        let mut comp = zstd::bulk::Compressor::new(1).unwrap();
+        comp.include_checksum(true).unwrap();
+        let legacy_json = comp.compress(&json_raw).unwrap();
+        let git_dir = crate::ra::git_common_dir(&ws).unwrap();
+        let legacy_key = plan_db_key(SCOPE_REPO, &git_dir, &plan.plan_key_hash());
+        store.put_check_plans(&[(&legacy_key, &legacy_json)]);
+
+        let empty_bufs = BTreeMap::new();
+        let loaded = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
+        assert_eq!(loaded.len(), 1, "legacy JSON plan must migrate cleanly");
+        assert!(loaded[0].live_rmeta_matches);
+        assert!(
+            store.get_check_plan(&legacy_key).is_none(),
+            "legacy SCOPE_REPO key must be deleted after migration"
+        );
+        assert!(
+            store
+                .get_check_plan(&plan_rmeta_key(&git_dir, false, &rmeta_digest))
+                .is_some(),
+            "SCOPE_REPO_BY_RMETA index must be populated during migration"
+        );
+
+        // 3. Even if SCOPE_REPO_V2 is emptied, O(1) SCOPE_REPO_BY_RMETA still
+        //    rescues a plan whose live `.rmeta` matches on disk.
+        let repo_v2_entries = store.list_check_plan_entries(&plan_repo_epoch_prefix_v2(
+            &git_dir,
+            false,
+            &plan.lock_hash(),
+        ));
+        assert!(!repo_v2_entries.is_empty());
+        let del: Vec<&[u8]> = repo_v2_entries.iter().map(|(k, _)| k.as_slice()).collect();
+        store.put_check_plans_with_deletes(&[], &del);
+        // Put a stale variant in SCOPE_WORKSPACE_V2 with a different digest so
+        // `all_rels` knows the rmeta path and rescues the live `.rmeta` in O(1).
+        let mut stale = plan.clone();
+        stale.produced_rmeta_digest = Some([0xff; 32]);
+        let ws_key = plan_ws_key_v2(&ws, false, &stale.plan_key_hash());
+        store.put_check_plans(&[(&ws_key, &stale.encode().unwrap())]);
+        let rescued = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
+        assert!(
+            rescued
+                .iter()
+                .any(|p| p.live_rmeta_matches && p.plan.produced_rmeta_digest == Some(rmeta_digest)),
+            "SCOPE_REPO_BY_RMETA must rescue evicted live `.rmeta` plan in O(1)"
+        );
     }
 }

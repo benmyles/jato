@@ -166,7 +166,9 @@ const VARIANTS: usize = 24;
 /// crates across many worktrees, while bounding multi-hundred-MiB linked
 /// binaries / giant `.rlib`s so per-lane WIP binaries never evict shared deps.
 fn variants_for_bytes(stored_bytes: u64) -> usize {
-    if stored_bytes >= 512 << 20 {
+    if stored_bytes >= 1 << 30 {
+        2
+    } else if stored_bytes >= 512 << 20 {
         3
     } else if stored_bytes >= 128 << 20 {
         6
@@ -255,6 +257,12 @@ pub fn just_before_now(beside: &Path) -> Option<libc::timespec> {
         tv_sec: sec as _,
         tv_nsec: nsec as _,
     })
+}
+
+pub enum CommitOutcome {
+    Stored(Digest),
+    TooLarge,
+    Missing(Vec<Digest>),
 }
 
 /// Remove newly moved object files if a commit transaction rolls back before
@@ -442,6 +450,12 @@ pub struct Staged {
     temp: Option<PathBuf>,
     packed: bool,
     stored: u64,
+}
+
+impl Staged {
+    pub fn has_temp(&self) -> bool {
+        self.temp.is_some()
+    }
 }
 
 impl Drop for Staged {
@@ -1010,11 +1024,13 @@ pub(crate) fn touch_path_now(path: &Path) {
 /// sharing its extents, `hot` says whether to store uncompressed in the hot
 /// memory tier when cloning is unavailable, and `one_pass` skips the pre-check
 /// read when the file is freshly generated and unlikely to be cached already.
+#[allow(clippy::too_many_arguments)]
 fn stage_file(
     dir: &Path,
     clone: bool,
     hot: bool,
     one_pass: bool,
+    force_temp: bool,
     file: &Path,
     roots: &Roots,
     scratch: &mut StageScratch,
@@ -1081,7 +1097,7 @@ fn stage_file(
             };
             staged.digest = *blake3::hash(&stored).as_bytes();
             let existing = object_path(dir, &staged.digest, false);
-            if existing.is_file() {
+            if !force_temp && existing.is_file() {
                 touch_path_now(&existing);
                 staged.temp = None;
             } else {
@@ -1162,18 +1178,20 @@ fn stage_file(
             &mut scratch.in_buf,
         )?;
         staged.digest = digest;
-        for packed in [false, true] {
-            let existing = object_path(dir, &digest, packed);
-            if let Ok(meta) = fs::metadata(&existing)
-                && meta.is_file()
-            {
-                touch_path_now(&existing);
-                drop(out);
-                let _ = fs::remove_file(&temp);
-                staged.temp = None;
-                staged.packed = packed;
-                staged.stored = meta.len();
-                return Ok((staged, Some((final_stamp, digest))));
+        if !force_temp {
+            for packed in [false, true] {
+                let existing = object_path(dir, &digest, packed);
+                if let Ok(meta) = fs::metadata(&existing)
+                    && meta.is_file()
+                {
+                    touch_path_now(&existing);
+                    drop(out);
+                    let _ = fs::remove_file(&temp);
+                    staged.temp = None;
+                    staged.packed = packed;
+                    staged.stored = meta.len();
+                    return Ok((staged, Some((final_stamp, digest))));
+                }
             }
         }
         staged.packed = false;
@@ -1193,18 +1211,20 @@ fn stage_file(
             &mut scratch.in_buf,
         )?;
         staged.digest = digest;
-        for packed in [true, false] {
-            let existing = object_path(dir, &digest, packed);
-            if let Ok(meta) = fs::metadata(&existing)
-                && meta.is_file()
-            {
-                touch_path_now(&existing);
-                drop(out);
-                let _ = fs::remove_file(&temp);
-                staged.temp = None;
-                staged.packed = packed;
-                staged.stored = meta.len();
-                return Ok((staged, Some((final_stamp, digest))));
+        if !force_temp {
+            for packed in [true, false] {
+                let existing = object_path(dir, &digest, packed);
+                if let Ok(meta) = fs::metadata(&existing)
+                    && meta.is_file()
+                {
+                    touch_path_now(&existing);
+                    drop(out);
+                    let _ = fs::remove_file(&temp);
+                    staged.temp = None;
+                    staged.packed = packed;
+                    staged.stored = meta.len();
+                    return Ok((staged, Some((final_stamp, digest))));
+                }
             }
         }
         staged.packed = true;
@@ -3586,8 +3606,16 @@ impl Store {
     pub fn stage(&mut self, file: &Path, roots: &Roots) -> Result<Staged> {
         let hot = self.use_hot_tier();
         let mut scratch = StageScratch::new()?;
-        let (staged, learned) =
-            stage_file(&self.dir, self.clone, hot, true, file, roots, &mut scratch)?;
+        let (staged, learned) = stage_file(
+            &self.dir,
+            self.clone,
+            hot,
+            true,
+            false,
+            file,
+            roots,
+            &mut scratch,
+        )?;
         if let Some((stamp, digest)) = learned {
             self.remember(stamp, digest);
         }
@@ -3616,7 +3644,16 @@ impl Store {
     ) -> Vec<Result<Staged>> {
         let clone = self.clone;
         let hot = self.use_hot_tier();
-        self.stage_many_inner(files, roots, clone, hot, one_pass, max_threads)
+        self.stage_many_inner(files, roots, clone, hot, one_pass, false, max_threads)
+    }
+
+    /// Re-stage specific outputs unconditionally into fresh temporary object
+    /// files (never skipping on `existing.is_file()`), used to recover from a
+    /// concurrent capacity eviction while a build was being recorded.
+    pub fn restage_many(&mut self, files: &[&Path], roots: &Roots) -> Vec<Result<Staged>> {
+        let clone = self.clone;
+        let hot = self.use_hot_tier();
+        self.stage_many_inner(files, roots, clone, hot, true, true, 16)
     }
 
     /// Stage files always zstd-compressed (even on cloning filesystems), used
@@ -3628,9 +3665,10 @@ impl Store {
         roots: &Roots,
         max_threads: usize,
     ) -> Vec<Result<Staged>> {
-        self.stage_many_inner(files, roots, false, false, true, max_threads)
+        self.stage_many_inner(files, roots, false, false, true, false, max_threads)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_many_inner(
         &mut self,
         files: &[&Path],
@@ -3638,6 +3676,7 @@ impl Store {
         clone: bool,
         hot: bool,
         one_pass: bool,
+        force_temp: bool,
         max_threads: usize,
     ) -> Vec<Result<Staged>> {
         type Done = Result<(Staged, Option<(Stamp, Digest)>)>;
@@ -3667,7 +3706,16 @@ impl Store {
                 };
                 done.push((
                     at,
-                    stage_file(&dir, clone, hot, one_pass, file, roots, &mut scratch),
+                    stage_file(
+                        &dir,
+                        clone,
+                        hot,
+                        one_pass,
+                        force_temp,
+                        file,
+                        roots,
+                        &mut scratch,
+                    ),
                 ));
             }
         };
@@ -3725,6 +3773,29 @@ impl Store {
         cost_ms: u64,
         staged: &mut [Staged],
     ) -> Result<Option<Digest>> {
+        match self.commit_with_missing(producer, recipe, record, detail, cost_ms, staged)? {
+            CommitOutcome::Stored(key) => Ok(Some(key)),
+            CommitOutcome::TooLarge => Ok(None),
+            CommitOutcome::Missing(_) => {
+                anyhow::bail!("an output was evicted while it was being recorded")
+            }
+        }
+    }
+
+    /// Like [`Store::commit`], but if a concurrent capacity eviction removed an
+    /// object referenced by `record` or `staged` before the write transaction
+    /// began, aborts cleanly without moving any temporary files and returns
+    /// `CommitOutcome::Missing(digests)` so the caller can re-stage them from
+    /// disk and retry.
+    pub fn commit_with_missing(
+        &mut self,
+        producer: &str,
+        recipe: &Digest,
+        record: &Manifest,
+        detail: &[u8],
+        cost_ms: u64,
+        staged: &mut [Staged],
+    ) -> Result<CommitOutcome> {
         let (key, manifest) = record.encode_with_key(recipe)?;
         let limit = self.budget()?;
         // Count only bytes not already kept in `objects/`: a whole build
@@ -3736,7 +3807,7 @@ impl Store {
             .map(|s| s.stored)
             .sum();
         if new_bytes + (manifest.len() + detail.len()) as u64 > limit / 2 {
-            return Ok(None);
+            return Ok(CommitOutcome::TooLarge);
         }
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
@@ -3756,7 +3827,52 @@ impl Store {
             self.counts.clear();
             self.used.clear();
             self.noted.clear();
-            return Ok(Some(key));
+            return Ok(CommitOutcome::Stored(key));
+        }
+        // Deduplicate digests so Cargo hardlinked twins only increment refcount once.
+        let mut linked_set: HashSet<Digest> =
+            HashSet::with_capacity(record.outputs.len() + record.saved.len());
+        let mut linked_vec: Vec<Digest> =
+            Vec::with_capacity(record.outputs.len() + record.saved.len());
+        for output in record.outputs.iter().chain(&record.saved) {
+            if linked_set.insert(output.digest) {
+                linked_vec.push(output.digest);
+            }
+        }
+        // Pre-flight check under the write lock before moving any temp files:
+        // verify every required object is either already in `objects`, backed by
+        // a staged temp file, or still present on disk. If a concurrent eviction
+        // removed any, return the missing digests cleanly so the caller can
+        // re-stage them from TARGET without losing the build.
+        let mut staged_have_temp: HashSet<Digest> = HashSet::with_capacity(staged.len());
+        let mut staged_disk_ok: HashSet<Digest> = HashSet::new();
+        for output in staged.iter() {
+            if output.temp.is_some() {
+                staged_have_temp.insert(output.digest);
+            } else if object_path(&dir, &output.digest, output.packed).is_file() {
+                staged_disk_ok.insert(output.digest);
+            }
+        }
+        let mut missing_set: HashSet<Digest> = HashSet::new();
+        let mut missing: Vec<Digest> = Vec::new();
+        for d in staged
+            .iter()
+            .map(|s| s.digest)
+            .chain(linked_vec.iter().copied())
+        {
+            if staged_have_temp.contains(&d)
+                || staged_disk_ok.contains(&d)
+                || missing_set.contains(&d)
+            {
+                continue;
+            }
+            if !wg.tx.exists(self.tables.objects, &d)? {
+                missing_set.insert(d);
+                missing.push(d);
+            }
+        }
+        if !missing.is_empty() {
+            return Ok(CommitOutcome::Missing(missing));
         }
         let entry_id = index::insert_entry(
             &mut wg.tx,
@@ -3807,16 +3923,6 @@ impl Store {
                 inserted.insert(output.digest, output.stored);
             }
             verified_objs.insert(output.digest);
-        }
-        // Deduplicate digests so Cargo hardlinked twins only increment refcount once.
-        let mut linked_set: HashSet<Digest> =
-            HashSet::with_capacity(record.outputs.len() + record.saved.len());
-        let mut linked_vec: Vec<Digest> =
-            Vec::with_capacity(record.outputs.len() + record.saved.len());
-        for output in record.outputs.iter().chain(&record.saved) {
-            if linked_set.insert(output.digest) {
-                linked_vec.push(output.digest);
-            }
         }
         let Some(entry_stored_bytes) =
             index::link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
@@ -3897,7 +4003,7 @@ impl Store {
                 Err(e) => crate::command::log("remote", format_args!("push failed: {e:#}")),
             }
         }
-        Ok(Some(key))
+        Ok(CommitOutcome::Stored(key))
     }
 
     // ---- bookkeeping ------------------------------------------------------
@@ -5233,5 +5339,89 @@ mod tests {
             !damaged,
             "concurrently evicted entry must not be counted as damaged"
         );
+    }
+
+    #[test]
+    fn commit_with_missing_reports_evicted_objects_and_recovers_after_restage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let work = tmp.path().join("work");
+        let target = work.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let roots = Roots {
+            work: Some(crate::roots::Root::at(work)),
+            target: Some(crate::roots::Root::at(target.clone())),
+        };
+        let out_file = target.join("out.bin");
+        let payload = vec![0x5au8; 128 << 10];
+        fs::write(&out_file, &payload).unwrap();
+
+        let mut store = Store::open_at(cache).unwrap();
+        let mut staged1 = vec![store.stage(&out_file, &roots).unwrap()];
+        let digest = staged1[0].digest;
+        let detail = b"detail".to_vec();
+        let manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: PathBuf::from("out.bin"),
+                digest,
+                size: payload.len() as u64,
+                mode: 0o644,
+                encoding: staged1[0].encoding,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let k1 = store
+            .commit("unit", &[1u8; 32], &manifest, &detail, 10, &mut staged1)
+            .unwrap()
+            .unwrap();
+        // Retire entry 1 so `digest` is evicted from `objects` (simulating a
+        // concurrent capacity eviction while a whole build is finishing).
+        store.retire(&k1);
+        assert!(!store.has_object(&digest));
+
+        // Commit referencing `digest` with empty `staged` reports `Missing` cleanly.
+        let mut staged2: Vec<Staged> = Vec::new();
+        match store
+            .commit_with_missing(
+                "whole build",
+                &[2u8; 32],
+                &manifest,
+                &detail,
+                20,
+                &mut staged2,
+            )
+            .unwrap()
+        {
+            CommitOutcome::Missing(missing) => assert_eq!(missing, vec![digest]),
+            other => panic!("expected Missing, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        // Re-stage from disk unconditionally and retry commit -> succeeds!
+        let restaged = store.restage_many(&[out_file.as_path()], &roots);
+        assert_eq!(restaged.len(), 1);
+        let st = restaged.into_iter().next().unwrap().unwrap();
+        assert_eq!(st.digest, digest);
+        assert!(st.has_temp());
+        staged2.push(st);
+        match store
+            .commit_with_missing(
+                "whole build",
+                &[2u8; 32],
+                &manifest,
+                &detail,
+                20,
+                &mut staged2,
+            )
+            .unwrap()
+        {
+            CommitOutcome::Stored(_) => {}
+            other => panic!(
+                "expected Stored after restage, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        assert!(store.has_object(&digest));
     }
 }

@@ -35,12 +35,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 // Earlier records could omit the test binary’s ELF interpreter or key on
-// ephemeral agent-session harness IDs.
+// ephemeral agent-session/Rex terminal harness IDs.
 const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v7 arm64 open flags"
+    "jato test result v8 arm64 open flags"
 } else {
-    "jato test result v7"
+    "jato test result v8"
 };
+const TEST_STEM_BACKOFF_DEFAULT_SECS: u64 = 86_400;
 const DONE: u8 = 0;
 const DECLINE: u8 = 1;
 const QUEUED: u8 = 2;
@@ -714,18 +715,26 @@ fn excluded_env(name: &[u8]) -> bool {
         || name == b"MFLAGS"
         || name == b"RUSTC_WRAPPER"
         || name == crate::manifest::LIBRARY_PATH
-        // Ephemeral agent-session/invocation harness IDs that change per
-        // session or per shell command and are never inputs of hermetic tests.
+        // Ephemeral terminal/Rex/agent-session harness IDs that change per
+        // pane, session, or shell command and are never inputs of hermetic tests.
         || matches!(
             name,
             b"CLAUDE_PID"
                 | b"CLAUDE_CODE_SESSION_ID"
                 | b"CLAUDE_CODE_CHILD_NOTES_DIR"
+                | b"CLAUDE_CODE_TMPDIR"
                 | b"CODEX_TOOL_CALL_ID"
                 | b"CODEX_THREAD_ID"
                 | b"CODEX_SESSION_ID"
                 | b"INVOCATION_ID"
+                | b"GPG_TTY"
+                | b"TERM_SESSION_ID"
+                | b"ITERM_SESSION_ID"
+                | b"TMUX_PANE"
+                | b"STY"
+                | b"WINDOWID"
         )
+        || name.starts_with(b"REX_")
         || name.starts_with(b"CLAUDE_CODE_MESSAGING_")
         || name.starts_with(b"ANTIGRAVITY_")
 }
@@ -769,6 +778,69 @@ fn test_recipe(req: &TestRequest, roots: &Roots, binary_digest: &Digest) -> Dige
 fn test_label(binary: &Path) -> String {
     let name = binary.file_name().and_then(OsStr::to_str).unwrap_or("test");
     format!("test:{name}")
+}
+
+/// Strip Cargo's `-<16-hex>` hash suffix from a test binary's filename so
+/// structurally uncacheable binaries (such as Postgres-backed BDD suites) stay
+/// backed off across edits and sibling worktrees.
+fn test_binary_stem(binary: &Path) -> String {
+    let name = binary.file_name().and_then(OsStr::to_str).unwrap_or("test");
+    if let Some((prefix, hash)) = name.rsplit_once('-')
+        && hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && !prefix.is_empty()
+    {
+        return prefix.to_owned();
+    }
+    name.to_owned()
+}
+
+/// Positional libtest filter, if the first argument is a non-flag test name
+/// (e.g. `cargo test --test prefix heavy`). Flag-driven invocations (`[]`,
+/// `["--nocapture"]`, `["--tags", "@visibility"]`) return `None`, keying the
+/// binary-level backoff so every run of an inherently-uncacheable integration
+/// or BDD binary skips seccomp/shim overhead without affecting pure positional
+/// unit tests inside a mixed binary.
+fn test_positional_filter(args: &[OsString]) -> Option<&OsStr> {
+    let first = args.first()?;
+    if first.as_bytes().starts_with(b"-") {
+        None
+    } else {
+        Some(first.as_os_str())
+    }
+}
+
+fn test_backoff_scope(req: &TestRequest, roots: &Roots) -> PathBuf {
+    let base = roots.path(roots::WORK).unwrap_or(req.cwd.as_path());
+    #[cfg(target_os = "linux")]
+    if let Some(git_dir) = crate::ra::git_common_dir(base) {
+        return git_dir;
+    }
+    fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf())
+}
+
+fn stem_backoff_key(scope: &Path, stem: &str, filter: Option<&OsStr>, limit: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("jato uncacheable test binary v1");
+    field(&mut h, scope.as_os_str().as_bytes());
+    field(&mut h, stem.as_bytes());
+    match filter {
+        Some(f) => {
+            h.update(&[1]);
+            field(&mut h, f.as_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    h.update(&limit.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn test_stem_backoff_secs() -> u64 {
+    env::var("JATO_TEST_BACKOFF")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(TEST_STEM_BACKOFF_DEFAULT_SECS)
 }
 
 /// Whether a cached pass may stand in for this run. `JATO_CACHE_TESTS=0`
@@ -899,11 +971,13 @@ fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let (child, session) = if let Some((store, limit)) = observe_with {
+        let mut ignore = vec![store.dir.clone()];
+        ignore.extend(crate::roots::own_jato_paths().iter().cloned());
         let config = observe::Config {
             roots: test_roots(req),
             test_event_limit: Some(limit),
             fast: observe::fast_library(&store.dir),
-            ignore: vec![store.dir.clone()],
+            ignore,
             ..Default::default()
         };
         let (child, session) = observe::spawn(&mut cmd, config)?;
@@ -1216,8 +1290,44 @@ fn run_one(
     if limit == 0 {
         return run_direct(req, runner_var, stream, store, "test observation disabled");
     }
-    // A hint only saves the cost of watching another miss. It never serves
-    // output or extends itself, and the next binary or test filter starts fresh.
+    // Two-tier observation backoff (never serves cached output, only skips
+    // seccomp/shim overhead on misses):
+    // 1. Per-(repo, binary_stem[, filter]) 24h backoff for structurally
+    //    uncacheable binaries (network, external Unix sockets, event limit,
+    //    /proc scan, seccomp listener), surviving rebuilds and sibling lanes.
+    // 2. Per-recipe 10 min backoff for transient/side-effecting misses.
+    let stem = test_binary_stem(&req.binary);
+    let backoff_secs = test_stem_backoff_secs();
+    let backoff_scope = test_backoff_scope(req, &roots);
+    let pos_filter = test_positional_filter(&req.args);
+    let whole_stem_key = stem_backoff_key(&backoff_scope, &stem, None, limit);
+    let filtered_stem_key =
+        pos_filter.map(|f| stem_backoff_key(&backoff_scope, &stem, Some(f), limit));
+    if backoff_secs > 0 {
+        if let Some((age, reason)) = store.last_reason(&whole_stem_key)
+            && age < backoff_secs
+        {
+            return run_direct(
+                req,
+                runner_var,
+                stream,
+                store,
+                &format!("ran unobserved ({stem}): recent uncacheable observation: {reason}"),
+            );
+        }
+        if let Some(ref fkey) = filtered_stem_key
+            && let Some((age, reason)) = store.last_reason(fkey)
+            && age < backoff_secs
+        {
+            return run_direct(
+                req,
+                runner_var,
+                stream,
+                store,
+                &format!("ran unobserved ({stem}): recent uncacheable observation: {reason}"),
+            );
+        }
+    }
     let mut key = blake3::Hasher::new_derive_key("jato costly test observation v1");
     key.update(&recipe);
     key.update(&limit.to_le_bytes());
@@ -1230,7 +1340,7 @@ fn run_one(
             runner_var,
             stream,
             store,
-            &format!("recent uncacheable observation: {reason}"),
+            &format!("ran unobserved (recent uncacheable observation: {reason})"),
         );
     }
     let (mut ran, report) = execute(req, Some((&*store, limit)), runner_var, stream)?;
@@ -1248,14 +1358,25 @@ fn run_one(
     } else {
         None
     };
-    if matches!(rejected, Some(("test_side_effect", _)))
-        || report.network
-        || !report.sockets.is_empty()
-        || matches!(
-            report.incomplete.as_deref(),
-            Some(observe::TEST_LIMIT_REACHED | observe::TEST_PROC_SCAN | observe::NEEDS_LISTENER)
-        )
-    {
+    let structural_reason: Option<String> = if report.network {
+        Some("it used the network".into())
+    } else if let Some((sock, caller)) = report.sockets.iter().find(|(s, _)| !harmless_socket(s)) {
+        Some(format!("{caller} connected to {}", sock.display()))
+    } else if matches!(
+        report.incomplete.as_deref(),
+        Some(observe::TEST_LIMIT_REACHED | observe::TEST_PROC_SCAN | observe::NEEDS_LISTENER)
+    ) {
+        report.incomplete.clone()
+    } else {
+        None
+    };
+    if let Some(ref sreason) = structural_reason {
+        if backoff_secs > 0 {
+            let target_key = filtered_stem_key.as_ref().unwrap_or(&whole_stem_key);
+            store.remember_reason(target_key, sreason);
+        }
+        store.remember_reason(hint.as_bytes(), sreason);
+    } else if matches!(rejected, Some(("test_side_effect", _))) {
         let reason = rejected
             .as_ref()
             .map(|(_, r)| r.clone())
@@ -2227,6 +2348,45 @@ test-threads = 3
                 parallel_workers: Some(4),
                 rust_test_threads: TestThreads::Inherit,
             }
+        );
+    }
+
+    #[test]
+    fn excluded_env_and_binary_stem_backoff_helpers() {
+        for ephemeral in [
+            &b"REX_BLOCK"[..],
+            b"REX_SESSION",
+            b"CLAUDE_CODE_TMPDIR",
+            b"GPG_TTY",
+            b"TERM_SESSION_ID",
+            b"TMUX_PANE",
+        ] {
+            assert!(
+                excluded_env(ephemeral),
+                "{} must be excluded from test recipes",
+                String::from_utf8_lossy(ephemeral)
+            );
+        }
+        for real in [&b"DATABASE_URL"[..], b"RUST_LOG", b"APP_ENV"] {
+            assert!(
+                !excluded_env(real),
+                "{} must stay in test recipes",
+                String::from_utf8_lossy(real)
+            );
+        }
+        assert_eq!(
+            test_binary_stem(Path::new("/t/debug/deps/shiftup_bdd-0123456789abcdef")),
+            "shiftup_bdd"
+        );
+        assert_eq!(test_binary_stem(Path::new("/t/debug/deps/plain")), "plain");
+        assert_eq!(test_positional_filter(&[]), None);
+        assert_eq!(
+            test_positional_filter(&[os(b"--tags"), os(b"@visibility")]),
+            None
+        );
+        assert_eq!(
+            test_positional_filter(&[os(b"heavy")]),
+            Some(OsStr::new("heavy"))
         );
     }
 }

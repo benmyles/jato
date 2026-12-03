@@ -31,6 +31,16 @@ pub const DEFAULT_KEEP_INCREMENTAL: usize = 2;
 /// reclaimed. Protects active multi-branch / multi-feature workflows.
 pub const DEFAULT_INCREMENTAL_GRACE_SECS: u64 = 3600;
 
+/// Default maximum idle age (seconds) before even a crate's newest
+/// `<crate>-<hash>` incremental directory is reclaimed (18 h; `0` disables).
+/// Reseeded from Jato's CAS saved state when the crate is next compiled.
+pub const DEFAULT_INCREMENTAL_MAX_AGE_SECS: u64 = 18 * 3600;
+
+/// Default per-target byte cap for `incremental/` directories across all
+/// profiles (8 GiB; `0` disables). Oldest unlocked crates past `grace` are
+/// reclaimed first until the target fits under budget.
+pub const DEFAULT_TARGET_INCREMENTAL_MAX_BYTES: u64 = 8 << 30;
+
 /// Default minimum interval (seconds) between opportunistic sweeps of the same
 /// target directory so back-to-back builds pay only one `fstat`.
 pub const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 300;
@@ -81,6 +91,51 @@ pub fn incremental_grace() -> Duration {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(DEFAULT_INCREMENTAL_GRACE_SECS);
     Duration::from_secs(secs)
+}
+
+pub fn incremental_max_age() -> Option<Duration> {
+    let secs = env::var("JATO_INCREMENTAL_MAX_AGE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_INCREMENTAL_MAX_AGE_SECS);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+fn parse_byte_budget(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return Some(n);
+    }
+    let lower = s.to_ascii_lowercase();
+    for (suffix, mult) in [
+        ("gib", 1u64 << 30),
+        ("gb", 1_000_000_000u64),
+        ("g", 1u64 << 30),
+        ("mib", 1u64 << 20),
+        ("mb", 1_000_000u64),
+        ("m", 1u64 << 20),
+        ("kib", 1u64 << 10),
+        ("kb", 1_000u64),
+        ("k", 1u64 << 10),
+    ] {
+        if let Some(num) = lower.strip_suffix(suffix)
+            && let Ok(n) = num.trim().parse::<u64>()
+        {
+            return n.checked_mul(mult);
+        }
+    }
+    None
+}
+
+pub fn target_incremental_max_bytes() -> Option<u64> {
+    let bytes = env::var("JATO_TARGET_INCREMENTAL_MAX_BYTES")
+        .ok()
+        .and_then(|v| parse_byte_budget(&v))
+        .unwrap_or(DEFAULT_TARGET_INCREMENTAL_MAX_BYTES);
+    (bytes > 0).then_some(bytes)
 }
 
 pub fn sweep_interval() -> Duration {
@@ -323,17 +378,56 @@ fn sweep_leaked_time_probes(target: &Path, now: SystemTime) {
     }
 }
 
-/// Sweep excess `<crate>-<hash>` incremental directories inside `target`,
-/// keeping the `keep` newest directories per crate and anything modified
-/// within `grace` or held by an active `rustc` / Cargo process.
-pub fn sweep_target_incremental(target: &Path, keep: usize, grace: Duration) -> SweepSummary {
-    sweep_target_incremental_at(target, keep, grace, SystemTime::now())
-}
-
+#[cfg(test)]
 pub(crate) fn sweep_target_incremental_at(
     target: &Path,
     keep: usize,
     grace: Duration,
+    now: SystemTime,
+) -> SweepSummary {
+    sweep_target_incremental_bounded_at(target, keep, grace, None, None, now)
+}
+
+fn reclaim_crate_dir(path: &Path, busy: bool, summary: &mut SweepSummary) -> Option<u64> {
+    let _session_locks = lock_finalized_crate_dir(path)?;
+    if !busy {
+        let bytes = disk_bytes(path);
+        if fs::remove_dir_all(path).is_ok() {
+            summary.removed_dirs += 1;
+            summary.reclaimed_bytes += bytes;
+            return Some(bytes);
+        }
+    } else if let Ok(children) = fs::read_dir(path) {
+        // While Cargo holds the profile lock, reclaim only finalized, unlocked
+        // `s-*` session subdirectories so the parent `<crate>-<hash>` stays
+        // intact for concurrent rustc.
+        let mut reclaimed = 0u64;
+        for child in children.flatten() {
+            let cname = child.file_name();
+            let cbytes = cname.as_bytes();
+            let cpath = child.path();
+            if cbytes.starts_with(b"s-") && !cbytes.ends_with(b"-working") && is_real_dir(&cpath) {
+                let bytes = disk_bytes(&cpath);
+                if fs::remove_dir_all(&cpath).is_ok() {
+                    summary.removed_dirs += 1;
+                    summary.reclaimed_bytes += bytes;
+                    reclaimed += bytes;
+                }
+            }
+        }
+        if reclaimed > 0 {
+            return Some(reclaimed);
+        }
+    }
+    None
+}
+
+pub(crate) fn sweep_target_incremental_bounded_at(
+    target: &Path,
+    keep: usize,
+    grace: Duration,
+    max_age: Option<Duration>,
+    max_bytes: Option<u64>,
     now: SystemTime,
 ) -> SweepSummary {
     let mut summary = SweepSummary::default();
@@ -341,6 +435,9 @@ pub(crate) fn sweep_target_incremental_at(
         return summary;
     }
     sweep_leaked_time_probes(target, now);
+    // Candidates remaining after Pass 1 that are past `grace`, eligible for
+    // Pass 2 LRU reclamation if the target exceeds `max_bytes`.
+    let mut evictable: Vec<(SystemTime, u64, PathBuf, PathBuf)> = Vec::new();
     for inc in incremental_dirs(target) {
         let Some(profile) = inc.parent() else {
             continue;
@@ -371,55 +468,53 @@ pub(crate) fn sweep_target_incremental_at(
         for mut items in groups.into_values() {
             items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
             for (idx, (mtime, path)) in items.into_iter().enumerate() {
-                let protected = keep == 0
-                    || idx < keep
-                    || now.duration_since(mtime).unwrap_or_default() < grace;
-                if protected {
-                    summary.remaining_dirs += 1;
-                    summary.remaining_bytes += disk_bytes(&path);
-                    continue;
-                }
-                let Some(_session_locks) = lock_finalized_crate_dir(&path) else {
-                    summary.remaining_dirs += 1;
-                    summary.remaining_bytes += disk_bytes(&path);
-                    continue;
-                };
-                if !busy {
-                    let bytes = disk_bytes(&path);
-                    if fs::remove_dir_all(&path).is_ok() {
-                        summary.removed_dirs += 1;
-                        summary.reclaimed_bytes += bytes;
-                        continue;
-                    }
-                } else if let Ok(children) = fs::read_dir(&path) {
-                    // While Cargo holds the profile lock, reclaim only
-                    // finalized, unlocked `s-*` session subdirectories so the
-                    // parent `<crate>-<hash>` stays intact for concurrent rustc.
-                    let mut removed_any = false;
-                    for child in children.flatten() {
-                        let cname = child.file_name();
-                        let cbytes = cname.as_bytes();
-                        let cpath = child.path();
-                        if cbytes.starts_with(b"s-")
-                            && !cbytes.ends_with(b"-working")
-                            && is_real_dir(&cpath)
-                        {
-                            let bytes = disk_bytes(&cpath);
-                            if fs::remove_dir_all(&cpath).is_ok() {
-                                summary.removed_dirs += 1;
-                                summary.reclaimed_bytes += bytes;
-                                removed_any = true;
-                            }
-                        }
-                    }
-                    if removed_any {
+                let age = now.duration_since(mtime).unwrap_or_default();
+                let in_grace = age < grace;
+                let aged_out = max_age.is_some_and(|ma| age >= ma);
+                let excess = keep > 0 && idx >= keep;
+                let should_reclaim = !in_grace && (excess || aged_out);
+                if should_reclaim && reclaim_crate_dir(&path, busy, &mut summary).is_some() {
+                    if busy && is_real_dir(&path) {
                         summary.remaining_dirs += 1;
                         summary.remaining_bytes += disk_bytes(&path);
-                        continue;
+                    }
+                    continue;
+                }
+                let bytes = disk_bytes(&path);
+                summary.remaining_dirs += 1;
+                summary.remaining_bytes += bytes;
+                if !in_grace && max_bytes.is_some() {
+                    evictable.push((mtime, bytes, path, profile.to_path_buf()));
+                }
+            }
+        }
+    }
+    if let Some(cap) = max_bytes
+        && summary.remaining_bytes > cap
+        && !evictable.is_empty()
+    {
+        // Reclaim oldest unlocked idle crate dirs first until the target fits
+        // under its per-target byte budget.
+        evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let mut profile_locks: HashMap<PathBuf, (Option<File>, bool)> = HashMap::new();
+        for (_, prev_bytes, path, profile) in evictable {
+            if summary.remaining_bytes <= cap {
+                break;
+            }
+            let busy = profile_locks
+                .entry(profile.clone())
+                .or_insert_with(|| try_cargo_profile_lock(&profile))
+                .1;
+            if let Some(reclaimed) = reclaim_crate_dir(&path, busy, &mut summary) {
+                summary.remaining_bytes = summary.remaining_bytes.saturating_sub(reclaimed);
+                if !busy || !is_real_dir(&path) {
+                    summary.remaining_dirs = summary.remaining_dirs.saturating_sub(1);
+                    if prev_bytes > reclaimed {
+                        summary.remaining_bytes = summary
+                            .remaining_bytes
+                            .saturating_sub(prev_bytes - reclaimed);
                     }
                 }
-                summary.remaining_dirs += 1;
-                summary.remaining_bytes += disk_bytes(&path);
             }
         }
     }
@@ -434,14 +529,23 @@ pub fn maybe_sweep_target(target: &Path, has_target_lock: bool, store: &mut crat
         return;
     }
     let keep = keep_incremental();
-    if keep == 0 {
+    let max_age = incremental_max_age();
+    let max_bytes = target_incremental_max_bytes();
+    if keep == 0 && max_age.is_none() && max_bytes.is_none() {
         return;
     }
     let interval = sweep_interval();
     if !interval.is_zero() && !store.target_sweep_due(target, interval) {
         return;
     }
-    let summary = sweep_target_incremental(target, keep, incremental_grace());
+    let summary = sweep_target_incremental_bounded_at(
+        target,
+        keep,
+        incremental_grace(),
+        max_age,
+        max_bytes,
+        SystemTime::now(),
+    );
     if summary.removed_dirs > 0 {
         store.count("incremental_swept_dirs", summary.removed_dirs);
         store.count("incremental_swept_bytes", summary.reclaimed_bytes);
@@ -671,7 +775,14 @@ pub(crate) fn sweep_ra_targets_at(
             }
         }
         if keep > 0 {
-            let sub = sweep_target_incremental_at(&path, keep, grace, now);
+            let sub = sweep_target_incremental_bounded_at(
+                &path,
+                keep,
+                grace,
+                incremental_max_age(),
+                target_incremental_max_bytes(),
+                now,
+            );
             total.merge(sub);
         }
     }
@@ -945,5 +1056,60 @@ mod tests {
             fresh_gone.exists(),
             "recent deleted origin stays within 1h grace"
         );
+    }
+
+    #[test]
+    fn incremental_sweep_enforces_idle_max_age_and_per_target_byte_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let inc = target.join("debug/incremental");
+        fs::create_dir_all(&inc).unwrap();
+        let now = SystemTime::now();
+
+        let old_idle = make_inc_session(&inc, "old_idle-11111111a", 20 * 3600, false, now);
+        let mid_big = make_inc_session(&inc, "mid_big-22222222b", 4 * 3600, false, now);
+        let fresh_big = make_inc_session(&inc, "fresh_big-33333333c", 600, false, now);
+        let blob = vec![0x77u8; 256 << 10];
+        fs::write(mid_big.join("s-aaa-bbb-finalhash/dep-graph.bin"), &blob).unwrap();
+        fs::write(fresh_big.join("s-aaa-bbb-finalhash/dep-graph.bin"), &blob).unwrap();
+        set_mtime(&mid_big.join("s-aaa-bbb-finalhash"), 4 * 3600, now);
+        set_mtime(&mid_big, 4 * 3600, now);
+        set_mtime(&fresh_big.join("s-aaa-bbb-finalhash"), 600, now);
+        set_mtime(&fresh_big, 600, now);
+
+        let s1 = sweep_target_incremental_bounded_at(
+            &target,
+            2,
+            Duration::from_secs(3600),
+            Some(Duration::from_secs(18 * 3600)),
+            None,
+            now,
+        );
+        assert_eq!(s1.removed_dirs, 1);
+        assert!(
+            !old_idle.exists(),
+            "crate past 18h max_age must be reclaimed"
+        );
+        assert!(mid_big.exists());
+        assert!(fresh_big.exists());
+
+        let s2 = sweep_target_incremental_bounded_at(
+            &target,
+            2,
+            Duration::from_secs(3600),
+            Some(Duration::from_secs(18 * 3600)),
+            Some(300 << 10),
+            now,
+        );
+        assert_eq!(s2.removed_dirs, 1);
+        assert!(
+            !mid_big.exists(),
+            "oldest crate past grace must yield to byte cap"
+        );
+        assert!(fresh_big.exists(), "recent crate inside grace must stay");
+
+        assert_eq!(parse_byte_budget("8GiB"), Some(8 << 30));
+        assert_eq!(parse_byte_budget("512m"), Some(512 << 20));
+        assert_eq!(parse_byte_budget("0"), Some(0));
     }
 }

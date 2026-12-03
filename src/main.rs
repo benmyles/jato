@@ -186,6 +186,12 @@ Environment
   JATO_INCREMENTAL_GRACE
                       Minimum age in seconds before an excess incremental dir
                       may be reclaimed (default 3600)
+  JATO_INCREMENTAL_MAX_AGE
+                      Max idle seconds before even a crate's newest incremental
+                      dir is reclaimed (default 64800 = 18h; 0 disables)
+  JATO_TARGET_INCREMENTAL_MAX_BYTES
+                      Per-target byte budget for `incremental/` across profiles
+                      (default 8GiB; supports K/M/G/KiB/MiB/GiB; 0 disables)
   JATO_RA_TARGET_MAX_AGE
                       Max idle seconds before unowned `<cache>-ra-targets` dirs
                       are removed (default 604800 = 7d; 0 disables)
@@ -227,6 +233,11 @@ Environment
   JATO_REMOTE_TOKEN   Bearer token for HTTP remote cache Authorization header
   JATO_CACHE_TESTS=0  Run every test binary, replaying no cached pass
   JATO_TEST_EVENT_LIMIT  Observer events per test miss (default 32768, 0 runs misses directly)
+  JATO_TEST_BACKOFF   Seconds to run structurally uncacheable test binaries
+                      unobserved after a miss (default 86400 = 24h; 0 disables)
+  JATO_DIAG_VERDICT_CACHE=0
+                      Re-run direct rustc/clippy on selected crates even when
+                      every input matches a cached diag verdict
   JATO_CACHE_SCRIPTS=0
                       Run build scripts without caching their executions
   JATO_PARALLEL_TESTS Max test binaries run at once (0 or 1 runs serially;
@@ -411,6 +422,9 @@ fn past_launchers(cwd: &Path) -> Vec<(String, String)> {
 }
 
 fn main() {
+    // Capture this executable's path(s) eagerly before any concurrent install
+    // can unlink/replace it on disk (which appends " (deleted)" to /proc/self/exe).
+    let _ = roots::own_jato_paths();
     // The directory in which compilers' names lead to this program is for
     // build scripts. Whatever this process looks up or starts finds the
     // programs themselves.

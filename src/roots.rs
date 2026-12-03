@@ -8,6 +8,66 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Executable paths of this running `jato` process (raw, canonicalized, and
+/// matching `RUSTC_WRAPPER` spelling if symlinked). Captured once at startup so
+/// an atomic install swap mid-build never loses the original path to Linux's
+/// `" (deleted)"` `/proc/self/exe` suffix.
+pub fn own_jato_paths() -> &'static [PathBuf] {
+    static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    PATHS.get_or_init(|| {
+        let mut out: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if !p.as_os_str().is_empty() && !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        let strip_deleted = |p: &Path| -> PathBuf {
+            let b = p.as_os_str().as_bytes();
+            if let Some(prefix) = b.strip_suffix(b" (deleted)") {
+                PathBuf::from(OsStr::from_bytes(prefix))
+            } else {
+                p.to_path_buf()
+            }
+        };
+        let mut canon_exe = None;
+        if let Ok(exe) = std::env::current_exe() {
+            let clean = strip_deleted(&exe);
+            if let Ok(c) = std::fs::canonicalize(&clean) {
+                canon_exe = Some(c.clone());
+                push_unique(c);
+            }
+            push_unique(clean);
+        }
+        if let Some(arg0) = std::env::args_os().next() {
+            let p = PathBuf::from(&arg0);
+            if p.is_absolute()
+                && canon_exe
+                    .as_ref()
+                    .is_some_and(|ce| std::fs::canonicalize(&p).ok().as_ref() == Some(ce))
+            {
+                push_unique(p);
+            }
+        }
+        if let Some(wrapper) = std::env::var_os("RUSTC_WRAPPER") {
+            let p = PathBuf::from(&wrapper);
+            if p.is_absolute()
+                && canon_exe
+                    .as_ref()
+                    .is_some_and(|ce| std::fs::canonicalize(&p).ok().as_ref() == Some(ce))
+            {
+                push_unique(p);
+            }
+        }
+        out
+    })
+}
+
+/// Whether `path` names this `jato` executable (raw or canonicalized path).
+pub fn is_own_jato_path(path: &Path) -> bool {
+    own_jato_paths().iter().any(|p| p == path)
+}
 
 pub const ABSOLUTE: u8 = 0;
 pub const WORK: u8 = 1;

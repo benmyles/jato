@@ -360,6 +360,11 @@ pub fn lookup(
         store.read(|store| {
             let candidates = store.candidates(recipe)?;
             let mut here = Here::new(roots, &req.env, &path, None, false);
+            // Decode candidates and prefer clean ones (zero pre-existing
+            // `TARGET` `State::File` inputs inside `OUT_DIR`) ahead of dirty
+            // candidates so persistent targets adopt portable script records
+            // whenever their `OUT_DIR` files match the clean run's outputs.
+            let mut decoded: Vec<(_, Manifest, bool)> = Vec::with_capacity(candidates.len());
             for candidate in &candidates {
                 let stored = store.record(candidate).unwrap_or_default();
                 let manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key) {
@@ -369,6 +374,15 @@ pub fn lookup(
                         continue;
                     }
                 };
+                let has_dirty_out_input = manifest.inputs.iter().any(|i| {
+                    i.root == roots::TARGET
+                        && matches!(i.state, State::File(_))
+                        && Manifest::is_build_script_out_path(&i.path)
+                });
+                decoded.push((candidate, manifest, has_dirty_out_input));
+            }
+            decoded.sort_by_key(|(_, _, dirty)| *dirty);
+            for (candidate, manifest, _) in decoded {
                 if manifest.placed(roots).is_err() || manifest.holds(&mut here, store).is_err() {
                     continue;
                 }

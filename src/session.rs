@@ -583,6 +583,11 @@ impl Server {
         }
         store.count("script_miss", 1);
         let mut ignore = vec![store.dir.clone()];
+        // Installing a new `jato` release atomically replaces `RUSTC_WRAPPER` on
+        // disk. Ignoring our own executable prevents mid-build installs from
+        // spoiling in-flight builds and keeps cached whole builds valid across
+        // patch upgrades that share `EPOCH`.
+        ignore.extend(crate::roots::own_jato_paths().iter().cloned());
         ignore.extend(
             crate::jobs::TOLD_IN
                 .iter()
@@ -1941,6 +1946,11 @@ fn supervise(
         }
     };
     let mut ignore = vec![store.dir.clone()];
+    // Installing a new `jato` release atomically replaces `RUSTC_WRAPPER` on
+    // disk. Ignoring our own executable prevents mid-build installs from
+    // spoiling in-flight builds and keeps cached whole builds valid across
+    // patch upgrades that share `EPOCH`.
+    ignore.extend(crate::roots::own_jato_paths().iter().cloned());
     // Tokens that whoever started this build shares with it.
     ignore.extend(
         crate::jobs::TOLD_IN

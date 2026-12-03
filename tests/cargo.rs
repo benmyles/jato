@@ -13593,3 +13593,389 @@ fn diag_package_scope_matches_cargo_check_and_reports_checked_unchecked_and_skip
         "halted text output must print both not checked package and unchecked target:\n{txt_halt}"
     );
 }
+
+#[test]
+fn jato_upgrade_mid_build_and_across_builds_preserves_whole_builds() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let bin_dir = p.temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let jato_copy = bin_dir.join("jato");
+    fs::copy(env!("CARGO_BIN_EXE_jato"), &jato_copy).unwrap();
+
+    // Build script atomically replaces `jato_copy` while the build is in flight
+    // (simulating installing a new Jato release while builds run).
+    let swap_src = bin_dir.join("jato-next");
+    fs::copy(env!("CARGO_BIN_EXE_jato"), &swap_src).unwrap();
+    let mut f = fs::OpenOptions::new().append(true).open(&swap_src).unwrap();
+    std::io::Write::write_all(&mut f, b"\n# jato-swap-1\n").unwrap();
+    drop(f);
+
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"
+fn main() {
+    if let Ok(dst) = std::env::var("SWAP_DST") {
+        let src = std::env::var("SWAP_SRC").unwrap();
+        let tmp = format!("{dst}.tmp");
+        std::fs::copy(&src, &tmp).unwrap();
+        std::fs::rename(&tmp, &dst).unwrap();
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+}
+"#,
+    );
+    let run_copy = |root: &Path, do_swap: bool| {
+        let mut cmd = Command::new(&jato_copy);
+        cmd.current_dir(root)
+            .env("CARGO_HOME", p.temp.path().join("cargo"))
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("JATO_CACHE_DIR", p.temp.path().join("cache"))
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env("JATO_WHOLE_BUILDS", "1")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO")
+            .args(["check"]);
+        if do_swap {
+            cmd.env("SWAP_DST", &jato_copy).env("SWAP_SRC", &swap_src);
+        }
+        success(&mut cmd)
+    };
+
+    run_copy(&p.root, true);
+    assert_eq!(
+        p.count("build_stored"),
+        1,
+        "mid-build jato binary swap must NOT spoil recording: {}",
+        p.stats()
+    );
+
+    // Swap `jato_copy` again before a second checkout builds -> must still get
+    // a whole-build hit across patch releases.
+    let tmp_swap = bin_dir.join("jato.tmp2");
+    fs::copy(&jato_copy, &tmp_swap).unwrap();
+    let mut f2 = fs::OpenOptions::new().append(true).open(&tmp_swap).unwrap();
+    std::io::Write::write_all(&mut f2, b"# jato-swap-2\n").unwrap();
+    drop(f2);
+    fs::rename(&tmp_swap, &jato_copy).unwrap();
+
+    let second = p.temp.path().join("second");
+    populate(&second);
+    fs::copy(p.root.join("leaf/build.rs"), second.join("leaf/build.rs")).unwrap();
+    fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+    run_copy(&second, false);
+    assert_eq!(
+        p.count("build_hit"),
+        1,
+        "swapping jato binary between builds must NOT invalidate whole builds: {}",
+        p.stats()
+    );
+}
+
+#[test]
+fn persistent_target_matching_out_dir_probe_reuses_clean_script_and_whole_build() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"
+fn main() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let probe = out.join("flag_check.c");
+    if !probe.exists() {
+        std::fs::write(&probe, "int main(void) { return 0; }").unwrap();
+    }
+    println!("cargo:rustc-env=PROBE={}", std::fs::read_to_string(&probe).unwrap());
+    println!("cargo:rerun-if-changed=build.rs");
+}
+"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn value() -> &'static str { env!("PROBE") }"#,
+    );
+    let run = |root: &Path| {
+        String::from_utf8(
+            success(p.command_in(root).env("JATO_NEAR", "0").args(["run", "-q"])).stdout,
+        )
+        .unwrap()
+    };
+    let first = run(&p.root);
+    assert_eq!(first.trim(), "int main(void) { return 0; }");
+    let mut probe_rel: Option<PathBuf> = None;
+    let mut stack = vec![p.root.join("target")];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.file_name() == Some(std::ffi::OsStr::new("flag_check.c")) {
+                    probe_rel = Some(path.strip_prefix(&p.root).unwrap().to_path_buf());
+                    break;
+                }
+            }
+        }
+    }
+    let probe_rel = probe_rel.expect("flag_check.c must exist in target OUT_DIR");
+    assert!(p.stats()["only_there"].is_null(), "{}", p.stats());
+
+    // Checkout 2 already has the exact matching `flag_check.c` inside its
+    // `OUT_DIR` (simulating a persistent lane after `aws-lc-sys` / `cc-rs`).
+    // Must reuse the clean `scripts_cache` record, stay portable (`only_there`
+    // null), and serve Checkout 3 as a whole-build hit!
+    let second = p.temp.path().join("persistent");
+    populate(&second);
+    for name in ["leaf/build.rs", "leaf/src/lib.rs", "Cargo.lock"] {
+        fs::copy(p.root.join(name), second.join(name)).unwrap();
+    }
+    write(
+        second.join("src/main.rs"),
+        "// checkout 2\nfn main() { println!(\"{}\", leaf::value()); }",
+    );
+    let probe2 = second.join(&probe_rel);
+    write(&probe2, "int main(void) { return 0; }");
+    let hits_before = p.count("script_hit");
+    let out2 = run(&second);
+    assert_eq!(out2.trim(), "int main(void) { return 0; }");
+    assert_eq!(
+        p.count("script_hit"),
+        hits_before + 1,
+        "matching pre-existing OUT_DIR file must hit clean script record: {}",
+        p.stats()
+    );
+    assert!(
+        p.stats()["only_there"].is_null(),
+        "whole build with matching OUT_DIR probe must stay portable: {}",
+        p.stats()
+    );
+
+    // Checkout 3 (empty target) at Checkout 2's sources gets a whole-build HIT!
+    let third = p.temp.path().join("fresh");
+    populate(&third);
+    for name in [
+        "leaf/build.rs",
+        "leaf/src/lib.rs",
+        "Cargo.lock",
+        "src/main.rs",
+    ] {
+        fs::copy(second.join(name), third.join(name)).unwrap();
+    }
+    let bh_before = p.count("build_hit");
+    let out3 = run(&third);
+    assert_eq!(out3.trim(), "int main(void) { return 0; }");
+    assert_eq!(
+        p.count("build_hit"),
+        bh_before + 1,
+        "fresh checkout must hit portable build made in persistent target: {}",
+        p.stats()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn diag_caches_verified_verdicts_and_invalidates_on_any_change() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let jato_cmd = |args: &[&str]| {
+        let mut cmd = p.command();
+        cmd.args(args);
+        cmd
+    };
+
+    // Seed workspace CheckPlans via `jato check --all-targets`.
+    success(p.command().args(["check", "--all-targets"]));
+
+    // 1. First direct diag runs rustc and populates DiagVerdict.
+    let out1 = success(&mut jato_cmd(&["diag", "--json", "src/main.rs"]));
+    let v1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(v1["source"], "rustc-direct", "{v1}");
+    assert_eq!(v1["errors"], 0, "{v1}");
+
+    // 2. Identical repeat MUST hit the cached verdict without re-running rustc!
+    let vh_before = p.count("diag_verdict_hit");
+    let out2 = success(&mut jato_cmd(&["diag", "--json", "src/main.rs"]));
+    let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(v2["source"], "rustc-direct", "{v2}");
+    assert_eq!(v2["errors"], 0, "{v2}");
+    assert!(
+        p.count("diag_verdict_hit") > vh_before,
+        "unchanged repeat diag must hit cached verdict: {}",
+        p.stats()
+    );
+
+    // 3. Different severity filter (`--errors-only`) on same unchanged crate
+    //    also hits cached verdict cleanly.
+    let vh_before2 = p.count("diag_verdict_hit");
+    let out3 = success(&mut jato_cmd(&[
+        "diag",
+        "--errors-only",
+        "--json",
+        "src/main.rs",
+    ]));
+    let v3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(v3["source"], "rustc-direct", "{v3}");
+    assert!(
+        p.count("diag_verdict_hit") > vh_before2,
+        "different --errors-only filter must reuse raw stderr verdict: {}",
+        p.stats()
+    );
+
+    // 4. Introduce an error in the leaf crate -> MUST NOT falsely pass!
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { let _: u32 = leaf::value(); }",
+    );
+    let fail1 = jato_cmd(&["diag", "--json", "src/main.rs"])
+        .output()
+        .unwrap();
+    assert!(!fail1.status.success(), "broken leaf MUST fail");
+    let vf1: serde_json::Value = serde_json::from_slice(&fail1.stdout).unwrap();
+    assert_eq!(vf1["source"], "rustc-direct", "{vf1}");
+    assert!(vf1["errors"].as_u64().unwrap() >= 1, "{vf1}");
+
+    // 5. Fix leaf, then break upstream signature -> downstream MUST fail (E0061)!
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"{}\", leaf::value()); }",
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        "pub fn value(_extra: u32) -> &'static str { \"two\" }",
+    );
+    let fail2 = jato_cmd(&["diag", "--json", "src/main.rs"])
+        .output()
+        .unwrap();
+    assert!(
+        !fail2.status.success(),
+        "upstream signature break MUST invalidate downstream verdict"
+    );
+    let vf2: serde_json::Value = serde_json::from_slice(&fail2.stdout).unwrap();
+    assert_eq!(vf2["source"], "rustc-direct", "{vf2}");
+    assert!(vf2["errors"].as_u64().unwrap() >= 1, "{vf2}");
+
+    // 6. Add a new `mod extra;` file and verify editing `extra.rs` invalidates
+    //    the cached verdict via `.d` `dep_sources`!
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        "pub fn value() -> &'static str { \"one\" }",
+    );
+    write(
+        p.root.join("src/extra.rs"),
+        "pub fn helper() -> u32 { 1 }\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "mod extra;\nfn main() { println!(\"{}:{}\", leaf::value(), extra::helper()); }",
+    );
+    let ok_mod = success(&mut jato_cmd(&["diag", "--json", "src/main.rs"]));
+    let vm: serde_json::Value = serde_json::from_slice(&ok_mod.stdout).unwrap();
+    assert_eq!(vm["errors"], 0, "{vm}");
+    // Now break `src/extra.rs` without touching `src/main.rs`!
+    write(
+        p.root.join("src/extra.rs"),
+        "pub fn helper() -> u32 { \"nope\" }\n",
+    );
+    let fail_mod = jato_cmd(&["diag", "--json", "src/extra.rs"])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_mod.status.success(),
+        "editing a newly added module file MUST invalidate cached verdict"
+    );
+}
+
+#[test]
+fn test_binary_stem_backoff_and_rex_env_exclusion() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("tests/pure_rex.rs"),
+        "#[test] fn pure_ok() { assert_eq!(2 + 2, 4); }\n",
+    );
+    write(
+        p.root.join("tests/bdd_net.rs"),
+        r#"#[test]
+fn bdd_connect() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _ = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    println!("bdd-v1");
+}
+"#,
+    );
+
+    // 1. Ephemeral Rex / Claude / GPG vars must NOT fragment test cache keys!
+    success(
+        p.command()
+            .env("REX_BLOCK", "block-aaa")
+            .env("CLAUDE_CODE_TMPDIR", "/tmp/claude-1")
+            .env("GPG_TTY", "/dev/pts/1")
+            .args(["test", "--test", "pure_rex"]),
+    );
+    let hits_before = p.count("test_hit");
+    success(
+        p.command()
+            .env("REX_BLOCK", "block-bbb")
+            .env("CLAUDE_CODE_TMPDIR", "/tmp/claude-2")
+            .env("GPG_TTY", "/dev/pts/9")
+            .args(["test", "--test", "pure_rex"]),
+    );
+    assert_eq!(
+        p.count("test_hit"),
+        hits_before + 1,
+        "changing REX_BLOCK / CLAUDE_CODE_TMPDIR / GPG_TTY must still hit test cache: {}",
+        p.stats()
+    );
+
+    // 2. Network-using test binary backs off across source edits & rebuilds
+    //    (new binary digest + different args) and reports unobserved + reason in `jato why`.
+    success(p.command().args(["test", "--test", "bdd_net"]));
+    assert_eq!(p.count("test_network"), 1, "{}", p.stats());
+
+    write(
+        p.root.join("tests/bdd_net.rs"),
+        r#"#[test]
+fn bdd_connect() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _ = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    println!("bdd-v2");
+}
+"#,
+    );
+    let unobs_before = p.count("test_unobserved");
+    let out2 = success(
+        p.command()
+            .args(["test", "--test", "bdd_net", "--", "--nocapture"]),
+    );
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("bdd-v2"));
+    assert_eq!(
+        p.count("test_network"),
+        1,
+        "rebuilt network test binary must skip observation via stem backoff: {}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("test_unobserved"),
+        unobs_before + 1,
+        "{}",
+        p.stats()
+    );
+    let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(
+        why.lines().any(|line| line.contains("[test:bdd_net-")
+            && line.contains("ran unobserved")
+            && line.contains("it used the network")),
+        "jato why must report unobserved run and reason:\n{why}"
+    );
+}

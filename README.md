@@ -172,7 +172,7 @@ Every part of Jato's cache is bounded and self-cleaning during normal builds:
 | File digest & counter cache | `stamps-v3.cache` | Auto-sized (128–512 MiB from host RAM) lock-free 8-way set-associative mmap seqlock cache + lock-free atomic telemetry counters (~30 ns lookups, cross-worktree `.rlib` digest caching, inline LRU eviction, zero GC, read-only cache hits). |
 | Concurrency locks | `locks/*.lock` | Fixed pool of single-file Linux OFD byte-range locks (`index-writer`, `targets`, `recipes`, `probes`, `env-init`) + kernel-reclaimed `locks/jobs/` compiler slots with a metadata/diag fast-lane overflow pool and a fair-shared parallel linker gate (`link-*`) + dynamic `mold` thread scaling. Zero per-key lock files ever accumulate. |
 | Object store | `objects/<hh>/` | Content-addressed BLAKE3 store: zero-copy reflinks on Btrfs/XFS, zstd-compressed (or uncompressed hot RAM tier via `jato memory`) on ext4. Inline rotating shard sweeps reclaim crashed staging temps and legacy files automatically. |
-| Target hygiene | `target/*/incremental` | Lock-safe opportunistic sweeper keeps the newest `JATO_KEEP_INCREMENTAL` (default `2`) `<crate>-<hash>` sessions per crate with a 1-hour grace window, never touching `-working` sessions or active `.lock`/`.cargo-lock` holders, prunes deleted-repo `<cache>-ra-targets/` after 1 h, and expires idle ones after 7 days. |
+| Target hygiene | `target/*/incremental` | Lock-safe opportunistic sweeper keeps the newest `JATO_KEEP_INCREMENTAL` (default `2`) `<crate>-<hash>` sessions per crate with a 1-hour grace window, expires idle crate sessions older than `JATO_INCREMENTAL_MAX_AGE` (default `18h`), enforces a per-target `JATO_TARGET_INCREMENTAL_MAX_BYTES` cap (default `8GiB`), never touches `-working` sessions or active `.lock`/`.cargo-lock` holders, prunes deleted-repo `<cache>-ra-targets/` after 1 h, and expires idle ones after 7 days. |
 
 ---
 
@@ -210,6 +210,10 @@ jato gc [SIZE]              # Optional manual trim to a smaller size (not requir
 | `JATO_JOBS` | CPU count | Machine-wide concurrent compiler slot cap (`0` = unlimited) |
 | `JATO_KEEP_INCREMENTAL` | `2` | Newest `<crate>-<hash>` incremental dirs kept per crate (`0` disables) |
 | `JATO_INCREMENTAL_GRACE` | `3600` | Minimum age (seconds) before an excess incremental dir may be swept |
+| `JATO_INCREMENTAL_MAX_AGE` | `64800` (18 h) | Max idle seconds before even a crate's newest incremental dir is reclaimed (`0` disables) |
+| `JATO_TARGET_INCREMENTAL_MAX_BYTES` | `8GiB` | Per-target byte budget for `incremental/` across profiles (`0` disables) |
+| `JATO_DIAG_VERDICT_CACHE` | Enabled | Set `0` to re-run direct `rustc`/`clippy` on selected crates without reusing cached verdicts |
+| `JATO_TEST_BACKOFF` | `86400` (24 h) | Seconds to run structurally uncacheable test binaries unobserved after a miss (`0` disables) |
 | `JATO_RA_TARGET_MAX_AGE` | `604800` (7 d) | Idle expiry (seconds) for abandoned shared analyzer targets (`0` disables) |
 | `JATO_RA_IDLE_SECS` | `1800` | Idle timeout before hibernating a shared `rust-analyzer` backend |
 | `JATO_RA_CHECK_ON_SAVE` | Enabled | Set `0` to disable background Cargo check-on-save in shared analyzer clients |

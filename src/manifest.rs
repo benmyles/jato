@@ -1364,6 +1364,71 @@ impl Manifest {
         Ok(all_diffs.into_iter().map(|(d, _)| d).collect())
     }
 
+    fn is_build_manifest(&self) -> bool {
+        !self.own.is_empty()
+            || !self.parts.is_empty()
+            || !self.asked.is_empty()
+            || !self.scripts.is_empty()
+    }
+
+    fn output_at(&self, root: u8, path: &Path) -> Option<&Output> {
+        if let Ok(idx) = self
+            .outputs
+            .binary_search_by(|o| (o.root, o.path.as_path()).cmp(&(root, path)))
+        {
+            return Some(&self.outputs[idx]);
+        }
+        self.outputs
+            .iter()
+            .find(|o| o.root == root && o.path == path)
+    }
+
+    /// Whether a `TARGET`-relative path sits strictly inside a Cargo build
+    /// script's `OUT_DIR` (`<profile>/build/<pkg>[-|/]<hash>/out/...`).
+    pub fn is_build_script_out_path(rel: &Path) -> bool {
+        let mut saw_build = false;
+        let mut saw_out = false;
+        let mut has_child_after_out = false;
+        for comp in rel.components() {
+            let std::path::Component::Normal(name) = comp else {
+                return false;
+            };
+            if saw_out {
+                has_child_after_out = true;
+                break;
+            }
+            if saw_build && name == OsStr::new("out") {
+                saw_out = true;
+            } else if name == OsStr::new("build") {
+                saw_build = true;
+            }
+        }
+        saw_build && saw_out && has_child_after_out
+    }
+
+    /// True if `input` was recorded as `State::Absent` strictly inside a Cargo
+    /// build script's `OUT_DIR` AND this manifest's own `outputs` writes a raw
+    /// file at that exact path whose digest matches the file already on disk.
+    ///
+    /// Build scripts such as `cc-rs` (`flag_check.c`) and `aws-lc-sys`
+    /// (`include/openssl/*.h`) check `!path.exists()` before creating helper
+    /// files in `OUT_DIR`. A clean run records them as `State::Absent` inputs
+    /// AND as outputs. When a persistent target already holds the exact same
+    /// bytes on disk, reusing the clean record is observationally identical and
+    /// avoids re-running and poisoning persistent builds with `only_there`
+    /// `TARGET` inputs (while any foreign/modified bytes still miss).
+    fn idempotent_out_dir_output(&self, input: &Input) -> Option<&Output> {
+        if input.root != crate::roots::TARGET
+            || input.state != State::Absent
+            || input.link.is_some()
+            || !Self::is_build_script_out_path(&input.path)
+        {
+            return None;
+        }
+        let out = self.output_at(crate::roots::TARGET, &input.path)?;
+        (!out.encoding.is_marked()).then_some(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_readonly(
         &self,
@@ -1377,6 +1442,12 @@ impl Manifest {
         mut seen_local: Option<&mut Vec<(PathBuf, Seen)>>,
         hashed: &mut u64,
     ) -> Result<(), (String, Changed)> {
+        if input.root == crate::roots::ABSOLUTE
+            && self.is_build_manifest()
+            && crate::roots::is_own_jato_path(&input.path)
+        {
+            return Ok(());
+        }
         let other = |why: String| Err((why, Changed::Otherwise));
         if !roots.join_into(input.root, &input.path, path_buf) {
             return other("it was recorded with a target directory this command lacks".into());
@@ -1407,6 +1478,34 @@ impl Manifest {
             (State::Absent, Kind::Absent) => {
                 push_seen(seen);
                 Ok(())
+            }
+            (State::Absent, Kind::File) => {
+                if let Some(out) = self.idempotent_out_dir_output(input) {
+                    let stamp = seen.stamp.unwrap();
+                    if stamp.size == out.size {
+                        let digest = match seen.digest {
+                            Some(d) => Ok(d),
+                            None => match crate::cas::digest_for_check(
+                                path, stamp, true, roots, stamps, shared,
+                            ) {
+                                Ok((d, _learned, bytes)) => {
+                                    *hashed += bytes;
+                                    seen.digest = Some(d);
+                                    Ok(d)
+                                }
+                                Err(e) => Err(e),
+                            },
+                        };
+                        if let Ok(d) = digest
+                            && d == out.digest
+                        {
+                            push_seen(seen);
+                            return Ok(());
+                        }
+                    }
+                }
+                push_seen(seen);
+                other(format!("{} now exists", path.display()))
             }
             (State::Absent, _) => {
                 push_seen(seen);
@@ -1809,6 +1908,12 @@ impl Manifest {
         here: &mut Here<'_>,
         store: &mut Store,
     ) -> Result<(), (String, Changed)> {
+        if input.root == crate::roots::ABSOLUTE
+            && self.is_build_manifest()
+            && crate::roots::is_own_jato_path(&input.path)
+        {
+            return Ok(());
+        }
         let other = |why: String| Err((why, Changed::Otherwise));
         let Some(path) = here.roots.join(input.root, &input.path) else {
             return other("it was recorded with a target directory this command lacks".into());
@@ -1823,6 +1928,27 @@ impl Manifest {
         let changed = || format!("{} changed", path.display());
         match (&input.state, seen.kind) {
             (State::Absent, Kind::Absent) => Ok(()),
+            (State::Absent, Kind::File) => {
+                if let Some(out) = self.idempotent_out_dir_output(input) {
+                    let stamp = seen.stamp.unwrap();
+                    if stamp.size == out.size {
+                        let digest = match seen.digest {
+                            Some(d) => Ok(d),
+                            None => store.digest_placed(&path, stamp, here.roots).inspect(|&d| {
+                                if let Some(s) = here.seen.get_mut(&path) {
+                                    s.digest = Some(d);
+                                }
+                            }),
+                        };
+                        if let Ok(d) = digest
+                            && d == out.digest
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+                other(format!("{} now exists", path.display()))
+            }
             (State::Absent, _) => other(format!("{} now exists", path.display())),
             (_, Kind::Absent) => other(format!("{} is gone", path.display())),
             (State::Dir(None), Kind::Dir) => Ok(()),
@@ -2441,5 +2567,69 @@ mod tests {
         assert!(
             Manifest::decode_for_reuse(&stored, &recipe, &wrong_key, Some(&other_roots)).is_err()
         );
+    }
+
+    #[test]
+    fn build_manifest_skips_own_jato_exe_and_matches_idempotent_out_dir_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("ws");
+        let target = work.join("target");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&work).unwrap();
+        let out_rel = PathBuf::from("debug/build/aws-lc-sys/367b534663ec9847/out/flag_check.c");
+        let out_abs = target.join(&out_rel);
+        fs::create_dir_all(out_abs.parent().unwrap()).unwrap();
+        let clean_bytes = b"int main(void) { return 0; }";
+        let clean_digest = *blake3::hash(clean_bytes).as_bytes();
+
+        let own_exe = crate::roots::own_jato_paths()[0].clone();
+        let m = Manifest {
+            inputs: vec![
+                // Legacy 0.22.11 whole-build manifest recording pre-upgrade jato exe digest.
+                Input {
+                    root: crate::roots::ABSOLUTE,
+                    path: own_exe,
+                    link: None,
+                    state: State::File([0xaa; 32]),
+                },
+                // Clean build-script run probed `!flag_check.c.exists()` before creating it.
+                Input {
+                    root: crate::roots::TARGET,
+                    path: out_rel.clone(),
+                    link: None,
+                    state: State::Absent,
+                },
+            ],
+            outputs: vec![Output {
+                root: crate::roots::TARGET,
+                path: out_rel.clone(),
+                digest: clean_digest,
+                size: clean_bytes.len() as u64,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            }],
+            own: vec![0, 1],
+            ..Manifest::default()
+        };
+        let roots = Roots {
+            work: Some(crate::roots::Root::at(work)),
+            target: Some(crate::roots::Root::at(target)),
+        };
+        let env = Env::new();
+        let mut store = Store::open_at(cache).unwrap();
+
+        // 1. Empty OUT_DIR + mismatched own_jato digest -> holds (Ask 10).
+        let mut here = Here::new(&roots, &env, &[], None, false);
+        assert_eq!(m.holds(&mut here, &mut store), Ok(()));
+
+        // 2. Persistent target already has exact matching `flag_check.c` -> holds (Ask 1a).
+        fs::write(&out_abs, clean_bytes).unwrap();
+        let mut here2 = Here::new(&roots, &env, &[], None, false);
+        assert_eq!(m.holds(&mut here2, &mut store), Ok(()));
+
+        // 3. Persistent target has DIFFERENT bytes in `flag_check.c` -> MUST miss!
+        fs::write(&out_abs, b"int main(void) { return 1; }").unwrap();
+        let mut here3 = Here::new(&roots, &env, &[], None, false);
+        assert!(m.holds(&mut here3, &mut store).is_err());
     }
 }

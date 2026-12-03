@@ -1026,6 +1026,7 @@ impl Job {
 
     pub fn observer(&self, store: &Store) -> observe::Config {
         let mut ignore = vec![store.dir.clone()];
+        ignore.extend(crate::roots::own_jato_paths().iter().cloned());
         ignore.extend(self.facts.incremental.clone());
         // The tokens a build shares among its compilers, where they are
         // in a pipe with a name.
@@ -2682,7 +2683,7 @@ pub fn continue_from_cached(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    cache: Option<&mut LookupCache>,
+    mut cache: Option<&mut LookupCache>,
 ) -> Option<Start> {
     if env::var_os("JATO_NEAR").is_some_and(|v| v == "0")
         || env::var_os("JATO_RECORD_EDITS").is_some_and(|v| v == "0")
@@ -2694,7 +2695,7 @@ pub fn continue_from_cached(
         return None;
     }
     let window = edit_window();
-    if window > 0 && busy() {
+    if window > 0 && busy_for_whole_build() {
         return None;
     }
     let mut edit_hash = blake3::Hasher::new_derive_key("jato edited build here v1");
@@ -2710,11 +2711,77 @@ pub fn continue_from_cached(
         }
     }
     // Find the most recent recorded build of this exact command in this target.
-    let key = builds_here(&job.roots)
-        .into_iter()
-        .rev()
-        .find_map(|(r, k)| (r == *recipe).then_some(k))?;
-    continue_in_target(job, store, recipe, &key, cache, false)
+    // If that build was poisoned by pre-existing `TARGET` `OUT_DIR` inputs
+    // (such as `aws-lc-sys` `flag_check.c` / `include/openssl/*.h` from an
+    // earlier release), prefer a clean cached candidate for `recipe` whose
+    // kept outputs match this target so persistent lanes heal into portable
+    // whole builds automatically without `cargo clean`.
+    let mut poisoned_key: Option<Digest> = None;
+    for (r, key) in builds_here(&job.roots).into_iter().rev() {
+        if r != *recipe {
+            continue;
+        }
+        let is_poisoned = store
+            .entry(&key)
+            .ok()
+            .flatten()
+            .and_then(|e| {
+                let raw = store.record(&e)?;
+                Manifest::decode_verified(&raw, recipe, &key).ok()
+            })
+            .is_some_and(|m| {
+                m.inputs.iter().any(|i| {
+                    i.root == roots::TARGET
+                        && matches!(i.state, State::File(_))
+                        && Manifest::is_build_script_out_path(&i.path)
+                })
+            });
+        if is_poisoned {
+            poisoned_key.get_or_insert(key);
+            break;
+        }
+        if let Some(start) =
+            continue_in_target(job, store, recipe, &key, cache.as_deref_mut(), false)
+        {
+            return Some(start);
+        }
+        if store.entry(&key).ok().flatten().is_some() {
+            return None;
+        }
+    }
+    if let Some(fallback_key) = poisoned_key {
+        if let Ok(candidates) = store.candidates(recipe) {
+            for cand in candidates.iter().take(12) {
+                if cand.key == fallback_key {
+                    continue;
+                }
+                let is_clean = store
+                    .record(cand)
+                    .and_then(|raw| Manifest::decode_verified(&raw, recipe, &cand.key).ok())
+                    .is_some_and(|m| {
+                        !m.inputs.iter().any(|i| {
+                            i.root == roots::TARGET
+                                && matches!(i.state, State::File(_))
+                                && Manifest::is_build_script_out_path(&i.path)
+                        })
+                    });
+                if is_clean
+                    && let Some(start) = continue_in_target(
+                        job,
+                        store,
+                        recipe,
+                        &cand.key,
+                        cache.as_deref_mut(),
+                        false,
+                    )
+                {
+                    return Some(start);
+                }
+            }
+        }
+        return continue_in_target(job, store, recipe, &fallback_key, cache, false);
+    }
+    None
 }
 
 /// For a different Cargo selection, borrow a recorded build only when every
@@ -4922,7 +4989,10 @@ pub fn record(
                 // this build found it, or not at all if it was not looked
                 // at this time.
                 let planned = replanned_set.contains(&position);
+                let own_jato =
+                    input.root == roots::ABSOLUTE && crate::roots::is_own_jato_path(&input.path);
                 if !planned
+                    && !own_jato
                     && (!made.contains(&place)
                         || (input.state == State::Absent && carried.contains_key(&place)))
                     && have.insert(place.clone())
@@ -5866,7 +5936,88 @@ pub fn record(
         (_, _, true) => "Rust compiler",
         _ => "compiler probe",
     };
-    let stored = store.commit(producer, recipe, &manifest, &detail, cost, &mut staged);
+    let mut stored = Err("an output was evicted while it was being recorded".into());
+    for attempt in 0..3 {
+        match store.commit_with_missing(producer, recipe, &manifest, &detail, cost, &mut staged) {
+            Ok(crate::cas::CommitOutcome::Stored(key)) => {
+                stored = Ok(Some(key));
+                break;
+            }
+            Ok(crate::cas::CommitOutcome::TooLarge) => {
+                stored = Ok(None);
+                break;
+            }
+            Ok(crate::cas::CommitOutcome::Missing(missing)) if attempt < 2 => {
+                // A concurrent capacity eviction removed one or more objects
+                // while this command/build was recording. Re-stage ONLY those
+                // digests directly from disk and verify exact BLAKE3 + encoding
+                // matches before retrying commit.
+                let mut restage_outs: Vec<&Output> = Vec::with_capacity(missing.len());
+                let mut restage_paths: Vec<PathBuf> = Vec::with_capacity(missing.len());
+                let mut all_found = true;
+                for digest in &missing {
+                    let found = manifest
+                        .outputs
+                        .iter()
+                        .find(|o| o.digest == *digest)
+                        .and_then(|o| roots.join(o.root, &o.path).map(|p| (o, p)));
+                    if let Some((out, path)) = found {
+                        restage_outs.push(out);
+                        restage_paths.push(path);
+                    } else {
+                        all_found = false;
+                        break;
+                    }
+                }
+                if !all_found {
+                    stored = Err("an output was evicted while it was being recorded".into());
+                    break;
+                }
+                let path_refs: Vec<&Path> = restage_paths.iter().map(PathBuf::as_path).collect();
+                let mut recovered = true;
+                for (out, res) in restage_outs
+                    .into_iter()
+                    .zip(store.restage_many(&path_refs, roots))
+                {
+                    match res {
+                        Ok(st) if st.digest == out.digest && st.encoding == out.encoding => {
+                            if let Some(slot) = staged
+                                .iter_mut()
+                                .find(|s| s.digest == st.digest && !s.has_temp())
+                            {
+                                *slot = st;
+                            } else {
+                                staged.push(st);
+                            }
+                        }
+                        _ => {
+                            recovered = false;
+                            break;
+                        }
+                    }
+                }
+                if !recovered {
+                    stored = Err("an output was evicted while it was being recorded".into());
+                    break;
+                }
+                log(
+                    job.name(),
+                    format_args!(
+                        "re-staged {} concurrently evicted object(s) from disk",
+                        missing.len()
+                    ),
+                );
+            }
+            Ok(crate::cas::CommitOutcome::Missing(_)) => {
+                stored = Err("an output was evicted while it was being recorded".into());
+                break;
+            }
+            Err(e) => {
+                stored = Err(format!("{e:#}"));
+                break;
+            }
+        }
+    }
     match stored {
         Ok(Some(key)) => {
             if !manifest.pins.is_empty() {
@@ -5895,7 +6046,7 @@ pub fn record(
             }
             Err(msg)
         }
-        Err(e) => Err(format!("{e:#}")),
+        Err(msg) => Err(msg),
     }
 }
 
@@ -6947,6 +7098,24 @@ fn busy() -> bool {
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(0.0, |n| n.get() as f64));
+    limit > 0.0
+        && fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
+            .is_some_and(|load| load >= limit)
+}
+
+/// Higher default threshold (`2.5 * cores`) for in-place whole-build recording
+/// (`continue_from_cached`) when `JATO_BUSY` is unset, so multi-lane build
+/// hosts running at healthy `1.0x–1.5x` load keep their whole-build chain alive
+/// while still honoring explicit `JATO_BUSY` settings verbatim.
+fn busy_for_whole_build() -> bool {
+    let limit = env::var("JATO_BUSY")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(0.0, |n| (n.get() as f64) * 2.5)
+        });
     limit > 0.0
         && fs::read_to_string("/proc/loadavg")
             .ok()

@@ -1,5 +1,16 @@
 # Jato checklist
 
+## 0.22.12
+
+- [x] Ignore Jato's own executable (`roots::own_jato_paths()`, captured at startup) in observer ignore lists (`src/session.rs`, `src/command.rs`, `src/tests_cache.rs`) and when verifying legacy `0.22.11` whole-build manifests (`src/manifest.rs`) so atomic Jato upgrades neither spoil in-flight builds nor invalidate cached whole builds across patch releases.
+- [x] Recover cleanly from concurrent capacity eviction during commit (`Store::commit_with_missing` + `Store::restage_many` in `src/cas.rs` and `src/command.rs`) by re-staging only evicted digests from disk with BLAKE3 + encoding verification before retrying commit, and cap `>= 1 GiB` entries to `2` variants in `variants_for_bytes()`.
+- [x] Fix persistent-target `OUT_DIR` `only_there` poisoning (`aws-lc-sys` / `cc-rs` `flag_check.c` and `include/openssl/*.h`): match idempotent `State::Absent` inputs strictly inside Cargo build-script `OUT_DIR`s when disk holds exact BLAKE3-verified bytes of that manifest's own `Output` (`src/manifest.rs`), prefer clean candidates in `scripts_cache::lookup()` (`src/scripts_cache.rs`), heal poisoned `builds_here` targets onto clean candidates in `continue_from_cached()`, and raise the default `continue_from_cached` busy threshold to `2.5x` cores while keeping explicit `JATO_BUSY` verbatim (`src/command.rs`).
+- [x] Encode `CheckPlan`s in compact `JCP2` binary format, prefix `SCOPE_REPO_V2` by `(is_clippy, lock_hash)` (with `SCOPE_REPO_V2` mode-only fallback when gitignored `Cargo.lock` is absent), add O(1) `SCOPE_REPO_BY_RMETA` indexing for `adopt_plans_after_whole_build_restore()` / `load_workspace_plans()` / `refresh_fresh_plans()`, raise `REPO_GUARD_VARIANTS` to `48`, and run one-time OFD-locked seamless migration of legacy JSON `SCOPE_WORKSPACE` / `SCOPE_REPO` plans (`src/diag.rs`).
+- [x] Add strictly-verified leaf-crate `jato diag` verdict caching (`DiagVerdict`, raw `rustc` JSON stderr + full live `.d` `dep_sources` + live `diag_unit_fingerprint`, counter `diag_verdict_hit`, opt-out `JATO_DIAG_VERDICT_CACHE=0`) and refresh stale `overlay/inc/` sessions in `seed_overlay_inc_for_crate()` whenever `existing_secs < plan.recorded_at_secs` (`src/diag.rs`, `src/stamps.rs`).
+- [x] Exclude ephemeral Rex/terminal/agent harness vars (`REX_*`, `CLAUDE_CODE_TMPDIR`, `GPG_TTY`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE`, `STY`, `WINDOWID`) in `tests_cache` (`TEST_EPOCH` v8) and add 24 h per-(repo, binary stem[, filter]) automatic unobserved backoff (`JATO_TEST_BACKOFF`) reporting unobserved execution and cause in `jato why` (`src/tests_cache.rs`).
+- [x] Add idle-crate expiry (`JATO_INCREMENTAL_MAX_AGE`, default `18h`) and per-target byte budget (`JATO_TARGET_INCREMENTAL_MAX_BYTES`, default `8GiB`) to lock-safe incremental sweeping (`src/sweep.rs`).
+- [x] Add unit and real-Cargo integration regression tests covering every change (`src/manifest.rs`, `src/cas.rs`, `src/diag.rs`, `src/tests_cache.rs`, `src/sweep.rs`, `tests/cargo.rs`).
+
 ## 0.22.11
 
 - [x] Adopt matching `SCOPE_REPO` `CheckPlan`s into `SCOPE_WORKSPACE` on all partial whole-build restores (`start_from_cached` / `build_near`, `continue_from_cached` / `build_continued`, and `seed_from` / `build_seeded`, respecting `leave`) in addition to full `build_hit`, skipping unchanged up-to-date entries (`src/diag.rs`, `src/command.rs`).
