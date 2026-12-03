@@ -5068,11 +5068,21 @@ mod tests {
         };
 
         // Create one compact expensive entry (1 MiB, 8000 ms => 8000 ms/MiB)
-        // and one large cheap entry (4 MiB, 1000 ms => 250 ms/MiB).
+        // and one large cheap entry (4 MiB, 1000 ms => 250 ms/MiB) using
+        // incompressible BLAKE3 XOF bytes so both CoW and zstd-packed stores
+        // charge the full ~1 MiB and ~4 MiB footprints.
         let small_path = target.join("small.rmeta");
         let big_path = target.join("big.bin");
-        let small_data: Vec<u8> = (0..(1 << 20)).map(|i| (i * 31) as u8).collect();
-        let big_data: Vec<u8> = (0..(4 << 20)).map(|i| (i * 17 + 3) as u8).collect();
+        let mut small_data = vec![0u8; 1 << 20];
+        blake3::Hasher::new()
+            .update(b"jato-small-incompressible")
+            .finalize_xof()
+            .fill(&mut small_data);
+        let mut big_data = vec![0u8; 4 << 20];
+        blake3::Hasher::new()
+            .update(b"jato-big-incompressible")
+            .finalize_xof()
+            .fill(&mut big_data);
         fs::write(&small_path, &small_data).unwrap();
         fs::write(&big_path, &big_data).unwrap();
 
