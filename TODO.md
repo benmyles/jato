@@ -1,5 +1,11 @@
 # Jato checklist
 
+## 0.22.18
+
+- [x] Add lock-free verified-fresh fast path for `jato run` (`Store::detail`, `command::verify_live_run`, `direct_exec::resolve_binary`/`exec_resolved_binary`, `build_only_run_variants`, `session::try_run_fresh` in `src/cas.rs`, `src/command.rs`, `src/direct_exec.rs`, `src/session.rs`, `src/main.rs`, `tests/cargo.rs`) so verified-fresh binaries launch immediately without blocking in `locks/targets.lock` while another build/Clippy compiles in the same target directory, falling back cleanly to the target lock on any edit, miss, missing/stale binary, or transient exec error.
+- [x] Track exact capacity-evicted manifest keys recomputed within 1 hour via disjoint 3-byte tombstones in `tables.reasons` (`src/index.rs`, `src/cas.rs`, `src/stamps.rs`, `src/main.rs`), appending `evicted_reasked_1h` (slot 90) and `build_evicted_reasked_1h` (slot 91) to `jato stats` (`Churn`) and `jato stats --json`.
+- [x] Bound `<cache>/diag/<overlay>/{inc,cache}` and `<cache>/direct-test/<overlay>/{inc,cache}` with automatic lock-safe sweeping (`src/sweep.rs`, `src/diag.rs`, `src/direct_test.rs`), reclaim unlocked orphaned `*-working` incremental sessions idle `>= 6 h`, stop double-counting `<cache>-ra-targets` in `targets_incremental` (`src/ra.rs`, `src/cas.rs`), add on-demand `jato sweep [--dry-run] [--json]` with Btrfs exclusive bytes, and add per-target exclusive/logical/shared disk reporting (`Target disk` / `targets_storage`) to `jato stats --storage` (`src/sweep.rs`, `src/cas.rs`, `src/main.rs`).
+
 ## 0.22.17
 
 - [x] Prevent `start_from_cached()` from clobbering fresher verified builds already on disk in a populated target directory (`compiled_output_key`, `rest_on_over_stale`, and multi-recipe best-coverage selection in `rest_on`, `src/command.rs`, `tests/cargo.rs`) so commands like `jato test ... --no-run --message-format=json` followed by `jato test ...` (even with an intermediate `jato run` pushed on top of `.jato-builds`) reuse the target with 0 recompiles and 0 `test_build_rechecked` while preserving `check -> build` `build_near` reuse.

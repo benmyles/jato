@@ -8,7 +8,7 @@
 //! eliminates the second Cargo invocation (and runs `jato test` directly
 //! through `tests_cache`), saving 150–400 ms per invocation on large workspaces.
 use crate::cas::Store;
-use crate::command::{self, Job, log, own_environment};
+use crate::command::{Job, log, own_environment};
 use crate::manifest::{Env, Manifest};
 use crate::observe::Report;
 use crate::roots::{self, Roots};
@@ -904,16 +904,21 @@ pub(crate) fn display_rel(path: &Path, cwd: &Path, work: &Path) -> String {
         .to_string()
 }
 
-/// Attempt direct execution of `jato run` / `jato r` without launching Cargo
-/// a second time. Returns `Ok(None)` whenever anything is ambiguous or
-/// unsupported so the caller falls back cleanly to `cargo run`.
-pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<Option<i32>> {
+struct ParsedRunArgs<'a> {
+    quiet: bool,
+    want_bin: Option<String>,
+    want_example: Option<String>,
+    want_pkg: Option<String>,
+    program_args: &'a [OsString],
+}
+
+fn parse_run_args<'a>(args: &'a [OsString], at: usize) -> Option<ParsedRunArgs<'a>> {
     if !direct_exec_enabled() || has_cross_target_env() {
-        return Ok(None);
+        return None;
     }
     let mut quiet = false;
     if !prefix_args_ok(&args[..at], &mut quiet) {
-        return Ok(None);
+        return None;
     }
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let mut want_bin: Option<String> = None;
@@ -921,9 +926,7 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
     let mut want_pkg: Option<String> = None;
     let mut i = at + 1;
     while i < end {
-        let Some(s) = args[i].to_str() else {
-            return Ok(None);
-        };
+        let s = args[i].to_str()?;
         if matches!(s, "-q" | "--quiet") {
             quiet = true;
             i += 1;
@@ -931,13 +934,13 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
         }
         if let Some(v) = take_opt_val(args, &mut i, end, "--bin") {
             if want_bin.replace(v).is_some() {
-                return Ok(None);
+                return None;
             }
             continue;
         }
         if let Some(v) = take_opt_val(args, &mut i, end, "--example") {
             if want_example.replace(v).is_some() {
-                return Ok(None);
+                return None;
             }
             continue;
         }
@@ -945,7 +948,7 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
             .or_else(|| take_opt_val(args, &mut i, end, "--package"))
         {
             if want_pkg.replace(v).is_some() {
-                return Ok(None);
+                return None;
             }
             continue;
         }
@@ -953,17 +956,53 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
             continue;
         }
         // Any unknown option or stray positional before `--` defers to Cargo.
-        return Ok(None);
+        return None;
     }
     if want_bin.is_some() && want_example.is_some() {
-        return Ok(None);
+        return None;
     }
     let program_args: &[OsString] = if end < args.len() {
         &args[end + 1..]
     } else {
         &[]
     };
+    Some(ParsedRunArgs {
+        quiet,
+        want_bin,
+        want_example,
+        want_pkg,
+        program_args,
+    })
+}
 
+/// Fast check whether `jato run` CLI flags & environment qualify for direct
+/// execution (used before opening the cache for the lock-free fresh path).
+pub(crate) fn can_run_binary(args: &[OsString], at: usize) -> Result<bool> {
+    if parse_run_args(args, at).is_none() {
+        return Ok(false);
+    }
+    let cwd = env::current_dir()?;
+    Ok(!crate::tests_cache::has_custom_runner_for_args(args, &cwd))
+}
+
+pub(crate) struct ResolvedBinary {
+    pub target: ExecTarget,
+    pub exe_path: PathBuf,
+    pub quiet: bool,
+    pub program_args: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub work_dir: PathBuf,
+    pub runtime_env: Env,
+}
+
+pub(crate) fn resolve_binary(
+    args: &[OsString],
+    at: usize,
+    ready: &ReadyExec,
+) -> Result<Option<ResolvedBinary>> {
+    let Some(parsed) = parse_run_args(args, at) else {
+        return Ok(None);
+    };
     let cwd = env::current_dir()?;
     if crate::tests_cache::has_custom_runner_for_args(args, &cwd) {
         return Ok(None);
@@ -977,7 +1016,7 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
     // When `-p`/`--package` is not explicitly given, ensure the caller's
     // enclosing package manifest matches the target's package (unless we are
     // at a virtual workspace root that has no `[package]` of its own).
-    let nearest_pkg_dir: Option<PathBuf> = if want_pkg.is_none() {
+    let nearest_pkg_dir: Option<PathBuf> = if parsed.want_pkg.is_none() {
         let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
         canon_cwd
             .ancestors()
@@ -996,7 +1035,7 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
         .targets
         .iter()
         .filter(|t| {
-            if let Some(pkg) = &want_pkg
+            if let Some(pkg) = &parsed.want_pkg
                 && &t.pkg_name != pkg
             {
                 return false;
@@ -1008,9 +1047,9 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
                     return false;
                 }
             }
-            if let Some(bin) = &want_bin {
+            if let Some(bin) = &parsed.want_bin {
                 t.kind == "bin" && &t.target_name == bin
-            } else if let Some(ex) = &want_example {
+            } else if let Some(ex) = &parsed.want_example {
                 t.kind == "example" && &t.target_name == ex
             } else {
                 t.kind == "bin"
@@ -1028,30 +1067,78 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
     let Some(runtime_env) = build_runtime_env(target, &ready.roots) else {
         return Ok(None);
     };
+    Ok(Some(ResolvedBinary {
+        target: target.clone(),
+        exe_path,
+        quiet: parsed.quiet,
+        program_args: parsed.program_args.to_vec(),
+        cwd,
+        work_dir: work_dir.to_path_buf(),
+        runtime_env,
+    }))
+}
 
-    if let Ok(mut store) = Store::open() {
-        store.count("direct_exec", 1);
-        store.settle();
-    }
-    log(
-        "run",
-        format_args!("direct exec {} (skipped second Cargo)", exe_path.display()),
-    );
-    if !quiet {
-        let mut shown = display_rel(&exe_path, &cwd, work_dir);
-        for a in program_args {
+pub(crate) fn exec_resolved_binary(
+    resolved: &ResolvedBinary,
+    allow_transient_fallback: bool,
+) -> Result<Option<i32>> {
+    use anyhow::Context;
+    use std::os::unix::process::CommandExt;
+
+    if !resolved.quiet {
+        let mut shown = display_rel(&resolved.exe_path, &resolved.cwd, &resolved.work_dir);
+        for a in &resolved.program_args {
             shown.push(' ');
             shown.push_str(&a.to_string_lossy());
         }
         let _ = writeln!(io::stderr(), "     Running `{shown}`");
     }
 
-    let mut cmd = Command::new(&exe_path);
-    cmd.args(program_args).current_dir(&cwd).env_clear();
-    for (k, v) in runtime_env {
+    let mut cmd = Command::new(&resolved.exe_path);
+    cmd.args(&resolved.program_args)
+        .current_dir(&resolved.cwd)
+        .env_clear();
+    for (k, v) in &resolved.runtime_env {
         cmd.env(k, v);
     }
-    command::passthrough(cmd).map(Some)
+    let err = cmd.exec();
+    if allow_transient_fallback
+        && matches!(
+            err.raw_os_error(),
+            Some(libc::ETXTBSY | libc::ENOENT | libc::EACCES)
+        )
+    {
+        log(
+            "run",
+            format_args!(
+                "live binary {} unavailable on exec ({err}); falling back to target lock",
+                resolved.exe_path.display()
+            ),
+        );
+        return Ok(None);
+    }
+    Err(err).context("starting the original command")
+}
+
+/// Attempt direct execution of `jato run` / `jato r` without launching Cargo
+/// a second time. Returns `Ok(None)` whenever anything is ambiguous or
+/// unsupported so the caller falls back cleanly to `cargo run`.
+pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<Option<i32>> {
+    let Some(resolved) = resolve_binary(args, at, ready)? else {
+        return Ok(None);
+    };
+    if let Ok(mut store) = Store::open() {
+        store.count("direct_exec", 1);
+        store.settle();
+    }
+    log(
+        "run",
+        format_args!(
+            "direct exec {} (skipped second Cargo)",
+            resolved.exe_path.display()
+        ),
+    );
+    exec_resolved_binary(&resolved, false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

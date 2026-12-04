@@ -158,13 +158,14 @@ Usage
   jato refs <FILE:LINE:COL>        Find references via warm rust-analyzer (Linux)
   jato hover <FILE:LINE:COL>       Show type signature and docs via warm rust-analyzer (Linux)
   jato symbols [FILE|--query Q]    List file or workspace symbols via warm rust-analyzer (Linux)
-  jato stats [--json] [--storage]  Show cache counters and recent admissions by kind and checkout
+  jato stats [--json] [--storage]  Show cache counters, recent admissions, and per-target exclusive bytes
   jato stats --disk [-- COMMAND]   Update the object disk sample (Btrfs uses compsize)
   jato why                         Explain compiler and test decisions in this workspace
   jato limit [SIZE|--unset]         Read or set this cache directory's budget
   jato memory [SIZE|--unset]       Set RAM budget for hot uncompressed tier & index cache
   jato remote [URL|--unset]        Read or set shared/remote cache (file:// or http://)
   jato gc [SIZE]                   Evict least-recently-used results to SIZE
+  jato sweep [--dry-run] [--json]  Sweep idle incremental dirs across tracked targets
   jato --version
 
 Examples
@@ -840,6 +841,62 @@ fn build_only(args: &[OsString], at: usize) -> Option<Vec<OsString>> {
     Some(build)
 }
 
+/// Equivalent build-only argument lists for `jato run` / `jato r`: the exact
+/// `build_only()` command plus its `-q`/`--quiet`-stripped and `-q`-added
+/// counterparts (since `-q` never changes Cargo's build graph or produced
+/// binary), enabling lock-free fresh `jato run` reuse across `jato build`,
+/// `jato run`, and `jato run -q`.
+fn build_only_run_variants(args: &[OsString], at: usize) -> Vec<Vec<OsString>> {
+    let Some(exact) = build_only(args, at) else {
+        return Vec::new();
+    };
+    let mut out = vec![exact.clone()];
+    // Strip `-q` / `--quiet` before and after the `"build"` subcommand while
+    // preserving values of valued options.
+    let mut plain: Vec<OsString> = Vec::with_capacity(exact.len());
+    let mut build_at = 0usize;
+    let mut i = 0;
+    while i < exact.len() {
+        let s = exact[i].to_str();
+        if i < at {
+            if !matches!(s, Some("-q" | "--quiet")) {
+                plain.push(exact[i].clone());
+            }
+            i += 1;
+            continue;
+        }
+        if i == at {
+            build_at = plain.len();
+            plain.push(exact[i].clone());
+            i += 1;
+            continue;
+        }
+        if matches!(s, Some("-q" | "--quiet")) {
+            i += 1;
+            continue;
+        }
+        plain.push(exact[i].clone());
+        if let Some(text) = s
+            && VALUED.contains(&text)
+            && i + 1 < exact.len()
+        {
+            plain.push(exact[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if !out.contains(&plain) {
+        out.push(plain.clone());
+    }
+    let mut quiet = plain;
+    quiet.insert(build_at + 1, "-q".into());
+    if !out.contains(&quiet) {
+        out.push(quiet);
+    }
+    out
+}
+
 /// Run Cargo with Jato as its compiler wrapper. A command that only builds
 /// is looked up as a whole first, and recorded as a whole if it runs. One
 /// that goes on to run what it built has its build filled in or made first,
@@ -879,8 +936,18 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
             tests_cache::run(cmd, args)
         }
         Some((at, "run" | "r")) => {
+            let variants = build_only_run_variants(args, at);
+            if !variants.is_empty() {
+                let mut build_cmds = Vec::with_capacity(variants.len());
+                for v in &variants {
+                    build_cmds.push(cargo_command(v, options)?);
+                }
+                if let Some(code) = session::try_run_fresh(args, at, &build_cmds)? {
+                    return Ok(code);
+                }
+            }
             let mut ready_exec = None;
-            if let Some(build) = build_only(args, at) {
+            if let Some(build) = variants.into_iter().next() {
                 match session::ready(cargo_command(&build, options)?, "cargo")? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
@@ -1082,6 +1149,16 @@ fn report(stats: &cas::Stats) -> String {
         let _ = writeln!(
             out,
             "DirectTest {dt_direct} direct single-target test runs ({dt_clean} clean instant, {dt_unit_hit} unit cache hits), {dt_cargo} Cargo fallbacks"
+        );
+    }
+    let (ev_unit, ev_build) = (
+        count("evicted_reasked_1h"),
+        count("build_evicted_reasked_1h"),
+    );
+    if ev_unit + ev_build > 0 {
+        let _ = writeln!(
+            out,
+            "Churn      {ev_unit} evicted units and {ev_build} evicted whole builds recomputed within 1h"
         );
     }
     let _ = writeln!(
@@ -1289,6 +1366,36 @@ fn report(stats: &cas::Stats) -> String {
             let _ = writeln!(out, "           {}  {producer} / {artifact}", mib(bytes));
         }
     }
+    if let Some(targets) = &stats.targets_storage
+        && !targets.is_empty()
+    {
+        let total_excl: u64 = targets
+            .iter()
+            .map(|t| t.exclusive_bytes)
+            .fold(0, u64::saturating_add);
+        let total_log: u64 = targets
+            .iter()
+            .map(|t| t.total_bytes)
+            .fold(0, u64::saturating_add);
+        let method = targets[0].method.as_str();
+        let _ = writeln!(
+            out,
+            "Target disk {} exclusive, {} logical across {} target(s) ({method})",
+            mib(total_excl),
+            mib(total_log),
+            targets.len()
+        );
+        for t in targets {
+            let _ = writeln!(
+                out,
+                "           {:>10} excl / {:>10} log ({:>10} shared)  {}",
+                mib(t.exclusive_bytes),
+                mib(t.total_bytes),
+                mib(t.shared_bytes),
+                t.path.escape_debug()
+            );
+        }
+    }
     if stats.memory_bytes > 0 {
         let _ = writeln!(
             out,
@@ -1349,6 +1456,8 @@ fn report(stats: &cas::Stats) -> String {
         "direct_test_clean",
         "direct_test_unit_hit",
         "direct_test_cargo",
+        "evicted_reasked_1h",
+        "build_evicted_reasked_1h",
     ];
     for (name, value) in &stats.counters {
         if *value > 0 && !SHOWN.contains(&name.as_str()) {
@@ -1511,6 +1620,65 @@ fn run() -> Result<i32> {
                 Some(url) => println!("{url}"),
                 None => println!("none"),
             }
+        }
+        Some("sweep") => {
+            let flags = &args[1..];
+            anyhow::ensure!(
+                flags
+                    .iter()
+                    .all(|s| matches!(s.to_str(), Some("--dry-run" | "--json"))),
+                "usage: jato sweep [--dry-run] [--json]"
+            );
+            let dry_run = flags.iter().any(|s| s == "--dry-run");
+            let json = flags.iter().any(|s| s == "--json");
+            let mut store = Store::open()?;
+            let report = sweep::sweep_tracked_targets(&mut store, dry_run)?;
+            if json {
+                return say(&format!("{}\n", serde_json::to_string_pretty(&report)?));
+            }
+            let mut out = String::new();
+            use std::fmt::Write;
+            let busy_count = report.targets.iter().filter(|t| t.skipped_busy).count();
+            let active_count = report.targets.iter().filter(|t| t.dirs > 0).count();
+            let verb = if dry_run { "Sweep dry-run" } else { "Swept" };
+            let excl_part = match report.total_exclusive_bytes {
+                Some(excl) => format!(", {} exclusive", mib(excl)),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "{verb}: {} dirs, {} logical{excl_part} across {active_count} of {} target(s) ({busy_count} busy skipped)",
+                report.total_dirs,
+                mib(report.total_logical_bytes),
+                report.targets.len()
+            );
+            for t in &report.targets {
+                if t.skipped_busy {
+                    let _ = writeln!(
+                        out,
+                        "  [busy]                                  {}",
+                        t.path.escape_debug()
+                    );
+                } else if t.dirs > 0 || t.skipped_locked_dirs > 0 {
+                    let excl = match t.exclusive_bytes {
+                        Some(b) => format!("{:>10} excl", mib(b)),
+                        None => "       n/a excl".to_owned(),
+                    };
+                    let locked = if t.skipped_locked_dirs > 0 {
+                        format!(" ({} locked skipped)", t.skipped_locked_dirs)
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  {excl} / {:>10} log  {:>4} dirs  {}{locked}",
+                        mib(t.logical_bytes),
+                        t.dirs,
+                        t.path.escape_debug()
+                    );
+                }
+            }
+            return say(&out);
         }
         Some("gc") if args.len() <= 2 => {
             let limit = args
@@ -1717,5 +1885,32 @@ mod tests {
             .is_err()
         );
         assert!(resolve_cargo(None, Some(&path_only_jato), Some(&fake_jato)).is_err());
+    }
+
+    #[test]
+    fn build_only_run_variants_pairs_quiet_and_plain_recipes() {
+        let os = |list: &[&str]| -> Vec<OsString> { list.iter().map(OsString::from).collect() };
+        assert_eq!(
+            build_only_run_variants(&os(&["run", "-q", "-p", "srv", "--", "migrate"]), 0),
+            vec![
+                os(&["build", "-q", "-p", "srv"]),
+                os(&["build", "-p", "srv"]),
+            ]
+        );
+        assert_eq!(
+            build_only_run_variants(&os(&["run", "-p", "srv", "--", "serve"]), 0),
+            vec![
+                os(&["build", "-p", "srv"]),
+                os(&["build", "-q", "-p", "srv"]),
+            ]
+        );
+        assert_eq!(
+            build_only_run_variants(&os(&["-q", "run", "-p", "srv", "--", "migrate"]), 1),
+            vec![
+                os(&["-q", "build", "-p", "srv"]),
+                os(&["build", "-p", "srv"]),
+                os(&["build", "-q", "-p", "srv"]),
+            ]
+        );
     }
 }

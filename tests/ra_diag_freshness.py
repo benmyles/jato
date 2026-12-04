@@ -95,8 +95,11 @@ def run_suite(jato, root, cargo):
 fn main() {
     println!("cargo:rerun-if-env-changed=DIAG_CHILD_PID");
     if let Some(pid) = std::env::var_os("DIAG_CHILD_PID") {
-        let mut child = std::process::Command::new("sleep").arg("25").spawn().unwrap();
-        std::fs::write(pid, child.id().to_string()).unwrap();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid_path = std::path::PathBuf::from(pid);
+        let tmp = pid_path.with_extension("tmp");
+        std::fs::write(&tmp, child.id().to_string()).unwrap();
+        std::fs::rename(&tmp, &pid_path).unwrap();
         child.wait().unwrap();
     }
 }
@@ -104,10 +107,10 @@ fn main() {
     src.write_text("pub fn ok() {}\n")
     assert run("diag", "--check", extra_env={"JATO_DISABLE": "1"}).returncode == 0
     start_time = time.monotonic()
-    r = run("diag", "--check", "--timeout", "3",
+    r = run("diag", "--check", "--timeout", "8",
             extra_env={"JATO_DISABLE": "1", "DIAG_CHILD_PID": str(root / "pid")})
     assert r.returncode != 0 and not r.stdout and "timed out" in r.stderr, r
-    assert time.monotonic() - start_time < 12
+    assert time.monotonic() - start_time < 18
     stat = Path("/proc") / (root / "pid").read_text() / "stat"
     def child_exited():
         try:

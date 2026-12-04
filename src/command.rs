@@ -1425,6 +1425,116 @@ fn search(
     Ok(None)
 }
 
+fn is_shared_lib_output(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    name.ends_with(".so")
+        || name.contains(".so.")
+        || name.ends_with(".dylib")
+        || name.ends_with(".dll")
+}
+
+/// Lock-free, strictly read-only lookup for `jato run`: check whether a
+/// recorded successful whole build for `recipe` still holds for every observed
+/// input right now AND whether the resolved executable (plus any shared-library
+/// outputs in `TARGET` and any non-`TARGET` outputs) already exists on disk
+/// matching its exact recorded BLAKE3 digest.
+///
+/// Writes nothing to `target/` and acquires no target, Cargo, or index locks.
+pub fn verify_live_run<T>(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    seen: &mut crate::manifest::SeenCache,
+    mut select: impl FnMut(&Store, &Manifest, &[u8]) -> Option<(PathBuf, T)>,
+) -> Result<Option<(T, u64)>> {
+    let candidates = store.candidates(recipe)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let mut here = Here::with_seen(
+        &job.roots,
+        &job.request.env,
+        &job.path,
+        job.facts.width,
+        job.facts.ansi,
+        std::mem::take(seen),
+    );
+    for candidate in &candidates {
+        let Some(stored) = store.record(candidate) else {
+            continue;
+        };
+        let Ok(crate::manifest::ReuseDecode::Core(manifest, _)) =
+            Manifest::decode_for_reuse(&stored, recipe, &candidate.key, Some(&job.roots))
+        else {
+            continue;
+        };
+        if manifest.holds(&mut here, store).is_err() {
+            continue;
+        }
+        let Some((detail_bytes, cost_ms)) = store.detail(candidate) else {
+            continue;
+        };
+        let Some((code, _stdout, stderr_marked)) = decode_detail(&detail_bytes) else {
+            continue;
+        };
+        if code != 0 {
+            continue;
+        }
+        let Some(stderr) = job.roots.unmark(stderr_marked) else {
+            continue;
+        };
+        let Some((exe_rel, picked)) = select(store, &manifest, &stderr) else {
+            continue;
+        };
+        let Some(exe_out) = manifest
+            .outputs
+            .iter()
+            .find(|o| o.root == roots::TARGET && o.path == exe_rel)
+        else {
+            continue;
+        };
+        let Some(exe_path) = job.roots.join(exe_out.root, &exe_out.path) else {
+            continue;
+        };
+        if !store.holds(exe_out, &exe_path, &job.roots) {
+            continue;
+        }
+        // Verify any shared libraries inside TARGET and any outputs outside
+        // TARGET (such as Cargo.lock) so the live runtime environment matches
+        // the recorded build verbatim.
+        let extras_ok = manifest.outputs.iter().all(|o| {
+            let need = if o.root == roots::TARGET {
+                is_shared_lib_output(&o.path)
+            } else {
+                true
+            };
+            !need
+                || job
+                    .roots
+                    .join(o.root, &o.path)
+                    .is_some_and(|p| store.holds(o, &p, &job.roots))
+        });
+        if !extras_ok {
+            continue;
+        }
+        let removed_ok = manifest.removed.iter().all(|(root, rel)| {
+            job.roots.join(*root, rel).is_some_and(|p| {
+                matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            })
+        });
+        if !removed_ok {
+            continue;
+        }
+        *seen = here.into_seen();
+        job.explain("verified live binary without target lock");
+        return Ok(Some((picked, cost_ms)));
+    }
+    *seen = here.into_seen();
+    Ok(None)
+}
+
 /// Whether the target already holds most of what this command last
 /// produced. Cargo will then find most of it up to date, and watching all
 /// of Cargo's own work would cost more than recording it could give back.
@@ -8057,5 +8167,15 @@ mod tests {
             .is_none()
         );
         assert!(compiled_output_key(&out("debug/deps/output", 0o755)).is_none());
+    }
+
+    #[test]
+    fn shared_lib_output_detects_unix_and_versioned_shared_libraries() {
+        assert!(is_shared_lib_output(Path::new("debug/deps/libfoo.so")));
+        assert!(is_shared_lib_output(Path::new("debug/deps/libfoo.so.1.2")));
+        assert!(is_shared_lib_output(Path::new("debug/deps/libfoo.dylib")));
+        assert!(is_shared_lib_output(Path::new("debug/deps/foo.dll")));
+        assert!(!is_shared_lib_output(Path::new("debug/deps/libfoo.rlib")));
+        assert!(!is_shared_lib_output(Path::new("debug/shiftup")));
     }
 }

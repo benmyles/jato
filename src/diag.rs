@@ -49,8 +49,10 @@ const DIAG_VERDICT_VERSION: u32 = 1;
 const DIAG_TIMEOUT_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
-const DIAG_OVERLAY_MAX_AGE_SECS: u64 = 7 * 86_400;
+const DIAG_OVERLAY_MAX_AGE_SECS: u64 = 48 * 3600;
 const DIAG_OVERLAY_MAX_DIRS: usize = 64;
+const DIAG_OVERLAY_INC_MAX_BYTES: u64 = 2 << 30;
+const DIAG_OVERLAY_CACHE_MAX_BYTES: u64 = 512 << 20;
 const DIAG_SHARED_MAX_ENTRIES: usize = 256;
 const DIAG_SHARED_MAX_BYTES: u64 = 2 << 30;
 const DIAG_SHARED_MAX_VERDICTS: usize = 1024;
@@ -2324,6 +2326,7 @@ impl DiagOverlay {
             fs::create_dir_all(dir.join("deps"))?;
             fs::create_dir_all(dir.join("inc"))?;
             let _ = fs::write(dir.join(".last-used"), b"");
+            sweep_diag_overlay(&dir, SystemTime::now());
             prune_diag_overlays(cache_dir, &root, Some(&name));
             return Ok(Self {
                 dir,
@@ -2397,6 +2400,12 @@ pub fn prune_diag_overlays(cache_dir: &Path, diag_root: &Path, skip_name: Option
         let over_cap = idx >= DIAG_OVERLAY_MAX_DIRS;
         let aged_out = now.duration_since(mtime).unwrap_or_default() >= max_age;
         if !over_cap && !aged_out {
+            if crate::sweep::overlay_sweep_due(&path, crate::sweep::sweep_interval(), now) {
+                let offset = key_offset("jato diag overlay lock v1", name.as_bytes());
+                if let Ok(Some(_lock)) = OfdLock::try_lock(cache_dir, "diag-overlay", offset) {
+                    sweep_diag_overlay(&path, now);
+                }
+            }
             continue;
         }
         let offset = key_offset("jato diag overlay lock v1", name.as_bytes());
@@ -2405,6 +2414,35 @@ pub fn prune_diag_overlays(cache_dir: &Path, diag_root: &Path, skip_name: Option
         }
     }
     prune_diag_shared(&diag_root.join("shared"), now, max_age);
+}
+
+fn sweep_diag_overlay(dir: &Path, now: SystemTime) {
+    let interval = crate::sweep::sweep_interval();
+    if !crate::sweep::overlay_sweep_due(dir, interval, now) {
+        return;
+    }
+    let grace = crate::sweep::incremental_grace();
+    let max_age = crate::sweep::incremental_max_age();
+    let keep = usize::from(crate::sweep::keep_incremental() > 0);
+    if keep > 0 || max_age.is_some() {
+        let _ = crate::sweep::sweep_incremental_dir_at(
+            &dir.join("inc"),
+            keep,
+            grace,
+            max_age,
+            Some(DIAG_OVERLAY_INC_MAX_BYTES),
+            now,
+        );
+        let _ = crate::sweep::sweep_overlay_cache_at(
+            &dir.join("cache"),
+            keep.max(1),
+            grace,
+            max_age,
+            DIAG_OVERLAY_CACHE_MAX_BYTES,
+            now,
+        );
+    }
+    crate::sweep::mark_overlay_swept(dir);
 }
 
 /// Auto-prune `<cache>/diag/shared/` portable upstream `.rmeta` cache by LRU

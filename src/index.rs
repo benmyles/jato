@@ -341,6 +341,48 @@ pub fn reason_bucket_key(recipe: &Digest) -> [u8; 2] {
     [recipe[0], recipe[1]]
 }
 
+/// 3-byte disjoint bucket key inside `tables.reasons` recording the exact
+/// capacity-evicted manifest key and timestamp (distinct from 2-byte recipe
+/// reason buckets, bounded to <= 65,536 rows with zero schema change).
+pub fn evicted_key_bucket(key: &Digest) -> [u8; 3] {
+    [b'E', key[0], key[1]]
+}
+
+pub fn put_evicted_key(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    key: &Digest,
+    at_us: i64,
+) -> Result<()> {
+    let mut val = [0u8; 40];
+    val[0..32].copy_from_slice(key);
+    val[32..40].copy_from_slice(&at_us.to_le_bytes());
+    rw.put(tables.reasons, &evicted_key_bucket(key), &val)
+}
+
+/// Check whether `key` was capacity-evicted within `window_us` microseconds of
+/// `now_us`, consuming any matching tombstone so each eviction->recompute cycle
+/// is counted at most once.
+pub fn take_evicted_key_within(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    key: &Digest,
+    now_us: i64,
+    window_us: i64,
+) -> Result<bool> {
+    let bucket = evicted_key_bucket(key);
+    let Some(val) = rw.get(tables.reasons, &bucket)? else {
+        return Ok(false);
+    };
+    if val.len() != 40 || &val[0..32] != key.as_slice() {
+        return Ok(false);
+    }
+    let evicted_at = i64::from_le_bytes(val[32..40].try_into().unwrap());
+    let _ = rw.del(tables.reasons, &bucket)?;
+    let age = now_us.saturating_sub(evicted_at);
+    Ok(age >= 0 && age <= window_us)
+}
+
 // ---- counters & settings helpers -------------------------------------------
 
 pub fn get_u64_setting(ro: &RoTxn<'_>, tables: &Tables, name: &[u8]) -> Result<Option<u64>> {
@@ -870,6 +912,7 @@ pub fn evict_entries(
                 "a prior result was evicted for cache capacity",
             )?;
             if remove_entry(rw, tables, dir, &key)? {
+                put_evicted_key(rw, tables, &key, now_us)?;
                 evicted += 1;
                 removed_any = true;
             }

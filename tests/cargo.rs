@@ -15401,3 +15401,136 @@ fn start_from_cached_keeps_fresher_target_build_over_stale_near_across_flag_vari
         "expected compiler-artifact executable in reverse JSON query"
     );
 }
+
+#[test]
+fn verified_fresh_run_skips_target_lock_while_concurrent_build_runs_and_falls_back_on_edit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    // Add an independent workspace crate whose build script blocks on a gate
+    // file so a real concurrent `jato check -p blocker` holds both
+    // `locks/targets.lock` and Cargo's `.cargo-lock`.
+    let root_toml = fs::read_to_string(p.root.join("Cargo.toml")).unwrap();
+    write(
+        p.root.join("Cargo.toml"),
+        &format!("{root_toml}\n[workspace]\nmembers = [\".\", \"blocker\"]\n"),
+    );
+    write(
+        p.root.join("blocker/Cargo.toml"),
+        "[package]\nname = \"blocker\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(p.root.join("blocker/src/lib.rs"), "pub fn ping() {}\n");
+    write(
+        p.root.join("blocker/build.rs"),
+        r#"fn main() {
+    println!("cargo:rerun-if-env-changed=JATO_TEST_BLOCK_GATE");
+    if let (Ok(started), Ok(gate)) = (
+        std::env::var("JATO_TEST_BLOCK_STARTED"),
+        std::env::var("JATO_TEST_BLOCK_GATE"),
+    ) {
+        let tmp = format!("{started}.tmp");
+        std::fs::write(&tmp, "ready").unwrap();
+        std::fs::rename(&tmp, &started).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !std::path::Path::new(&gate).exists() {
+            assert!(std::time::Instant::now() < deadline, "gate never released");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+"#,
+    );
+
+    // 1. Build `app` once WITHOUT `-q` so `target/debug/app` is live on disk.
+    p.run(&["build", "-p", "app"]);
+    let app_bin = p.root.join("target/debug/app");
+    assert!(
+        app_bin.is_file(),
+        "expected built binary at {}",
+        app_bin.display()
+    );
+
+    // 2. Start a concurrent `jato check -p blocker` that holds both
+    //    `locks/targets.lock` and Cargo's `.cargo-lock` until `gate` appears.
+    let started = p.temp.path().join("blocker-started");
+    let gate = p.temp.path().join("blocker-gate");
+    let mut blocker = spawn_retry_etxtbsy(
+        p.command()
+            .env("JATO_TEST_BLOCK_STARTED", &started)
+            .env("JATO_TEST_BLOCK_GATE", &gate)
+            .args(["check", "-p", "blocker"]),
+    );
+    let wait_start = std::time::Instant::now();
+    while !started.exists() {
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(30),
+            "concurrent blocker check never started"
+        );
+        assert!(
+            blocker.try_wait().unwrap().is_none(),
+            "concurrent blocker exited unexpectedly"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 3. While `blocker` holds `targets.lock`, BOTH `jato run -q -p app`
+    //    (matching the non-`-q` build via quiet-counterpart lookup) AND
+    //    `jato run -p app` must execute immediately without waiting.
+    let hit_before = p.count("build_hit");
+    let direct_before = p.count("direct_exec");
+    let (hits, misses) = p.during(|| {
+        let out_q = p.run(&["run", "-q", "-p", "app"]);
+        assert_eq!(out_q.stdout, b"one:none\n");
+        let out_plain = p.run(&["run", "-p", "app"]);
+        assert_eq!(out_plain.stdout, b"one:none\n");
+    });
+    assert_eq!((hits, misses), (0, 0), "{}", p.stats());
+    assert_eq!(p.count("build_hit"), hit_before + 2, "{}", p.stats());
+    assert_eq!(p.count("direct_exec"), direct_before + 2, "{}", p.stats());
+    assert!(
+        blocker.try_wait().unwrap().is_none(),
+        "blocker must still hold targets.lock while both verified-fresh runs completed"
+    );
+
+    // 4. Soundness: once `leaf` is edited, `jato run -q -p app` must NOT run
+    //    the stale binary; it must fall back to `targets.lock`, wait for
+    //    `blocker` to finish, rebuild, and print the updated output.
+    edit_leaf(&p.root, "two");
+    let mut edited_run = spawn_retry_etxtbsy(
+        p.command()
+            .args(["run", "-q", "-p", "app"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        edited_run.try_wait().unwrap().is_none(),
+        "edited `jato run` must fall back to targets.lock and wait instead of running stale binary"
+    );
+    assert!(
+        blocker.try_wait().unwrap().is_none(),
+        "blocker must still be active before gate release"
+    );
+
+    // Release the blocker and verify both commands finish cleanly.
+    write(&gate, "go");
+    let blocker_status = blocker.wait().unwrap();
+    assert!(blocker_status.success(), "blocker failed: {blocker_status}");
+    let edited_out = edited_run.wait_with_output().unwrap();
+    assert!(
+        edited_out.status.success(),
+        "edited run failed: {}",
+        String::from_utf8_lossy(&edited_out.stderr)
+    );
+    assert_eq!(edited_out.stdout, b"two\n");
+
+    // 5. Soundness: deleting the binary on disk must fall back to the locked
+    //    restore path, put the binary back, and execute it cleanly.
+    fs::remove_file(&app_bin).unwrap();
+    assert_eq!(p.run(&["run", "-q", "-p", "app"]).stdout, b"two\n");
+    assert!(
+        app_bin.is_file(),
+        "deleted binary must be restored on fallback"
+    );
+}

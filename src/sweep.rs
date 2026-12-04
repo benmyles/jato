@@ -13,6 +13,7 @@
 //! by any running `rustc` or Cargo process) and expires abandoned shared
 //! `rust-analyzer` target directories.
 
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -21,6 +22,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// Default number of newest `<crate>-<hash>` incremental directories kept per
@@ -56,6 +59,12 @@ pub const RA_ORIGIN_FILE: &str = ".jato-ra-origin";
 /// Grace period (seconds) before pruning an inactive RA target directory whose
 /// recorded `.jato-ra-origin` path no longer exists on disk.
 const ORPHAN_RA_ORIGIN_GRACE_SECS: u64 = 3600;
+
+/// Minimum idle age (seconds) before an unlocked `*-working` incremental
+/// session directory (left behind when `rustc` is killed mid-compile, e.g. a
+/// cancelled `rust-analyzer` check or `Ctrl-C`) may be treated as orphaned and
+/// reclaimed alongside its crate directory.
+const ORPHAN_WORKING_GRACE_SECS: u64 = 6 * 3600;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SweepSummary {
@@ -269,9 +278,16 @@ fn try_cargo_profile_lock(profile: &Path) -> (Option<File>, bool) {
     }
 }
 
-/// Check that a `<crate>-<hash>` directory has no `-working` session and no
-/// held `.lock` file. Returns the acquired lock files to hold while deleting.
-fn lock_finalized_crate_dir(crate_dir: &Path) -> Option<Vec<File>> {
+/// Check that a `<crate>-<hash>` directory has no live `-working` session and
+/// no held `.lock` file. Returns the acquired lock files to hold while
+/// deleting. An unlocked `*-working` directory whose own latest mtime is older
+/// than `stale_working_cutoff` (6h) is treated as an orphan left behind by a
+/// killed `rustc` and may be reclaimed once every `.lock` file in `crate_dir`
+/// succeeds a non-blocking POSIX write lock.
+fn lock_finalized_crate_dir(
+    crate_dir: &Path,
+    stale_working_cutoff: Option<SystemTime>,
+) -> Option<Vec<File>> {
     let entries = fs::read_dir(crate_dir).ok()?;
     let mut locks = Vec::new();
     for entry in entries {
@@ -279,7 +295,11 @@ fn lock_finalized_crate_dir(crate_dir: &Path) -> Option<Vec<File>> {
         let name = entry.file_name();
         let bytes = name.as_bytes();
         if bytes.ends_with(b"-working") {
-            return None;
+            let cutoff = stale_working_cutoff?;
+            let latest = dir_latest_mtime(&entry.path())?;
+            if latest >= cutoff {
+                return None;
+            }
         }
         if bytes.ends_with(b".lock") {
             let lock = try_posix_wrlck(&entry.path())?;
@@ -388,8 +408,13 @@ pub(crate) fn sweep_target_incremental_at(
     sweep_target_incremental_bounded_at(target, keep, grace, None, None, now)
 }
 
-fn reclaim_crate_dir(path: &Path, busy: bool, summary: &mut SweepSummary) -> Option<u64> {
-    let _session_locks = lock_finalized_crate_dir(path)?;
+fn reclaim_crate_dir(
+    path: &Path,
+    busy: bool,
+    stale_working_cutoff: Option<SystemTime>,
+    summary: &mut SweepSummary,
+) -> Option<u64> {
+    let _session_locks = lock_finalized_crate_dir(path, stale_working_cutoff)?;
     if !busy {
         let bytes = disk_bytes(path);
         if fs::remove_dir_all(path).is_ok() {
@@ -398,15 +423,23 @@ fn reclaim_crate_dir(path: &Path, busy: bool, summary: &mut SweepSummary) -> Opt
             return Some(bytes);
         }
     } else if let Ok(children) = fs::read_dir(path) {
-        // While Cargo holds the profile lock, reclaim only finalized, unlocked
-        // `s-*` session subdirectories so the parent `<crate>-<hash>` stays
-        // intact for concurrent rustc.
+        // While Cargo holds the profile lock, reclaim finalized (or stale
+        // orphaned `-working`) unlocked `s-*` session subdirectories so the
+        // parent `<crate>-<hash>` stays intact for concurrent rustc.
         let mut reclaimed = 0u64;
         for child in children.flatten() {
             let cname = child.file_name();
             let cbytes = cname.as_bytes();
             let cpath = child.path();
-            if cbytes.starts_with(b"s-") && !cbytes.ends_with(b"-working") && is_real_dir(&cpath) {
+            if cbytes.starts_with(b"s-") && is_real_dir(&cpath) {
+                let is_working = cbytes.ends_with(b"-working");
+                let stale_working = is_working
+                    && stale_working_cutoff.is_some_and(|cutoff| {
+                        dir_latest_mtime(&cpath).is_some_and(|latest| latest < cutoff)
+                    });
+                if is_working && !stale_working {
+                    continue;
+                }
                 let bytes = disk_bytes(&cpath);
                 if fs::remove_dir_all(&cpath).is_ok() {
                     summary.removed_dirs += 1;
@@ -435,6 +468,7 @@ pub(crate) fn sweep_target_incremental_bounded_at(
         return summary;
     }
     sweep_leaked_time_probes(target, now);
+    let stale_working_cutoff = now.checked_sub(Duration::from_secs(ORPHAN_WORKING_GRACE_SECS));
     // Candidates remaining after Pass 1 that are past `grace`, eligible for
     // Pass 2 LRU reclamation if the target exceeds `max_bytes`.
     let mut evictable: Vec<(SystemTime, u64, PathBuf, PathBuf)> = Vec::new();
@@ -473,7 +507,9 @@ pub(crate) fn sweep_target_incremental_bounded_at(
                 let aged_out = max_age.is_some_and(|ma| age >= ma);
                 let excess = keep > 0 && idx >= keep;
                 let should_reclaim = !in_grace && (excess || aged_out);
-                if should_reclaim && reclaim_crate_dir(&path, busy, &mut summary).is_some() {
+                if should_reclaim
+                    && reclaim_crate_dir(&path, busy, stale_working_cutoff, &mut summary).is_some()
+                {
                     if busy && is_real_dir(&path) {
                         summary.remaining_dirs += 1;
                         summary.remaining_bytes += disk_bytes(&path);
@@ -505,7 +541,9 @@ pub(crate) fn sweep_target_incremental_bounded_at(
                 .entry(profile.clone())
                 .or_insert_with(|| try_cargo_profile_lock(&profile))
                 .1;
-            if let Some(reclaimed) = reclaim_crate_dir(&path, busy, &mut summary) {
+            if let Some(reclaimed) =
+                reclaim_crate_dir(&path, busy, stale_working_cutoff, &mut summary)
+            {
                 summary.remaining_bytes = summary.remaining_bytes.saturating_sub(reclaimed);
                 if !busy || !is_real_dir(&path) {
                     summary.remaining_dirs = summary.remaining_dirs.saturating_sub(1);
@@ -519,6 +557,244 @@ pub(crate) fn sweep_target_incremental_bounded_at(
         }
     }
     summary
+}
+
+/// Sweep a single `incremental` directory directly (used for isolated
+/// `diag/<overlay>/inc` and `direct-test/<overlay>/inc` directories where the
+/// caller already holds the overlay OFD lock, so there is no Cargo
+/// `.cargo-lock` profile wrapper).
+pub(crate) fn sweep_incremental_dir_at(
+    inc_dir: &Path,
+    keep: usize,
+    grace: Duration,
+    max_age: Option<Duration>,
+    max_bytes: Option<u64>,
+    now: SystemTime,
+) -> SweepSummary {
+    let mut summary = SweepSummary::default();
+    if !is_real_dir(inc_dir) {
+        return summary;
+    }
+    let stale_working_cutoff = now.checked_sub(Duration::from_secs(ORPHAN_WORKING_GRACE_SECS));
+    let Ok(entries) = fs::read_dir(inc_dir) else {
+        return summary;
+    };
+    let mut groups: HashMap<String, Vec<(SystemTime, PathBuf)>> = HashMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_real_dir(&path) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(crate_name) = split_crate_hash(name_str) else {
+            continue;
+        };
+        let mtime = dir_latest_mtime(&path).unwrap_or(now);
+        groups
+            .entry(crate_name.to_owned())
+            .or_default()
+            .push((mtime, path));
+    }
+    let mut evictable: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    for mut items in groups.into_values() {
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (idx, (mtime, path)) in items.into_iter().enumerate() {
+            let age = now.duration_since(mtime).unwrap_or_default();
+            let in_grace = age < grace;
+            let aged_out = max_age.is_some_and(|ma| age >= ma);
+            let excess = keep > 0 && idx >= keep;
+            let should_reclaim = !in_grace && (excess || aged_out);
+            if should_reclaim
+                && reclaim_crate_dir(&path, false, stale_working_cutoff, &mut summary).is_some()
+            {
+                continue;
+            }
+            let bytes = disk_bytes(&path);
+            summary.remaining_dirs += 1;
+            summary.remaining_bytes += bytes;
+            if !in_grace && max_bytes.is_some() {
+                evictable.push((mtime, bytes, path));
+            }
+        }
+    }
+    if let Some(cap) = max_bytes
+        && summary.remaining_bytes > cap
+        && !evictable.is_empty()
+    {
+        evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        for (_, prev_bytes, path) in evictable {
+            if summary.remaining_bytes <= cap {
+                break;
+            }
+            if let Some(reclaimed) =
+                reclaim_crate_dir(&path, false, stale_working_cutoff, &mut summary)
+            {
+                summary.remaining_dirs = summary.remaining_dirs.saturating_sub(1);
+                summary.remaining_bytes = summary
+                    .remaining_bytes
+                    .saturating_sub(reclaimed.max(prev_bytes));
+            }
+        }
+    }
+    summary
+}
+
+/// Sweep a per-overlay `cache/` directory containing either per-stem files
+/// (`<crate>-<16hex>.{rmeta,meta,verdict}` in `diag`) or per-unit directories
+/// (`<crate>-<16hex>/` in `direct-test`). Caller holds the overlay OFD lock.
+pub(crate) fn sweep_overlay_cache_at(
+    cache_dir: &Path,
+    keep_per_crate: usize,
+    grace: Duration,
+    max_age: Option<Duration>,
+    max_bytes: u64,
+    now: SystemTime,
+) -> SweepSummary {
+    let mut summary = SweepSummary::default();
+    if !is_real_dir(cache_dir) {
+        return summary;
+    }
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return summary;
+    };
+    // Group by `(crate_prefix, stem)` so sibling `.rmeta`/`.meta`/`.verdict`
+    // files are always kept or removed together.
+    struct CacheItem {
+        mtime: SystemTime,
+        bytes: u64,
+        paths: Vec<(PathBuf, bool)>, // (path, is_dir)
+    }
+    let mut by_crate: HashMap<String, HashMap<String, CacheItem>> = HashMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let stem = if is_dir {
+            name_str
+        } else {
+            match name_str.rsplit_once('.') {
+                Some((s, _)) if !s.is_empty() => s,
+                _ => name_str,
+            }
+        };
+        let crate_prefix = match stem.rsplit_once('-') {
+            Some((prefix, hash))
+                if !prefix.is_empty()
+                    && hash.len() == 16
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                prefix
+            }
+            _ => stem,
+        };
+        let mtime = if is_dir {
+            dir_latest_mtime(&path).unwrap_or(now)
+        } else {
+            meta.modified().unwrap_or(now)
+        };
+        let bytes = if is_dir {
+            disk_bytes(&path)
+        } else {
+            meta.blocks().saturating_mul(512)
+        };
+        let item = by_crate
+            .entry(crate_prefix.to_owned())
+            .or_default()
+            .entry(stem.to_owned())
+            .or_insert_with(|| CacheItem {
+                mtime,
+                bytes: 0,
+                paths: Vec::new(),
+            });
+        if mtime > item.mtime {
+            item.mtime = mtime;
+        }
+        item.bytes = item.bytes.saturating_add(bytes);
+        item.paths.push((path, is_dir));
+    }
+
+    let remove_item = |item: &CacheItem, summary: &mut SweepSummary| {
+        let mut removed_any = false;
+        for (p, is_dir) in &item.paths {
+            let ok = if *is_dir {
+                fs::remove_dir_all(p).is_ok()
+            } else {
+                fs::remove_file(p).is_ok()
+            };
+            if ok {
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            summary.removed_dirs += 1;
+            summary.reclaimed_bytes = summary.reclaimed_bytes.saturating_add(item.bytes);
+        }
+    };
+
+    let mut evictable: Vec<(SystemTime, CacheItem)> = Vec::new();
+    for stems in by_crate.into_values() {
+        let mut items: Vec<CacheItem> = stems.into_values().collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.mtime));
+        for (idx, item) in items.into_iter().enumerate() {
+            let age = now.duration_since(item.mtime).unwrap_or_default();
+            let in_grace = age < grace;
+            let aged_out = max_age.is_some_and(|ma| age >= ma);
+            let excess = keep_per_crate > 0 && idx >= keep_per_crate;
+            if !in_grace && (excess || aged_out) {
+                remove_item(&item, &mut summary);
+                continue;
+            }
+            summary.remaining_dirs += 1;
+            summary.remaining_bytes = summary.remaining_bytes.saturating_add(item.bytes);
+            if !in_grace {
+                evictable.push((item.mtime, item));
+            }
+        }
+    }
+    if summary.remaining_bytes > max_bytes && !evictable.is_empty() {
+        evictable.sort_by_key(|a| a.0);
+        for (_, item) in evictable {
+            if summary.remaining_bytes <= max_bytes {
+                break;
+            }
+            summary.remaining_dirs = summary.remaining_dirs.saturating_sub(1);
+            summary.remaining_bytes = summary.remaining_bytes.saturating_sub(item.bytes);
+            remove_item(&item, &mut summary);
+        }
+    }
+    summary
+}
+
+/// Lightweight per-overlay sweep throttle using `<overlay>/.last-swept` mtime
+/// (avoids MDBX writes when sweeping isolated `diag`/`direct-test` overlays).
+pub(crate) fn overlay_sweep_due(overlay_dir: &Path, interval: Duration, now: SystemTime) -> bool {
+    if interval.is_zero() {
+        return true;
+    }
+    let marker = overlay_dir.join(".last-swept");
+    match fs::metadata(&marker).and_then(|m| m.modified()) {
+        Ok(last) => now.duration_since(last).unwrap_or_default() >= interval,
+        Err(_) => true,
+    }
+}
+
+pub(crate) fn mark_overlay_swept(overlay_dir: &Path) {
+    let _ = fs::write(overlay_dir.join(".last-swept"), b"");
 }
 
 /// Opportunistically sweep `target` after a build finishes, throttled per
@@ -699,7 +975,17 @@ fn ra_origin_deleted(dir: &Path) -> bool {
 /// (incremental session bounding + expiry of abandoned target dirs) and old
 /// backend logs.
 pub fn sweep_ra_targets(cache_dir: &Path, active_targets: &HashSet<PathBuf>) -> SweepSummary {
-    sweep_ra_targets_at(
+    sweep_ra_targets_with_report(cache_dir, active_targets).0
+}
+
+/// Same as `sweep_ra_targets`, additionally returning per-target remaining
+/// `(target_dir, remaining_dirs, remaining_bytes)` entries so callers record
+/// each RA target individually without double-counting under `<cache>-ra-targets`.
+pub fn sweep_ra_targets_with_report(
+    cache_dir: &Path,
+    active_targets: &HashSet<PathBuf>,
+) -> (SweepSummary, Vec<(PathBuf, u64, u64)>) {
+    sweep_ra_targets_detailed_at(
         cache_dir,
         active_targets,
         keep_incremental(),
@@ -709,6 +995,7 @@ pub fn sweep_ra_targets(cache_dir: &Path, active_targets: &HashSet<PathBuf>) -> 
     )
 }
 
+#[cfg(test)]
 pub(crate) fn sweep_ra_targets_at(
     cache_dir: &Path,
     active_targets: &HashSet<PathBuf>,
@@ -717,13 +1004,25 @@ pub(crate) fn sweep_ra_targets_at(
     max_age: Option<Duration>,
     now: SystemTime,
 ) -> SweepSummary {
+    sweep_ra_targets_detailed_at(cache_dir, active_targets, keep, grace, max_age, now).0
+}
+
+fn sweep_ra_targets_detailed_at(
+    cache_dir: &Path,
+    active_targets: &HashSet<PathBuf>,
+    keep: usize,
+    grace: Duration,
+    max_age: Option<Duration>,
+    now: SystemTime,
+) -> (SweepSummary, Vec<(PathBuf, u64, u64)>) {
     let mut total = SweepSummary {
         logs_removed: sweep_ra_logs_at(cache_dir, now),
         ..SweepSummary::default()
     };
+    let mut per_target = Vec::new();
     let root = ra_target_root(cache_dir);
     let Ok(entries) = fs::read_dir(&root) else {
-        return total;
+        return (total, per_target);
     };
     let active_canon: HashSet<PathBuf> = active_targets
         .iter()
@@ -783,10 +1082,420 @@ pub(crate) fn sweep_ra_targets_at(
                 target_incremental_max_bytes(),
                 now,
             );
+            if sub.remaining_dirs > 0 || sub.removed_dirs > 0 {
+                per_target.push((path, sub.remaining_dirs, sub.remaining_bytes));
+            }
             total.merge(sub);
         }
     }
-    total
+    (total, per_target)
+}
+
+/// Per-target on-disk usage reported by `jato stats --storage`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TargetStorage {
+    pub path: String,
+    pub total_bytes: u64,
+    pub exclusive_bytes: u64,
+    pub shared_bytes: u64,
+    pub method: String,
+}
+
+/// Per-target result reported by `jato sweep [--dry-run] [--json]`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TargetSweepEntry {
+    pub path: String,
+    pub skipped_busy: bool,
+    pub skipped_locked_dirs: u64,
+    pub dirs: u64,
+    pub logical_bytes: u64,
+    pub exclusive_bytes: Option<u64>,
+    pub remaining_dirs: u64,
+    pub remaining_bytes: u64,
+}
+
+/// Aggregate result reported by `jato sweep [--dry-run] [--json]`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SweepReport {
+    pub dry_run: bool,
+    pub targets: Vec<TargetSweepEntry>,
+    pub total_dirs: u64,
+    pub total_logical_bytes: u64,
+    pub total_exclusive_bytes: Option<u64>,
+}
+
+fn is_btrfs(path: &Path) -> bool {
+    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    let rc = unsafe { libc::statfs(cpath.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return false;
+    }
+    let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    {
+        stat.f_type as i64 == 0x9123_683e
+    }
+}
+
+/// Parse `btrfs fi du -s --raw ...` stdout into `(total, exclusive, shared)` tuples.
+pub(crate) fn parse_btrfs_du_raw(stdout: &str) -> Vec<(u64, u64, u64)> {
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(total), Ok(exclusive), Ok(shared)) =
+            (a.parse::<u64>(), b.parse::<u64>(), c.parse::<u64>())
+        {
+            rows.push((total, exclusive, shared));
+        }
+    }
+    rows
+}
+
+/// Measure `(total, exclusive, shared)` bytes across `paths` using unprivileged
+/// `btrfs fi du -s --raw`. Returns `None` if `btrfs` is unavailable or returns
+/// no summary rows.
+fn measure_paths_btrfs_du(paths: &[PathBuf]) -> Option<(u64, u64, u64)> {
+    if paths.is_empty() {
+        return Some((0, 0, 0));
+    }
+    let mut total = 0u64;
+    let mut exclusive = 0u64;
+    let mut shared = 0u64;
+    let mut any_row = false;
+    for chunk in paths.chunks(64) {
+        let output = Command::new("btrfs")
+            .args(["fi", "du", "-s", "--raw"])
+            .args(chunk)
+            .output()
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let rows = parse_btrfs_du_raw(&stdout);
+        if rows.is_empty() {
+            return None;
+        }
+        any_row = true;
+        for (t, e, s) in rows {
+            total = total.saturating_add(t);
+            exclusive = exclusive.saturating_add(e);
+            shared = shared.saturating_add(s);
+        }
+    }
+    any_row.then_some((total, exclusive, shared))
+}
+
+/// Measure a single target directory's total, exclusive, and shared bytes.
+/// On Btrfs, uses unprivileged `btrfs fi du -s --raw`; elsewhere falls back to
+/// allocated block bytes (`exclusive == total`).
+pub fn measure_target_storage(path: &Path) -> Option<TargetStorage> {
+    if !is_real_dir(path) {
+        return None;
+    }
+    if is_btrfs(path)
+        && let Some((total, exclusive, shared)) = measure_paths_btrfs_du(&[path.to_path_buf()])
+    {
+        return Some(TargetStorage {
+            path: path.display().to_string(),
+            total_bytes: total,
+            exclusive_bytes: exclusive,
+            shared_bytes: shared,
+            method: "btrfs fi du".to_owned(),
+        });
+    }
+    let bytes = disk_bytes(path);
+    Some(TargetStorage {
+        path: path.display().to_string(),
+        total_bytes: bytes,
+        exclusive_bytes: bytes,
+        shared_bytes: 0,
+        method: "allocated blocks".to_owned(),
+    })
+}
+
+/// Measure on-disk storage for multiple target directories in parallel (capped
+/// at 8 threads), sorted by exclusive bytes descending.
+pub fn measure_targets_storage(paths: &[PathBuf]) -> Vec<TargetStorage> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let workers = paths.len().min(8);
+    let next = AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<TargetStorage>>> = (0..paths.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= paths.len() {
+                        break;
+                    }
+                    let measured = measure_target_storage(&paths[i]);
+                    *results[i].lock().unwrap() = measured;
+                }
+            });
+        }
+    });
+    let mut out: Vec<TargetStorage> = results
+        .into_iter()
+        .filter_map(|m| m.into_inner().unwrap())
+        .collect();
+    out.sort_by(|a, b| {
+        b.exclusive_bytes
+            .cmp(&a.exclusive_bytes)
+            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out
+}
+
+/// Sweep idle incremental directories across all tracked targets on demand
+/// (`jato sweep [--dry-run] [--json]`). Skips any target whose `targets.lock`
+/// or `.cargo-lock` is held, and skips any crate directory whose session lock
+/// is held or has a live `-working` session.
+pub fn sweep_tracked_targets(
+    store: &mut crate::cas::Store,
+    dry_run: bool,
+) -> anyhow::Result<SweepReport> {
+    sweep_tracked_targets_at(
+        store,
+        dry_run,
+        keep_incremental(),
+        incremental_grace(),
+        incremental_max_age(),
+        target_incremental_max_bytes(),
+        SystemTime::now(),
+    )
+}
+
+pub(crate) fn sweep_tracked_targets_at(
+    store: &mut crate::cas::Store,
+    dry_run: bool,
+    keep: usize,
+    grace: Duration,
+    max_age: Option<Duration>,
+    max_bytes: Option<u64>,
+    now: SystemTime,
+) -> anyhow::Result<SweepReport> {
+    let paths = store.tracked_target_paths()?;
+    let cache_dir = store.dir.clone();
+    let stale_working_cutoff = now.checked_sub(Duration::from_secs(ORPHAN_WORKING_GRACE_SECS));
+    let mut entries = Vec::with_capacity(paths.len());
+
+    for path in paths {
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let target_offset =
+            crate::ofd_lock::key_offset("jato target lock v1", canon.as_os_str().as_bytes());
+        let Ok(Some(_target_lock)) =
+            crate::ofd_lock::OfdLock::try_lock(&cache_dir, "targets", target_offset)
+        else {
+            entries.push(TargetSweepEntry {
+                path: path.display().to_string(),
+                skipped_busy: true,
+                skipped_locked_dirs: 0,
+                dirs: 0,
+                logical_bytes: 0,
+                exclusive_bytes: None,
+                remaining_dirs: 0,
+                remaining_bytes: 0,
+            });
+            continue;
+        };
+
+        let inc_roots = incremental_dirs(&path);
+        let mut profile_locks = Vec::new();
+        let mut any_profile_busy = false;
+        for inc in &inc_roots {
+            if let Some(profile) = inc.parent() {
+                let (lock, busy) = try_cargo_profile_lock(profile);
+                if busy {
+                    any_profile_busy = true;
+                    break;
+                }
+                if let Some(f) = lock {
+                    profile_locks.push(f);
+                }
+            }
+        }
+        if any_profile_busy {
+            entries.push(TargetSweepEntry {
+                path: path.display().to_string(),
+                skipped_busy: true,
+                skipped_locked_dirs: 0,
+                dirs: 0,
+                logical_bytes: 0,
+                exclusive_bytes: None,
+                remaining_dirs: 0,
+                remaining_bytes: 0,
+            });
+            continue;
+        }
+
+        let mut to_remove: Vec<(PathBuf, u64, Vec<File>)> = Vec::new();
+        let mut evictable: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+        let mut remaining_dirs = 0u64;
+        let mut remaining_bytes = 0u64;
+        let mut skipped_locked_dirs = 0u64;
+
+        for inc in &inc_roots {
+            let Ok(read) = fs::read_dir(inc) else {
+                continue;
+            };
+            let mut groups: HashMap<String, Vec<(SystemTime, PathBuf)>> = HashMap::new();
+            for entry in read.flatten() {
+                let dir_path = entry.path();
+                if !is_real_dir(&dir_path) {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Some(crate_name) = split_crate_hash(name_str) else {
+                    continue;
+                };
+                let mtime = dir_latest_mtime(&dir_path).unwrap_or(now);
+                groups
+                    .entry(crate_name.to_owned())
+                    .or_default()
+                    .push((mtime, dir_path));
+            }
+            for mut items in groups.into_values() {
+                items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                for (idx, (mtime, dir_path)) in items.into_iter().enumerate() {
+                    let age = now.duration_since(mtime).unwrap_or_default();
+                    let in_grace = age < grace;
+                    let aged_out = max_age.is_some_and(|ma| age >= ma);
+                    let excess = keep > 0 && idx >= keep;
+                    let bytes = disk_bytes(&dir_path);
+                    if !in_grace && (excess || aged_out) {
+                        if let Some(locks) =
+                            lock_finalized_crate_dir(&dir_path, stale_working_cutoff)
+                        {
+                            to_remove.push((dir_path, bytes, locks));
+                            continue;
+                        }
+                        skipped_locked_dirs += 1;
+                    }
+                    remaining_dirs += 1;
+                    remaining_bytes = remaining_bytes.saturating_add(bytes);
+                    if !in_grace && max_bytes.is_some() {
+                        evictable.push((mtime, bytes, dir_path));
+                    }
+                }
+            }
+        }
+
+        if let Some(cap) = max_bytes
+            && remaining_bytes > cap
+            && !evictable.is_empty()
+        {
+            evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+            for (_, bytes, dir_path) in evictable {
+                if remaining_bytes <= cap {
+                    break;
+                }
+                if let Some(locks) = lock_finalized_crate_dir(&dir_path, stale_working_cutoff) {
+                    remaining_dirs = remaining_dirs.saturating_sub(1);
+                    remaining_bytes = remaining_bytes.saturating_sub(bytes);
+                    to_remove.push((dir_path, bytes, locks));
+                } else {
+                    skipped_locked_dirs += 1;
+                }
+            }
+        }
+
+        let candidate_paths: Vec<PathBuf> = to_remove.iter().map(|(p, _, _)| p.clone()).collect();
+        let logical_bytes: u64 = to_remove.iter().map(|(_, b, _)| *b).sum();
+        let exclusive_bytes = if candidate_paths.is_empty() {
+            Some(0)
+        } else if is_btrfs(&path) {
+            measure_paths_btrfs_du(&candidate_paths).map(|(_, excl, _)| excl)
+        } else {
+            Some(logical_bytes)
+        };
+
+        let mut dirs_count = to_remove.len() as u64;
+        let mut reported_logical = logical_bytes;
+        if !dry_run {
+            sweep_leaked_time_probes(&path, now);
+            let mut actual_removed = 0u64;
+            let mut actual_bytes = 0u64;
+            for (dir_path, bytes, _session_locks) in to_remove {
+                if fs::remove_dir_all(&dir_path).is_ok() {
+                    actual_removed += 1;
+                    actual_bytes = actual_bytes.saturating_add(bytes);
+                } else {
+                    remaining_dirs += 1;
+                    remaining_bytes = remaining_bytes.saturating_add(bytes);
+                }
+            }
+            dirs_count = actual_removed;
+            reported_logical = actual_bytes;
+            if actual_removed > 0 {
+                store.count("incremental_swept_dirs", actual_removed);
+                store.count("incremental_swept_bytes", actual_bytes);
+            }
+            store.record_target_swept(&path, remaining_dirs, remaining_bytes);
+        }
+        drop(profile_locks);
+
+        entries.push(TargetSweepEntry {
+            path: path.display().to_string(),
+            skipped_busy: false,
+            skipped_locked_dirs,
+            dirs: dirs_count,
+            logical_bytes: reported_logical,
+            exclusive_bytes,
+            remaining_dirs,
+            remaining_bytes,
+        });
+    }
+
+    if !dry_run {
+        #[cfg(target_os = "linux")]
+        crate::diag::prune_diag_overlays(&cache_dir, &cache_dir.join("diag"), None);
+        crate::direct_test::prune_direct_test_overlays(
+            &cache_dir,
+            &cache_dir.join("direct-test"),
+            None,
+        );
+    }
+
+    entries.sort_by(|a, b| {
+        b.exclusive_bytes
+            .unwrap_or(b.logical_bytes)
+            .cmp(&a.exclusive_bytes.unwrap_or(a.logical_bytes))
+            .then_with(|| b.logical_bytes.cmp(&a.logical_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let total_dirs: u64 = entries.iter().map(|e| e.dirs).sum();
+    let total_logical_bytes: u64 = entries.iter().map(|e| e.logical_bytes).sum();
+    let all_have_excl = entries
+        .iter()
+        .filter(|e| e.dirs > 0)
+        .all(|e| e.exclusive_bytes.is_some());
+    let total_exclusive_bytes = all_have_excl.then(|| {
+        entries
+            .iter()
+            .filter_map(|e| e.exclusive_bytes)
+            .fold(0u64, u64::saturating_add)
+    });
+
+    Ok(SweepReport {
+        dry_run,
+        targets: entries,
+        total_dirs,
+        total_logical_bytes,
+        total_exclusive_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -1111,5 +1820,197 @@ mod tests {
         assert_eq!(parse_byte_budget("8GiB"), Some(8 << 30));
         assert_eq!(parse_byte_budget("512m"), Some(512 << 20));
         assert_eq!(parse_byte_budget("0"), Some(0));
+    }
+
+    #[test]
+    fn orphan_unlocked_working_dir_reclaimed_after_six_hours_while_locked_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let inc = target.join("debug/incremental");
+        fs::create_dir_all(&inc).unwrap();
+        let now = SystemTime::now();
+
+        let _fresh = make_inc_session(&inc, "alpha-00000001a", 100, false, now);
+        // 2h old `-working` -> still protected (< 6h orphan grace).
+        let recent_working = make_inc_session(&inc, "alpha-00000002b", 2 * 3600, true, now);
+        // 8h old unlocked `-working` -> dead orphan, must be reclaimed.
+        let orphan_working = make_inc_session(&inc, "alpha-00000003c", 8 * 3600, true, now);
+        // 8h old `-working` whose `.lock` is still held -> must stay protected.
+        let locked_working = make_inc_session(&inc, "alpha-00000004d", 8 * 3600, true, now);
+        let lock_path = locked_working.join("s-aaa-bbb.lock");
+
+        let mut holder = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl, os, sys, time\nfd = os.open(sys.argv[1], os.O_RDWR)\nfcntl.lockf(fd, fcntl.LOCK_SH)\nprint('LOCKED', flush=True)\ntime.sleep(30)\n",
+                lock_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(holder.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        assert_eq!(line.trim(), "LOCKED");
+
+        let summary = sweep_target_incremental_at(&target, 1, Duration::from_secs(3600), now);
+        let _ = holder.kill();
+        let _ = holder.wait();
+
+        assert_eq!(summary.removed_dirs, 1);
+        assert!(recent_working.exists(), "2h -working must stay protected");
+        assert!(
+            !orphan_working.exists(),
+            "8h unlocked orphan -working must be reclaimed"
+        );
+        assert!(
+            locked_working.exists(),
+            "8h locked -working must stay protected"
+        );
+    }
+
+    #[test]
+    fn overlay_incremental_and_cache_sweeps_bound_excess_age_and_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inc = tmp.path().join("inc");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&inc).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let now = SystemTime::now();
+
+        let keep_inc = make_inc_session(&inc, "crate_a-00000001a", 600, false, now);
+        let old_inc = make_inc_session(&inc, "crate_a-00000002b", 7200, false, now);
+        let aged_inc = make_inc_session(&inc, "crate_b-00000001a", 20 * 3600, false, now);
+        let s_inc = sweep_incremental_dir_at(
+            &inc,
+            1,
+            Duration::from_secs(3600),
+            Some(Duration::from_secs(18 * 3600)),
+            Some(1 << 30),
+            now,
+        );
+        assert_eq!(s_inc.removed_dirs, 2);
+        assert!(keep_inc.exists());
+        assert!(!old_inc.exists());
+        assert!(!aged_inc.exists());
+
+        // File-based overlay cache (diag layout) + dir-based overlay cache (direct-test layout).
+        let f_new_r = cache.join("libfoo-0123456789abcdef.rmeta");
+        let f_new_m = cache.join("libfoo-0123456789abcdef.meta");
+        let f_old_r = cache.join("libfoo-fedcba9876543210.rmeta");
+        let f_old_m = cache.join("libfoo-fedcba9876543210.meta");
+        fs::write(&f_new_r, vec![1u8; 64 << 10]).unwrap();
+        fs::write(&f_new_m, b"meta").unwrap();
+        fs::write(&f_old_r, vec![2u8; 64 << 10]).unwrap();
+        fs::write(&f_old_m, b"meta").unwrap();
+        set_mtime(&f_new_r, 600, now);
+        set_mtime(&f_new_m, 600, now);
+        set_mtime(&f_old_r, 7200, now);
+        set_mtime(&f_old_m, 7200, now);
+
+        let d_new = cache.join("libbar-0123456789abcdef");
+        let d_old = cache.join("libbar-fedcba9876543210");
+        fs::create_dir_all(&d_new).unwrap();
+        fs::create_dir_all(&d_old).unwrap();
+        fs::write(d_new.join("unit.meta"), b"ok").unwrap();
+        fs::write(d_old.join("unit.meta"), b"ok").unwrap();
+        set_mtime(&d_new.join("unit.meta"), 600, now);
+        set_mtime(&d_new, 600, now);
+        set_mtime(&d_old.join("unit.meta"), 7200, now);
+        set_mtime(&d_old, 7200, now);
+
+        let s_cache = sweep_overlay_cache_at(
+            &cache,
+            1,
+            Duration::from_secs(3600),
+            Some(Duration::from_secs(18 * 3600)),
+            1 << 30,
+            now,
+        );
+        assert_eq!(s_cache.removed_dirs, 2);
+        assert!(f_new_r.exists() && f_new_m.exists());
+        assert!(!f_old_r.exists() && !f_old_m.exists());
+        assert!(d_new.exists());
+        assert!(!d_old.exists());
+    }
+
+    #[test]
+    fn btrfs_du_raw_parser_extracts_totals_and_skips_header() {
+        let sample = "\
+     Total   Exclusive  Set shared  Filename\n\
+1926557696  1878110208    44580864  /home/ben/target with spaces\n\
+         0           0           0  /tmp/empty\n";
+        assert_eq!(
+            parse_btrfs_du_raw(sample),
+            vec![(1_926_557_696, 1_878_110_208, 44_580_864), (0, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn sweep_tracked_targets_dry_run_skips_busy_and_live_deletes_only_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let mut store = crate::cas::Store::at(cache).unwrap();
+        let idle_target = tmp.path().join("idle/target");
+        let busy_target = tmp.path().join("busy/target");
+        let idle_inc = idle_target.join("debug/incremental");
+        let busy_inc = busy_target.join("debug/incremental");
+        fs::create_dir_all(&idle_inc).unwrap();
+        fs::create_dir_all(&busy_inc).unwrap();
+
+        let now = SystemTime::now();
+        let idle_keep = make_inc_session(&idle_inc, "alpha-00000001a", 300, false, now);
+        let idle_drop = make_inc_session(&idle_inc, "alpha-00000002b", 20 * 3600, false, now);
+        let busy_drop = make_inc_session(&busy_inc, "beta-00000001a", 20 * 3600, false, now);
+
+        store.record_target_swept(&idle_target, 2, 1024);
+        store.record_target_swept(&busy_target, 1, 1024);
+        store.flush();
+
+        // Hold Cargo's profile flock on `busy_target`.
+        let cargo_lock = File::create(busy_target.join("debug/.cargo-lock")).unwrap();
+        cargo_lock.lock().unwrap();
+
+        let dry = sweep_tracked_targets_at(
+            &mut store,
+            true,
+            2,
+            Duration::from_secs(3600),
+            Some(Duration::from_secs(18 * 3600)),
+            Some(8 << 30),
+            now,
+        )
+        .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.total_dirs, 1);
+        assert!(idle_drop.exists(), "dry-run must delete nothing");
+        assert!(busy_drop.exists(), "busy target must stay untouched");
+        let busy_row = dry
+            .targets
+            .iter()
+            .find(|t| t.path == busy_target.display().to_string())
+            .unwrap();
+        assert!(busy_row.skipped_busy);
+
+        let live = sweep_tracked_targets_at(
+            &mut store,
+            false,
+            2,
+            Duration::from_secs(3600),
+            Some(Duration::from_secs(18 * 3600)),
+            Some(8 << 30),
+            now,
+        )
+        .unwrap();
+        assert!(!live.dry_run);
+        assert_eq!(live.total_dirs, 1);
+        assert!(idle_keep.exists(), "fresh dir must remain");
+        assert!(!idle_drop.exists(), "idle >18h dir must be removed");
+        assert!(busy_drop.exists(), "busy target must be skipped");
+
+        cargo_lock.unlock().unwrap();
     }
 }

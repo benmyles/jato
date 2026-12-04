@@ -1842,6 +1842,9 @@ fn overlay_max_age_secs() -> u64 {
         .unwrap_or(OVERLAY_DEFAULT_MAX_AGE_SECS)
 }
 
+const DIRECT_TEST_OVERLAY_INC_MAX_BYTES: u64 = 4 << 30;
+const DIRECT_TEST_OVERLAY_CACHE_MAX_BYTES: u64 = 512 << 20;
+
 impl DirectTestOverlay {
     fn acquire(cache_dir: &Path, workspace: &Path) -> Result<Self> {
         let root = cache_dir.join("direct-test");
@@ -1854,6 +1857,7 @@ impl DirectTestOverlay {
             fs::create_dir_all(dir.join("inc"))?;
             fs::create_dir_all(dir.join("cache"))?;
             let _ = fs::write(dir.join(".last-used"), b"");
+            sweep_direct_test_overlay(&dir, SystemTime::now());
             prune_direct_test_overlays(cache_dir, &root, Some(&name));
             return Ok(Self {
                 dir,
@@ -1926,6 +1930,13 @@ pub fn prune_direct_test_overlays(cache_dir: &Path, root: &Path, skip_name: Opti
         let over_cap = idx >= OVERLAY_MAX_DIRS;
         let aged_out = now.duration_since(mtime).unwrap_or_default() >= max_age;
         if !over_cap && !aged_out {
+            if crate::sweep::overlay_sweep_due(&path, crate::sweep::sweep_interval(), now) {
+                let offset = key_offset("jato direct_test overlay lock v1", name.as_bytes());
+                if let Ok(Some(_lock)) = OfdLock::try_lock(cache_dir, "direct-test-overlay", offset)
+                {
+                    sweep_direct_test_overlay(&path, now);
+                }
+            }
             continue;
         }
         let offset = key_offset("jato direct_test overlay lock v1", name.as_bytes());
@@ -1934,6 +1945,35 @@ pub fn prune_direct_test_overlays(cache_dir: &Path, root: &Path, skip_name: Opti
         }
     }
     prune_shared_units(&root.join("shared"), now, max_age);
+}
+
+fn sweep_direct_test_overlay(dir: &Path, now: SystemTime) {
+    let interval = crate::sweep::sweep_interval();
+    if !crate::sweep::overlay_sweep_due(dir, interval, now) {
+        return;
+    }
+    let grace = crate::sweep::incremental_grace();
+    let max_age = crate::sweep::incremental_max_age();
+    let keep = usize::from(crate::sweep::keep_incremental() > 0);
+    if keep > 0 || max_age.is_some() {
+        let _ = crate::sweep::sweep_incremental_dir_at(
+            &dir.join("inc"),
+            keep,
+            grace,
+            max_age,
+            Some(DIRECT_TEST_OVERLAY_INC_MAX_BYTES),
+            now,
+        );
+        let _ = crate::sweep::sweep_overlay_cache_at(
+            &dir.join("cache"),
+            keep.max(1),
+            grace,
+            max_age,
+            DIRECT_TEST_OVERLAY_CACHE_MAX_BYTES,
+            now,
+        );
+    }
+    crate::sweep::mark_overlay_swept(dir);
 }
 
 fn prune_shared_units(shared_root: &Path, now: SystemTime, max_age: Duration) {

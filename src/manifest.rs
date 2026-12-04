@@ -1370,7 +1370,7 @@ impl Manifest {
         Ok(all_diffs.into_iter().map(|(d, _)| d).collect())
     }
 
-    fn is_build_manifest(&self) -> bool {
+    pub(crate) fn is_build_manifest(&self) -> bool {
         self.unparsed_build_tail
             || !self.own.is_empty()
             || !self.parts.is_empty()

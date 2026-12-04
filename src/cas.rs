@@ -404,6 +404,8 @@ pub struct Stats {
     pub recent_storage: Option<storage::Recent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub targets_incremental: Vec<TargetIncremental>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets_storage: Option<Vec<crate::sweep::TargetStorage>>,
     pub database_bytes: u64,
     pub entries: u64,
     pub objects: u64,
@@ -2409,6 +2411,16 @@ impl Store {
             .map(<[u8]>::to_vec)
     }
 
+    /// A candidate's stored detail payload (exit status + captured stdout/stderr)
+    /// and recorded cost in milliseconds, read lock-free via MVCC without
+    /// restoring any files.
+    pub fn detail(&self, candidate: &Candidate) -> Option<(Vec<u8>, u64)> {
+        let ro = self.env.begin_ro().ok()?;
+        let detail = ro.get(self.tables.entry_detail, &candidate.key).ok()??;
+        let row = index::EntryRow::decode(ro.get(self.tables.entries, &candidate.key).ok()??)?;
+        Some((detail.to_vec(), row.cost_ms.max(0) as u64))
+    }
+
     /// How long ago `key` was last noted, in seconds, and note it now.
     pub fn since_noted(&mut self, key: &Digest) -> Option<u64> {
         let since = self.seconds_since_note(key);
@@ -3965,6 +3977,8 @@ impl Store {
             recipe,
             variants_for_bytes(entry_stored_bytes, limit),
         )?;
+        let reasked_1h =
+            index::take_evicted_key_within(&mut wg.tx, &self.tables, &key, time, 3_600_000_000)?;
         let evicted = evict_with_headroom(
             &mut wg.tx,
             &self.tables,
@@ -4001,6 +4015,16 @@ impl Store {
             self.counts.clear();
             self.used.clear();
             self.noted.clear();
+        }
+        if reasked_1h {
+            self.count(
+                if record.is_build_manifest() {
+                    "build_evicted_reasked_1h"
+                } else {
+                    "evicted_reasked_1h"
+                },
+                1,
+            );
         }
         if let Some(remote) = self.remote.clone()
             && !remote.readonly
@@ -4102,6 +4126,49 @@ impl Store {
         Ok(())
     }
 
+    /// Existing tracked target directories from `tables.targets` (excluding the
+    /// `<cache>-ra-targets` container root) merged with existing subdirectories
+    /// inside `<cache>-ra-targets/`, deduplicated by canonical path.
+    pub fn tracked_target_paths(&self) -> Result<Vec<PathBuf>> {
+        let ro = self.env.begin_ro()?;
+        let ra_root = crate::sweep::ra_target_root(&self.dir);
+        let ra_root_canon = fs::canonicalize(&ra_root).unwrap_or_else(|_| ra_root.clone());
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut out: Vec<PathBuf> = Vec::new();
+        let mut push_if_new = |p: PathBuf| {
+            if !p.is_dir() {
+                return;
+            }
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if canon == ra_root_canon || p == ra_root {
+                return;
+            }
+            if seen.insert(canon) {
+                out.push(p);
+            }
+        };
+        {
+            let mut cur = ro.cursor(self.tables.targets)?;
+            let mut item = cur.first()?;
+            while let Some((k, _)) = item {
+                if let Ok(path) = std::str::from_utf8(k) {
+                    push_if_new(PathBuf::from(path));
+                }
+                item = cur.next()?;
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&ra_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && !p.is_symlink() {
+                    push_if_new(p);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     pub fn stats(&self, recent: bool) -> Result<Stats> {
         let ro = self.env.begin_ro()?;
         let mut counters = BTreeMap::new();
@@ -4142,6 +4209,7 @@ impl Store {
         let database_bytes = mdbx_bytes.saturating_add(self.stamps.disk_bytes(&self.dir));
         let remembered_files = self.stamps.approx_entries();
 
+        let ra_root = crate::sweep::ra_target_root(&self.dir);
         let mut targets_incremental = Vec::new();
         {
             let mut cur = ro.cursor(self.tables.targets)?;
@@ -4153,7 +4221,8 @@ impl Store {
                     let dirs = u64::from_le_bytes(v[0..8].try_into().unwrap());
                     let bytes = u64::from_le_bytes(v[8..16].try_into().unwrap());
                     let updated = i64::from_le_bytes(v[16..24].try_into().unwrap()).max(0) as u64;
-                    if (dirs > 0 || bytes > 0) && Path::new(path).is_dir() {
+                    let p = Path::new(path);
+                    if (dirs > 0 || bytes > 0) && p != ra_root && p.is_dir() {
                         targets_incremental.push(TargetIncremental {
                             path: path.to_owned(),
                             dirs,
@@ -4166,6 +4235,12 @@ impl Store {
             }
         }
         targets_incremental.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+        let targets_storage = if recent {
+            let paths = self.tracked_target_paths().unwrap_or_default();
+            Some(crate::sweep::measure_targets_storage(&paths))
+        } else {
+            None
+        };
 
         let disk_sample: Option<storage::DiskSample> = ro
             .get(self.tables.settings, b"disk_sample")?
@@ -4200,6 +4275,7 @@ impl Store {
             disk_sample,
             recent_storage,
             targets_incremental,
+            targets_storage,
             #[allow(clippy::unnecessary_cast)]
             filesystem_available_bytes: filesystem(&self.dir)
                 .map(|s| (s.f_bavail as u64).saturating_mul(s.f_bsize as u64)),
@@ -5359,6 +5435,122 @@ mod tests {
         assert!(
             !damaged,
             "concurrently evicted entry must not be counted as damaged"
+        );
+
+        // Recomputing the exact capacity-evicted unit entry within 1h increments
+        // `evicted_reasked_1h` once (and consumes the tombstone so a second commit
+        // without another eviction does not double-count).
+        let mut big_staged2 = vec![store.stage(&big_path, &roots).unwrap()];
+        let big_manifest2 = make_manifest("big.bin", &big_staged2[0]);
+        store
+            .commit(
+                "test",
+                &big_recipe,
+                &big_manifest2,
+                b"ok",
+                1000,
+                &mut big_staged2,
+            )
+            .unwrap()
+            .unwrap();
+        let stats1 = store.stats(false).unwrap();
+        assert_eq!(stats1.counters.get("evicted_reasked_1h").copied(), Some(1));
+        assert_eq!(
+            stats1.counters.get("build_evicted_reasked_1h").copied(),
+            Some(0)
+        );
+
+        // Re-committing without a fresh eviction must not double-count.
+        let mut big_staged3 = vec![store.stage(&big_path, &roots).unwrap()];
+        store
+            .commit(
+                "test",
+                &big_recipe,
+                &big_manifest2,
+                b"ok",
+                1000,
+                &mut big_staged3,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .stats(false)
+                .unwrap()
+                .counters
+                .get("evicted_reasked_1h")
+                .copied(),
+            Some(1)
+        );
+
+        // Capacity-evicting a whole-build manifest and re-committing within 1h
+        // increments `build_evicted_reasked_1h`; an eviction older than 1h does not.
+        let build_recipe = *blake3::hash(b"build-reask-recipe").as_bytes();
+        let mut b_staged = vec![store.stage(&small_path, &roots).unwrap()];
+        let mut build_manifest = make_manifest("small.rmeta", &b_staged[0]);
+        build_manifest.own.push(0);
+        let build_key = store
+            .commit(
+                "cargo",
+                &build_recipe,
+                &build_manifest,
+                b"ok",
+                2000,
+                &mut b_staged,
+            )
+            .unwrap()
+            .unwrap();
+        // Evict `build_key` via real capacity pruning, then re-commit within 1h.
+        store.prune(Some(0)).unwrap();
+        let mut b_staged2 = vec![store.stage(&small_path, &roots).unwrap()];
+        store
+            .commit(
+                "cargo",
+                &build_recipe,
+                &build_manifest,
+                b"ok",
+                2000,
+                &mut b_staged2,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .stats(false)
+                .unwrap()
+                .counters
+                .get("build_evicted_reasked_1h")
+                .copied(),
+            Some(1)
+        );
+        // Stale eviction (> 1h ago) must not increment.
+        store.prune(Some(0)).unwrap();
+        {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir).unwrap();
+            index::put_evicted_key(&mut wg.tx, &store.tables, &build_key, now() - 4_000_000_000)
+                .unwrap();
+            wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
+        }
+        let mut b_staged3 = vec![store.stage(&small_path, &roots).unwrap()];
+        store
+            .commit(
+                "cargo",
+                &build_recipe,
+                &build_manifest,
+                b"ok",
+                2000,
+                &mut b_staged3,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .stats(false)
+                .unwrap()
+                .counters
+                .get("build_evicted_reasked_1h")
+                .copied(),
+            Some(1)
         );
     }
 

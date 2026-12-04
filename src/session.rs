@@ -1771,6 +1771,65 @@ pub enum ReadyOutcome {
     Ready(Option<crate::direct_exec::ReadyExec>),
 }
 
+/// Lock-free fast path for `jato run` / `jato r`: when a recorded successful
+/// build for any equivalent build command (exact or `-q`/`--quiet` variant)
+/// still holds for every observed input right now AND the resolved executable
+/// (plus any shared libraries / non-TARGET outputs) already matches on disk,
+/// launch it immediately via `direct_exec` without acquiring `locks/targets.lock`
+/// or touching `target/`. Any miss, edit, missing/stale binary, or transient
+/// `ETXTBSY`/`ENOENT` on `exec` returns `Ok(None)` so the caller falls back
+/// cleanly to the normal locked `session::ready()` path.
+pub fn try_run_fresh(args: &[OsString], at: usize, build_cmds: &[Command]) -> Result<Option<i32>> {
+    if std::env::var_os("JATO_RECIPES").is_some() || !crate::direct_exec::can_run_binary(args, at)?
+    {
+        return Ok(None);
+    }
+    let begun = Instant::now();
+    let mut seen = crate::manifest::SeenCache::default();
+    for cmd in build_cmds {
+        let Some(Prepared {
+            job,
+            mut store,
+            recipe,
+        }) = prepare(cmd, "cargo")?
+        else {
+            return Ok(None);
+        };
+        let found = command::verify_live_run(
+            &job,
+            &mut store,
+            &recipe,
+            &mut seen,
+            |store, manifest, stderr| {
+                let ready = crate::direct_exec::load(store, manifest, &job.roots, stderr)?;
+                let resolved = crate::direct_exec::resolve_binary(args, at, &ready).ok()??;
+                Some((resolved.target.exe_rel.clone(), resolved))
+            },
+        )?;
+        if let Some((resolved, cost_ms)) = found {
+            log(
+                "run",
+                format_args!(
+                    "verified live binary {} without target lock in {} ms",
+                    resolved.exe_path.display(),
+                    begun.elapsed().as_millis()
+                ),
+            );
+            store.count("build_hit", 1);
+            store.count("saved_ms", cost_ms);
+            store.count("direct_exec", 1);
+            drop(store);
+            if let Some(code) = crate::direct_exec::exec_resolved_binary(&resolved, true)? {
+                return Ok(Some(code));
+            }
+            // Transient ETXTBSY / ENOENT during concurrent replacement: fall
+            // back to the locked `session::ready()` path.
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
 /// Get the build done that a command needs before it runs what was built:
 /// `cmd` is that command cut down to its build. A recorded build is filled
 /// in without a word. One that has to be made is made here, where it can be

@@ -5338,7 +5338,8 @@ impl Daemon {
                     }
                 }
                 let _reset = Reset(busy);
-                let summary = crate::sweep::sweep_ra_targets(&cache_dir, &active_targets);
+                let (summary, per_target) =
+                    crate::sweep::sweep_ra_targets_with_report(&cache_dir, &active_targets);
                 if let Ok(mut store) = crate::cas::Store::open_at(cache_dir.clone()) {
                     if summary.removed_dirs > 0 || summary.targets_removed > 0 {
                         store.count(
@@ -5347,13 +5348,8 @@ impl Daemon {
                         );
                         store.count("incremental_swept_bytes", summary.reclaimed_bytes);
                     }
-                    let ra_root = crate::sweep::ra_target_root(&cache_dir);
-                    if summary.remaining_dirs > 0 || summary.removed_dirs > 0 {
-                        store.record_target_incremental(
-                            &ra_root,
-                            summary.remaining_dirs,
-                            summary.remaining_bytes,
-                        );
+                    for (target_dir, rem_dirs, rem_bytes) in per_target {
+                        store.record_target_incremental(&target_dir, rem_dirs, rem_bytes);
                     }
                     store.flush();
                 }
