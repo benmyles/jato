@@ -15245,3 +15245,159 @@ fn direct_test_seeds_incremental_state_and_verifies_with_nightly_ich() {
         "nightly rustc rejected CAS seeded incremental state in wt2:\n{log2}"
     );
 }
+
+#[test]
+fn start_from_cached_keeps_fresher_target_build_over_stale_near_across_flag_variants() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("tests/bdd_like.rs"),
+        r#"#[test] fn checks_leaf() { assert_eq!(leaf::value(), "one:none"); }"#,
+    );
+    // 1. Older commit ("v1"): populate older cached whole builds for BOTH plain
+    //    `jato test --test bdd_like --no-run` and `--no-run --message-format=json`.
+    p.run(&["test", "--test", "bdd_like", "--no-run"]);
+    p.run(&[
+        "test",
+        "--test",
+        "bdd_like",
+        "--no-run",
+        "--message-format=json",
+    ]);
+
+    // 2. Newer commit ("v2"): edit library + integration test, start from an empty target.
+    edit_leaf(&p.root, "two");
+    write(
+        p.root.join("tests/bdd_like.rs"),
+        r#"#[test] fn checks_leaf() { assert_eq!(leaf::value(), "two"); }"#,
+    );
+    p.clean();
+
+    // Exact multi-command gate sequence in one target directory:
+    //   a) `jato run -q` (builds leaf + app bin, writes R_server to .jato-builds)
+    //   b) `jato test --test bdd_like --no-run --message-format=json` (builds bdd_like, writes R_json)
+    //   c) `jato run -q` again (hits R_server and pushes it ABOVE R_json in .jato-builds)
+    //   d) `jato test --test bdd_like` (R_plain, with JATO_DIRECT_TEST=0 so session::ready()
+    //      exercises start_from_cached / rest_on directly)
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"two\n");
+    let json_build = p.run(&[
+        "test",
+        "--test",
+        "bdd_like",
+        "--no-run",
+        "--message-format=json",
+    ]);
+    assert!(
+        String::from_utf8_lossy(&json_build.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|v| v["reason"] == "compiler-artifact"
+                && v["target"]["name"] == "bdd_like"
+                && v["executable"].is_string()),
+        "expected compiler-artifact executable in JSON build"
+    );
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"two\n");
+
+    let near_before = p.count("build_near");
+    let doubted_before = p.count("build_doubted");
+    let rechecked_before = p.count("test_build_rechecked");
+    let stored_before = p.count("build_stored");
+    let mut test_out = None;
+    let (hits, misses) = p.during(|| {
+        test_out = Some(success(
+            p.command()
+                .env("JATO_DIRECT_TEST", "0")
+                .args(["test", "--test", "bdd_like"]),
+        ));
+    });
+    let test_stdout = String::from_utf8_lossy(&test_out.unwrap().stdout).into_owned();
+    assert!(
+        test_stdout.contains("1 passed"),
+        "expected passing test output:\n{test_stdout}"
+    );
+    assert_eq!(
+        (hits, misses),
+        (0, 0),
+        "R_plain after R_json (even with R_server pushed on top) must not recompile anything; stats={}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("build_near"),
+        near_before,
+        "must rest on fresher on-disk R_json instead of clobbering with stale R_plain; stats={}",
+        p.stats()
+    );
+    assert_eq!(p.count("build_doubted"), doubted_before, "{}", p.stats());
+    assert_eq!(
+        p.count("test_build_rechecked"),
+        rechecked_before,
+        "R_json dep-* markers must remain trusted (must pick R_json over R_server); stats={}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("build_stored"),
+        stored_before + 1,
+        "R_plain must still record cleanly resting on R_json; stats={}",
+        p.stats()
+    );
+
+    // Cleaning target and re-running R_plain must now get an exact whole-build hit.
+    p.clean();
+    let hit_before = p.count("build_hit");
+    let (hits2, misses2) = p.during(|| {
+        let out = success(
+            p.command()
+                .env("JATO_DIRECT_TEST", "0")
+                .args(["test", "--test", "bdd_like"]),
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    });
+    assert_eq!((hits2, misses2), (0, 0), "{}", p.stats());
+    assert_eq!(p.count("build_hit"), hit_before + 1, "{}", p.stats());
+
+    // 3. Reverse order on a third commit ("v3"): plain `--no-run` first, then
+    //    `--no-run --message-format=json` (which has an older stale R_json in cache).
+    edit_leaf(&p.root, "three");
+    write(
+        p.root.join("tests/bdd_like.rs"),
+        r#"#[test] fn checks_leaf() { assert_eq!(leaf::value(), "three"); }"#,
+    );
+    p.clean();
+    p.run(&["test", "--test", "bdd_like", "--no-run"]);
+    let near_before_rev = p.count("build_near");
+    let doubted_before_rev = p.count("build_doubted");
+    let mut rev_out = None;
+    let (hits3, misses3) = p.during(|| {
+        rev_out = Some(p.run(&[
+            "test",
+            "--test",
+            "bdd_like",
+            "--no-run",
+            "--message-format=json",
+        ]));
+    });
+    assert_eq!(
+        (hits3, misses3),
+        (0, 0),
+        "R_json after fresh on-disk R_plain must not recompile anything; stats={}",
+        p.stats()
+    );
+    assert_eq!(p.count("build_near"), near_before_rev, "{}", p.stats());
+    assert_eq!(
+        p.count("build_doubted"),
+        doubted_before_rev,
+        "{}",
+        p.stats()
+    );
+    assert!(
+        String::from_utf8_lossy(&rev_out.unwrap().stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|v| v["reason"] == "compiler-artifact"
+                && v["target"]["name"] == "bdd_like"
+                && v["executable"].is_string()),
+        "expected compiler-artifact executable in reverse JSON query"
+    );
+}

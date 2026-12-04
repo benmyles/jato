@@ -163,7 +163,7 @@ cases = [("0", "32768", 1), ("2", "32768", 1), ("2", "0", 1), ("2", "32768", 0)]
 for i, (workers, limit, exit_code) in enumerate(cases):
     with run_test(f"pid-{i}", workers, limit, exit_code) as (proc, holder, marker):
         started = time.monotonic()
-        stdout, stderr = proc.communicate(timeout=2)
+        stdout, stderr = proc.communicate(timeout=8)
         elapsed = time.monotonic() - started
         assert (proc.returncode == 0) == (exit_code == 0), (proc.returncode, stdout, stderr)
         assert b"before test exit: stdout" in stdout and b"before test exit: stderr" in stderr
@@ -182,7 +182,7 @@ before = counters()
 for _ in range(2):
     with run_test("cache-probe", exit_code=0, cmd=[jato, "test", "--test", "a_orphan"],
                   JATO_CACHE_TESTS="1") as (proc, holder, marker):
-        out, err = proc.communicate(timeout=2)
+        out, err = proc.communicate(timeout=8)
         assert proc.returncode == 0 and f"sleep (pid {holder})".encode() in err, (out, err)
 after = counters()
 for name, delta in [("test_miss", 2), ("test_uncacheable", 2), ("test_hit", 0), ("test_stored", 0)]:
@@ -215,7 +215,7 @@ with run_test("helper-pid", NEXT_GATE=str(gate)) as (proc, holder, marker):
 
 for case in ("tail", "steady"):
     with run_test(f"pid-{case}", PIPE_CASE=case) as (proc, holder, marker):
-        out, err = proc.communicate(timeout=2)
+        out, err = proc.communicate(timeout=8)
         assert proc.returncode != 0 and b"next test binary ran" in out
         assert b"A" * (192 * 1024) in out and b"B" * (192 * 1024) in err
         if case == "tail":

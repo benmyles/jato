@@ -2544,6 +2544,17 @@ pub fn start_from_cached(
         store.end_read();
         return Some(seeded);
     }
+    // On a populated target directory, never overwrite or invalidate verified
+    // fresh compiled outputs from another command's up-to-date build already
+    // on disk (for example `jato test --no-run --message-format=json` followed
+    // by `jato test`) with an older stale build of this recipe.
+    if (count > 0 || !replanned.is_empty())
+        && let Some(rested) =
+            rest_on_over_stale(job, store, recipe, &manifest, &again, &mut here, begun)
+    {
+        store.end_read();
+        return Some(rested);
+    }
     let candidate = &candidates[at];
     // What the compilers to be run again wrote is left out, and with it
     // any copy Cargo made under another name: for a program, the copy is
@@ -3176,21 +3187,158 @@ pub fn note_build(roots: &Roots, recipe: &Digest, key: &Digest) {
     }
 }
 
-/// A whole build of another command whose files are in this target
-/// directory, and whose every input is as it was. Cargo will use some of
-/// what that build made, the build scripts for one, without making it
-/// again. This build is then recorded as resting on that one: with its
-/// files, and under what it depended on. Where this build is put back,
-/// those files are put back with it, whether or not the other command was
-/// ever run there.
-pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
-    if env::var_os("JATO_NEAR").is_some_and(|v| v == "0") {
+/// Normalized identity of a compiled crate artifact inside `TARGET`, matching
+/// across Cargo metadata-hash changes and across legacy (`<profile>/deps/`)
+/// and modern (`<profile>/build/<pkg>/<hash>/out/`) target layouts while
+/// keeping metadata-only `.rmeta` artifacts distinct from linked `.rlib`s and
+/// executable binaries (and excluding `.d` depfiles and `.dwo` companions).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CompiledOutputKey {
+    prefix: PathBuf,
+    stem: String,
+    ext: &'static str,
+}
+
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn strip_cargo_hash(stem: &str) -> (&str, bool) {
+    if let Some((base, suffix)) = stem.rsplit_once('-')
+        && !base.is_empty()
+        && is_hex16(suffix)
+    {
+        return (base, true);
+    }
+    (stem, false)
+}
+
+fn compiled_output_key(output: &Output) -> Option<CompiledOutputKey> {
+    if output.root != roots::TARGET {
         return None;
     }
-    let begun = Instant::now();
-    for (theirs, key) in builds_here(&job.roots).into_iter().rev().take(4) {
-        if theirs == *recipe {
+    let file_name = output.path.file_name()?.to_str()?;
+    let (raw_stem, ext) = match output.path.extension().and_then(OsStr::to_str) {
+        Some("rlib") => (file_name.strip_suffix(".rlib")?, "rlib"),
+        Some("rmeta") => (file_name.strip_suffix(".rmeta")?, "rmeta"),
+        Some("so") => (file_name.strip_suffix(".so")?, "so"),
+        Some("dylib") => (file_name.strip_suffix(".dylib")?, "dylib"),
+        Some("a") => (file_name.strip_suffix(".a")?, "a"),
+        Some("dll") => (file_name.strip_suffix(".dll")?, "dll"),
+        Some("exe") => (file_name.strip_suffix(".exe")?, "exe"),
+        None => {
+            if (output.mode & 0o111) == 0 {
+                return None;
+            }
+            let (_, hashed) = strip_cargo_hash(file_name);
+            if !hashed {
+                return None;
+            }
+            (file_name, "")
+        }
+        Some(_) => return None,
+    };
+    let (stem, _) = strip_cargo_hash(raw_stem);
+    if stem.is_empty() {
+        return None;
+    }
+    let comps: Vec<&OsStr> = output
+        .path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let len = comps.len();
+    let prefix = if len >= 2 && comps[len - 2] == OsStr::new("deps") {
+        comps[..len - 2].iter().collect()
+    } else if len >= 5
+        && comps[len - 5] == OsStr::new("build")
+        && comps[len - 3].to_str().is_some_and(is_hex16)
+        && comps[len - 2] == OsStr::new("out")
+    {
+        comps[..len - 5].iter().collect()
+    } else if len >= 3 && comps[len - 3] == OsStr::new("build") {
+        let mut p: PathBuf = comps[..len - 2].iter().collect();
+        if let Some(dir) = comps[len - 2].to_str() {
+            let (pkg, _) = strip_cargo_hash(dir);
+            p.push(pkg);
+        } else {
+            p.push(comps[len - 2]);
+        }
+        p
+    } else {
+        output.path.parent().unwrap_or(Path::new("")).to_path_buf()
+    };
+    Some(CompiledOutputKey {
+        prefix,
+        stem: stem.to_owned(),
+        ext,
+    })
+}
+
+/// Number of recent distinct recipes inspected in `.jato-builds` when looking
+/// for an up-to-date build already on disk in this target directory.
+const REST_ON_RECIPES: usize = 8;
+
+/// Check whether this target directory already holds another command's
+/// verified, up-to-date build that covers compiled crates marked stale in
+/// `stale_manifest` (so restoring `stale_manifest` would overwrite Cargo
+/// fingerprints and force recompiling fresh work already on disk).
+///
+/// A compiled part of `stale_manifest` counts as covered only when *every*
+/// compiled artifact of that part (e.g. both `.rmeta` and `.rlib` for a
+/// library, or the executable binary for a bin/test target) is already
+/// verified on disk in the candidate build — so a metadata-only `check` never
+/// preempts a `build_near` restore for `build` / `test`.
+fn rest_on_over_stale(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    stale_manifest: &Manifest,
+    again: &[bool],
+    here: &mut Here<'_>,
+    begun: Instant,
+) -> Option<Start> {
+    let recent = builds_here(&job.roots);
+    if recent.is_empty() {
+        return None;
+    }
+    let part_keys: Vec<Vec<CompiledOutputKey>> = stale_manifest
+        .parts
+        .iter()
+        .map(|part| {
+            part.outputs
+                .iter()
+                .filter_map(|&idx| compiled_output_key(&stale_manifest.outputs[idx as usize]))
+                .collect()
+        })
+        .collect();
+    let has_stale_compiled = part_keys
+        .iter()
+        .zip(again)
+        .any(|(keys, is_again)| *is_again && !keys.is_empty());
+    if !has_stale_compiled {
+        return None;
+    }
+
+    struct Choice {
+        clobbered_stale: usize,
+        covered_total: usize,
+        there: usize,
+        manifest: Manifest,
+        placed: Vec<bool>,
+    }
+
+    let mut best: Option<Choice> = None;
+    let mut seen_recipes: HashSet<Digest> = HashSet::new();
+    for (theirs, key) in recent.into_iter().rev() {
+        if theirs == *recipe || !seen_recipes.insert(theirs) {
             continue;
+        }
+        if seen_recipes.len() > REST_ON_RECIPES {
+            break;
         }
         let Ok(Some(entry)) = store.entry(&key) else {
             continue;
@@ -3203,19 +3351,156 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         if manifest.parts.is_empty() {
             continue;
         }
-        let mut here = Here::new(
-            &job.roots,
-            &job.request.env,
-            &job.path,
-            job.facts.width,
-            job.facts.ansi,
-        );
-        if manifest.holds(&mut here, store).is_err() {
-            if edit_window() == 0
-                && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0")
-                && let Some(start) = continue_in_target(job, store, &theirs, &key, None, true)
+        if job.test_build()
+            && manifest
+                .inputs
+                .iter()
+                .any(|i| i.root == roots::TARGET && cargo_dep_marker(&i.path))
+        {
+            continue;
+        }
+        if manifest.holds(here, store).is_err() {
+            continue;
+        }
+        let placed: Vec<bool> = manifest
+            .outputs
+            .iter()
+            .map(|output| {
+                job.roots
+                    .join(output.root, &output.path)
+                    .is_some_and(|path| store.holds(output, &path, &job.roots))
+            })
+            .collect();
+        let there = placed.iter().filter(|p| **p).count();
+        if there * 2 < placed.len() || (job.test_build() && there != placed.len()) {
+            continue;
+        }
+        let b_keys: HashSet<CompiledOutputKey> = manifest
+            .outputs
+            .iter()
+            .zip(&placed)
+            .filter(|(_, ok)| **ok)
+            .filter_map(|(output, _)| compiled_output_key(output))
+            .collect();
+        let mut clobbered_stale = 0usize;
+        let mut c_needs_from_cache = 0usize;
+        let mut covered_total = 0usize;
+        for (p_idx, keys) in part_keys.iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            if keys.iter().all(|k| b_keys.contains(k)) {
+                covered_total += 1;
+                if again[p_idx] {
+                    clobbered_stale += 1;
+                }
+            } else if !again[p_idx]
+                && stale_manifest
+                    .theirs
+                    .binary_search(&(p_idx as u32))
+                    .is_err()
             {
-                return Some(start);
+                c_needs_from_cache += 1;
+            }
+        }
+        if clobbered_stale == 0 || clobbered_stale * 8 < c_needs_from_cache {
+            continue;
+        }
+        let rank = (clobbered_stale, covered_total, there);
+        if best
+            .as_ref()
+            .is_none_or(|cur| rank > (cur.clobbered_stale, cur.covered_total, cur.there))
+        {
+            best = Some(Choice {
+                clobbered_stale,
+                covered_total,
+                there,
+                manifest,
+                placed,
+            });
+        }
+    }
+    let best = best?;
+    log(
+        job.name(),
+        format_args!(
+            "keeping {} of {} verified files from another command's up-to-date build in this target directory instead of restoring an older build ({} fresh compilations would have been clobbered), looked over in {} ms",
+            best.there,
+            best.placed.len(),
+            best.clobbered_stale,
+            begun.elapsed().as_millis()
+        ),
+    );
+    Some(Start {
+        again: vec![false; best.manifest.parts.len()],
+        owed: vec![false; best.placed.len()],
+        other: true,
+        prune_unused: false,
+        placed: best.placed,
+        manifest: best.manifest,
+        now: HashMap::new(),
+        replanned: Vec::new(),
+        rerun: Vec::new(),
+        in_place: false,
+        cost_ms: 0,
+    })
+}
+
+/// A whole build of another command whose files are in this target
+/// directory, and whose every input is as it was. Cargo will use some of
+/// what that build made, the build scripts for one, without making it
+/// again. This build is then recorded as resting on that one: with its
+/// files, and under what it depended on. Where this build is put back,
+/// those files are put back with it, whether or not the other command was
+/// ever run there.
+pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
+    if env::var_os("JATO_NEAR").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let begun = Instant::now();
+    let recent = builds_here(&job.roots);
+    if recent.is_empty() {
+        return None;
+    }
+    let mut here = Here::new(
+        &job.roots,
+        &job.request.env,
+        &job.path,
+        job.facts.width,
+        job.facts.ansi,
+    );
+    let mut best: Option<(usize, Manifest, Vec<bool>)> = None;
+    let mut edited: Vec<(Digest, Digest)> = Vec::new();
+    let mut seen_recipes: HashSet<Digest> = HashSet::new();
+    for (theirs, key) in recent.into_iter().rev() {
+        if theirs == *recipe || !seen_recipes.insert(theirs) {
+            continue;
+        }
+        if seen_recipes.len() > REST_ON_RECIPES {
+            break;
+        }
+        let Ok(Some(entry)) = store.entry(&key) else {
+            continue;
+        };
+        let stored = store.record(&entry).unwrap_or_default();
+        let manifest = match Manifest::decode_verified(&stored, &theirs, &key) {
+            Ok(manifest) => manifest,
+            Err(_) => continue,
+        };
+        if manifest.parts.is_empty() {
+            continue;
+        }
+        if job.test_build()
+            && manifest
+                .inputs
+                .iter()
+                .any(|i| i.root == roots::TARGET && cargo_dep_marker(&i.path))
+        {
+            continue;
+        }
+        if manifest.holds(&mut here, store).is_err() {
+            if edited.len() < 4 {
+                edited.push((theirs, key));
             }
             continue;
         }
@@ -3233,6 +3518,15 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         if there * 2 < placed.len() || (job.test_build() && there != placed.len()) {
             continue;
         }
+        // Prefer the up-to-date build in this target directory that covers the
+        // most verified files (ties keep the more recent entry), so an
+        // intermediate smaller command such as `jato run -p server` never
+        // hides a complete test build already sitting in the same target.
+        if best.as_ref().is_none_or(|(b_there, _, _)| there > *b_there) {
+            best = Some((there, manifest, placed));
+        }
+    }
+    if let Some((there, manifest, placed)) = best {
         log(
             job.name(),
             format_args!(
@@ -3254,6 +3548,13 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
             in_place: false,
             cost_ms: 0,
         });
+    }
+    if edit_window() == 0 && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0") {
+        for (theirs, key) in edited {
+            if let Some(start) = continue_in_target(job, store, &theirs, &key, None, true) {
+                return Some(start);
+            }
+        }
     }
     None
 }
@@ -7692,5 +7993,69 @@ mod tests {
                 PathBuf::from("/work/ws/target/debug/deps/libbaz.d"),
             ]
         );
+    }
+
+    #[test]
+    fn compiled_output_key_normalizes_layouts_and_separates_check_from_link() {
+        let out = |path: &str, mode: u32| Output {
+            root: roots::TARGET,
+            path: PathBuf::from(path),
+            digest: [0u8; 32],
+            size: 1,
+            mode,
+            encoding: crate::manifest::Encoding::Raw,
+        };
+        let legacy_rlib = compiled_output_key(&out(
+            "debug/deps/libshiftup_db-10d45396aefa053b.rlib",
+            0o644,
+        ))
+        .unwrap();
+        let modern_rlib = compiled_output_key(&out(
+            "debug/build/shiftup-db/9999999999999999/out/libshiftup_db-9999999999999999.rlib",
+            0o644,
+        ))
+        .unwrap();
+        assert_eq!(legacy_rlib, modern_rlib);
+        assert_eq!(legacy_rlib.prefix, PathBuf::from("debug"));
+        assert_eq!(legacy_rlib.stem, "libshiftup_db");
+        assert_eq!(legacy_rlib.ext, "rlib");
+
+        let check_rmeta = compiled_output_key(&out(
+            "debug/deps/libshiftup_db-10d45396aefa053b.rmeta",
+            0o644,
+        ))
+        .unwrap();
+        assert_ne!(legacy_rlib, check_rmeta);
+
+        let test_bin_legacy =
+            compiled_output_key(&out("debug/deps/bdd-06303e061af0d38e", 0o755)).unwrap();
+        let test_bin_modern = compiled_output_key(&out(
+            "debug/build/shiftup-bdd/aaaaaaaaaaaaaaaa/out/bdd-aaaaaaaaaaaaaaaa",
+            0o755,
+        ))
+        .unwrap();
+        assert_eq!(test_bin_legacy, test_bin_modern);
+        assert_eq!(test_bin_legacy.ext, "");
+
+        // Non-artifact files (.d, .dwo, fingerprints, non-executable hashless files) are ignored.
+        assert!(
+            compiled_output_key(&out("debug/deps/libshiftup_db-10d45396aefa053b.d", 0o644))
+                .is_none()
+        );
+        assert!(
+            compiled_output_key(&out(
+                "debug/build/shiftup-db/10d45396aefa053b/out/shiftup_db-10d45396aefa053b.abc.rcgu.dwo",
+                0o644
+            ))
+            .is_none()
+        );
+        assert!(
+            compiled_output_key(&out(
+                "debug/.fingerprint/shiftup-db-10d45396aefa053b/dep-lib-shiftup_db",
+                0o644
+            ))
+            .is_none()
+        );
+        assert!(compiled_output_key(&out("debug/deps/output", 0o755)).is_none());
     }
 }

@@ -162,11 +162,13 @@ const DEFAULT_STRAY_GRACE_SECS: u64 = 600;
 /// edit fall out of the cache first.
 const VARIANTS: usize = 24;
 
-/// Size-aware per-recipe variant cap: keep all 24 variants for compact/medium
-/// crates across many worktrees, while bounding multi-hundred-MiB linked
-/// binaries / giant `.rlib`s so per-lane WIP binaries never evict shared deps.
-fn variants_for_bytes(stored_bytes: u64) -> usize {
-    if stored_bytes >= 1 << 30 {
+/// Size- and capacity-aware per-recipe variant cap: keep all 24 variants for
+/// compact crates and scale large crates up to ~1% of `cache_limit` (clamped
+/// to `[floor, VARIANTS]`), so large shared build-server caches (e.g. 768 GiB)
+/// retain enough branch variants of heavy workspace crates while small caches
+/// keep the conservative `2 / 3 / 6 / 12 / 24` floors.
+fn variants_for_bytes(stored_bytes: u64, cache_limit: u64) -> usize {
+    let floor = if stored_bytes >= 1 << 30 {
         2
     } else if stored_bytes >= 512 << 20 {
         3
@@ -175,8 +177,11 @@ fn variants_for_bytes(stored_bytes: u64) -> usize {
     } else if stored_bytes >= 32 << 20 {
         12
     } else {
-        VARIANTS
-    }
+        return VARIANTS;
+    };
+    let budget = cache_limit / 100;
+    let by_budget = (budget / stored_bytes.max(1)).min(VARIANTS as u64) as usize;
+    by_budget.clamp(floor, VARIANTS)
 }
 
 /// Refresh an entry's LRU timestamp on hit once it is older than 5 minutes so
@@ -1872,7 +1877,7 @@ impl Store {
             &self.tables,
             &dir,
             recipe,
-            variants_for_bytes(entry_stored_bytes),
+            variants_for_bytes(entry_stored_bytes, limit),
         )?;
         let evicted = evict_with_headroom(
             &mut wg.tx,
@@ -3958,7 +3963,7 @@ impl Store {
             &self.tables,
             &dir,
             recipe,
-            variants_for_bytes(entry_stored_bytes),
+            variants_for_bytes(entry_stored_bytes, limit),
         )?;
         let evicted = evict_with_headroom(
             &mut wg.tx,
@@ -5203,10 +5208,20 @@ mod tests {
 
     #[test]
     fn cost_density_eviction_variants_and_concurrent_eviction_not_damaged() {
-        assert_eq!(variants_for_bytes(1 << 20), 24);
-        assert_eq!(variants_for_bytes(32 << 20), 12);
-        assert_eq!(variants_for_bytes(128 << 20), 6);
-        assert_eq!(variants_for_bytes(512 << 20), 3);
+        // Small cache (10 GiB): preserves the conservative per-size floors.
+        let small_cache = 10u64 << 30;
+        assert_eq!(variants_for_bytes(1 << 20, small_cache), 24);
+        assert_eq!(variants_for_bytes(32 << 20, small_cache), 12);
+        assert_eq!(variants_for_bytes(128 << 20, small_cache), 6);
+        assert_eq!(variants_for_bytes(512 << 20, small_cache), 3);
+        assert_eq!(variants_for_bytes(1 << 30, small_cache), 2);
+        // Large shared build-server cache (768 GiB, ~7.68 GiB per-recipe budget):
+        // keeps up to 24 variants of ~250 MiB crates and scales heavier crates cleanly.
+        let large_cache = 768u64 << 30;
+        assert_eq!(variants_for_bytes(250 << 20, large_cache), 24);
+        assert_eq!(variants_for_bytes(550 << 20, large_cache), 14);
+        assert_eq!(variants_for_bytes(1 << 30, large_cache), 7);
+        assert_eq!(variants_for_bytes(2 << 30, large_cache), 3);
 
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();

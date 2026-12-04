@@ -1746,7 +1746,9 @@ mod tests {
             Place::attach(Some(&place), &mut cmd);
             let mut sleeper = cmd.spawn().unwrap();
             drop(place);
-            fs::write(dir.join("child-pid"), sleeper.id().to_string()).unwrap();
+            let tmp_pid = dir.join("child-pid.tmp");
+            fs::write(&tmp_pid, sleeper.id().to_string()).unwrap();
+            fs::rename(&tmp_pid, dir.join("child-pid")).unwrap();
             let _ = sleeper.wait();
             return;
         }

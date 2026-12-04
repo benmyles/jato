@@ -1,5 +1,10 @@
 # Jato checklist
 
+## 0.22.17
+
+- [x] Prevent `start_from_cached()` from clobbering fresher verified builds already on disk in a populated target directory (`compiled_output_key`, `rest_on_over_stale`, and multi-recipe best-coverage selection in `rest_on`, `src/command.rs`, `tests/cargo.rs`) so commands like `jato test ... --no-run --message-format=json` followed by `jato test ...` (even with an intermediate `jato run` pushed on top of `.jato-builds`) reuse the target with 0 recompiles and 0 `test_build_rechecked` while preserving `check -> build` `build_near` reuse.
+- [x] Scale per-recipe variant caps in `variants_for_bytes(stored_bytes, cache_limit)` (`src/cas.rs`) up to ~1% of `cache_limit` (clamped to `[floor, 24]`) so large shared caches retain branch variants of heavy workspace crates without weakening small-cache floors.
+
 ## 0.22.16
 
 - [x] Switch `JATO_LOAD_AWARE` to opt-in (`JATO_LOAD_AWARE=1`, default off) and make `effective_slot_limit()` purely Linux PSI-driven (`cpu + io + 2*mem` above `15%` deadband across `15%..85%` down to floor `(limit / 4).clamp(2, 16)`, never clamping on whole-host `load1`) while keeping live host load & PSI unconditionally visible in `jato stats --json` (`src/jobs.rs`, `src/main.rs`, `README.md`, `skills/jato/SKILL.md`).
