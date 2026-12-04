@@ -16,8 +16,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -80,6 +81,15 @@ impl Remote {
             });
         }
         if let Some(rest) = trimmed.strip_prefix("http://") {
+            if rest.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+                bail!("HTTP cache URL contains whitespace or a control character");
+            }
+            if token
+                .as_deref()
+                .is_some_and(|t| t.bytes().any(|b| b.is_ascii_control()))
+            {
+                bail!("HTTP cache token contains a control character");
+            }
             let (authority, prefix) = match rest.find('/') {
                 Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_owned()),
                 None => (rest, String::new()),
@@ -172,6 +182,7 @@ impl Remote {
         &self,
         digest: &Digest,
         dest: &Path,
+        expected_size: u64,
         keep_packed: bool,
     ) -> Result<Option<(u64, u64, bool)>> {
         let hex = hex_of(digest);
@@ -179,64 +190,52 @@ impl Remote {
         let Some(mut reader) = self.open_stream(&rel)? else {
             return Ok(None);
         };
-        if keep_packed {
-            // Write compressed bytes to `dest` while streaming a zstd decoder
-            // over the bytes in parallel to verify the uncompressed BLAKE3 digest!
-            let mut out = File::create(dest)?;
-            let mut compressed_buf = Vec::new();
-            let mut stored_bytes = 0u64;
-            let mut chunk = [0u8; 64 << 10];
-            loop {
-                let n = reader.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&chunk[..n])?;
-                compressed_buf.extend_from_slice(&chunk[..n]);
-                stored_bytes += n as u64;
-            }
-            out.flush()?;
-            drop(out);
-            let mut dec = zstd::stream::read::Decoder::new(&compressed_buf[..])?;
-            let mut hasher = blake3::Hasher::new();
-            let mut size = 0u64;
-            loop {
-                let n = dec.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&chunk[..n]);
-                size += n as u64;
-            }
-            if hasher.finalize().as_bytes() != digest {
-                let _ = fs::remove_file(dest);
-                bail!("remote object {hex} failed BLAKE3 verification");
-            }
-            Ok(Some((size, stored_bytes, true)))
+        let mut dest_file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(dest)?;
+        // Raw objects verify as they are written. For packed objects, spool
+        // to the staging file and verify from it using constant memory.
+        let packed_size = if keep_packed {
+            let max = expected_size
+                .saturating_add(expected_size / 128)
+                .saturating_add(1 << 20);
+            let stored = io::copy(
+                &mut reader.by_ref().take(max.saturating_add(1)),
+                &mut dest_file,
+            )?;
+            anyhow::ensure!(stored <= max, "compressed remote object exceeds size bound");
+            dest_file.rewind()?;
+            Some(stored)
         } else {
-            // Stream-decompress directly to `dest` while hashing with BLAKE3.
-            let mut dec = zstd::stream::read::Decoder::new(reader)?;
-            let mut out = File::create(dest)?;
-            let mut hasher = blake3::Hasher::new();
-            let mut size = 0u64;
-            let mut buf = [0u8; 64 << 10];
-            loop {
-                let n = dec.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buf[..n])?;
-                hasher.update(&buf[..n]);
-                size += n as u64;
+            None
+        };
+        let source: Box<dyn Read> = match packed_size {
+            Some(_) => Box::new(dest_file.try_clone()?),
+            None => reader,
+        };
+        let mut decoder = zstd::stream::read::Decoder::new(source)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut chunk = [0u8; 64 << 10];
+        let mut size = 0u64;
+        loop {
+            let n = decoder.read(&mut chunk)?;
+            if n == 0 {
+                break;
             }
-            out.flush()?;
-            drop(out);
-            if hasher.finalize().as_bytes() != digest {
-                let _ = fs::remove_file(dest);
-                bail!("remote object {hex} failed BLAKE3 verification");
+            size = size.checked_add(n as u64).context("object size overflow")?;
+            anyhow::ensure!(size <= expected_size, "remote object exceeds recorded size");
+            hasher.update(&chunk[..n]);
+            if !keep_packed {
+                dest_file.write_all(&chunk[..n])?;
             }
-            Ok(Some((size, size, false)))
         }
+        anyhow::ensure!(
+            size == expected_size && hasher.finalize().as_bytes() == digest,
+            "remote object {hex} failed size or BLAKE3 verification"
+        );
+        Ok(Some((size, packed_size.unwrap_or(size), keep_packed)))
     }
 
     /// Push an entry and its missing objects to the remote cache.
@@ -303,22 +302,17 @@ impl Remote {
             return Ok(());
         }
         let packed_path = crate::cas::object_path(local_dir, digest, true);
-        if packed_path.is_file() {
-            let data = fs::read(&packed_path)?;
-            return self.put_bytes(&rel, &data);
-        }
-        let raw_path = crate::cas::object_path(local_dir, digest, false);
-        if !raw_path.is_file() {
-            bail!("local object {hex} missing before remote push");
-        }
-        let mut src = File::open(&raw_path)?;
-        let mut compressed = Vec::new();
-        {
-            let mut enc = zstd::stream::write::Encoder::new(&mut compressed, 3)?;
-            io::copy(&mut src, &mut enc)?;
-            enc.finish()?;
-        }
-        self.put_bytes(&rel, &compressed)
+        let mut compressed = if packed_path.is_file() {
+            File::open(packed_path)?
+        } else {
+            let mut src = File::open(crate::cas::object_path(local_dir, digest, false))?;
+            let mut staged = tempfile::tempfile_in(local_dir)?;
+            zstd::stream::copy_encode(&mut src, &mut staged, 3)?;
+            staged.rewind()?;
+            staged
+        };
+        let size = compressed.metadata()?.len();
+        self.put_stream(&rel, &mut compressed, size)
     }
 
     fn record_recipe_key(&self, recipe: &Digest, key: &Digest) -> Result<()> {
@@ -338,13 +332,14 @@ impl Remote {
                     .write(true)
                     .open(&lock_path)?;
                 lock_file.lock()?;
-                let existing = fs::read_to_string(&target).unwrap_or_default();
+                let existing = String::from_utf8_lossy(
+                    &self
+                        .get_bytes(&rel, MAX_HTTP_RECIPE_BYTES)?
+                        .unwrap_or_default(),
+                )
+                .into_owned();
                 let updated = merge_recipe_lines(&key_hex, &existing);
-                let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
-                fs::write(&tmp, updated)?;
-                if fs::rename(&tmp, &target).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
+                self.put_bytes(&rel, updated.as_bytes())?;
                 drop(lock_file);
                 Ok(())
             }
@@ -372,20 +367,13 @@ impl Remote {
     }
 
     fn get_bytes(&self, rel: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
-        match &self.backend {
-            Backend::File(root) => match fs::read(root.join(rel)) {
-                Ok(b) if b.len() <= max_bytes => Ok(Some(b)),
-                Ok(_) => bail!("remote file {rel} exceeds size limit"),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            },
-            Backend::Http {
-                host,
-                port,
-                prefix,
-                token,
-            } => http_get(host, *port, prefix, rel, token.as_deref(), max_bytes),
-        }
+        let Some(reader) = self.open_stream(rel)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        reader.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= max_bytes, "remote data exceeds size limit");
+        Ok(Some(bytes))
     }
 
     fn open_stream(&self, rel: &str) -> Result<Option<Box<dyn Read>>> {
@@ -404,26 +392,25 @@ impl Remote {
         }
     }
 
-    fn put_bytes(&self, rel: &str, data: &[u8]) -> Result<()> {
+    fn put_bytes(&self, rel: &str, mut data: &[u8]) -> Result<()> {
+        let len = data.len() as u64;
+        self.put_stream(rel, &mut data, len)
+    }
+
+    fn put_stream(&self, rel: &str, reader: &mut dyn Read, len: u64) -> Result<()> {
         match &self.backend {
             Backend::File(root) => {
                 let target = root.join(rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let tmp = target.with_extension(format!(
-                    "tmp.{}.{:x}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .subsec_nanos()
-                ));
-                fs::write(&tmp, data)?;
-                if let Err(e) = fs::rename(&tmp, &target) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e.into());
-                }
+                let parent = target.parent().context("missing remote directory")?;
+                fs::create_dir_all(parent)?;
+                let mut tmp = tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o666))
+                    .tempfile_in(parent)?;
+                anyhow::ensure!(
+                    io::copy(reader, &mut tmp)? == len,
+                    "remote source changed size"
+                );
+                tmp.persist(&target)?;
                 Ok(())
             }
             Backend::Http {
@@ -431,7 +418,7 @@ impl Remote {
                 port,
                 prefix,
                 token,
-            } => http_put(host, *port, prefix, rel, token.as_deref(), data),
+            } => http_put(host, *port, prefix, rel, token.as_deref(), reader, len),
         }
     }
 }
@@ -559,9 +546,21 @@ struct HttpHead {
     chunked: bool,
 }
 
+fn http_line(reader: &mut impl BufRead, line: &mut String) -> io::Result<usize> {
+    const MAX: u64 = 16 << 10;
+    let n = reader.take(MAX + 1).read_line(line)?;
+    if n as u64 > MAX || (n != 0 && !line.ends_with('\n')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid HTTP line",
+        ));
+    }
+    Ok(n)
+}
+
 fn read_http_head(reader: &mut BufReader<TcpStream>) -> Result<HttpHead> {
     let mut status_line = String::new();
-    let n = reader.read_line(&mut status_line)?;
+    let n = http_line(reader, &mut status_line)?;
     if n == 0 {
         bail!("empty HTTP response");
     }
@@ -575,7 +574,7 @@ fn read_http_head(reader: &mut BufReader<TcpStream>) -> Result<HttpHead> {
     let mut header_count = 0;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        let n = http_line(reader, &mut line)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -635,19 +634,23 @@ fn http_put(
     prefix: &str,
     rel: &str,
     token: Option<&str>,
-    body: &[u8],
+    body: &mut dyn Read,
+    len: u64,
 ) -> Result<()> {
     let mut stream = connect_http(host, port)?;
     let path = request_path(prefix, rel);
     let mut req = format!(
         "PUT {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n",
         host_header(host, port),
-        body.len()
+        len
     );
     write_auth(&mut req, token);
     req.push_str("\r\n");
     stream.write_all(req.as_bytes())?;
-    stream.write_all(body)?;
+    anyhow::ensure!(
+        io::copy(body, &mut stream)? == len,
+        "remote source changed size"
+    );
     stream.flush()?;
     let mut reader = BufReader::new(stream);
     let head = read_http_head(&mut reader)?;
@@ -666,12 +669,12 @@ struct ChunkedReader<R> {
 
 impl<R: BufRead> Read for ChunkedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.done {
+        if self.done || buf.is_empty() {
             return Ok(0);
         }
         while self.remaining == 0 {
             let mut line = String::new();
-            let n = self.inner.read_line(&mut line)?;
+            let n = http_line(&mut self.inner, &mut line)?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -699,6 +702,12 @@ impl<R: BufRead> Read for ChunkedReader<R> {
         if self.remaining == 0 {
             let mut crlf = [0u8; 2];
             self.inner.read_exact(&mut crlf)?;
+            if crlf != *b"\r\n" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid chunk delimiter",
+                ));
+            }
         }
         Ok(n)
     }
@@ -741,28 +750,6 @@ fn http_get_stream(
     }
 }
 
-fn http_get(
-    host: &str,
-    port: u16,
-    prefix: &str,
-    rel: &str,
-    token: Option<&str>,
-    max_bytes: usize,
-) -> Result<Option<Vec<u8>>> {
-    let Some(mut stream) = http_get_stream(host, port, prefix, rel, token)? else {
-        return Ok(None);
-    };
-    let mut out = Vec::new();
-    stream
-        .by_ref()
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut out)?;
-    if out.len() > max_bytes {
-        bail!("HTTP response for {rel} exceeds {max_bytes} bytes");
-    }
-    Ok(Some(out))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,6 +782,44 @@ mod tests {
 
         assert!(Remote::parse("ftp://example.com").is_err());
         assert!(Remote::parse("file://relative/path").is_err());
+    }
+
+    #[test]
+    fn file_remote_verifies_object_size_in_both_storage_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = Remote::parse(tmp.path().to_str().unwrap()).unwrap();
+        let bytes = b"compiled object";
+        let digest = *blake3::hash(bytes).as_bytes();
+        let hex = hex_of(&digest);
+        let rel = format!("v1/objects/{}/{hex}.zst", &hex[..2]);
+        let compressed = zstd::encode_all(bytes.as_slice(), 1).unwrap();
+        remote.put_bytes(&rel, &compressed).unwrap();
+        for packed in [false, true] {
+            let dest = tmp.path().join("staging");
+            let length = bytes.len() as u64;
+            assert!(
+                remote
+                    .fetch_object_to(&digest, &dest, length - 1, packed)
+                    .is_err()
+            );
+            fs::remove_file(&dest).unwrap();
+            let (size, stored, mode) = remote
+                .fetch_object_to(&digest, &dest, length, packed)
+                .unwrap()
+                .unwrap();
+            assert_eq!((size, mode), (length, packed));
+            assert_eq!(stored, fs::metadata(&dest).unwrap().len());
+            let actual = fs::read(&dest).unwrap();
+            assert_eq!(
+                if packed {
+                    zstd::decode_all(&actual[..]).unwrap()
+                } else {
+                    actual
+                },
+                bytes
+            );
+            fs::remove_file(dest).unwrap();
+        }
     }
 
     #[test]

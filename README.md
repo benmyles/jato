@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.24
+
+Earlier versions could reuse an executable that omitted files added to a directory enumerated by a procedural macro or build script. A direct compiler plan could also reuse an environment value after the file its build script read changed. Version 0.22.24 records new whole builds, build scripts and direct compiler plans. It retains eligible single-compiler results. Keep the existing Jato cache.
+
+For a target that may already contain an affected binary, build once with 0.22.24 in an empty target directory. To repair a known affected package in place, run `jato cargo clean -p PACKAGE` in that target and repeat the original build or test. Cargo can consider old artifacts fresh after an executable upgrade. Recheck affected test results before relying on them.
+
 ## Why Jato?
 
 - **Whole-build and near-build restores.** Jato caches entire Cargo commands as well as individual compiler runs. In a fresh git worktree or after `cargo clean`, it restores the whole target directly (zero-copy reflinks on Btrfs/XFS, or single-pass SIMD BLAKE3 decompression on ext4). If sources, manifests, or build-script inputs changed slightly, Jato starts from the nearest recorded build and compiles only the affected crates.

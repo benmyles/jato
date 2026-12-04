@@ -1,5 +1,12 @@
 # Jato checklist
 
+## 0.22.24
+
+- [x] Preserve directory listings when a build combines Cargo's probes, compiler and script observations, and retained inputs from another build.
+- [x] Verify the observed inputs of the build script supplying compiler directives before using a direct test or diagnostics plan.
+- [x] Bound remote-cache framing and transfer memory and authenticate supervisor peers at both ends.
+- [ ] Measure the cost of validating observed build-script guards on a full workspace after its first 0.22.24 gate.
+
 ## 0.22.23
 
 - [x] Rewrite replayed Cargo `Executable <label> (<path>)` stderr lines on whole-build restores (`replayed_for`, `rewrite_executable_line`, `resolve_replayed_target_rel`, `format_target_rel` in `src/session.rs`, component-suffix `test_label` matching in `src/direct_exec.rs`, trailing-slash normalization in `locate()`) so restored builds across different `CARGO_TARGET_DIR` and `cwd` layouts report the active target directory (relative to `cwd` if inside `cwd`, else absolute, preserving ANSI styling and working on existing cached whole builds with zero cache invalidation), verified with unit and real-Cargo tests covering both stderr `Executable` and `--message-format=json`.

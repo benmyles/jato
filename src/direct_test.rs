@@ -41,10 +41,11 @@
 use crate::cas::Store;
 use crate::command::{Job, Scope, log};
 use crate::diag::{
-    artifact_crate_name, capture_unit_inc_mark, digest_file_fast, discover_local_repo_crates,
-    extract_target_rel_from_search_arg, finalize_staged_inc_session, is_clippy_program,
-    newest_completed_session, now_secs, parse_build_script_output, parse_depfile_sources,
-    profile_dir_of, program_stamp, resolve_program_path, resolve_target_dir, write_atomic_bytes,
+    GuardCheck, GuardFile, artifact_crate_name, capture_unit_inc_mark, digest_file_fast,
+    discover_local_repo_crates, extract_target_rel_from_search_arg, finalize_staged_inc_session,
+    is_clippy_program, newest_completed_session, now_secs, observed_plan_guards,
+    parse_build_script_output, parse_depfile_sources, profile_dir_of, program_stamp,
+    resolve_program_path, resolve_target_dir, write_atomic_bytes,
 };
 use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
 use crate::facts::{Facts, ParallelLinker};
@@ -68,9 +69,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-const BUILD_PLAN_VERSION: u32 = 2;
+const BUILD_PLAN_VERSION: u32 = 3;
 const BINDING_VERSION: u32 = 1;
-const UNIT_CACHE_VERSION: u32 = 2;
+const UNIT_CACHE_VERSION: u32 = 3;
 const BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
 const BINDING_MAGIC: &[u8; 4] = b"JTB1";
 
@@ -88,7 +89,6 @@ const OVERLAY_MAX_DIRS: usize = 32;
 const SHARED_MAX_ENTRIES: usize = 256;
 const SHARED_MAX_BYTES: u64 = 8 << 30;
 const INC_COPY_CAP_BYTES: u64 = 64 << 20;
-const MAX_RERUN_DIR_FILES: usize = 256;
 
 // ---- persisted schemas -----------------------------------------------------
 
@@ -107,12 +107,6 @@ struct TargetDep {
     rlib_digest: Option<Digest>,
     size: u64,
     mode: u32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct GuardFile {
-    rel_path: PathBuf,
-    digest: Option<Digest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -162,7 +156,6 @@ struct BuildPlan {
     #[serde(default)]
     external_guards: Vec<GuardFile>,
     #[serde(default)]
-    has_untracked_build_script: bool,
     watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     captured_target_dir: PathBuf,
     #[serde(default)]
@@ -206,6 +199,7 @@ impl BuildPlan {
     fn repo_variant_hash(&self) -> [u8; 4] {
         let mut h = blake3::Hasher::new_derive_key("jato build_plan variant v1");
         for g in &self.guard_files {
+            h.update(&[g.check as u8]);
             h.update(g.rel_path.as_os_str().as_bytes());
             if let Some(d) = g.digest {
                 h.update(&[1]);
@@ -469,30 +463,6 @@ fn extract_dynamic_linker_paths(args: &[OsString], cwd: &Path) -> Vec<PathBuf> {
     out.sort();
     out.dedup();
     out
-}
-
-fn collect_dir_files_bounded(dir: &Path, limit: usize, out: &mut Vec<PathBuf>) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    let mut sorted: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    sorted.sort();
-    for path in sorted {
-        if out.len() >= limit {
-            return false;
-        }
-        let Ok(ft) = fs::symlink_metadata(&path).map(|m| m.file_type()) else {
-            return false;
-        };
-        if ft.is_dir() {
-            if !collect_dir_files_bounded(&path, limit, out) {
-                return false;
-            }
-        } else if ft.is_file() {
-            out.push(path);
-        }
-    }
-    true
 }
 
 // ---- recording BuildPlan from observed linked unit compilation -------------
@@ -885,6 +855,15 @@ fn record_from_unit_inner(
             let (r, rel) = job.roots.split(p);
             if r == roots::TARGET {
                 out_dir_rel = Some(rel.to_path_buf());
+            } else if watched_env_keys.contains(kb)
+                || package_manifest
+                    .parent()
+                    .is_some_and(|dir| canon_work.join(dir).join("build.rs").is_file())
+            {
+                // A shell may itself be running under Cargo and pass along an
+                // unrelated OUT_DIR. Only Cargo's own script output belongs
+                // to this plan; leave actual external outputs to Cargo.
+                return;
             }
         }
         let keep = kb == b"PATH"
@@ -1027,10 +1006,6 @@ fn record_from_unit_inner(
         .as_deref()
         .map(|out_rel| parse_build_script_output(&canon_target, out_rel))
         .unwrap_or_default();
-    let has_out_dir_deps = out_dir_rel
-        .as_deref()
-        .is_some_and(|out_rel| target_deps_map.keys().any(|p| p.starts_with(out_rel)));
-
     let mut guard_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for rel in [
         "Cargo.toml",
@@ -1044,74 +1019,41 @@ fn record_from_unit_inner(
     }
     guard_paths.insert(package_manifest.clone());
 
-    let mut has_untracked_build_script = false;
     if let Some(pkg_dir) = package_manifest.parent() {
         let build_rs = if pkg_dir.as_os_str().is_empty() {
             PathBuf::from("build.rs")
         } else {
             pkg_dir.join("build.rs")
         };
-        let build_rs_exists = canon_work.join(&build_rs).is_file();
         guard_paths.insert(build_rs);
-        if build_rs_exists && (bs_meta.emits_cfg_or_flags || has_out_dir_deps) {
-            if bs_meta.rerun_if_changed.is_empty() {
-                has_untracked_build_script = true;
-            } else {
-                let pkg_abs = canon_work.join(pkg_dir);
-                for raw_watch in &bs_meta.rerun_if_changed {
-                    let abs = if raw_watch.is_absolute() {
-                        raw_watch.clone()
-                    } else {
-                        pkg_abs.join(raw_watch)
-                    };
-                    let canon = fs::canonicalize(&abs).unwrap_or(abs);
-                    if let Ok(rel) = canon.strip_prefix(&canon_work)
-                        && !rel
-                            .components()
-                            .any(|c| c.as_os_str() == OsStr::new(".git"))
-                    {
-                        if canon.is_file() {
-                            guard_paths.insert(rel.to_path_buf());
-                        } else if canon.is_dir() {
-                            let mut sub_files = Vec::new();
-                            if collect_dir_files_bounded(
-                                &canon,
-                                MAX_RERUN_DIR_FILES,
-                                &mut sub_files,
-                            ) {
-                                for f in sub_files {
-                                    if let Ok(frel) = f.strip_prefix(&canon_work) {
-                                        guard_paths.insert(frel.to_path_buf());
-                                    }
-                                }
-                            } else {
-                                has_untracked_build_script = true;
-                            }
-                        } else {
-                            // Non-existent file watched via rerun-if-changed: guard its absence!
-                            guard_paths.insert(rel.to_path_buf());
-                        }
-                    } else {
-                        has_untracked_build_script = true;
-                    }
-                }
-            }
-        }
     }
-
     let mut guard_files = Vec::with_capacity(guard_paths.len());
     for rel in guard_paths {
         let digest = digest_file_fast(&canon_work.join(&rel), stamps);
         guard_files.push(GuardFile {
+            check: GuardCheck::Contents,
             rel_path: rel,
             digest,
         });
     }
 
+    let out = out_dir_rel.as_ref().map(|rel| canon_target.join(rel));
+    let Some(script_env) = observed_plan_guards(
+        &mut guard_files,
+        &canon_work,
+        out.as_deref(),
+        &bs_meta,
+        manifest,
+        store,
+    ) else {
+        return;
+    };
+
     let external_guards: Vec<GuardFile> =
         extract_dynamic_linker_paths(&job.request.args, &job.request.cwd)
             .into_iter()
             .map(|abs| GuardFile {
+                check: GuardCheck::Contents,
                 digest: digest_file_fast(&abs, stamps),
                 rel_path: abs,
             })
@@ -1141,6 +1083,7 @@ fn record_from_unit_inner(
         .iter()
         .filter(|(k, _)| !is_cargo_managed_env(k))
         .cloned()
+        .chain(script_env)
         .collect();
 
     let captured_inc_mark = capture_unit_inc_mark(job, report, &crate_name);
@@ -1189,7 +1132,6 @@ fn record_from_unit_inner(
         target_deps: target_deps_map.into_values().collect(),
         guard_files,
         external_guards,
-        has_untracked_build_script,
         watched_env,
         captured_target_dir: canon_target.clone(),
         state_recipe: job
@@ -1854,32 +1796,10 @@ pub fn record_binding_from_observed(
 
 // ---- guard validation & loading --------------------------------------------
 
-fn plan_watched_env_valid(plan: &BuildPlan, effective_target: &Path) -> bool {
-    let mut bs_env: Option<HashSet<Vec<u8>>> = None;
-    for (k, expected) in &plan.watched_env {
-        let cur = env::var_os(OsStr::from_bytes(k)).map(|v| v.as_bytes().to_vec());
-        if &cur != expected {
-            if cur.is_none()
-                && expected.is_some()
-                && let Some(ref out_rel) = plan.out_dir_rel
-            {
-                let keys = bs_env.get_or_insert_with(|| {
-                    parse_build_script_output(effective_target, out_rel).rustc_env_keys
-                });
-                if keys.contains(k) {
-                    continue;
-                }
-            }
-            return false;
-        }
-    }
-    true
-}
-
 fn plan_guards_valid(
     plan: &BuildPlan,
     workspace_root: &Path,
-    effective_target: &Path,
+    _effective_target: &Path,
     stamps: &crate::stamps::StampCache,
     relocated: bool,
 ) -> bool {
@@ -1887,9 +1807,12 @@ fn plan_guards_valid(
         return false;
     }
     for guard in &plan.guard_files {
-        let cur = digest_file_fast(&workspace_root.join(&guard.rel_path), stamps);
+        let Ok(cur) = guard.current(&workspace_root.join(&guard.rel_path), stamps) else {
+            return false;
+        };
         if cur != guard.digest {
             if relocated
+                && guard.check == GuardCheck::Contents
                 && guard.rel_path == Path::new("Cargo.lock")
                 && guard.digest.is_some()
                 && cur.is_none()
@@ -1904,7 +1827,7 @@ fn plan_guards_valid(
             return false;
         }
     }
-    plan_watched_env_valid(plan, effective_target)
+    crate::diag::watched_env_valid(&plan.watched_env)
 }
 
 fn plan_sources_changed_cached(
@@ -2934,6 +2857,7 @@ fn build_unit_fingerprint(
     }
 
     for g in &plan.guard_files {
+        h.update(&[g.check as u8]);
         feed(&mut h, g.rel_path.as_os_str().as_bytes());
         match g.digest {
             Some(d) => {
@@ -3681,14 +3605,6 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         let sources_dirty =
             plan_sources_changed_cached(p, &workspace_root, &stamps, &mut live_src_cache);
         if sources_dirty {
-            if p.has_untracked_build_script {
-                fallback_log(
-                    &mut store,
-                    "dt_fb_build_script",
-                    "edited package has untracked build.rs",
-                );
-                return Ok(None);
-            }
             dirty.insert(idx);
             continue;
         }
@@ -4995,7 +4911,6 @@ mod tests {
             target_deps: Vec::new(),
             guard_files: Vec::new(),
             external_guards: Vec::new(),
-            has_untracked_build_script: false,
             watched_env: Vec::new(),
             captured_target_dir: PathBuf::from("/tmp/target"),
             state_recipe: None,

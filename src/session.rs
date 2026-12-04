@@ -53,6 +53,9 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
     let Ok(mut stream) = address(session).and_then(|addr| UnixStream::connect_addr(&addr)) else {
         return Ok(None);
     };
+    if !wire::same_user(&stream) {
+        return Ok(None);
+    }
     let mut w = Writer(vec![REQ_COMPILER]);
     w.number(std::process::id().into());
     w.0.push(tool.into());
@@ -553,6 +556,9 @@ impl Server {
                 return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
             }
         };
+        let script_roots =
+            crate::scripts_cache::script_roots(&req, self.roots.path(crate::roots::TARGET));
+        crate::scripts_cache::forget_plan_inputs(&req, &script_roots, &store);
         let Ok(meta) = std::fs::metadata(&req.binary) else {
             self.return_store(store);
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
@@ -561,8 +567,6 @@ impl Server {
             self.return_store(store);
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         };
-        let script_roots =
-            crate::scripts_cache::script_roots(&req, self.roots.path(crate::roots::TARGET));
         let recipe = crate::scripts_cache::script_recipe(&req, &script_roots, &binary_digest);
         let under = match &self.mode {
             Mode::Watched { scopes, .. } => scopes.under_program(pid),
@@ -1580,9 +1584,15 @@ struct Prepared {
 }
 
 fn prepare(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
+    if std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0") {
+        return Ok(None);
+    }
+    prepare_session(cmd, name)
+}
+
+fn prepare_session(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
     command::started();
     if std::env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
-        || std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0")
         || std::env::var_os("JATO_SESSION").is_some()
         || !observe::available()
     {
@@ -1674,6 +1684,19 @@ fn lock_target(store: &mut Store, job: &Job, name: &str) -> Option<crate::ofd_lo
 
 /// Run a Cargo command that only builds, or fill in what it would build.
 pub fn build(cmd: Command, name: &str) -> Result<i32> {
+    // Collect script and nested compiler observations for diagnostic plans
+    // even when whole-build reuse is disabled.
+    if std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0")
+        && crate::subcommand(&cmd.get_args().map(OsStr::to_owned).collect::<Vec<_>>())
+            .is_some_and(|(_, sub)| matches!(sub, "check" | "c" | "clippy"))
+        && let Some(prepared) = prepare_session(&cmd, name)?
+    {
+        return match supervise(cmd, prepared, name, Instant::now(), true, None, None)? {
+            Supervised::Ran(code, _) => Ok(code),
+            Supervised::Unwatched(cmd) => command::passthrough(cmd),
+            Supervised::Doubted => bail!("unexpected verification retry for compiler-only check"),
+        };
+    }
     let begun = Instant::now();
     let Some(Prepared {
         job,
@@ -2167,7 +2190,10 @@ fn supervise(
         recipe,
     } = prepared;
     let terminal_out = io::stderr().is_terminal();
-    store.count(job.counter("miss"), 1);
+    let record_build = !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
+    if record_build {
+        store.count(job.counter("miss"), 1);
+    }
 
     // No other process can use this name, and it needs no cleaning up.
     let socket = format!(
@@ -2459,8 +2485,9 @@ fn supervise(
         let reason = "another Cargo acquired the target before this build could be recorded";
         store.note_unrecorded(Some(reason));
         log(name, reason);
-    } else if let Ok(manifest) =
-        command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts))
+    } else if record_build
+        && let Ok(manifest) =
+            command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts))
         && let Some(ref exec) = ready_exec
     {
         crate::direct_exec::save(&store, &manifest, exec);

@@ -26,6 +26,10 @@ A normal `jato test -p PACKAGE` runs the package’s doctests within rustdoc’s
 
 For a tool that starts Cargo itself, prefix its command with `RUSTC_WRAPPER="$(command -v jato)"`. Single compilations are then reused, which is slower for a large restored build than `jato build` but needs no other change. If the task calls for persistent project integration, merge `rustc-wrapper = "jato"` into `[build]` in `.cargo/config.toml`. Check the role of any existing wrapper before replacing it. Every developer and CI runner using that config needs `jato` on `PATH`.
 
+## Upgrading from 0.22.23 or earlier
+
+0.22.24 fixes stale results after a directory listing or a build script's inputs change. Keep the cache. For a target that may already hold a stale executable, use an empty target once or run `jato cargo clean -p PACKAGE` for each affected input-owning package in the existing target before repeating the original command.
+
 ## What to expect
 
 - Jato 0.20.11 can restore the C libraries that parallel build scripts make in another checkout. Run your usual build. On upgrade from 0.20.10, Jato records whole builds and build scripts again. Ordinary compiler results and eligible passing tests can carry over. Keep your existing target and cache.

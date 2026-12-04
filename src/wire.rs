@@ -51,6 +51,7 @@ impl<'a> Reader<'a> {
         let mut value = 0u64;
         for shift in (0..64).step_by(7) {
             let byte = self.byte()?;
+            ensure!(shift != 63 || byte <= 1, "number exceeds u64");
             value |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
                 return Ok(value);
@@ -59,13 +60,13 @@ impl<'a> Reader<'a> {
         bail!("malformed number")
     }
     pub fn count(&mut self) -> Result<usize> {
-        let n = self.number()? as usize;
+        let n = usize::try_from(self.number()?)?;
         // Every item takes at least a byte.
         ensure!(n <= self.0.len(), "malformed count");
         Ok(n)
     }
     pub fn bytes(&mut self) -> Result<&'a [u8]> {
-        let len = self.number()? as usize;
+        let len = usize::try_from(self.number()?)?;
         ensure!(len <= self.0.len(), "truncated record");
         let (bytes, rest) = self.0.split_at(len);
         self.0 = rest;
@@ -79,7 +80,8 @@ impl<'a> Reader<'a> {
     pub fn optional(&mut self) -> Result<Option<&'a [u8]>> {
         Ok(match self.byte()? {
             0 => None,
-            _ => Some(self.bytes()?),
+            1 => Some(self.bytes()?),
+            _ => bail!("malformed optional field"),
         })
     }
     pub fn digest(&mut self) -> Result<Digest> {
@@ -147,6 +149,15 @@ pub fn same_user_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn number_accepts_the_full_u64_range_and_rejects_overflow() {
+        let mut bytes = Writer(Vec::new());
+        bytes.number(u64::MAX);
+        assert_eq!(Reader(&bytes.0).number().unwrap(), u64::MAX);
+        *bytes.0.last_mut().unwrap() = 2;
+        assert!(Reader(&bytes.0).number().is_err());
+    }
 
     #[test]
     fn socketpair_peer_is_same_user() {

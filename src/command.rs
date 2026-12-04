@@ -28,9 +28,9 @@ use std::time::Instant;
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
 const EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole build v17 arm64 open flags"
+    "jato whole build v18 arm64 open flags"
 } else {
-    "jato whole build v17"
+    "jato whole build v18"
 };
 /// Single compiler results already record their own observed inputs.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
@@ -2105,21 +2105,11 @@ impl Parts {
             let value = (link, input.state.clone());
             match self.inputs.get_mut(&at) {
                 None => drop(self.inputs.insert(at, value)),
-                Some(earlier) if *earlier == value => (),
-                // One command only looked at the directory and another
-                // listed it. The listing says more.
-                Some(earlier)
-                    if earlier.0 == value.0
-                        && matches!(
-                            (&earlier.1, &value.1),
-                            (State::Dir(None), State::Dir(_)) | (State::Dir(_), State::Dir(None))
-                        ) =>
-                {
-                    if earlier.1 == State::Dir(None) {
-                        *earlier = value;
+                Some(earlier) => {
+                    if earlier.0 != value.0 || !earlier.1.merge(&value.1) {
+                        self.differing.insert(at);
                     }
                 }
-                Some(_) => drop(self.differing.insert(at)),
             }
         }
         for (name, value) in &manifest.env {
@@ -3266,9 +3256,9 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
 const BUILDS: &str = if cfg!(target_arch = "aarch64") {
-    ".jato-builds-v16-arm64"
+    ".jato-builds-v18-arm64"
 } else {
-    ".jato-builds-v16"
+    ".jato-builds-v18"
 };
 
 /// The builds noted in this target directory.
@@ -5457,21 +5447,43 @@ pub fn record(
             let p = (i.root, i.path.clone());
             conditional_outputs.contains(&p) || !was_made(&p)
         });
-        let mut have: HashSet<Place> = manifest
+        let mut have: HashMap<Place, usize> = manifest
             .inputs
             .iter()
-            .map(|i| (i.root, i.path.clone()))
+            .enumerate()
+            .map(|(index, i)| ((i.root, i.path.clone()), index))
             .collect();
+        // A stat by Cargo cannot replace a readdir by a compiler, build
+        // script, or retained part of the build this one started from.
+        let mut merge = |inputs: &mut Vec<Input>, input: Input| -> Result<(), String> {
+            let place = (input.root, input.path.clone());
+            if let Some(&index) = have.get(&place) {
+                let earlier = &mut inputs[index];
+                if matches!(input.state, State::Dir(Some(_)))
+                    && (earlier.link != input.link || !earlier.state.merge(&input.state))
+                {
+                    return Err(format!(
+                        "inconsistent directory observations of {}",
+                        input.path.display()
+                    ));
+                }
+            } else {
+                have.insert(place, inputs.len());
+                inputs.push(input);
+            }
+            Ok(())
+        };
         for (place, (link, state)) in &parts.inputs {
-            if (conditional_outputs.contains(place) || !was_made(place))
-                && have.insert(place.clone())
-            {
-                manifest.inputs.push(Input {
-                    root: place.0,
-                    path: place.1.clone(),
-                    link: link.clone(),
-                    state: state.clone(),
-                });
+            if conditional_outputs.contains(place) || !was_made(place) {
+                merge(
+                    &mut manifest.inputs,
+                    Input {
+                        root: place.0,
+                        path: place.1.clone(),
+                        link: link.clone(),
+                        state: state.clone(),
+                    },
+                )?;
             }
         }
         // The build this one started from is the rest of this build. What
@@ -5482,7 +5494,7 @@ pub fn record(
         if let Some(start) = start {
             let base = &start.manifest;
             let replanned_set: HashSet<u32> = start.replanned.iter().copied().collect();
-            let mut carry = |position: u32, manifest: &mut Manifest| -> Place {
+            let mut carry = |position: u32, manifest: &mut Manifest| -> Result<Place, String> {
                 let input = &base.inputs[position as usize];
                 let place = (input.root, input.path.clone());
                 // What Cargo planned this build with again is recorded as
@@ -5499,7 +5511,6 @@ pub fn record(
                     && !own_jato
                     && (!made.contains(&place)
                         || (input.state == State::Absent && carried.contains_key(&place)))
-                    && have.insert(place.clone())
                 {
                     let mut input = input.clone();
                     if let Some(state) = start.now.get(&position) {
@@ -5508,9 +5519,9 @@ pub fn record(
                     if matches!(input.state, State::Dir(Some(_))) {
                         listed_earlier.insert(place.clone());
                     }
-                    manifest.inputs.push(input);
+                    merge(&mut manifest.inputs, input)?;
                 }
-                place
+                Ok(place)
             };
             let mut apart = vec![false; base.inputs.len()];
             for (at, (part, again)) in base.parts.iter().zip(&start.again).enumerate() {
@@ -5543,7 +5554,7 @@ pub fn record(
                     ));
                 }
                 for &position in &part.inputs {
-                    carry(position, &mut manifest);
+                    carry(position, &mut manifest)?;
                 }
                 kept.push((
                     part,
@@ -5552,7 +5563,7 @@ pub fn record(
                 ));
             }
             for &position in &base.asked {
-                asked.insert(carry(position, &mut manifest));
+                asked.insert(carry(position, &mut manifest)?);
             }
             let mut dropped_script_only: HashSet<u32> = HashSet::new();
             for (script, &is_dropped) in base.scripts.iter().zip(&dropped_scripts) {
@@ -5600,7 +5611,7 @@ pub fn record(
                     {
                         continue;
                     }
-                    let place = carry(position, &mut manifest);
+                    let place = carry(position, &mut manifest)?;
                     // Who examined it then still stands, unless it was
                     // examined this time.
                     if !examined_now.contains(&place) {
@@ -5932,7 +5943,7 @@ pub fn record(
     for input in &mut manifest.inputs {
         let place = (input.root, input.path.clone());
         match (&input.state, listings.remove(&place)) {
-            (State::Dir(None), Some(mut names)) => {
+            (State::Dir(previous), Some(mut names)) => {
                 // The same names are left out when the listing is compared
                 // with the directory later.
                 let own_direct = dir_own.get(&(place.0, place.1.as_path()));
@@ -5945,7 +5956,14 @@ pub fn record(
                     let s = name.as_os_str();
                     !own_direct.is_some_and(|set| set.contains(s)) && own_target != Some(s)
                 });
-                input.state = State::Dir(Some(observe::listing_digest(names)));
+                let digest = observe::listing_digest(names);
+                if previous.is_some_and(|earlier| earlier != digest) {
+                    return Err(format!(
+                        "directory entries changed during build: {}",
+                        input.path.display()
+                    ));
+                }
+                input.state = State::Dir(Some(digest));
             }
             // A part listed this directory and left out its own outputs.
             // With other parts writing here, nothing says what it saw.

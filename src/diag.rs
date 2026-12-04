@@ -43,9 +43,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CHECK_PLAN_VERSION: u32 = 1;
-const DIAG_RMETA_VERSION: u32 = 1;
-const DIAG_VERDICT_VERSION: u32 = 1;
+const CHECK_PLAN_VERSION: u32 = 2;
+const DIAG_RMETA_VERSION: u32 = 2;
+const DIAG_VERDICT_VERSION: u32 = 2;
 const DIAG_SLOW_GOAL_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
@@ -121,12 +121,24 @@ struct TargetDep {
     mode: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub(crate) enum GuardCheck {
+    #[default]
+    Contents,
+    Directory,
+    Link,
+    Observed,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct GuardFile {
+pub(crate) struct GuardFile {
+    #[serde(default)]
+    pub(crate) check: GuardCheck,
     /// Workspace-relative path (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `build.rs`, ...).
-    rel_path: PathBuf,
+    pub(crate) rel_path: PathBuf,
     /// BLAKE3 digest when present, or `None` when absent at capture time.
-    digest: Option<Digest>,
+    pub(crate) digest: Option<Digest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -236,6 +248,7 @@ impl CheckPlan {
         let mut h = blake3::Hasher::new_derive_key("jato check_plan guard v1");
         h.update(&(self.guard_files.len() as u64).to_le_bytes());
         for g in &self.guard_files {
+            h.update(&[g.check as u8]);
             h.update(&(g.rel_path.as_os_str().as_bytes().len() as u64).to_le_bytes());
             h.update(g.rel_path.as_os_str().as_bytes());
             match g.digest {
@@ -385,6 +398,7 @@ impl CheckPlan {
         }
         buf.extend_from_slice(&(self.guard_files.len() as u32).to_le_bytes());
         for g in &self.guard_files {
+            buf.push(g.check as u8);
             push_path(&mut buf, &g.rel_path);
             match g.digest {
                 Some(d) => {
@@ -535,13 +549,24 @@ impl CheckPlan {
         let n_guards = u32_v(&mut cur)? as usize;
         let mut guard_files = Vec::with_capacity(n_guards.min(1024));
         for _ in 0..n_guards {
+            let check = match u8_v(&mut cur)? {
+                0 => GuardCheck::Contents,
+                1 => GuardCheck::Directory,
+                2 => GuardCheck::Link,
+                3 => GuardCheck::Observed,
+                _ => return None,
+            };
             let rel_path = path_v(&mut cur)?;
             let digest = match u8_v(&mut cur)? {
                 0 => None,
                 1 => Some(digest_v(&mut cur)?),
                 _ => return None,
             };
-            guard_files.push(GuardFile { rel_path, digest });
+            guard_files.push(GuardFile {
+                check,
+                rel_path,
+                digest,
+            });
         }
         let n_watched = u32_v(&mut cur)? as usize;
         let mut watched_env = Vec::with_capacity(n_watched.min(1024));
@@ -1077,6 +1102,7 @@ pub(crate) fn now_secs() -> u64 {
 
 #[derive(Default)]
 pub(crate) struct BuildScriptMeta {
+    stdout_digest: Option<Digest>,
     pub(crate) rustc_env_keys: HashSet<Vec<u8>>,
     pub(crate) emits_cfg_or_flags: bool,
     pub(crate) rerun_if_changed: Vec<PathBuf>,
@@ -1099,9 +1125,10 @@ pub(crate) fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -
         return meta;
     };
     let mut buf = Vec::new();
-    if file.take(4 << 20).read_to_end(&mut buf).is_err() {
+    if file.take((4 << 20) + 1).read_to_end(&mut buf).is_err() || buf.len() > 4 << 20 {
         return meta;
     }
+    meta.stdout_digest = Some(*blake3::hash(&buf).as_bytes());
     for raw_line in buf.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         let Some(rest) = line
@@ -1126,6 +1153,117 @@ pub(crate) fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -
         }
     }
     meta
+}
+
+pub(crate) type WatchedEnv = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
+/// Structural guards retain the names the compiler enumerated, including
+/// the empty set, and probes whose success would change macro expansion.
+impl GuardFile {
+    pub(crate) fn current(
+        &self,
+        path: &Path,
+        stamps: &crate::stamps::StampCache,
+    ) -> io::Result<Option<Digest>> {
+        match self.check {
+            GuardCheck::Directory => return Ok(path.is_dir().then_some([0; 32])),
+            GuardCheck::Link => {
+                return fs::read_link(path)
+                    .map(|p| Some(*blake3::hash(p.as_os_str().as_bytes()).as_bytes()));
+            }
+            GuardCheck::Contents | GuardCheck::Observed => (),
+        }
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => crate::manifest::list(path, &[]).map(Some),
+            Ok(meta) if meta.is_file() => digest_file_fast(path, stamps)
+                .map(Some)
+                .ok_or_else(|| io::Error::other("cannot hash guard")),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            _ => Err(io::Error::other("unreadable plan input")),
+        }
+    }
+}
+
+// A direct plan never runs the build script. Carry what the observed script
+// actually read into its structural guards, even when it emitted only env
+// directives or the watched directory was empty. A missing observation
+// leaves the package to Cargo.
+pub(crate) fn observed_plan_guards(
+    files: &mut Vec<GuardFile>,
+    work: &Path,
+    out: Option<&Path>,
+    meta: &BuildScriptMeta,
+    unit: &Manifest,
+    store: &Store,
+) -> Option<WatchedEnv> {
+    let script = match out {
+        Some(out) => Some(crate::scripts_cache::plan_inputs(
+            work,
+            out,
+            &meta.stdout_digest?,
+            store,
+        )?),
+        None => None,
+    };
+    for (record, is_script) in
+        std::iter::once((unit, false)).chain(script.as_ref().map(|s| (s, true)))
+    {
+        for input in &record.inputs {
+            if input.root != roots::WORK && !(is_script && input.root == roots::ABSOLUTE) {
+                continue;
+            }
+            if input.path.components().any(|c| c.as_os_str() == ".git")
+                && (!matches!(input.state, State::Absent | State::Dir(None))
+                    || input.link.is_some())
+            {
+                return None;
+            }
+            let path = work.join(&input.path);
+            if let Some(link) = &input.link {
+                let guard = GuardFile {
+                    rel_path: input.path.clone(),
+                    check: GuardCheck::Link,
+                    digest: Some(*blake3::hash(link).as_bytes()),
+                };
+                if guard.current(&path, store.stamps()).ok()? != guard.digest {
+                    return None;
+                }
+                files.push(guard);
+            }
+            let (check, digest) = match input.state {
+                State::Absent => (GuardCheck::Observed, None),
+                State::Dir(None) => (GuardCheck::Directory, Some([0; 32])),
+                State::Dir(Some(names)) => (GuardCheck::Observed, Some(names)),
+                State::File(hash) if is_script => (GuardCheck::Observed, Some(hash)),
+                _ => continue,
+            };
+            let guard = GuardFile {
+                rel_path: input.path.clone(),
+                check,
+                digest,
+            };
+            if guard.current(&path, store.stamps()).ok()? != digest {
+                return None;
+            }
+            files.push(guard);
+        }
+    }
+    files.sort_by(|a, b| (&a.rel_path, a.check as u8).cmp(&(&b.rel_path, b.check as u8)));
+    files.dedup_by(|a, b| a.rel_path == b.rel_path && a.check == b.check && a.digest == b.digest);
+    Some(
+        script
+            .into_iter()
+            .flat_map(|m| m.env)
+            .filter(|(k, _)| k != crate::manifest::LIBRARY_PATH)
+            .collect(),
+    )
 }
 
 /// Normalize a `rustc` path from `--error-format=json` or `.d` depfiles,
@@ -1628,6 +1766,15 @@ fn record_from_unit_inner(
             let (r, rel) = job.roots.split(p);
             if r == roots::TARGET {
                 out_dir_rel = Some(rel.to_path_buf());
+            } else if watched_env_keys.contains(kb)
+                || package_manifest
+                    .parent()
+                    .is_some_and(|dir| canon_work.join(dir).join("build.rs").is_file())
+            {
+                // A shell may itself be running under Cargo and pass along an
+                // unrelated OUT_DIR. Only Cargo's own script output belongs
+                // to this plan; leave actual external outputs to Cargo.
+                return;
             }
         }
         let keep = kb == b"PATH"
@@ -1797,10 +1944,6 @@ fn record_from_unit_inner(
         .as_deref()
         .map(|out_rel| parse_build_script_output(&canon_target, out_rel))
         .unwrap_or_default();
-    let has_out_dir_deps = out_dir_rel
-        .as_deref()
-        .is_some_and(|out_rel| target_deps_map.keys().any(|p| p.starts_with(out_rel)));
-
     // Build structural guard file list for <1 ms invalidation via `stamps-v3.cache`.
     let mut guard_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for rel in [
@@ -1823,36 +1966,29 @@ fn record_from_unit_inner(
             pkg_dir.join("build.rs")
         };
         guard_paths.insert(build_rs);
-        if bs_meta.emits_cfg_or_flags || has_out_dir_deps {
-            let pkg_abs = canon_work.join(pkg_dir);
-            for raw_watch in &bs_meta.rerun_if_changed {
-                let abs = if raw_watch.is_absolute() {
-                    raw_watch.clone()
-                } else {
-                    pkg_abs.join(raw_watch)
-                };
-                let canon = fs::canonicalize(&abs).unwrap_or(abs);
-                if let Ok(rel) = canon.strip_prefix(&canon_work)
-                    && !rel
-                        .components()
-                        .any(|c| c.as_os_str() == OsStr::new(".git"))
-                    && canon.is_file()
-                {
-                    guard_paths.insert(rel.to_path_buf());
-                }
-            }
-        }
     }
     let mut guard_files = Vec::with_capacity(guard_paths.len());
     for rel in guard_paths {
         let full = canon_work.join(&rel);
         let digest = digest_file_fast(&full, stamps);
         guard_files.push(GuardFile {
+            check: GuardCheck::Contents,
             rel_path: rel,
             digest,
         });
     }
 
+    let out = out_dir_rel.as_ref().map(|rel| canon_target.join(rel));
+    let Some(script_env) = observed_plan_guards(
+        &mut guard_files,
+        &canon_work,
+        out.as_deref(),
+        &bs_meta,
+        manifest,
+        store,
+    ) else {
+        return;
+    };
     // Only watch user-controlled env vars (e.g. `env!("FOO")`) against the
     // caller's shell environment; Cargo-synthesized env vars (`CARGO_*`,
     // `CLIPPY_*`, `OUT_DIR`, `TARGET`, `HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`,
@@ -1883,6 +2019,7 @@ fn record_from_unit_inner(
         .iter()
         .filter(|(k, _)| !is_cargo_managed_env(k))
         .cloned()
+        .chain(script_env)
         .collect();
 
     let is_metadata_only = saw_emit && !emits_non_meta;
@@ -3657,6 +3794,7 @@ fn diag_unit_fingerprint(
     }
     h.update(&(plan.guard_files.len() as u64).to_le_bytes());
     for g in &plan.guard_files {
+        h.update(&[g.check as u8]);
         feed(&mut h, g.rel_path.as_os_str().as_bytes());
         match g.digest {
             Some(d) => {
@@ -4641,41 +4779,19 @@ fn load_workspace_plans(
     best.into_values().collect()
 }
 
-fn plan_watched_env_valid(plan: &CheckPlan, effective_target: &Path) -> bool {
-    // Verify `env!()` / `option_env!()` variables match current process env.
-    // For pre-0.22.2 plans that inadvertently recorded `cargo:rustc-env=`
-    // build-script variables in `watched_env`, consult `<out_dir>/../output`
-    // lazily so existing plans work immediately without a cold replan wave.
-    let mut legacy_bs_env: Option<HashSet<Vec<u8>>> = None;
-    for (k, expected) in &plan.watched_env {
-        let cur = env::var_os(OsStr::from_bytes(k)).map(|v| v.as_bytes().to_vec());
-        if &cur != expected {
-            if cur.is_none()
-                && expected.is_some()
-                && let Some(ref out_rel) = plan.out_dir_rel
-            {
-                let keys = legacy_bs_env.get_or_insert_with(|| {
-                    let mut m = parse_build_script_output(effective_target, out_rel).rustc_env_keys;
-                    if m.is_empty() && plan.captured_target_dir != effective_target {
-                        m = parse_build_script_output(&plan.captured_target_dir, out_rel)
-                            .rustc_env_keys;
-                    }
-                    m
-                });
-                if keys.contains(k) {
-                    continue;
-                }
-            }
-            return false;
-        }
-    }
-    true
+pub(crate) fn watched_env_valid(watched: &WatchedEnv) -> bool {
+    watched.iter().all(|(name, value)| {
+        env::var_os(OsStr::from_bytes(name))
+            .as_deref()
+            .map(OsStrExt::as_bytes)
+            == value.as_deref()
+    })
 }
 
 fn plan_guards_valid(
     plan: &CheckPlan,
     workspace_root: &Path,
-    effective_target: &Path,
+    _effective_target: &Path,
     stamps: &crate::stamps::StampCache,
     relocated: bool,
 ) -> bool {
@@ -4686,12 +4802,15 @@ fn plan_guards_valid(
     // 2. Verify structural workspace/package files unchanged via lock-free stamps.
     for guard in &plan.guard_files {
         let full = workspace_root.join(&guard.rel_path);
-        let cur = digest_file_fast(&full, stamps);
+        let Ok(cur) = guard.current(&full, stamps) else {
+            return false;
+        };
         if cur != guard.digest {
             // In library repos where `Cargo.lock` is gitignored, a fresh sibling
             // worktree won't have `Cargo.lock` on disk yet even though every
             // `Cargo.toml` matches identically.
             if relocated
+                && guard.check == GuardCheck::Contents
                 && guard.rel_path == Path::new("Cargo.lock")
                 && guard.digest.is_some()
                 && cur.is_none()
@@ -4702,7 +4821,7 @@ fn plan_guards_valid(
         }
     }
     // 3. Verify `env!()` / `option_env!()` variables match current process env.
-    plan_watched_env_valid(plan, effective_target)
+    watched_env_valid(&plan.watched_env)
 }
 
 /// After a successful Cargo fallback (`jato check` / `jato clippy`), Cargo emits
@@ -4799,7 +4918,7 @@ fn refresh_fresh_plans(
         if program_stamp(&plan.program) != Some(plan.rustc_stamp) {
             continue;
         }
-        if !plan_watched_env_valid(plan, effective_target) {
+        if !watched_env_valid(&plan.watched_env) {
             continue;
         }
         if plan_sources_changed(plan, workspace_root, stamps, &empty_bufs) {
@@ -4809,8 +4928,28 @@ fn refresh_fresh_plans(
             continue;
         }
         let mut updated = plan.clone();
+        // Cargo freshness can refresh manifest/lockfile bookkeeping. It
+        // cannot establish that a macro observed newly added inputs.
+        let mut valid = true;
         for g in &mut updated.guard_files {
-            g.digest = digest_file_fast(&workspace_root.join(&g.rel_path), stamps);
+            let Ok(digest) = g.current(&workspace_root.join(&g.rel_path), stamps) else {
+                valid = false;
+                break;
+            };
+            if digest != g.digest
+                && (g.check != GuardCheck::Contents
+                    || !matches!(
+                        g.rel_path.file_name().and_then(OsStr::to_str),
+                        Some("Cargo.toml" | "Cargo.lock")
+                    ))
+            {
+                valid = false;
+                break;
+            }
+            g.digest = digest;
+        }
+        if !valid {
+            continue;
         }
         updated.recorded_at_secs = now_secs();
         if updated.captured_target_dir != effective_target {
@@ -8497,7 +8636,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_build_script_output_and_legacy_guard_skip_rustc_env() {
+    fn build_script_output_does_not_override_an_observed_shell_input() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = fs::canonicalize(tmp.path()).unwrap();
         let target = ws.join("target");
@@ -8516,9 +8655,8 @@ mod tests {
         assert!(meta.emits_cfg_or_flags);
         assert_eq!(meta.rerun_if_changed, vec![PathBuf::from("src/rules.rs")]);
 
-        // Legacy pre-0.22.2 CheckPlan with `APP_RULES` in `watched_env` must
-        // pass `plan_guards_valid` when `<out_dir>/../output` declares it via
-        // `cargo:rustc-env=`, even though `APP_RULES` is unset in the shell.
+        // A script can observe APP_RULES in its input environment and
+        // then emit a rustc-env directive using the same name.
         let fake_bin = ws.join("rustc-bin");
         fs::write(&fake_bin, b"bin").unwrap();
         let plan = CheckPlan {
@@ -8554,7 +8692,7 @@ mod tests {
             pinned: false,
         };
         let store = Store::at(ws.join("cache")).unwrap();
-        assert!(plan_guards_valid(
+        assert!(!plan_guards_valid(
             &plan,
             &ws,
             &target,
@@ -8761,6 +8899,7 @@ mod tests {
             externs: Vec::new(),
             target_deps: Vec::new(),
             guard_files: vec![GuardFile {
+                check: GuardCheck::Contents,
                 rel_path: PathBuf::from("Cargo.lock"),
                 digest: lock_digest,
             }],

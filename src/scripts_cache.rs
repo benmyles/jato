@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v6 arm64 open flags"
+    "jato build script v7 arm64 open flags"
 } else {
-    "jato build script v6"
+    "jato build script v7"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -343,6 +343,62 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Associate Cargo's captured stdout with the observed script that supplied
+/// it. A compiler plan needs the script's original inputs even when its only
+/// output was a rustc-env directive. Eviction simply makes Cargo run again.
+fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
+    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v1");
+    field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
+    field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
+    Some(*hash.finalize().as_bytes())
+}
+
+fn remember_plan_inputs(
+    req: &ScriptRequest,
+    roots: &Roots,
+    stdout: &[u8],
+    recipe: &Digest,
+    manifest: &Manifest,
+    store: &Store,
+) {
+    let (Some(work), Some(out)) = (roots.path(roots::WORK), out_dir_of(req)) else {
+        return;
+    };
+    if let Some(key) = plan_input_key(work, &out) {
+        let mut value = blake3::hash(stdout).as_bytes().to_vec();
+        value.extend_from_slice(recipe);
+        value.extend_from_slice(&manifest.key(recipe));
+        store.put_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key, &value);
+    }
+}
+
+pub(crate) fn forget_plan_inputs(req: &ScriptRequest, roots: &Roots, store: &Store) {
+    if let (Some(work), Some(out)) = (roots.path(roots::WORK), out_dir_of(req))
+        && let Some(key) = plan_input_key(work, &out)
+        && store
+            .get_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key)
+            .is_some()
+    {
+        store.put_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key, &[]);
+    }
+}
+
+pub(crate) fn plan_inputs(
+    work: &Path,
+    out: &Path,
+    stdout: &Digest,
+    store: &Store,
+) -> Option<Manifest> {
+    let key = plan_input_key(work, out)?;
+    let (_, value) = store.get_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key)?;
+    let (recipe, key) = value
+        .strip_prefix(stdout.as_slice())?
+        .split_at_checked(32)?;
+    let key = key.try_into().ok()?;
+    let record = store.record(&store.entry(key).ok()??)?;
+    Manifest::decode_verified(&record, recipe.try_into().ok()?, key).ok()
+}
+
 /// Look up a cached passing build-script execution.
 pub fn lookup(
     req: &ScriptRequest,
@@ -424,6 +480,9 @@ pub fn lookup(
         })?;
         for key in forget {
             store.forget(&key);
+        }
+        if let Some((outcome, manifest)) = &matched {
+            remember_plan_inputs(req, roots, &outcome.stdout, recipe, manifest, store);
         }
         if matched.is_some() || attempt > 0 || !store.has_remote() {
             return Ok(matched);
@@ -538,9 +597,16 @@ pub fn record(
                 }
                 None => None,
             };
-            child_inputs
-                .entry(place)
-                .or_insert((link, input.state.clone()));
+            if let Some((prior_link, state)) = child_inputs.get_mut(&place) {
+                if *prior_link != link || !state.merge(&input.state) {
+                    return Err(format!(
+                        "nested tools observed different inputs at {}",
+                        place.1.display()
+                    ));
+                }
+            } else {
+                child_inputs.insert(place, (link, input.state.clone()));
+            }
         }
         for (name, _) in &child_manifest.which {
             child_which.insert(name.clone());
@@ -715,6 +781,16 @@ pub fn record(
         .iter()
         .map(|i| (i.root, i.path.clone()))
         .collect();
+    for input in &mut manifest.inputs {
+        if let Some((link, state)) = child_inputs.remove(&(input.root, input.path.clone()))
+            && (input.link != link || !input.state.merge(&state))
+        {
+            return Err(format!(
+                "nested tool observed different input at {}",
+                input.path.display()
+            ));
+        }
+    }
     for (place, (link, state)) in child_inputs {
         if !was_made(&place) && have.insert(place.clone()) {
             manifest.inputs.push(Input {
@@ -831,10 +907,18 @@ pub fn record(
     }
     for input in &mut manifest.inputs {
         let place = (input.root, input.path.clone());
-        if let (State::Dir(None), Some(mut entries)) = (&input.state, listings.remove(&place)) {
+        if let (State::Dir(_), Some(mut entries)) = (&input.state, listings.remove(&place)) {
             let own_direct = dir_own.get(&(place.0, place.1.as_path()));
             entries.retain(|name| !own_direct.is_some_and(|set| set.contains(name.as_os_str())));
-            input.state = State::Dir(Some(observe::listing_digest(entries)));
+            if !input
+                .state
+                .merge(&State::Dir(Some(observe::listing_digest(entries))))
+            {
+                return Err(format!(
+                    "nested tool observed different entries at {}",
+                    input.path.display()
+                ));
+            }
         }
     }
 
@@ -879,6 +963,7 @@ pub fn record(
         &mut staged,
     ) {
         Ok(Some(_)) => {
+            remember_plan_inputs(req, roots, stdout, recipe, &manifest, store);
             store.count("script_stored", 1);
             log(
                 &script_label(req),
@@ -978,6 +1063,9 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
     let Ok(mut stream) = address(&session).and_then(|addr| UnixStream::connect_addr(&addr)) else {
         return direct();
     };
+    if !wire::same_user(&stream) {
+        return direct();
+    }
     let mut w = Writer(vec![REQ_SCRIPT]);
     w.number(std::process::id().into());
     w.bytes(env::current_dir()?.as_os_str().as_bytes());

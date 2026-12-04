@@ -9,7 +9,7 @@ use crate::observe::{Kind, Stamp, kind_of, listing_digest};
 use crate::roots::{Roots, Surroundings, WORK};
 use crate::scan::Digest;
 use crate::wire::{Reader, Writer};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -23,6 +23,20 @@ pub enum State {
     /// A directory, and the digest of its entry names if they were read.
     Dir(Option<Digest>),
     File(Digest),
+}
+
+impl State {
+    /// A directory traversal and a listing can describe the same input.
+    /// Preserve the listing; conflicting observations cannot be replayed.
+    pub fn merge(&mut self, next: &Self) -> bool {
+        match (&mut *self, next) {
+            (Self::Dir(left), Self::Dir(right)) if left.is_none() || right.is_none() => {
+                *left = left.or(*right);
+                true
+            }
+            (left, right) => left == right,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,7 +381,6 @@ impl Manifest {
     }
 
     /// Identifies a command together with everything its result depends on.
-    #[cfg(test)]
     pub fn key(&self, recipe: &Digest) -> Digest {
         self.key_from_conditions(recipe, &self.conditions())
     }
@@ -717,9 +730,9 @@ impl Manifest {
         self.theirs = read_positions(&mut r, self.parts.len())?;
         self.pinned = read_positions(&mut r, self.parts.len())?;
         self.cargos = read_positions(&mut r, self.inputs.len())?;
-        self.replans = r.number()? as u32;
+        self.replans = u32::try_from(r.number()?)?;
         for _ in 0..r.count()? {
-            let program = r.number()? as u32;
+            let program = u32::try_from(r.number()?)?;
             ensure!(
                 (program as usize) < self.outputs.len(),
                 "a script without a program"
@@ -766,7 +779,7 @@ fn read_positions(r: &mut Reader, end: usize) -> Result<Vec<u32>> {
     let mut list = Vec::with_capacity(count.min(end));
     let mut last = 0u64;
     for _ in 0..count {
-        last += r.number()?;
+        last = last.checked_add(r.number()?).context("position overflow")?;
         ensure!(last < end as u64, "a position past the end of its list");
         list.push(last as u32);
     }

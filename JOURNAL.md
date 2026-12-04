@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-04 · 0.22.24 cache correctness audit
+
+Two worktrees added different SQL filenames to a procedural macro's input directory. With 0.22.22 both test binaries contained the base list, even after a whole-build hit. A later run inherited the incorrect test build. A second fixture changed only an input to a script emitting `rustc-env` and reproduced a stale clean direct-test run. Changing an existing workspace file read by the macro served as a passing control.
+
+Whole-build recording now preserves the strongest directory observation across parent, child and retained records. Directory digests include every retained filename. Direct plans bind Cargo's script stdout to its verified script manifest and validate observed files, missing paths, links, directories and script environment inputs. The cache namespaces and target marker advance together. Tests run concurrent worktrees, check the binaries against the live tree and exercise diagnostics after a script input changes.
+
+The audit also covered local supervisor authentication, integer bounds in stored records, concurrent remote staging paths, remote output path validation and streaming uploads and downloads.
+
 ## 2026-12-04 — 0.22.23 rewrite replayed `Executable ... (...)` paths to the restoring run's target directory
 
 - **Rewrote replayed `Executable <label> (<path>)` stderr paths on whole-build restores across `CARGO_TARGET_DIR` layouts (`src/session.rs`, `src/direct_exec.rs`, `tests/cargo.rs`):**

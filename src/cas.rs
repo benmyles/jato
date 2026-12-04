@@ -1661,6 +1661,23 @@ impl Store {
                 );
                 continue;
             };
+            // Paths recorded on another host cannot authorize writes to an
+            // absolute location or traversal outside the chosen local roots.
+            let paths = manifest
+                .outputs
+                .iter()
+                .chain(&manifest.saved)
+                .map(|o| (o.root, o.path.as_path()))
+                .chain(manifest.removed.iter().map(|(r, p)| (*r, p.as_path())));
+            if !paths.into_iter().all(|(root, p)| {
+                matches!(root, crate::roots::TARGET | crate::roots::WORK)
+                    && !p.as_os_str().is_empty()
+                    && p.components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+            }) {
+                crate::command::log("remote", "rejected non-relative output path");
+                continue;
+            }
             if blake3::hash(&entry.detail).as_bytes() != &manifest.detail {
                 crate::command::log("remote", "rejected remote entry: detail digest mismatch");
                 continue;
@@ -1672,7 +1689,7 @@ impl Store {
                 continue;
             }
             // Collect unique output/saved objects that are not already present locally.
-            let mut unique: Vec<(Digest, bool)> = Vec::new();
+            let mut unique: Vec<(Digest, u64, bool)> = Vec::new();
             let mut seen: HashSet<Digest> = HashSet::new();
             for out in manifest.outputs.iter().chain(&manifest.saved) {
                 if !seen.insert(out.digest) {
@@ -1684,7 +1701,7 @@ impl Store {
                 if !have_local {
                     let keep_packed =
                         prefer_packed && out.encoding == Encoding::Raw && out.size >= CLONE_FLOOR;
-                    unique.push((out.digest, keep_packed));
+                    unique.push((out.digest, out.size, keep_packed));
                 }
             }
             // Fetch & verify missing objects in parallel into staging temp files.
@@ -1698,7 +1715,7 @@ impl Store {
                     .min(unique.len());
                 let each = unique.len().div_ceil(threads);
                 let failed = std::sync::atomic::AtomicBool::new(false);
-                let serial = std::sync::atomic::AtomicU64::new(0);
+                static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let lanes: Vec<Vec<FetchedObj>> = std::thread::scope(|scope| {
                     let handles: Vec<_> = unique
                         .chunks(each)
@@ -1706,19 +1723,23 @@ impl Store {
                             let remote = &remote;
                             let dir = &dir;
                             let failed = &failed;
-                            let serial = &serial;
                             scope.spawn(move || {
                                 let mut got = Vec::with_capacity(chunk.len());
-                                for &(digest, keep_packed) in chunk {
+                                for &(digest, expected_size, keep_packed) in chunk {
                                     if failed.load(std::sync::atomic::Ordering::Relaxed) {
                                         return got;
                                     }
                                     let id =
-                                        serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     let tmp = dir
                                         .join("objects")
                                         .join(format!("remote-{}-{id}", std::process::id()));
-                                    match remote.fetch_object_to(&digest, &tmp, keep_packed) {
+                                    match remote.fetch_object_to(
+                                        &digest,
+                                        &tmp,
+                                        expected_size,
+                                        keep_packed,
+                                    ) {
                                         Ok(Some((size, stored, packed))) => {
                                             got.push((digest, tmp, size, stored, packed));
                                         }
@@ -1758,7 +1779,7 @@ impl Store {
                 }
                 all
             };
-            // Adopt objects + entry transactionally into local SQLite.
+            // Adopt verified objects and the entry in one index transaction.
             let adopted = self.adopt_remote_entry(
                 recipe,
                 &key,

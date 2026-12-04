@@ -4375,6 +4375,13 @@ fn what_a_proc_macro_reads_is_an_input_of_the_crate_using_it() {
     write(p.root.join("assets/b"), "");
     touch();
     assert_eq!(p.run(&["run", "-q"]).stdout, b"second a,b\n");
+    write(p.root.join("assets/user.jato-migration"), "");
+    touch();
+    assert_eq!(
+        p.run(&["run", "-q"]).stdout,
+        b"second a,b,user.jato-migration\n"
+    );
+    fs::remove_file(p.root.join("assets/user.jato-migration")).unwrap();
     // Back to a state seen before.
     fs::remove_file(p.root.join("assets/b")).unwrap();
     touch();
@@ -14345,14 +14352,22 @@ fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
     let victim = p.temp.path().join("victim.txt");
     fs::write(&victim, "precious").unwrap();
     let se_before = p.count("test_side_effect");
-    success(p.command().env("JATO_TEST_VICTIM_FILE", &victim).args([
-        "test",
-        "--test",
-        "hermetic_ipc",
-        "moving_preexisting_outside_file_into_temp_dir_must_not_cache",
-        "--",
-        "--exact",
-    ]));
+    // rename(2) needs one filesystem even when JATO_TEST_DIR and the
+    // host TMPDIR are different mounts. Keep the victim outside TMPDIR.
+    let child_tmp = tempfile::tempdir_in(p.temp.path()).unwrap();
+    success(
+        p.command()
+            .env("TMPDIR", child_tmp.path())
+            .env("JATO_TEST_VICTIM_FILE", &victim)
+            .args([
+                "test",
+                "--test",
+                "hermetic_ipc",
+                "moving_preexisting_outside_file_into_temp_dir_must_not_cache",
+                "--",
+                "--exact",
+            ]),
+    );
     assert!(!victim.exists());
     assert_eq!(p.count("test_side_effect"), se_before + 1, "{}", p.stats());
 }
@@ -16899,4 +16914,128 @@ fn whole_build_restore_rewrites_replayed_executable_and_json_paths_to_active_tar
         "restored JSON executable at {bdd_exe} failed to run:\n{}",
         String::from_utf8_lossy(&json_run.stderr)
     );
+}
+
+/// The compiler expands a macro over a directory and a file. The build
+/// script reads a different file and only exports its value to rustc.
+fn migration_project() -> Project {
+    let p = Project::whole();
+    add_macros(&p.root);
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf','macros']\nresolver='2'\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(
+        p.root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub const NAMES: &str = macros::names!();
+pub const HIDDEN: &str = macros::hidden!();
+pub const RULE: &str = env!("EXPORTED_RULE");"#,
+    );
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"fn main() {
+        println!("cargo:rerun-if-changed=assets");
+        for item in std::fs::read_dir("assets").unwrap() { std::fs::read(item.unwrap().path()).unwrap(); }
+        println!("cargo:rerun-if-changed=rule");
+        println!("cargo:rustc-env=EXPORTED_RULE={}", std::fs::read_to_string("rule").unwrap());
+    }"#,
+    );
+    write(p.root.join("leaf/assets/base"), "");
+    write(p.root.join("leaf/hidden.txt"), "first");
+    write(p.root.join("leaf/rule"), "base");
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{}:{}:{}", leaf::NAMES, leaf::HIDDEN, leaf::RULE); }"#,
+    );
+    write(
+        p.root.join("tests/migrations.rs"),
+        r#"#[test] fn matches_checkout() {
+        let mut names: Vec<_> = std::fs::read_dir("leaf/assets").unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(leaf::NAMES, names.join(","));
+        assert_eq!(leaf::HIDDEN, std::fs::read_to_string("leaf/hidden.txt").unwrap());
+        assert_eq!(leaf::RULE, std::fs::read_to_string("leaf/rule").unwrap());
+    }"#,
+    );
+    write(p.root.join(".gitignore"), "/target\n");
+    p.run(&["cargo", "generate-lockfile"]);
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "base"]);
+    p
+}
+
+#[test]
+fn concurrent_worktrees_retain_proc_macro_directory_listings_across_builds() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = migration_project();
+    let test = ["test", "-p", "app", "--test", "migrations"];
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"base:first:base\n");
+    p.run(&test);
+    let worktrees = ["one", "two"].map(|name| {
+        let path = p.temp.path().join(name);
+        git(
+            &p.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                path.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        write(path.join("leaf/assets").join(name), "");
+        path
+    });
+    std::thread::scope(|scope| {
+        for path in &worktrees {
+            let p = &p;
+            scope.spawn(move || {
+                success(p.command_in(path).args(test));
+                let expected = format!(
+                    "base,{}:first:base\n",
+                    path.file_name().unwrap().to_str().unwrap()
+                );
+                assert_eq!(
+                    success(p.command_in(path).args(["run", "-q"])).stdout,
+                    expected.as_bytes()
+                );
+            });
+        }
+    });
+}
+
+#[test]
+fn direct_plans_check_script_env_inputs_and_files_read_by_macros() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = migration_project();
+    let test = ["test", "-p", "app", "--test", "migrations"];
+    p.run(&test);
+    for (file, value) in [
+        ("leaf/rule", "changed"),
+        ("leaf/hidden.txt", "second"),
+        ("leaf/assets/new", ""),
+    ] {
+        write(p.root.join(file), value);
+        p.run(&test);
+    }
+    p.run(&["check", "--workspace"]);
+    write(p.root.join("leaf/rule"), "x");
+    write(
+        p.root.join("src/main.rs"),
+        "const _: [(); 1] = [(); leaf::RULE.len()]; fn main() {}",
+    );
+    let result = p.run(&["diag", "src/main.rs", "--json"]);
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["compiler_check"], "passed", "{result}");
 }

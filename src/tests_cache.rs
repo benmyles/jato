@@ -1513,6 +1513,9 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
     let Ok(mut stream) = address(&session).and_then(|addr| UnixStream::connect_addr(&addr)) else {
         return direct();
     };
+    if !wire::same_user(&stream) {
+        return direct();
+    }
     let mut w = Writer(Vec::new());
     w.bytes(env::current_dir()?.as_os_str().as_bytes());
     w.bytes(binary.as_bytes());
