@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.22
+
+- [x] Close cross-worktree `.rmeta`/`.rlib`, pinned-crate, and vendored-crate soundness bugs in `direct_test` and `diag` (`src/direct_test.rs`, `src/diag.rs`, `src/stamps.rs`, `src/main.rs`, `tests/cargo.rs`): bump `BUILD_PLAN_VERSION = 2` and `UNIT_CACHE_VERSION = 2` (keeping `BINDING_VERSION = 1`), track `pinned` + `produced_rmeta_{size,mode,digest}` in `BuildPlan` and backward-compatible `flags & 8` `pinned` in `CheckPlan`, verify and materialize BOTH `.rlib` and `.rmeta` in `expected_cas_ws_deps` and `stale_down`, scan emitted artifacts before publishing to `<cache>/direct-test/shared/`, guard `[workspace] exclude` vendored path crates via `discover_local_repo_crates()`, enforce ironclad Step 5/Step 4 refusal of unverified workspace-dep materialization, cross-plan digest conflicts, and live-crate shadowing with append-only counter `unverified_ws_dep_fallback` (slot 92, `Guards` in `jato stats`), extend `classify_rustc_failure()` with `E0462`/`E0523`/`required to be available in rlib format`/`found possibly newer version`, and cover with multi-worktree real-Cargo and unit regression tests.
+
 ## 0.22.21
 
 - [x] Change `jato diag`'s default 600 s wait from a hard kill to a soft reporting goal (`DiagBudget` in `src/diag.rs`, `diag_slow_goal` in `src/main.rs`, `tests/cargo.rs`): report once to stderr with live host load and let active `rustc`/`clippy`/`jato check` finish (adding `slow_goal_exceeded: true` to `--json` and `diag_slow_goal` to `jato stats`), while keeping explicit `--timeout SECS` as a hard process-group kill deadline.

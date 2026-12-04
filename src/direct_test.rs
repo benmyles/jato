@@ -41,7 +41,7 @@
 use crate::cas::Store;
 use crate::command::{Job, Scope, log};
 use crate::diag::{
-    artifact_crate_name, capture_unit_inc_mark, digest_file_fast, discover_workspace_member_crates,
+    artifact_crate_name, capture_unit_inc_mark, digest_file_fast, discover_local_repo_crates,
     extract_target_rel_from_search_arg, finalize_staged_inc_session, is_clippy_program,
     newest_completed_session, now_secs, parse_build_script_output, parse_depfile_sources,
     profile_dir_of, program_stamp, resolve_program_path, resolve_target_dir, write_atomic_bytes,
@@ -68,8 +68,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-const BUILD_PLAN_VERSION: u32 = 1;
-const UNIT_CACHE_VERSION: u32 = 1;
+const BUILD_PLAN_VERSION: u32 = 2;
+const BINDING_VERSION: u32 = 1;
+const UNIT_CACHE_VERSION: u32 = 2;
 const BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
 const BINDING_MAGIC: &[u8; 4] = b"JTB1";
 
@@ -142,6 +143,12 @@ struct BuildPlan {
     primary_artifact_mode: u32,
     produced_rmeta_rel: Option<PathBuf>,
     produced_rmeta_digest: Option<Digest>,
+    #[serde(default)]
+    produced_rmeta_size: u64,
+    #[serde(default)]
+    produced_rmeta_mode: u32,
+    #[serde(default)]
+    pinned: bool,
     program: PathBuf,
     rustc_stamp: [u64; 4],
     args: Vec<Vec<u8>>,
@@ -213,6 +220,13 @@ impl BuildPlan {
         } else {
             h.update(&[0]);
         }
+        if let Some(d) = self.produced_rmeta_digest {
+            h.update(&[1]);
+            h.update(&d);
+        } else {
+            h.update(&[0]);
+        }
+        h.update(&[u8::from(self.pinned)]);
         h.finalize().as_bytes()[..4].try_into().unwrap()
     }
 
@@ -261,7 +275,7 @@ impl DirectTestBinding {
         let rest = bytes.strip_prefix(BINDING_MAGIC)?;
         let raw = zstd::bulk::decompress(rest, 4 << 20).ok()?;
         let binding: Self = serde_json::from_slice(&raw).ok()?;
-        (binding.version == BUILD_PLAN_VERSION).then_some(binding)
+        (binding.version == BINDING_VERSION).then_some(binding)
     }
 }
 
@@ -851,6 +865,9 @@ fn record_from_unit_inner(
     });
     let produced_rmeta_rel = rmeta_out.map(|o| o.path.clone());
     let produced_rmeta_digest = rmeta_out.map(|o| o.digest);
+    let produced_rmeta_size = rmeta_out.map_or(0, |o| o.size);
+    let produced_rmeta_mode = rmeta_out.map_or(0, |o| o.mode);
+    let pinned = !manifest.pins.is_empty();
 
     let cwd_rel = fs::canonicalize(&job.request.cwd)
         .unwrap_or_else(|_| job.request.cwd.clone())
@@ -1158,6 +1175,9 @@ fn record_from_unit_inner(
         primary_artifact_mode: primary_out.mode,
         produced_rmeta_rel,
         produced_rmeta_digest,
+        produced_rmeta_size,
+        produced_rmeta_mode,
+        pinned,
         program,
         rustc_stamp,
         args: cleaned_args,
@@ -1639,7 +1659,7 @@ pub fn record_binding_from_ready(args: &[OsString], at: usize, dev: bool, ready:
     };
     let sig = parsed.binding_sig(&target.pkg_name);
     let binding = DirectTestBinding {
-        version: BUILD_PLAN_VERSION,
+        version: BINDING_VERSION,
         recorded_at_secs: now_secs(),
         target_stem: stem.to_owned(),
         exec_target: target.clone(),
@@ -1802,7 +1822,7 @@ pub fn record_binding_from_observed(
     };
     let sig = parsed.binding_sig(&pkg_name);
     let binding = DirectTestBinding {
-        version: BUILD_PLAN_VERSION,
+        version: BINDING_VERSION,
         recorded_at_secs: now_secs(),
         target_stem: stem.to_owned(),
         exec_target: ExecTarget {
@@ -1951,13 +1971,22 @@ fn load_workspace_build_plans(
         let guards_valid =
             plan_guards_valid(&plan, workspace_root, effective_target, stamps, relocated);
         let live_path = effective_target.join(&plan.primary_artifact_rel);
-        let live_artifact_matches = guards_valid
+        let usable_here =
+            !plan.pinned || (!relocated && effective_target == plan.captured_target_dir);
+        let primary_matches = usable_here
             && (plan
                 .primary_artifact_digest
                 .is_some_and(|exp| digest_file_fast(&live_path, stamps) == Some(exp))
                 || plan
                     .primary_rlib_digest
                     .is_some_and(|exp| rlib_digest_fast(&live_path, stamps) == Some(exp)));
+        let rmeta_matches = match (&plan.produced_rmeta_rel, plan.produced_rmeta_digest) {
+            (Some(rr), Some(rd)) => {
+                digest_file_fast(&effective_target.join(rr), stamps) == Some(rd)
+            }
+            _ => true,
+        };
+        let live_artifact_matches = guards_valid && primary_matches && rmeta_matches;
         let sources_match = guards_valid
             && !plan_sources_changed_cached(&plan, workspace_root, stamps, &mut live_src_cache);
         let key = (plan.target_id_hash(), plan.produced_stem.clone());
@@ -2800,7 +2829,12 @@ fn build_unit_fingerprint(
     h.update(&[
         u8::from(plan.test_harness),
         u8::from(has_out_dir_materialized),
+        u8::from(plan.pinned),
     ]);
+    if plan.pinned {
+        feed(&mut h, workspace_root.as_os_str().as_bytes());
+        feed(&mut h, effective_target.as_os_str().as_bytes());
+    }
     feed(&mut h, plan.package_name.as_bytes());
     feed(&mut h, plan.crate_name.as_bytes());
     feed(&mut h, plan.target_kind.as_bytes());
@@ -3108,6 +3142,15 @@ enum BuildRustcFallback {
     ExternOrLinker,
 }
 
+fn is_unverified_workspace_dep(
+    rel_path: &Path,
+    by_stem: &HashMap<String, usize>,
+    is_workspace_crate: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    artifact_crate_name(rel_path)
+        .is_some_and(|(stem, cname)| by_stem.contains_key(stem) || is_workspace_crate(cname))
+}
+
 fn classify_rustc_failure(stderr: &[u8]) -> BuildRustcFallback {
     let text = String::from_utf8_lossy(stderr);
     if text.contains("missing optimized MIR")
@@ -3118,8 +3161,12 @@ fn classify_rustc_failure(stderr: &[u8]) -> BuildRustcFallback {
     } else if text.contains("error[E0463]")
         || text.contains("error[E0514]")
         || text.contains("error[E0460]")
+        || text.contains("error[E0462]")
         || text.contains("error[E0464]")
+        || text.contains("error[E0523]")
         || text.contains("can't find crate")
+        || text.contains("required to be available in rlib format")
+        || text.contains("found possibly newer version")
         || text.contains("cannot find -l")
         || (text.contains("couldn't read") && text.contains("/out/"))
     {
@@ -3559,7 +3606,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             return true;
         }
         member_crates
-            .get_or_insert_with(|| discover_workspace_member_crates(&workspace_root))
+            .get_or_insert_with(|| discover_local_repo_crates(&workspace_root))
             .contains(name)
     };
     let mut closure: BTreeSet<usize> = selected.clone();
@@ -3601,18 +3648,13 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                         walk.push(up_idx);
                     }
                 } else if is_workspace_crate(cname) {
-                    let has_any = plans.iter().any(|p| {
-                        !p.test_harness
-                            && (p.crate_name == cname || p.package_name.replace('-', "_") == cname)
-                    });
-                    if !has_any {
-                        fallback_log(
-                            &mut store,
-                            "dt_fb_upstream_plan",
-                            "missing transitive workspace BuildPlan",
-                        );
-                        return Ok(None);
-                    }
+                    store.count("unverified_ws_dep_fallback", 1);
+                    fallback_log(
+                        &mut store,
+                        "dt_fb_upstream_plan",
+                        "missing transitive workspace BuildPlan",
+                    );
+                    return Ok(None);
                 }
             }
         }
@@ -3629,7 +3671,9 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
     // 4. Determine dirty crates using BLAKE3 digests (zero mtime reliance!).
     let mut dirty: BTreeSet<usize> = BTreeSet::new();
     let mut verified_live_ws_deps: HashMap<PathBuf, Digest> = HashMap::new();
-    let mut expected_cas_ws_deps: HashMap<PathBuf, (Digest, u64, u32)> = HashMap::new();
+    let mut expected_cas_ws_deps: HashMap<PathBuf, (Digest, u64, u32, Option<Digest>)> =
+        HashMap::new();
+    let mut clean_resolved_digests: HashMap<PathBuf, Digest> = HashMap::new();
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
 
     for &idx in &closure {
@@ -3648,80 +3692,187 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             dirty.insert(idx);
             continue;
         }
+        // A relocated plan whose outputs embed `WORK`/`TARGET` (e.g.
+        // `env!("CARGO_MANIFEST_DIR")`) can never satisfy this checkout from
+        // CAS or foreign artifacts — always recompile it locally.
+        let usable_here =
+            !p.pinned || (!loaded[idx].relocated && p.captured_target_dir == effective_target);
+        if !usable_here {
+            dirty.insert(idx);
+            continue;
+        }
+
         let live_path = effective_target.join(&p.primary_artifact_rel);
-        let live_ok = if p.target_kind == "lib" {
+        if p.target_kind == "lib" {
             let live_raw = digest_file_fast(&live_path, &stamps);
             let live_rlib = rlib_digest_fast(&live_path, &stamps);
-            let matches = (p.primary_artifact_digest.is_some()
+            let rlib_live = if (p.primary_artifact_digest.is_some()
                 && live_raw == p.primary_artifact_digest)
-                || (p.primary_rlib_digest.is_some() && live_rlib == p.primary_rlib_digest);
-            if matches {
-                verified_live_ws_deps.insert(
-                    p.primary_artifact_rel.clone(),
-                    live_rlib.or(live_raw).unwrap(),
-                );
-                if let (Some(rmeta_rel), Some(rmeta_exp)) =
-                    (&p.produced_rmeta_rel, p.produced_rmeta_digest)
-                    && digest_file_fast(&effective_target.join(rmeta_rel), &stamps)
-                        == Some(rmeta_exp)
-                {
-                    verified_live_ws_deps.insert(rmeta_rel.clone(), rmeta_exp);
-                }
-                true
+                || (p.primary_rlib_digest.is_some() && live_rlib == p.primary_rlib_digest)
+            {
+                live_rlib.or(live_raw)
             } else {
-                false
+                None
+            };
+            let rlib_cas = if rlib_live.is_none()
+                && let Some(exp) = p.primary_artifact_digest
+                && store.has_object(&exp)
+            {
+                Some((
+                    exp,
+                    p.primary_artifact_size,
+                    p.primary_artifact_mode,
+                    p.primary_rlib_digest,
+                ))
+            } else {
+                None
+            };
+            if rlib_live.is_none() && rlib_cas.is_none() {
+                dirty.insert(idx);
+                continue;
+            }
+
+            let mut rmeta_live: Option<(PathBuf, Digest)> = None;
+            let mut rmeta_cas: Option<(PathBuf, Digest, u64, u32)> = None;
+            if let Some(ref rmeta_rel) = p.produced_rmeta_rel {
+                let Some(rmeta_exp) = p.produced_rmeta_digest else {
+                    dirty.insert(idx);
+                    continue;
+                };
+                if digest_file_fast(&effective_target.join(rmeta_rel), &stamps) == Some(rmeta_exp) {
+                    rmeta_live = Some((rmeta_rel.clone(), rmeta_exp));
+                } else if p.produced_rmeta_size > 0 && store.has_object(&rmeta_exp) {
+                    rmeta_cas = Some((
+                        rmeta_rel.clone(),
+                        rmeta_exp,
+                        p.produced_rmeta_size,
+                        p.produced_rmeta_mode,
+                    ));
+                } else {
+                    dirty.insert(idx);
+                    continue;
+                }
+            }
+
+            // Ensure every rel_path any downstream plan expects for this stem
+            // (`.rlib` or `.rmeta`) is explicitly backed above; never let an
+            // uncovered `.rmeta` fall through to a downstream plan's `dep.digest`.
+            let mut missing_expected_rel = false;
+            if let Some(deps) = rev_deps.get(&idx) {
+                for &dep_idx in deps {
+                    for ext in &plans[dep_idx].externs {
+                        if ext.stem == p.produced_stem
+                            && ext.target_rel != p.primary_artifact_rel
+                            && p.produced_rmeta_rel.as_ref() != Some(&ext.target_rel)
+                        {
+                            missing_expected_rel = true;
+                            break;
+                        }
+                    }
+                    if missing_expected_rel {
+                        break;
+                    }
+                    for td in &plans[dep_idx].target_deps {
+                        if td.rel_path.file_stem().and_then(OsStr::to_str)
+                            == Some(p.produced_stem.as_str())
+                            && td.rel_path != p.primary_artifact_rel
+                            && p.produced_rmeta_rel.as_ref() != Some(&td.rel_path)
+                        {
+                            missing_expected_rel = true;
+                            break;
+                        }
+                    }
+                    if missing_expected_rel {
+                        break;
+                    }
+                }
+            }
+            if missing_expected_rel {
+                dirty.insert(idx);
+                continue;
+            }
+
+            if let Some(ld) = rlib_live {
+                verified_live_ws_deps.insert(p.primary_artifact_rel.clone(), ld);
+                clean_resolved_digests.insert(p.primary_artifact_rel.clone(), ld);
+            } else if let Some((exp, sz, md, rd)) = rlib_cas {
+                expected_cas_ws_deps.insert(p.primary_artifact_rel.clone(), (exp, sz, md, rd));
+                clean_resolved_digests.insert(p.primary_artifact_rel.clone(), rd.unwrap_or(exp));
+            }
+            if let Some((rr, rd)) = rmeta_live {
+                verified_live_ws_deps.insert(rr.clone(), rd);
+                clean_resolved_digests.insert(rr, rd);
+            } else if let Some((rr, rd, sz, md)) = rmeta_cas {
+                expected_cas_ws_deps.insert(rr.clone(), (rd, sz, md, None));
+                clean_resolved_digests.insert(rr, rd);
             }
         } else {
-            p.primary_artifact_digest.is_some_and(|exp| {
+            let live_ok = p.primary_artifact_digest.is_some_and(|exp| {
                 let ok = digest_file_fast(&live_path, &stamps) == Some(exp);
                 if ok {
                     verified_live_ws_deps.insert(p.primary_artifact_rel.clone(), exp);
+                    clean_resolved_digests.insert(p.primary_artifact_rel.clone(), exp);
                 }
                 ok
-            })
-        };
-        if !live_ok {
-            // Check whether CAS holds the clean artifact so cold worktrees can
-            // materialize it instead of recompiling.
-            if let Some(exp) = p.primary_artifact_digest
-                && store.has_object(&exp)
-            {
-                expected_cas_ws_deps.insert(
-                    p.primary_artifact_rel.clone(),
-                    (exp, p.primary_artifact_size, p.primary_artifact_mode),
-                );
-            } else {
-                dirty.insert(idx);
+            });
+            if !live_ok {
+                if let Some(exp) = p.primary_artifact_digest
+                    && store.has_object(&exp)
+                {
+                    expected_cas_ws_deps.insert(
+                        p.primary_artifact_rel.clone(),
+                        (exp, p.primary_artifact_size, p.primary_artifact_mode, None),
+                    );
+                    clean_resolved_digests.insert(p.primary_artifact_rel.clone(), exp);
+                } else {
+                    dirty.insert(idx);
+                }
             }
         }
     }
 
-    // Check cross-crate digest consistency: if a clean downstream's recorded
-    // target_dep for an upstream workspace crate disagrees with the live/CAS
-    // upstream artifact, mark the downstream dirty so rustc never hits E0460.
+    // Check cross-crate digest consistency for BOTH `.rlib` AND `.rmeta`: if a
+    // clean downstream's recorded `target_dep` for an upstream workspace crate
+    // disagrees with the verified live/CAS upstream artifact (or a relocated
+    // downstream lacks a recorded digest for an upstream `--extern`), mark the
+    // downstream dirty so foreign inline MIR/consts and SVH mismatches cannot
+    // survive.
     let mut stale_down = Vec::new();
     for &idx in &closure {
         if dirty.contains(&idx) {
             continue;
         }
         let up = &plans[idx];
-        let Some(up_d) = verified_live_ws_deps
-            .get(&up.primary_artifact_rel)
-            .copied()
-            .or_else(|| up.primary_rlib_digest.or(up.primary_artifact_digest))
-        else {
-            continue;
-        };
         if let Some(deps) = rev_deps.get(&idx) {
             for &dep_idx in deps {
                 if dirty.contains(&dep_idx) {
                     continue;
                 }
-                let mismatch = plans[dep_idx].target_deps.iter().any(|td| {
-                    td.rel_path == up.primary_artifact_rel
-                        && td.rlib_digest.unwrap_or(td.digest) != up_d
+                let dep_mismatch = plans[dep_idx].target_deps.iter().any(|td| {
+                    if td.rel_path.file_stem().and_then(OsStr::to_str)
+                        != Some(up.produced_stem.as_str())
+                    {
+                        return false;
+                    }
+                    let Some(&want) = clean_resolved_digests.get(&td.rel_path) else {
+                        return true;
+                    };
+                    let recorded = if td.rel_path.extension() == Some(OsStr::new("rlib")) {
+                        td.rlib_digest.unwrap_or(td.digest)
+                    } else {
+                        td.digest
+                    };
+                    recorded != want
                 });
-                if mismatch {
+                let missing_relocated_extern = loaded[dep_idx].relocated
+                    && plans[dep_idx].externs.iter().any(|ext| {
+                        ext.stem == up.produced_stem
+                            && !plans[dep_idx]
+                                .target_deps
+                                .iter()
+                                .any(|td| td.rel_path == ext.target_rel)
+                    });
+                if dep_mismatch || missing_relocated_extern {
                     stale_down.push(dep_idx);
                 }
             }
@@ -3731,12 +3882,26 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         dirty.insert(d);
     }
 
+    // Propagate dirtiness downstream to dependents first so `target_live_ok`
+    // and `bins_live_ok` reflect transitive upstream invalidations.
+    let mut prop: Vec<usize> = dirty.iter().copied().collect();
+    while let Some(u) = prop.pop() {
+        if let Some(deps) = rev_deps.get(&u) {
+            for &d in deps {
+                if dirty.insert(d) {
+                    prop.push(d);
+                }
+            }
+        }
+    }
+
     // Check whether all `CARGO_BIN_EXE_*` binaries and the test binary itself
     // are verified live at their recorded `effective_target` paths.
-    let target_live_ok =
-        verified_live_ws_deps.contains_key(&plans[target_idx].primary_artifact_rel);
+    let target_live_ok = !dirty.contains(&target_idx)
+        && verified_live_ws_deps.contains_key(&plans[target_idx].primary_artifact_rel);
     let bins_live_ok = bin_exe_deps.iter().all(|(_, raw_val, bidx)| {
-        verified_live_ws_deps.contains_key(&plans[*bidx].primary_artifact_rel)
+        !dirty.contains(bidx)
+            && verified_live_ws_deps.contains_key(&plans[*bidx].primary_artifact_rel)
             && reloc_roots.unmark(raw_val).is_some_and(|u| {
                 let p = Path::new(OsStr::from_bytes(&u));
                 plans[*bidx]
@@ -3764,18 +3929,6 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
     // overlay path.
     if !bins_live_ok {
         dirty.insert(target_idx);
-    }
-
-    // Propagate dirtiness downstream to dependents.
-    let mut prop: Vec<usize> = dirty.iter().copied().collect();
-    while let Some(u) = prop.pop() {
-        if let Some(deps) = rev_deps.get(&u) {
-            for &d in deps {
-                if dirty.insert(d) {
-                    prop.push(d);
-                }
-            }
-        }
     }
 
     let test_cwd = crate::direct_exec::join_rel(&workspace_root, &exec_target.manifest_dir_rel);
@@ -3868,6 +4021,19 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         .iter()
         .map(|&idx| plans[idx].produced_stem.as_str())
         .collect();
+    // Purge any crate promoted into `dirty` by `stale_down` / propagation so
+    // `verified_live_ws_deps` and `expected_cas_ws_deps` only ever hold clean
+    // crates.
+    verified_live_ws_deps.retain(|rel, _| {
+        rel.file_stem()
+            .and_then(OsStr::to_str)
+            .is_none_or(|st| !rebuilt_stems.contains(st))
+    });
+    expected_cas_ws_deps.retain(|rel, _| {
+        rel.file_stem()
+            .and_then(OsStr::to_str)
+            .is_none_or(|st| !rebuilt_stems.contains(st))
+    });
 
     let mut materialized_rel: HashSet<PathBuf> = HashSet::new();
     let mut materialized_digests: HashMap<PathBuf, Digest> = HashMap::new();
@@ -3882,7 +4048,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         if verified_live_ws_deps.contains_key(rel) {
             continue;
         }
-        let Some(&(d, sz, md)) = expected_cas_ws_deps.get(rel) else {
+        let Some(&(d, sz, md, _)) = expected_cas_ws_deps.get(rel) else {
             fallback_log(
                 &mut store,
                 "dt_fb_missing_cas",
@@ -3913,22 +4079,61 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             if verified_live_ws_deps.contains_key(&dep.rel_path) {
                 continue;
             }
+            let (want_digest, want_size, want_mode, want_content_digest, force_mat) = if let Some(
+                &(d, sz, md, rd),
+            ) =
+                expected_cas_ws_deps.get(&dep.rel_path)
+            {
+                (d, sz, md, rd.unwrap_or(d), true)
+            } else {
+                // Ironclad soundness invariant: NEVER materialize any
+                // workspace or vendored local crate artifact from a
+                // downstream plan's `dep.digest` (which may have been
+                // recorded in a foreign worktree!). Every local crate must
+                // be rebuilt, live-verified, or backed by its own clean
+                // non-pinned plan in `expected_cas_ws_deps`.
+                if is_unverified_workspace_dep(&dep.rel_path, &by_stem, &mut is_workspace_crate) {
+                    store.count("unverified_ws_dep_fallback", 1);
+                    fallback_log(
+                        &mut store,
+                        "dt_fb_upstream_plan",
+                        "refused to materialize unverified workspace crate from downstream plan",
+                    );
+                    return Ok(None);
+                }
+                (
+                    dep.digest,
+                    dep.size,
+                    dep.mode,
+                    dep.rlib_digest.unwrap_or(dep.digest),
+                    false,
+                )
+            };
             if materialized_rel.contains(&dep.rel_path) {
+                if materialized_digests
+                    .get(&dep.rel_path)
+                    .is_some_and(|&prev| prev != want_content_digest)
+                {
+                    store.count("unverified_ws_dep_fallback", 1);
+                    fallback_log(
+                        &mut store,
+                        "dt_fb_upstream_plan",
+                        "conflicting dependency digests across dirty plans",
+                    );
+                    return Ok(None);
+                }
                 continue;
             }
-            let (want_digest, want_size, want_mode, force_mat) =
-                if let Some(&(d, sz, md)) = expected_cas_ws_deps.get(&dep.rel_path) {
-                    (d, sz, md, true)
-                } else {
-                    (dep.digest, dep.size, dep.mode, false)
-                };
             let live_path = effective_target.join(&dep.rel_path);
-            let live_matches = if force_mat {
-                false
-            } else if let Ok(meta) = fs::symlink_metadata(&live_path)
-                && meta.is_file()
-            {
-                let s = Stamp::of(&meta);
+            let live_meta = if force_mat {
+                None
+            } else {
+                fs::symlink_metadata(&live_path)
+                    .ok()
+                    .filter(|m| m.is_file())
+            };
+            let live_matches = if let Some(ref meta) = live_meta {
+                let s = Stamp::of(meta);
                 (meta.len() == want_size && stamps.get(&s) == Some(want_digest))
                     || dep
                         .rlib_digest
@@ -3939,6 +4144,28 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             };
             if live_matches {
                 continue;
+            }
+            // If `effective_target` already holds a compiled crate artifact
+            // (`.rlib`/`.rmeta`/`.so`) at this Cargo-hashed path whose content
+            // disagrees with a downstream plan's `dep.digest` (e.g. a pinned
+            // vendored/excluded or non-deterministic dep whose own `BuildPlan`
+            // is absent), NEVER shadow the checkout's live artifact with a
+            // foreign CAS copy (which could link foreign code or split
+            // `.rlib`/`.rmeta` SVHs into `required to be available in rlib format`).
+            if !force_mat
+                && live_meta.is_some()
+                && matches!(
+                    dep.rel_path.extension().and_then(OsStr::to_str),
+                    Some("rlib" | "rmeta" | "so")
+                )
+            {
+                store.count("unverified_ws_dep_fallback", 1);
+                fallback_log(
+                    &mut store,
+                    "dt_fb_upstream_plan",
+                    "refused to shadow live crate artifact with differing downstream dep",
+                );
+                return Ok(None);
             }
             let dest = overlay_target.join(&dep.rel_path);
             if !store.materialize_raw_object(&want_digest, want_size, want_mode, &dest)? {
@@ -3952,8 +4179,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             if let Some(parent) = dep.rel_path.parent() {
                 materialized_dirs.insert(parent.to_path_buf());
             }
-            materialized_digests
-                .insert(dep.rel_path.clone(), dep.rlib_digest.unwrap_or(want_digest));
+            materialized_digests.insert(dep.rel_path.clone(), want_content_digest);
             materialized_rel.insert(dep.rel_path.clone());
         }
     }
@@ -4143,13 +4369,15 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                 let reused =
                     try_reuse_cached_unit(&local_unit, fp, &stem_out, &workspace_root, &stamps)
                         .or_else(|| {
-                            try_reuse_cached_unit(
-                                &shared_unit,
-                                fp,
-                                &stem_out,
-                                &workspace_root,
-                                &stamps,
-                            )
+                            (!plan.pinned).then(|| {
+                                try_reuse_cached_unit(
+                                    &shared_unit,
+                                    fp,
+                                    &stem_out,
+                                    &workspace_root,
+                                    &stamps,
+                                )
+                            })?
                         });
                 if let Some(hit) = reused {
                     if !parsed.quiet && !hit.stderr.is_empty() {
@@ -4507,16 +4735,36 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                     &workspace_root,
                     &stamps,
                 );
-                let _ = save_cached_unit(
-                    &shared_unit,
-                    fp,
-                    &item.primary_path,
-                    item.rmeta_path.as_deref(),
-                    &item.depfile,
-                    &item.stderr,
-                    &workspace_root,
-                    &stamps,
-                );
+                // Only publish portable (non-pinned) units to the cross-worktree
+                // shared cache: scan emitted artifacts for workspace/target/
+                // overlay paths so checkout-specific binaries/rlibs (e.g.
+                // `env!("CARGO_MANIFEST_DIR")`) are never shared across trees.
+                let portable_shared = !plan.pinned && {
+                    let needles: [&[u8]; 4] = [
+                        workspace_root.as_os_str().as_bytes(),
+                        effective_target.as_os_str().as_bytes(),
+                        overlay_deps.as_os_str().as_bytes(),
+                        overlay_target.as_os_str().as_bytes(),
+                    ];
+                    let primary_ok = scan::digest_file(&item.primary_path, &needles)
+                        .is_ok_and(|(_, _, hits)| hits.is_empty());
+                    let rmeta_ok = item.rmeta_path.as_deref().is_none_or(|rp| {
+                        scan::digest_file(rp, &needles).is_ok_and(|(_, _, hits)| hits.is_empty())
+                    });
+                    primary_ok && rmeta_ok
+                };
+                if portable_shared {
+                    let _ = save_cached_unit(
+                        &shared_unit,
+                        fp,
+                        &item.primary_path,
+                        item.rmeta_path.as_deref(),
+                        &item.depfile,
+                        &item.stderr,
+                        &workspace_root,
+                        &stamps,
+                    );
+                }
                 d1
             } else {
                 rlib_digest_fast(&item.primary_path, &stamps)
@@ -4694,8 +4942,121 @@ mod tests {
             BuildRustcFallback::ExternOrLinker
         );
         assert_eq!(
+            classify_rustc_failure(
+                b"error: crate `shiftup_pdf` required to be available in rlib format, but was not found in this form"
+            ),
+            BuildRustcFallback::ExternOrLinker
+        );
+        assert_eq!(
+            classify_rustc_failure(
+                b"error[E0460]: found possibly newer version of crate `pdf_inspector` which `shiftup_pdf` depends on"
+            ),
+            BuildRustcFallback::ExternOrLinker
+        );
+        assert_eq!(
             classify_rustc_failure(b"error: current compile error\n --> tests/verdict.rs:1:1"),
             BuildRustcFallback::None
         );
+    }
+
+    #[test]
+    fn build_plan_v2_preserves_pinned_and_rmeta_and_refuses_unverified_ws_deps() {
+        let mut plan = BuildPlan {
+            version: BUILD_PLAN_VERSION,
+            recorded_at_secs: 1_700_000_000,
+            package_name: "up".into(),
+            package_manifest: PathBuf::from("up/Cargo.toml"),
+            crate_name: "up".into(),
+            target_kind: "lib".into(),
+            test_harness: false,
+            crate_root: PathBuf::from("up/src/lib.rs"),
+            extra_filename: "-0123456789abcdef".into(),
+            produced_stem: "libup-0123456789abcdef".into(),
+            profile_deps_rel: PathBuf::from("debug/deps"),
+            emit_arg: "dep-info,metadata,link".into(),
+            primary_artifact_rel: PathBuf::from("debug/deps/libup-0123456789abcdef.rlib"),
+            primary_artifact_digest: Some([0x11; 32]),
+            primary_rlib_digest: Some([0x22; 32]),
+            primary_artifact_size: 4096,
+            primary_artifact_mode: 0o644,
+            produced_rmeta_rel: Some(PathBuf::from("debug/deps/libup-0123456789abcdef.rmeta")),
+            produced_rmeta_digest: Some([0x33; 32]),
+            produced_rmeta_size: 1024,
+            produced_rmeta_mode: 0o644,
+            pinned: true,
+            program: PathBuf::from("/usr/bin/rustc"),
+            rustc_stamp: [1, 2, 3, 4],
+            args: Vec::new(),
+            cwd: PathBuf::new(),
+            env: Vec::new(),
+            out_dir_rel: None,
+            sources: Vec::new(),
+            externs: Vec::new(),
+            target_deps: Vec::new(),
+            guard_files: Vec::new(),
+            external_guards: Vec::new(),
+            has_untracked_build_script: false,
+            watched_env: Vec::new(),
+            captured_target_dir: PathBuf::from("/tmp/target"),
+            state_recipe: None,
+            captured_inc_mark: None,
+            exec_target: None,
+        };
+        let enc = plan.encode().expect("encode v2 BuildPlan");
+        let dec = BuildPlan::decode(&enc).expect("decode v2 BuildPlan");
+        assert!(dec.pinned);
+        assert_eq!(dec.produced_rmeta_size, 1024);
+        assert_eq!(dec.produced_rmeta_mode, 0o644);
+        assert_eq!(dec.produced_rmeta_digest, Some([0x33; 32]));
+
+        // Legacy v1 `BuildPlan`s lacking `pinned` / `produced_rmeta_size` are rejected.
+        plan.version = 1;
+        let legacy_enc = plan.encode().expect("encode v1 BuildPlan");
+        assert!(BuildPlan::decode(&legacy_enc).is_none());
+
+        // Existing v1 `DirectTestBinding`s remain valid across the 0.22.22 upgrade.
+        let binding = DirectTestBinding {
+            version: BINDING_VERSION,
+            recorded_at_secs: 1_700_000_000,
+            target_stem: "suite-0123456789abcdef".into(),
+            exec_target: ExecTarget {
+                kind: "test".into(),
+                target_name: "suite".into(),
+                crate_name: "suite".into(),
+                pkg_name: "app".into(),
+                exe_rel: PathBuf::from("debug/deps/suite-0123456789abcdef"),
+                source_rel: None,
+                manifest_dir_rel: PathBuf::from("app"),
+                test_label: None,
+                cargo_exe: None,
+                extra_env: Vec::new(),
+                lib_dirs: Vec::new(),
+            },
+        };
+        let b_enc = binding.encode().expect("encode v1 DirectTestBinding");
+        assert!(DirectTestBinding::decode(&b_enc).is_some());
+
+        // Step 5 guard refuses any workspace crate (by stem OR by workspace crate name)
+        // while allowing third-party crates.io dependencies.
+        let mut by_stem = HashMap::new();
+        by_stem.insert("libup-0123456789abcdef".to_owned(), 0usize);
+        let mut is_ws = |name: &str| name == "up" || name == "shiftup_db";
+        assert!(is_unverified_workspace_dep(
+            Path::new("debug/deps/libup-0123456789abcdef.rmeta"),
+            &by_stem,
+            &mut is_ws
+        ));
+        assert!(is_unverified_workspace_dep(
+            Path::new(
+                "debug/build/shiftup-db/1b7d03342e29df3a/out/libshiftup_db-1b7d03342e29df3a.rmeta"
+            ),
+            &by_stem,
+            &mut is_ws
+        ));
+        assert!(!is_unverified_workspace_dep(
+            Path::new("debug/deps/libserde-aaaaaaaaaaaaaaaa.rmeta"),
+            &by_stem,
+            &mut is_ws
+        ));
     }
 }

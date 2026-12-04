@@ -15937,3 +15937,716 @@ fn main() {
     .unwrap();
     assert_eq!(stats_final["counters"]["diag_slow_goal"].as_u64(), Some(2));
 }
+
+#[test]
+fn direct_test_never_materializes_foreign_rmeta_or_pinned_crate_across_worktrees() {
+    let dir = scratch();
+    let repo = dir.path().join("wt_b9");
+    let cache = dir.path().join("cache");
+
+    // 3-crate workspace modeled directly after the production b19/b2/b9 incident:
+    // - `up`: pinned workspace lib embedding `env!("CARGO_MANIFEST_DIR")` and a
+    //   `Claim::Claimed` enum variant.
+    // - `helper`: non-pinned workspace lib with an `#[inline(always)]` function
+    //   whose body diverges across worktrees while keeping the same API.
+    // - `mid`: workspace lib depending on `up` and `helper`.
+    // - `app`: integration test `--test suite` asserting exact API, inlined body,
+    //   and current checkout path.
+    write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"up\", \"helper\", \"mid\", \"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        repo.join(".cargo/config.toml"),
+        "[env]\nSHIFTUP_LIKE_ENV = \"on\"\n",
+    );
+    write(
+        repo.join("up/Cargo.toml"),
+        "[package]\nname = \"up\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        repo.join("up/src/lib.rs"),
+        r#"
+pub enum Claim {
+    Claimed,
+}
+
+pub fn make_claim() -> Claim {
+    Claim::Claimed
+}
+
+pub fn checkout_dir() -> &'static str {
+    env!("CARGO_MANIFEST_DIR")
+}
+"#,
+    );
+    write(
+        repo.join("helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        repo.join("helper/src/lib.rs"),
+        r#"
+#[inline(always)]
+pub fn inlined_tag() -> &'static str {
+    "base"
+}
+"#,
+    );
+    write(
+        repo.join("mid/Cargo.toml"),
+        "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nup = { path = \"../up\" }\nhelper = { path = \"../helper\" }\n",
+    );
+    write(
+        repo.join("mid/src/lib.rs"),
+        r#"
+pub fn check_claim() -> &'static str {
+    match up::make_claim() {
+        up::Claim::Claimed => "claimed-unit",
+    }
+}
+
+pub fn mid_helper_tag() -> &'static str {
+    helper::inlined_tag()
+}
+
+pub fn mid_marker() -> &'static str {
+    "init"
+}
+"#,
+    );
+    write(
+        repo.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nup = { path = \"../up\" }\nmid = { path = \"../mid\" }\n",
+    );
+    write(repo.join("app/src/lib.rs"), "");
+    write(
+        repo.join("app/tests/suite.rs"),
+        r#"
+#[test]
+fn verifies_own_tree_and_api() {
+    assert_eq!(std::env::var("SHIFTUP_LIKE_ENV").as_deref(), Ok("on"));
+    assert_eq!(mid::check_claim(), "claimed-unit");
+    assert_eq!(mid::mid_helper_tag(), "base");
+    let expected_suffix = std::env::var("EXPECT_WORKTREE_SUFFIX").unwrap();
+    let got = up::checkout_dir();
+    assert!(
+        got.ends_with(&expected_suffix),
+        "pinned crate embedded foreign checkout: got={got}, expected suffix={expected_suffix}"
+    );
+}
+"#,
+    );
+
+    let git_ok = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed: {}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    assert!(
+        Command::new("cargo")
+            .current_dir(&repo)
+            .env_remove("CARGO_TARGET_DIR")
+            .args(["generate-lockfile", "--quiet"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+    let wt_b2 = dir.path().join("wt_b2");
+    let wt_b19 = dir.path().join("wt_b19");
+    let wt_b20 = dir.path().join("wt_b20");
+    git_ok(
+        &repo,
+        &["worktree", "add", "-q", wt_b2.to_str().unwrap(), "HEAD"],
+    );
+    git_ok(
+        &repo,
+        &["worktree", "add", "-q", wt_b19.to_str().unwrap(), "HEAD"],
+    );
+    git_ok(
+        &repo,
+        &["worktree", "add", "-q", wt_b20.to_str().unwrap(), "HEAD"],
+    );
+
+    let jato_exe = env!("CARGO_BIN_EXE_jato");
+    let run_jato = |work: &Path, suffix: &str, direct_test: &str, args: &[&str]| {
+        Command::new(jato_exe)
+            .current_dir(work)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env("JATO_DIRECT_TEST", direct_test)
+            .env("JATO_DIRECT_EXEC", "1")
+            .env("EXPECT_WORKTREE_SUFFIX", suffix)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. `wt_b9` runs on base sources -> records `BuildPlan` for `up` (pinned to
+    //    `wt_b9`), `helper` (`"base"`), `mid`, and `suite` + `DirectTestBinding`
+    //    into repo-wide `SCOPE_BUILD_REPO`.
+    let out_b9 = run_jato(
+        &repo,
+        "wt_b9/up",
+        "1",
+        &["test", "-p", "app", "--test", "suite"],
+    );
+    assert!(
+        out_b9.status.success(),
+        "wt_b9 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_b9.stdout),
+        String::from_utf8_lossy(&out_b9.stderr)
+    );
+
+    // Ensure `wt_b2`'s `BuildPlan` has a strictly newer `recorded_at_secs` so
+    // `load_workspace_build_plans` ranks `wt_b2`'s `mid` plan ahead of `wt_b9`'s.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    // 2. `wt_b2` changes `up::Claim::Claimed` to a tuple variant (breaking API)
+    //    AND changes `helper::inlined_tag()` body to `"from_b2"` (API-compatible
+    //    silent body divergence!), updates `mid` & `suite` to match, and runs
+    //    Cargo (`JATO_DIRECT_TEST=0`, like a Cargo build/fallback) -> records
+    //    newer `wt_b2` `BuildPlan` for `mid` whose `target_deps` points at
+    //    `wt_b2`'s `libup.rmeta` and `libhelper.rmeta`!
+    write(
+        wt_b2.join("up/src/lib.rs"),
+        r#"
+pub enum Claim {
+    Claimed(u32),
+}
+
+pub fn make_claim() -> Claim {
+    Claim::Claimed(7)
+}
+
+pub fn checkout_dir() -> &'static str {
+    env!("CARGO_MANIFEST_DIR")
+}
+"#,
+    );
+    write(
+        wt_b2.join("helper/src/lib.rs"),
+        r#"
+#[inline(always)]
+pub fn inlined_tag() -> &'static str {
+    "from_b2"
+}
+"#,
+    );
+    write(
+        wt_b2.join("mid/src/lib.rs"),
+        r#"
+pub fn check_claim() -> &'static str {
+    match up::make_claim() {
+        up::Claim::Claimed(_) => "claimed-tuple",
+    }
+}
+
+pub fn mid_helper_tag() -> &'static str {
+    helper::inlined_tag()
+}
+
+pub fn mid_marker() -> &'static str {
+    "b2"
+}
+"#,
+    );
+    write(
+        wt_b2.join("app/tests/suite.rs"),
+        r#"
+#[test]
+fn verifies_own_tree_and_api() {
+    assert_eq!(std::env::var("SHIFTUP_LIKE_ENV").as_deref(), Ok("on"));
+    assert_eq!(mid::check_claim(), "claimed-tuple");
+    assert_eq!(mid::mid_helper_tag(), "from_b2");
+    let expected_suffix = std::env::var("EXPECT_WORKTREE_SUFFIX").unwrap();
+    let got = up::checkout_dir();
+    assert!(got.ends_with(&expected_suffix), "got={got}");
+}
+"#,
+    );
+    let out_b2 = run_jato(
+        &wt_b2,
+        "wt_b2/up",
+        "0",
+        &["test", "-p", "app", "--test", "suite"],
+    );
+    assert!(
+        out_b2.status.success(),
+        "wt_b2 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_b2.stdout),
+        String::from_utf8_lossy(&out_b2.stderr)
+    );
+
+    // 3. `wt_b19` keeps base `up` (unit `Claim::Claimed`) and base `helper`
+    //    (`"base"`), edits ONLY `mid` (making `mid` dirty so `wt_b2`'s newer
+    //    relocated `mid` plan is selected!), runs `jato check --workspace` (so
+    //    `target/` exists without `libup.rlib` or `libhelper.rlib`), and then
+    //    runs `jato test -p app --test suite`.
+    //    On 0.22.21 this fails with `E0532` (seeing `wt_b2`'s tuple `Claim::Claimed`)
+    //    AND materializes `wt_b9`'s pinned `libup.rlib` and `wt_b2`'s `libhelper.rmeta`!
+    write(
+        wt_b19.join("mid/src/lib.rs"),
+        r#"
+pub fn check_claim() -> &'static str {
+    match up::make_claim() {
+        up::Claim::Claimed => "claimed-unit",
+    }
+}
+
+pub fn mid_helper_tag() -> &'static str {
+    helper::inlined_tag()
+}
+
+pub fn mid_marker() -> &'static str {
+    "b19-edit"
+}
+"#,
+    );
+    write(
+        wt_b19.join("app/tests/suite.rs"),
+        r#"
+// b19 edit so `suite` is also dirty and loads the newest relocated BuildPlan
+#[test]
+fn verifies_own_tree_and_api() {
+    assert_eq!(std::env::var("SHIFTUP_LIKE_ENV").as_deref(), Ok("on"));
+    assert_eq!(mid::check_claim(), "claimed-unit");
+    assert_eq!(mid::mid_helper_tag(), "base");
+    let expected_suffix = std::env::var("EXPECT_WORKTREE_SUFFIX").unwrap();
+    let got = up::checkout_dir();
+    assert!(
+        got.ends_with(&expected_suffix),
+        "pinned crate embedded foreign checkout: got={got}, expected suffix={expected_suffix}"
+    );
+}
+"#,
+    );
+    let chk_b19 = run_jato(&wt_b19, "wt_b19/up", "1", &["check", "--workspace"]);
+    assert!(
+        chk_b19.status.success(),
+        "wt_b19 check failed:\n{}",
+        String::from_utf8_lossy(&chk_b19.stderr)
+    );
+    let count = |name: &str| -> u64 {
+        let out = Command::new(jato_exe)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .args(["stats", "--json"])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["counters"][name].as_u64().unwrap_or(0)
+    };
+
+    let dt_before_b19 = count("direct_test_direct");
+    let out_b19 = run_jato(
+        &wt_b19,
+        "wt_b19/up",
+        "1",
+        &["test", "-p", "app", "--test", "suite"],
+    );
+    assert!(
+        out_b19.status.success(),
+        "wt_b19 direct_test must never see wt_b2's .rmeta or wt_b9's pinned .rlib:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_b19.stdout),
+        String::from_utf8_lossy(&out_b19.stderr)
+    );
+    assert_eq!(
+        count("direct_test_direct"),
+        dt_before_b19 + 1,
+        "wt_b19 should succeed on direct_test (rebuilding pinned `up` + dirty `mid`/`app`/`suite`, materializing clean non-pinned `helper`)"
+    );
+
+    // 4. `wt_b20` makes the EXACT same edit to `mid` as `wt_b19` (same
+    //    fingerprint!) and runs `jato test -p app --test suite`. It must NEVER
+    //    reuse `wt_b19`'s pinned `up` artifact via `<cache>/direct-test/shared/`,
+    //    so `up::checkout_dir()` must end with `wt_b20/up`!
+    write(
+        wt_b20.join("mid/src/lib.rs"),
+        r#"
+pub fn check_claim() -> &'static str {
+    match up::make_claim() {
+        up::Claim::Claimed => "claimed-unit",
+    }
+}
+
+pub fn mid_helper_tag() -> &'static str {
+    helper::inlined_tag()
+}
+
+pub fn mid_marker() -> &'static str {
+    "b19-edit"
+}
+"#,
+    );
+    let out_b20 = run_jato(
+        &wt_b20,
+        "wt_b20/up",
+        "1",
+        &["test", "-p", "app", "--test", "suite"],
+    );
+    assert!(
+        out_b20.status.success(),
+        "wt_b20 must never reuse wt_b19's pinned `up` via shared unit cache:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_b20.stdout),
+        String::from_utf8_lossy(&out_b20.stderr)
+    );
+    assert_eq!(
+        count("direct_test_direct"),
+        dt_before_b19 + 2,
+        "wt_b20 should also succeed directly without reusing wt_b19's pinned `up`"
+    );
+
+    // 5. Silent API-compatible body-change & `stale_down` `.rmeta` test:
+    //    `wt_b19` builds a clean target via Cargo (`helper = "base"`, `mid`
+    //    unedited vs `wt_b19`), then `wt_b2` edits ONLY `helper` body to
+    //    `"from_b2_api_compat"` while keeping `up` & `mid` identical to
+    //    `wt_b19` and runs Cargo (so `wt_b2`'s newer `mid` BuildPlan has
+    //    matching sources for `wt_b19` but recorded `wt_b2`'s `libhelper.rmeta`!).
+    //    Back in `wt_b19` (where `helper` is still `"base"`), edit ONLY
+    //    `app/tests/suite.rs` and run `jato test -p app --test suite`:
+    //    `stale_down` must detect the `.rmeta` mismatch on clean `mid` (even
+    //    though `mid` only read `libhelper.rmeta`, not `.rlib`), rebuild `mid`,
+    //    and pass `mid::mid_helper_tag() == "base"`!
+    let out_b19_cargo = run_jato(
+        &wt_b19,
+        "wt_b19/up",
+        "0",
+        &["test", "-p", "app", "--test", "suite"],
+    );
+    assert!(
+        out_b19_cargo.status.success(),
+        "wt_b19 Cargo baseline failed:\n{}",
+        String::from_utf8_lossy(&out_b19_cargo.stderr)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write(
+        wt_b2.join("up/src/lib.rs"),
+        &fs::read_to_string(wt_b19.join("up/src/lib.rs")).unwrap(),
+    );
+    write(
+        wt_b2.join("mid/src/lib.rs"),
+        &fs::read_to_string(wt_b19.join("mid/src/lib.rs")).unwrap(),
+    );
+    write(
+        wt_b2.join("helper/src/lib.rs"),
+        "#[inline(always)]\npub fn inlined_tag() -> &'static str { \"from_b2_api_compat\" }\n",
+    );
+    write(
+        wt_b2.join("app/tests/suite.rs"),
+        r#"
+#[test]
+fn verifies_own_tree_and_api() {
+    assert_eq!(mid::mid_helper_tag(), "from_b2_api_compat");
+}
+"#,
+    );
+    let out_b2_compat = run_jato(
+        &wt_b2,
+        "wt_b2/up",
+        "0",
+        &["test", "-p", "app", "--test", "suite"],
+    );
+    assert!(
+        out_b2_compat.status.success(),
+        "wt_b2 api-compat baseline failed:\n{}",
+        String::from_utf8_lossy(&out_b2_compat.stderr)
+    );
+
+    // Edit ONLY `suite.rs` in `wt_b19` and remove `libmid-*.rlib` so `wt_b19`
+    // has to choose between `wt_b2`'s newer `mid` BuildPlan (matching `mid`
+    // sources, built against `from_b2_api_compat` `.rmeta`) vs rebuilding `mid`
+    // against `wt_b19`'s `"base"` `helper.rmeta`!
+    write(
+        wt_b19.join("app/tests/suite.rs"),
+        r#"
+// trigger suite rebuild while keeping mid sources untouched
+#[test]
+fn verifies_own_tree_and_api() {
+    assert_eq!(std::env::var("SHIFTUP_LIKE_ENV").as_deref(), Ok("on"));
+    assert_eq!(mid::check_claim(), "claimed-unit");
+    assert_eq!(mid::mid_helper_tag(), "base");
+    let expected_suffix = std::env::var("EXPECT_WORKTREE_SUFFIX").unwrap();
+    let got = up::checkout_dir();
+    assert!(got.ends_with(&expected_suffix), "got={got}");
+}
+"#,
+    );
+    let mut removed_mid = false;
+    let mut stack = vec![wt_b19.join("target")];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with("libmid-") && (n.ends_with(".rlib") || n.ends_with(".rmeta"))
+                })
+            {
+                let _ = fs::remove_file(p);
+                removed_mid = true;
+            }
+        }
+    }
+    assert!(
+        removed_mid,
+        "expected to remove wt_b19's live libmid artifacts"
+    );
+
+    let out_b19_stale = run_jato(
+        &wt_b19,
+        "wt_b19/up",
+        "1",
+        &["test", "-p", "app", "--test", "suite"],
+    );
+    assert!(
+        out_b19_stale.status.success(),
+        "stale_down must catch .rmeta mismatch on clean intermediate `mid`:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_b19_stale.stdout),
+        String::from_utf8_lossy(&out_b19_stale.stderr)
+    );
+
+    // 6. Verify `unverified_ws_dep_fallback` is always exposed in `jato stats --json`.
+    let stats_json: Value = serde_json::from_slice(
+        &Command::new(jato_exe)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .args(["stats", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        stats_json["counters"]["unverified_ws_dep_fallback"].as_u64(),
+        Some(0),
+        "unverified_ws_dep_fallback must be seeded at 0 in stats --json"
+    );
+}
+
+#[test]
+fn direct_test_handles_pinned_vendored_excluded_crate_without_rlib_rmeta_mismatch() {
+    let tmp = scratch();
+    let cache = tmp.path().join("cache");
+    let wt_b30 = tmp.path().join("wt_b30");
+    let wt_b2 = tmp.path().join("wt_b2");
+    let wt_b18 = tmp.path().join("wt_b18");
+    let jato_exe = env!("CARGO_BIN_EXE_jato");
+
+    let git_ok = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed:\n{}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Reproduce `b18`: `vendor/pdf_like` is in `[workspace] exclude` (vendored
+    // path crate like `crates/shiftup-pdf/vendor/pdf-inspector`) and embeds
+    // `CARGO_MANIFEST_DIR` (pinned!). `pdf_wrap` depends on `pdf_like`, `app`
+    // depends on `pdf_wrap`, and integration test `bdd` links `app`.
+    write(
+        wt_b30.join("Cargo.toml"),
+        r#"[workspace]
+members = ["pdf_wrap", "app"]
+exclude = ["pdf_wrap/vendor/pdf_like"]
+resolver = "2"
+"#,
+    );
+    write(
+        wt_b30.join("pdf_wrap/vendor/pdf_like/Cargo.toml"),
+        r#"[package]
+name = "pdf-like"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write(
+        wt_b30.join("pdf_wrap/vendor/pdf_like/src/lib.rs"),
+        r#"
+pub fn manifest_dir() -> &'static str {
+    env!("CARGO_MANIFEST_DIR")
+}
+
+pub fn version_tag() -> &'static str {
+    "v1"
+}
+"#,
+    );
+    write(
+        wt_b30.join("pdf_wrap/Cargo.toml"),
+        r#"[package]
+name = "pdf-wrap"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pdf-like = { path = "vendor/pdf_like" }
+"#,
+    );
+    write(
+        wt_b30.join("pdf_wrap/src/lib.rs"),
+        r#"
+pub fn describe() -> (&'static str, &'static str) {
+    (pdf_like::manifest_dir(), pdf_like::version_tag())
+}
+"#,
+    );
+    write(
+        wt_b30.join("app/Cargo.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pdf-wrap = { path = "../pdf_wrap" }
+"#,
+    );
+    write(
+        wt_b30.join("app/src/lib.rs"),
+        r#"
+pub fn app_info() -> (&'static str, &'static str, &'static str) {
+    let (dir, tag) = pdf_wrap::describe();
+    (dir, tag, "base")
+}
+"#,
+    );
+    write(
+        wt_b30.join("app/tests/bdd.rs"),
+        r#"
+#[test]
+fn links_and_uses_own_vendored_crate() {
+    let (dir, tag, app_tag) = app::app_info();
+    let expected = std::env::var("EXPECT_SUFFIX").unwrap();
+    assert!(
+        dir.ends_with(&expected),
+        "vendored pinned crate came from wrong worktree: got={dir}, expected suffix={expected}"
+    );
+    assert_eq!(tag, "v1");
+    assert!(!app_tag.is_empty());
+}
+"#,
+    );
+
+    git_ok(&wt_b30, &["init", "-q"]);
+    git_ok(&wt_b30, &["config", "user.email", "test@example.com"]);
+    git_ok(&wt_b30, &["config", "user.name", "Test"]);
+    git_ok(&wt_b30, &["add", "."]);
+    git_ok(&wt_b30, &["commit", "-q", "-m", "init"]);
+    git_ok(
+        &wt_b30,
+        &["worktree", "add", "-q", "-b", "b2", wt_b2.to_str().unwrap()],
+    );
+    git_ok(
+        &wt_b30,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "b18",
+            wt_b18.to_str().unwrap(),
+        ],
+    );
+
+    let run_jato = |dir: &Path, suffix: &str, direct: &str, args: &[&str]| {
+        Command::new(jato_exe)
+            .current_dir(dir)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env("JATO_DIRECT_TEST", direct)
+            .env("EXPECT_SUFFIX", suffix)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. `wt_b30` builds via Cargo, recording pinned `pdf_like` + `pdf_wrap` + `app` + `bdd`.
+    let out_b30 = run_jato(
+        &wt_b30,
+        "wt_b30/pdf_wrap/vendor/pdf_like",
+        "0",
+        &["test", "-p", "app", "--test", "bdd"],
+    );
+    assert!(
+        out_b30.status.success(),
+        "wt_b30 failed:\n{}",
+        String::from_utf8_lossy(&out_b30.stderr)
+    );
+
+    // 2. `wt_b2` builds with its own checkout path (different pinned `pdf_like`
+    //    SVH -> different `pdf_wrap` `.rmeta`/`.rlib` SVH!) and newer timestamp.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let out_b2 = run_jato(
+        &wt_b2,
+        "wt_b2/pdf_wrap/vendor/pdf_like",
+        "0",
+        &["test", "-p", "app", "--test", "bdd"],
+    );
+    assert!(
+        out_b2.status.success(),
+        "wt_b2 failed:\n{}",
+        String::from_utf8_lossy(&out_b2.stderr)
+    );
+
+    // 3. `wt_b18` edits ONLY `app/src/lib.rs` (never touching `pdf_like` or
+    //    `pdf_wrap`!) and runs `jato test -p app --test bdd` with direct_test on.
+    //    In 0.22.21, `wt_b18` mixed `wt_b30`'s `.rlib` with `wt_b2`'s `.rmeta`
+    //    and aborted linking with `crate pdf_wrap/pdf_like required to be
+    //    available in rlib format`. In 0.22.22, pinned `pdf_like` and its
+    //    dependent `pdf_wrap` are rebuilt cleanly for `wt_b18`, so `direct_test`
+    //    succeeds and runs `wt_b18`'s own `pdf_like`!
+    write(
+        wt_b18.join("app/src/lib.rs"),
+        r#"
+pub fn app_info() -> (&'static str, &'static str, &'static str) {
+    let (dir, tag) = pdf_wrap::describe();
+    (dir, tag, "b18-edit")
+}
+"#,
+    );
+    let out_b18 = run_jato(
+        &wt_b18,
+        "wt_b18/pdf_wrap/vendor/pdf_like",
+        "1",
+        &["test", "-p", "app", "--test", "bdd"],
+    );
+    assert!(
+        out_b18.status.success(),
+        "wt_b18 must never hit rlib/rmeta SVH mismatch on pinned vendored excluded crate:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_b18.stdout),
+        String::from_utf8_lossy(&out_b18.stderr)
+    );
+}

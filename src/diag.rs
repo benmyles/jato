@@ -199,6 +199,8 @@ struct CheckPlan {
     /// (differing at most in `--remap-path-prefix`) before adopting `id.mark`.
     #[serde(default)]
     captured_inc_mark: Option<[u8; 8]>,
+    #[serde(default)]
+    pinned: bool,
 }
 
 impl CheckPlan {
@@ -323,7 +325,8 @@ impl CheckPlan {
         buf.extend_from_slice(&self.recorded_at_secs.to_le_bytes());
         let flags = u8::from(self.is_clippy)
             | (u8::from(self.test_harness) << 1)
-            | (u8::from(self.is_metadata_only) << 2);
+            | (u8::from(self.is_metadata_only) << 2)
+            | (u8::from(self.pinned) << 3);
         buf.push(flags);
         push_str(&mut buf, &self.package_name);
         push_path(&mut buf, &self.package_manifest);
@@ -464,6 +467,7 @@ impl CheckPlan {
         let is_clippy = flags & 1 != 0;
         let test_harness = flags & 2 != 0;
         let is_metadata_only = flags & 4 != 0;
+        let pinned = flags & 8 != 0;
         let package_name = str_v(&mut cur)?;
         let package_manifest = path_v(&mut cur)?;
         let crate_name = str_v(&mut cur)?;
@@ -591,6 +595,7 @@ impl CheckPlan {
             state_recipe,
             is_metadata_only,
             captured_inc_mark,
+            pinned,
         })
     }
 
@@ -1918,6 +1923,7 @@ fn record_from_unit_inner(
             .then(|| crate::command::state_recipe(job, recipe)),
         is_metadata_only,
         captured_inc_mark,
+        pinned: !manifest.pins.is_empty(),
     };
 
     let mut plan = plan;
@@ -4213,6 +4219,18 @@ fn discover_pkg_non_default_targets(
 /// when its prior build ran unwatched under `JATO_BUSY` or was uncacheable) is
 /// never mistaken for an external third-party dependency.
 pub(crate) fn discover_workspace_member_crates(workspace_root: &Path) -> HashSet<String> {
+    discover_local_crates_inner(workspace_root, false)
+}
+
+/// Same as [`discover_workspace_member_crates`], plus crates living in
+/// `[workspace] exclude` directories inside `workspace_root` (such as vendored
+/// path dependencies like `vendor/pdf-inspector`, `vendor/chrono-tz`, or
+/// `[patch.crates-io]` crates).
+pub(crate) fn discover_local_repo_crates(workspace_root: &Path) -> HashSet<String> {
+    discover_local_crates_inner(workspace_root, true)
+}
+
+fn discover_local_crates_inner(workspace_root: &Path, include_excluded: bool) -> HashSet<String> {
     let mut out = HashSet::new();
     let root_manifest = workspace_root.join("Cargo.toml");
     let Ok(text) = fs::read_to_string(&root_manifest) else {
@@ -4232,6 +4250,13 @@ pub(crate) fn discover_workspace_member_crates(workspace_root: &Path) -> HashSet
             if exclude_dirs.contains(&dir) {
                 continue;
             }
+            if let Ok(m) = fs::read_to_string(dir.join("Cargo.toml")) {
+                collect_manifest_crate_names(&m, &mut out);
+            }
+        }
+    }
+    if include_excluded {
+        for dir in &exclude_dirs {
             if let Ok(m) = fs::read_to_string(dir.join("Cargo.toml")) {
                 collect_manifest_crate_names(&m, &mut out);
             }
@@ -5764,6 +5789,10 @@ fn try_direct_diag(
             dirty.insert(idx);
             continue;
         }
+        if up.pinned && loaded[idx].relocated && effective_target != up.captured_target_dir {
+            dirty.insert(idx);
+            continue;
+        }
         let mut needs_rebuild = false;
         let mut live_refs: Vec<(PathBuf, Digest)> = Vec::new();
         if let Some(deps) = rev_deps.get(&idx) {
@@ -5789,10 +5818,16 @@ fn try_direct_diag(
                         {
                             live_refs.push((rel.to_path_buf(), live_d));
                         } else if !live_path.is_file()
-                            && plans[dep_idx].target_deps.iter().any(|d| d.rel_path == rel)
+                            && let Some(d) = plans[dep_idx]
+                                .target_deps
+                                .iter()
+                                .find(|d| d.rel_path == rel)
+                            && store.has_object(&d.digest)
                             && up.recorded_at_secs <= plans[dep_idx].recorded_at_secs
                         {
-                            // Clean proc-macro `.so` in cold worktree: materialize from CAS.
+                            // Clean non-pinned proc-macro `.so` in cold worktree:
+                            // authorize its exact verified CAS object explicitly.
+                            expected_ws_rmeta.insert(rel.to_path_buf(), (d.digest, d.size, d.mode));
                         } else {
                             needs_rebuild = true;
                         }
@@ -5950,18 +5985,54 @@ fn try_direct_diag(
             {
                 continue;
             }
-            if materialized_rel.contains(&dep.rel_path) {
+            let (mat_rel, want_digest, want_size, want_mode, force_materialize, unverified_ws_dep) =
+                if let Some(&(d, sz, md)) = expected_ws_rmeta.get(&dep.rel_path) {
+                    (dep.rel_path.clone(), d, sz, md, true, false)
+                } else if dep.rel_path.extension() == Some(OsStr::new("rlib"))
+                    && let Some((alt_rel, &(d, sz, md))) = {
+                        let alt = dep.rel_path.with_extension("rmeta");
+                        expected_ws_rmeta.get(&alt).map(|v| (alt, v))
+                    }
+                {
+                    (alt_rel, d, sz, md, true, false)
+                } else if let Some((stem, _)) = artifact_crate_name(&dep.rel_path)
+                    && by_stem.contains_key(stem)
+                {
+                    // Ironclad soundness invariant: a tracked workspace crate
+                    // stem NOT in `rebuilt_stems`, `verified_live_ws_deps`, or
+                    // `expected_ws_rmeta` must NEVER be materialized from a
+                    // downstream plan's `dep.digest`.
+                    store.count("unverified_ws_dep_fallback", 1);
+                    return Ok(DirectOutcome::Fallback(
+                        "missing upstream workspace CheckPlan",
+                    ));
+                } else {
+                    let is_ws = artifact_crate_name(&dep.rel_path)
+                        .is_some_and(|(_, cname)| is_workspace_crate(cname));
+                    (
+                        dep.rel_path.clone(),
+                        dep.digest,
+                        dep.size,
+                        dep.mode,
+                        false,
+                        is_ws,
+                    )
+                };
+            if materialized_rel.contains(&mat_rel) {
+                if materialized_digests
+                    .get(&mat_rel)
+                    .is_some_and(|&prev| prev != want_digest)
+                {
+                    store.count("unverified_ws_dep_fallback", 1);
+                    return Ok(DirectOutcome::Fallback(
+                        "missing upstream workspace CheckPlan",
+                    ));
+                }
                 continue;
             }
-            let (want_digest, want_size, want_mode, force_materialize) =
-                if let Some(&(d, sz, md)) = expected_ws_rmeta.get(&dep.rel_path) {
-                    (d, sz, md, true)
-                } else {
-                    (dep.digest, dep.size, dep.mode, false)
-                };
             // Check whether the checkout's own `effective_target` already has
             // this exact artifact on disk (30 ns stamp check).
-            let live_path = effective_target.join(&dep.rel_path);
+            let live_path = effective_target.join(&mat_rel);
             let live_matches = if force_materialize {
                 false
             } else if let Ok(meta) = fs::symlink_metadata(&live_path)
@@ -5971,9 +6042,8 @@ fn try_direct_diag(
                 let s = Stamp::of(&meta);
                 stamps.get(&s) == Some(want_digest)
                     || (effective_target == plan.captured_target_dir
-                        && dep.rel_path.extension() == Some(OsStr::new("rlib"))
-                        && dep
-                            .rel_path
+                        && mat_rel.extension() == Some(OsStr::new("rlib"))
+                        && mat_rel
                             .file_stem()
                             .and_then(OsStr::to_str)
                             .is_none_or(|st| !by_stem.contains_key(st)))
@@ -5983,16 +6053,22 @@ fn try_direct_diag(
             if live_matches {
                 continue;
             }
+            if unverified_ws_dep {
+                store.count("unverified_ws_dep_fallback", 1);
+                return Ok(DirectOutcome::Fallback(
+                    "missing upstream workspace CheckPlan",
+                ));
+            }
             // Cold worktree or missing dep: materialize directly from CAS via reflink!
-            let dest = overlay_target.join(&dep.rel_path);
+            let dest = overlay_target.join(&mat_rel);
             if !store.materialize_raw_object(&want_digest, want_size, want_mode, &dest)? {
                 return Ok(DirectOutcome::Fallback("missing dependency object in CAS"));
             }
-            if let Some(parent) = dep.rel_path.parent() {
+            if let Some(parent) = mat_rel.parent() {
                 materialized_dirs.insert(parent.to_path_buf());
             }
-            materialized_digests.insert(dep.rel_path.clone(), want_digest);
-            materialized_rel.insert(dep.rel_path.clone());
+            materialized_digests.insert(mat_rel.clone(), want_digest);
+            materialized_rel.insert(mat_rel);
         }
     }
 
@@ -8220,6 +8296,7 @@ mod tests {
             state_recipe: None,
             is_metadata_only: true,
             captured_inc_mark: Some(*b"12345678"),
+            pinned: false,
         };
         let encoded = plan.encode().unwrap();
         let tid = plan.target_id_hash();
@@ -8474,6 +8551,7 @@ mod tests {
             state_recipe: None,
             is_metadata_only: true,
             captured_inc_mark: None,
+            pinned: false,
         };
         let store = Store::at(ws.join("cache")).unwrap();
         assert!(plan_guards_valid(
@@ -8691,6 +8769,7 @@ mod tests {
             state_recipe: Some([0x33; 32]),
             is_metadata_only: true,
             captured_inc_mark: Some(*b"12345678"),
+            pinned: false,
         };
 
         // 1. Binary JCP2 roundtrip & fast header timestamp peek.
@@ -8700,7 +8779,15 @@ mod tests {
         assert_eq!(dec.produced_rmeta_digest, Some(rmeta_digest));
         assert_eq!(dec.captured_inc_mark, Some(*b"12345678"));
         assert_eq!(dec.state_recipe, Some([0x33; 32]));
+        assert!(!dec.pinned);
         assert_eq!(CheckPlan::decode_recorded_at(&bin), plan.recorded_at_secs);
+
+        // Verify the `pinned` flag bit round-trips cleanly in JCP2 binary format.
+        let mut pinned_plan = plan.clone();
+        pinned_plan.pinned = true;
+        let pbin = pinned_plan.encode().expect("encode pinned JCP2");
+        let pdec = CheckPlan::decode(&pbin).expect("decode pinned JCP2");
+        assert!(pdec.pinned);
 
         // 2. Legacy 0.22.11 JSON plan in SCOPE_REPO seamlessly migrates into
         //    SCOPE_REPO_V2 + SCOPE_REPO_BY_RMETA and deletes legacy key.
@@ -8799,6 +8886,10 @@ exclude = ["crates/skipped"]
         assert!(found.contains("beta_lib"), "{found:?}");
         assert!(found.contains("extra_app"), "{found:?}");
         assert!(!found.contains("skipped_lib"), "{found:?}");
+
+        let found_all = discover_local_repo_crates(ws);
+        assert!(found_all.contains("alpha_core"), "{found_all:?}");
+        assert!(found_all.contains("skipped_lib"), "{found_all:?}");
     }
 
     #[test]
@@ -8853,6 +8944,7 @@ exclude = ["crates/skipped"]
             state_recipe: None,
             is_metadata_only: true,
             captured_inc_mark: None,
+            pinned: false,
         };
         let deny = os(&["-D", "warnings"]);
         assert!(effective_extra_args(&plan, &deny).is_empty());
@@ -8904,5 +8996,153 @@ exclude = ["crates/skipped"]
         );
         assert!(started.elapsed() < Duration::from_secs(6));
         assert!(!budget.was_slow_reported());
+    }
+
+    #[test]
+    fn diag_step4_refuses_unverified_workspace_dep_and_increments_guard_counter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(tmp.path()).unwrap();
+        let target = ws.join("target");
+        fs::create_dir_all(ws.join("app/src")).unwrap();
+        fs::create_dir_all(ws.join("vdep/src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\", \"vdep\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("app/src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            ws.join("vdep/Cargo.toml"),
+            "[package]\nname = \"vdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("vdep/src/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+
+        let fake_rustc = ws.join("fake-rustc");
+        fs::write(&fake_rustc, b"#!/bin/sh\nexit 0\n").unwrap();
+        let stamp = program_stamp(&fake_rustc).unwrap();
+        let mut store = Store::at(ws.join("cache")).unwrap();
+        let vdep_src_digest =
+            digest_file_fast(&ws.join("vdep/src/lib.rs"), store.stamps()).unwrap();
+        let app_src_digest = digest_file_fast(&ws.join("app/src/lib.rs"), store.stamps()).unwrap();
+
+        // Clean `vdep` plan under stem `libvdep-bbbb2222bbbb2222`.
+        let vdep_plan = CheckPlan {
+            version: CHECK_PLAN_VERSION,
+            recorded_at_secs: now_secs(),
+            is_clippy: false,
+            package_name: "vdep".into(),
+            package_manifest: PathBuf::from("vdep/Cargo.toml"),
+            crate_name: "vdep".into(),
+            target_kind: "lib".into(),
+            test_harness: false,
+            crate_root: PathBuf::from("vdep/src/lib.rs"),
+            extra_filename: "-bbbb2222bbbb2222".into(),
+            produced_rmeta_name: "libvdep-bbbb2222bbbb2222.rmeta".into(),
+            produced_stem: "libvdep-bbbb2222bbbb2222".into(),
+            produced_rmeta_digest: Some([0x22; 32]),
+            profile_deps_rel: PathBuf::from("debug/deps"),
+            program: fake_rustc.clone(),
+            rustc_stamp: stamp,
+            args: Vec::new(),
+            cwd: PathBuf::new(),
+            env: Vec::new(),
+            out_dir_rel: None,
+            sources: vec![SourceEntry {
+                rel_path: PathBuf::from("vdep/src/lib.rs"),
+                digest: vdep_src_digest,
+            }],
+            externs: Vec::new(),
+            target_deps: Vec::new(),
+            guard_files: Vec::new(),
+            watched_env: Vec::new(),
+            captured_target_dir: target.clone(),
+            state_recipe: None,
+            is_metadata_only: true,
+            captured_inc_mark: None,
+            pinned: false,
+        };
+        // `app` plan whose `target_deps` references a DIFFERENT stem for `vdep`
+        // (`libvdep-aaaa1111aaaa1111.rmeta`) that is missing on disk. Step 4
+        // must refuse to materialize `dep.digest` and increment
+        // `unverified_ws_dep_fallback`.
+        let app_plan = CheckPlan {
+            version: CHECK_PLAN_VERSION,
+            recorded_at_secs: now_secs(),
+            is_clippy: false,
+            package_name: "app".into(),
+            package_manifest: PathBuf::from("app/Cargo.toml"),
+            crate_name: "app".into(),
+            target_kind: "lib".into(),
+            test_harness: false,
+            crate_root: PathBuf::from("app/src/lib.rs"),
+            extra_filename: "-cccc3333cccc3333".into(),
+            produced_rmeta_name: "libapp-cccc3333cccc3333.rmeta".into(),
+            produced_stem: "libapp-cccc3333cccc3333".into(),
+            produced_rmeta_digest: Some([0x33; 32]),
+            profile_deps_rel: PathBuf::from("debug/deps"),
+            program: fake_rustc,
+            rustc_stamp: stamp,
+            args: Vec::new(),
+            cwd: PathBuf::new(),
+            env: Vec::new(),
+            out_dir_rel: None,
+            sources: vec![SourceEntry {
+                rel_path: PathBuf::from("app/src/lib.rs"),
+                digest: app_src_digest,
+            }],
+            externs: Vec::new(),
+            target_deps: vec![TargetDep {
+                rel_path: PathBuf::from("debug/deps/libvdep-aaaa1111aaaa1111.rmeta"),
+                digest: [0x99; 32],
+                size: 128,
+                mode: 0o644,
+            }],
+            guard_files: Vec::new(),
+            watched_env: Vec::new(),
+            captured_target_dir: target,
+            state_recipe: None,
+            is_metadata_only: true,
+            captured_inc_mark: None,
+            pinned: false,
+        };
+        store_check_plan(&store, &ws, &vdep_plan);
+        store_check_plan(&store, &ws, &app_plan);
+
+        let budget = DiagBudget::new(Instant::now(), Some(30), Duration::from_secs(600), "rustc");
+        let outcome = try_direct_diag(
+            &mut store,
+            &ws,
+            &ws,
+            &[ws.join("app/src/lib.rs")],
+            &[],
+            false,
+            false,
+            false,
+            &[],
+            2,
+            &budget,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        match outcome {
+            DirectOutcome::Fallback(reason) => {
+                assert_eq!(reason, "missing upstream workspace CheckPlan");
+            }
+            _ => {
+                panic!("expected Fallback refusing unverified ws dep");
+            }
+        }
+        let stats = store.stats(false).unwrap();
+        assert_eq!(
+            stats.counters.get("unverified_ws_dep_fallback").copied(),
+            Some(1)
+        );
     }
 }

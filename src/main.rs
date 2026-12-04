@@ -1222,6 +1222,13 @@ fn report(stats: &cas::Stats) -> String {
             let _ = writeln!(out, "           fallbacks: {}", summary.join(", "));
         }
     }
+    let ws_dep_guard = count("unverified_ws_dep_fallback");
+    if ws_dep_guard > 0 {
+        let _ = writeln!(
+            out,
+            "Guards     {ws_dep_guard} unverified workspace-dep materialization(s) refused (fell back to Cargo)"
+        );
+    }
     let (ev_unit, ev_build) = (
         count("evicted_reasked_1h"),
         count("build_evicted_reasked_1h"),
@@ -1550,6 +1557,7 @@ fn report(stats: &cas::Stats) -> String {
         "dt_fb_other",
         "evicted_reasked_1h",
         "build_evicted_reasked_1h",
+        "unverified_ws_dep_fallback",
     ];
     for (name, value) in &stats.counters {
         if *value > 0 && !SHOWN.contains(&name.as_str()) {
