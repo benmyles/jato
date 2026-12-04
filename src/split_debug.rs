@@ -9,20 +9,44 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// Return the crate name portion of a split-debug `krate` prefix, stripping
+/// Cargo's optional `-<16-hex>` `-C extra-filename` metadata hash (present on
+/// libraries/tests, omitted on plain binaries under Cargo's `build-dir` layout).
+pub fn crate_stem(krate: &str) -> &str {
+    match krate.rsplit_once('-') {
+        Some((name, hash))
+            if !name.is_empty()
+                && hash.len() == 16
+                && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            name
+        }
+        _ => krate,
+    }
+}
+
 /// Only Rust incremental codegen companions. Other outputs retain exact
 /// path validation, including user-provided .dwo files.
 pub fn unit_name(path: &Path) -> Option<(&str, &str)> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".rcgu.dwo")?;
     let (prefix, session) = stem.rsplit_once('.')?;
     let (krate, cgu) = prefix.rsplit_once('.')?;
-    let (name, hash) = krate.rsplit_once('-')?;
     let base36 = |s: &str| {
         s.bytes()
             .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
     };
-    (!name.is_empty()
-        && hash.len() == 16
-        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    let valid_krate = match krate.rsplit_once('-') {
+        Some((name, hash)) => {
+            !name.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        None => {
+            !krate.is_empty()
+                && krate
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+    };
+    (valid_krate
         && (1..=25).contains(&cgu.len())
         && base36(cgu)
         && session.len() == 7
@@ -31,7 +55,7 @@ pub fn unit_name(path: &Path) -> Option<(&str, &str)> {
 }
 
 fn read_regular(path: &Path) -> Result<Vec<u8>> {
-    const LIMIT: u64 = 64 << 20;
+    const LIMIT: u64 = 256 << 20;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -39,8 +63,9 @@ fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= LIMIT,
-        "unsupported split debug file {}",
-        path.display()
+        "unsupported split debug file {} ({} bytes)",
+        path.display(),
+        meta.len()
     );
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
@@ -167,7 +192,7 @@ pub fn pairs<'a>(
         let Some((krate, cgu)) = unit_name(&out.path) else {
             continue;
         };
-        if krate.rsplit_once('-')?.0 != job.name() {
+        if crate_stem(krate) != job.name() {
             continue;
         }
         if let Some(&source) = products.get(&(cgu, out.digest)) {
@@ -260,5 +285,45 @@ mod tests {
         fs::write(&path, empty_elf_stub()).unwrap();
         let rel = Path::new("debug/build/shiftup-seed/46e0cce2fbbe245f/out").join(name);
         assert_eq!(companion(&path, &rel).unwrap(), None);
+    }
+
+    #[test]
+    fn unit_name_accepts_hashless_binary_and_hashed_library_dwos() {
+        let bin_dwo = Path::new(
+            "debug/build/shiftup-server/0e6deb40c4aa298a/out/shiftup.emr55bbamfpg2kje0vk2tn0f1.1q48lm8.rcgu.dwo",
+        );
+        assert_eq!(
+            unit_name(bin_dwo),
+            Some(("shiftup", "emr55bbamfpg2kje0vk2tn0f1"))
+        );
+        assert_eq!(crate_stem("shiftup"), "shiftup");
+
+        let lib_dwo = Path::new(
+            "debug/build/shiftup-server/4e382a6a62eaaf5a/out/shiftup_server-4e382a6a62eaaf5a.cjzvpthp1lv5ytk58qge40hmy.095bvpm.rcgu.dwo",
+        );
+        assert_eq!(
+            unit_name(lib_dwo),
+            Some((
+                "shiftup_server-4e382a6a62eaaf5a",
+                "cjzvpthp1lv5ytk58qge40hmy"
+            ))
+        );
+        assert_eq!(
+            crate_stem("shiftup_server-4e382a6a62eaaf5a"),
+            "shiftup_server"
+        );
+
+        // Non-incremental `-cgu.00.rcgu.dwo`, bad hex hashes, and user `.dwo` stay rejected.
+        assert_eq!(
+            unit_name(Path::new("shiftup.0123456789abcdef-cgu.00.rcgu.dwo")),
+            None
+        );
+        assert_eq!(
+            unit_name(Path::new(
+                "bad-hash.emr55bbamfpg2kje0vk2tn0f1.1q48lm8.rcgu.dwo"
+            )),
+            None
+        );
+        assert_eq!(unit_name(Path::new("user.dwo")), None);
     }
 }

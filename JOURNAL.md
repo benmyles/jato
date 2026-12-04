@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-04 — 0.22.14 hashless binary split-debug companions, fresher cross-command seeding, 6 GiB `keep_state` + 10 min `KEEP_FOR`, hermetic test temp/IPC caching, and `jato diag --clippy -- -D warnings`
+
+- **Fixed hashless binary `.rcgu.dwo` split-debug companions and raised `.dwo` inspection cap (`src/split_debug.rs`, `src/command.rs`, `tests/cargo.rs`):**
+  - Under Cargo's `build-dir` layout, plain binary targets emit incremental split-DWARF files without a `-<16-hex>` metadata hash (e.g., `shiftup.<cgu>.<session>.rcgu.dwo`), causing `split_debug::unit_name()` to return `None` so `Parts::replaced_companions()` and `Start::unmade()` failed to match regenerated binary CGUs on `build_near` (triggering `build_doubted` wipes and `was not made again` unrecorded builds).
+  - Updated `unit_name()` and added `crate_stem()` to accept hashless incremental binary `.rcgu.dwo` names while keeping non-incremental `-cgu.*` and user `.dwo` files rejected, raised `read_regular()` `LIMIT` from `64 MiB` to `256 MiB` (fixing `shiftup_bdd`'s `>64 MiB` CGU `.rcgu.dwo`), and added unit + real-Cargo regression tests (`unit_name_accepts_hashless_binary_and_hashed_library_dwos`, `whole_build_near_handles_binary_split_debug_dwos`).
+- **Preferred fresher cross-command whole-build seeds over stale same-recipe `near` builds on empty targets (`src/command.rs`, `tests/cargo.rs`):**
+  - Previously, when an empty worktree ran `jato check --workspace --all-targets`, `start_from_cached()` stopped at a stale same-recipe build (e.g., 27 commits behind) instead of comparing against a fresher same-class whole build from another compatible command (such as a landing check's `jato check --workspace --all-targets --locked --message-format=short` on the exact same commit), and `seed_from()` returned on the first >=50% match sorted only by file count.
+  - Now compares empty-target `near` candidates (`far > 0`) against a coverage+recency shortlist of same-class seeds using the shared `Here::seen` cache, choosing the seed whenever it strictly increases kept compilations and lowers `far`, covered by `empty_target_seeds_from_fresher_cross_command_build_over_stale_near`.
+- **Raised `keep_state()` cap for large crates and tightened CAS state refresh cadence (`src/command.rs`, `src/session.rs`):**
+  - Raised `keep_state()` default session size limit from `2 GiB` to `6 GiB` (`JATO_STATE_MAX_BYTES`, still bounded by half the cache budget) so multi-gigabyte incremental sessions such as `shiftup_bdd` (`3.6 GiB`) share across worktrees, shortened `KEEP_FOR` from `3600 s` to `600 s` so CAS saved state stays within minutes of rapid `main` landings, and gated `Mode::Watched` `keep_state()` calls behind `acquire_recorder()`.
+- **Expanded hermetic test caching and live `jato why` visibility (`src/observe.rs`, `src/tests_cache.rs`, `tests/cargo.rs`):**
+  - Trapped `mknod`/`mknodat` and `bind(AF_UNIX)` (recording newly created filesystem sockets and pre-verified/post-verified abstract sockets via `/proc/net/unix`) and allowed removing/reading cleaned-up paths inside `created && Kind::Absent` test temp directories while keeping external Unix sockets, leaked sockets, and pre-existing outside-file removals strictly rejected (`abstract_socket_table_and_live_listener`, `test_cache_allows_created_dir_cleanup_and_self_bound_unix_sockets`).
+  - Emitted `running unobserved ...` in `run_direct()` before `execute()` so `jato why` reports backoff reasons while long test binaries are still in flight.
+- **Supported `--no-deps` and trailing `-- <lint flags>` on `jato diag --clippy` (`src/diag.rs`, `README.md`, `skills/jato/SKILL.md`, `tests/cargo.rs`):**
+  - Added `--no-deps` and `-- <args>` support to `jato diag --clippy` (e.g. `jato diag --clippy --no-deps -p pkg --all-targets -- -D warnings`), hashing extra lint flags into `diag_unit_fingerprint`, `diag_inc_identity`, and `diag_inc_opts_hash` without altering empty-args fingerprints and forwarding them on Cargo fallbacks (`extra_args_lint_only_and_dedup_detection`, `diag_clippy_forwards_no_deps_and_deny_warnings`).
+
 ## 2026-12-04 — 0.22.13 restore append-only counter slot indices in `stamps-v3.cache` and close missing-upstream-plan soundness gap
 
 - **Fixed `COUNTER_NAMES` slot-index shift on existing `stamps-v3.cache` files (`src/stamps.rs`):**

@@ -3958,6 +3958,7 @@ fn mounted_builds_record_and_survive_continued_path_after_saved_state() {
             .env("JATO_BUSY", "0.001")
             .env("TERM", "xterm-256color")
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_BUILD_BUILD_DIR")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
@@ -11736,6 +11737,7 @@ fn diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich()
             .env("JATO_KEEP_FOR", "0")
             .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -11952,6 +11954,7 @@ fn diag_ignores_vendored_crate_plans_from_sibling_worktree() {
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_WHOLE_BUILDS", "0")
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -12136,6 +12139,7 @@ fn divergent_worktrees_compile_same_crate_in_parallel_without_false_coalescing()
             .env("JATO_JOBS", "8")
             .env("RUSTC", &wrapper)
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -12294,6 +12298,7 @@ fn diag_relocated_plan_prefers_matching_stem_affinity_over_newer_sibling_feature
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_WHOLE_BUILDS", "0")
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -12432,6 +12437,7 @@ fn diag_never_seeds_link_dep_graph_into_metadata_and_reports_unchecked_crates() 
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_WHOLE_BUILDS", "0")
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -12747,6 +12753,7 @@ fn diag_whole_build_restore_adopts_workspace_plans_immune_to_sibling_branch_edit
             .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
             .env("JATO_STATE_MIN_MS", "0")
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -12870,6 +12877,7 @@ fn diag_halted_upstream_reports_diagnostics_and_unchecked_on_direct_and_cargo_pa
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_WHOLE_BUILDS", "0")
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -13120,6 +13128,7 @@ fn diag_unit_hit_preserves_transitive_target_deps_and_captured_inc_mark() {
             // captured from `report.state` in `wt1` and preserved across `wt2`'s hit!).
             .env("JATO_STATE_MIN_MS", "999999999")
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -13263,6 +13272,7 @@ fn diag_near_build_adopts_workspace_plans_and_live_rmeta_beats_stale_workspace_p
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_WHOLE_BUILDS", if whole { "1" } else { "0" })
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -13419,6 +13429,7 @@ fn diag_package_scope_matches_cargo_check_and_reports_checked_unchecked_and_skip
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_WHOLE_BUILDS", "0")
             .env_remove("CI")
+            .env_remove("RUST_TEST_THREADS")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTFLAGS")
@@ -14004,6 +14015,12 @@ fn bdd_connect() {
     let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
     assert!(
         why.lines().any(|line| line.contains("[test:bdd_net-")
+            && line.contains("running unobserved")
+            && line.contains("it used the network")),
+        "jato why must report live running-unobserved reason before test exit:\n{why}"
+    );
+    assert!(
+        why.lines().any(|line| line.contains("[test:bdd_net-")
             && line.contains("ran unobserved")
             && line.contains("it used the network")),
         "jato why must report unobserved run and reason:\n{why}"
@@ -14101,4 +14118,537 @@ fn diag_falls_back_when_upstream_workspace_crate_lacks_lib_check_plan() {
     let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(v2["compiler_check"], "passed", "{v2}");
     assert_eq!(v2["mode"], "rustc-direct", "{v2}");
+}
+
+#[test]
+fn test_cache_allows_created_dir_cleanup_and_self_bound_unix_sockets() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("tests/hermetic_ipc.rs"),
+        r#"
+use std::fs;
+use std::io::{Read, Write};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::thread;
+
+#[test]
+fn renamed_temp_dir_and_fifo_cleanup() {
+    let base = std::env::temp_dir().join(format!(
+        "jato-hermetic-dir-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let orig = base.join("orig");
+    fs::create_dir_all(&orig).unwrap();
+    fs::write(orig.join("child.txt"), "hello").unwrap();
+    let moved = base.join("moved");
+    fs::rename(&orig, &moved).unwrap();
+    assert_eq!(fs::read_to_string(moved.join("child.txt")).unwrap(), "hello");
+    // Also create a FIFO inside the test-created dir via mkfifo/mknodat.
+    let fifo = base.join("pipe.fifo");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc_mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0);
+    fs::remove_file(&fifo).unwrap();
+    fs::remove_dir_all(&base).unwrap();
+}
+
+extern "C" {
+    #[link_name = "mkfifo"]
+    fn libc_mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+}
+
+#[test]
+fn self_bound_fs_unix_socket() {
+    let dir = std::env::temp_dir().join(format!("jato-self-fs-sock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("s.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let client_sock = sock.clone();
+    let h = thread::spawn(move || {
+        let mut s = UnixStream::connect(&client_sock).unwrap();
+        s.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"pong");
+    });
+    let (mut conn, _) = listener.accept().unwrap();
+    let mut buf = [0u8; 4];
+    conn.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ping");
+    conn.write_all(b"pong").unwrap();
+    h.join().unwrap();
+    drop(listener);
+    fs::remove_file(&sock).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn self_bound_abstract_unix_socket() {
+    let name = format!("jato-self-abs-sock-{}", std::process::id());
+    let addr = SocketAddr::from_abstract_name(&name).unwrap();
+    let listener = UnixListener::bind_addr(&addr).unwrap();
+    let h = thread::spawn(move || {
+        let addr2 = SocketAddr::from_abstract_name(&name).unwrap();
+        let mut s = UnixStream::connect_addr(&addr2).unwrap();
+        s.write_all(b"hi").unwrap();
+    });
+    let (mut conn, _) = listener.accept().unwrap();
+    let mut buf = [0u8; 2];
+    conn.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hi");
+    h.join().unwrap();
+    drop(listener);
+}
+
+#[test]
+fn external_unix_socket_must_not_cache() {
+    let sock = PathBuf::from(std::env::var("JATO_TEST_EXT_SOCK").unwrap());
+    let mut s = UnixStream::connect(&sock).unwrap();
+    s.write_all(b"ext").unwrap();
+}
+
+#[test]
+fn leaked_fs_unix_socket_must_not_cache() {
+    let sock = PathBuf::from(std::env::var("JATO_TEST_LEAK_SOCK").unwrap());
+    let listener = UnixListener::bind(&sock).unwrap();
+    let client_sock = sock.clone();
+    let h = thread::spawn(move || {
+        let _ = UnixStream::connect(&client_sock).unwrap();
+    });
+    let _ = listener.accept().unwrap();
+    h.join().unwrap();
+    // Intentionally leave `sock` on disk!
+}
+
+#[test]
+fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
+    let victim = PathBuf::from(std::env::var("JATO_TEST_VICTIM_FILE").unwrap());
+    let dir = std::env::temp_dir().join(format!("jato-steal-dir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let moved = dir.join("stolen.txt");
+    fs::rename(&victim, &moved).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+"#,
+    );
+
+    // 1. Renamed temp dir + FIFO cleanup -> cached & reused.
+    success(p.command().args([
+        "test",
+        "--test",
+        "hermetic_ipc",
+        "renamed_temp_dir_and_fifo_cleanup",
+        "--",
+        "--exact",
+    ]));
+    let hits = p.count("test_hit");
+    success(p.command().args([
+        "test",
+        "--test",
+        "hermetic_ipc",
+        "renamed_temp_dir_and_fifo_cleanup",
+        "--",
+        "--exact",
+    ]));
+    assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+
+    // 2. Self-bound filesystem Unix socket -> cached & reused.
+    success(p.command().args([
+        "test",
+        "--test",
+        "hermetic_ipc",
+        "self_bound_fs_unix_socket",
+        "--",
+        "--exact",
+    ]));
+    let hits = p.count("test_hit");
+    success(p.command().args([
+        "test",
+        "--test",
+        "hermetic_ipc",
+        "self_bound_fs_unix_socket",
+        "--",
+        "--exact",
+    ]));
+    assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+
+    // 3. Self-bound abstract Unix socket -> cached & reused.
+    success(p.command().args([
+        "test",
+        "--test",
+        "hermetic_ipc",
+        "self_bound_abstract_unix_socket",
+        "--",
+        "--exact",
+    ]));
+    let hits = p.count("test_hit");
+    success(p.command().args([
+        "test",
+        "--test",
+        "hermetic_ipc",
+        "self_bound_abstract_unix_socket",
+        "--",
+        "--exact",
+    ]));
+    assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+
+    // 4. Negative soundness: external Unix socket MUST still be rejected (`test_socket`).
+    let ext_sock = p.temp.path().join("external.sock");
+    let ext_listener = std::os::unix::net::UnixListener::bind(&ext_sock).unwrap();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut conn, _)) = ext_listener.accept() {
+            let mut buf = [0u8; 3];
+            let _ = std::io::Read::read_exact(&mut conn, &mut buf);
+        }
+    });
+    let sock_before = p.count("test_socket");
+    success(p.command().env("JATO_TEST_EXT_SOCK", &ext_sock).args([
+        "test",
+        "--test",
+        "hermetic_ipc",
+        "external_unix_socket_must_not_cache",
+        "--",
+        "--exact",
+    ]));
+    srv.join().unwrap();
+    assert_eq!(p.count("test_socket"), sock_before + 1, "{}", p.stats());
+
+    // 5. Negative soundness: self-bound filesystem socket left on disk MUST be rejected (`test_side_effect`).
+    let leak_sock = p.temp.path().join("leaked.sock");
+    let se_before = p.count("test_side_effect");
+    success(p.command().env("JATO_TEST_LEAK_SOCK", &leak_sock).args([
+        "test",
+        "--test",
+        "hermetic_ipc",
+        "leaked_fs_unix_socket_must_not_cache",
+        "--",
+        "--exact",
+    ]));
+    assert!(leak_sock.exists());
+    assert_eq!(p.count("test_side_effect"), se_before + 1, "{}", p.stats());
+
+    // 6. Negative soundness: moving a pre-existing outside file into a created temp dir
+    //    and removing it MUST still be rejected (`test_side_effect`).
+    let victim = p.temp.path().join("victim.txt");
+    fs::write(&victim, "precious").unwrap();
+    let se_before = p.count("test_side_effect");
+    success(p.command().env("JATO_TEST_VICTIM_FILE", &victim).args([
+        "test",
+        "--test",
+        "hermetic_ipc",
+        "moving_preexisting_outside_file_into_temp_dir_must_not_cache",
+        "--",
+        "--exact",
+    ]));
+    assert!(!victim.exists());
+    assert_eq!(p.count("test_side_effect"), se_before + 1, "{}", p.stats());
+}
+
+#[test]
+fn diag_clippy_forwards_no_deps_and_deny_warnings() {
+    if !observes()
+        || !Path::new(env!("CARGO"))
+            .with_file_name("clippy-driver")
+            .exists()
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"lint_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn check_flag(b: bool) -> i32 { if b == true { 1 } else { 0 } }\n",
+    )
+    .unwrap();
+
+    let jato_cmd = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(&repo)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .args(args);
+        cmd
+    };
+
+    // 1. Warm with plain `jato clippy` (NO `-D warnings`): passes with a clippy warning.
+    success(&mut jato_cmd(&["clippy", "-p", "lint_app"]));
+
+    // 2. Plain `jato diag --clippy` runs direct and passes with >= 1 warning (populates verdict cache).
+    let out_warn = success(&mut jato_cmd(&[
+        "diag", "--clippy", "--json", "-p", "lint_app",
+    ]));
+    let vw: Value = serde_json::from_slice(&out_warn.stdout).unwrap();
+    assert_eq!(vw["compiler_check"], "passed", "{vw}");
+    assert_eq!(vw["mode"], "clippy-direct", "{vw}");
+    assert!(vw["warnings"].as_u64().unwrap_or(0) >= 1, "{vw}");
+
+    // 3. `jato diag --clippy --no-deps ... -- -D warnings` MUST NOT hit the non-`-D warnings`
+    //    verdict cache, MUST run direct, and MUST fail by promoting the clippy warning to an error.
+    let out_deny = output_retry_etxtbsy(&mut jato_cmd(&[
+        "diag",
+        "--clippy",
+        "--no-deps",
+        "--json",
+        "-p",
+        "lint_app",
+        "--",
+        "-D",
+        "warnings",
+    ]));
+    assert!(
+        !out_deny.status.success(),
+        "expected `-D warnings` to fail: {}",
+        String::from_utf8_lossy(&out_deny.stdout)
+    );
+    let vd: Value = serde_json::from_slice(&out_deny.stdout).unwrap();
+    assert_eq!(vd["compiler_check"], "failed", "{vd}");
+    assert_eq!(vd["mode"], "clippy-direct", "{vd}");
+    assert!(vd["errors"].as_u64().unwrap_or(0) >= 1, "{vd}");
+
+    // 4. Fix the warning -> passes direct and caches the `-D warnings` verdict.
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn check_flag(b: bool) -> i32 { if b { 1 } else { 0 } }\n",
+    )
+    .unwrap();
+    let out_ok = success(&mut jato_cmd(&[
+        "diag",
+        "--clippy",
+        "--no-deps",
+        "--json",
+        "-p",
+        "lint_app",
+        "--",
+        "-D",
+        "warnings",
+    ]));
+    let vok: Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert_eq!(vok["compiler_check"], "passed", "{vok}");
+    assert_eq!(vok["mode"], "clippy-direct", "{vok}");
+    assert_eq!(vok["errors"], 0, "{vok}");
+    assert_eq!(vok["warnings"], 0, "{vok}");
+
+    // Repeat `-D warnings` run hits cached verdict (`diag_verdict_hit + 1`).
+    let stats_before: Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&["stats", "--json"])).stdout).unwrap();
+    let vhits_before = stats_before["counters"]["diag_verdict_hit"]
+        .as_u64()
+        .unwrap_or(0);
+    let out_ok2 = success(&mut jato_cmd(&[
+        "diag",
+        "--clippy",
+        "--no-deps",
+        "--json",
+        "-p",
+        "lint_app",
+        "--",
+        "-D",
+        "warnings",
+    ]));
+    let vok2: Value = serde_json::from_slice(&out_ok2.stdout).unwrap();
+    assert_eq!(vok2["compiler_check"], "passed", "{vok2}");
+    assert_eq!(vok2["mode"], "clippy-direct", "{vok2}");
+    let stats_after: Value =
+        serde_json::from_slice(&success(&mut jato_cmd(&["stats", "--json"])).stdout).unwrap();
+    let vhits_after = stats_after["counters"]["diag_verdict_hit"]
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(vhits_after, vhits_before + 1, "{stats_after}");
+
+    // 5. Cold Cargo fallback with `--no-deps -- -D warnings` also forwards flags cleanly.
+    let cold_cache = tmp.path().join("cold-cache");
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn check_flag(b: bool) -> i32 { if b == true { 1 } else { 0 } }\n",
+    )
+    .unwrap();
+    let mut cold = jato_cmd(&[
+        "diag",
+        "--clippy",
+        "--no-deps",
+        "--json",
+        "-p",
+        "lint_app",
+        "--",
+        "-D",
+        "warnings",
+    ]);
+    cold.env("JATO_CACHE_DIR", &cold_cache);
+    let out_cold = output_retry_etxtbsy(&mut cold);
+    assert!(
+        !out_cold.status.success(),
+        "expected Cargo fallback `-D warnings` to fail: {}",
+        String::from_utf8_lossy(&out_cold.stdout)
+    );
+    let vcold: Value = serde_json::from_slice(&out_cold.stdout).unwrap();
+    assert_eq!(vcold["compiler_check"], "failed", "{vcold}");
+    assert_eq!(vcold["source"], "cargo-clippy", "{vcold}");
+    assert!(vcold["errors"].as_u64().unwrap_or(0) >= 1, "{vcold}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn whole_build_near_handles_binary_split_debug_dwos() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='bin_app'\nversion='0.1.0'\nedition='2021'\n\
+         [profile.dev]\ndebug=1\nsplit-debuginfo='unpacked'\ncodegen-units=8\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "mod helper;\nfn main() { println!(\"{}\", helper::val()); }\n",
+    );
+    write(
+        p.root.join("src/helper.rs"),
+        "#[inline(never)]\npub fn val() -> u32 { 1 }\n",
+    );
+
+    // 1. Cold build: records whole build including plain binary `.rcgu.dwo` files
+    //    (which have no `-<16-hex>` metadata hash under Cargo's `build-dir` layout).
+    success(
+        p.command()
+            .env("CARGO_INCREMENTAL", "1")
+            .args(["build", "--bin", "bin_app"]),
+    );
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+
+    // 2. Copy checkout to a fresh worktree and edit `helper.rs` so `build_near`
+    //    recompiles `bin_app` with new `.rcgu.dwo` session filenames.
+    let second = p.temp.path().join("second");
+    fs::create_dir_all(second.join("src")).unwrap();
+    fs::copy(p.root.join("Cargo.toml"), second.join("Cargo.toml")).unwrap();
+    fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+    fs::copy(p.root.join("src/main.rs"), second.join("src/main.rs")).unwrap();
+    write(
+        second.join("src/helper.rs"),
+        "#[inline(never)]\npub fn val() -> u32 { 2 }\n",
+    );
+    let mut cmd = p.command();
+    cmd.current_dir(&second)
+        .env("CARGO_TARGET_DIR", second.join("target"))
+        .env("CARGO_INCREMENTAL", "1")
+        .args(["build", "--bin", "bin_app"]);
+    success(&mut cmd);
+    assert_eq!(
+        p.count("build_doubted"),
+        0,
+        "hashless binary .rcgu.dwo must be matched as replaced split-debug companions, not doubted: {}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("build_stored"),
+        2,
+        "build_near with hashless binary .rcgu.dwo must store the whole build cleanly: {}",
+        p.stats()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_target_seeds_from_fresher_cross_command_build_over_stale_near() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+
+    // 1. Build commit v1 with plain `jato check --workspace --all-targets`.
+    success(p.command().args(["check", "--workspace", "--all-targets"]));
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+
+    // 2. Advance the tree to commit v2 in a second checkout (editing both `leaf`
+    //    and `app`) and check it with the landing command (`CARGO_TERM_COLOR=never`
+    //    + `--locked --message-format=short`), which has a different whole-build
+    //    recipe but the same `build_profile_tag`.
+    let land = p.temp.path().join("land");
+    populate(&land);
+    fs::copy(p.root.join("Cargo.lock"), land.join("Cargo.lock")).unwrap();
+    write(
+        land.join("leaf/src/value.rs"),
+        "pub fn value() -> String { format!(\"v2:{}\", include_str!(\"text file\")) }\n",
+    );
+    write(
+        land.join("src/main.rs"),
+        "fn main() { println!(\"v2:{}\", leaf::value()); }\n",
+    );
+    success(
+        p.command()
+            .current_dir(&land)
+            .env("CARGO_TARGET_DIR", land.join("target"))
+            .env("CARGO_TERM_COLOR", "never")
+            .args([
+                "check",
+                "--workspace",
+                "--all-targets",
+                "--locked",
+                "--message-format=short",
+            ]),
+    );
+    assert_eq!(p.count("build_stored"), 2, "{}", p.stats());
+
+    // 3. A fresh third worktree on commit v2 runs plain `jato check --workspace --all-targets`.
+    //    Instead of restoring the stale v1 same-recipe build and recompiling everything,
+    //    Jato MUST seed from v2's landing check (`build_seeded + 1`) with 0 compiler misses!
+    let fresh = p.temp.path().join("fresh");
+    populate(&fresh);
+    fs::copy(p.root.join("Cargo.lock"), fresh.join("Cargo.lock")).unwrap();
+    write(
+        fresh.join("leaf/src/value.rs"),
+        "pub fn value() -> String { format!(\"v2:{}\", include_str!(\"text file\")) }\n",
+    );
+    write(
+        fresh.join("src/main.rs"),
+        "fn main() { println!(\"v2:{}\", leaf::value()); }\n",
+    );
+    let seeded_before = p.count("build_seeded");
+    let miss_before = p.count("miss");
+    success(
+        p.command()
+            .current_dir(&fresh)
+            .env("CARGO_TARGET_DIR", fresh.join("target"))
+            .args(["check", "--workspace", "--all-targets"]),
+    );
+    assert_eq!(
+        p.count("build_seeded"),
+        seeded_before + 1,
+        "fresh empty target must prefer 0-stale cross-command landing build over stale same-recipe near build: {}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("miss"),
+        miss_before,
+        "seeded check on exact same commit as landing check must compile 0 crates: {}",
+        p.stats()
+    );
+    assert_eq!(
+        p.count("build_stored"),
+        3,
+        "seeded build must be stored cleanly for subsequent worktrees: {}",
+        p.stats()
+    );
 }

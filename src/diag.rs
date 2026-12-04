@@ -69,7 +69,7 @@ const SCOPE_REPO_BY_RMETA: u8 = 5;
 const SCOPE_MIGRATED: u8 = 6;
 
 const DIAG_HELP: &str = "\
-Usage: jato diag [OPTIONS] [FILE...]
+Usage: jato diag [OPTIONS] [FILE...] [-- CLIPPY_ARGS...]
 
 Fast incremental compiler diagnostics via direct `rustc` (or `clippy-driver`
 with `--clippy`), backed by automatically recorded `CheckPlan`s and Jato's
@@ -82,6 +82,7 @@ Options:
   --workspace, --all          Check all workspace packages (lib and bins)
   --all-targets               Also check test, example, and bench targets
   --clippy                    Run clippy lint diagnostics (`clippy-driver` / `jato clippy`)
+  --no-deps                   With `--clippy`, skip linting dependency crates
   --check, --rustc            Force a full Cargo check on saved files on disk
   -p, --package SPEC          Check specific Cargo package(s) (repeatable; lib and bins unless --all-targets)
   --errors-only               Only report error-severity diagnostics
@@ -89,6 +90,7 @@ Options:
   --manifest-path PATH        Locate workspace from PATH instead of current directory
   --timeout SECS              Max seconds to wait (1..=86400; default: 600)
   --json                      Emit structured JSON output
+  -- CLIPPY_ARGS...           Extra lint flags forwarded to `clippy-driver` / `jato clippy` (e.g. `-- -D warnings`)
   -h, --help                  Show this help
 
 When no FILE, -p, or --workspace is given, checks modified/untracked `.rs`
@@ -2574,6 +2576,75 @@ fn diag_probe_source(plan: &CheckPlan) -> &'static str {
     }
 }
 
+/// Whether trailing `-- <args>` consist solely of rustc/clippy lint-level
+/// flags (`-D`/`-W`/`-A`/`-F`/`--deny`/`--warn`/`--allow`/`--forbid`/`--cap-lints`)
+/// that are safe to append directly to selected targets on the direct path.
+fn extra_args_are_lint_only(args: &[OsString]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            return false;
+        };
+        if matches!(
+            s,
+            "-D" | "-W"
+                | "-A"
+                | "-F"
+                | "--deny"
+                | "--warn"
+                | "--allow"
+                | "--forbid"
+                | "--cap-lints"
+        ) {
+            let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) else {
+                return false;
+            };
+            if val.is_empty() || val.starts_with('-') {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        let attached = s.len() > 2
+            && (s.starts_with("-D")
+                || s.starts_with("-W")
+                || s.starts_with("-A")
+                || s.starts_with("-F"));
+        let long_eq = s
+            .strip_prefix("--deny=")
+            .or_else(|| s.strip_prefix("--warn="))
+            .or_else(|| s.strip_prefix("--allow="))
+            .or_else(|| s.strip_prefix("--forbid="))
+            .or_else(|| s.strip_prefix("--cap-lints="))
+            .is_some_and(|v| !v.is_empty());
+        if attached || long_eq {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Trailing extra args that are not already present verbatim at the end of
+/// `plan.args` (avoiding redundant duplication when the recorded `CheckPlan`
+/// came from an invocation with identical trailing flags).
+fn effective_extra_args<'a>(plan: &CheckPlan, extra_args: &'a [OsString]) -> &'a [OsString] {
+    if extra_args.is_empty() {
+        return &[];
+    }
+    if plan.args.len() >= extra_args.len()
+        && plan.args[plan.args.len() - extra_args.len()..]
+            .iter()
+            .zip(extra_args.iter())
+            .all(|(a, b)| a.as_slice() == b.as_os_str().as_bytes())
+    {
+        return &[];
+    }
+    extra_args
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_diag_probe_args(
     plan: &CheckPlan,
     reloc_roots: &Roots,
@@ -2582,6 +2653,7 @@ fn build_diag_probe_args(
     overlay_target: &Path,
     has_out_dir_materialized: bool,
     probe_src: &Path,
+    extra_args: &[OsString],
 ) -> Option<Vec<OsString>> {
     let mut argv: Vec<OsString> = Vec::with_capacity(plan.args.len() + 12);
     let mut a_idx = 0;
@@ -2696,6 +2768,7 @@ fn build_diag_probe_args(
     if !replaced_src {
         return None;
     }
+    argv.extend(extra_args.iter().cloned());
     argv.push(OsString::from("--emit=dep-info,metadata"));
     argv.push(OsString::from("--error-format=json"));
     Some(argv)
@@ -2780,6 +2853,7 @@ fn diag_inc_identity(
     effective_target: &Path,
     overlay_target: &Path,
     has_out_dir_materialized: bool,
+    extra_args: &[OsString],
 ) -> Option<DiagIncIdentity> {
     let dummy_src = Path::new("/jato/diag-probe.rs");
     let key_argv = build_diag_probe_args(
@@ -2790,6 +2864,7 @@ fn diag_inc_identity(
         overlay_target,
         has_out_dir_materialized,
         dummy_src,
+        extra_args,
     )?;
     let cache_key = diag_inc_mark_key(plan, &key_argv, workspace_root);
     if let Some((_, bytes)) = store.get_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes())
@@ -2818,6 +2893,7 @@ fn diag_inc_identity(
         overlay_target,
         has_out_dir_materialized,
         &probe_src,
+        extra_args,
     )?;
     let run_cwd = if plan.cwd.as_os_str().is_empty() {
         workspace_root.to_path_buf()
@@ -2922,7 +2998,7 @@ fn diag_inc_identity(
 /// incremental `dep-graph.bin` EXCEPT `--remap-path-prefix`, `-L`, and
 /// `--extern`. Used to authenticate `.jato-inc-v2` sibling diag overlays
 /// before adopting their `dep-graph.bin` across checkouts.
-fn diag_inc_opts_hash(plan: &CheckPlan) -> Digest {
+fn diag_inc_opts_hash(plan: &CheckPlan, extra_args: &[OsString]) -> Digest {
     let mut h = blake3::Hasher::new_derive_key("jato diag inc opts v1");
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
@@ -2953,6 +3029,9 @@ fn diag_inc_opts_hash(plan: &CheckPlan) -> Digest {
         }
         feed(&mut h, arg);
         i += 1;
+    }
+    for arg in extra_args {
+        feed(&mut h, arg.as_os_str().as_bytes());
     }
     let mut env_sorted: Vec<(&[u8], &[u8])> = plan
         .env
@@ -3278,6 +3357,7 @@ fn seed_overlay_inc_for_crate(
     plan: &CheckPlan,
     has_out_dir_materialized: bool,
     clones: bool,
+    extra_args: &[OsString],
 ) -> Option<(String, bool)> {
     let id = diag_inc_identity(
         store,
@@ -3288,9 +3368,10 @@ fn seed_overlay_inc_for_crate(
         effective_target,
         overlay_target,
         has_out_dir_materialized,
+        extra_args,
     )?;
 
-    let opts_hash = diag_inc_opts_hash(plan);
+    let opts_hash = diag_inc_opts_hash(plan, extra_args);
     let dst_crate_dir = overlay_inc.join(&id.dir_name);
     let existing_mtime = newest_completed_session(&dst_crate_dir).and_then(|(mt, _, _)| {
         if fs::read(dst_crate_dir.join(DIAG_INC_OPTS_FILE))
@@ -3317,7 +3398,9 @@ fn seed_overlay_inc_for_crate(
         .join("incremental")
         .join(&id.dir_name);
     let local_mode = MarkAdoption::ExactOrCaptured(
-        (plan.is_metadata_only && plan.captured_target_dir == effective_target)
+        (extra_args.is_empty()
+            && plan.is_metadata_only
+            && plan.captured_target_dir == effective_target)
             .then_some(plan.captured_inc_mark)
             .flatten(),
     );
@@ -3345,7 +3428,8 @@ fn seed_overlay_inc_for_crate(
     // Priority 2a: sibling worktree's `captured_target_dir` if still on disk,
     // strictly gated on metadata-only plan + matching `captured_inc_mark`, and
     // newer than any existing stale session in `overlay/inc/`.
-    if plan.is_metadata_only
+    if extra_args.is_empty()
+        && plan.is_metadata_only
         && plan.captured_inc_mark.is_some()
         && plan.captured_target_dir != effective_target
     {
@@ -3403,7 +3487,7 @@ fn seed_overlay_inc_for_crate(
             }
         }
     }
-    let cas_manifests = if plan.is_metadata_only {
+    let cas_manifests = if extra_args.is_empty() && plan.is_metadata_only {
         plan.state_recipe
             .as_ref()
             .map(|sr| load_cas_inc_manifests(store, sr))
@@ -3493,6 +3577,7 @@ fn diag_unit_fingerprint(
     materialized_digests: &HashMap<PathBuf, Digest>,
     rebuilt_stems: &HashSet<&str>,
     has_out_dir_materialized: bool,
+    extra_args: &[OsString],
 ) -> Option<Digest> {
     let mut h = blake3::Hasher::new_derive_key("jato diag rmeta v2");
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
@@ -3600,6 +3685,13 @@ fn diag_unit_fingerprint(
                 .unwrap_or(dep.digest)
         };
         h.update(&d);
+    }
+    if !extra_args.is_empty() {
+        feed(&mut h, b"extra_args");
+        h.update(&(extra_args.len() as u64).to_le_bytes());
+        for arg in extra_args {
+            feed(&mut h, arg.as_os_str().as_bytes());
+        }
     }
     Some(*h.finalize().as_bytes())
 }
@@ -4967,12 +5059,18 @@ fn try_direct_diag(
     workspace_all: bool,
     all_targets: bool,
     want_clippy: bool,
+    extra_args: &[OsString],
     max_sev: u8,
     deadline: Instant,
     timeout_secs: u64,
     editor_buffers: &BTreeMap<PathBuf, String>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<DirectOutcome> {
+    if !extra_args.is_empty() && !extra_args_are_lint_only(extra_args) {
+        return Ok(DirectOutcome::Fallback(
+            "extra compiler flags require Cargo",
+        ));
+    }
     let effective_target = resolve_target_dir(workspace_root);
     let loaded = load_workspace_plans(
         store,
@@ -5910,6 +6008,11 @@ fn try_direct_diag(
                 .out_dir_rel
                 .as_deref()
                 .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
+            let plan_extra: &[OsString] = if selected.contains(&idx) {
+                effective_extra_args(plan, extra_args)
+            } else {
+                &[]
+            };
             let fp = diag_unit_fingerprint(
                 plan,
                 workspace_root,
@@ -5922,6 +6025,7 @@ fn try_direct_diag(
                 &materialized_digests,
                 &rebuilt_stems,
                 has_out_dir_mat,
+                plan_extra,
             );
             if let Some(fp) = fp {
                 wave_fps.insert(idx, fp);
@@ -6093,6 +6197,11 @@ fn try_direct_diag(
                     .out_dir_rel
                     .as_deref()
                     .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
+                let plan_extra: &[OsString] = if selected.contains(&idx) {
+                    effective_extra_args(plan, extra_args)
+                } else {
+                    &[]
+                };
                 if let Some((dir_name, seeded)) = seed_overlay_inc_for_crate(
                     store,
                     &overlay_inc,
@@ -6104,6 +6213,7 @@ fn try_direct_diag(
                     plan,
                     has_out_dir_mat,
                     store_clones,
+                    plan_extra,
                 ) {
                     inc_dir_by_stem.insert(plan.produced_stem.clone(), dir_name);
                     if seeded {
@@ -6254,6 +6364,14 @@ fn try_direct_diag(
                 a_idx += 1;
             }
 
+            let plan_extra: &[OsString] = if selected.contains(&idx) {
+                effective_extra_args(plan, extra_args)
+            } else {
+                &[]
+            };
+            if !plan_extra.is_empty() {
+                cmd.args(plan_extra);
+            }
             let stem_out_dir = overlay_deps.join(&plan.produced_stem);
             fs::create_dir_all(&stem_out_dir)?;
             cmd.arg("--emit=dep-info,metadata")
@@ -6362,12 +6480,17 @@ fn try_direct_diag(
             }
             if item.success {
                 let plan = &plans[item.idx];
+                let plan_extra: &[OsString] = if selected.contains(&item.idx) {
+                    effective_extra_args(plan, extra_args)
+                } else {
+                    &[]
+                };
                 if let Some(dir_name) = inc_dir_by_stem.get(&plan.produced_stem) {
                     let crate_inc = overlay_inc.join(dir_name);
                     if crate_inc.is_dir() {
                         let _ = write_atomic_bytes(
                             &crate_inc.join(DIAG_INC_OPTS_FILE),
-                            &diag_inc_opts_hash(plan),
+                            &diag_inc_opts_hash(plan, plan_extra),
                         );
                     }
                 }
@@ -7039,6 +7162,8 @@ fn run_cargo_once(
     workspace_root: &Path,
     canon_cwd: &Path,
     want_clippy: bool,
+    want_no_deps: bool,
+    extra_args: &[OsString],
     selection: &[OsString],
     all_targets: bool,
     manifest_path: Option<&Path>,
@@ -7052,6 +7177,9 @@ fn run_cargo_once(
     let exe = crate::ra::own_jato_exe().context("locating current jato binary")?;
     let mut cmd = Command::new(exe);
     cmd.arg(if want_clippy { "clippy" } else { "check" });
+    if want_clippy && want_no_deps {
+        cmd.arg("--no-deps");
+    }
     cmd.args(selection);
     if let Some(mp) = manifest_path {
         cmd.arg("--manifest-path").arg(mp);
@@ -7060,6 +7188,9 @@ fn run_cargo_once(
         cmd.arg("--all-targets");
     }
     cmd.arg("--message-format=json");
+    if !extra_args.is_empty() {
+        cmd.arg("--").args(extra_args);
+    }
     if let Some(ed) = editor_overlay {
         ed.apply_cargo(&mut cmd)?;
     }
@@ -7216,6 +7347,8 @@ fn run_cargo_diag(
     want_all_targets: bool,
     force_all_targets: bool,
     want_clippy: bool,
+    want_no_deps: bool,
+    extra_args: &[OsString],
     max_sev: u8,
     deadline: Instant,
     timeout_secs: u64,
@@ -7260,6 +7393,8 @@ fn run_cargo_diag(
                 workspace_root,
                 canon_cwd,
                 want_clippy,
+                want_no_deps,
+                extra_args,
                 &selection,
                 use_all_targets,
                 manifest_path,
@@ -7388,6 +7523,8 @@ fn run_cargo_diag(
                     workspace_root,
                     canon_cwd,
                     want_clippy,
+                    want_no_deps,
+                    extra_args,
                     &first_sel,
                     first_all,
                     manifest_path,
@@ -7422,6 +7559,8 @@ fn run_cargo_diag(
                             workspace_root,
                             canon_cwd,
                             want_clippy,
+                            want_no_deps,
+                            extra_args,
                             &pkg_selection,
                             true,
                             manifest_path,
@@ -7519,6 +7658,8 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let mut all_targets = false;
     let mut force_check = false;
     let mut want_clippy = false;
+    let mut want_no_deps = false;
+    let mut extra_args: Vec<OsString> = Vec::new();
     let mut packages: Vec<OsString> = Vec::new();
     let mut max_sev: u8 = 2; // error + warning
     let mut json_out = false;
@@ -7538,6 +7679,11 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             "--all-targets" => all_targets = true,
             "--check" | "--rustc" => force_check = true,
             "--clippy" => want_clippy = true,
+            "--no-deps" => want_no_deps = true,
+            "--" => {
+                extra_args.extend(args[i + 1..].iter().cloned());
+                break;
+            }
             "-p" | "--package" => packages.push(next_flag_value(args, &mut i, s)?.to_owned()),
             s if s.starts_with("--package=") => {
                 packages.push(OsString::from(&s["--package=".len()..]))
@@ -7582,6 +7728,12 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
 
     if !packages.is_empty() && workspace_all {
         bail!("choose either --workspace or --package for diagnostics");
+    }
+    if !extra_args.is_empty() && !want_clippy {
+        bail!("trailing compiler arguments after `--` are only supported with `--clippy`");
+    }
+    if want_no_deps && !want_clippy {
+        bail!("`--no-deps` is only supported with `--clippy`");
     }
 
     let deadline = started
@@ -7673,6 +7825,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             workspace_all,
             all_targets,
             want_clippy,
+            &extra_args,
             max_sev,
             deadline,
             timeout_secs,
@@ -7699,6 +7852,8 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     all_targets,
                     force_all_targets,
                     want_clippy,
+                    want_no_deps,
+                    &extra_args,
                     max_sev,
                     deadline,
                     timeout_secs,
@@ -7722,6 +7877,8 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             all_targets,
             false,
             want_clippy,
+            want_no_deps,
+            &extra_args,
             max_sev,
             deadline,
             timeout_secs,
@@ -8501,5 +8658,64 @@ exclude = ["crates/skipped"]
         assert!(found.contains("beta_lib"), "{found:?}");
         assert!(found.contains("extra_app"), "{found:?}");
         assert!(!found.contains("skipped_lib"), "{found:?}");
+    }
+
+    #[test]
+    fn extra_args_lint_only_and_dedup_detection() {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(extra_args_are_lint_only(&os(&["-D", "warnings"])));
+        assert!(extra_args_are_lint_only(&os(&[
+            "-Dwarnings",
+            "-W",
+            "clippy::pedantic",
+            "--allow=dead_code",
+            "--cap-lints",
+            "warn",
+        ])));
+        assert!(!extra_args_are_lint_only(&os(&["-D"])));
+        assert!(!extra_args_are_lint_only(&os(&["-D", "-W"])));
+        assert!(!extra_args_are_lint_only(&os(&["--cfg", "foo"])));
+        assert!(!extra_args_are_lint_only(&os(&["-C", "opt-level=2"])));
+
+        let plan = CheckPlan {
+            version: CHECK_PLAN_VERSION,
+            recorded_at_secs: 0,
+            is_clippy: true,
+            package_name: "app".into(),
+            package_manifest: PathBuf::from("Cargo.toml"),
+            crate_name: "app".into(),
+            target_kind: "lib".into(),
+            test_harness: false,
+            crate_root: PathBuf::from("src/lib.rs"),
+            extra_filename: String::new(),
+            produced_rmeta_name: "libapp.rmeta".into(),
+            produced_stem: "libapp".into(),
+            produced_rmeta_digest: None,
+            profile_deps_rel: PathBuf::from("debug/deps"),
+            program: PathBuf::from("clippy-driver"),
+            rustc_stamp: [0; 4],
+            args: vec![
+                b"--crate-name".to_vec(),
+                b"app".to_vec(),
+                b"-D".to_vec(),
+                b"warnings".to_vec(),
+            ],
+            cwd: PathBuf::new(),
+            env: Vec::new(),
+            out_dir_rel: None,
+            sources: Vec::new(),
+            externs: Vec::new(),
+            target_deps: Vec::new(),
+            guard_files: Vec::new(),
+            watched_env: Vec::new(),
+            captured_target_dir: PathBuf::new(),
+            state_recipe: None,
+            is_metadata_only: true,
+            captured_inc_mark: None,
+        };
+        let deny = os(&["-D", "warnings"]);
+        assert!(effective_extra_args(&plan, &deny).is_empty());
+        let pedantic = os(&["-W", "clippy::pedantic"]);
+        assert_eq!(effective_extra_args(&plan, &pedantic), pedantic.as_slice());
     }
 }

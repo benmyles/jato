@@ -943,6 +943,7 @@ impl Server {
                     // Cargo has its answer and goes on. What the compiler
                     // saved for a next time is kept meanwhile.
                     if let Some((report, manifest)) = recorded {
+                        let _slot = self.acquire_recorder();
                         let left = command::Left::Seen(&report.state, &manifest);
                         command::keep_state(&job, &mut store, &recipe, left, Some(ran.millis));
                     }

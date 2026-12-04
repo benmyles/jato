@@ -10,7 +10,7 @@
 //! macros, linkers, assemblers and build scripts open, which rustc's dep-info
 //! never mentions.
 use crate::scan::Digest;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -240,6 +240,12 @@ impl Report {
         self.network |= part.network;
         self.sockets.extend(part.sockets);
         self.sockets.truncate(64);
+        for sock in part.bound_sockets {
+            if self.bound_sockets.len() >= 1024 {
+                break;
+            }
+            self.bound_sockets.insert(sock);
+        }
         if self.incomplete.is_none() {
             self.incomplete = part.incomplete;
         }
@@ -259,6 +265,10 @@ pub struct Report {
     /// Unix sockets the command connected to, and the command line of the
     /// program that did.
     pub sockets: Vec<(PathBuf, String)>,
+    /// Unix sockets newly bound by this command (or its observed children)
+    /// during the run, so internal test IPC over self-bound sockets is
+    /// distinguished from external services.
+    pub bound_sockets: BTreeSet<PathBuf>,
     /// Why the record cannot be trusted to be complete, if it cannot.
     pub incomplete: Option<String>,
     /// A program the command started was still running when it exited.
@@ -293,6 +303,10 @@ impl Report {
         for (path, caller) in &self.sockets {
             w.bytes(path.as_os_str().as_bytes());
             w.bytes(caller.as_bytes());
+        }
+        w.number(self.bound_sockets.len() as u64);
+        for path in &self.bound_sockets {
+            w.bytes(path.as_os_str().as_bytes());
         }
         w.number(self.reported.len() as u64);
         for (&call, &count) in &self.reported {
@@ -409,6 +423,10 @@ impl Report {
             let p = PathBuf::from(OsString::from_vec(r.bytes()?.to_vec()));
             let c = String::from_utf8_lossy(r.bytes()?).into_owned();
             rep.sockets.push((p, c));
+        }
+        for _ in 0..r.count()? {
+            rep.bound_sockets
+                .insert(PathBuf::from(OsString::from_vec(r.bytes()?.to_vec())));
         }
         for _ in 0..r.count()? {
             let call = r.number()? as u32;
@@ -621,6 +639,53 @@ fn ephemeral(path: &Path) -> bool {
         .any(|p| bytes.starts_with(p) && matches!(bytes.get(p.len()), None | Some(b'/')))
 }
 
+/// Whether an abstract Unix domain socket (`raw[0] == 0`) is currently listed
+/// in `/proc/net/unix` (failing closed as `true` on unreadable tables or
+/// ambiguous names containing embedded NUL, newlines, or `@`).
+pub(crate) fn abstract_socket_bound(socket: &Path) -> bool {
+    let Ok(table) = fs::read("/proc/net/unix") else {
+        return true;
+    };
+    abstract_socket_in_proc_table(socket, &table)
+}
+
+fn abstract_socket_in_proc_table(socket: &Path, table: &[u8]) -> bool {
+    let raw = socket.as_os_str().as_bytes();
+    let Some((&0, rest)) = raw.split_first() else {
+        return true;
+    };
+    if rest.is_empty()
+        || rest
+            .iter()
+            .any(|&b| b == 0 || b == b'\n' || b == b'\r' || b == b'@')
+    {
+        return true;
+    }
+    let mut needle = Vec::with_capacity(1 + rest.len());
+    needle.push(b'@');
+    needle.extend_from_slice(rest);
+    for line in table.split(|&b| b == b'\n').skip(1) {
+        let mut idx = 0usize;
+        let mut fields = 0usize;
+        while idx < line.len() && fields < 7 {
+            while idx < line.len() && line[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            let start = idx;
+            while idx < line.len() && !line[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx > start {
+                fields += 1;
+            }
+        }
+        if fields == 7 && line.get(idx) == Some(&b' ') && &line[idx + 1..] == needle.as_slice() {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -635,6 +700,7 @@ mod imp {
         pub const LSTAT: u32 = 6;
         pub const ACCESS: u32 = 21;
         pub const CONNECT: u32 = 42;
+        pub const BIND: u32 = 49;
         pub const EXECVE: u32 = 59;
         pub const TRUNCATE: u32 = 76;
         pub const GETDENTS: u32 = 78;
@@ -645,12 +711,14 @@ mod imp {
         pub const LINK: u32 = 86;
         pub const UNLINK: u32 = 87;
         pub const SYMLINK: u32 = 88;
+        pub const MKNOD: u32 = 133;
         pub const PIVOT_ROOT: u32 = 155;
         pub const CHROOT: u32 = 161;
         pub const MOUNT: u32 = 165;
         pub const GETDENTS64: u32 = 217;
         pub const OPENAT: u32 = 257;
         pub const MKDIRAT: u32 = 258;
+        pub const MKNODAT: u32 = 259;
         pub const NEWFSTATAT: u32 = 262;
         pub const UNLINKAT: u32 = 263;
         pub const RENAMEAT: u32 = 264;
@@ -671,7 +739,8 @@ mod imp {
         pub const ARCH: u32 = 0xc000_003e;
         /// Calls that only this architecture's table has.
         pub const LEGACY: &[u32] = &[
-            OPEN, STAT, LSTAT, ACCESS, GETDENTS, RENAME, MKDIR, RMDIR, CREAT, LINK, UNLINK, SYMLINK,
+            OPEN, STAT, LSTAT, ACCESS, GETDENTS, RENAME, MKDIR, RMDIR, CREAT, LINK, UNLINK,
+            SYMLINK, MKNOD,
         ];
     }
     #[cfg(target_arch = "aarch64")]
@@ -689,6 +758,8 @@ mod imp {
         pub const LINK: u32 = u32::MAX - 9;
         pub const UNLINK: u32 = u32::MAX - 10;
         pub const SYMLINK: u32 = u32::MAX - 11;
+        pub const MKNOD: u32 = u32::MAX - 12;
+        pub const MKNODAT: u32 = 33;
         pub const MKDIRAT: u32 = 34;
         pub const UNLINKAT: u32 = 35;
         pub const SYMLINKAT: u32 = 36;
@@ -703,6 +774,7 @@ mod imp {
         pub const GETDENTS64: u32 = 61;
         pub const NEWFSTATAT: u32 = 79;
         pub const UNSHARE: u32 = 97;
+        pub const BIND: u32 = 200;
         pub const CONNECT: u32 = 203;
         pub const EXECVE: u32 = 221;
         pub const NAME_TO_HANDLE_AT: u32 = 264;
@@ -727,9 +799,14 @@ mod imp {
         #![allow(dead_code)]
         include!("fast/abi.rs");
     }
+    #[allow(clippy::unnecessary_cast)]
     const _: () = {
         assert!(abi::O_DIRECTORY == libc::O_DIRECTORY);
         assert!(abi::O_TMPFILE == libc::O_TMPFILE);
+        assert!(nr::BIND as i64 == libc::SYS_bind as i64);
+        assert!(nr::MKNODAT as i64 == libc::SYS_mknodat as i64);
+        #[cfg(target_arch = "x86_64")]
+        assert!(nr::MKNOD as i64 == libc::SYS_mknod as i64);
     };
     /// The descriptor a watched program is given the socket for its notes
     /// on.
@@ -804,8 +881,10 @@ mod imp {
         nr::LINKAT,
         nr::SYMLINKAT,
         nr::MKDIRAT,
+        nr::MKNODAT,
         nr::UNLINKAT,
         nr::TRUNCATE,
+        nr::BIND,
         nr::CONNECT,
         nr::IO_URING_SETUP,
         nr::NAME_TO_HANDLE_AT,
@@ -1717,9 +1796,36 @@ mod imp {
                 nr::SYMLINKAT => self.at(tid, a[1] as i32, a[2], replace),
                 nr::MKDIR => self.make_directory(tid, CWD, a[0]),
                 nr::MKDIRAT => self.make_directory(tid, a[0] as i32, a[1]),
+                nr::MKNOD => self.make_directory(tid, CWD, a[0]),
+                nr::MKNODAT => self.make_directory(tid, a[0] as i32, a[1]),
                 nr::TRUNCATE => self.at(tid, CWD, a[0], replace),
                 nr::UNLINK | nr::RMDIR => self.at(tid, CWD, a[0], Use::Remove),
                 nr::UNLINKAT => self.at(tid, a[0] as i32, a[1], Use::Remove),
+                nr::BIND => {
+                    if let Some((is_abstract, path)) = self.unix_socket_addr(tid, a[1], a[2]) {
+                        if is_abstract {
+                            if self.config.test_event_limit.is_some()
+                                && self.report.bound_sockets.len() < 1024
+                                && !abstract_socket_bound(&path)
+                            {
+                                self.report.bound_sockets.insert(path);
+                            }
+                        } else if fs::symlink_metadata(&path).is_err() {
+                            self.touch(
+                                path.clone(),
+                                Use::Write {
+                                    replace: false,
+                                    read: false,
+                                },
+                            );
+                            if self.config.test_event_limit.is_some()
+                                && self.report.bound_sockets.len() < 1024
+                            {
+                                self.report.bound_sockets.insert(path);
+                            }
+                        }
+                    }
+                }
                 nr::CONNECT => {
                     let len = (a[2] as usize).clamp(2, 110);
                     let Some(n) = self.remote(tid, a[1], len) else {
@@ -1732,19 +1838,24 @@ mod imp {
                     match u16::from_ne_bytes([addr[0], addr[1]]) as i32 {
                         libc::AF_UNIX => {
                             let name = &addr[2..];
-                            let end = if name.first() == Some(&0) {
+                            let is_abstract = name.first() == Some(&0);
+                            let end = if is_abstract {
                                 name.len()
                             } else {
                                 memchr::memchr(0, name).unwrap_or(name.len())
                             };
-                            let path = Path::new(OsStr::from_bytes(&name[..end]));
-                            if self.report.sockets.len() < 64
-                                && (self.config.test_event_limit.is_none()
-                                    || !crate::command::harmless_socket(path))
-                            {
-                                self.report
-                                    .sockets
-                                    .push((path.to_owned(), command_line(tid)));
+                            let path = if is_abstract || end == 0 {
+                                PathBuf::from(OsStr::from_bytes(&name[..end]))
+                            } else {
+                                self.resolve(tid, CWD, &name[..end]).unwrap_or_else(|| {
+                                    PathBuf::from(OsStr::from_bytes(&name[..end]))
+                                })
+                            };
+                            let allowed_test_socket = self.config.test_event_limit.is_some()
+                                && (crate::command::harmless_socket(&path)
+                                    || self.report.bound_sockets.contains(&path));
+                            if self.report.sockets.len() < 64 && !allowed_test_socket {
+                                self.report.sockets.push((path, command_line(tid)));
                             }
                         }
                         libc::AF_UNSPEC => (),
@@ -1799,6 +1910,37 @@ mod imp {
                 nr::PIVOT_ROOT => self.filesystem_view(tid, "pivot_root"),
                 nr::SETNS => self.filesystem_view(tid, "setns"),
                 _ => (),
+            }
+        }
+
+        /// Parse an `AF_UNIX` `sockaddr_un` from `tid` memory, returning
+        /// `(is_abstract, normalized_path)` or `None` for non-Unix / unnamed
+        /// (autobind) addresses.
+        fn unix_socket_addr(
+            &mut self,
+            tid: u32,
+            addr_ptr: u64,
+            addr_len: u64,
+        ) -> Option<(bool, PathBuf)> {
+            let len = (addr_len as usize).clamp(2, 110);
+            let n = self.remote(tid, addr_ptr, len)?;
+            if n <= 2 {
+                return None;
+            }
+            let addr = self.buffer[..n].to_vec();
+            if u16::from_ne_bytes([addr[0], addr[1]]) as i32 != libc::AF_UNIX {
+                return None;
+            }
+            let name = &addr[2..];
+            if name.first() == Some(&0) {
+                (name.len() > 1).then(|| (true, PathBuf::from(OsStr::from_bytes(name))))
+            } else {
+                let end = memchr::memchr(0, name).unwrap_or(name.len());
+                if end == 0 {
+                    return None;
+                }
+                let resolved = self.resolve(tid, libc::AT_FDCWD, &name[..end])?;
+                Some((false, resolved))
             }
         }
 
@@ -3057,6 +3199,9 @@ mod tests {
             ..Report::default()
         };
         rep.sockets.push((PathBuf::from("/tmp/s"), "prog".into()));
+        rep.bound_sockets.insert(PathBuf::from("/tmp/self.sock"));
+        rep.bound_sockets
+            .insert(PathBuf::from(OsStr::from_bytes(b"\0olo-test-sock")));
         rep.reported.insert(257, 9);
         rep.state.insert(OsString::from("crate-123"));
         rep.programs.push(PathBuf::from("/w/target/build-script"));
@@ -3107,6 +3252,7 @@ mod tests {
         assert_eq!(dec.noted, rep.noted);
         assert_eq!(dec.incomplete, rep.incomplete);
         assert_eq!(dec.sockets, rep.sockets);
+        assert_eq!(dec.bound_sockets, rep.bound_sockets);
         assert_eq!(dec.reported, rep.reported);
         assert_eq!(dec.state, rep.state);
         assert_eq!(dec.programs, rep.programs);
@@ -3257,5 +3403,43 @@ os.rmdir(sess)
             fast_rep.events,
             slow_rep.events
         );
+    }
+
+    #[test]
+    fn abstract_socket_table_and_live_listener() {
+        let table = b"Num       RefCount Protocol Flags    Type St Inode Path\n\
+000000001ff9c08f: 00000002 00000000 00000000 0002 01  1234\n\
+00000000f904467d: 00000003 00000000 00000000 0001 03  9876 @/olo/plymouth-test-1\n\
+00000000f904467e: 00000003 00000000 00000000 0001 03 1082581310 @olo test space\n";
+        let hit1 = Path::new(OsStr::from_bytes(b"\0/olo/plymouth-test-1"));
+        let hit2 = Path::new(OsStr::from_bytes(b"\0olo test space"));
+        let miss = Path::new(OsStr::from_bytes(b"\0/olo/plymouth-test-2"));
+        let bad_nul = Path::new(OsStr::from_bytes(b"\0foo\0bar"));
+        let bad_at = Path::new(OsStr::from_bytes(b"\0foo@bar"));
+        let bad_fs = Path::new("/tmp/not-abstract");
+        assert!(abstract_socket_in_proc_table(hit1, table));
+        assert!(abstract_socket_in_proc_table(hit2, table));
+        assert!(!abstract_socket_in_proc_table(miss, table));
+        // Ambiguous or non-abstract names fail closed (`true`).
+        assert!(abstract_socket_in_proc_table(bad_nul, table));
+        assert!(abstract_socket_in_proc_table(bad_at, table));
+        assert!(abstract_socket_in_proc_table(bad_fs, table));
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::{SocketAddr, UnixListener};
+            let name = format!("jato-abstract-test-{}", std::process::id());
+            let mut raw = Vec::with_capacity(1 + name.len());
+            raw.push(0);
+            raw.extend_from_slice(name.as_bytes());
+            let sock_path = PathBuf::from(OsStr::from_bytes(&raw));
+            assert!(!abstract_socket_bound(&sock_path));
+            let addr = SocketAddr::from_abstract_name(&name).unwrap();
+            let listener = UnixListener::bind_addr(&addr).unwrap();
+            assert!(abstract_socket_bound(&sock_path));
+            drop(listener);
+            assert!(!abstract_socket_bound(&sock_path));
+        }
     }
 }

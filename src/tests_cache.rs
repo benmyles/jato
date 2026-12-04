@@ -1043,6 +1043,17 @@ fn record_test(
             format!("`{caller}` talked to a service at {}", socket.display()),
         ));
     }
+    if let Some(socket) = report
+        .bound_sockets
+        .iter()
+        .find(|s| s.as_os_str().as_bytes().first() == Some(&0) && observe::abstract_socket_bound(s))
+    {
+        let name = String::from_utf8_lossy(&socket.as_os_str().as_bytes()[1..]);
+        return Err((
+            "test_socket",
+            format!("abstract socket @{name} remained active after the test"),
+        ));
+    }
     let (Some(stdout), Some(stderr)) = (&ran.stdout, &ran.stderr) else {
         return Err((
             "test_output_limit",
@@ -1058,6 +1069,14 @@ fn record_test(
         homes
             .iter()
             .any(|place| place != path && place.starts_with(path))
+    };
+    let inside_created_dir = |path: &Path| {
+        path.ancestors().skip(1).any(|anc| {
+            report
+                .paths
+                .get(anc)
+                .is_some_and(|a| a.created && a.kind == Kind::Absent)
+        })
     };
     let mut paths: Vec<_> = report.paths.iter().collect();
     paths.sort_by_key(|(path, _)| *path);
@@ -1076,7 +1095,7 @@ fn record_test(
                     format!("it left {} on disk", path.display()),
                 ));
             }
-            if access.updated && !access.created {
+            if access.updated && !access.created && !inside_created_dir(path) {
                 return Err((
                     "test_side_effect",
                     format!("it modified {}", path.display()),
@@ -1085,12 +1104,15 @@ fn record_test(
             continue;
         }
         if access.removed {
-            if !access.created && access.kind != Kind::Absent {
+            if !access.created && access.kind != Kind::Absent && !inside_created_dir(path) {
                 return Err(("test_side_effect", format!("it removed {}", path.display())));
             }
             continue;
         }
         if access.created {
+            continue;
+        }
+        if now.is_err() && inside_created_dir(path) {
             continue;
         }
         let passed = access.kind == Kind::Dir && access.listing.is_none() && access.link.is_none();
@@ -1393,10 +1415,16 @@ fn run_direct(
     store: &mut Store,
     why: &str,
 ) -> Result<Outcome> {
+    let label = test_label(&req.binary);
+    let starting = why
+        .strip_prefix("ran unobserved")
+        .map(|rest| format!("running unobserved{rest}"))
+        .unwrap_or_else(|| format!("running unobserved: {why}"));
+    crate::why::event(&label, &starting);
     let (ran, _) = execute(req, None, runner_var, stream)?;
     Ok(finish_run(
         store,
-        &test_label(&req.binary),
+        &label,
         ran,
         Some(("test_unobserved", why.into())),
     ))

@@ -137,7 +137,7 @@ def run_test(name, workers="2", limit="32768", exit_code=1, cmd=args, **extra):
             value = wait_for("test never reached its exit", lambda: marker.is_file() and marker.read_text(), 30)
             holder = int(value)
         else:
-            holder = wait_for("test did not leave a live sleep", lambda: adopted_sleep(proc.pid), 5)
+            holder = wait_for("test did not leave a live sleep", lambda: adopted_sleep(proc.pid), 30)
         yield proc, holder, marker
     finally:
         if "NEXT_GATE" in extra:

@@ -2511,13 +2511,13 @@ pub fn start_from_cached(
     }
     let Some(Near {
         count,
+        far,
         at,
         manifest,
         again,
         differences,
         replanned,
         scripts,
-        ..
     }) = best
     else {
         store.end_read();
@@ -2526,6 +2526,21 @@ pub fn start_from_cached(
         }
         return None;
     };
+    // On an empty target directory, if our same-recipe candidate still has
+    // stale compilations, check whether a fresher same-class whole build from
+    // another compatible command (e.g. `check --locked --message-format=short`
+    // from a landing/gate check on this exact commit) keeps strictly more
+    // compilations with fewer stale parts.
+    let near_kept = manifest.parts.len().saturating_sub(count);
+    if far > 0
+        && target_is_empty(&job.roots)
+        && env::var_os("JATO_SEED").is_none_or(|v| v != "0")
+        && let Some(seeded) =
+            seed_from_in_read(job, store, recipe, Some((far, near_kept)), &mut here, begun)
+    {
+        store.end_read();
+        return Some(seeded);
+    }
     let candidate = &candidates[at];
     // What the compilers to be run again wrote is left out, and with it
     // any copy Cargo made under another name: for a program, the copy is
@@ -3379,24 +3394,6 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
         return None;
     }
     let begun = Instant::now();
-    let (env_tag, my_kind) = build_profile_tag(job);
-    store.begin_read();
-    let mut candidates = store.whole_builds(&env_tag, recipe).unwrap_or_default();
-    if candidates.is_empty() {
-        store.end_read();
-        return None;
-    }
-    // Prefer matching command class (check/clippy prefer check/clippy to
-    // avoid restoring gigabytes of binaries; build/test prefer build/test
-    // so compiled .rlibs are present), then larger coverage, then recency.
-    candidates.sort_by_key(|(_, cand, kind, outputs)| {
-        let same_class = (*kind <= 1) == (my_kind <= 1);
-        (
-            std::cmp::Reverse(same_class),
-            std::cmp::Reverse(*outputs),
-            std::cmp::Reverse(cand.used),
-        )
-    });
     let mut here = Here::new(
         &job.roots,
         &job.request.env,
@@ -3404,8 +3401,71 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
         job.facts.width,
         job.facts.ansi,
     );
+    store.begin_read();
+    let seeded = seed_from_in_read(job, store, recipe, None, &mut here, begun);
+    store.end_read();
+    seeded
+}
+
+/// Shared implementation for standalone seeding (`beat == None`) and empty-target
+/// comparison against a stale same-recipe `near` build (`beat == Some((near_far, near_kept))`).
+/// Caller owns `store.begin_read()` / `store.end_read()`.
+fn seed_from_in_read(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    beat: Option<(usize, usize)>,
+    here: &mut Here<'_>,
+    begun: Instant,
+) -> Option<Start> {
+    let (env_tag, my_kind) = build_profile_tag(job);
+    let candidates = store.whole_builds(&env_tag, recipe).unwrap_or_default();
+    if candidates.is_empty() {
+        return None;
+    }
+    let is_same_class = |kind: u8| (kind <= 1) == (my_kind <= 1);
+    // Build a small, deduplicated shortlist combining the top 6 candidates by
+    // (same_class, coverage, recency) AND the top 6 by (same_class, recency)
+    // so a freshly landed workspace build (e.g. `check --locked --message-format=short`)
+    // is always considered even when an older build had slightly more files.
+    let mut by_coverage: Vec<usize> = (0..candidates.len())
+        .filter(|&i| beat.is_none() || is_same_class(candidates[i].2))
+        .collect();
+    if by_coverage.is_empty() {
+        return None;
+    }
+    by_coverage.sort_by_key(|&i| {
+        let (_, ref cand, kind, outputs) = candidates[i];
+        (
+            std::cmp::Reverse(is_same_class(kind)),
+            std::cmp::Reverse(outputs),
+            std::cmp::Reverse(cand.used),
+        )
+    });
+    let mut by_recent: Vec<usize> = by_coverage.clone();
+    by_recent.sort_by_key(|&i| {
+        let (_, ref cand, kind, outputs) = candidates[i];
+        (
+            std::cmp::Reverse(is_same_class(kind)),
+            std::cmp::Reverse(cand.used),
+            std::cmp::Reverse(outputs),
+        )
+    });
+    let mut shortlist: Vec<usize> = Vec::with_capacity(12);
+    for idx in by_coverage
+        .into_iter()
+        .take(6)
+        .chain(by_recent.into_iter().take(6))
+    {
+        if !shortlist.contains(&idx) {
+            shortlist.push(idx);
+        }
+    }
     struct Seed {
         at: usize,
+        same_class: bool,
+        kept: usize,
+        far: usize,
         count: usize,
         manifest: Manifest,
         again: Vec<bool>,
@@ -3415,7 +3475,9 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
     }
     let mut best: Option<Seed> = None;
     let time = time_before(&job.roots);
-    for (at, (cand_recipe, candidate, _, _)) in candidates.iter().enumerate().take(6) {
+    for (pos, &at) in shortlist.iter().enumerate() {
+        let (ref cand_recipe, ref candidate, kind, _) = candidates[at];
+        let same_class = is_same_class(kind);
         let stored = store.record(candidate).unwrap_or_default();
         let manifest = match Manifest::decode_verified(&stored, cand_recipe, &candidate.key) {
             Ok(manifest) => manifest,
@@ -3441,7 +3503,8 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
         if elsewhere.is_some() && manifest.pinned.is_empty() {
             continue;
         }
-        let Ok(differences) = manifest.differences(&mut here, store, MOST) else {
+        let save_seen = pos + 1 < shortlist.len();
+        let Ok(differences) = manifest.differences_with_seen(here, store, MOST, save_seen) else {
             continue;
         };
         let Ok(Stale {
@@ -3462,18 +3525,33 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
         if count * 2 > manifest.parts.len() {
             continue;
         }
-        best = Some(Seed {
-            at,
-            count,
-            manifest,
-            again,
-            differences,
-            replanned,
-            scripts,
+        let kept = manifest.parts.len().saturating_sub(count);
+        let far = count + 8 * replanned.len();
+        if let Some((near_far, near_kept)) = beat
+            && !(kept > near_kept && far < near_far)
+        {
+            continue;
+        }
+        let better = best.as_ref().is_none_or(|b| {
+            (same_class, kept, std::cmp::Reverse(far))
+                > (b.same_class, b.kept, std::cmp::Reverse(b.far))
         });
-        break;
+        if better {
+            best = Some(Seed {
+                at,
+                same_class,
+                kept,
+                far,
+                count,
+                manifest,
+                again,
+                differences,
+                replanned,
+                scripts,
+            });
+        }
     }
-    let Some(Seed {
+    let Seed {
         at,
         count,
         manifest,
@@ -3481,11 +3559,8 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
         differences,
         replanned,
         scripts,
-    }) = best
-    else {
-        store.end_read();
-        return None;
-    };
+        ..
+    } = best?;
     let candidate = &candidates[at].1;
     let mut leave = vec![false; manifest.outputs.len()];
     let mut kept: HashSet<u32> = HashSet::new();
@@ -3527,7 +3602,6 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
         remap_out: None,
     };
     let restored = store.restore(candidate, &manifest, &job.roots, how, &mut damaged);
-    store.end_read();
     let restored = match restored {
         Ok(Some(restored)) => restored,
         Ok(None) => {
@@ -3544,9 +3618,7 @@ pub fn seed_from(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start>
     let now = differences
         .iter()
         .filter(|difference| manifest.asked.binary_search(&difference.input).is_ok())
-        .filter_map(|difference| {
-            Some((difference.input, manifest.now(difference.input, &mut here)?))
-        })
+        .filter_map(|difference| Some((difference.input, manifest.now(difference.input, here)?)))
         .collect();
     store.count("build_seeded", 1);
     store.count("restored_bytes", restored.bytes);
@@ -4867,7 +4939,7 @@ pub fn record(
             {
                 if !job.facts.unpacked_debug
                     || job.facts.incremental.is_none()
-                    || krate.rsplit_once('-').map(|(name, _)| name) != Some(job.name())
+                    || crate::split_debug::crate_stem(krate) != job.name()
                     || path.parent() != job.facts.hint.as_deref()
                 {
                     return Err(format!(
@@ -6098,7 +6170,7 @@ pub(crate) fn state_recipe(job: &Job, recipe: &Digest) -> Digest {
 }
 
 /// How long kept state stays before a newer lot may take its place.
-const KEEP_FOR: u64 = 3600;
+const KEEP_FOR: u64 = 600;
 
 /// Says which of rustc's sessions a compilation that just ended left.
 pub enum Left<'a> {
@@ -6181,7 +6253,11 @@ pub fn keep_state(
     cost_ms: Option<u64>,
 ) {
     const MOST_FILES: usize = 20_000;
-    const MOST_BYTES: u64 = 2 << 30;
+    const DEFAULT_MOST_BYTES: u64 = 6 << 30;
+    let most_bytes = env::var("JATO_STATE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MOST_BYTES);
     // State made for an output directory named as it is only suits that
     // one place, which has its own.
     if job.scope != Scope::Unit || !saved_state_wanted() || !job.state_travels() {
@@ -6266,7 +6342,7 @@ pub fn keep_state(
             bytes += meta.len();
             files.push(entry.path());
         }
-        if files.is_empty() || files.len() > MOST_FILES || bytes > MOST_BYTES {
+        if files.is_empty() || files.len() > MOST_FILES || bytes > most_bytes {
             return Err(format!(
                 "session limits: {} files, {} bytes",
                 files.len(),
