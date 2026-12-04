@@ -1,5 +1,12 @@
 # Work journal
 
+## 2026-12-04 — 0.22.16 make `JATO_LOAD_AWARE` purely PSI-driven and opt-in (`JATO_LOAD_AWARE=1`)
+
+- **Recalibrated `JATO_LOAD_AWARE` to be purely PSI-driven and opt-in (`src/jobs.rs`, `src/main.rs`, `README.md`, `skills/jato/SKILL.md`):**
+  - On busy multi-lane servers where non-compiler workloads (test suites, headless browsers, databases, and app servers) keep whole-host 1-minute `load1` well above CPU count even at moderate kernel CPU PSI, `0.22.15`'s whole-host `load1` clamp (`64 - 1.5*(load1 - 64)` down to floor `8`) would pin compilers to `8–10` slots continuously.
+  - Removed the whole-host `load1` clamp from `effective_slot_limit()` so throttling reacts solely to combined 10-second Linux PSI (`cpu + io + 2*mem` above a `15%` deadband, scaling linearly across `15%..85%` down to a higher guaranteed floor `(limit / 4).clamp(2, 16)` = `16` on 64-core), switched `load_aware_enabled()` to opt-in (`JATO_LOAD_AWARE=1`, default off until measured on real multi-lane builds), and kept `host_load1`, `host_cpu_psi10`, `host_io_psi10`, and `host_mem_psi10` unconditionally reported in `jato stats --json`.
+  - Updated `load_aware_slot_cap_scales_smoothly_and_preserves_fast_lane` to verify high `load1` + low PSI remains at full `limit` while severe PSI scales smoothly to the floor without blocking `FastMetadata`.
+
 ## 2026-12-04 — 0.22.15 direct Cargo-free single-target `jato test` (`BuildPlan`) and load/PSI-aware compiler & linker scheduling
 
 - **Added direct Cargo-free single-target `jato test` (`src/direct_test.rs`, `src/command.rs`, `src/main.rs`, `src/cas.rs`, `src/diag.rs`, `src/direct_exec.rs`, `src/tests_cache.rs`, `src/manifest.rs`):**

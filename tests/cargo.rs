@@ -15033,6 +15033,18 @@ fn load_aware_permits_report_pressure_in_stats_json() {
         v_off["permits"]["effective_limit"].is_null(),
         "effective_limit must be omitted when JATO_LOAD_AWARE=0: {v_off}"
     );
+    let def = success(
+        p.command()
+            .env_remove("JATO_LOAD_AWARE")
+            .args(["stats", "--json"]),
+    );
+    let v_def: Value = serde_json::from_slice(&def.stdout).unwrap();
+    assert!(
+        v_def["permits"]["effective_limit"].is_null(),
+        "effective_limit must be opt-in by default: {v_def}"
+    );
+    assert!(v_def["permits"]["host_load1"].is_f64(), "{v_def}");
+    assert!(v_def["permits"]["host_cpu_psi10"].is_f64(), "{v_def}");
 }
 
 #[cfg(target_os = "linux")]

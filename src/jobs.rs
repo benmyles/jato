@@ -167,11 +167,10 @@ fn cached_host_pressure() -> HostPressure {
     fresh
 }
 
-/// Whether load-aware compiler slot throttling is active for this process.
+/// Whether PSI-driven compiler slot throttling is active for this process.
 ///
-/// Enabled by default on Linux when `JATO_JOBS` is not explicitly set.
-/// `JATO_LOAD_AWARE=0` disables it; `JATO_LOAD_AWARE=1` forces it on even when
-/// `JATO_JOBS` is set.
+/// Opt-in on Linux via `JATO_LOAD_AWARE=1` (default off so non-compiler load on
+/// shared hosts never silently caps compiler concurrency before measurement).
 pub fn load_aware_enabled() -> bool {
     #[cfg(not(target_os = "linux"))]
     {
@@ -179,48 +178,32 @@ pub fn load_aware_enabled() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(raw) = std::env::var("JATO_LOAD_AWARE") {
-            let trimmed = raw.trim();
-            if trimmed == "0" {
-                return false;
-            }
-            if trimmed == "1" {
-                return true;
-            }
-        }
-        std::env::var_os("JATO_JOBS").is_none()
+        std::env::var("JATO_LOAD_AWARE").is_ok_and(|raw| raw.trim() == "1")
     }
 }
 
-/// Compute the smooth load-aware effective normal compiler slot cap from the
+/// Compute the smooth PSI-driven effective normal compiler slot cap from the
 /// configured slot `limit` and live `HostPressure`.
 ///
-/// - Never throttles tiny hosts (`limit < 4`) or dedicated builds whose load is
-///   at or below `limit` and combined PSI is under the 5% deadband.
-/// - Smoothly scales normal slots down toward a guaranteed floor
-///   (`(limit / 8).clamp(2, 8)`, e.g. 8 on 64-core) as `load1` exceeds `limit`
-///   or combined 10-second CPU/I/O/memory PSI stalls rise, leaving the
-///   `FastMetadata` fast-lane open so interactive `jato diag` stays responsive.
+/// - Never throttles tiny hosts (`limit < 4`) or hosts whose combined 10-second
+///   Linux CPU/I/O/memory PSI (`cpu + io + 2*mem`) is within the 15% deadband,
+///   regardless of whole-host `load1` (which counts unrelated services and
+///   uninterruptible test/database threads).
+/// - Above 15% combined PSI, smoothly scales normal slots down toward a
+///   guaranteed floor (`(limit / 4).clamp(2, 16)`, e.g. 16 on 64-core) at 85%
+///   combined PSI, leaving the `FastMetadata` fast-lane open so interactive
+///   `jato diag` stays responsive.
 pub fn effective_slot_limit(limit: usize, pressure: HostPressure) -> usize {
     if limit < 4 {
         return limit;
     }
-    let floor = (limit / 8).clamp(2, 8);
-    let load_cap = if pressure.load1 <= limit as f64 {
-        limit
-    } else {
-        let excess = pressure.load1 - limit as f64;
-        let reduction = (excess * 1.5).round() as usize;
-        limit.saturating_sub(reduction).max(floor)
-    };
+    let floor = (limit / 4).clamp(2, 16);
     let combined_psi = pressure.cpu_psi10 + pressure.io_psi10 + 2.0 * pressure.mem_psi10;
-    let psi_cap = if combined_psi <= 5.0 {
-        limit
-    } else {
-        let frac = (1.0 - (combined_psi - 5.0) / 50.0).clamp(0.0, 1.0);
-        floor + ((limit - floor) as f64 * frac).round() as usize
-    };
-    load_cap.min(psi_cap).clamp(floor, limit)
+    if combined_psi <= 15.0 {
+        return limit;
+    }
+    let frac = (1.0 - (combined_psi - 15.0) / 70.0).clamp(0.0, 1.0);
+    (floor + ((limit - floor) as f64 * frac).round() as usize).clamp(floor, limit)
 }
 
 fn record_load_throttle(cache: &Path, waited: Duration) {
@@ -1864,52 +1847,53 @@ mod tests {
         assert_eq!(effective_slot_limit(2, extreme), 2);
         assert_eq!(effective_slot_limit(3, extreme), 3);
 
-        // Idle & dedicated 64-core builds within capacity stay at full 64 slots.
+        // High whole-host load1 (e.g. unrelated services/tests) with low kernel
+        // PSI stays at full 64 slots instead of starving compilers.
         assert_eq!(
             effective_slot_limit(
                 64,
                 HostPressure {
-                    load1: 62.0,
-                    cpu_psi10: 2.5,
-                    io_psi10: 1.0,
-                    mem_psi10: 0.0,
+                    load1: 120.0,
+                    cpu_psi10: 8.0,
+                    io_psi10: 4.0,
+                    mem_psi10: 1.0,
                 }
             ),
             64
         );
 
-        // Moderate oversubscription (load1 = 88.8 on 64-core) backs off smoothly.
+        // Moderate PSI backs off gently without pinching to the floor.
         let moderate = effective_slot_limit(
             64,
             HostPressure {
                 load1: 88.8,
-                cpu_psi10: 12.7,
-                io_psi10: 7.2,
-                mem_psi10: 0.7,
+                cpu_psi10: 20.0,
+                io_psi10: 10.0,
+                mem_psi10: 2.5,
             },
         );
-        assert!((24..=30).contains(&moderate), "moderate={moderate}");
+        assert!((48..=54).contains(&moderate), "moderate={moderate}");
 
-        // Heavy oversubscription clamps at the guaranteed floor (8 on 64-core).
-        assert_eq!(effective_slot_limit(64, extreme), 8);
+        // Severe PSI clamps at the guaranteed floor (16 on 64-core).
+        assert_eq!(effective_slot_limit(64, extreme), 16);
 
-        // Sudden 10-second CPU/memory PSI burst caps slots before load1 catches up.
+        // Sudden 10-second CPU/memory PSI burst scales slots down cleanly.
         let burst = effective_slot_limit(
             64,
             HostPressure {
                 load1: 50.0,
-                cpu_psi10: 35.0,
-                io_psi10: 10.0,
-                mem_psi10: 10.0,
+                cpu_psi10: 45.0,
+                io_psi10: 15.0,
+                mem_psi10: 15.0,
             },
         );
-        assert_eq!(burst, 8);
+        assert_eq!(burst, 16);
 
         // Live admission enforces effective_limit < limit on Normal builds while
         // still admitting FastMetadata immediately via fast-lane overflow slots.
         let cache = tempfile::tempdir().unwrap();
         let cache = cache.path();
-        // On limit = 8, floor = (8/8).clamp(2, 8) = 2; extreme pressure caps normal slots at 2.
+        // On limit = 8, floor = (8/4).clamp(2, 16) = 2; extreme pressure caps normal slots at 2.
         let p1 =
             take_for_group_with_priority_inner(cache, 8, 10, Priority::Normal, true, Some(extreme))
                 .unwrap();

@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.16
+
+- [x] Switch `JATO_LOAD_AWARE` to opt-in (`JATO_LOAD_AWARE=1`, default off) and make `effective_slot_limit()` purely Linux PSI-driven (`cpu + io + 2*mem` above `15%` deadband across `15%..85%` down to floor `(limit / 4).clamp(2, 16)`, never clamping on whole-host `load1`) while keeping live host load & PSI unconditionally visible in `jato stats --json` (`src/jobs.rs`, `src/main.rs`, `README.md`, `skills/jato/SKILL.md`).
+
 ## 0.22.15
 
 - [x] Add direct Cargo-free single-target `jato test` (`BuildPlan` + `DirectTestBinding` in `src/direct_test.rs`, `src/command.rs`, `src/main.rs`, `src/cas.rs`, opt-out `JATO_DIRECT_TEST=0`): `<1 ms` guard check, `<5 ms` clean instant fast path (0 Cargo, 0 `rustc`, 0 copies) for repeat runs and green TDD restores, BLAKE3-verified topological direct compilation in isolated per-worktree overlays with `.d`-verified shared unit cache (`<cache>/direct-test/shared/`) and Btrfs-reflink / CAS incremental seeding, `CARGO_BIN_EXE_*` compile-time + runtime dependency wiring, and sound Cargo fallback on structural changes, proc-macros, or untracked build scripts.

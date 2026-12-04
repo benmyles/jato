@@ -213,9 +213,9 @@ Environment
                       filesystems (e.g. 64GiB on a 128GiB server); also `jato memory`
   JATO_JOBS           Compilers running at once across all builds using this
                       cache; default is the number of processors, 0 any number
-  JATO_LOAD_AWARE     Scale compiler & linker slots smoothly when host load or
-                      Linux CPU/I/O/memory PSI oversubscribes the machine
-                      (default on Linux when JATO_JOBS is unset; 0 disables, 1 forces)
+  JATO_LOAD_AWARE=1   Opt-in PSI-driven compiler & linker slot scaling under
+                      Linux CPU/I/O/memory stall pressure (default off; floor
+                      (limit/4).clamp(2, 16), keeping diag fast-lane open)
   JATO_DIRECT_TEST=0  Disable direct Cargo-free single-target `jato test` (`BuildPlan`)
   JATO_LOG=debug      Explain each decision on stderr; an absolute path
                       appends to that file
