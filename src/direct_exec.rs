@@ -562,7 +562,9 @@ pub fn finalize(
             }
             let cand = target_dir.join(&t.exe_rel);
             let cand_canon = fs::canonicalize(&cand).unwrap_or(cand);
-            if cand_canon == canon {
+            if cand_canon == canon
+                || crate::session::path_ends_with_components(raw_path, &t.exe_rel)
+            {
                 t.test_label = Some(label.clone());
             }
         }

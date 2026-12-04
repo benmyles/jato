@@ -16650,3 +16650,253 @@ pub fn app_info() -> (&'static str, &'static str, &'static str) {
         String::from_utf8_lossy(&out_b18.stderr)
     );
 }
+
+#[test]
+fn whole_build_restore_rewrites_replayed_executable_and_json_paths_to_active_target_dir() {
+    let tmp = scratch();
+    let cache = tmp.path().join("cache");
+    let cache_rev = tmp.path().join("cache_rev");
+    let ws = tmp.path().join("ws");
+    let ext_target = tmp.path().join("ext-target");
+    let ext_target_rev = tmp.path().join("ext-target-rev");
+    let ext_json = tmp.path().join("ext-json");
+    let jato_exe = env!("CARGO_BIN_EXE_jato");
+
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(ws.join("app/src/lib.rs"), "pub fn answer() -> u32 { 42 }\n");
+    write(
+        ws.join("app/tests/bdd.rs"),
+        "#[test]\nfn runs_from_restored_target() { assert_eq!(app::answer(), 42); }\n",
+    );
+
+    let run = |cache_dir: &Path, cwd: &Path, target_dir: Option<&Path>, args: &[&str]| {
+        let mut cmd = Command::new(jato_exe);
+        cmd.current_dir(cwd)
+            .env("JATO_CACHE_DIR", cache_dir)
+            .env("JATO_WHOLE_BUILDS", "1")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env_remove("CARGO_TARGET_DIR")
+            .args(args);
+        if let Some(td) = target_dir {
+            cmd.env("CARGO_TARGET_DIR", td);
+        }
+        cmd.output().unwrap()
+    };
+
+    let build_hits = |cache_dir: &Path| -> u64 {
+        let out = Command::new(jato_exe)
+            .env("JATO_CACHE_DIR", cache_dir)
+            .args(["stats", "--json"])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["counters"]["build_hit"].as_u64().unwrap_or(0)
+    };
+
+    let parse_exec_line = |stderr: &[u8]| -> String {
+        let s = String::from_utf8_lossy(stderr);
+        for line in s.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("Executable ")
+                && let Some(body) = rest.strip_suffix(')')
+                && let Some((_, path)) = body.rsplit_once(" (")
+            {
+                return path.to_owned();
+            }
+        }
+        panic!("missing Executable line in stderr:\n{s}");
+    };
+
+    // 1. Record `jato test -p app --test bdd --no-run` in default `ws/target`.
+    let r1 = run(
+        &cache,
+        &ws,
+        None,
+        &["test", "-p", "app", "--test", "bdd", "--no-run"],
+    );
+    assert!(
+        r1.status.success(),
+        "initial default-target build failed:\n{}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let p1 = parse_exec_line(&r1.stderr);
+    assert!(
+        p1.starts_with("target/"),
+        "expected relative target/ path on default build, got {p1}"
+    );
+
+    // 2. Restore into an empty external `CARGO_TARGET_DIR` (lane 30's exact case).
+    let hits_before = build_hits(&cache);
+    let r2 = run(
+        &cache,
+        &ws,
+        Some(&ext_target),
+        &["test", "-p", "app", "--test", "bdd", "--no-run"],
+    );
+    assert!(
+        r2.status.success(),
+        "ext-target restore failed:\n{}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    assert_eq!(
+        build_hits(&cache),
+        hits_before + 1,
+        "expected whole-build hit into ext-target"
+    );
+    let p2 = parse_exec_line(&r2.stderr);
+    let ext_prefix = format!("{}/", ext_target.display());
+    assert!(
+        p2.starts_with(&ext_prefix),
+        "replayed Executable path must point inside active CARGO_TARGET_DIR ({ext_prefix}), got: {p2}"
+    );
+    let exe_run = Command::new(&p2).output().unwrap();
+    assert!(
+        exe_run.status.success(),
+        "restored binary at {p2} failed to run:\n{}",
+        String::from_utf8_lossy(&exe_run.stderr)
+    );
+
+    // 3. Restore into an empty in-tree custom `CARGO_TARGET_DIR=alt-target`.
+    let alt_target = ws.join("alt-target");
+    let r3 = run(
+        &cache,
+        &ws,
+        Some(&alt_target),
+        &["test", "-p", "app", "--test", "bdd", "--no-run"],
+    );
+    assert!(r3.status.success());
+    assert_eq!(build_hits(&cache), hits_before + 2);
+    let p3 = parse_exec_line(&r3.stderr);
+    assert!(
+        p3.starts_with("alt-target/"),
+        "expected in-tree relative alt-target/ path, got: {p3}"
+    );
+    assert!(
+        ws.join(&p3).is_file(),
+        "expected restored binary at {}",
+        ws.join(&p3).display()
+    );
+
+    // 4. Reverse direction: record under external `CARGO_TARGET_DIR` in a clean
+    //    cache, then restore into default `ws/target` from `cwd = ws`.
+    let r4_rec = run(
+        &cache_rev,
+        &ws,
+        Some(&ext_target_rev),
+        &["test", "-p", "app", "--test", "bdd", "--no-run"],
+    );
+    assert!(r4_rec.status.success());
+    let _ = fs::remove_dir_all(ws.join("target"));
+    let r4_res = run(
+        &cache_rev,
+        &ws,
+        None,
+        &["test", "-p", "app", "--test", "bdd", "--no-run"],
+    );
+    assert!(r4_res.status.success());
+    assert_eq!(build_hits(&cache_rev), 1);
+    let p4 = parse_exec_line(&r4_res.stderr);
+    assert!(
+        p4.starts_with("target/"),
+        "reverse restore into default target should print target/..., got: {p4}"
+    );
+    assert!(ws.join(&p4).is_file());
+
+    // 5. `--message-format=json`: record in default `ws/target`, restore into
+    //    empty `ext_json`, and verify JSON `executable`, `filenames`, `fresh`,
+    //    and stderr `Executable` ALL point inside `ext_json`.
+    let _ = fs::remove_dir_all(ws.join("target"));
+    let r5_rec = run(
+        &cache,
+        &ws,
+        None,
+        &[
+            "test",
+            "-p",
+            "app",
+            "--test",
+            "bdd",
+            "--no-run",
+            "--message-format=json",
+        ],
+    );
+    assert!(
+        r5_rec.status.success(),
+        "json record failed:\n{}",
+        String::from_utf8_lossy(&r5_rec.stderr)
+    );
+    let hits_before_json = build_hits(&cache);
+    let r5_res = run(
+        &cache,
+        &ws,
+        Some(&ext_json),
+        &[
+            "test",
+            "-p",
+            "app",
+            "--test",
+            "bdd",
+            "--no-run",
+            "--message-format=json",
+        ],
+    );
+    assert!(
+        r5_res.status.success(),
+        "json restore failed:\n{}",
+        String::from_utf8_lossy(&r5_res.stderr)
+    );
+    assert_eq!(
+        build_hits(&cache),
+        hits_before_json + 1,
+        "expected whole-build hit on --message-format=json into ext_json"
+    );
+    let json_prefix = format!("{}/", ext_json.display());
+    let mut bdd_exe = None;
+    for line in String::from_utf8_lossy(&r5_res.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(trimmed).unwrap();
+        if v["reason"] == "compiler-artifact" {
+            assert_eq!(
+                v["fresh"],
+                Value::Bool(true),
+                "expected fresh=true: {trimmed}"
+            );
+            if let Some(files) = v["filenames"].as_array() {
+                for f in files {
+                    let s = f.as_str().unwrap();
+                    assert!(
+                        s.starts_with(&json_prefix),
+                        "JSON filenames entry outside active CARGO_TARGET_DIR ({json_prefix}): {s}"
+                    );
+                }
+            }
+            if let Some(exe) = v["executable"].as_str() {
+                assert!(
+                    exe.starts_with(&json_prefix),
+                    "JSON executable outside active CARGO_TARGET_DIR ({json_prefix}): {exe}"
+                );
+                assert!(Path::new(exe).is_file(), "JSON executable missing: {exe}");
+                bdd_exe = Some(exe.to_owned());
+            }
+        }
+    }
+    let bdd_exe =
+        bdd_exe.expect("expected compiler-artifact with executable in replayed JSON stdout");
+    let json_run = Command::new(&bdd_exe).output().unwrap();
+    assert!(
+        json_run.status.success(),
+        "restored JSON executable at {bdd_exe} failed to run:\n{}",
+        String::from_utf8_lossy(&json_run.stderr)
+    );
+}

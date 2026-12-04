@@ -10,11 +10,12 @@
 //! one compiler's file accesses from another's.
 use crate::cas::{SharedStamps, Store};
 use crate::command::{self, Job, LookupCache, Outcome, Parts, Ran, Request, Run, log};
-use crate::manifest::Env;
+use crate::manifest::{Env, Manifest};
 use crate::observe::{self, Report, Scopes};
 use crate::roots::{Root, Roots, canonical_target};
 use crate::wire::{self, Reader, Writer};
 use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -1231,7 +1232,7 @@ fn locate(request: &Request) -> Result<(Roots, Vec<usize>)> {
                     .get(OsStr::new("CARGO_BUILD_TARGET_DIR"))
                     .map(Path::new)
             })
-            .map(|p| request.cwd.join(p))
+            .map(|p| request.cwd.join(p).components().collect::<PathBuf>())
             .or_else(|| work.as_ref().map(|w| w.join("target")));
         (work, target)
     };
@@ -1348,14 +1349,157 @@ fn shown(line: &[u8]) -> (&[u8], Line) {
     (shown, kind)
 }
 
+/// Whether `path` ends with `suffix` on a path-component boundary.
+pub(crate) fn path_ends_with_components(path: &Path, suffix: &Path) -> bool {
+    let mut p_rev = path.components().rev();
+    let mut matched = false;
+    for sc in suffix.components().rev() {
+        matched = true;
+        if p_rev.next() != Some(sc) {
+            return false;
+        }
+    }
+    matched
+}
+
+/// Format a `TARGET`-relative path the same way Cargo displays `Executable ...`
+/// paths on stderr: relative to `cwd` when `target` is under `cwd`, otherwise
+/// full `target.join(rel)`.
+fn format_target_rel(target: &Path, cwd: &Path, rel: &Path) -> PathBuf {
+    if let Ok(prefix) = target.strip_prefix(cwd) {
+        return if prefix.as_os_str().is_empty() {
+            rel.to_path_buf()
+        } else {
+            prefix.join(rel)
+        };
+    }
+    if let Ok(canon_cwd) = std::fs::canonicalize(cwd) {
+        let canon_tgt = canonical_target(target);
+        if let Ok(prefix) = canon_tgt.strip_prefix(&canon_cwd) {
+            return if prefix.as_os_str().is_empty() {
+                rel.to_path_buf()
+            } else {
+                prefix.join(rel)
+            };
+        }
+    }
+    target.join(rel)
+}
+
+/// Resolve the `TARGET`-relative output path behind a Cargo
+/// `Executable <label> (<raw_path>)` stderr line from either the restoring
+/// run's target prefix (already unmarked by `Roots::unmark`) or the restored
+/// `Manifest`'s recorded `TARGET` outputs.
+fn resolve_replayed_target_rel(
+    raw_path: &Path,
+    target: &Path,
+    manifest: &Manifest,
+) -> Option<PathBuf> {
+    if raw_path.is_absolute() {
+        if let Ok(rel) = raw_path.strip_prefix(target)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(rel.to_path_buf());
+        }
+        let canon_tgt = canonical_target(target);
+        if let Ok(rel) = raw_path.strip_prefix(&canon_tgt)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(rel.to_path_buf());
+        }
+    }
+    let mut best: Option<(&Path, usize, usize, bool)> = None;
+    for out in &manifest.outputs {
+        if out.root != crate::roots::TARGET {
+            continue;
+        }
+        let comps = out.path.components().count();
+        if comps == 0 || (comps < 2 && raw_path != out.path) {
+            continue;
+        }
+        if !path_ends_with_components(raw_path, &out.path) {
+            continue;
+        }
+        let key = (comps, out.path.as_os_str().len(), (out.mode & 0o111) != 0);
+        if best.is_none_or(|(_, bc, bl, be)| key > (bc, bl, be)) {
+            best = Some((out.path.as_path(), key.0, key.1, key.2));
+        }
+    }
+    if let Some((rel, _, _, _)) = best {
+        return Some(rel.to_path_buf());
+    }
+    if raw_path.is_relative()
+        && let Ok(rest) = raw_path.strip_prefix("target")
+        && !rest.as_os_str().is_empty()
+        && target.join(rest).is_file()
+    {
+        return Some(rest.to_path_buf());
+    }
+    None
+}
+
+/// Rewrite Cargo's `  Executable <label> (<path>)` line on a whole-build
+/// restore so `<path>` points into the restoring run's `target` directory
+/// (relative to `cwd` when inside `cwd`, else absolute), preserving ANSI
+/// styling on `Executable` when present.
+fn rewrite_executable_line(
+    line: &[u8],
+    target: &Path,
+    cwd: &Path,
+    manifest: &Manifest,
+) -> Option<Vec<u8>> {
+    let mut body_len = line.len();
+    if body_len > 0 && line[body_len - 1] == b'\n' {
+        body_len -= 1;
+        if body_len > 0 && line[body_len - 1] == b'\r' {
+            body_len -= 1;
+        }
+    }
+    let body = &line[..body_len];
+    let eol = &line[body_len..];
+    let plain_body = unstyled(body);
+    let trimmed = plain_body.trim_ascii_start();
+    if !trimmed.starts_with(b"Executable ") || !trimmed.ends_with(b")") {
+        return None;
+    }
+    let open = memchr::memmem::rfind(body, b" (")?;
+    let close = body.iter().rposition(|&b| b == b')')?;
+    if close <= open + 2 {
+        return None;
+    }
+    let raw_inner = unstyled(&body[open + 2..close]);
+    let raw_path = Path::new(OsStr::from_bytes(&raw_inner));
+    let rel = resolve_replayed_target_rel(raw_path, target, manifest)?;
+    let shown = format_target_rel(target, cwd, &rel);
+    let shown_bytes = shown.as_os_str().as_bytes();
+    let mut out = Vec::with_capacity(body.len() + shown_bytes.len() + eol.len());
+    out.extend_from_slice(&body[..open + 2]);
+    out.extend_from_slice(shown_bytes);
+    out.extend_from_slice(&body[close..]);
+    out.extend_from_slice(eol);
+    Some(out)
+}
+
 /// What Cargo would print for a build in which nothing had to be done,
 /// taken from what it printed when everything was. Lines that report
 /// progress go; diagnostics and the summary stay, with the time it took
 /// this time. With `colour` unset, as it is where no terminal shows them,
 /// they are printed without colours, as Cargo prints there. The summary
 /// is in Cargo's colours on a terminal even if the build was recorded
-/// without one.
+/// without one. When `target_ctx` is provided, Cargo `Executable ... (<path>)`
+/// lines are rewritten to the restoring run's target directory and `cwd`.
+#[cfg(test)]
 fn replayed(recorded: &[u8], elapsed: f64, quiet: bool, colour: bool) -> Vec<u8> {
+    replayed_for(recorded, elapsed, quiet, colour, None)
+}
+
+fn replayed_for(
+    recorded: &[u8],
+    elapsed: f64,
+    quiet: bool,
+    colour: bool,
+    target_ctx: Option<(&Path, &Path, &Manifest)>,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(recorded.len());
     for line in recorded.split_inclusive(|b| *b == b'\n') {
         let (shown, kind) = shown(line);
@@ -1377,8 +1521,21 @@ fn replayed(recorded: &[u8], elapsed: f64, quiet: bool, colour: bool) -> Vec<u8>
                     out.extend_from_slice(format!(" in {elapsed:.2}s\n").as_bytes());
                 }
             }
-            Line::Other if colour => out.extend_from_slice(shown),
-            Line::Other => out.extend_from_slice(&unstyled(shown)),
+            Line::Other => {
+                let rendered = if colour {
+                    Cow::Borrowed(shown)
+                } else {
+                    Cow::Owned(unstyled(shown))
+                };
+                if let Some((target, cwd, manifest)) = target_ctx
+                    && let Some(rewritten) =
+                        rewrite_executable_line(&rendered, target, cwd, manifest)
+                {
+                    out.extend_from_slice(&rewritten);
+                } else {
+                    out.extend_from_slice(&rendered);
+                }
+            }
         }
     }
     out
@@ -1529,7 +1686,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     let target_lock = lock_target(&mut store, &job, name);
     let mut cache = LookupCache::new(&job.roots);
     match command::reuse_cached(&job, &mut store, &recipe, true, Some(&mut cache)) {
-        Ok(Some((outcome, _))) => {
+        Ok(Some((outcome, manifest))) => {
             // Cargo reports each artifact it did not have to rebuild.
             let fresh = String::from_utf8_lossy(&outcome.stdout)
                 .replace("\"fresh\":false", "\"fresh\":true");
@@ -1537,7 +1694,17 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             let quiet = cmd.get_args().any(|a| a == "-q" || a == "--quiet");
             let elapsed = begun.elapsed().as_secs_f64();
             let colour = io::stderr().is_terminal();
-            io::stderr().write_all(&replayed(&outcome.stderr, elapsed, quiet, colour))?;
+            let target_ctx = job
+                .roots
+                .path(crate::roots::TARGET)
+                .map(|target| (target, job.request.cwd.as_path(), &manifest));
+            io::stderr().write_all(&replayed_for(
+                &outcome.stderr,
+                elapsed,
+                quiet,
+                colour,
+                target_ctx,
+            ))?;
             if let Some(target) = job.roots.path(crate::roots::TARGET) {
                 crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
             }
@@ -2415,5 +2582,114 @@ mod tests {
             Some(Path::new("/abs/out"))
         );
         assert_eq!(skipped, [1]);
+        let (roots, _) = locate(&request(
+            &["build"],
+            &[("CARGO_TARGET_DIR", "/elsewhere/t/")],
+        ))
+        .unwrap();
+        assert_eq!(
+            roots.path(crate::roots::TARGET),
+            Some(Path::new("/elsewhere/t"))
+        );
+    }
+
+    #[test]
+    fn replayed_rewrites_executable_paths_for_restoring_target_and_cwd() {
+        let mut manifest = Manifest::default();
+        manifest.outputs.push(crate::manifest::Output {
+            root: crate::roots::TARGET,
+            path: PathBuf::from(
+                "debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec",
+            ),
+            digest: [0u8; 32],
+            size: 1024,
+            mode: 0o755,
+            encoding: crate::manifest::Encoding::Raw,
+        });
+
+        let recorded_rel = concat!(
+            "\x1b[1m\x1b[92m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] target(s) in 23.38s\n",
+            "\x1b[1m\x1b[92m  Executable\x1b[0m tests/bdd.rs (target/debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec)\n",
+            "warning: unrelated (parenthesized)\n",
+        );
+
+        // 1. Recorded under default `target/`, restored into out-of-tree `CARGO_TARGET_DIR` (plain & coloured).
+        let ext_target = Path::new("/var/tmp/shiftup-neon/builder30/jato-replay-diag");
+        let ws = Path::new("/home/ben/src/shiftup-v2-b30");
+        let plain = String::from_utf8(replayed_for(
+            recorded_rel.as_bytes(),
+            1.25,
+            false,
+            false,
+            Some((ext_target, ws, &manifest)),
+        ))
+        .unwrap();
+        assert_eq!(
+            plain,
+            concat!(
+                "    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.25s\n",
+                "  Executable tests/bdd.rs (/var/tmp/shiftup-neon/builder30/jato-replay-diag/debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec)\n",
+                "warning: unrelated (parenthesized)\n",
+            )
+        );
+        let styled = String::from_utf8(replayed_for(
+            recorded_rel.as_bytes(),
+            1.25,
+            false,
+            true,
+            Some((ext_target, ws, &manifest)),
+        ))
+        .unwrap();
+        assert!(
+            styled.contains("\x1b[1m\x1b[92m  Executable\x1b[0m tests/bdd.rs (/var/tmp/shiftup-neon/builder30/jato-replay-diag/debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec)\n"),
+            "ANSI styling on Executable must be preserved:\n{styled:?}"
+        );
+
+        // 2. Recorded under out-of-tree target (unmarked to `/ws/target/...`), restored into default `target/` from `cwd = ws`.
+        let default_target = Path::new("/home/ben/src/shiftup-v2-b30/target");
+        let recorded_abs = "  Executable tests/bdd.rs (/home/ben/src/shiftup-v2-b30/target/debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec)\n";
+        let restored_default = String::from_utf8(replayed_for(
+            recorded_abs.as_bytes(),
+            0.50,
+            false,
+            false,
+            Some((default_target, ws, &manifest)),
+        ))
+        .unwrap();
+        assert_eq!(
+            restored_default,
+            "  Executable tests/bdd.rs (target/debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec)\n"
+        );
+
+        // 3. Restored from a workspace subdirectory (`cwd = ws/crates/shiftup-bdd`) into default `ws/target`: Cargo prints absolute path.
+        let sub_cwd = Path::new("/home/ben/src/shiftup-v2-b30/crates/shiftup-bdd");
+        let restored_sub = String::from_utf8(replayed_for(
+            recorded_rel.as_bytes(),
+            0.50,
+            false,
+            false,
+            Some((default_target, sub_cwd, &manifest)),
+        ))
+        .unwrap();
+        assert!(
+            restored_sub.contains("  Executable tests/bdd.rs (/home/ben/src/shiftup-v2-b30/target/debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec)\n"),
+            "sub_cwd must print absolute path:\n{restored_sub}"
+        );
+
+        // 4. Recorded under in-tree `alt-target/...`, restored into another in-tree `custom/out/...`.
+        let recorded_alt = "  Executable tests/bdd.rs (alt-target/debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec)\n";
+        let custom_in_tree = Path::new("/home/ben/src/shiftup-v2-b30/custom/out");
+        let restored_custom = String::from_utf8(replayed_for(
+            recorded_alt.as_bytes(),
+            0.50,
+            false,
+            false,
+            Some((custom_in_tree, ws, &manifest)),
+        ))
+        .unwrap();
+        assert_eq!(
+            restored_custom,
+            "  Executable tests/bdd.rs (custom/out/debug/build/shiftup-bdd/67f4a04e5ac073ec/out/bdd-67f4a04e5ac073ec)\n"
+        );
     }
 }

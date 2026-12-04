@@ -1,5 +1,12 @@
 # Work journal
 
+## 2026-12-04 — 0.22.23 rewrite replayed `Executable ... (...)` paths to the restoring run's target directory
+
+- **Rewrote replayed `Executable <label> (<path>)` stderr paths on whole-build restores across `CARGO_TARGET_DIR` layouts (`src/session.rs`, `src/direct_exec.rs`, `tests/cargo.rs`):**
+  - Previously, when a whole build recorded under default `target/` (where Cargo prints relative paths such as `  Executable tests/bdd.rs (target/debug/...)`) was restored into a different `CARGO_TARGET_DIR` (e.g. an empty out-of-tree target directory), `Roots::mark` / `Roots::unmark` relocated absolute paths (including `--message-format=json` `executable` and `filenames` on stdout), while relative `target/...` paths in replayed stderr still named the original `target/` prefix rather than the active target directory.
+  - Added `replayed_for()`, `rewrite_executable_line()`, `resolve_replayed_target_rel()`, and `format_target_rel()` in `src/session.rs` to match each replayed `Executable <label> (<path>)` line against the restoring run's target root or the restored `Manifest`'s `TARGET` outputs on component boundaries, rewrite `<path>` to match Cargo's exact display rule (relative to `cwd` when inside `cwd`, else absolute under the active target directory) while preserving ANSI styling on `Executable`, strip trailing slashes on `CARGO_TARGET_DIR` in `locate()`, and match `exe_rel` by component suffix when attaching `test_label` in `direct_exec::load()` — working immediately for already-cached whole builds with zero `EPOCH` bump or cache invalidation.
+  - Covered with unit test `replayed_rewrites_executable_paths_for_restoring_target_and_cwd` (`src/session.rs`) and real-Cargo integration test `whole_build_restore_rewrites_replayed_executable_and_json_paths_to_active_target_dir` (`tests/cargo.rs`) exercising default -> external `CARGO_TARGET_DIR`, default -> in-tree custom `CARGO_TARGET_DIR`, external -> default `target/`, and `--message-format=json` restore + execution.
+
 ## 2026-12-04 — 0.22.22 close `direct_test` / `diag` cross-worktree `.rmeta`, pinned-crate, and vendored-crate soundness bugs
 
 - **Closed cross-worktree `.rmeta`/`.rlib`, pinned-crate, and vendored-crate soundness bugs in `src/direct_test.rs` and `src/diag.rs` (`src/direct_test.rs`, `src/diag.rs`, `src/stamps.rs`, `src/main.rs`, `tests/cargo.rs`):**

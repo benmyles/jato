@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.23
+
+- [x] Rewrite replayed Cargo `Executable <label> (<path>)` stderr lines on whole-build restores (`replayed_for`, `rewrite_executable_line`, `resolve_replayed_target_rel`, `format_target_rel` in `src/session.rs`, component-suffix `test_label` matching in `src/direct_exec.rs`, trailing-slash normalization in `locate()`) so restored builds across different `CARGO_TARGET_DIR` and `cwd` layouts report the active target directory (relative to `cwd` if inside `cwd`, else absolute, preserving ANSI styling and working on existing cached whole builds with zero cache invalidation), verified with unit and real-Cargo tests covering both stderr `Executable` and `--message-format=json`.
+
 ## 0.22.22
 
 - [x] Close cross-worktree `.rmeta`/`.rlib`, pinned-crate, and vendored-crate soundness bugs in `direct_test` and `diag` (`src/direct_test.rs`, `src/diag.rs`, `src/stamps.rs`, `src/main.rs`, `tests/cargo.rs`): bump `BUILD_PLAN_VERSION = 2` and `UNIT_CACHE_VERSION = 2` (keeping `BINDING_VERSION = 1`), track `pinned` + `produced_rmeta_{size,mode,digest}` in `BuildPlan` and backward-compatible `flags & 8` `pinned` in `CheckPlan`, verify and materialize BOTH `.rlib` and `.rmeta` in `expected_cas_ws_deps` and `stale_down`, scan emitted artifacts before publishing to `<cache>/direct-test/shared/`, guard `[workspace] exclude` vendored path crates via `discover_local_repo_crates()`, enforce ironclad Step 5/Step 4 refusal of unverified workspace-dep materialization, cross-plan digest conflicts, and live-crate shadowing with append-only counter `unverified_ws_dep_fallback` (slot 92, `Guards` in `jato stats`), extend `classify_rustc_failure()` with `E0462`/`E0523`/`required to be available in rlib format`/`found possibly newer version`, and cover with multi-worktree real-Cargo and unit regression tests.
