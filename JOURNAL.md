@@ -1,5 +1,14 @@
 # Work journal
 
+## 2026-12-04 — 0.22.19 per-reason telemetry for `build_left_to_cargo` and `direct_test_cargo`
+
+- **Added per-reason counters for `build_left_to_cargo` (`src/command.rs`, `src/session.rs`, `src/main.rs`, `tests/cargo.rs`):**
+  - Converted `command::continue_from_cached()` and `continue_in_target()` to return `Result<Start, &'static str>` classifying every decline into exact reason counters (`left_to_cargo_edit_window`, `left_to_cargo_busy`, `left_to_cargo_no_prior`, `left_to_cargo_diverged`, `left_to_cargo_non_compiler`, `left_to_cargo_evicted`, `left_to_cargo_pinned`, `left_to_cargo_locked`, `left_to_cargo_disabled`, `left_to_cargo_other`), recorded and settled alongside `build_left_to_cargo` in `session::build()`.
+  - Surfaced sorted `left_to_cargo: ...` breakdown lines under `Builds` in `jato stats` and raw counter fields in `jato stats --json`, with real-Cargo regression test `build_left_to_cargo_records_exact_reasons_in_stats` covering `disabled`, `diverged`, and `no_prior`.
+- **Added per-reason fallback counters for `direct_test_cargo` (`src/direct_test.rs`, `src/main.rs`, `tests/cargo.rs`):**
+  - Updated `fallback_log()` to record exact per-reason fallback counters (`dt_fb_no_binding`, `dt_fb_no_plan`, `dt_fb_upstream_plan`, `dt_fb_guard`, `dt_fb_build_script`, `dt_fb_proc_macro`, `dt_fb_missing_cas`, `dt_fb_rustc_extern`, `dt_fb_rustc_inc`, `dt_fb_rustc_failed`, `dt_fb_other`) alongside `direct_test_cargo`, distinguishing structural guard invalidations (`dt_fb_guard`) from missing/ambiguous plans (`dt_fb_no_plan`) on both bound and plain-default lookups.
+  - Surfaced sorted `fallbacks: ...` breakdown lines under `DirectTest` in `jato stats` and raw counter fields in `jato stats --json`, verified in `direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly`.
+
 ## 2026-12-04 — 0.22.18 lock-free `jato run`, 1h eviction churn counters, overlay/orphan sweeping, `jato sweep`, and per-target exclusive bytes
 
 - **Added lock-free verified-fresh fast path for `jato run` (`src/cas.rs`, `src/command.rs`, `src/direct_exec.rs`, `src/session.rs`, `src/main.rs`, `tests/cargo.rs`):**

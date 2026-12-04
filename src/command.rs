@@ -2823,19 +2823,21 @@ pub fn continue_from_cached(
     store: &mut Store,
     recipe: &Digest,
     mut cache: Option<&mut LookupCache>,
-) -> Option<Start> {
+) -> std::result::Result<Start, &'static str> {
     if env::var_os("JATO_NEAR").is_some_and(|v| v == "0")
         || env::var_os("JATO_RECORD_EDITS").is_some_and(|v| v == "0")
     {
-        return None;
+        return Err("left_to_cargo_disabled");
     }
-    let target = job.roots.path(roots::TARGET)?;
+    let Some(target) = job.roots.path(roots::TARGET) else {
+        return Err("left_to_cargo_other");
+    };
     if !target.is_dir() {
-        return None;
+        return Err("left_to_cargo_other");
     }
     let window = edit_window();
     if window > 0 && busy_for_whole_build() {
-        return None;
+        return Err("left_to_cargo_busy");
     }
     let mut edit_hash = blake3::Hasher::new_derive_key("jato edited build here v1");
     edit_hash.update(recipe);
@@ -2846,7 +2848,7 @@ pub fn continue_from_cached(
             .since_noted(&edit_key)
             .is_some_and(|seconds| seconds < window);
         if recent {
-            return None;
+            return Err("left_to_cargo_edit_window");
         }
     }
     // Find the most recent recorded build of this exact command in this target.
@@ -2856,10 +2858,13 @@ pub fn continue_from_cached(
     // kept outputs match this target so persistent lanes heal into portable
     // whole builds automatically without `cargo clean`.
     let mut poisoned_key: Option<Digest> = None;
+    let mut saw_prior = false;
+    let mut last_err: &'static str = "left_to_cargo_no_prior";
     for (r, key) in builds_here(&job.roots).into_iter().rev() {
         if r != *recipe {
             continue;
         }
+        saw_prior = true;
         let is_poisoned = store
             .entry(&key)
             .ok()
@@ -2879,13 +2884,14 @@ pub fn continue_from_cached(
             poisoned_key.get_or_insert(key);
             break;
         }
-        if let Some(start) =
-            continue_in_target(job, store, recipe, &key, cache.as_deref_mut(), false)
-        {
-            return Some(start);
-        }
-        if store.entry(&key).ok().flatten().is_some() {
-            return None;
+        match continue_in_target(job, store, recipe, &key, cache.as_deref_mut(), false) {
+            Ok(start) => return Ok(start),
+            Err(why) => {
+                if store.entry(&key).ok().flatten().is_some() {
+                    return Err(why);
+                }
+                last_err = why;
+            }
         }
     }
     if let Some(fallback_key) = poisoned_key {
@@ -2905,7 +2911,7 @@ pub fn continue_from_cached(
                         })
                     });
                 if is_clean
-                    && let Some(start) = continue_in_target(
+                    && let Ok(start) = continue_in_target(
                         job,
                         store,
                         recipe,
@@ -2914,13 +2920,17 @@ pub fn continue_from_cached(
                         false,
                     )
                 {
-                    return Some(start);
+                    return Ok(start);
                 }
             }
         }
         return continue_in_target(job, store, recipe, &fallback_key, cache, false);
     }
-    None
+    Err(if saw_prior {
+        last_err
+    } else {
+        "left_to_cargo_no_prior"
+    })
 }
 
 /// For a different Cargo selection, borrow a recorded build only when every
@@ -2933,8 +2943,10 @@ fn continue_in_target(
     key: &Digest,
     mut cache: Option<&mut LookupCache>,
     other: bool,
-) -> Option<Start> {
-    let target = job.roots.path(roots::TARGET)?;
+) -> std::result::Result<Start, &'static str> {
+    let Some(target) = job.roots.path(roots::TARGET) else {
+        return Err("left_to_cargo_other");
+    };
     let begun = Instant::now();
     store.begin_read();
     let manifest = if let Some(cached) = cache.as_deref_mut().and_then(|c| c.manifests.remove(key))
@@ -2943,31 +2955,31 @@ fn continue_in_target(
             Ok(m) => m,
             Err(_) => {
                 store.end_read();
-                return None;
+                return Err("left_to_cargo_evicted");
             }
         }
     } else {
         let Some(entry) = store.entry(key).ok().flatten() else {
             store.end_read();
-            return None;
+            return Err("left_to_cargo_evicted");
         };
         let stored = store.record(&entry).unwrap_or_default();
         match Manifest::decode_verified(&stored, recipe, key) {
             Ok(m) => m,
             Err(_) => {
                 store.end_read();
-                return None;
+                return Err("left_to_cargo_evicted");
             }
         }
     };
     if manifest.parts.is_empty() {
         store.end_read();
-        return None;
+        return Err("left_to_cargo_evicted");
     }
     let elsewhere = manifest.placed(&job.roots).err();
     if elsewhere.is_some() && manifest.pinned.is_empty() {
         store.end_read();
-        return None;
+        return Err("left_to_cargo_pinned");
     }
     let seen = cache
         .map(|c| std::mem::take(&mut c.seen))
@@ -2990,7 +3002,7 @@ fn continue_in_target(
                 );
             }
             store.end_read();
-            return None;
+            return Err("left_to_cargo_non_compiler");
         }
     };
     let Stale {
@@ -3010,7 +3022,7 @@ fn continue_in_target(
                 );
             }
             store.end_read();
-            return None;
+            return Err("left_to_cargo_non_compiler");
         }
     };
     let still_absent = |(root, rel): &(u8, PathBuf)| {
@@ -3036,7 +3048,7 @@ fn continue_in_target(
             ),
         );
         store.end_read();
-        return None;
+        return Err("left_to_cargo_non_compiler");
     }
     if other
         && manifest.outputs.iter().any(|output| {
@@ -3048,11 +3060,11 @@ fn continue_in_target(
         })
     {
         store.end_read();
-        return None;
+        return Err("left_to_cargo_other");
     }
     if !replanned.is_empty() && manifest.replans >= REPLANS {
         store.end_read();
-        return None;
+        return Err("left_to_cargo_non_compiler");
     }
     if elsewhere.is_some() {
         for &part in &manifest.pinned {
@@ -3112,14 +3124,14 @@ fn continue_in_target(
                 .any(|(o, left)| *left && o.root != roots::TARGET))
     {
         store.end_read();
-        return None;
+        return Err("left_to_cargo_non_compiler");
     }
     let _cargo_locks = match crate::target_lock::Profiles::manifest(&manifest).lock(target) {
         Ok(locks) => locks,
         Err(e) => {
             log(job.name(), format_args!("leaving the target to Cargo: {e}"));
             store.end_read();
-            return None;
+            return Err("left_to_cargo_locked");
         }
     };
     // Every kept output must still match what the recorded build left on disk;
@@ -3134,14 +3146,16 @@ fn continue_in_target(
             );
         }
         store.end_read();
-        return None;
+        return Err("left_to_cargo_diverged");
     }
     let cost_ms = 0u64;
     store.end_read();
     // Unlink stale outputs inside TARGET (leaving rustc's `incremental/` dir
     // completely intact so edits compile incrementally at full speed) so Cargo
     // is guaranteed to recompile hidden inputs and rerun stale build scripts.
-    let canonical = target.canonicalize().ok()?;
+    let Ok(canonical) = target.canonicalize() else {
+        return Err("left_to_cargo_other");
+    };
     let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
     for (output, left) in manifest.outputs.iter().zip(&leave) {
         if *left
@@ -3149,10 +3163,10 @@ fn continue_in_target(
             && let Some(path) = job.roots.join(output.root, &output.path)
         {
             if other {
-                match path.parent()?.canonicalize() {
+                match path.parent().ok_or("left_to_cargo_other")?.canonicalize() {
                     Ok(parent) if parent.starts_with(&canonical) => (),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    _ => return None,
+                    _ => return Err("left_to_cargo_other"),
                 }
             }
             if crate::split_debug::unit_name(&output.path).is_some() {
@@ -3161,7 +3175,7 @@ fn continue_in_target(
             match fs::remove_file(&path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
+                Err(_) => return Err("left_to_cargo_other"),
             }
             emptied.extend(
                 path.ancestors()
@@ -3205,7 +3219,7 @@ fn continue_in_target(
     if other {
         owed.fill(false);
     }
-    Some(Start {
+    Ok(Start {
         placed: leave.iter().map(|left| !left).collect(),
         owed,
         other,
@@ -3661,7 +3675,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
     }
     if edit_window() == 0 && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0") {
         for (theirs, key) in edited {
-            if let Some(start) = continue_in_target(job, store, &theirs, &key, None, true) {
+            if let Ok(start) = continue_in_target(job, store, &theirs, &key, None, true) {
                 return Some(start);
             }
         }

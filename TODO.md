@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.19
+
+- [x] Add exact per-reason counters for `build_left_to_cargo` (`left_to_cargo_{edit_window,busy,no_prior,diverged,non_compiler,evicted,pinned,locked,disabled,other}` in `src/command.rs`, `src/session.rs`, `src/main.rs`) and `direct_test_cargo` (`dt_fb_{no_binding,no_plan,upstream_plan,guard,build_script,proc_macro,missing_cas,rustc_extern,rustc_inc,rustc_failed,other}` in `src/direct_test.rs`, `src/main.rs`), surfaced as sorted breakdown lines in `jato stats` and as fields in `jato stats --json`, with regression tests in `tests/cargo.rs`.
+
 ## 0.22.18
 
 - [x] Add lock-free verified-fresh fast path for `jato run` (`Store::detail`, `command::verify_live_run`, `direct_exec::resolve_binary`/`exec_resolved_binary`, `build_only_run_variants`, `session::try_run_fresh` in `src/cas.rs`, `src/command.rs`, `src/direct_exec.rs`, `src/session.rs`, `src/main.rs`, `tests/cargo.rs`) so verified-fresh binaries launch immediately without blocking in `locks/targets.lock` while another build/Clippy compiles in the same target directory, falling back cleanly to the target lock on any edit, miss, missing/stale binary, or transient exec error.

@@ -3085,10 +3085,14 @@ fn plan_feature_cfgs(plan: &BuildPlan) -> BTreeSet<Vec<u8>> {
     out
 }
 
-fn fallback_log(store: &mut Store, reason: &str) {
+fn fallback_log(store: &mut Store, counter: &str, reason: &str) {
     store.count("direct_test_cargo", 1);
+    store.count(counter, 1);
     store.settle();
-    log("direct-test", format_args!("fallback to Cargo: {reason}"));
+    log(
+        "direct-test",
+        format_args!("fallback to Cargo ({counter}): {reason}"),
+    );
 }
 
 // ---- main entry point ------------------------------------------------------
@@ -3168,18 +3172,34 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
     });
 
     let (target_idx, exec_target) = if let Some(ref bind) = binding {
-        let matched: Vec<usize> = loaded
+        let stem_matches: Vec<(usize, bool)> = loaded
             .iter()
             .enumerate()
             .filter(|(_, l)| {
                 l.plan.produced_stem == bind.target_stem
-                    && l.guards_valid
                     && profile_dir_of(&l.plan.profile_deps_rel) == Path::new(&parsed.profile_dir)
             })
-            .map(|(i, _)| i)
+            .map(|(i, l)| (i, l.guards_valid))
+            .collect();
+        let matched: Vec<usize> = stem_matches
+            .iter()
+            .filter(|(_, valid)| *valid)
+            .map(|(i, _)| *i)
             .collect();
         if matched.len() != 1 {
-            fallback_log(&mut store, "binding stem missing or invalid BuildPlan");
+            if matched.is_empty() && !stem_matches.is_empty() {
+                fallback_log(
+                    &mut store,
+                    "dt_fb_guard",
+                    "binding BuildPlan guard file changed",
+                );
+            } else {
+                fallback_log(
+                    &mut store,
+                    "dt_fb_no_plan",
+                    "binding stem missing or ambiguous BuildPlan",
+                );
+            }
             return Ok(None);
         }
         (matched[0], bind.exec_target.clone())
@@ -3187,27 +3207,44 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         if !parsed.is_plain_default() || config_has_env {
             fallback_log(
                 &mut store,
+                "dt_fb_no_binding",
                 "non-default test flavor requires Cargo binding first",
             );
             return Ok(None);
         }
-        let matched: Vec<usize> = loaded
+        let sel_matches: Vec<(usize, bool)> = loaded
             .iter()
             .enumerate()
             .filter(|(_, l)| {
-                l.guards_valid
-                    && profile_dir_of(&l.plan.profile_deps_rel) == Path::new(&parsed.profile_dir)
+                profile_dir_of(&l.plan.profile_deps_rel) == Path::new(&parsed.profile_dir)
                     && plan_matches_selector(&l.plan, resolved_pkg.as_deref(), &parsed.selector)
             })
-            .map(|(i, _)| i)
+            .map(|(i, l)| (i, l.guards_valid))
+            .collect();
+        let matched: Vec<usize> = sel_matches
+            .iter()
+            .filter(|(_, valid)| *valid)
+            .map(|(i, _)| *i)
             .collect();
         if matched.len() != 1 {
-            fallback_log(&mut store, "no unambiguous test BuildPlan");
+            if matched.is_empty() && !sel_matches.is_empty() {
+                fallback_log(
+                    &mut store,
+                    "dt_fb_guard",
+                    "test BuildPlan guard file changed",
+                );
+            } else {
+                fallback_log(&mut store, "dt_fb_no_plan", "no unambiguous test BuildPlan");
+            }
             return Ok(None);
         }
         let idx = matched[0];
         let Some(et) = loaded[idx].plan.exec_target.clone() else {
-            fallback_log(&mut store, "test BuildPlan lacks runtime ExecTarget");
+            fallback_log(
+                &mut store,
+                "dt_fb_no_plan",
+                "test BuildPlan lacks runtime ExecTarget",
+            );
             return Ok(None);
         };
         (idx, et)
@@ -3287,7 +3324,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             && seen_bin_env.insert(k.clone())
         {
             let Ok(bin_name) = std::str::from_utf8(bin_raw) else {
-                fallback_log(&mut store, "non-UTF8 CARGO_BIN_EXE var");
+                fallback_log(&mut store, "dt_fb_other", "non-UTF8 CARGO_BIN_EXE var");
                 return Ok(None);
             };
             let cands = bin_plans_by_pkg_name
@@ -3327,7 +3364,11 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                 None
             });
             let Some(bidx) = chosen else {
-                fallback_log(&mut store, "missing BuildPlan for CARGO_BIN_EXE dependency");
+                fallback_log(
+                    &mut store,
+                    "dt_fb_upstream_plan",
+                    "missing BuildPlan for CARGO_BIN_EXE dependency",
+                );
                 return Ok(None);
             };
             selected.insert(bidx);
@@ -3366,7 +3407,11 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                     walk.push(up_idx);
                 }
             } else if is_workspace_crate(&ext.name) {
-                fallback_log(&mut store, "missing upstream workspace BuildPlan");
+                fallback_log(
+                    &mut store,
+                    "dt_fb_upstream_plan",
+                    "missing upstream workspace BuildPlan",
+                );
                 return Ok(None);
             }
         }
@@ -3386,7 +3431,11 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                             && (p.crate_name == cname || p.package_name.replace('-', "_") == cname)
                     });
                     if !has_any {
-                        fallback_log(&mut store, "missing transitive workspace BuildPlan");
+                        fallback_log(
+                            &mut store,
+                            "dt_fb_upstream_plan",
+                            "missing transitive workspace BuildPlan",
+                        );
                         return Ok(None);
                     }
                 }
@@ -3397,7 +3446,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
     // Validate structural guards across the entire closure.
     for &idx in &closure {
         if !guards_ok[idx] {
-            fallback_log(&mut store, "structural guard file changed");
+            fallback_log(&mut store, "dt_fb_guard", "structural guard file changed");
             return Ok(None);
         }
     }
@@ -3414,7 +3463,11 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             plan_sources_changed_cached(p, &workspace_root, &stamps, &mut live_src_cache);
         if sources_dirty {
             if p.has_untracked_build_script {
-                fallback_log(&mut store, "edited package has untracked build.rs");
+                fallback_log(
+                    &mut store,
+                    "dt_fb_build_script",
+                    "edited package has untracked build.rs",
+                );
                 return Ok(None);
             }
             dirty.insert(idx);
@@ -3552,7 +3605,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
 
     let test_cwd = crate::direct_exec::join_rel(&workspace_root, &exec_target.manifest_dir_rel);
     if !test_cwd.is_dir() {
-        fallback_log(&mut store, "test manifest directory missing");
+        fallback_log(&mut store, "dt_fb_other", "test manifest directory missing");
         return Ok(None);
     }
     let mut test_args = Vec::new();
@@ -3583,7 +3636,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         let exe_path = effective_target.join(&plans[target_idx].primary_artifact_rel);
         let Some(runtime_env) = crate::direct_exec::build_runtime_env(&exec_target, &reloc_roots)
         else {
-            fallback_log(&mut store, "runtime env unmark failed");
+            fallback_log(&mut store, "dt_fb_other", "runtime env unmark failed");
             return Ok(None);
         };
         store.count("direct_test_direct", 1);
@@ -3610,7 +3663,11 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
     // Reject dirty proc-macros (Cargo must build & load them cleanly).
     for &idx in &dirty {
         if plans[idx].target_kind == "proc-macro" {
-            fallback_log(&mut store, "dirty proc-macro crate requires Cargo");
+            fallback_log(
+                &mut store,
+                "dt_fb_proc_macro",
+                "dirty proc-macro crate requires Cargo",
+            );
             return Ok(None);
         }
     }
@@ -3651,12 +3708,20 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             continue;
         }
         let Some(&(d, sz, md)) = expected_cas_ws_deps.get(rel) else {
-            fallback_log(&mut store, "missing clean target binary in CAS");
+            fallback_log(
+                &mut store,
+                "dt_fb_missing_cas",
+                "missing clean target binary in CAS",
+            );
             return Ok(None);
         };
         let dest = overlay_target.join(rel);
         if !store.materialize_raw_object(&d, sz, md, &dest)? {
-            fallback_log(&mut store, "failed to materialize clean target binary");
+            fallback_log(
+                &mut store,
+                "dt_fb_missing_cas",
+                "failed to materialize clean target binary",
+            );
             return Ok(None);
         }
         materialized_rel.insert(rel.clone());
@@ -3702,7 +3767,11 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             }
             let dest = overlay_target.join(&dep.rel_path);
             if !store.materialize_raw_object(&want_digest, want_size, want_mode, &dest)? {
-                fallback_log(&mut store, "missing dependency object in CAS");
+                fallback_log(
+                    &mut store,
+                    "dt_fb_missing_cas",
+                    "missing dependency object in CAS",
+                );
                 return Ok(None);
             }
             if let Some(parent) = dep.rel_path.parent() {
@@ -3817,7 +3886,11 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             .filter_map(|(&idx, &deg)| (deg == 0).then_some(idx))
             .collect();
         if wave.is_empty() {
-            fallback_log(&mut store, "cycle in BuildPlan dependency graph");
+            fallback_log(
+                &mut store,
+                "dt_fb_other",
+                "cycle in BuildPlan dependency graph",
+            );
             return Ok(None);
         }
         wave.sort_unstable();
@@ -4201,8 +4274,14 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         for res in results {
             let item = res?;
             if item.fallback != BuildRustcFallback::None {
+                let fb_counter = match item.fallback {
+                    BuildRustcFallback::Incremental => "dt_fb_rustc_inc",
+                    BuildRustcFallback::ExternOrLinker => "dt_fb_rustc_extern",
+                    BuildRustcFallback::None => unreachable!(),
+                };
                 fallback_log(
                     &mut store,
+                    fb_counter,
                     "direct rustc hit extern/linker/incremental mismatch",
                 );
                 return Ok(None);
@@ -4230,6 +4309,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             if !item.primary_path.is_file() {
                 fallback_log(
                     &mut store,
+                    "dt_fb_rustc_failed",
                     "direct rustc did not emit expected primary artifact",
                 );
                 return Ok(None);
@@ -4268,7 +4348,11 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                     .or_else(|| digest_file_fast(&item.primary_path, &stamps))
             };
             let Some(cd) = content_digest else {
-                fallback_log(&mut store, "failed to digest direct rustc output");
+                fallback_log(
+                    &mut store,
+                    "dt_fb_rustc_failed",
+                    "failed to digest direct rustc output",
+                );
                 return Ok(None);
             };
             produced_artifacts.insert(
@@ -4290,13 +4374,17 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         effective_target.join(&plans[target_idx].primary_artifact_rel)
     };
     if !exe_path.is_file() {
-        fallback_log(&mut store, "final test executable missing");
+        fallback_log(
+            &mut store,
+            "dt_fb_rustc_failed",
+            "final test executable missing",
+        );
         return Ok(None);
     }
 
     let Some(mut runtime_env) = crate::direct_exec::build_runtime_env(&exec_target, &reloc_roots)
     else {
-        fallback_log(&mut store, "runtime env unmark failed");
+        fallback_log(&mut store, "dt_fb_other", "runtime env unmark failed");
         return Ok(None);
     };
     for (env_key, _, bidx) in &bin_exe_deps {

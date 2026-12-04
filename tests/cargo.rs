@@ -14972,11 +14972,16 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         String::from_utf8_lossy(&bs_fail.stdout)
     );
     assert!(count("direct_test_cargo") >= 1);
+    assert!(
+        count("dt_fb_guard") >= 1,
+        "build-script input edit must attribute fallback to dt_fb_guard"
+    );
 
     // 10. Non-default feature flag (`--features extra`) falls back once to record a
     //     separate binding and never reuses the base binding!
     write(repo.join("crates/app/input.txt"), "seed-v1");
     let fb_before = count("direct_test_cargo");
+    let no_bind_before = count("dt_fb_no_binding");
     let feat_run = success(cmd_in(&repo).args([
         "test",
         "-p",
@@ -14989,6 +14994,11 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     ]));
     assert!(String::from_utf8_lossy(&feat_run.stdout).contains("scenario_one ... ok"));
     assert!(count("direct_test_cargo") > fb_before);
+    assert_eq!(
+        count("dt_fb_no_binding"),
+        no_bind_before + 1,
+        "non-default feature first run must attribute fallback to dt_fb_no_binding"
+    );
     // Repeat with `--features extra` now takes the direct fast path!
     let dt_before_feat = count("direct_test_direct");
     success(cmd_in(&repo).args([
@@ -15532,5 +15542,59 @@ fn verified_fresh_run_skips_target_lock_while_concurrent_build_runs_and_falls_ba
     assert!(
         app_bin.is_file(),
         "deleted binary must be restored on fallback"
+    );
+}
+
+#[test]
+fn build_left_to_cargo_records_exact_reasons_in_stats() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    // 1. Cold whole build populates target and records `.jato-builds-v16`.
+    p.run(&["build"]);
+    assert_eq!(p.count("build_left_to_cargo"), 0);
+
+    // 2. Edit with `JATO_RECORD_EDITS=0` -> `left_to_cargo_disabled`.
+    edit_leaf(&p.root, "disabled-edit");
+    success(p.command().env("JATO_RECORD_EDITS", "0").args(["build"]));
+    assert_eq!(p.count("build_left_to_cargo"), 1, "{}", p.stats());
+    assert_eq!(p.count("left_to_cargo_disabled"), 1, "{}", p.stats());
+
+    // 3. Subsequent normal edit in the same target -> the unwatched step 2
+    //    mutated kept outputs on disk, so `continue_from_cached` classifies it
+    //    precisely as `left_to_cargo_diverged`.
+    edit_leaf(&p.root, "after-unwatched");
+    p.run(&["build"]);
+    assert_eq!(p.count("build_left_to_cargo"), 2, "{}", p.stats());
+    assert_eq!(p.count("left_to_cargo_diverged"), 1, "{}", p.stats());
+
+    // 4. Rapid edit inside `JATO_EDIT_WINDOW` -> `left_to_cargo_edit_window`.
+    p.clean();
+    success(p.command().env("JATO_EDIT_WINDOW", "600").args(["build"]));
+    edit_leaf(&p.root, "edit-window-one");
+    success(p.command().env("JATO_EDIT_WINDOW", "600").args(["build"]));
+    edit_leaf(&p.root, "edit-window-two");
+    success(p.command().env("JATO_EDIT_WINDOW", "600").args(["build"]));
+    assert_eq!(p.count("left_to_cargo_edit_window"), 1, "{}", p.stats());
+
+    // 5. Target populated by Cargo without Jato (no `.jato-builds-v16` entry)
+    //    -> `left_to_cargo_no_prior`, and human `jato stats` surfaces the
+    //    sorted `left_to_cargo:` breakdown.
+    p.clean();
+    success(p.command().env("JATO_DISABLE", "1").args(["build"]));
+    edit_leaf(&p.root, "after-untracked-target");
+    p.run(&["build"]);
+    assert_eq!(p.count("left_to_cargo_no_prior"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_left_to_cargo"), 4, "{}", p.stats());
+
+    let human = String::from_utf8_lossy(&p.run(&["stats"]).stdout).into_owned();
+    assert!(
+        human.contains("left_to_cargo:")
+            && human.contains("disabled=1")
+            && human.contains("diverged=1")
+            && human.contains("edit_window=1")
+            && human.contains("no_prior=1"),
+        "expected left_to_cargo reason breakdown in `jato stats`:\n{human}"
     );
 }

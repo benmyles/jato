@@ -1553,55 +1553,61 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     // cache with per-inode singleflight deduplication, and bounded background
     // recording.
     if !job.test_build() && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
-        if let Some(start) =
-            command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache))
-        {
-            let again = copy_of(&cmd);
-            let prepared = Prepared { job, store, recipe };
-            return match supervise(
-                cmd,
-                prepared,
-                name,
-                begun,
-                true,
-                Some(start),
-                target_lock.as_ref(),
-            )? {
-                Supervised::Ran(code, _) => Ok(code),
-                Supervised::Unwatched(cmd) => {
-                    drop(target_lock);
-                    command::passthrough(cmd)
-                }
-                Supervised::Doubted => match prepare(&again, name)? {
-                    Some(prepared) => match supervise(
-                        again,
-                        prepared,
-                        name,
-                        begun,
-                        true,
-                        None,
-                        target_lock.as_ref(),
-                    )? {
-                        Supervised::Ran(code, _) => Ok(code),
-                        Supervised::Unwatched(cmd) => {
-                            drop(target_lock);
-                            command::passthrough(cmd)
-                        }
-                        Supervised::Doubted => bail!("a build from nothing cannot be in doubt"),
-                    },
-                    None => {
+        match command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)) {
+            Ok(start) => {
+                let again = copy_of(&cmd);
+                let prepared = Prepared { job, store, recipe };
+                return match supervise(
+                    cmd,
+                    prepared,
+                    name,
+                    begun,
+                    true,
+                    Some(start),
+                    target_lock.as_ref(),
+                )? {
+                    Supervised::Ran(code, _) => Ok(code),
+                    Supervised::Unwatched(cmd) => {
                         drop(target_lock);
-                        command::passthrough(again)
+                        command::passthrough(cmd)
                     }
-                },
-            };
+                    Supervised::Doubted => match prepare(&again, name)? {
+                        Some(prepared) => match supervise(
+                            again,
+                            prepared,
+                            name,
+                            begun,
+                            true,
+                            None,
+                            target_lock.as_ref(),
+                        )? {
+                            Supervised::Ran(code, _) => Ok(code),
+                            Supervised::Unwatched(cmd) => {
+                                drop(target_lock);
+                                command::passthrough(cmd)
+                            }
+                            Supervised::Doubted => bail!("a build from nothing cannot be in doubt"),
+                        },
+                        None => {
+                            drop(target_lock);
+                            command::passthrough(again)
+                        }
+                    },
+                };
+            }
+            Err(reason) => {
+                log(
+                    name,
+                    format_args!(
+                        "the target is already built ({reason}): leaving this build to Cargo"
+                    ),
+                );
+                store.count("build_left_to_cargo", 1);
+                store.count(reason, 1);
+                store.settle();
+                return supervise_unwatched(cmd, job, store, target_lock.as_ref());
+            }
         }
-        log(
-            name,
-            "the target is already built: leaving this build to Cargo",
-        );
-        store.count("build_left_to_cargo", 1);
-        return supervise_unwatched(cmd, job, store, target_lock.as_ref());
     }
     let prepared = Prepared { job, store, recipe };
     match make(
@@ -1865,7 +1871,7 @@ pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
     }
     if !job.test_build() && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
-        if let Some(start) =
+        if let Ok(start) =
             command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache))
         {
             let again = copy_of(&cmd);

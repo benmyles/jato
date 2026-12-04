@@ -1033,6 +1033,33 @@ fn report(stats: &cas::Stats) -> String {
                 "           {continued} of those made continued in-place in an already-built target"
             );
         }
+        const LEFT_TO_CARGO_REASONS: &[(&str, &str)] = &[
+            ("left_to_cargo_edit_window", "edit_window"),
+            ("left_to_cargo_busy", "busy"),
+            ("left_to_cargo_no_prior", "no_prior"),
+            ("left_to_cargo_diverged", "diverged"),
+            ("left_to_cargo_non_compiler", "non_compiler"),
+            ("left_to_cargo_evicted", "evicted"),
+            ("left_to_cargo_pinned", "pinned"),
+            ("left_to_cargo_locked", "locked"),
+            ("left_to_cargo_disabled", "disabled"),
+            ("left_to_cargo_other", "other"),
+        ];
+        let mut ltc_parts: Vec<(u64, &str)> = LEFT_TO_CARGO_REASONS
+            .iter()
+            .filter_map(|&(key, label)| {
+                let n = count(key);
+                (n > 0).then_some((n, label))
+            })
+            .collect();
+        ltc_parts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        if !ltc_parts.is_empty() {
+            let summary: Vec<String> = ltc_parts
+                .into_iter()
+                .map(|(n, label)| format!("{label}={n}"))
+                .collect();
+            let _ = writeln!(out, "           left_to_cargo: {}", summary.join(", "));
+        }
     }
     if let Some((ago, why)) = &stats.unrecorded {
         let ago = match *ago {
@@ -1150,6 +1177,34 @@ fn report(stats: &cas::Stats) -> String {
             out,
             "DirectTest {dt_direct} direct single-target test runs ({dt_clean} clean instant, {dt_unit_hit} unit cache hits), {dt_cargo} Cargo fallbacks"
         );
+        const DT_FB: &[(&str, &str)] = &[
+            ("dt_fb_no_binding", "no_binding"),
+            ("dt_fb_no_plan", "no_plan"),
+            ("dt_fb_upstream_plan", "upstream_plan"),
+            ("dt_fb_guard", "guard"),
+            ("dt_fb_build_script", "build_script"),
+            ("dt_fb_proc_macro", "proc_macro"),
+            ("dt_fb_missing_cas", "missing_cas"),
+            ("dt_fb_rustc_extern", "rustc_extern"),
+            ("dt_fb_rustc_inc", "rustc_inc"),
+            ("dt_fb_rustc_failed", "rustc_failed"),
+            ("dt_fb_other", "other"),
+        ];
+        let mut dt_parts: Vec<(u64, &str)> = DT_FB
+            .iter()
+            .filter_map(|&(key, label)| {
+                let n = count(key);
+                (n > 0).then_some((n, label))
+            })
+            .collect();
+        dt_parts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        if !dt_parts.is_empty() {
+            let summary: Vec<String> = dt_parts
+                .into_iter()
+                .map(|(n, label)| format!("{label}={n}"))
+                .collect();
+            let _ = writeln!(out, "           fallbacks: {}", summary.join(", "));
+        }
     }
     let (ev_unit, ev_build) = (
         count("evicted_reasked_1h"),
@@ -1431,6 +1486,16 @@ fn report(stats: &cas::Stats) -> String {
         "build_miss",
         "build_stored",
         "build_left_to_cargo",
+        "left_to_cargo_edit_window",
+        "left_to_cargo_busy",
+        "left_to_cargo_no_prior",
+        "left_to_cargo_diverged",
+        "left_to_cargo_non_compiler",
+        "left_to_cargo_evicted",
+        "left_to_cargo_pinned",
+        "left_to_cargo_locked",
+        "left_to_cargo_disabled",
+        "left_to_cargo_other",
         "build_near",
         "build_seeded",
         "build_continued",
@@ -1456,6 +1521,17 @@ fn report(stats: &cas::Stats) -> String {
         "direct_test_clean",
         "direct_test_unit_hit",
         "direct_test_cargo",
+        "dt_fb_no_binding",
+        "dt_fb_no_plan",
+        "dt_fb_upstream_plan",
+        "dt_fb_guard",
+        "dt_fb_build_script",
+        "dt_fb_proc_macro",
+        "dt_fb_missing_cas",
+        "dt_fb_rustc_extern",
+        "dt_fb_rustc_inc",
+        "dt_fb_rustc_failed",
+        "dt_fb_other",
         "evicted_reasked_1h",
         "build_evicted_reasked_1h",
     ];
