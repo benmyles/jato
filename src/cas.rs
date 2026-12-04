@@ -4073,6 +4073,10 @@ impl Store {
         let ra_sweep = crate::sweep::sweep_ra_targets(&dir, &HashSet::new());
         #[cfg(target_os = "linux")]
         crate::diag::prune_diag_overlays(&dir, &dir.join("diag"), None);
+        crate::direct_test::prune_direct_test_overlays(&dir, &dir.join("direct-test"), None);
+        if limit == 0 {
+            let _ = fs::remove_dir_all(dir.join("direct-test/shared"));
+        }
         Ok(PruneReport {
             evicted,
             earlier_bytes: remove_earlier_formats(&dir, None),

@@ -1378,7 +1378,10 @@ fn search(
         store.count("restored_bytes", restored.bytes);
         if job.scope == Scope::Unit && !job.tool {
             #[cfg(target_os = "linux")]
-            crate::diag::refresh_from_hit(job, store, &manifest, recipe);
+            {
+                crate::diag::refresh_from_hit(job, store, &manifest, recipe);
+                crate::direct_test::refresh_from_hit(job, store, &manifest, recipe);
+            }
         }
         if tree {
             #[cfg(target_os = "linux")]
@@ -7269,7 +7272,16 @@ pub fn finish(
             );
             if job.scope == Scope::Unit && !job.tool {
                 #[cfg(target_os = "linux")]
-                crate::diag::record_from_unit(job, store, manifest, Some(report), recipe);
+                {
+                    crate::diag::record_from_unit(job, store, manifest, Some(report), recipe);
+                    crate::direct_test::record_from_unit(
+                        job,
+                        store,
+                        manifest,
+                        Some(report),
+                        recipe,
+                    );
+                }
             }
             if job.scope == Scope::Build {
                 // What a later build could start from this one by.

@@ -1848,12 +1848,19 @@ impl Manifest {
         // An entry that is no full path is a place that moves with
         // whatever looks there.
         let dirs = |list: &[u8]| -> Option<Vec<PathBuf>> {
-            list.split(|byte| *byte == b':')
-                .map(|dir| {
-                    dir.starts_with(b"/")
-                        .then(|| PathBuf::from(OsStr::from_bytes(dir)))
-                })
-                .collect()
+            let mut out = Vec::new();
+            for dir in list.split(|byte| *byte == b':') {
+                if !dir.starts_with(b"/") {
+                    return None;
+                }
+                let p = PathBuf::from(OsStr::from_bytes(dir));
+                // Repeating a directory later in LD_LIBRARY_PATH cannot change
+                // what the loader finds on the first pass.
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+            Some(out)
         };
         let was = match recorded {
             None => Some(Vec::new()),
@@ -2199,6 +2206,20 @@ mod tests {
             .libraries_found_alike(Some(both.as_bytes()), &here)
             .unwrap_err();
         assert!(why.contains("another order"), "{why}");
+        // Repeating a directory later in the recorded list does not change
+        // first-pass loader precedence.
+        let dup_recorded = format!("{tools_s}:{}:{tools_s}", system.display());
+        let dedup_env: Env = [(
+            OsStr::from_bytes(LIBRARY_PATH).to_owned(),
+            format!("{tools_s}:{}", system.display()).into(),
+        )]
+        .into_iter()
+        .collect();
+        let here = Here::new(&roots, &dedup_env, &[], None, false);
+        assert_eq!(
+            m2.libraries_found_alike(Some(dup_recorded.as_bytes()), &here),
+            Ok(())
+        );
         // A list recorded with the target directory in it, read where
         // the target directory is another.
         let marked = roots

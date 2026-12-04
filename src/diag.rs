@@ -885,7 +885,7 @@ fn ensure_plans_migrated(store: &Store, workspace_root: &Path, git_dir: Option<&
 /// Extract `(stem, crate_name)` from a `TARGET`-relative compiled crate
 /// artifact (`.rmeta`, `.rlib`, or proc-macro `.so`) carrying Cargo's
 /// `-<16-hex>` metadata suffix.
-fn artifact_crate_name(rel_path: &Path) -> Option<(&str, &str)> {
+pub(crate) fn artifact_crate_name(rel_path: &Path) -> Option<(&str, &str)> {
     let ext = rel_path.extension()?.to_str()?;
     if !matches!(ext, "rmeta" | "rlib" | "so") {
         return None;
@@ -1026,7 +1026,7 @@ fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
     }
 }
 
-fn program_stamp(path: &Path) -> Option<[u64; 4]> {
+pub(crate) fn program_stamp(path: &Path) -> Option<[u64; 4]> {
     let m = fs::metadata(path).ok()?;
     Some([
         m.dev(),
@@ -1036,7 +1036,10 @@ fn program_stamp(path: &Path) -> Option<[u64; 4]> {
     ])
 }
 
-fn resolve_program_path(program: &OsStr, env_map: &BTreeMap<OsString, OsString>) -> PathBuf {
+pub(crate) fn resolve_program_path(
+    program: &OsStr,
+    env_map: &BTreeMap<OsString, OsString>,
+) -> PathBuf {
     let p = Path::new(program);
     if p.components().count() > 1 {
         return fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -1052,24 +1055,24 @@ fn resolve_program_path(program: &OsStr, env_map: &BTreeMap<OsString, OsString>)
     p.to_path_buf()
 }
 
-fn is_clippy_program(program: &Path) -> bool {
+pub(crate) fn is_clippy_program(program: &Path) -> bool {
     program
         .file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|n| n.contains("clippy-driver"))
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
 #[derive(Default)]
-struct BuildScriptMeta {
-    rustc_env_keys: HashSet<Vec<u8>>,
-    emits_cfg_or_flags: bool,
-    rerun_if_changed: Vec<PathBuf>,
+pub(crate) struct BuildScriptMeta {
+    pub(crate) rustc_env_keys: HashSet<Vec<u8>>,
+    pub(crate) emits_cfg_or_flags: bool,
+    pub(crate) rerun_if_changed: Vec<PathBuf>,
 }
 
 /// Inspect Cargo's build-script stdout file (`<target>/<out_dir>/../run/stdout`
@@ -1078,7 +1081,7 @@ struct BuildScriptMeta {
 /// `build.rs`, never set in the caller's shell) from user shell `env!()` vars,
 /// and to collect `rerun-if-changed` paths when `build.rs` emits `rustc-cfg`/
 /// `rustc-flags` or generates `OUT_DIR` files read by `rustc`.
-fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -> BuildScriptMeta {
+pub(crate) fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -> BuildScriptMeta {
     let mut meta = BuildScriptMeta::default();
     let Some(parent) = target_dir.join(out_dir_rel).parent().map(Path::to_path_buf) else {
         return meta;
@@ -1121,7 +1124,7 @@ fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -> BuildScri
 /// Normalize a `rustc` path from `--error-format=json` or `.d` depfiles,
 /// resolving `--remap-path-prefix=<WORK>=/proc/self/cwd` back to `workspace_root`
 /// instead of letting `/proc/self/cwd` follow `jato`'s own working directory.
-fn resolve_rustc_path(raw: &Path, workspace_root: &Path) -> PathBuf {
+pub(crate) fn resolve_rustc_path(raw: &Path, workspace_root: &Path) -> PathBuf {
     let joined = if let Ok(rel) = raw.strip_prefix("/proc/self/cwd") {
         workspace_root.join(rel)
     } else if raw.is_absolute() {
@@ -1975,7 +1978,11 @@ fn record_from_unit_inner(
 /// The observer ignores paths inside `job.facts.incremental` in `report.paths`
 /// and records the depth-1 `<crate>-<base36>` directory names under
 /// `report.state` (identically under both `JATO_NOTES=1` and `JATO_NOTES=0`).
-fn capture_unit_inc_mark(job: &Job, report: Option<&Report>, crate_name: &str) -> Option<[u8; 8]> {
+pub(crate) fn capture_unit_inc_mark(
+    job: &Job,
+    report: Option<&Report>,
+    crate_name: &str,
+) -> Option<[u8; 8]> {
     let inc_dir = job.facts.incremental.as_deref()?;
     let report = report?;
     let canon_inc = fs::canonicalize(inc_dir).unwrap_or_else(|_| inc_dir.to_path_buf());
@@ -2003,7 +2010,7 @@ fn capture_unit_inc_mark(job: &Job, report: Option<&Report>, crate_name: &str) -
 
 /// Fast lock-free BLAKE3 file digest backed by `stamps-v3.cache` (~30 ns on hit).
 /// Returns `None` if the file does not exist or is not a regular file.
-fn digest_file_fast(path: &Path, stamps: &crate::stamps::StampCache) -> Option<Digest> {
+pub(crate) fn digest_file_fast(path: &Path, stamps: &crate::stamps::StampCache) -> Option<Digest> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -2466,7 +2473,7 @@ fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
 /// Extract the Cargo profile prefix (e.g. `debug`, `release`,
 /// `x86_64-unknown-linux-gnu/debug`) from `profile_deps_rel` (such as
 /// `debug/deps` or `debug/build/<pkg>/<hash>/out`).
-fn profile_dir_of(profile_deps_rel: &Path) -> PathBuf {
+pub(crate) fn profile_dir_of(profile_deps_rel: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in profile_deps_rel.components() {
         let s = comp.as_os_str();
@@ -2482,7 +2489,7 @@ fn profile_dir_of(profile_deps_rel: &Path) -> PathBuf {
     }
 }
 
-fn newest_completed_session(dir: &Path) -> Option<(SystemTime, OsString, PathBuf)> {
+pub(crate) fn newest_completed_session(dir: &Path) -> Option<(SystemTime, OsString, PathBuf)> {
     let entries = fs::read_dir(dir).ok()?;
     let mut best: Option<(SystemTime, OsString, PathBuf)> = None;
     for e in entries.flatten() {
@@ -3103,7 +3110,11 @@ fn adopt_dep_graph_mark(dg_path: &Path, id: &DiagIncIdentity, mode: MarkAdoption
     wf.write_all_at(&id.mark, hlen as u64).is_ok()
 }
 
-fn finalize_staged_inc_session(dst_crate_dir: &Path, tmp_dir: &Path, sname: &OsStr) -> bool {
+pub(crate) fn finalize_staged_inc_session(
+    dst_crate_dir: &Path,
+    tmp_dir: &Path,
+    sname: &OsStr,
+) -> bool {
     let Some(sname_str) = sname.to_str() else {
         let _ = fs::remove_dir_all(tmp_dir);
         return false;
@@ -3737,7 +3748,7 @@ fn try_reuse_cached_rmeta(
     Some(meta.rmeta_digest)
 }
 
-fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -4163,7 +4174,7 @@ fn discover_pkg_non_default_targets(
 /// an upstream workspace crate whose `lib` `CheckPlan` is missing (for instance
 /// when its prior build ran unwatched under `JATO_BUSY` or was uncacheable) is
 /// never mistaken for an external third-party dependency.
-fn discover_workspace_member_crates(workspace_root: &Path) -> HashSet<String> {
+pub(crate) fn discover_workspace_member_crates(workspace_root: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
     let root_manifest = workspace_root.join("Cargo.toml");
     let Ok(text) = fs::read_to_string(&root_manifest) else {
@@ -4791,7 +4802,7 @@ fn plan_sources_changed(
 }
 
 /// Resolve the checkout's Cargo target directory (respecting `CARGO_TARGET_DIR`).
-fn resolve_target_dir(workspace_root: &Path) -> PathBuf {
+pub(crate) fn resolve_target_dir(workspace_root: &Path) -> PathBuf {
     if let Some(t) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(t);
         let abs = if p.is_absolute() {
@@ -4986,7 +4997,11 @@ fn parse_rustc_json_diagnostics(
     }
 }
 
-fn parse_depfile_sources(depfile: &Path, workspace_root: &Path, covered: &mut HashSet<PathBuf>) {
+pub(crate) fn parse_depfile_sources(
+    depfile: &Path,
+    workspace_root: &Path,
+    covered: &mut HashSet<PathBuf>,
+) {
     let Ok(file) = File::open(depfile) else {
         return;
     };
@@ -6679,7 +6694,7 @@ fn try_direct_diag(
     })))
 }
 
-fn extract_target_rel_from_search_arg(
+pub(crate) fn extract_target_rel_from_search_arg(
     val_bytes: &[u8],
     reloc_roots: &Roots,
     effective_target: &Path,

@@ -138,6 +138,8 @@ impl Project {
             .env_remove("JATO_CACHE_SCRIPTS")
             .env_remove("JATO_RECORD_EDITS")
             .env_remove("JATO_MOUNT")
+            .env_remove("JATO_DIRECT_TEST")
+            .env("JATO_LOAD_AWARE", "0")
             .env_remove("CI")
             .env_remove("CARGO_INCREMENTAL")
             .env_remove("NO_COLOR")
@@ -14650,5 +14652,584 @@ fn empty_target_seeds_from_fresher_cross_command_build_over_stale_near() {
         3,
         "seeded build must be stored cleanly for subsequent worktrees: {}",
         p.stats()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let cargo_home = dir.path().join("cargo");
+    let repo = dir.path().join("repo");
+    let wt2 = dir.path().join("wt2");
+    let jato = env!("CARGO_BIN_EXE_jato");
+
+    write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core\", \"crates/mid\", \"crates/app\"]\n",
+    );
+    write(
+        repo.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        repo.join("crates/core/src/lib.rs"),
+        "pub fn answer() -> &'static str { \"fixed\" }\n",
+    );
+    write(
+        repo.join("crates/mid/Cargo.toml"),
+        "[package]\nname = \"mid_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_pkg = { path = \"../core\" }\n",
+    );
+    write(
+        repo.join("crates/mid/src/lib.rs"),
+        "pub fn summary() -> String { format!(\"mid:{}\", core_pkg::answer()) }\n",
+    );
+    write(
+        repo.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = []\n[dependencies]\nmid_pkg = { path = \"../mid\" }\n",
+    );
+    write(repo.join("crates/app/input.txt"), "seed-v1");
+    write(
+        repo.join("crates/app/build.rs"),
+        concat!(
+            "fn main() {\n",
+            "    println!(\"cargo:rerun-if-changed=input.txt\");\n",
+            "    let txt = std::fs::read_to_string(\"input.txt\").unwrap();\n",
+            "    let out = std::path::PathBuf::from(std::env::var(\"OUT_DIR\").unwrap());\n",
+            "    std::fs::write(out.join(\"seed.txt\"), txt.trim()).unwrap();\n",
+            "}\n",
+        ),
+    );
+    write(
+        repo.join("crates/app/src/main.rs"),
+        "fn main() { println!(\"bin-v1:{}\", mid_pkg::summary()); }\n",
+    );
+    write(
+        repo.join("crates/app/tests/bdd.rs"),
+        concat!(
+            "#[test]\n",
+            "fn scenario_one() {\n",
+            "    let seed = include_str!(concat!(env!(\"OUT_DIR\"), \"/seed.txt\"));\n",
+            "    assert_eq!(seed, \"seed-v1\");\n",
+            "    let out = std::process::Command::new(env!(\"CARGO_BIN_EXE_app_pkg\"))\n",
+            "        .output()\n",
+            "        .unwrap();\n",
+            "    let text = String::from_utf8(out.stdout).unwrap();\n",
+            "    let want_feat = if cfg!(feature = \"extra\") { \"extra\" } else { \"base\" };\n",
+            "    assert_eq!(text.trim(), \"bin-v1:mid:fixed\", \"feat={want_feat} got={text}\");\n",
+            "}\n",
+        ),
+    );
+
+    // Initialize git repo so sibling worktree tests repo-scoped BuildPlan & DirectTestBinding.
+    let git = |cwd: &Path, args: &[&str]| {
+        success(
+            Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "jato-test")
+                .env("GIT_AUTHOR_EMAIL", "jato@test.invalid")
+                .env("GIT_COMMITTER_NAME", "jato-test")
+                .env("GIT_COMMITTER_EMAIL", "jato@test.invalid")
+                .args(args),
+        )
+    };
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "initial"]);
+
+    let cmd_in = |root: &Path| {
+        let mut c = Command::new(jato);
+        c.current_dir(root)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("JATO_CACHE_DIR", &cache)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO", env!("CARGO"))
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env("JATO_LOAD_AWARE", "0")
+            .env("JATO_STATE_MIN_MS", "0")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_DISABLE")
+            .env_remove("JATO_DIRECT_TEST")
+            .env_remove("JATO_DIRECT_EXEC")
+            .env_remove("JATO_WHOLE_BUILDS")
+            .env_remove("JATO_SESSION")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUST_TEST_THREADS");
+        c
+    };
+    let count = |name: &str| -> u64 {
+        let out = success(cmd_in(&repo).args(["stats", "--json"]));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["counters"][name].as_u64().unwrap_or(0)
+    };
+
+    // 1. Cold baseline via Cargo populates BuildPlan + DirectTestBinding + Cargo.lock.
+    let r1 =
+        success(cmd_in(&repo).args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"]));
+    assert!(String::from_utf8_lossy(&r1.stdout).contains("scenario_one ... ok"));
+    assert_eq!(count("build_stored"), 1);
+    assert_eq!(count("direct_test_direct"), 0);
+    git(&repo, &["add", "Cargo.lock"]);
+    git(&repo, &["commit", "-q", "-m", "lock"]);
+    // Re-record once with Cargo.lock committed so repo-scoped plans share the exact lock hash.
+    success(cmd_in(&repo).env("JATO_DIRECT_TEST", "0").args([
+        "test",
+        "-p",
+        "app_pkg",
+        "--test",
+        "bdd",
+        "scenario_one",
+    ]));
+
+    // 2. Unchanged repeat takes the instant clean fast path (0 crates compiled, 0 Cargo).
+    let bh0 = count("build_hit");
+    let th0 = count("test_hit");
+    let r2 =
+        success(cmd_in(&repo).args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"]));
+    assert!(String::from_utf8_lossy(&r2.stdout).contains("scenario_one ... ok"));
+    assert_eq!(count("direct_test_direct"), 1);
+    assert_eq!(count("direct_test_clean"), 1);
+    assert_eq!(
+        count("build_hit"),
+        bh0,
+        "clean direct test must skip Cargo whole-build lookup"
+    );
+    assert_eq!(count("test_hit"), th0 + 1);
+
+    // 3. Red half of TDD: disable fix in upstream `core_pkg` with a backdated mtime!
+    write(
+        repo.join("crates/core/src/lib.rs"),
+        "pub fn answer() -> &'static str { \"broken\" }\n",
+    );
+    make_old(&repo.join("crates/core/src/lib.rs"));
+    let bm0 = count("build_miss");
+    let red = cmd_in(&repo)
+        .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
+        .output()
+        .unwrap();
+    assert!(!red.status.success(), "disabled fix must fail scenario");
+    let red_out = String::from_utf8_lossy(&red.stdout);
+    let red_err = String::from_utf8_lossy(&red.stderr);
+    assert!(
+        red_out.contains("bin-v1:mid:broken"),
+        "stdout={red_out}\nstderr={red_err}"
+    );
+    assert_eq!(count("direct_test_direct"), 2);
+    assert_eq!(count("direct_test_cargo"), 0);
+    assert_eq!(
+        count("build_miss"),
+        bm0,
+        "red edit must compile directly without Cargo"
+    );
+
+    // 4. Green half of TDD: restore fix -> instant clean fast path (0 rustc invocations)!
+    write(
+        repo.join("crates/core/src/lib.rs"),
+        "pub fn answer() -> &'static str { \"fixed\" }\n",
+    );
+    let green =
+        success(cmd_in(&repo).args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"]));
+    assert!(String::from_utf8_lossy(&green.stdout).contains("scenario_one ... ok"));
+    assert_eq!(count("direct_test_direct"), 3);
+    assert_eq!(count("direct_test_clean"), 2);
+
+    // 5. Switch back to disabled fix -> hits direct-test shared unit cache with 0 rustc compiles!
+    write(
+        repo.join("crates/core/src/lib.rs"),
+        "pub fn answer() -> &'static str { \"broken\" }\n",
+    );
+    let uh0 = count("direct_test_unit_hit");
+    let red2 = cmd_in(&repo)
+        .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
+        .output()
+        .unwrap();
+    assert!(!red2.status.success());
+    assert!(String::from_utf8_lossy(&red2.stdout).contains("bin-v1:mid:broken"));
+    assert!(
+        count("direct_test_unit_hit") >= uh0 + 3,
+        "re-applying edit must hit unit cache for core, mid, app bin, and bdd: uh0={uh0} now={}",
+        count("direct_test_unit_hit")
+    );
+
+    // 6. Adding a new module file + editing it must invalidate the cached unit via `.d` depfile!
+    write(
+        repo.join("crates/core/src/extra.rs"),
+        "pub fn tag() -> &'static str { \"e1\" }\n",
+    );
+    write(
+        repo.join("crates/core/src/lib.rs"),
+        "mod extra;\npub fn answer() -> &'static str { extra::tag() }\n",
+    );
+    let mod1 = cmd_in(&repo)
+        .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
+        .output()
+        .unwrap();
+    assert!(!mod1.status.success());
+    assert!(String::from_utf8_lossy(&mod1.stdout).contains("bin-v1:mid:e1"));
+    write(
+        repo.join("crates/core/src/extra.rs"),
+        "pub fn tag() -> &'static str { \"e2\" }\n",
+    );
+    let mod2 = cmd_in(&repo)
+        .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
+        .output()
+        .unwrap();
+    assert!(!mod2.status.success());
+    assert!(
+        String::from_utf8_lossy(&mod2.stdout).contains("bin-v1:mid:e2"),
+        "editing newly added module file must recompile: {}",
+        String::from_utf8_lossy(&mod2.stdout)
+    );
+    let _ = fs::remove_file(repo.join("crates/core/src/extra.rs"));
+
+    // 7. Real compile error fails directly and never executes the stale test binary.
+    write(
+        repo.join("crates/core/src/lib.rs"),
+        "compile_error!(\"direct-test-compile-err\");\n",
+    );
+    let ce = cmd_in(&repo)
+        .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
+        .output()
+        .unwrap();
+    assert!(!ce.status.success());
+    assert!(String::from_utf8_lossy(&ce.stderr).contains("direct-test-compile-err"));
+    assert!(!String::from_utf8_lossy(&ce.stdout).contains("running 1 test"));
+    assert_eq!(count("direct_test_cargo"), 0);
+
+    // Restore core_pkg and edit `CARGO_BIN_EXE_app_pkg` binary directly!
+    write(
+        repo.join("crates/core/src/lib.rs"),
+        "pub fn answer() -> &'static str { \"fixed\" }\n",
+    );
+    write(
+        repo.join("crates/app/src/main.rs"),
+        "fn main() { println!(\"bin-v2:{}\", mid_pkg::summary()); }\n",
+    );
+    let bin_edit = cmd_in(&repo)
+        .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
+        .output()
+        .unwrap();
+    assert!(!bin_edit.status.success());
+    assert!(
+        String::from_utf8_lossy(&bin_edit.stdout).contains("bin-v2:mid:fixed"),
+        "editing CARGO_BIN_EXE target must rebuild and wire the updated binary: {}",
+        String::from_utf8_lossy(&bin_edit.stdout)
+    );
+    write(
+        repo.join("crates/app/src/main.rs"),
+        "fn main() { println!(\"bin-v1:{}\", mid_pkg::summary()); }\n",
+    );
+
+    // 8. Cold sibling git worktree inherits repo BuildPlan + DirectTestBinding directly!
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt2.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    write(
+        wt2.join("crates/core/src/lib.rs"),
+        "pub fn answer() -> &'static str { \"wt2-edit\" }\n",
+    );
+    let dt_before_wt2 = count("direct_test_direct");
+    let wt2_out = cmd_in(&wt2)
+        .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
+        .output()
+        .unwrap();
+    assert!(!wt2_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&wt2_out.stdout).contains("bin-v1:mid:wt2-edit"),
+        "cold sibling worktree output: {}",
+        String::from_utf8_lossy(&wt2_out.stdout)
+    );
+    assert_eq!(count("direct_test_direct"), dt_before_wt2 + 1);
+    assert_eq!(count("direct_test_cargo"), 0);
+
+    // 9. Soundness fallback: editing `build.rs` rerun-if-changed file (`input.txt`)
+    //    must invalidate guards and fall back to Cargo!
+    write(repo.join("crates/app/input.txt"), "seed-v2");
+    let bs_fail = cmd_in(&repo)
+        .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
+        .output()
+        .unwrap();
+    assert!(!bs_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&bs_fail.stdout).contains("seed-v2"),
+        "build-script input edit must fall back to Cargo: {}",
+        String::from_utf8_lossy(&bs_fail.stdout)
+    );
+    assert!(count("direct_test_cargo") >= 1);
+
+    // 10. Non-default feature flag (`--features extra`) falls back once to record a
+    //     separate binding and never reuses the base binding!
+    write(repo.join("crates/app/input.txt"), "seed-v1");
+    let fb_before = count("direct_test_cargo");
+    let feat_run = success(cmd_in(&repo).args([
+        "test",
+        "-p",
+        "app_pkg",
+        "--test",
+        "bdd",
+        "--features",
+        "extra",
+        "scenario_one",
+    ]));
+    assert!(String::from_utf8_lossy(&feat_run.stdout).contains("scenario_one ... ok"));
+    assert!(count("direct_test_cargo") > fb_before);
+    // Repeat with `--features extra` now takes the direct fast path!
+    let dt_before_feat = count("direct_test_direct");
+    success(cmd_in(&repo).args([
+        "test",
+        "-p",
+        "app_pkg",
+        "--test",
+        "bdd",
+        "--features",
+        "extra",
+        "scenario_one",
+    ]));
+    assert_eq!(count("direct_test_direct"), dt_before_feat + 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn load_aware_permits_report_pressure_in_stats_json() {
+    let p = Project::new();
+    let on = success(
+        p.command()
+            .env("JATO_LOAD_AWARE", "1")
+            .args(["stats", "--json"]),
+    );
+    let v_on: Value = serde_json::from_slice(&on.stdout).unwrap();
+    assert!(
+        v_on["permits"]["effective_limit"].is_u64(),
+        "effective_limit must be reported when JATO_LOAD_AWARE=1: {v_on}"
+    );
+    assert!(v_on["permits"]["host_load1"].is_f64(), "{v_on}");
+    assert!(v_on["permits"]["host_cpu_psi10"].is_f64(), "{v_on}");
+    assert!(v_on["permits"]["host_io_psi10"].is_f64(), "{v_on}");
+    assert!(v_on["permits"]["host_mem_psi10"].is_f64(), "{v_on}");
+
+    let off = success(
+        p.command()
+            .env("JATO_LOAD_AWARE", "0")
+            .args(["stats", "--json"]),
+    );
+    let v_off: Value = serde_json::from_slice(&off.stdout).unwrap();
+    assert!(
+        v_off["permits"]["effective_limit"].is_null(),
+        "effective_limit must be omitted when JATO_LOAD_AWARE=0: {v_off}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_test_seeds_incremental_state_and_verifies_with_nightly_ich() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let Some(nightly) = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from) else {
+        return;
+    };
+    let dir = scratch();
+    let wt1 = dir.path().join("wt1");
+    let wt2 = dir.path().join("wt2");
+    let cache = dir.path().join("cache");
+    let cargo_home = dir.path().join("cargo-home");
+    let inc_log = dir.path().join("direct-test-nightly.log");
+    let nightly_cargo = nightly.with_file_name("cargo");
+    let wrapped_rustc = dir.path().join("log-rustc");
+    fs::write(
+        &wrapped_rustc,
+        format!(
+            "#!/bin/sh\n\
+             if [ -n \"$JATO_SESSION\" ] || [ -n \"$CARGO\" ]; then\n\
+               exec '{}' \"$@\"\n\
+             fi\n\
+             case \"$*\" in\n\
+               *probe.rs*) exec '{}' \"$@\" ;;\n\
+             esac\n\
+             tmp=$(mktemp)\n\
+             '{}' \"$@\" 2>\"$tmp\"\n\
+             st=$?\n\
+             cat \"$tmp\" >> '{}'\n\
+             cat \"$tmp\" >&2\n\
+             rm -f \"$tmp\"\n\
+             exit $st\n",
+            nightly.display(),
+            nightly.display(),
+            nightly.display(),
+            inc_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&wrapped_rustc).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapped_rustc, perms).unwrap();
+
+    write(
+        wt1.join("Cargo.toml"),
+        "[workspace]\nmembers=['crates/core','crates/app']\nresolver='2'\n",
+    );
+    write(
+        wt1.join("crates/core/Cargo.toml"),
+        "[package]\nname='core_inc'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        wt1.join("crates/core/src/keep.rs"),
+        "pub fn stable() -> u32 { 10 }\n",
+    );
+    write(
+        wt1.join("crates/core/src/edit.rs"),
+        "pub fn tweak() -> u32 { 1 }\n",
+    );
+    write(
+        wt1.join("crates/core/src/lib.rs"),
+        "pub mod keep;\npub mod edit;\npub fn total() -> u32 { keep::stable() + edit::tweak() }\n",
+    );
+    write(
+        wt1.join("crates/app/Cargo.toml"),
+        "[package]\nname='app_inc'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ncore_inc={path='../core'}\n",
+    );
+    write(
+        wt1.join("crates/app/tests/it.rs"),
+        "#[test]\nfn check_total() { assert_eq!(core_inc::total(), 11); }\n",
+    );
+    let git = |cwd: &Path, args: &[&str]| {
+        success(
+            Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "jato-test")
+                .env("GIT_AUTHOR_EMAIL", "jato@test.invalid")
+                .env("GIT_COMMITTER_NAME", "jato-test")
+                .env("GIT_COMMITTER_EMAIL", "jato@test.invalid")
+                .args(args),
+        )
+    };
+    git(&wt1, &["init", "-q"]);
+    git(&wt1, &["add", "."]);
+    git(&wt1, &["commit", "-q", "-m", "init"]);
+
+    let jato = env!("CARGO_BIN_EXE_jato");
+    let cmd_in = |root: &Path| {
+        let mut c = Command::new(jato);
+        c.current_dir(root)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("JATO_CACHE_DIR", &cache)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO", &nightly_cargo)
+            .env("RUSTC", &wrapped_rustc)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env("JATO_LOAD_AWARE", "0")
+            .env("JATO_STATE_MIN_MS", "0")
+            .env("JATO_KEEP_FOR", "0")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_DISABLE")
+            .env_remove("JATO_DIRECT_TEST")
+            .env_remove("JATO_DIRECT_EXEC")
+            .env_remove("JATO_WHOLE_BUILDS")
+            .env_remove("JATO_SESSION")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUST_TEST_THREADS");
+        c
+    };
+
+    let count = |name: &str| -> u64 {
+        let out = success(cmd_in(&wt1).args(["stats", "--json"]));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["counters"][name].as_u64().unwrap_or(0)
+    };
+
+    // Baseline Cargo build records BuildPlan + DirectTestBinding + CAS saved state.
+    success(cmd_in(&wt1).args(["test", "-p", "app_inc", "--test", "it"]));
+    git(&wt1, &["add", "Cargo.lock"]);
+    git(&wt1, &["commit", "-q", "-m", "lock"]);
+    success(
+        cmd_in(&wt1)
+            .env("JATO_DIRECT_TEST", "0")
+            .args(["test", "-p", "app_inc", "--test", "it"]),
+    );
+    assert!(
+        count("state_saved") >= 1,
+        "expected CAS saved state for core_inc"
+    );
+
+    // 1. Same-worktree edit: direct_test seeds local incremental session and passes ICH verification.
+    let _ = fs::remove_file(&inc_log);
+    write(
+        wt1.join("crates/core/src/edit.rs"),
+        "pub fn tweak() -> u32 { 2 }\n",
+    );
+    let out1 = cmd_in(&wt1)
+        .args(["test", "-p", "app_inc", "--test", "it"])
+        .output()
+        .unwrap();
+    assert!(!out1.status.success(), "10 + 2 != 11");
+    assert_eq!(count("direct_test_direct"), 1);
+    let log1 = fs::read_to_string(&inc_log).unwrap_or_default();
+    assert!(
+        log1.contains("[incremental]"),
+        "expected nightly incremental info in wt1:\n{log1}"
+    );
+    assert!(
+        !log1.contains("ignoring cache")
+            && !log1.contains("lock file")
+            && !log1.contains("could not find file for work product"),
+        "nightly rustc rejected seeded incremental state in wt1:\n{log1}"
+    );
+
+    // 2. Cold sibling worktree: direct_test seeds library CAS saved state and passes ICH verification.
+    let _ = fs::remove_file(&inc_log);
+    git(
+        &wt1,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt2.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    write(
+        wt2.join("crates/core/src/edit.rs"),
+        "pub fn tweak() -> u32 { 3 }\n",
+    );
+    let out2 = cmd_in(&wt2)
+        .args(["test", "-p", "app_inc", "--test", "it"])
+        .output()
+        .unwrap();
+    assert!(!out2.status.success(), "10 + 3 != 11");
+    assert_eq!(count("direct_test_direct"), 2);
+    let log2 = fs::read_to_string(&inc_log).unwrap_or_default();
+    assert!(
+        log2.contains("[incremental]"),
+        "expected nightly incremental info in cold wt2:\n{log2}"
+    );
+    assert!(
+        !log2.contains("ignoring cache")
+            && !log2.contains("lock file")
+            && !log2.contains("could not find file for work product"),
+        "nightly rustc rejected CAS seeded incremental state in wt2:\n{log2}"
     );
 }

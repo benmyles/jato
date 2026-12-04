@@ -4,6 +4,20 @@ mod dev;
 #[cfg(target_os = "linux")]
 mod diag;
 mod direct_exec;
+#[cfg(target_os = "linux")]
+mod direct_test;
+#[cfg(not(target_os = "linux"))]
+mod direct_test {
+    use crate::direct_exec::ReadyExec;
+    use anyhow::Result;
+    use std::ffi::OsString;
+    use std::path::Path;
+    pub fn try_run_direct_test(_: &[OsString], _: usize, _: bool) -> Result<Option<i32>> {
+        Ok(None)
+    }
+    pub fn record_binding_from_ready(_: &[OsString], _: usize, _: bool, _: &ReadyExec) {}
+    pub fn prune_direct_test_overlays(_: &Path, _: &Path, _: Option<&str>) {}
+}
 #[cfg(not(target_os = "linux"))]
 mod diag {
     use anyhow::{Result, bail};
@@ -199,6 +213,10 @@ Environment
                       filesystems (e.g. 64GiB on a 128GiB server); also `jato memory`
   JATO_JOBS           Compilers running at once across all builds using this
                       cache; default is the number of processors, 0 any number
+  JATO_LOAD_AWARE     Scale compiler & linker slots smoothly when host load or
+                      Linux CPU/I/O/memory PSI oversubscribes the machine
+                      (default on Linux when JATO_JOBS is unset; 0 disables, 1 forces)
+  JATO_DIRECT_TEST=0  Disable direct Cargo-free single-target `jato test` (`BuildPlan`)
   JATO_LOG=debug      Explain each decision on stderr; an absolute path
                       appends to that file
   JATO_RECIPES        Directory where each command's recipe inputs are written
@@ -842,6 +860,9 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
         Some((_, "build" | "b" | "check" | "c" | "clippy")) => session::build(cmd, "cargo"),
         Some((_, "test" | "t" | "bench")) if flag("--no-run") => session::build(cmd, "cargo"),
         Some((at, "test" | "t")) => {
+            if let Some(code) = direct_test::try_run_direct_test(args, at, options.dev)? {
+                return Ok(code);
+            }
             let mut ready_exec = None;
             if let Some(build) = build_only(args, at) {
                 match session::ready(cargo_command(&build, options)?, "cargo")? {
@@ -849,10 +870,11 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
                 }
             }
-            if let Some(exec) = ready_exec
-                && let Some(code) = direct_exec::try_run_test(args, at, &exec)?
-            {
-                return Ok(code);
+            if let Some(exec) = ready_exec {
+                direct_test::record_binding_from_ready(args, at, options.dev, &exec);
+                if let Some(code) = direct_exec::try_run_test(args, at, &exec)? {
+                    return Ok(code);
+                }
             }
             tests_cache::run(cmd, args)
         }
@@ -1053,6 +1075,15 @@ fn report(stats: &cas::Stats) -> String {
             "Direct     {direct_exec} run/test executions skipped the second Cargo launch"
         );
     }
+    let (dt_direct, dt_cargo) = (count("direct_test_direct"), count("direct_test_cargo"));
+    if dt_direct + dt_cargo > 0 {
+        let dt_clean = count("direct_test_clean");
+        let dt_unit_hit = count("direct_test_unit_hit");
+        let _ = writeln!(
+            out,
+            "DirectTest {dt_direct} direct single-target test runs ({dt_clean} clean instant, {dt_unit_hit} unit cache hits), {dt_cargo} Cargo fallbacks"
+        );
+    }
     let _ = writeln!(
         out,
         "Saved      {:.1} s of earlier work not done again",
@@ -1090,9 +1121,21 @@ fn report(stats: &cas::Stats) -> String {
         } else {
             String::new()
         };
+        let eff_suffix = match permits.effective_limit {
+            Some(eff) if eff < permits.minted => {
+                let load = permits.host_load1.unwrap_or(0.0);
+                let cpu = permits.host_cpu_psi10.unwrap_or(0.0);
+                let io_p = permits.host_io_psi10.unwrap_or(0.0);
+                let mem = permits.host_mem_psi10.unwrap_or(0.0);
+                format!(
+                    " ({eff} effective at load {load:.1}, PSI {cpu:.1}% cpu / {io_p:.1}% io / {mem:.1}% mem)"
+                )
+            }
+            _ => String::new(),
+        };
         let _ = writeln!(
             out,
-            "Permits    {} configured, {} in shared pipe, {held} held, {free} available, {} waiting{fast_suffix}{link_suffix}",
+            "Permits    {} configured{eff_suffix}, {} in shared pipe, {held} held, {free} available, {} waiting{fast_suffix}{link_suffix}",
             permits.minted,
             permits.in_pipe,
             permits
@@ -1123,6 +1166,16 @@ fn report(stats: &cas::Stats) -> String {
             count("queued"),
             count("queued_ms") as f64 / 1000.0,
             count("queued_ms") as f64 / count("queued") as f64
+        );
+    }
+    if count("load_throttled") > 0 {
+        let lt = count("load_throttled");
+        let lt_ms = count("load_throttled_ms");
+        let _ = writeln!(
+            out,
+            "Load       {lt} compiler admissions yielded to host load/PSI, {:.1} s total ({:.0} ms avg)",
+            lt_ms as f64 / 1000.0,
+            lt_ms as f64 / lt as f64
         );
     }
     let coalesce_waits = count("coalesce_waits");
@@ -1290,6 +1343,12 @@ fn report(stats: &cas::Stats) -> String {
         "remote_push",
         "incremental_swept_dirs",
         "incremental_swept_bytes",
+        "load_throttled",
+        "load_throttled_ms",
+        "direct_test_direct",
+        "direct_test_clean",
+        "direct_test_unit_hit",
+        "direct_test_cargo",
     ];
     for (name, value) in &stats.counters {
         if *value > 0 && !SHOWN.contains(&name.as_str()) {

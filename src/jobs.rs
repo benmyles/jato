@@ -21,6 +21,7 @@ use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Set for a compiler that holds a place, so that a compiler it starts in
@@ -81,6 +82,162 @@ pub fn link_slots(limit: usize) -> usize {
     }
 }
 
+/// Host CPU / I/O / memory pressure sampled read-only from Linux `/proc`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HostPressure {
+    /// 1-minute load average (`/proc/loadavg` field 1, runnable + D-state tasks).
+    pub load1: f64,
+    /// 10-second CPU PSI `some avg10` (`0.0..=100.0`).
+    pub cpu_psi10: f64,
+    /// 10-second I/O PSI `some avg10` (`0.0..=100.0`).
+    pub io_psi10: f64,
+    /// 10-second memory PSI `some avg10` (`0.0..=100.0`).
+    pub mem_psi10: f64,
+}
+
+fn parse_loadavg_1m(text: &str) -> f64 {
+    text.split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
+fn parse_psi_some_avg10(text: &str) -> f64 {
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("some ") else {
+            continue;
+        };
+        for tok in rest.split_whitespace() {
+            if let Some(raw) = tok.strip_prefix("avg10=") {
+                return raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+            }
+        }
+    }
+    0.0
+}
+
+/// Sample live Linux host pressure (`/proc/loadavg` + `/proc/pressure/*`).
+/// Returns zero pressure on non-Linux or when `/proc` is unavailable.
+pub fn sample_host_pressure() -> HostPressure {
+    #[cfg(target_os = "linux")]
+    {
+        let load1 = fs::read_to_string("/proc/loadavg")
+            .map(|s| parse_loadavg_1m(&s))
+            .unwrap_or(0.0);
+        let cpu_psi10 = fs::read_to_string("/proc/pressure/cpu")
+            .map(|s| parse_psi_some_avg10(&s))
+            .unwrap_or(0.0);
+        let io_psi10 = fs::read_to_string("/proc/pressure/io")
+            .map(|s| parse_psi_some_avg10(&s))
+            .unwrap_or(0.0);
+        let mem_psi10 = fs::read_to_string("/proc/pressure/memory")
+            .map(|s| parse_psi_some_avg10(&s))
+            .unwrap_or(0.0);
+        HostPressure {
+            load1,
+            cpu_psi10,
+            io_psi10,
+            mem_psi10,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        HostPressure::default()
+    }
+}
+
+fn cached_host_pressure() -> HostPressure {
+    static LAST: OnceLock<Mutex<Option<(Instant, HostPressure)>>> = OnceLock::new();
+    let lock = LAST.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((at, sample)) = *guard
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return sample;
+    }
+    let fresh = sample_host_pressure();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), fresh));
+    }
+    fresh
+}
+
+/// Whether load-aware compiler slot throttling is active for this process.
+///
+/// Enabled by default on Linux when `JATO_JOBS` is not explicitly set.
+/// `JATO_LOAD_AWARE=0` disables it; `JATO_LOAD_AWARE=1` forces it on even when
+/// `JATO_JOBS` is set.
+pub fn load_aware_enabled() -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::env::var("JATO_LOAD_AWARE") {
+            let trimmed = raw.trim();
+            if trimmed == "0" {
+                return false;
+            }
+            if trimmed == "1" {
+                return true;
+            }
+        }
+        std::env::var_os("JATO_JOBS").is_none()
+    }
+}
+
+/// Compute the smooth load-aware effective normal compiler slot cap from the
+/// configured slot `limit` and live `HostPressure`.
+///
+/// - Never throttles tiny hosts (`limit < 4`) or dedicated builds whose load is
+///   at or below `limit` and combined PSI is under the 5% deadband.
+/// - Smoothly scales normal slots down toward a guaranteed floor
+///   (`(limit / 8).clamp(2, 8)`, e.g. 8 on 64-core) as `load1` exceeds `limit`
+///   or combined 10-second CPU/I/O/memory PSI stalls rise, leaving the
+///   `FastMetadata` fast-lane open so interactive `jato diag` stays responsive.
+pub fn effective_slot_limit(limit: usize, pressure: HostPressure) -> usize {
+    if limit < 4 {
+        return limit;
+    }
+    let floor = (limit / 8).clamp(2, 8);
+    let load_cap = if pressure.load1 <= limit as f64 {
+        limit
+    } else {
+        let excess = pressure.load1 - limit as f64;
+        let reduction = (excess * 1.5).round() as usize;
+        limit.saturating_sub(reduction).max(floor)
+    };
+    let combined_psi = pressure.cpu_psi10 + pressure.io_psi10 + 2.0 * pressure.mem_psi10;
+    let psi_cap = if combined_psi <= 5.0 {
+        limit
+    } else {
+        let frac = (1.0 - (combined_psi - 5.0) / 50.0).clamp(0.0, 1.0);
+        floor + ((limit - floor) as f64 * frac).round() as usize
+    };
+    load_cap.min(psi_cap).clamp(floor, limit)
+}
+
+fn record_load_throttle(cache: &Path, waited: Duration) {
+    let millis = waited.as_millis() as u64;
+    if millis < 20 {
+        return;
+    }
+    if let Ok(stamps) = crate::stamps::StampCache::open(cache) {
+        if let Some(slot) = crate::stamps::counter_slot("load_throttled") {
+            stamps.add_counter(slot, 1);
+        }
+        if let Some(slot) = crate::stamps::counter_slot("load_throttled_ms") {
+            stamps.add_counter(slot, millis);
+        }
+    }
+}
+
 /// A compiler wrapper reserves a slot with flock. Just before exec the
 /// actual compiler converts that reservation to a process-owned POSIX lock.
 pub struct Place {
@@ -89,6 +246,8 @@ pub struct Place {
     pub heavy_link: bool,
     pub held: usize,
     pub limit: usize,
+    pub effective_limit: usize,
+    pub load_throttled: bool,
     pub waited: Duration,
 }
 
@@ -147,42 +306,84 @@ fn take_one_of_priority(cache: &Path, limit: usize, priority: Priority) -> io::R
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| unsafe { libc::getppid() as u32 });
+    let load_aware = load_aware_enabled();
     if priority == Priority::HeavyLink {
-        take_heavy_link_for_group(cache, limit, link_slots(limit), group)
+        take_heavy_link_for_group_inner(cache, limit, link_slots(limit), group, load_aware, None)
     } else {
-        take_for_group_with_priority(cache, limit, group, priority)
+        take_for_group_with_priority_inner(cache, limit, group, priority, load_aware, None)
     }
 }
 
-/// Acquire a bounded heavy-link slot first (fair-shared by build group), then
-/// acquire a normal compiler slot, strictly following `link_slot -> normal_slot`
-/// so a queued linker never wastes a compiler slot while waiting to link.
+#[cfg(test)]
 fn take_heavy_link_for_group(
     cache: &Path,
     limit: usize,
     max_links: usize,
     group: u32,
 ) -> io::Result<Place> {
+    take_heavy_link_for_group_inner(cache, limit, max_links, group, false, None)
+}
+
+/// Acquire a bounded heavy-link slot first (fair-shared by build group), then
+/// acquire a normal compiler slot, strictly following `link_slot -> normal_slot`
+/// so a queued linker never wastes a compiler slot while waiting to link.
+fn take_heavy_link_for_group_inner(
+    cache: &Path,
+    limit: usize,
+    max_links: usize,
+    group: u32,
+    load_aware: bool,
+    pressure_override: Option<HostPressure>,
+) -> io::Result<Place> {
     if limit == 0 {
         return Ok(Place::free());
     }
     let begun = Instant::now();
+    let mut link_throttled = false;
     let link_slot = if max_links > 0 {
-        Some(take_link_slot(cache, max_links, group)?)
+        let (slot, throttled) = take_link_slot(
+            cache,
+            limit,
+            max_links,
+            group,
+            load_aware,
+            pressure_override,
+        )?;
+        link_throttled = throttled;
+        Some(slot)
     } else {
         None
     };
-    let mut place = take_for_group_with_priority(cache, limit, group, Priority::Normal)?;
+    let mut place = take_for_group_with_priority_inner(
+        cache,
+        limit,
+        group,
+        Priority::Normal,
+        load_aware,
+        pressure_override,
+    )?;
     let dir = cache.join("locks/jobs");
     place.link_slot = link_slot;
     place.heavy_link = true;
     place.limit = limit;
     place.held = held_slots(&dir, limit).unwrap_or(1).max(1);
+    let was_already_throttled = place.load_throttled;
+    place.load_throttled |= link_throttled;
     place.waited = begun.elapsed();
+    if link_throttled && !was_already_throttled {
+        record_load_throttle(cache, place.waited);
+    }
     Ok(place)
 }
 
-fn take_link_slot(cache: &Path, max_links: usize, group: u32) -> io::Result<std::sync::Arc<File>> {
+fn take_link_slot(
+    cache: &Path,
+    normal_limit: usize,
+    max_links: usize,
+    group: u32,
+    load_aware: bool,
+    pressure_override: Option<HostPressure>,
+) -> io::Result<(std::sync::Arc<File>, bool)> {
     let dir = cache.join("locks/jobs");
     let queue = dir.join("link-waiting");
     fs::create_dir_all(&queue)?;
@@ -190,12 +391,23 @@ fn take_link_slot(cache: &Path, max_links: usize, group: u32) -> io::Result<std:
     let gate_path = queue.join(format!("group-{group}"));
     let mut gate: Option<File> = None;
     let mut ticket: Option<tempfile::NamedTempFile> = None;
+    let mut ever_throttled = false;
 
     lock(&admission)?;
     loop {
+        let eff_links = if let Some(p) = pressure_override {
+            link_slots(effective_slot_limit(normal_limit, p)).clamp(1, max_links)
+        } else if load_aware {
+            link_slots(effective_slot_limit(normal_limit, cached_host_pressure()))
+                .clamp(1, max_links)
+        } else {
+            max_links
+        };
+        let throttled = eff_links < max_links;
         let mut demand = waiters(&queue)?;
         let any_waiting = !demand.normal.is_empty();
         let mut held: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut link_held_count = 0usize;
         let mut free_link: Option<File> = None;
         let first = std::process::id() as usize % max_links;
         for i in (first..max_links).chain(0..first) {
@@ -211,13 +423,14 @@ fn take_link_slot(cache: &Path, max_links: usize, group: u32) -> io::Result<std:
                 Err(TryLockError::Error(e)) => return Err(e),
             };
             if occupied {
+                link_held_count += 1;
                 let mut owner = [0; 4];
                 if any_waiting && file.read_at(&mut owner, 0)? == owner.len() {
                     *held.entry(u32::from_le_bytes(owner)).or_default() += 1;
                 }
             } else if free_link.is_none() {
                 free_link = Some(file);
-                if !any_waiting {
+                if !any_waiting && !throttled {
                     break;
                 }
             }
@@ -228,7 +441,11 @@ fn take_link_slot(cache: &Path, max_links: usize, group: u32) -> io::Result<std:
             .iter()
             .min_by_key(|(g, (time, _))| (held.get(g).copied().unwrap_or(0), *time))
             .map(|(&g, _)| g);
-        let won = if winner == Some(group) {
+        let under_cap = link_held_count < eff_links;
+        if free_link.is_some() && !under_cap {
+            ever_throttled = true;
+        }
+        let won = if winner == Some(group) && under_cap {
             free_link.take()
         } else {
             None
@@ -240,7 +457,7 @@ fn take_link_slot(cache: &Path, max_links: usize, group: u32) -> io::Result<std:
             if demand.normal[&group].1 == 1 && gate.is_some() {
                 let _ = fs::remove_file(&gate_path);
             }
-            return Ok(file.into());
+            return Ok((file.into(), ever_throttled));
         }
         if ticket.is_none() {
             let now_ns = std::time::SystemTime::now()
@@ -259,15 +476,16 @@ fn take_link_slot(cache: &Path, max_links: usize, group: u32) -> io::Result<std:
             gate = Some(file);
         } else {
             admission.unlock()?;
-            std::thread::sleep(Duration::from_millis(8));
+            std::thread::sleep(Duration::from_millis(if throttled { 25 } else { 8 }));
         }
         lock(&admission)?;
     }
 }
 
-/// Auto-tuned thread count for `mold` based on live compiler permit pressure:
-/// uses full 32 threads on an idle host and scales smoothly down to 4..16
-/// threads under heavy contention so concurrent links + rustc never thrash.
+/// Auto-tuned thread count for `mold` based on live compiler permit pressure
+/// and load-aware effective slot cap: uses full 32 threads on an idle host and
+/// scales smoothly down to 4..16 threads under heavy contention or external
+/// host oversubscription so concurrent links + rustc + tests never thrash.
 pub fn recommended_mold_threads(place: Option<&Place>) -> Option<usize> {
     if let Ok(raw) = std::env::var("JATO_LINKER_THREADS") {
         let trimmed = raw.trim();
@@ -284,10 +502,15 @@ pub fn recommended_mold_threads(place: Option<&Place>) -> Option<usize> {
     if !p.heavy_link || p.limit <= 4 {
         return None;
     }
-    if p.held <= p.limit / 4 {
-        Some(p.limit.min(32))
+    let cap = if p.effective_limit > 0 {
+        p.effective_limit.min(p.limit)
     } else {
-        let avail = p.limit.saturating_sub(p.held);
+        p.limit
+    };
+    if cap == p.limit && p.held <= cap / 4 {
+        Some(cap.min(32))
+    } else {
+        let avail = cap.saturating_sub(p.held);
         Some(((avail + 8) / 2).clamp(4, 16))
     }
 }
@@ -369,14 +592,26 @@ fn waiters(dir: &Path) -> io::Result<Waiters> {
 
 #[cfg(test)]
 fn take_for_group(cache: &Path, limit: usize, group: u32) -> io::Result<Place> {
-    take_for_group_with_priority(cache, limit, group, Priority::Normal)
+    take_for_group_with_priority_inner(cache, limit, group, Priority::Normal, false, None)
 }
 
+#[cfg(test)]
 fn take_for_group_with_priority(
     cache: &Path,
     limit: usize,
     group: u32,
     priority: Priority,
+) -> io::Result<Place> {
+    take_for_group_with_priority_inner(cache, limit, group, priority, false, None)
+}
+
+fn take_for_group_with_priority_inner(
+    cache: &Path,
+    limit: usize,
+    group: u32,
+    priority: Priority,
+    load_aware: bool,
+    pressure_override: Option<HostPressure>,
 ) -> io::Result<Place> {
     // Anti-starvation window: a normal build holding 0 slots that has waited
     // at least 200 ms competes on equal footing with fast-lane metadata jobs
@@ -395,18 +630,29 @@ fn take_for_group_with_priority(
     let is_fast = priority == Priority::FastMetadata;
     let mut ticket = None;
     let mut gate = None;
+    let mut ever_throttled = false;
     let gate_path = queue.join(if is_fast {
         format!("fast-group-{group}")
     } else {
         format!("group-{group}")
     });
     loop {
+        let eff_limit = if let Some(p) = pressure_override {
+            effective_slot_limit(limit, p)
+        } else if load_aware {
+            effective_slot_limit(limit, cached_host_pressure())
+        } else {
+            limit
+        };
+        let throttled = eff_limit < limit;
         let mut demand = waiters(&queue)?;
         let any_waiting = !demand.is_empty();
-        // On the uncontended path we can stop at the first free slot.
-        // Under contention count actual kernel holders, including reservations.
+        // On the uncontended, unthrottled path we can stop at the first free slot.
+        // Under contention or load-aware throttling count actual kernel holders,
+        // including reservations, across all slots.
         let mut free_normal = None;
         let mut free_fast = None;
+        let mut normal_held_count = 0usize;
         let mut held = BTreeMap::<u32, usize>::new();
         let first = std::process::id() as usize % limit;
         for i in (first..limit).chain(0..first) {
@@ -422,18 +668,22 @@ fn take_for_group_with_priority(
                 Err(TryLockError::Error(e)) => return Err(e),
             };
             if occupied {
+                normal_held_count += 1;
                 let mut owner = [0; 4];
                 if any_waiting && file.read_at(&mut owner, 0)? == owner.len() {
                     *held.entry(u32::from_le_bytes(owner)).or_default() += 1;
                 }
             } else if free_normal.is_none() {
                 free_normal = Some((i, file));
-                if !any_waiting {
+                if !any_waiting && !throttled {
                     break;
                 }
             }
         }
-        if fast_limit > 0 && (any_waiting || (is_fast && free_normal.is_none())) {
+        let normal_under_cap = normal_held_count < eff_limit;
+        if fast_limit > 0
+            && (any_waiting || (is_fast && (!normal_under_cap || free_normal.is_none())))
+        {
             let fast_first = std::process::id() as usize % fast_limit;
             for i in (fast_first..fast_limit).chain(0..fast_first) {
                 let mut file = open_lock(&dir.join(format!("fast-{i}")))?;
@@ -495,13 +745,18 @@ fn take_for_group_with_priority(
         } else {
             None
         };
-        let won = if normal_winner == Some((group, is_fast)) && free_normal.is_some() {
-            free_normal.take().map(|(i, f)| (Slot::Normal(i), f))
-        } else if is_fast && fast_winner == Some(group) && free_fast.is_some() {
-            free_fast.take().map(|(i, f)| (Slot::Fast(i), f))
-        } else {
-            None
-        };
+        if !is_fast && free_normal.is_some() && !normal_under_cap {
+            ever_throttled = true;
+        }
+        let won =
+            if normal_winner == Some((group, is_fast)) && normal_under_cap && free_normal.is_some()
+            {
+                free_normal.take().map(|(i, f)| (Slot::Normal(i), f))
+            } else if is_fast && fast_winner == Some(group) && free_fast.is_some() {
+                free_fast.take().map(|(i, f)| (Slot::Fast(i), f))
+            } else {
+                None
+            };
         // Release any speculatively locked free slots BEFORE dropping admission
         // or sleeping so the winning waiter can actually acquire them!
         drop(free_normal);
@@ -519,13 +774,19 @@ fn take_for_group_with_priority(
             if my_count == 1 && gate.is_some() {
                 let _ = fs::remove_file(&gate_path);
             }
+            let waited = begun.elapsed();
+            if ever_throttled {
+                record_load_throttle(cache, waited);
+            }
             return Ok(Place {
                 slot: Some((slot, file.into())),
                 link_slot: None,
                 heavy_link: false,
-                held: 0,
+                held: normal_held_count.saturating_add(1),
                 limit,
-                waited: begun.elapsed(),
+                effective_limit: eff_limit,
+                load_throttled: ever_throttled,
+                waited,
             });
         }
         if ticket.is_none() {
@@ -546,7 +807,11 @@ fn take_for_group_with_priority(
             gate = Some(file);
         } else {
             admission.unlock()?;
-            std::thread::sleep(Duration::from_millis(8));
+            std::thread::sleep(Duration::from_millis(if throttled && !is_fast {
+                25
+            } else {
+                8
+            }));
         }
         lock(&admission)?;
     }
@@ -560,6 +825,8 @@ impl Place {
             heavy_link: false,
             held: 0,
             limit: 0,
+            effective_limit: 0,
+            load_throttled: false,
             waited: Duration::ZERO,
         }
     }
@@ -789,6 +1056,16 @@ fn held_link_slots(dir: &Path, link_limit: usize) -> io::Result<usize> {
 #[derive(serde::Serialize)]
 pub struct PermitStats {
     pub minted: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_load1: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_cpu_psi10: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_io_psi10: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_mem_psi10: Option<f64>,
     pub in_pipe: usize,
     pub held: Option<usize>,
     pub available: Option<usize>,
@@ -804,6 +1081,12 @@ pub struct PermitStats {
 pub fn stats(cache: &Path) -> PermitStats {
     let dir = cache.join("locks/jobs");
     let minted = limit();
+    let pressure = sample_host_pressure();
+    let effective_limit = if minted > 0 && load_aware_enabled() {
+        Some(effective_slot_limit(minted, pressure))
+    } else {
+        None
+    };
     let fast_minted = fast_lane_slots(minted);
     let link_minted = link_slots(minted);
     let sample = || -> io::Result<(usize, usize, usize, usize, usize)> {
@@ -846,12 +1129,18 @@ pub fn stats(cache: &Path) -> PermitStats {
                 && unsafe { libc::ioctl(fifo.as_raw_fd(), libc::FIONREAD, &raw mut n) } == 0)
                 .then_some(n as usize)
         });
+    let has_pressure = cfg!(target_os = "linux");
     PermitStats {
         minted,
+        effective_limit,
+        host_load1: has_pressure.then_some(pressure.load1),
+        host_cpu_psi10: has_pressure.then_some(pressure.cpu_psi10),
+        host_io_psi10: has_pressure.then_some(pressure.io_psi10),
+        host_mem_psi10: has_pressure.then_some(pressure.mem_psi10),
         in_pipe: 0,
         waiting,
         held,
-        available: held.map(|n| minted.saturating_sub(n)),
+        available: held.map(|n| effective_limit.unwrap_or(minted).saturating_sub(n)),
         legacy_pipe_bytes,
         fast_minted,
         fast_held,
@@ -1490,6 +1779,8 @@ mod tests {
             heavy_link: true,
             held: 2,
             limit: 64,
+            effective_limit: 64,
+            load_throttled: false,
             waited: Duration::ZERO,
         };
         let busy = Place {
@@ -1498,10 +1789,23 @@ mod tests {
             heavy_link: true,
             held: 52,
             limit: 64,
+            effective_limit: 64,
+            load_throttled: false,
+            waited: Duration::ZERO,
+        };
+        let load_capped = Place {
+            slot: None,
+            link_slot: None,
+            heavy_link: true,
+            held: 10,
+            limit: 64,
+            effective_limit: 24,
+            load_throttled: true,
             waited: Duration::ZERO,
         };
         assert_eq!(recommended_mold_threads(Some(&idle)), Some(32));
         assert_eq!(recommended_mold_threads(Some(&busy)), Some(10));
+        assert_eq!(recommended_mold_threads(Some(&load_capped)), Some(11));
 
         let dir = tempfile::tempdir().unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -1534,5 +1838,123 @@ mod tests {
         child.wait().unwrap();
         assert_eq!(held_link_slots(&jobs, 1).unwrap(), 0);
         assert_eq!(held_slots(&jobs, 8).unwrap(), 0);
+    }
+
+    #[test]
+    fn load_aware_slot_cap_scales_smoothly_and_preserves_fast_lane() {
+        // Parsers handle real Linux /proc payloads and empty/malformed inputs cleanly.
+        assert!((parse_loadavg_1m("78.60 78.89 86.23 71/16939 4148296\n") - 78.60).abs() < 1e-6);
+        assert_eq!(parse_loadavg_1m(""), 0.0);
+        assert!(
+            (parse_psi_some_avg10(
+                "some avg10=12.70 avg60=10.20 avg300=10.91 total=36366\nfull avg10=0.00\n"
+            ) - 12.70)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(parse_psi_some_avg10("malformed"), 0.0);
+
+        // Small hosts (< 4 cores) are never throttled.
+        let extreme = HostPressure {
+            load1: 200.0,
+            cpu_psi10: 90.0,
+            io_psi10: 50.0,
+            mem_psi10: 30.0,
+        };
+        assert_eq!(effective_slot_limit(2, extreme), 2);
+        assert_eq!(effective_slot_limit(3, extreme), 3);
+
+        // Idle & dedicated 64-core builds within capacity stay at full 64 slots.
+        assert_eq!(
+            effective_slot_limit(
+                64,
+                HostPressure {
+                    load1: 62.0,
+                    cpu_psi10: 2.5,
+                    io_psi10: 1.0,
+                    mem_psi10: 0.0,
+                }
+            ),
+            64
+        );
+
+        // Moderate oversubscription (load1 = 88.8 on 64-core) backs off smoothly.
+        let moderate = effective_slot_limit(
+            64,
+            HostPressure {
+                load1: 88.8,
+                cpu_psi10: 12.7,
+                io_psi10: 7.2,
+                mem_psi10: 0.7,
+            },
+        );
+        assert!((24..=30).contains(&moderate), "moderate={moderate}");
+
+        // Heavy oversubscription clamps at the guaranteed floor (8 on 64-core).
+        assert_eq!(effective_slot_limit(64, extreme), 8);
+
+        // Sudden 10-second CPU/memory PSI burst caps slots before load1 catches up.
+        let burst = effective_slot_limit(
+            64,
+            HostPressure {
+                load1: 50.0,
+                cpu_psi10: 35.0,
+                io_psi10: 10.0,
+                mem_psi10: 10.0,
+            },
+        );
+        assert_eq!(burst, 8);
+
+        // Live admission enforces effective_limit < limit on Normal builds while
+        // still admitting FastMetadata immediately via fast-lane overflow slots.
+        let cache = tempfile::tempdir().unwrap();
+        let cache = cache.path();
+        // On limit = 8, floor = (8/8).clamp(2, 8) = 2; extreme pressure caps normal slots at 2.
+        let p1 =
+            take_for_group_with_priority_inner(cache, 8, 10, Priority::Normal, true, Some(extreme))
+                .unwrap();
+        let p2 =
+            take_for_group_with_priority_inner(cache, 8, 10, Priority::Normal, true, Some(extreme))
+                .unwrap();
+        assert_eq!(p1.effective_limit, 2);
+        assert_eq!(p2.effective_limit, 2);
+
+        // FastMetadata still gets an immediate overflow slot (`fast-0`) despite
+        // normal pool being capped at 2 of 8!
+        let fast = take_for_group_with_priority_inner(
+            cache,
+            8,
+            20,
+            Priority::FastMetadata,
+            true,
+            Some(extreme),
+        )
+        .unwrap();
+        assert!(matches!(fast.slot, Some((Slot::Fast(_), _))));
+
+        // A 3rd Normal job must block until one of the 2 held slots is released,
+        // even though 6 physical normal slot files (2..8) are unlocked.
+        let (tx, rx) = mpsc::channel();
+        let cache_owned = cache.to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let p3 = take_for_group_with_priority_inner(
+                &cache_owned,
+                8,
+                30,
+                Priority::Normal,
+                true,
+                Some(extreme),
+            )
+            .unwrap();
+            tx.send((p3.load_throttled, p3.waited)).unwrap();
+            p3
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+        drop(p1);
+        let (throttled, waited) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(throttled, "3rd normal job should record load throttling");
+        assert!(waited >= Duration::from_millis(80), "{waited:?}");
+        let p3 = waiter.join().unwrap();
+        drop((p2, p3, fast));
     }
 }

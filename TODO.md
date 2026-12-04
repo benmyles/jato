@@ -1,5 +1,25 @@
 # Jato checklist
 
+## 0.22.15
+
+- [x] Add direct Cargo-free single-target `jato test` (`BuildPlan` + `DirectTestBinding` in `src/direct_test.rs`, `src/command.rs`, `src/main.rs`, `src/cas.rs`, opt-out `JATO_DIRECT_TEST=0`): `<1 ms` guard check, `<5 ms` clean instant fast path (0 Cargo, 0 `rustc`, 0 copies) for repeat runs and green TDD restores, BLAKE3-verified topological direct compilation in isolated per-worktree overlays with `.d`-verified shared unit cache (`<cache>/direct-test/shared/`) and Btrfs-reflink / CAS incremental seeding, `CARGO_BIN_EXE_*` compile-time + runtime dependency wiring, and sound Cargo fallback on structural changes, proc-macros, or untracked build scripts.
+- [x] Fix Cargo / `direct_exec` / `direct_test` runtime environment parity (`src/direct_exec.rs`, `src/tests_cache.rs`, `src/manifest.rs`): preserve Cargo/rustup default-if-absent vars in `extract_target_with_rustc_env`, avoid `Path::join("")` trailing slashes on root-package `test_cwd`, apply `TestThreads::ParallelDefault` in `run_single_direct`, order `<sysroot>/lib/rustlib/<host>/lib` before inherited `LD_LIBRARY_PATH`, and deduplicate repeated `LD_LIBRARY_PATH` dirs preserving first-pass precedence in `libraries_found_alike()`.
+- [x] Add load- and Linux PSI-aware compiler & linker slot scheduling (`src/jobs.rs`, `src/stamps.rs`, `src/main.rs`): smoothly scale normal compiler slots, `Priority::HeavyLink` link slots, and `mold --threads=N` down under elevated `load1` or 10 s CPU/I/O/memory PSI down to `(limit / 8).clamp(2, 8)` while keeping the `FastMetadata` fast-lane open (`JATO_LOAD_AWARE=0/1`), append 6 counters strictly at slots `84..=89`, and surface live pressure/effective limits/throttling/direct-test metrics in `jato stats` and `jato stats --json`.
+- [x] Add unit, real-Cargo, and pinned-nightly `-Zincremental-info -Zincremental-verify-ich` regression tests (`src/jobs.rs`, `src/direct_test.rs`, `src/manifest.rs`, `src/stamps.rs`, `tests/cargo.rs`).
+
+## 0.22.14
+
+- [x] Accept hashless incremental binary `.rcgu.dwo` split-debug companions in `split_debug::unit_name()` / `crate_stem()` and raise `.dwo` inspection cap from `64 MiB` to `256 MiB` (`src/split_debug.rs`, `src/command.rs`, `tests/cargo.rs`).
+- [x] Prefer fresher cross-command whole-build seeds over stale same-recipe `near` builds on empty targets using shared `Here::seen` verification (`src/command.rs`, `tests/cargo.rs`).
+- [x] Raise `keep_state()` default session size limit to `6 GiB` (`JATO_STATE_MAX_BYTES`), shorten `KEEP_FOR` to `600 s`, and gate `Mode::Watched` `keep_state()` behind `acquire_recorder()` (`src/command.rs`, `src/session.rs`).
+- [x] Trap `mknod`/`mknodat` and `bind(AF_UNIX)` for hermetic temp-dir/FIFO/self-bound-Unix-socket test caching and log unobserved backoff causes in `jato why` before execution (`src/observe.rs`, `src/tests_cache.rs`, `tests/cargo.rs`).
+- [x] Support `--no-deps` and trailing `-- <lint flags>` on `jato diag --clippy` (`src/diag.rs`, `README.md`, `skills/jato/SKILL.md`, `tests/cargo.rs`).
+
+## 0.22.13
+
+- [x] Restore append-only `COUNTER_NAMES` slot indices in `stamps-v3.cache` (moving `"diag_verdict_hit"` to slot 83) with `counter_slots_preserve_append_only_on_disk_indices` (`src/stamps.rs`).
+- [x] Close missing-upstream-lib-`CheckPlan` soundness gap in `jato diag` via lazy workspace-member discovery (`discover_workspace_member_crates`, `src/diag.rs`, `tests/cargo.rs`), mark `unparsed_build_tail` + lexical `..` normalization for legacy `0.22.11` whole-build `jato` exe inputs (`src/manifest.rs`, `src/roots.rs`), and add bounded `ETXTBSY` retry helpers in `tests/cargo.rs`.
+
 ## 0.22.12
 
 - [x] Ignore Jato's own executable (`roots::own_jato_paths()`, captured at startup) in observer ignore lists (`src/session.rs`, `src/command.rs`, `src/tests_cache.rs`) and when verifying legacy `0.22.11` whole-build manifests (`src/manifest.rs`) so atomic Jato upgrades neither spoil in-flight builds nor invalidate cached whole builds across patch releases.

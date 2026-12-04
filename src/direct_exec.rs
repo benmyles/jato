@@ -201,6 +201,25 @@ fn cargo_runtime_env(name: &[u8]) -> bool {
         || name.starts_with(b"CARGO_BIN_EXE_")
 }
 
+/// Env vars that Cargo / rustup inject into both `rustc` and test binaries
+/// when absent from the caller's environment (so `extract_target_with_rustc_env`
+/// reproduces `cargo test`'s exact runtime environment and matches `tests_cache`
+/// recipes without clobbering explicit caller overrides across worktrees).
+fn cargo_default_if_absent_env(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"CARGO_HOME"
+            | b"RUSTUP_HOME"
+            | b"RUST_RECURSION_COUNT"
+            | b"SSL_CERT_FILE"
+            | b"SSL_CERT_DIR"
+    )
+}
+
+fn cargo_toolchain_env(name: &[u8]) -> bool {
+    matches!(name, b"RUSTUP_TOOLCHAIN" | b"RUSTUP_TOOLCHAIN_SOURCE")
+}
+
 fn is_non_exec_artifact(path: &Path) -> bool {
     matches!(
         path.extension().and_then(OsStr::to_str),
@@ -219,6 +238,34 @@ fn profile_prefix(exe_rel: &Path) -> PathBuf {
         prefix.push(comp);
     }
     exe_rel.parent().unwrap_or(Path::new("")).to_path_buf()
+}
+
+/// Extract an `ExecTarget` from a completed unit compilation using only Cargo's
+/// runtime metadata env vars (`CARGO_MANIFEST_DIR`, `CARGO_PKG_*`,
+/// `CARGO_BIN_EXE_*`) and explicitly named `cargo:rustc-env=` build-script keys
+/// (used by `direct_test` when no supervisor `parent_env` is available).
+pub(crate) fn extract_target_with_rustc_env(
+    job: &Job,
+    manifest: &Manifest,
+    build_roots: &Roots,
+    rustc_env_keys: &HashSet<Vec<u8>>,
+) -> Option<ExecTarget> {
+    let mut target = extract_target(job, manifest, build_roots, &Env::new())?;
+    let target_root = build_roots.path(roots::TARGET);
+    target.extra_env.retain(|(k, v)| {
+        if k.starts_with(b"CARGO_BIN_EXE_") {
+            return target_root.is_some_and(|t| {
+                build_roots
+                    .unmark(v)
+                    .is_some_and(|u| Path::new(OsStr::from_bytes(&u)).starts_with(t))
+            });
+        }
+        cargo_runtime_env(k)
+            || cargo_default_if_absent_env(k)
+            || cargo_toolchain_env(k)
+            || rustc_env_keys.contains(k)
+    });
+    Some(target)
 }
 
 /// Extract an `ExecTarget` from a completed primary `rustc` compilation inside
@@ -388,21 +435,48 @@ pub fn extract_target(
             }
         }
     }
+    // Cargo places `<sysroot>/lib/rustlib/<host>/lib` right after target/native
+    // search dirs and BEFORE any inherited `LD_LIBRARY_PATH` entries. Never bake
+    // inherited `LD_LIBRARY_PATH` dirs ahead of `rustlib`, or nested Cargo runs
+    // (and `tests_cache` loader-equivalence checks) will see reversed ordering.
+    let mut sysroot_libs: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let resolved = crate::diag::resolve_program_path(&job.request.program, &job.request.env);
+        if let Some(toolchain_lib) = resolved
+            .parent()
+            .and_then(Path::parent)
+            .map(|p| p.join("lib"))
+        {
+            sysroot_libs.push(toolchain_lib);
+        }
+    }
+    if let (Some(rh), Some(rt)) = (
+        job.request.env.get(OsStr::new("RUSTUP_HOME")),
+        job.request.env.get(OsStr::new("RUSTUP_TOOLCHAIN")),
+    ) {
+        sysroot_libs.push(Path::new(rh).join("toolchains").join(rt).join("lib"));
+    }
     if let Some(ld) = job.request.env.get(OsStr::new("LD_LIBRARY_PATH")) {
         for dir in env::split_paths(ld) {
             if dir.as_os_str().is_empty() {
                 continue;
             }
-            // Cargo prepends `<toolchain>/lib/rustlib/<host>/lib` before `<toolchain>/lib`.
-            if let Ok(entries) = fs::read_dir(dir.join("rustlib")) {
-                for entry in entries.flatten() {
-                    let lib = entry.path().join("lib");
-                    if lib.is_dir() {
-                        raw_lib_dirs.push(lib);
-                    }
+            if dir.components().any(|c| c.as_os_str() == "rustlib") && dir.is_dir() {
+                raw_lib_dirs.push(dir);
+            } else {
+                sysroot_libs.push(dir);
+            }
+        }
+    }
+    for lib_root in sysroot_libs {
+        if let Ok(entries) = fs::read_dir(lib_root.join("rustlib")) {
+            for entry in entries.flatten() {
+                let lib = entry.path().join("lib");
+                if lib.is_dir() {
+                    raw_lib_dirs.push(lib);
                 }
             }
-            raw_lib_dirs.push(dir);
         }
     }
     let mut seen_dirs = HashSet::new();
@@ -732,17 +806,18 @@ fn resolve_cargo_env(saved: Option<&[u8]>) -> Option<OsString> {
     Some(cargo)
 }
 
-fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<Env> {
+pub(crate) fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<Env> {
     let mut env_map: Env = own_environment().collect();
     if let Some(cargo) = resolve_cargo_env(target.cargo_exe.as_deref()) {
         env_map.insert(OsString::from("CARGO"), cargo);
     }
     for (k, marked_v) in &target.extra_env {
         let unmarked = roots.unmark(marked_v)?;
-        env_map.insert(
-            OsString::from_vec(k.clone()),
-            OsString::from_vec(unmarked.into_owned()),
-        );
+        let key = OsString::from_vec(k.clone());
+        if cargo_default_if_absent_env(k) && env_map.contains_key(&key) {
+            continue;
+        }
+        env_map.insert(key, OsString::from_vec(unmarked.into_owned()));
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -769,7 +844,15 @@ fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<Env> {
     Some(env_map)
 }
 
-fn display_rel(path: &Path, cwd: &Path, work: &Path) -> String {
+pub(crate) fn join_rel(base: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(rel)
+    }
+}
+
+pub(crate) fn display_rel(path: &Path, cwd: &Path, work: &Path) -> String {
     path.strip_prefix(cwd)
         .or_else(|_| path.strip_prefix(work))
         .unwrap_or(path)
@@ -875,7 +958,7 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
                 return false;
             }
             if let Some(pkg_dir) = &nearest_pkg_dir {
-                let target_pkg_dir = work_dir.join(&t.manifest_dir_rel);
+                let target_pkg_dir = join_rel(work_dir, &t.manifest_dir_rel);
                 let canon_target = fs::canonicalize(&target_pkg_dir).unwrap_or(target_pkg_dir);
                 if &canon_target != pkg_dir {
                     return false;
@@ -928,7 +1011,7 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum TestSelector {
+pub(crate) enum TestSelector {
     Integration(String),
     Lib,
     Bin(String),
@@ -1078,7 +1161,7 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
     let Some(runtime_env) = build_runtime_env(target, &ready.roots) else {
         return Ok(None);
     };
-    let test_cwd = work_dir.join(&target.manifest_dir_rel);
+    let test_cwd = join_rel(work_dir, &target.manifest_dir_rel);
     if !test_cwd.is_dir() {
         return Ok(None);
     }

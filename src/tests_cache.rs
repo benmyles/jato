@@ -1755,11 +1755,19 @@ pub(crate) fn run_single_direct(
         default_test_workers(available_cpus),
         available_cpus,
     );
-    if let TestThreads::Set(threads) = concurrency.rust_test_threads {
-        req_env.insert(
-            OsString::from("RUST_TEST_THREADS"),
-            OsString::from(threads.to_string()),
-        );
+    match concurrency.rust_test_threads {
+        TestThreads::Set(threads) => {
+            req_env.insert(
+                OsString::from("RUST_TEST_THREADS"),
+                OsString::from(threads.to_string()),
+            );
+        }
+        TestThreads::ParallelDefault(threads) => {
+            req_env
+                .entry(OsString::from("RUST_TEST_THREADS"))
+                .or_insert_with(|| OsString::from(threads.to_string()));
+        }
+        TestThreads::Inherit => {}
     }
     let Ok(mut store) = Store::open() else {
         return Ok(None);
