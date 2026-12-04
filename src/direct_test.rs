@@ -590,7 +590,7 @@ fn record_from_unit_inner(
         return;
     }
 
-    let program = resolve_program_path(&job.request.program, &job.request.env);
+    let program = resolve_program_path(&job.request.program, &job.request.cwd, &job.request.env);
     if is_clippy_program(&program) {
         return;
     }

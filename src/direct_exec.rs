@@ -443,7 +443,11 @@ pub fn extract_target(
     let mut sysroot_libs: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "linux")]
     {
-        let resolved = crate::diag::resolve_program_path(&job.request.program, &job.request.env);
+        let resolved = crate::diag::resolve_program_path(
+            &job.request.program,
+            &job.request.cwd,
+            &job.request.env,
+        );
         if let Some(toolchain_lib) = resolved
             .parent()
             .and_then(Path::parent)

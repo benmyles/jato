@@ -1070,21 +1070,25 @@ pub(crate) fn program_stamp(path: &Path) -> Option<[u64; 4]> {
 
 pub(crate) fn resolve_program_path(
     program: &OsStr,
+    cwd: &Path,
     env_map: &BTreeMap<OsString, OsString>,
 ) -> PathBuf {
-    let p = Path::new(program);
-    if p.components().count() > 1 {
-        return fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let path = Path::new(program);
+    let found = if path.components().count() > 1 {
+        cwd.join(path)
+    } else {
+        let dirs = crate::manifest::path_dirs(cwd, env_map);
+        crate::manifest::which(program, &dirs).unwrap_or_else(|| path.to_owned())
+    };
+    // Multicall programs such as rustup dispatch on argv[0]. Resolve the
+    // parent, but invoke the compiler under the name Cargo used.
+    match (
+        found.parent().and_then(|p| p.canonicalize().ok()),
+        found.file_name(),
+    ) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => found,
     }
-    if let Some(path_var) = env_map.get(OsStr::new("PATH")) {
-        for dir in env::split_paths(path_var) {
-            let cand = dir.join(p);
-            if cand.is_file() {
-                return fs::canonicalize(&cand).unwrap_or(cand);
-            }
-        }
-    }
-    p.to_path_buf()
 }
 
 pub(crate) fn is_clippy_program(program: &Path) -> bool {
@@ -1491,7 +1495,7 @@ fn record_from_unit_inner(
         return;
     }
 
-    let program = resolve_program_path(&job.request.program, &job.request.env);
+    let program = resolve_program_path(&job.request.program, &job.request.cwd, &job.request.env);
     let Some(rustc_stamp) = program_stamp(&program) else {
         crate::command::log(
             "diag-rec",
@@ -8633,6 +8637,23 @@ mod tests {
         let raw = b"RD src/gone.rs\0src/old.rs\0 M src/kept.rs\0";
         let got = parse_git_porcelain_z(raw, &ws, &ws);
         assert_eq!(got, BTreeSet::from([kept]));
+    }
+
+    #[test]
+    fn compiler_resolution_preserves_the_proxy_invocation_name() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let proxy = bin.join("rustup");
+        fs::write(&proxy, "#!/bin/sh\necho \"${0##*/}\"\n").unwrap();
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("rustup", bin.join("rustc")).unwrap();
+        let env = BTreeMap::from([(OsString::from("PATH"), OsString::from("bin"))]);
+        for spelling in ["rustc", "bin/rustc"] {
+            let program = resolve_program_path(OsStr::new(spelling), tmp.path(), &env);
+            assert_eq!(Command::new(program).output().unwrap().stdout, b"rustc\n");
+        }
     }
 
     #[test]

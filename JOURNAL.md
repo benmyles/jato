@@ -6,6 +6,8 @@ Two worktrees added different SQL filenames to a procedural macro's input direct
 
 Whole-build recording now preserves the strongest directory observation across parent, child and retained records. Directory digests include every retained filename. Direct plans bind Cargo's script stdout to its verified script manifest and validate observed files, missing paths, links, directories and script environment inputs. The cache namespaces and target marker advance together. Tests run concurrent worktrees, check the binaries against the live tree and exercise diagnostics after a script input changes.
 
+A standalone release check also caught direct diagnostics invoking the rustup proxy as `rustup` rather than `rustc`. Compiler resolution now preserves its invocation name and resolves relative PATH entries against the recorded working directory.
+
 The audit also covered local supervisor authentication, integer bounds in stored records, concurrent remote staging paths, remote output path validation and streaming uploads and downloads.
 
 ## 2026-12-04 — 0.22.23 rewrite replayed `Executable ... (...)` paths to the restoring run's target directory
