@@ -1657,6 +1657,181 @@ pub fn record_binding_from_ready(args: &[OsString], at: usize, dev: bool, ready:
     }
 }
 
+/// Persist a `DirectTestBinding` directly from Cargo's live runtime invocation
+/// inside `tests_cache::run` whenever a single-target `jato test` fallback
+/// executes one test binary. This closes `dt_fb_no_binding` even when
+/// `session::ready()` returned `Ready(None)` (populated target or after a
+/// `Cargo.lock` change) and propagates the repo-wide binding to sibling
+/// worktrees immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn record_binding_from_observed(
+    args: &[OsString],
+    at: usize,
+    dev: bool,
+    binary: &Path,
+    run_cwd: &Path,
+    run_env: &crate::manifest::Env,
+    parent_env: &crate::manifest::Env,
+    threads_overridden: bool,
+) {
+    if !direct_test_enabled() {
+        return;
+    }
+    let Some(parsed) = parse_direct_test_args(args, at, dev) else {
+        return;
+    };
+    let cwd = env::current_dir().unwrap_or_else(|_| run_cwd.to_path_buf());
+    let Some(workspace_raw) = roots::workspace_above(&cwd) else {
+        return;
+    };
+    let canon_work = fs::canonicalize(&workspace_raw).unwrap_or(workspace_raw);
+    let effective_target = if let Some(ref td) = parsed.target_dir_override {
+        let abs = if td.is_absolute() {
+            td.clone()
+        } else {
+            cwd.join(td)
+        };
+        fs::canonicalize(&abs).unwrap_or(abs)
+    } else {
+        resolve_target_dir(&canon_work)
+    };
+    let canon_bin = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let Ok(exe_rel) = canon_bin
+        .strip_prefix(&effective_target)
+        .or_else(|_| binary.strip_prefix(&effective_target))
+    else {
+        return;
+    };
+    let exe_rel = exe_rel.to_path_buf();
+    let Some(stem) = exe_rel
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let manifest_dir = run_env
+        .get(OsStr::new("CARGO_MANIFEST_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| run_cwd.to_path_buf());
+    let canon_manifest = fs::canonicalize(&manifest_dir).unwrap_or_else(|_| manifest_dir.clone());
+    let Ok(manifest_dir_rel) = canon_manifest
+        .strip_prefix(&canon_work)
+        .or_else(|_| manifest_dir.strip_prefix(&canon_work))
+    else {
+        return;
+    };
+    let manifest_dir_rel = manifest_dir_rel.to_path_buf();
+    let Some(pkg_name) = run_env
+        .get(OsStr::new("CARGO_PKG_NAME"))
+        .and_then(|v| v.to_str())
+        .map(str::to_owned)
+        .or_else(|| parsed.want_pkg.clone())
+        .or_else(|| nearest_package_name(&cwd))
+    else {
+        return;
+    };
+
+    let reloc_roots = Roots {
+        work: Root::new(&canon_work),
+        target: Root::target(&effective_target),
+    };
+    let mut extra_env = Vec::new();
+    for (k, v) in run_env {
+        let kb = k.as_bytes();
+        if kb == b"LD_LIBRARY_PATH"
+            || kb == b"CARGO"
+            || kb.starts_with(b"JATO_")
+            || (threads_overridden && kb == b"RUST_TEST_THREADS")
+        {
+            continue;
+        }
+        if crate::direct_exec::rustc_only_env(kb) && kb != b"CARGO_TARGET_TMPDIR" {
+            continue;
+        }
+        let is_cargo_meta =
+            crate::direct_exec::cargo_runtime_env(kb) || kb == b"CARGO_TARGET_TMPDIR";
+        let differs_from_parent = parent_env.get(k) != Some(v);
+        if is_cargo_meta || differs_from_parent {
+            let marked = reloc_roots.mark(v.as_bytes()).into_owned();
+            extra_env.push((kb.to_vec(), marked));
+        }
+    }
+    extra_env.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let parent_ld: Vec<PathBuf> = parent_env
+        .get(OsStr::new("LD_LIBRARY_PATH"))
+        .map(|ld| {
+            env::split_paths(ld)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen_dirs = HashSet::new();
+    let mut lib_dirs = Vec::new();
+    if let Some(ld) = run_env.get(OsStr::new("LD_LIBRARY_PATH")) {
+        let run_ld: Vec<PathBuf> = env::split_paths(ld)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        // Strip only the exact inherited suffix Cargo appended so any
+        // `<sysroot>/lib/rustlib/<host>/lib` directory Cargo prepended stays
+        // ahead of inherited `LD_LIBRARY_PATH` entries.
+        let prefix = run_ld.strip_suffix(parent_ld.as_slice()).unwrap_or(&run_ld);
+        for dir in prefix {
+            let marked = reloc_roots.mark(dir.as_os_str().as_bytes()).into_owned();
+            if seen_dirs.insert(marked.clone()) {
+                lib_dirs.push(marked);
+            }
+        }
+    }
+
+    let target_name = match &parsed.selector {
+        TestSelector::Integration(n) | TestSelector::Bin(n) | TestSelector::Example(n) => n.clone(),
+        TestSelector::Lib => pkg_name.clone(),
+    };
+    let crate_name = stem
+        .rsplit_once('-')
+        .map(|(prefix, _)| prefix.to_owned())
+        .unwrap_or_else(|| target_name.replace('-', "_"));
+    let cargo_exe = run_env
+        .get(OsStr::new("CARGO"))
+        .map(|v| v.as_bytes().to_vec());
+
+    let Ok(store) = Store::open() else {
+        return;
+    };
+    let sig = parsed.binding_sig(&pkg_name);
+    let binding = DirectTestBinding {
+        version: BUILD_PLAN_VERSION,
+        recorded_at_secs: now_secs(),
+        target_stem: stem.to_owned(),
+        exec_target: ExecTarget {
+            kind: "test".to_owned(),
+            target_name,
+            crate_name,
+            pkg_name,
+            exe_rel,
+            source_rel: None,
+            manifest_dir_rel,
+            test_label: None,
+            cargo_exe,
+            extra_env,
+            lib_dirs,
+        },
+    };
+    let Some(encoded) = binding.encode() else {
+        return;
+    };
+    let ws_key = bind_ws_key(&canon_work, &sig);
+    if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
+        let lock_hash = workspace_lock_hash(&canon_work, store.stamps()).unwrap_or([0u8; 8]);
+        let repo_key = bind_repo_key(&git_dir, &lock_hash, &sig);
+        store.put_check_plans(&[(&ws_key, &encoded), (&repo_key, &encoded)]);
+    } else {
+        store.put_check_plans(&[(&ws_key, &encoded)]);
+    }
+}
+
 // ---- guard validation & loading --------------------------------------------
 
 fn plan_watched_env_valid(plan: &BuildPlan, effective_target: &Path) -> bool {

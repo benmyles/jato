@@ -25,7 +25,24 @@ const F_OFD_SETLKW: libc::c_int = libc::F_OFD_SETLKW;
 
 /// Guard holding a 1-byte exclusive OFD range lock until dropped.
 pub struct OfdLock {
-    _file: File,
+    file: File,
+    #[cfg(target_os = "linux")]
+    offset: i64,
+}
+
+impl Drop for OfdLock {
+    fn drop(&mut self) {
+        // Explicitly release before closing so a sibling thread mid-`fork()`
+        // cannot momentarily keep the OFD lock held via an inherited CLOEXEC fd.
+        #[cfg(target_os = "linux")]
+        {
+            let _ = fcntl_ofd_type(&self.file, F_OFD_SETLK, libc::F_UNLCK as _, self.offset);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.file.unlock();
+        }
+    }
 }
 
 /// Hash an arbitrary domain + key into a non-negative 63-bit byte offset.
@@ -52,8 +69,18 @@ fn open_pool_file(cache_dir: &Path, pool: &str) -> Result<File> {
 
 #[cfg(target_os = "linux")]
 fn fcntl_ofd(file: &File, cmd: libc::c_int, offset: i64) -> io::Result<()> {
+    fcntl_ofd_type(file, cmd, libc::F_WRLCK as _, offset)
+}
+
+#[cfg(target_os = "linux")]
+fn fcntl_ofd_type(
+    file: &File,
+    cmd: libc::c_int,
+    l_type: libc::c_short,
+    offset: i64,
+) -> io::Result<()> {
     let fl = libc::flock {
-        l_type: libc::F_WRLCK as _,
+        l_type,
         l_whence: libc::SEEK_SET as _,
         l_start: offset as libc::off_t,
         l_len: 1,
@@ -80,7 +107,7 @@ impl OfdLock {
         #[cfg(target_os = "linux")]
         {
             match fcntl_ofd(&file, F_OFD_SETLK, offset) {
-                Ok(()) => Ok(Some(Self { _file: file })),
+                Ok(()) => Ok(Some(Self { file, offset })),
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => Ok(None),
                 Err(e) => Err(e).with_context(|| format!("try_lock {pool}:{offset}")),
             }
@@ -89,7 +116,7 @@ impl OfdLock {
         {
             let _ = offset;
             match file.try_lock() {
-                Ok(()) => Ok(Some(Self { _file: file })),
+                Ok(()) => Ok(Some(Self { file })),
                 Err(fs::TryLockError::WouldBlock) => Ok(None),
                 Err(e) => Err(e).with_context(|| format!("try_lock {pool}")),
             }
@@ -104,13 +131,13 @@ impl OfdLock {
         {
             fcntl_ofd(&file, F_OFD_SETLKW, offset)
                 .with_context(|| format!("locking {pool}:{offset}"))?;
-            Ok(Self { _file: file })
+            Ok(Self { file, offset })
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = offset;
             file.lock().with_context(|| format!("locking {pool}"))?;
-            Ok(Self { _file: file })
+            Ok(Self { file })
         }
     }
 
@@ -129,12 +156,12 @@ impl OfdLock {
         #[cfg(target_os = "linux")]
         {
             match fcntl_ofd(&file, F_OFD_SETLK, offset) {
-                Ok(()) => Ok((Self { _file: file }, false)),
+                Ok(()) => Ok((Self { file, offset }, false)),
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => {
                     on_wait();
                     fcntl_ofd(&file, F_OFD_SETLKW, offset)
                         .with_context(|| format!("locking {pool}:{offset}"))?;
-                    Ok((Self { _file: file }, true))
+                    Ok((Self { file, offset }, true))
                 }
                 Err(e) => Err(e).with_context(|| format!("locking {pool}:{offset}")),
             }
@@ -143,11 +170,11 @@ impl OfdLock {
         {
             let _ = offset;
             match file.try_lock() {
-                Ok(()) => Ok((Self { _file: file }, false)),
+                Ok(()) => Ok((Self { file }, false)),
                 Err(fs::TryLockError::WouldBlock) => {
                     on_wait();
                     file.lock().with_context(|| format!("locking {pool}"))?;
-                    Ok((Self { _file: file }, true))
+                    Ok((Self { file }, true))
                 }
                 Err(e) => Err(e).with_context(|| format!("locking {pool}")),
             }

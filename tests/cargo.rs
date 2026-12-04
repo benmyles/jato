@@ -15598,3 +15598,169 @@ fn build_left_to_cargo_records_exact_reasons_in_stats() {
         "expected left_to_cargo reason breakdown in `jato stats`:\n{human}"
     );
 }
+
+#[test]
+fn populated_target_rests_on_other_recorded_command_instead_of_no_prior() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    // 1. Seed the cache with `check` from a separate clean checkout so
+    //    `mostly_built_cached` knows `check`'s outputs.
+    let other = p.temp.path().join("other");
+    populate(&other);
+    success(p.command_in(&other).args(["check"]));
+
+    // 2. Populate `p`'s target with `build` (recorded in `.jato-builds-v16`),
+    //    then run `check` in that same populated target. Even though `check`
+    //    has never been recorded in `p`'s `.jato-builds-v16` and `mostly_built_cached`
+    //    matches existing target artifacts, Jato must rest on `build` and record
+    //    `check` instead of falling back to `left_to_cargo_no_prior`.
+    p.run(&["build"]);
+    let stored_before = p.count("build_stored");
+    let no_prior_before = p.count("left_to_cargo_no_prior");
+    p.run(&["check"]);
+    assert_eq!(
+        p.count("left_to_cargo_no_prior"),
+        no_prior_before,
+        "check in a target holding a recorded build must rest on it rather than hit no_prior: {}",
+        p.stats()
+    );
+    assert!(
+        p.count("build_stored") > stored_before || p.count("build_hit") > 0,
+        "expected check to be recorded or hit cleanly: {}",
+        p.stats()
+    );
+}
+
+#[test]
+fn direct_test_records_binding_from_test_runner_with_cargo_config_env() {
+    if !observes() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git_ok = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&repo, &["init", "-b", "main"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+
+    write(
+        repo.join(".cargo/config.toml"),
+        "[env]\nAPP_CFG_ENV_TEST = { value = \"from-config\", force = false }\n",
+    );
+    write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"envpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        repo.join("src/lib.rs"),
+        "pub fn label() -> &'static str { \"v1\" }\n",
+    );
+    write(
+        repo.join("tests/check_env.rs"),
+        r#"#[test]
+fn sees_config_env() {
+    assert_eq!(std::env::var("APP_CFG_ENV_TEST").as_deref(), Ok("from-config"));
+    assert_eq!(envpkg::label(), "v1");
+}
+"#,
+    );
+    assert!(
+        Command::new("cargo")
+            .current_dir(&repo)
+            .env_remove("CARGO_TARGET_DIR")
+            .args(["generate-lockfile", "--quiet"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-m", "init"]);
+
+    let wt2 = tmp.path().join("wt2");
+    git_ok(&repo, &["worktree", "add", wt2.to_str().unwrap(), "HEAD"]);
+
+    let jato_exe = env!("CARGO_BIN_EXE_jato");
+    let run_test = |dir: &Path, whole_builds: &str| {
+        let mut c = Command::new(jato_exe);
+        c.current_dir(dir)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_WHOLE_BUILDS", whole_builds)
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_DIRECT_EXEC", "1")
+            .args(["test", "-p", "envpkg", "--test", "check_env"]);
+        success(&mut c)
+    };
+    let count = |name: &str| -> u64 {
+        let out = Command::new(jato_exe)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("JATO_CACHE_DIR", &cache)
+            .args(["stats", "--json"])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["counters"][name].as_u64().unwrap_or(0)
+    };
+
+    // 1. Run with `JATO_WHOLE_BUILDS=0` so `session::ready()` NEVER produces a
+    //    `ReadyExec` (simulating a populated target taking the `Ready(None)`
+    //    fallback). `tests_cache::run` executes the binary via `jato __test`
+    //    and must record the repo-wide `DirectTestBinding` including `[env]`.
+    run_test(&repo, "0");
+
+    // 2. Immediate repeat in `repo` must take the direct Cargo-free path with
+    //    0 `dt_fb_no_binding` fallbacks and reproduce `JATO_CFG_ENV_TEST`.
+    let dt0 = count("direct_test_direct");
+    let nb0 = count("dt_fb_no_binding");
+    run_test(&repo, "0");
+    assert_eq!(count("direct_test_direct"), dt0 + 1);
+    assert_eq!(count("dt_fb_no_binding"), nb0);
+
+    // 3. Cold sibling worktree `wt2` with an edit must ALSO pick up the
+    //    repo-wide binding directly with 0 `dt_fb_no_binding` fallbacks!
+    write(
+        wt2.join("src/lib.rs"),
+        "pub fn label() -> &'static str { \"v2\" }\n",
+    );
+    let mut c2 = Command::new(jato_exe);
+    let wt2_out = c2
+        .current_dir(&wt2)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("JATO_CACHE_DIR", &cache)
+        .env("JATO_WHOLE_BUILDS", "0")
+        .env("JATO_EDIT_WINDOW", "0")
+        .env("JATO_BUSY", "0")
+        .env("JATO_DIRECT_TEST", "1")
+        .env("JATO_DIRECT_EXEC", "1")
+        .args(["test", "-p", "envpkg", "--test", "check_env"])
+        .output()
+        .unwrap();
+    assert!(
+        !wt2_out.status.success(),
+        "edited label v2 must fail assert"
+    );
+    assert!(
+        String::from_utf8_lossy(&wt2_out.stdout).contains("\"v2\""),
+        "expected v2 assertion failure (meaning JATO_CFG_ENV_TEST passed!): {}",
+        String::from_utf8_lossy(&wt2_out.stdout)
+    );
+    assert_eq!(count("direct_test_direct"), dt0 + 2);
+    assert_eq!(count("dt_fb_no_binding"), nb0);
+}

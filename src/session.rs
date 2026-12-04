@@ -1553,7 +1553,15 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     // cache with per-inode singleflight deduplication, and bounded background
     // recording.
     if !job.test_build() && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
-        match command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)) {
+        let continued =
+            match command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)) {
+                Ok(start) => Ok(start),
+                Err(reason @ ("left_to_cargo_no_prior" | "left_to_cargo_evicted")) => {
+                    command::rest_on(&job, &mut store, &recipe).ok_or(reason)
+                }
+                Err(reason) => Err(reason),
+            };
+        match continued {
             Ok(start) => {
                 let again = copy_of(&cmd);
                 let prepared = Prepared { job, store, recipe };
@@ -1871,9 +1879,15 @@ pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
     }
     if !job.test_build() && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
-        if let Ok(start) =
-            command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache))
-        {
+        let continued =
+            match command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)) {
+                Ok(start) => Ok(start),
+                Err(reason @ ("left_to_cargo_no_prior" | "left_to_cargo_evicted")) => {
+                    command::rest_on(&job, &mut store, &recipe).ok_or(reason)
+                }
+                Err(reason) => Err(reason),
+            };
+        if let Ok(start) = continued {
             let again = copy_of(&cmd);
             let prepared = Prepared { job, store, recipe };
             let res = match supervise(

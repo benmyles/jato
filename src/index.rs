@@ -852,13 +852,22 @@ pub fn evict_entries(
     }
     let before = used;
     let mut evicted = 0u64;
+    const EVICT_WINDOW: usize = 2048;
+    const EVICT_BATCH: usize = 64;
+    // Maximum cost-density protection bonus (+24 hours) for compact, high-value
+    // shared crates, tiny C/asm tool objects, and whole-build manifests.
+    const MAX_DENSITY_BONUS_US: i64 = 86_400_000_000;
+    // Entries touched within the last 60 s are strictly protected ahead of any
+    // bonused older entry so brand-new results are never evicted prematurely.
+    const FRESH_FLOOR_US: i64 = MAX_DENSITY_BONUS_US + 60_000_000;
     let cutoff = now_us - 60_000_000;
     while used > effective_target {
-        // Sample the oldest 256 entries by `used` timestamp and rank them by
-        // cost-density (`cost_ms / MiB`, capped at +60 min) so compact shared
-        // dependencies outrank multi-hundred-MiB one-off linked binaries.
+        // Sample up to 2,048 oldest entries by `used` timestamp and rank them by
+        // KiB-accurate cost-density (`cost_ms / MiB`, up to +24 h) so compact
+        // shared dependencies, tiny C `.o` files, and whole-build manifests
+        // outrank multi-hundred-MiB one-off linked binaries and stale saved state.
         let mut raw_window: Vec<(i64, u64, Digest, Digest, i64, Option<u64>)> =
-            Vec::with_capacity(256);
+            Vec::with_capacity(EVICT_WINDOW);
         {
             let mut cur = rw.cursor(tables.entries_by_lru)?;
             let mut item = cur.first()?;
@@ -872,7 +881,7 @@ pub fn evict_entries(
                     let stored_bytes =
                         (v.len() == 80).then(|| u64::from_le_bytes(v[72..80].try_into().unwrap()));
                     raw_window.push((entry_used, id, key, recipe, cost_ms, stored_bytes));
-                    if raw_window.len() >= 256 {
+                    if raw_window.len() >= EVICT_WINDOW {
                         break;
                     }
                 }
@@ -888,22 +897,38 @@ pub fn evict_entries(
                 Some(b) => b,
                 None => entry_stored_bytes(rw, tables, id)?,
             };
-            let score = if entry_used >= cutoff {
-                entry_used
+            // Legacy whole-build manifests stored the sum of all shared
+            // refcounted outputs (>= 64 outputs, often multi-GiB) in
+            // `entries_by_lru`. Removing a whole-build manifest frees only its
+            // small metadata while destroying whole-build hits, so score it by
+            // its metadata footprint instead of its shared output sum.
+            let effective_bytes = if stored_bytes >= (64 << 20)
+                && rw
+                    .get(tables.entry_outputs, &id.to_be_bytes())?
+                    .is_some_and(|blob| blob.len() >= 64 * 32)
+            {
+                rw.get(tables.entries, &key)?
+                    .and_then(EntryRow::decode)
+                    .map_or(256 << 10, |row| row.meta_len.max(4096))
             } else {
-                let mib = (stored_bytes.max(1 << 20) as u128) >> 20;
-                let density_ms_per_mib = (cost_ms.max(0) as u128) / mib;
-                // 1000 ms/MiB => +1000s (~16.7 min), capped at +3600s (1 hour).
+                stored_bytes
+            };
+            let score = if entry_used >= cutoff {
+                entry_used.saturating_add(FRESH_FLOOR_US)
+            } else {
+                let denom = effective_bytes.max(4096) as u128;
+                let density_ms_per_mib = (cost_ms.max(1) as u128).saturating_mul(1 << 20) / denom;
+                // 1,000 ms/MiB => +1,000 s (~16.7 min), capped at +24 hours.
                 let bonus = density_ms_per_mib
                     .saturating_mul(1_000_000)
-                    .min(3_600_000_000) as i64;
+                    .min(MAX_DENSITY_BONUS_US as u128) as i64;
                 entry_used.saturating_add(bonus)
             };
             window.push((score, id, key, recipe));
         }
         window.sort_unstable_by_key(|&(score, id, _, _)| (score, id));
         let mut removed_any = false;
-        for (_, _, key, recipe) in window.into_iter().take(32) {
+        for (_, _, key, recipe) in window.into_iter().take(EVICT_BATCH) {
             put_reason(
                 rw,
                 tables,

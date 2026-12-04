@@ -1,5 +1,11 @@
 # Jato checklist
 
+## 0.22.20
+
+- [x] Close `left_to_cargo_no_prior` / `left_to_cargo_evicted` when a populated target holds another verified recorded build in `.jato-builds-v16` by falling back to `command::rest_on()` inside `session::build()` and `session::ready()` (`src/session.rs`, `tests/cargo.rs`).
+- [x] Close `dt_fb_no_binding` by recording relocated workspace + repo-wide `DirectTestBinding`s directly from Cargo's live runtime invocation inside `tests_cache::run()` (`direct_test::record_binding_from_observed` in `src/direct_test.rs`, `src/tests_cache.rs`, `src/direct_exec.rs`, `src/main.rs`, `tests/cargo.rs`).
+- [x] Upgrade `index::evict_entries()` (`src/index.rs`, `src/cas.rs`) to sample 2,048 oldest LRU entries (batch 64), compute KiB-accurate cost-density (`4 KiB` floor, up to `+24 h` protection, strict `< 60 s` fresh floor), and score whole-build manifests by metadata size instead of their shared refcounted output sum so giant one-off binaries/saved-state blobs evict ahead of tiny C `.o` tool objects, compact shared crates, and whole-build records.
+
 ## 0.22.19
 
 - [x] Add exact per-reason counters for `build_left_to_cargo` (`left_to_cargo_{edit_window,busy,no_prior,diverged,non_compiler,evicted,pinned,locked,disabled,other}` in `src/command.rs`, `src/session.rs`, `src/main.rs`) and `direct_test_cargo` (`dt_fb_{no_binding,no_plan,upstream_plan,guard,build_script,proc_macro,missing_cas,rustc_extern,rustc_inc,rustc_failed,other}` in `src/direct_test.rs`, `src/main.rs`), surfaced as sorted breakdown lines in `jato stats` and as fields in `jato stats --json`, with regression tests in `tests/cargo.rs`.

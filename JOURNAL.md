@@ -1,5 +1,16 @@
 # Work journal
 
+## 2026-12-04 — 0.22.20 close `left_to_cargo_no_prior`, `dt_fb_no_binding`, and small-tool/whole-build eviction churn
+
+- **Closed `left_to_cargo_no_prior` for multi-command populated targets (`src/session.rs`, `tests/cargo.rs`):**
+  - Previously, when a target held another recorded command's build in `.jato-builds-v16` (e.g. `jato build` or `jato test`) and the user ran a different command (e.g. `jato clippy` or `jato check`) that was already cached elsewhere, `mostly_built_cached()` intercepted the build before `make()`, `continue_from_cached()` searched `.jato-builds-v16` only for the exact same recipe, returned `left_to_cargo_no_prior`, and ran Cargo unwatched so `.jato-builds-v16` never learned the new command.
+  - Both `session::build()` and `session::ready()` now try `command::rest_on(&job, &mut store, &recipe)` when `continue_from_cached()` returns `left_to_cargo_no_prior` or `left_to_cargo_evicted`, resting on the target's verified recorded build once and recording the new command into both the cache and `.jato-builds-v16`. Verified in `populated_target_rests_on_other_recorded_command_instead_of_no_prior`.
+- **Closed `dt_fb_no_binding` across Cargo fallbacks and `Cargo.lock` updates (`src/direct_test.rs`, `src/tests_cache.rs`, `src/direct_exec.rs`, `src/main.rs`, `tests/cargo.rs`):**
+  - Previously, `DirectTestBinding` was only recorded when `session::ready()` returned `Ready(Some(exec))`; any single-target test in a `.cargo/config.toml` `[env]` workspace taking the `Ready(None)` fallback (e.g. populated targets or right after `Cargo.lock` changed) ran through `tests_cache::run()` without recording a binding, causing repeated `dt_fb_no_binding` fallbacks.
+  - Added `direct_test::record_binding_from_observed()` invoked from both sync and parallel supervisor loops in `tests_cache::run()` whenever exactly one test binary runs, capturing Cargo's live runtime env (`[env]`, `CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*`, `CARGO_TARGET_TMPDIR`, `LD_LIBRARY_PATH`) relocated via `Roots` into both workspace and repo-wide keys so a single Cargo fallback populates bindings for all sibling worktrees immediately. Verified in `direct_test_records_binding_from_test_runner_with_cargo_config_env`.
+- **Fixed cost-density eviction ordering for tiny C/asm tool objects and whole-build manifests (`src/index.rs`, `src/cas.rs`):**
+  - Widened `index::evict_entries()`'s LRU sample window from `256` to `2,048` entries (batch `64`), replaced the `1 MiB` byte floor (which had inflated 20 KiB C `.o` files by 50x) with a true `4 KiB` KiB-accurate cost-density formula capped at `+24 hours`, protected `< 60 s` fresh entries strictly above bonused older entries (`FRESH_FLOOR_US`), and scored whole-build manifests by their compact metadata size instead of the multi-GiB sum of their shared refcounted outputs (both on commit/adoption in `src/cas.rs` and for legacy `>= 64`-output manifests in `evict_entries()`). Extended `cost_density_eviction_variants_and_concurrent_eviction_not_damaged` to verify tiny tool objects and whole-build manifests survive eviction ahead of large one-off blobs.
+
 ## 2026-12-04 — 0.22.19 per-reason telemetry for `build_left_to_cargo` and `direct_test_cargo`
 
 - **Added per-reason counters for `build_left_to_cargo` (`src/command.rs`, `src/session.rs`, `src/main.rs`, `tests/cargo.rs`):**

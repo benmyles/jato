@@ -3439,7 +3439,16 @@ os.rmdir(sess)
             let listener = UnixListener::bind_addr(&addr).unwrap();
             assert!(abstract_socket_bound(&sock_path));
             drop(listener);
-            assert!(!abstract_socket_bound(&sock_path));
+            // A sibling test thread mid-fork() can hold the CLOEXEC fd briefly until exec.
+            let mut unbound = !abstract_socket_bound(&sock_path);
+            for _ in 0..50 {
+                if unbound {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                unbound = !abstract_socket_bound(&sock_path);
+            }
+            assert!(unbound);
         }
     }
 }

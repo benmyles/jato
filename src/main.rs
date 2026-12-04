@@ -16,6 +16,18 @@ mod direct_test {
         Ok(None)
     }
     pub fn record_binding_from_ready(_: &[OsString], _: usize, _: bool, _: &ReadyExec) {}
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_binding_from_observed(
+        _: &[OsString],
+        _: usize,
+        _: bool,
+        _: &Path,
+        _: &Path,
+        _: &crate::manifest::Env,
+        _: &crate::manifest::Env,
+        _: bool,
+    ) {
+    }
     pub fn prune_direct_test_overlays(_: &Path, _: &Path, _: Option<&str>) {}
 }
 #[cfg(not(target_os = "linux"))]
@@ -933,7 +945,7 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
                     return Ok(code);
                 }
             }
-            tests_cache::run(cmd, args)
+            tests_cache::run(cmd, args, at, options.dev)
         }
         Some((at, "run" | "r")) => {
             let variants = build_only_run_variants(args, at);

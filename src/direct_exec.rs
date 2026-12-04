@@ -161,7 +161,7 @@ fn has_crate_type_bin(args: &[OsString]) -> bool {
 
 /// Return true for env vars that Cargo passes to `rustc` during compilation
 /// but does NOT forward to `cargo run` / `cargo test` at runtime.
-fn rustc_only_env(name: &[u8]) -> bool {
+pub(crate) fn rustc_only_env(name: &[u8]) -> bool {
     name.starts_with(b"JATO_")
         || name.starts_with(b"RUSTC")
         || name.starts_with(b"CARGO_CFG_")
@@ -195,7 +195,7 @@ fn rustc_only_env(name: &[u8]) -> bool {
 }
 
 /// Return true for Cargo runtime metadata env vars always passed to binaries/tests.
-fn cargo_runtime_env(name: &[u8]) -> bool {
+pub(crate) fn cargo_runtime_env(name: &[u8]) -> bool {
     name == b"CARGO_MANIFEST_DIR"
         || name == b"CARGO_MANIFEST_PATH"
         || name.starts_with(b"CARGO_PKG_")

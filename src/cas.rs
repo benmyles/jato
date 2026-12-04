@@ -1853,6 +1853,11 @@ impl Store {
         else {
             anyhow::bail!("an output was evicted while adopting a remote entry");
         };
+        let lru_bytes = if record.is_build_manifest() {
+            metadata
+        } else {
+            entry_stored_bytes
+        };
         index::set_entry_lru_bytes(
             &mut wg.tx,
             &self.tables,
@@ -1861,7 +1866,7 @@ impl Store {
             recipe,
             time,
             cost_ms,
-            entry_stored_bytes,
+            lru_bytes,
         )?;
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
         storage::note(
@@ -3948,6 +3953,11 @@ impl Store {
         else {
             anyhow::bail!("an output was evicted while it was being recorded");
         };
+        let lru_bytes = if record.is_build_manifest() {
+            metadata
+        } else {
+            entry_stored_bytes
+        };
         index::set_entry_lru_bytes(
             &mut wg.tx,
             &self.tables,
@@ -3956,7 +3966,7 @@ impl Store {
             recipe,
             time,
             cost_ms,
-            entry_stored_bytes,
+            lru_bytes,
         )?;
         index::add_counter(&mut wg.tx, &self.tables, b"bytes", charge as i64)?;
         storage::note(
@@ -5551,6 +5561,98 @@ mod tests {
                 .get("build_evicted_reasked_1h")
                 .copied(),
             Some(1)
+        );
+
+        // Tiny tool object (20 KiB, 100 ms => ~5,120 ms/MiB) and a whole-build
+        // manifest referencing a large shared blob must BOTH survive capacity
+        // eviction ahead of a 4 MiB low-density one-off blob.
+        let tiny_path = target.join("tiny.o");
+        let mut tiny_data = vec![0u8; 20 << 10];
+        blake3::Hasher::new()
+            .update(b"jato-tiny-tool-obj")
+            .finalize_xof()
+            .fill(&mut tiny_data);
+        fs::write(&tiny_path, &tiny_data).unwrap();
+        let mut tiny_staged = vec![store.stage(&tiny_path, &roots).unwrap()];
+        let tiny_manifest = make_manifest("tiny.o", &tiny_staged[0]);
+        let tiny_recipe = *blake3::hash(b"tiny-tool-recipe").as_bytes();
+        let tiny_key = store
+            .commit(
+                "cc",
+                &tiny_recipe,
+                &tiny_manifest,
+                b"ok",
+                100,
+                &mut tiny_staged,
+            )
+            .unwrap()
+            .unwrap();
+
+        let shared_blob_path = target.join("shared.rlib");
+        let mut shared_data = vec![0u8; 2 << 20];
+        blake3::Hasher::new()
+            .update(b"jato-shared-rlib-blob")
+            .finalize_xof()
+            .fill(&mut shared_data);
+        fs::write(&shared_blob_path, &shared_data).unwrap();
+        let mut shared_staged = vec![store.stage(&shared_blob_path, &roots).unwrap()];
+        let mut wb_manifest = make_manifest("shared.rlib", &shared_staged[0]);
+        wb_manifest.own.push(0);
+        let wb_recipe = *blake3::hash(b"wb-protect-recipe").as_bytes();
+        let wb_key = store
+            .commit(
+                "cargo",
+                &wb_recipe,
+                &wb_manifest,
+                b"ok",
+                500,
+                &mut shared_staged,
+            )
+            .unwrap()
+            .unwrap();
+
+        let mut big_staged_again = vec![store.stage(&big_path, &roots).unwrap()];
+        let big_key_again = store
+            .commit(
+                "rustc",
+                &big_recipe,
+                &big_manifest,
+                b"ok",
+                1000,
+                &mut big_staged_again,
+            )
+            .unwrap()
+            .unwrap();
+
+        let old2 = now() - 1_800_000_000;
+        {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir).unwrap();
+            index::touch_entry(&mut wg.tx, &store.tables, &tiny_key, old2).unwrap();
+            index::touch_entry(&mut wg.tx, &store.tables, &wb_key, old2 + 1).unwrap();
+            index::touch_entry(&mut wg.tx, &store.tables, &big_key_again, old2 + 2).unwrap();
+            let ev = index::evict_entries(
+                &mut wg.tx,
+                &store.tables,
+                &store.dir,
+                4 << 20,
+                4 << 20,
+                now(),
+            )
+            .unwrap();
+            assert!(ev >= 1);
+            wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
+        }
+        assert!(
+            store.entry_still_present(&tiny_key),
+            "tiny 20 KiB C tool object must survive ahead of 4 MiB one-off blob"
+        );
+        assert!(
+            store.entry_still_present(&wb_key),
+            "whole-build manifest must survive ahead of 4 MiB one-off blob"
+        );
+        assert!(
+            !store.entry_still_present(&big_key_again),
+            "4 MiB one-off blob must be evicted first"
         );
     }
 
