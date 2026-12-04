@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.26
+
+- [x] Reclaim interrupted snapshot staging on retry and during maintenance while protecting active publishers. Bound speculative source reads on the open descriptor and use existing digests for target artifacts.
+
 ## 0.22.25
 
 - [x] Select intact rustc sessions by observed source and upstream artifact digests, with bounded probes, writers and storage. Publish complete sessions atomically and verify borrowed table bytes.

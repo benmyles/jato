@@ -366,6 +366,91 @@ fn incremental_dirs(target: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Reclaim only work directories from a dead publisher. The directory lock
+/// also protects live producers on hosts or PID namespaces with different PID
+/// tables. The ordinary compiler's finished sessions are outside this tree.
+pub(crate) fn reap_saved_stages(parent: &Path, now: SystemTime, limit: u64) -> SweepSummary {
+    let mut summary = SweepSummary::default();
+    let Ok(parent) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+    else {
+        return summary;
+    };
+    // Keep all removals anchored in this directory if Cargo moves or cleans
+    // the target while we sweep it.
+    let fd_root = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let Ok(entries) = fs::read_dir(Path::new(fd_root).join(parent.as_raw_fd().to_string())) else {
+        return summary;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, suffix)) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix('p'))
+            .and_then(|s| s.split_once('-'))
+        else {
+            continue;
+        };
+        if pid.is_empty()
+            || !pid.bytes().all(|c| c.is_ascii_digit())
+            || suffix.len() != 12
+            || !suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let Ok(pid) = pid.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        let path = entry.path();
+        // A recent live PID may still be claiming the directory. An old,
+        // unlocked directory can belong to a recycled PID or a different PID
+        // namespace. Its kernel lock is authoritative in either case.
+        if pid_alive(pid as u32)
+            && !fs::symlink_metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age >= Duration::from_secs(3600))
+        {
+            continue;
+        }
+        let Ok(owner) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)
+        else {
+            continue;
+        };
+        if owner.try_lock().is_err() {
+            continue;
+        }
+        let Ok(held) = owner.metadata() else { continue };
+        if !fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.dev() == held.dev() && m.ino() == held.ino())
+        {
+            continue;
+        }
+        let bytes = disk_bytes(&path);
+        if fs::remove_dir_all(&path).is_ok() {
+            summary.removed_dirs += 1;
+            summary.reclaimed_bytes += bytes;
+            if summary.removed_dirs >= limit {
+                break;
+            }
+        }
+    }
+    summary
+}
+
 /// Remove leaked `.jato-time-<pid>-<serial>` probes left by killed builds.
 fn sweep_leaked_time_probes(target: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(target) else {
@@ -490,6 +575,11 @@ pub(crate) fn sweep_target_incremental_bounded_at(
             let Some(name_str) = name.to_str() else {
                 continue;
             };
+            if name_str == crate::incremental::STAGING {
+                summary.merge(reap_saved_stages(&path, now, 8));
+                let _ = fs::remove_dir(&path);
+                continue;
+            }
             let Some(crate_name) = split_crate_hash(name_str) else {
                 continue;
             };

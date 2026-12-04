@@ -17,6 +17,8 @@ On the last two steps, median user plus system CPU time fell from 3.56 to 2.10 s
 
 A second three-repetition run used the normal whole-build and state retention policies. Host load ranged from 153 to 244. On return to the earlier tables the medians were 6.41 s for Cargo, 1.86 s for 0.22.24 and 1.81 s with the opt-in. On return to the updated tables they were 4.91 s, 2.40 s and 1.78 s. The opt-in cold medians were 10.49 s against 10.36 s for 0.22.24 and 8.06 s for Cargo.
 
+The 0.22.26 cancellation fix was also compared with opt-in 0.22.25 under the normal policies, with three repetitions at load 88–104. Returning to the earlier revision took 4.20 s versus 3.05 s, with 2.33 CPU seconds in both. Returning to the later revision took 3.99 s versus 4.21 s, with 2.27 versus 2.30 CPU seconds. A separate cancellation test verified complete reclamation on retry with both tree and packed storage.
+
 Run `python3 bench/regex-branches.py --regex /path/to/regex --baseline /path/to/old/jato --candidate /path/to/new/jato`. The clone must contain both revisions and Cargo must have cached their registry resolution for offline use. Add `--defaults` to include whole-build reuse and the normal recording policy. [Benchmark source](regex-branches.py)
 
 ### Build-script descriptor sets

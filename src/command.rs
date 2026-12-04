@@ -7341,10 +7341,7 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
         if fs::create_dir_all(parent).is_err() {
             continue;
         }
-        let Ok(staging) = tempfile::Builder::new()
-            .prefix(".jato-state-")
-            .tempdir_in(parent)
-        else {
+        let Some(staging) = crate::incremental::staging_directory(directory) else {
             continue;
         };
         let origin = if !manifest.inputs.is_empty() && store.supports_clones() {

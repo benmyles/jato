@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-04 · 0.22.26 interrupted snapshot restores
+
+- Killing 0.22.25 during a private regex-syntax build left 14,578,246 unpublished bytes after an otherwise correct retry. Unpublished sessions now share a staging directory per incremental root. A kernel directory lock protects each live publisher. Each retry reclaims at most one abandoned session and a maintenance pass reclaims up to eight per incremental root. With the fix, killing the same real build at 14,578,246 bytes and retrying reduced the abandoned directory to zero bytes and returned the expected executable output.
+- Snapshot ranking reads a bounded number of bytes from an already-open regular file, verifies its identity across the read, and uses available digests for target artifacts.
+
 ## 2026-12-04 · 0.22.25 opt-in worktree acceleration
 
 - Added bounded incremental snapshot selection using observed file digests for normal Cargo compilations and eligible direct diagnostic and test plans. Each complete session is staged privately. Large tables can use a verified reflink from a live checkout. Legacy snapshots and their keys remain readable.

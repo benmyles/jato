@@ -563,6 +563,7 @@ fn verified_table_clone(source: &Path, dest: &Path, output: &crate::manifest::Ou
         return false;
     };
     if clone_file(&source, &copy).is_ok()
+        && copy.metadata().is_ok_and(|m| m.len() == output.size)
         && crate::scan::digest_open(&mut copy, &[])
             .is_ok_and(|(digest, n, _)| n == output.size && digest == output.digest)
     {
