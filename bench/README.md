@@ -13,7 +13,7 @@ Median wall-clock seconds over three repetitions on December 4, 2026. The host r
 | Return to the earlier tables with an edit | 4.76 | 2.28 | 1.69 |
 | Return to the updated tables with an edit | 6.24 | 4.07 | 2.48 |
 
-On the last two steps, median user plus system CPU time fell from 3.56 to 2.10 seconds and from 3.71 to 2.25 seconds against 0.22.24. On the cold build the candidate took 0.33 seconds longer. These timings describe this workload.
+On the last two steps, median user plus system CPU time fell from 3.56 to 2.10 seconds and from 3.71 to 2.25 seconds against 0.22.24. On the cold build the candidate took 0.33 seconds longer. After all four steps, median reported cache storage was 185.9 MiB for the candidate and 155.6 MiB for 0.22.24.
 
 A second three-repetition run used the normal whole-build and state retention policies. Host load ranged from 153 to 244. On return to the earlier tables the medians were 6.41 s for Cargo, 1.86 s for 0.22.24 and 1.81 s with the opt-in. On return to the updated tables they were 4.91 s, 2.40 s and 1.78 s. The opt-in cold medians were 10.49 s against 10.36 s for 0.22.24 and 8.06 s for Cargo.
 

@@ -323,7 +323,8 @@ def measure(options, rendezvous=None):
                             raise ValueError("--edit-output must occur once in the source file")
                         path.write_bytes(original.replace(token, token + label.encode()))
                     else:
-                        path.write_bytes(original + f"\npub fn {label}() -> u64 {{ {trial} }}\n".encode())
+                        addition = f"\n/// Benchmark edit for this build.\npub fn {label}() -> u64 {{ {trial} }}\n"
+                        path.write_bytes(original + addition.encode())
 
                 if server:
                     subprocess.run([exe, *server[0]], env=env, cwd=project, check=True, capture_output=True)
