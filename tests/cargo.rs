@@ -126,6 +126,7 @@ impl Project {
             .env_remove("JATO_PARALLEL_TESTS")
             .env_remove("JATO_TEST_THREADS")
             .env_remove("RUST_TEST_THREADS")
+            .env_remove("JATO_ACCELERATE")
             .env_remove("JATO_SEED")
             .env_remove("JATO_NEAR")
             .env_remove("JATO_ASYNC_RECORD")
@@ -16975,42 +16976,52 @@ fn concurrent_worktrees_retain_proc_macro_directory_listings_across_builds() {
     if !observes() || !has_git() {
         return;
     }
-    let p = migration_project();
-    let test = ["test", "-p", "app", "--test", "migrations"];
-    assert_eq!(p.run(&["run", "-q"]).stdout, b"base:first:base\n");
-    p.run(&test);
-    let worktrees = ["one", "two"].map(|name| {
-        let path = p.temp.path().join(name);
-        git(
-            &p.root,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                path.to_str().unwrap(),
-                "HEAD",
-            ],
+    for mode in ["0", "1"] {
+        let p = migration_project();
+        let test = ["test", "-p", "app", "--test", "migrations"];
+        assert_eq!(
+            success(p.command().env("JATO_ACCELERATE", mode).args(["run", "-q"])).stdout,
+            b"base:first:base\n"
         );
-        write(path.join("leaf/assets").join(name), "");
-        path
-    });
-    std::thread::scope(|scope| {
-        for path in &worktrees {
-            let p = &p;
-            scope.spawn(move || {
-                success(p.command_in(path).args(test));
-                let expected = format!(
-                    "base,{}:first:base\n",
-                    path.file_name().unwrap().to_str().unwrap()
-                );
-                assert_eq!(
-                    success(p.command_in(path).args(["run", "-q"])).stdout,
-                    expected.as_bytes()
-                );
-            });
-        }
-    });
+        success(p.command().env("JATO_ACCELERATE", mode).args(test));
+        let worktrees = ["one", "two"].map(|name| {
+            let path = p.temp.path().join(name);
+            git(
+                &p.root,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    path.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+            write(path.join("leaf/assets").join(name), "");
+            path
+        });
+        std::thread::scope(|scope| {
+            for path in &worktrees {
+                let p = &p;
+                scope.spawn(move || {
+                    success(p.command_in(path).env("JATO_ACCELERATE", mode).args(test));
+                    let expected = format!(
+                        "base,{}:first:base\n",
+                        path.file_name().unwrap().to_str().unwrap()
+                    );
+                    assert_eq!(
+                        success(
+                            p.command_in(path)
+                                .env("JATO_ACCELERATE", mode)
+                                .args(["run", "-q"])
+                        )
+                        .stdout,
+                        expected.as_bytes()
+                    );
+                });
+            }
+        });
+    }
 }
 
 #[test]
@@ -17038,4 +17049,278 @@ fn direct_plans_check_script_env_inputs_and_files_read_by_macros() {
     let result = p.run(&["diag", "src/main.rs", "--json"]);
     let result: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(result["compiler_check"], "passed", "{result}");
+}
+
+#[test]
+fn an_older_incremental_session_matches_a_divergent_checkout() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let nightly = std::env::var_os("JATO_TEST_NIGHTLY");
+    let slow = p.temp.path().join("slow/rustc");
+    if nightly.is_some() {
+        write(
+            &slow,
+            "#!/bin/sh\nsleep 0.2\nexec \"$JATO_TEST_REAL_NIGHTLY\" \"$@\"\n",
+        );
+        fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let build = |name: &str, branch: i32, edit: i32, enabled: bool| {
+        let root = p.temp.path().join(name);
+        populate(&root);
+        write(
+            root.join("leaf/src/lib.rs"),
+            "mod a; mod b; mod c; pub fn value() -> String { format!(\"{}:{}:{}\", a::n(), b::n(), c::n()) }",
+        );
+        for (file, n) in [("a", branch), ("b", branch), ("c", edit)] {
+            write(
+                root.join(format!("leaf/src/{file}.rs")),
+                &format!("pub fn n() -> i32 {{ {n} }}"),
+            );
+        }
+        let mut cmd = p.command_in(&root);
+        cmd.env("JATO_ACCELERATE", if enabled { "1" } else { "0" })
+            .env("JATO_STATE_MIN_MS", "0")
+            .env("JATO_KEEP_FOR", "600")
+            .env("JATO_LOG", "debug");
+        if let Some(rustc) = nightly.as_deref() {
+            cmd.env("CARGO", Path::new(rustc).with_file_name("cargo"))
+                .env("RUSTC", &slow)
+                .env("JATO_TEST_REAL_NIGHTLY", rustc)
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env("RUSTFLAGS", "-Zincremental-info -Zincremental-verify-ich");
+        }
+        let out = success(cmd.arg("build"));
+        let actual = success(&mut Command::new(root.join("target/debug/app")));
+        assert_eq!(
+            String::from_utf8(actual.stdout).unwrap().trim(),
+            format!("{branch}:{branch}:{edit}")
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    build("a", 11, 1, true);
+    build("b", 22, 2, true);
+    let earlier = p.count("state_older_given");
+    let log = build("a-edited", 11, 3, true);
+    assert!(
+        p.count("state_older_given") > earlier,
+        "{}\n{log}",
+        p.stats()
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.contains("[leaf]") && line.contains("older incremental session")),
+        "{log}"
+    );
+    assert!(!log.contains("ignoring cache"), "{log}");
+    if nightly.is_some() {
+        let (kept, compiled) = object_files(
+            &p.temp.path().join("a-edited/target/debug/incremental"),
+            "leaf-",
+        );
+        assert!(
+            kept > 0 && compiled > 0,
+            "older session kept {kept} objects and compiled {compiled}"
+        );
+    }
+    // Drop a private CAS object for the preferred branch and its live origin.
+    // The next eligible intact session must be tried in a clean staging dir.
+    let inc = p.temp.path().join("b/target/debug/incremental");
+    let leaf = fs::read_dir(inc)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("leaf-"))
+        .unwrap();
+    let session = fs::read_dir(leaf.path())
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_type().unwrap().is_dir())
+        .unwrap()
+        .path();
+    let digest = blake3::hash(&fs::read(session.join("query-cache.bin")).unwrap()).to_hex();
+    let object = p
+        .temp
+        .path()
+        .join("cache/objects")
+        .join(&digest[..2])
+        .join(format!("{}.zst", &digest[2..]));
+    fs::remove_file(object).unwrap();
+    fs::remove_dir_all(session).unwrap();
+    let fallback = build("b-edited", 22, 5, true);
+    assert!(
+        fallback.lines().any(
+            |line| line.contains("[leaf]") && line.contains("given the compiler's saved state")
+        ),
+        "{fallback}"
+    );
+    let variants = p.count("state_variant_saved");
+    build("off", 11, 4, false);
+    assert_eq!(p.count("state_variant_saved"), variants);
+    assert!(p.count("state_saved") > variants);
+}
+
+#[test]
+fn cross_command_seed_covers_the_larger_requested_library() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let workspace = |dir: &str, value: u32| {
+        let root = p.temp.path().join(dir);
+        write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['big','little']\nresolver='2'\n",
+        );
+        for krate in ["big", "little"] {
+            write(
+                root.join(krate).join("Cargo.toml"),
+                &format!("[package]\nname='{krate}'\nversion='1.0.0'\nedition='2021'\n"),
+            );
+        }
+        write(
+            root.join("big/src/lib.rs"),
+            &format!("pub static TABLE: [u8; 65536] = [{value}; 65536];"),
+        );
+        write(root.join("little/src/lib.rs"), "pub const ONE: u8 = 1;");
+        root
+    };
+    let build = |root: &Path, args: &[&str]| {
+        success(p.command_in(root).env("JATO_ACCELERATE", "1").args(args))
+    };
+    let both = ["build", "-p", "big", "-p", "little"];
+    let first = workspace("before", 7);
+    build(&first, &both);
+    let big = workspace("one", 8);
+    let last = workspace("both", 8);
+    for root in [&big, &last] {
+        fs::copy(first.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
+    }
+    build(&big, &["build", "-p", "big"]);
+    let seeds = p.count("build_seeded");
+    build(&last, &both);
+    assert_eq!(p.count("build_seeded"), seeds + 1, "{}", p.stats());
+
+    write(
+        last.join("verify.rs"),
+        "fn main(){assert_eq!(big::TABLE[0]+little::ONE,9);}",
+    );
+    let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+    success(Command::new(rustc).current_dir(&last).args([
+        "verify.rs",
+        "--edition=2021",
+        "--extern",
+        "big=target/debug/libbig.rlib",
+        "--extern",
+        "little=target/debug/liblittle.rlib",
+        "-o",
+        "verify",
+    ]));
+    success(&mut Command::new(last.join("verify")));
+}
+
+#[test]
+fn protoc_descriptor_hit_observes_imports() {
+    if !observes()
+        || !Command::new("protoc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("schema/message.proto"),
+        "syntax = \"proto3\"; import \"dep.proto\"; message Module { Dep x = 1; }",
+    );
+    let dep = p.root.join("schema/dep.proto");
+    let schema = |name: &str| format!("syntax = \"proto3\"; message Dep {{ string {name} = 1; }}");
+    write(&dep, &schema("first_marker"));
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        println!("cargo:rerun-if-changed=trigger");
+        println!("cargo:rerun-if-changed=schema");
+        let file = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("model.pb");
+        let _ = std::fs::remove_file(&file);
+        let out = std::process::Command::new("protoc").args(["-I", "schema", "--include_imports",
+            "--descriptor_set_out"]).arg(file).arg("schema/message.proto").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/model.pb"));
+        println!("{}", if bytes.windows(13).any(|b| b == b"second_marker") { "second" } else { "first" });
+    }"#,
+    );
+    let build = |trigger: &str| {
+        write(p.root.join("trigger"), trigger);
+        success(
+            p.command()
+                .env("JATO_ACCELERATE", "1")
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .arg("build"),
+        );
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout
+    };
+    assert_eq!(build("1"), b"first\n");
+    let hits = p.count("tool_hit");
+    assert_eq!(build("2"), b"first\n");
+    assert_eq!(p.count("tool_hit"), hits + 1, "{}", p.stats());
+    write(&dep, &schema("second_marker"));
+    assert_eq!(build("3"), b"second\n");
+    assert_eq!(p.count("tool_hit"), hits + 1);
+}
+
+#[test]
+fn a_versioned_native_compiler_selected_by_the_build_script_is_cached() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    compile_c(&p.root);
+    let script = p.root.join("build.rs");
+    write(
+        &script,
+        &fs::read_to_string(&script).unwrap().replace(
+            "Command::new(\"cc\")",
+            "Command::new(std::env::var_os(\"CC\").unwrap())",
+        ),
+    );
+    let tools = p.temp.path().join("native-tools");
+    fs::create_dir(&tools).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let cc = std::env::split_paths(&path)
+        .map(|dir| dir.join("cc"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let name = "fixture-linux-gnu-gcc-14";
+    std::os::unix::fs::symlink(cc, tools.join(name)).unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path))).unwrap();
+    let build = |target: &str| {
+        success(
+            p.command()
+                .env("JATO_ACCELERATE", "1")
+                .env("CC", name)
+                .env("PATH", &path)
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .env("CARGO_TARGET_DIR", p.temp.path().join(target))
+                .arg("build"),
+        );
+    };
+    build("first-target");
+    let hits = p.count("tool_hit");
+    build("second-target");
+    assert!(p.count("tool_hit") > hits, "{}", p.stats());
+    assert_eq!(
+        success(&mut Command::new(
+            p.temp.path().join("second-target/debug/app")
+        ))
+        .stdout,
+        b"42\n"
+    );
 }

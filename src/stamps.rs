@@ -139,6 +139,9 @@ pub const COUNTER_NAMES: &[&str] = &[
     "evicted_reasked_1h",
     "build_evicted_reasked_1h",
     "unverified_ws_dep_fallback",
+    "state_variant_saved",
+    "state_older_given",
+    "state_clone_bytes",
 ];
 
 const MAX_COUNTERS: usize = 96;
@@ -763,6 +766,9 @@ mod tests {
         assert_eq!(counter_slot("evicted_reasked_1h"), Some(90));
         assert_eq!(counter_slot("build_evicted_reasked_1h"), Some(91));
         assert_eq!(counter_slot("unverified_ws_dep_fallback"), Some(92));
+        assert_eq!(counter_slot("state_variant_saved"), Some(93));
+        assert_eq!(counter_slot("state_older_given"), Some(94));
+        assert_eq!(counter_slot("state_clone_bytes"), Some(95));
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());
     }

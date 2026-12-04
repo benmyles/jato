@@ -37,10 +37,15 @@ jobs:
           curl -fsSL --retry 3 https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o "$archive"
           echo "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189  $archive" | sha256sum -c -
           tar -C "$RUNNER_TEMP" -xzf "$archive" mold-3.0.0-x86_64-linux/bin/mold
+          protoc="$RUNNER_TEMP/protoc.zip"
+          curl -fsSL --retry 3 https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-linux-x86_64.zip -o "$protoc"
+          echo "121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278  $protoc" | sha256sum -c -
+          unzip -q "$protoc" bin/protoc -d "$RUNNER_TEMP/protoc"
+          export PATH="$RUNNER_TEMP/protoc/bin:$PATH"
           rustup toolchain install nightly-2026-11-14 --profile minimal
           JATO_TEST_MOLD="$RUNNER_TEMP/mold-3.0.0-x86_64-linux/bin/mold" \
             JATO_TEST_NIGHTLY="$(rustup which --toolchain nightly-2026-11-14 rustc)" \
-            cargo +stable test --locked --test cargo -- mold nightly saved_state
+            cargo +stable test --locked --test cargo -- mold nightly saved_state older_incremental_session protoc_descriptor
 
   release-version:
     name: Check for a new release

@@ -29,6 +29,7 @@ const AUX_MAX_ENTRIES: u64 = 4096;
 pub const AUX_KIND_MARK: u8 = 1;
 pub const AUX_KIND_PROBE: u8 = 2;
 pub const AUX_KIND_SCRIPT_INPUTS: u8 = 3;
+pub const AUX_KIND_STATE_ORIGIN: u8 = 4;
 
 #[derive(Clone, Copy)]
 pub struct Tables {

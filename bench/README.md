@@ -1,5 +1,28 @@
 # Jato benchmarks
 
+## Diverging worktrees
+
+Jato 0.22.25 can retain more than one incremental snapshot of a compiler command. The comparison builds the real `regex-syntax` crate at two revisions across its Unicode table update. It revisits each revision in a fresh worktree with a one-function edit. Each executable checks every Unicode scalar and prints the number of word characters and the edit marker. All three contenders produced 144,667 on the earlier tables and 162,226 on the later ones, with the correct marker at every step. [Earlier revision](https://github.com/rust-lang/regex/commit/4226f214c56e584304520adb9080bcc4c792390e) · [Unicode update](https://github.com/rust-lang/regex/commit/fde4946d4a3cb367338a21493ec91ec7106a12b4)
+
+Median wall-clock seconds over three repetitions on December 4, 2026. The host ran Rust 1.100.0 on Btrfs with an AMD EPYC 9354, 32 physical cores and 64 hardware threads. One-minute load ranged from 76 to 85. All three contenders ran concurrently with private stores and targets, Cargo jobs set to three, incremental compilation enabled, and an optimized development profile (`opt-level=2`). Whole-build reuse was disabled, state could be replaced immediately, and each compiler was observed to isolate the effect of incremental sessions.
+
+| Step | Stock Cargo | Jato 0.22.24 | Opt-in candidate |
+| --- | ---: | ---: | ---: |
+| Cold build of the first revision | 5.21 | 5.56 | 5.89 |
+| Build the Unicode update in a new worktree | 4.77 | 2.22 | 2.28 |
+| Return to the earlier tables with an edit | 4.76 | 2.28 | 1.69 |
+| Return to the updated tables with an edit | 6.24 | 4.07 | 2.48 |
+
+On the last two steps, median user plus system CPU time fell from 3.56 to 2.10 seconds and from 3.71 to 2.25 seconds against 0.22.24. On the cold build the candidate took 0.33 seconds longer. These timings describe this workload.
+
+A second three-repetition run used the normal whole-build and state retention policies. Host load ranged from 153 to 244. On return to the earlier tables the medians were 6.41 s for Cargo, 1.86 s for 0.22.24 and 1.81 s with the opt-in. On return to the updated tables they were 4.91 s, 2.40 s and 1.78 s. The opt-in cold medians were 10.49 s against 10.36 s for 0.22.24 and 8.06 s for Cargo.
+
+Run `python3 bench/regex-branches.py --regex /path/to/regex --baseline /path/to/old/jato --candidate /path/to/new/jato`. The clone must contain both revisions and Cargo must have cached their registry resolution for offline use. Add `--defaults` to include whole-build reuse and the normal recording policy. [Benchmark source](regex-branches.py)
+
+### Build-script descriptor sets
+
+A separate local stress fixture generated a Protobuf descriptor set from 48 imported source files containing 26,400 messages. The parent build script also reads a setting that changes on each build. Four changes to that setting kept the schemas identical. The opt-in recorded four tool hits. Each resulting executable reported the same descriptor digest as stock Cargo and the current setting. On the same host, at load 146–185, median entire-build wall times were 1.59 s for stock Cargo, 2.79 s for 0.22.24 and 2.30 s with the opt-in. Median user plus system CPU was 0.86 s, 1.01 s and 0.40 s respectively. Observing a small build can still cost more wall time than regenerating its descriptor set.
+
 ## Ruff
 
 On December 2, 2026, we measured Jato 0.20.14, Kache 2.4.0 and sccache 0.20.1 on Ruff 0.17.6. The full CLI workload builds a working linter and formatter. The parser workload checks a single package and runs its unit, integration and documentation tests. The workspace workload checks all 55 packages. [Ruff source at the measured commit](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)

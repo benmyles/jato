@@ -1,5 +1,12 @@
 # Jato checklist
 
+## 0.22.25
+
+- [x] Select intact rustc sessions by observed source and upstream artifact digests, with bounded probes, writers and storage. Publish complete sessions atomically and verify borrowed table bytes.
+- [x] Prefer compatible linked work shared with the requested build in an empty target. Exercise missing snapshots, occupied local targets, concurrent migration worktrees, and cross-command library outputs.
+- [x] Observe selected native compiler names and built-in Protobuf descriptor generation, including imported schemas.
+- [ ] Measure opt-in wall time on a maintained large workspace with identical private warm and cold targets. Record a separate result for an exact repeat.
+
 ## 0.22.24
 
 - [x] Preserve directory listings when a build combines Cargo's probes, compiler and script observations, and retained inputs from another build.

@@ -205,14 +205,16 @@ pub fn pairs<'a>(
 
 /// Publish previously recorded names by linking already verified session
 /// bytes. Collisions decline the handoff and leave existing files intact.
-pub fn install_saved(
+pub fn publish_saved(
     job: &crate::command::Job,
     store: &mut crate::cas::Store,
     pairs: &[(&crate::manifest::Output, &crate::manifest::Output)],
+    staging: &Path,
+    session: &Path,
 ) -> bool {
     let mut created = Vec::new();
     let placed = pairs.iter().all(|(source, out)| {
-        let Some(src) = job.roots.join(source.root, &source.path) else {
+        let Some(src) = source.path.file_name().map(|name| staging.join(name)) else {
             return false;
         };
         let Some(dst) = job.roots.join(out.root, &out.path) else {
@@ -224,9 +226,9 @@ pub fn install_saved(
         {
             return false;
         }
-        match fs::hard_link(src, &dst) {
+        match fs::hard_link(&src, &dst) {
             Ok(()) => {
-                created.push(dst);
+                created.push((src, dst));
                 true
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -235,12 +237,20 @@ pub fn install_saved(
             Err(_) => false,
         }
     });
-    if !placed {
-        for path in created {
-            let _ = fs::remove_file(path);
+    if placed && fs::rename(staging, session).is_ok() {
+        return true;
+    }
+    use std::os::unix::fs::MetadataExt;
+    for (source, dest) in created {
+        if fs::symlink_metadata(source)
+            .ok()
+            .zip(fs::symlink_metadata(&dest).ok())
+            .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+        {
+            let _ = fs::remove_file(dest);
         }
     }
-    placed
+    false
 }
 
 #[cfg(test)]

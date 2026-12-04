@@ -32,6 +32,9 @@ const EPOCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "jato whole build v18"
 };
+/// Opt-in incremental records have their own epoch. Other commands keep their
+/// existing recipes when an experimental selection hint changes.
+pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state variants v1";
 /// Single compiler results already record their own observed inputs.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato command v13 arm64 open flags"
@@ -572,7 +575,33 @@ impl Job {
             && env::var_os("JATO_REMAP").is_none_or(|v| v != "0")
             && (roots.work.is_some() || roots.target.is_some())
             && maps_prefixes(&request, C_MAP);
-        let tool_out = parse_tool_out(&request.args, &request.cwd, &roots);
+        let tool_out = (program != "protoc")
+            .then(|| parse_tool_out(&request.args, &request.cwd, &roots))
+            .flatten();
+        let salt = if program == "protoc" {
+            // Keep caller-supplied environment values out of recipe dumps.
+            // The supervisor socket and jobserver descriptors are Jato/Cargo
+            // transport, inaccessible to the built-in descriptor operation.
+            let mut hash = blake3::Hasher::new_derive_key("jato protoc descriptor environment v1");
+            for (k, v) in &request.env {
+                if matches!(
+                    k.as_bytes(),
+                    b"JATO_SESSION"
+                        | b"JATO_WHY_RUN"
+                        | b"JATO_BUILD_GROUP"
+                        | b"CARGO_MAKEFLAGS"
+                        | b"MAKEFLAGS"
+                        | b"MFLAGS"
+                ) {
+                    continue;
+                }
+                field(&mut hash, k.as_bytes());
+                field(&mut hash, &roots.mark_os(v));
+            }
+            hash.finalize().as_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
         Self {
             path: path_dirs(&request.cwd, &request.env),
             facts: Facts {
@@ -587,7 +616,7 @@ impl Job {
             mount: None,
             tool: true,
             tool_out,
-            salt: Vec::new(),
+            salt,
         }
     }
 
@@ -2601,7 +2630,7 @@ pub fn start_from_cached(
                 }
                 // Near enough: looking at another costs as much as these
                 // few compilations might.
-                if far <= 4 {
+                if far == 0 || (far <= 4 && !crate::accelerated()) {
                     break;
                 }
             }
@@ -2635,14 +2664,19 @@ pub fn start_from_cached(
     // from a landing/gate check on this exact commit) keeps strictly more
     // compilations with fewer stale parts.
     let near_kept = manifest.parts.len().saturating_sub(count);
-    if far > 0
-        && target_is_empty(&job.roots)
-        && env::var_os("JATO_SEED").is_none_or(|v| v != "0")
-        && let Some(seeded) =
-            seed_from_in_read(job, store, recipe, Some((far, near_kept)), &mut here, begun)
-    {
-        store.end_read();
-        return Some(seeded);
+    if far > 0 && target_is_empty(&job.roots) && env::var_os("JATO_SEED").is_none_or(|v| v != "0") {
+        let wanted = crate::accelerated().then(|| SeedCoverage::from_near(&manifest, &again));
+        if let Some(seeded) = seed_from_in_read(
+            job,
+            store,
+            recipe,
+            Some((far, near_kept, wanted.as_ref())),
+            &mut here,
+            begun,
+        ) {
+            store.end_read();
+            return Some(seeded);
+        }
     }
     // On a populated target directory, never overwrite or invalidate verified
     // fresh compiled outputs from another command's up-to-date build already
@@ -3799,6 +3833,73 @@ pub(crate) fn target_is_empty(roots: &Roots) -> bool {
     true
 }
 
+/// Primary files actually written by the earlier build of the requested
+/// command. These are selection hints only. Cargo and the complete manifest
+/// checks still decide which units and fingerprints can be reused.
+#[derive(Default)]
+struct SeedCoverage<'a> {
+    /// Representative output and observed bytes, one entry per compiler unit.
+    wanted: HashMap<&'a Path, u64>,
+    kept: (usize, u64),
+}
+
+impl<'a> SeedCoverage<'a> {
+    fn primary(manifest: &Manifest, part: &Part) -> Option<usize> {
+        part.outputs
+            .iter()
+            .map(|i| *i as usize)
+            .filter(|&i| {
+                let o = &manifest.outputs[i];
+                o.root == roots::TARGET
+                    && o.size > 0
+                    && (o.mode & 0o111 != 0
+                        || matches!(
+                            o.path.extension().and_then(OsStr::to_str),
+                            Some("rlib" | "rmeta" | "so" | "a")
+                        ))
+            })
+            .max_by_key(|&i| manifest.outputs[i].size)
+    }
+
+    fn from_near(manifest: &'a Manifest, again: &[bool]) -> Self {
+        let wanted = manifest
+            .parts
+            .iter()
+            .filter_map(|p| {
+                let o = &manifest.outputs[Self::primary(manifest, p)?];
+                Some((o.path.as_path(), o.size))
+            })
+            .collect();
+        let mut value = Self {
+            wanted,
+            kept: (0, 0),
+        };
+        value.kept = value.coverage(manifest, again);
+        value
+    }
+
+    fn coverage(&self, manifest: &Manifest, again: &[bool]) -> (usize, u64) {
+        let mut present = HashSet::new();
+        let mut bytes = 0_u64;
+        for (part, stale) in manifest.parts.iter().zip(again) {
+            if *stale {
+                continue;
+            }
+            for index in &part.outputs {
+                let output = &manifest.outputs[*index as usize];
+                let path = output.path.as_path();
+                if output.root == roots::TARGET
+                    && let Some(size) = self.wanted.get(path)
+                    && present.insert(path)
+                {
+                    bytes = bytes.saturating_add(*size);
+                }
+            }
+        }
+        (present.len(), bytes)
+    }
+}
+
 /// Seed an empty target directory from another compatible recorded whole
 /// build of this workspace (for example, seeding `test -p foo`, `clippy`,
 /// or `build` from an earlier `check --workspace` or `build --workspace`).
@@ -3832,7 +3933,7 @@ fn seed_from_in_read(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    beat: Option<(usize, usize)>,
+    beat: Option<(usize, usize, Option<&SeedCoverage<'_>>)>,
     here: &mut Here<'_>,
     begun: Instant,
 ) -> Option<Start> {
@@ -3880,6 +3981,7 @@ fn seed_from_in_read(
         }
     }
     struct Seed {
+        coverage: (usize, u64),
         at: usize,
         same_class: bool,
         kept: usize,
@@ -3945,17 +4047,26 @@ fn seed_from_in_read(
         }
         let kept = manifest.parts.len().saturating_sub(count);
         let far = count + 8 * replanned.len();
-        if let Some((near_far, near_kept)) = beat
-            && !(kept > near_kept && far < near_far)
-        {
-            continue;
+        let mut coverage = (0, 0);
+        if let Some((near_far, near_kept, wanted)) = beat {
+            if let Some(wanted) = wanted.filter(|w| !w.wanted.is_empty()) {
+                coverage = wanted.coverage(&manifest, &again);
+                // Reuse more of *this command's* work. An unrelated workspace
+                // build can contain many more units while covering fewer here.
+                if coverage <= wanted.kept {
+                    continue;
+                }
+            } else if !(kept > near_kept && far < near_far) {
+                continue;
+            }
         }
         let better = best.as_ref().is_none_or(|b| {
-            (same_class, kept, std::cmp::Reverse(far))
-                > (b.same_class, b.kept, std::cmp::Reverse(b.far))
+            (same_class, coverage, kept, std::cmp::Reverse(far))
+                > (b.same_class, b.coverage, b.kept, std::cmp::Reverse(b.far))
         });
         if better {
             best = Some(Seed {
+                coverage,
                 at,
                 same_class,
                 kept,
@@ -6593,14 +6704,18 @@ fn whereabouts(roots: &Roots) -> Digest {
 }
 
 /// The newest session rustc finished in a crate's state directory.
-fn finished_session(crate_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn finished_session(crate_dir: &Path) -> Option<PathBuf> {
     fs::read_dir(crate_dir)
         .ok()?
         .flatten()
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("s-") && !name.ends_with("-working") && entry.path().is_dir()
+            name.starts_with("s-")
+                && !name.ends_with("-working")
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && fs::symlink_metadata(entry.path().join("dep-graph.bin"))
+                    .is_ok_and(|m| m.is_file())
         })
         .map(|entry| entry.path())
         // The names begin with the time, in digits of a fixed width.
@@ -6730,7 +6845,33 @@ pub fn keep_state(
     let Some(directory) = job.facts.incremental.as_ref() else {
         return;
     };
-    let kept = state_recipe(job, recipe);
+    let base = state_recipe(job, recipe);
+    let evidence = match &left {
+        Left::Seen(_, unit) if crate::accelerated() => crate::incremental::inputs(unit),
+        _ => Vec::new(),
+    };
+    let ranked = !evidence.is_empty();
+    let kept = if ranked {
+        crate::incremental::recipe(&base)
+    } else {
+        base
+    };
+    let mut record = Manifest {
+        inputs: evidence,
+        ..Manifest::default()
+    };
+    // Claim this observed variant before checking and staging. Other branches
+    // proceed independently; an identical concurrent publisher does the work.
+    let _publisher = if ranked {
+        let offset = crate::ofd_lock::key_offset("jato state publisher v1", &record.key(&kept));
+        let Ok(Some(lock)) = crate::ofd_lock::OfdLock::try_lock(&store.dir, "recipes", offset)
+        else {
+            return;
+        };
+        Some(lock)
+    } else {
+        None
+    };
     // State is of most use next to the sources it was saved for, and those
     // move on. What is kept is replaced once it has been there a while.
     let lasts = env::var("JATO_KEEP_FOR")
@@ -6743,13 +6884,18 @@ pub fn keep_state(
     let earlier = store.candidates(&kept).unwrap_or_default();
     let fresh = earlier.iter().any(|candidate| {
         let stored = store.record(candidate).unwrap_or_default();
-        Manifest::decode_verified(&stored, &kept, &candidate.key)
-            .is_ok_and(|m| now.saturating_sub(m.saved_at) < lasts)
+        Manifest::decode_verified(&stored, &kept, &candidate.key).is_ok_and(|m| {
+            if ranked {
+                m.inputs == record.inputs
+            } else {
+                now.saturating_sub(m.saved_at) < lasts
+            }
+        })
     });
     if fresh {
         return;
     }
-    let kept: Result<(), String> = (|| {
+    let kept: Result<bool, String> = (|| {
         // The one crate directory of this name that fits.
         let prefix = format!("{}-", job.name());
         let named = |name: &OsStr| name.to_string_lossy().starts_with(&prefix);
@@ -6796,7 +6942,6 @@ pub fn keep_state(
             ));
         }
         files.sort();
-        let mut record = Manifest::default();
         // Adopt hardlinked files (such as `metadata.rmeta` hardlinked to the
         // crate's just-stored `.rmeta`) directly from the store without
         // re-reading or re-compressing them.
@@ -6882,10 +7027,10 @@ pub fn keep_state(
             // The files inside rustc's session remain opaque. Obtain every
             // external name from a compilation we actually observed.
             let Left::Seen(_, unit) = left else {
-                return Ok(());
+                return Ok(false);
             };
             let Some(pairs) = crate::split_debug::pairs(job, &record.saved, &unit.outputs) else {
-                return Ok(());
+                return Ok(false);
             };
             record.outputs = pairs.into_iter().map(|(_, out)| out.clone()).collect();
         }
@@ -6895,20 +7040,44 @@ pub fn keep_state(
         let detail = encode_detail(0, b"", b"");
         record.detail = *blake3::hash(&detail).as_bytes();
         let Some(new) = store
-            .commit("saved state", &kept, &record, &detail, 0, &mut staged)
+            .commit(
+                if ranked {
+                    crate::incremental::PRODUCER
+                } else {
+                    "saved state"
+                },
+                &kept,
+                &record,
+                &detail,
+                0,
+                &mut staged,
+            )
             .map_err(|e| format!("commit: {e:#}"))?
         else {
             return Err("exceeded half the cache budget".into());
         };
         // The new state is in. What it replaces goes, apart from the
         // files the two have in common.
-        for candidate in earlier.iter().filter(|c| c.key != new) {
-            store.retire(&candidate.key);
+        if ranked && store.supports_clones() {
+            store.put_aux(
+                crate::index::AUX_KIND_STATE_ORIGIN,
+                &new,
+                session.as_os_str().as_bytes(),
+            );
         }
-        Ok(())
+        if !ranked {
+            for candidate in earlier.iter().filter(|c| c.key != new) {
+                store.retire(&candidate.key);
+            }
+        }
+        Ok(true)
     })();
     match kept {
-        Ok(()) => {
+        Ok(false) => (),
+        Ok(true) => {
+            if ranked {
+                store.count("state_variant_saved", 1);
+            }
             store.count("state_saved", 1);
             log(
                 job.name(),
@@ -7109,20 +7278,12 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
         return SavedState::None;
     }
     let kept = state_recipe(job, recipe);
-    let Ok(candidates) = store.candidates(&kept) else {
-        return SavedState::None;
-    };
-    let mut lots: Vec<(&crate::cas::Candidate, Manifest)> = candidates
+    let lots = crate::incremental::candidates(store, &kept, &job.roots, Some(directory));
+    let newest = lots
         .iter()
-        .filter_map(|candidate| {
-            let stored = store.record(candidate)?;
-            Manifest::decode_verified(&stored, &kept, &candidate.key)
-                .ok()
-                .map(|manifest| (candidate, manifest))
-        })
-        .collect();
-    // The newest first: there is more than one only while one is replaced.
-    lots.sort_by_key(|(_, manifest)| std::cmp::Reverse(manifest.saved_at));
+        .filter(|(_, m)| !m.inputs.is_empty())
+        .map(|(c, m)| (m.saved_at, c.used))
+        .max();
     let here_where = whereabouts(&job.roots);
     for (candidate, manifest) in &lots {
         let Some(first) = manifest.saved.first() else {
@@ -7174,18 +7335,46 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
         {
             continue;
         }
+        let Some(parent) = session.parent() else {
+            continue;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            continue;
+        }
+        let Ok(staging) = tempfile::Builder::new()
+            .prefix(".jato-state-")
+            .tempdir_in(parent)
+        else {
+            continue;
+        };
+        let origin = if !manifest.inputs.is_empty() && store.supports_clones() {
+            store
+                .get_aux(crate::index::AUX_KIND_STATE_ORIGIN, &candidate.key)
+                .and_then(|(_, b)| (b.len() < 4096).then(|| PathBuf::from(OsString::from_vec(b))))
+                .filter(|p| p.is_absolute())
+        } else {
+            None
+        };
+        let stage = |store: &Store| {
+            store.stage_saved(
+                &manifest.saved,
+                &job.roots,
+                staging.path(),
+                origin.as_deref(),
+            )
+        };
         let (placed, mark) = if need_mark {
             let key = options_mark_key(job);
             let cached = key
                 .as_deref()
                 .and_then(|k| read_options_mark_cache(store, k));
             if cached.is_some() {
-                (store.place_saved(&manifest.saved, &job.roots), cached)
+                (stage(store), cached)
             } else {
                 let (placed, computed) = std::thread::scope(|s| {
                     let cache_dir = store.dir.as_path();
                     let handle = s.spawn(move || options_mark(job, cache_dir));
-                    let placed = store.place_saved(&manifest.saved, &job.roots);
+                    let placed = stage(store);
                     let mark = handle.join().ok().flatten();
                     (placed, mark)
                 });
@@ -7195,18 +7384,15 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
                 (placed, computed)
             }
         } else {
-            (store.place_saved(&manifest.saved, &job.roots), None)
+            (stage(store), None)
         };
-        if !placed {
-            continue;
-        }
+        let Some(cloned_bytes) = placed else { continue };
         // rustc takes a session whose lock file it can lock.
         let name = session.file_name().unwrap_or_default().to_string_lossy();
         let lock = name
             .rsplit_once('-')
             .map(|(stem, _)| session.with_file_name(format!("{stem}.lock")));
         let ready = (|| {
-            fs::File::create(lock.as_ref()?).ok()?;
             if !need_mark {
                 return Some(());
             }
@@ -7215,7 +7401,7 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
             let graph = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(session.join("dep-graph.bin"))
+                .open(staging.path().join("dep-graph.bin"))
                 .ok()?;
             let mut start = vec![0u8; header.len() + 8];
             graph.read_exact_at(&mut start, 0).ok()?;
@@ -7225,15 +7411,34 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
             }
             graph.write_all_at(&mark, header.len() as u64).ok()
         })();
-        if ready.is_none() || !crate::split_debug::install_saved(job, store, &companions) {
-            let _ = fs::remove_dir_all(&session);
-            if let Some(lock) = lock {
-                let _ = fs::remove_file(lock);
-            }
+        if ready.is_none() {
             continue;
+        }
+        let Some(lock) = lock else { continue };
+        if fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)
+            .is_err()
+            || !crate::split_debug::publish_saved(job, store, &companions, staging.path(), &session)
+        {
+            continue;
+        }
+        if cloned_bytes > 0 {
+            store.count("state_clone_bytes", cloned_bytes);
         }
         store.touch(&candidate.key);
         store.count("state_given", 1);
+        if !manifest.inputs.is_empty()
+            && newest.is_some_and(|n| n > (manifest.saved_at, candidate.used))
+        {
+            store.count("state_older_given", 1);
+            log(
+                job.name(),
+                "selected an older incremental session by matching observed inputs",
+            );
+        }
         log(
             job.name(),
             "given the compiler's saved state from an earlier compilation",
@@ -8024,6 +8229,17 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
     let name = Path::new(program).file_name().and_then(OsStr::to_str);
     let compiles = !name.is_some_and(crate::tools::c_family)
         || args.iter().any(|arg| arg == "-c" || arg == "-S");
+    if name == Some("protoc")
+        && (!crate::accelerated()
+            || !env::current_dir()
+                .ok()
+                .zip(env::var_os("OUT_DIR"))
+                .is_some_and(|(cwd, out)| {
+                    crate::tools::descriptor_command(args, &cwd, Path::new(&out))
+                }))
+    {
+        return passthrough(original(program, args));
+    }
     let disabled = env::var_os("JATO_DISABLE").is_some_and(|v| v == "1");
     if !script || linking || !compiles || disabled {
         return passthrough(original(program, args));

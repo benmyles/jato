@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-04 · 0.22.25 opt-in worktree acceleration
+
+- Added bounded incremental snapshot selection using observed file digests for normal Cargo compilations and eligible direct diagnostic and test plans. Each complete session is staged privately. Large tables can use a verified reflink from a live checkout. Legacy snapshots and their keys remain readable.
+- Added cross-command seed ranking by compiler outputs observed in the requested build, and native build-script support for selected compiler names, the assembler, and built-in Protobuf descriptor sets.
+- The Unicode branch benchmark checks every executable against stock Cargo and counts every word character. A separate three-worktree migration fixture exercised concurrent tests and builds and matched an independent target on all 48 files. [Benchmark method and measurements](bench/README.md#diverging-worktrees)
+
 ## 2026-12-04 · 0.22.24 cache correctness audit
 
 Two worktrees added different SQL filenames to a procedural macro's input directory. With 0.22.22 both test binaries contained the base list, even after a whole-build hit. A later run inherited the incorrect test build. A second fixture changed only an input to a script emitting `rustc-env` and reproduced a stale clean direct-test run. Changing an existing workspace file read by the macro served as a passing control.

@@ -3397,23 +3397,6 @@ fn stage_inc_session_from_dir(
     finalize_staged_inc_session(dst_crate_dir, &tmp_path, sname)
 }
 
-/// Load and sort verified CAS `saved state` manifests for `state_recipe` newest
-/// first.
-fn load_cas_inc_manifests(store: &Store, state_recipe: &Digest) -> Vec<Manifest> {
-    let Ok(candidates) = store.candidates(state_recipe) else {
-        return Vec::new();
-    };
-    let mut lots: Vec<Manifest> = candidates
-        .iter()
-        .filter_map(|c| {
-            let stored = store.record(c)?;
-            Manifest::decode_verified(&stored, state_recipe, &c.key).ok()
-        })
-        .collect();
-    lots.sort_by_key(|m| std::cmp::Reverse(m.saved_at));
-    lots
-}
-
 /// Stage ONLY `dep-graph.bin` and `query-cache.bin` (never `work-products.bin`,
 /// `.rmeta`, or `.o`) from preloaded BLAKE3-verified CAS `saved state`
 /// manifests (`plan.state_recipe`) when the target directory has no local
@@ -3686,7 +3669,12 @@ fn seed_overlay_inc_for_crate(
     let cas_manifests = if extra_args.is_empty() && plan.is_metadata_only {
         plan.state_recipe
             .as_ref()
-            .map(|sr| load_cas_inc_manifests(store, sr))
+            .map(|sr| {
+                crate::incremental::candidates(store, sr, reloc_roots, None)
+                    .into_iter()
+                    .map(|(_, m)| m)
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -3695,6 +3683,10 @@ fn seed_overlay_inc_for_crate(
         .as_ref()
         .and_then(|(mt, _, _)| mt.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
+    let cas_manifests: Vec<_> = cas_manifests
+        .into_iter()
+        .filter(|m| existing_mtime.is_none() || m.saved_at > existing_secs)
+        .collect();
     let cas_secs = cas_manifests.first().map_or(0, |m| m.saved_at);
     let try_sib = || {
         best_sibling.as_ref().is_some_and(|(_, sname, src_sess)| {

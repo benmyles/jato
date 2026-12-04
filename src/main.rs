@@ -138,6 +138,7 @@ mod tests_cache {
         crate::command::passthrough(cmd)
     }
 }
+mod incremental;
 mod index;
 mod mdbx;
 mod ofd_lock;
@@ -155,6 +156,11 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
+
+/// Opt-in compiler, build-seed and native-tool acceleration.
+pub(crate) fn accelerated() -> bool {
+    env::var_os("JATO_ACCELERATE").is_some_and(|v| v == "1")
+}
 
 const HELP: &str = "\
 Jato — remembers Rust builds, so the same build is never done twice
@@ -466,10 +472,8 @@ fn main() {
         // Nothing else is running yet in this process.
         unsafe { env::set_var("PATH", tools::without(path, stand_ins)) };
     }
-    if let Some(name) = env::args_os()
-        .next()
-        .and_then(|own| tools::invoked_as(&own))
-    {
+    let invoked = env::args_os().next();
+    if let Some(name) = invoked.as_deref().and_then(tools::invoked_as) {
         let args: Vec<_> = env::args_os().skip(1).collect();
         let path = env::var_os("PATH").unwrap_or_default();
         let program = stand_ins

@@ -42,9 +42,9 @@ pub fn wanted() -> bool {
 }
 
 /// The name this process was started under, if it is one of `NAMES`.
-pub fn invoked_as(program: &OsStr) -> Option<&'static str> {
+pub fn invoked_as(program: &OsStr) -> Option<&str> {
     let name = Path::new(program).file_name()?.to_str()?;
-    NAMES.iter().copied().find(|known| *known == name)
+    (NAMES.contains(&name) || matches!(name, "as" | "protoc") || c_family(name)).then_some(name)
 }
 
 /// Whether a program of this name is a C or C++ compiler of the two
@@ -59,6 +59,62 @@ pub fn c_family(name: &str) -> bool {
         .map_or(name, |(rest, _)| rest);
     let plain = unversioned.rsplit('-').next().unwrap_or(unversioned);
     matches!(plain, "cc" | "c++" | "gcc" | "g++" | "clang" | "clang++")
+}
+
+/// Only protoc's built-in binary descriptor writer. Plugin execution, source
+/// generators, response files, streaming encode/decode and interactive modes
+/// retain normal execution. Inputs are discovered by observing the command,
+/// including imported schemas and failed lookups along its import path.
+pub fn descriptor_command(args: &[OsString], cwd: &Path, out_dir: &Path) -> bool {
+    let mut args = args.iter();
+    let mut output = false;
+    let mut source = false;
+    while let Some(arg) = args.next() {
+        let arg = arg.as_bytes();
+        let path = if arg == b"--descriptor_set_out" || arg == b"-o" {
+            args.next().map(|v| v.as_bytes())
+        } else if let Some(path) = arg.strip_prefix(b"--descriptor_set_out=") {
+            Some(path)
+        } else if arg == b"-I" || arg == b"--proto_path" {
+            if args.next().is_none() {
+                return false;
+            }
+            continue;
+        } else if matches!(
+            arg,
+            b"--include_imports"
+                | b"--include_source_info"
+                | b"--retain_options"
+                | b"--experimental_allow_proto3_optional"
+        ) || arg.starts_with(b"--proto_path=")
+            || arg.starts_with(b"-I")
+        {
+            continue;
+        } else if !arg.starts_with(b"-") && !arg.starts_with(b"@") && arg.ends_with(b".proto") {
+            source = true;
+            continue;
+        } else {
+            return false;
+        };
+        let Some(path) = path.filter(|v| !v.is_empty() && *v != b"-") else {
+            return false;
+        };
+        let dest = cwd.join(OsStr::from_bytes(path));
+        if output
+            || dest.file_name().is_none()
+            || std::fs::symlink_metadata(&dest)
+                .is_ok_and(|m| !m.is_file() || std::os::unix::fs::MetadataExt::nlink(&m) != 1)
+            || !dest
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .zip(out_dir.canonicalize().ok())
+                .is_some_and(|(parent, out)| parent.starts_with(out))
+        {
+            return false;
+        }
+        output = true;
+    }
+    output && source
 }
 
 /// `path` without the directory `dir`.
@@ -99,9 +155,35 @@ pub fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
 /// whether a compiler is installed must get the answer it would have had.
 pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
     let own = env::current_exe().ok()?;
-    let found: Vec<&str> = NAMES
+    let mut names: Vec<String> = NAMES.iter().map(|&name| name.to_owned()).collect();
+    if crate::accelerated() {
+        names.extend(["as".to_owned(), "protoc".to_owned()]);
+        // Honor toolchain selections that actually use PATH. An absolute
+        // compiler path belongs to its caller and is left alone.
+        for (key, value) in env::vars_os() {
+            let key = key.as_bytes();
+            if (matches!(
+                key,
+                b"CC" | b"CXX" | b"HOST_CC" | b"TARGET_CC" | b"HOST_CXX" | b"TARGET_CXX"
+            ) || key.starts_with(b"CC_")
+                || key.starts_with(b"CXX_"))
+                && let Some(name) = value.to_str().filter(|s| {
+                    !s.is_empty()
+                        && !s.contains('/')
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+                        && c_family(s)
+                })
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+    }
+    let found: Vec<_> = names
         .iter()
-        .copied()
+        .map(String::as_str)
         .filter(|name| find(name, path).is_some())
         .collect();
     if found.is_empty() {
@@ -140,6 +222,33 @@ pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_builtin_descriptor_sets_inside_out_dir_are_eligible() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let accepts = |args: &[&str]| {
+            descriptor_command(
+                &args.iter().map(OsString::from).collect::<Vec<_>>(),
+                dir.path(),
+                &out,
+            )
+        };
+        assert!(accepts(&[
+            "--proto_path=src",
+            "--descriptor_set_out=out/api.pb",
+            "a.proto"
+        ]));
+        for args in [
+            vec!["-o", "out/api.pb", "--rust_out=out", "a.proto"],
+            vec!["-o", "out/api.pb", "@flags.proto"],
+            vec!["-o", "api.pb", "a.proto"],
+            vec!["-o", "out/api.pb", "-o", "out/second.pb", "a.proto"],
+        ] {
+            assert!(!accepts(&args), "{args:?}");
+        }
+    }
 
     #[test]
     fn c_compilers_are_known_by_their_names() {

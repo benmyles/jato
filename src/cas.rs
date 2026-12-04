@@ -536,6 +536,42 @@ pub(crate) fn clone_file(source: &File, dest: &File) -> io::Result<()> {
     }
 }
 
+/// Borrow extents from a still-live checkout. Its name and timestamps are
+/// only hints. Hash the reflink's own immutable image before accepting it;
+/// an edited, vanished or foreign source falls back to the CAS object.
+fn verified_table_clone(source: &Path, dest: &Path, output: &crate::manifest::Output) -> bool {
+    let Ok(source) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)
+    else {
+        return false;
+    };
+    if !source
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == output.size)
+    {
+        return false;
+    }
+    let Ok(mut copy) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(output.mode & 0o777)
+        .open(dest)
+    else {
+        return false;
+    };
+    if clone_file(&source, &copy).is_ok()
+        && crate::scan::digest_open(&mut copy, &[])
+            .is_ok_and(|(digest, n, _)| n == output.size && digest == output.digest)
+    {
+        return true;
+    }
+    let _ = fs::remove_file(dest);
+    false
+}
+
 /// Atomically copy `src` to `dst`, using copy-on-write extent cloning (`FICLONE`)
 /// when the filesystem supports it and falling back to streaming copy otherwise.
 pub(crate) fn clone_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
@@ -3305,34 +3341,35 @@ impl Store {
         }))
     }
 
-    /// Put files a compiler saved for its next run where it looks for
-    /// them. All of them or none: false if any could not be had.
-    pub fn place_saved(&self, saved: &[crate::manifest::Output], roots: &Roots) -> bool {
+    /// Fill a private staging directory. Only the caller publishes it, after
+    /// verifying the compiler option mark and any split debug companions.
+    pub fn stage_saved(
+        &self,
+        saved: &[crate::manifest::Output],
+        roots: &Roots,
+        directory: &Path,
+        origin: Option<&Path>,
+    ) -> Option<u64> {
         if saved.is_empty() {
-            return true;
+            return None;
         }
-        let mut dests = Vec::with_capacity(saved.len());
-        for file in saved {
-            match roots.join(file.root, &file.path) {
-                Some(dest) => dests.push(dest),
-                None => return false,
-            }
-        }
-        // Pre-create the session directory once.
-        let mut parents: HashSet<&Path> = HashSet::new();
-        for dest in &dests {
-            if let Some(parent) = dest.parent() {
-                parents.insert(parent);
-            }
-        }
-        for dir in parents {
-            if fs::create_dir_all(dir).is_err() {
-                return false;
-            }
-        }
+        let dests: Vec<_> = saved
+            .iter()
+            .map(|o| Some(directory.join(o.path.file_name()?)))
+            .collect::<Option<_>>()?;
+        let mut cloned_bytes = 0_u64;
         let prefer_packed = !self.clone && !self.use_hot_tier();
         let mut works: Vec<Work<'_>> = Vec::with_capacity(saved.len());
         for (i, (file, dest)) in saved.iter().zip(&dests).enumerate() {
+            if self.clone
+                && file.size >= 256 << 10
+                && file.path.extension().is_some_and(|e| e == "bin")
+                && let Some(source) = origin.and_then(|dir| Some(dir.join(file.path.file_name()?)))
+                && verified_table_clone(&source, dest, file)
+            {
+                cloned_bytes = cloned_bytes.saturating_add(file.size);
+                continue;
+            }
             let order = if prefer_packed {
                 [true, false]
             } else {
@@ -3342,9 +3379,7 @@ impl Store {
                 let p = object_path(&self.dir, &file.digest, packed);
                 fs::symlink_metadata(&p).ok().map(|_| (p, packed))
             });
-            let Some((source, packed)) = found else {
-                return false;
-            };
+            let (source, packed) = found?;
             works.push(Work {
                 at: i,
                 output: file,
@@ -3421,7 +3456,7 @@ impl Store {
                 }
             }
         }
-        ok
+        ok.then_some(cloned_bytes)
     }
 
     /// Record a whole build in the cross-command index so other commands
@@ -4001,13 +4036,13 @@ impl Store {
             inserted,
         )?;
         // Keep a size-aware bounded history for each command line.
-        index::trim_recipe_variants(
-            &mut wg.tx,
-            &self.tables,
-            &dir,
-            recipe,
-            variants_for_bytes(entry_stored_bytes, limit),
-        )?;
+        let variants = variants_for_bytes(entry_stored_bytes, limit);
+        let variants = if producer == crate::incremental::PRODUCER {
+            variants.min(crate::incremental::VARIANTS)
+        } else {
+            variants
+        };
+        index::trim_recipe_variants(&mut wg.tx, &self.tables, &dir, recipe, variants)?;
         let reasked_1h =
             index::take_evicted_key_within(&mut wg.tx, &self.tables, &key, time, 3_600_000_000)?;
         let evicted = evict_with_headroom(
@@ -4737,6 +4772,92 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_ranked_state_publishers_respect_the_recipe_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let store = Store::at(cache.clone()).unwrap();
+        let recipe = [13; 32];
+        let writers = 8;
+        let barrier = std::sync::Barrier::new(writers);
+        std::thread::scope(|scope| {
+            for n in 0..writers {
+                let (cache, barrier) = (&cache, &barrier);
+                let path = dir.path().join(format!("file-{n}"));
+                scope.spawn(move || {
+                    let mut store = Store::at(cache.clone()).unwrap();
+                    fs::write(&path, vec![n as u8; 4096]).unwrap();
+                    let file = store.stage(&path, &Roots::default()).unwrap();
+                    let detail = crate::command::encode_detail(0, b"", b"");
+                    let manifest = Manifest {
+                        saved_at: n as u64 + 1,
+                        saved: vec![crate::manifest::Output {
+                            root: crate::roots::TARGET,
+                            path: "inc/crate/s-test/dep-graph.bin".into(),
+                            mode: 0o644,
+                            encoding: Encoding::Raw,
+                            size: file.size,
+                            digest: file.digest,
+                        }],
+                        detail: *blake3::hash(&detail).as_bytes(),
+                        ..Manifest::default()
+                    };
+                    barrier.wait();
+                    assert!(
+                        store
+                            .commit(
+                                crate::incremental::PRODUCER,
+                                &recipe,
+                                &manifest,
+                                &detail,
+                                0,
+                                &mut [file]
+                            )
+                            .unwrap()
+                            .is_some()
+                    );
+                });
+            }
+        });
+        let candidates = store.candidates(&recipe).unwrap();
+        assert_eq!(candidates.len(), crate::incremental::VARIANTS);
+        for c in candidates {
+            let m = Manifest::decode_verified(&store.record(&c).unwrap(), &recipe, &c.key).unwrap();
+            assert!(store.has_object(&m.saved[0].digest));
+        }
+    }
+
+    #[test]
+    fn live_incremental_table_is_verified_after_cloning() {
+        let dir = tempfile::tempdir_in(
+            std::env::var_os("JATO_TEST_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(std::env::temp_dir),
+        )
+        .unwrap();
+        let source = dir.path().join("live.bin");
+        let dest = dir.path().join("private.bin");
+        let bytes = vec![42; 1 << 20];
+        let output = crate::manifest::Output {
+            root: crate::roots::TARGET,
+            path: "query-cache.bin".into(),
+            digest: *blake3::hash(&bytes).as_bytes(),
+            size: bytes.len() as u64,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        fs::write(&source, vec![17; bytes.len()]).unwrap();
+        assert!(!verified_table_clone(&source, &dest, &output));
+        assert!(!dest.exists());
+        if clones(dir.path()) {
+            fs::write(&source, &bytes).unwrap();
+            assert!(verified_table_clone(&source, &dest, &output));
+            fs::write(&source, b"changed").unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn renaming_a_populated_directory_keeps_file_stamps_intact() {

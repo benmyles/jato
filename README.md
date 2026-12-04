@@ -170,6 +170,16 @@ jato symbols --query ParseError          # Workspace symbol search
 - **Path relocation & incremental state:** Stored outputs are normalized relative to workspace and target roots (including Cargo binary `dep-*` files, generated source text, and session-independent incremental `.rlib` hashes). Where unprivileged Linux mount namespaces are permitted (`JATO_MOUNT=0` disables), Jato bind-mounts the target at a canonical path so `rustc` preserves zero-copy CGU hardlinking and shares incremental state across checkouts.
 - **Build scripts & native code:** Hermetic Cargo build scripts whose writes remain inside `OUT_DIR` are cached directly (`JATO_CACHE_SCRIPTS=0` disables). C, C++, and assembly compilers invoked by build scripts (`cc`, `gcc`, `clang`, `nasm`, etc.) are also cached individually (`JATO_TOOLS=0` disables).
 
+### Opt-in acceleration for diverging worktrees
+
+Run `JATO_ACCELERATE=1 jato build`, `JATO_ACCELERATE=1 jato test`, or prefix your usual Jato command. Use the prefix while building the revisions that will supply compiler state and when returning to an edited worktree. Omitting it selects the standard policy. Snapshot selection applies to profiles with rustc incremental compilation enabled. Existing Cargo targets and caches can be used as they stand.
+
+1. When a compiler lacks its own incremental session, Jato can choose among up to three sessions for its exact recipe. It compares observed workspace files and generated sources or libraries on which the sessions disagree, with a bounded hashing budget. A matching local session takes priority. Rustc validates the selected state. On a filesystem that supports reflinks, Jato can clone large tables from a live checkout and verify their BLAKE3 digests. The object store supplies missing or changed tables.
+2. For an empty target with a previous record of the requested command, Jato can recognize a build of another command that covers more of the same compiler outputs. Cargo plans the build with its actual features, profile, flags and target. Metadata checks and Clippy diagnostics retain their own compiler options.
+3. Build scripts can reuse the results of GNU assembler invocations, versioned or target-prefixed C/C++ compiler names selected through the incoming `CC` or `CXX` environment, and the built-in `protoc --descriptor_set_out` operation writing inside `OUT_DIR`. The observer follows imported schemas and include search paths. Protobuf plugins, encode/decode operations and arbitrary application commands execute normally.
+
+Compare elapsed time and output on the same revisions in independent targets and caches. `jato stats --json` reports `state_variant_saved`, older sessions handed to ordinary compiler runs in `state_older_given`, and verified table bytes cloned in `state_clone_bytes`. `build_seeded` counts cross-command seeds and `tool_hit` counts native tool hits. A session handed to rustc is a starting point for a real compilation. [Branch benchmark and results](bench/README.md#diverging-worktrees)
+
 ### Maintenance-free NVMe-native storage
 Every part of Jato's cache is bounded and self-cleaning during normal builds:
 
@@ -212,6 +222,7 @@ jato sweep [--dry-run]      # Sweep idle incremental dirs across all tracked tar
 | `JATO_MAX_SIZE` | Auto (disk-scaled) | Cache budget when unset via `jato limit` |
 | `JATO_MIN_FREE` | `5%` (up to `50GiB`) | Filesystem free-space headroom preserved during eviction (`0` disables) |
 | `JATO_STAMPS_MB` | Auto (`128`–`512`) | Size in MiB of fixed lock-free `stamps-v3.cache` (auto-scaled from host RAM) |
+| `JATO_ACCELERATE` | Off | Set `1` for observed incremental variants, cross-command seed selection and additional native tools |
 | `JATO_STATE_MIN_MS` | `500` | Min compile time (ms) to save incremental state (external `CARGO_HOME` crates always skip) |
 | `JATO_RA_MAX_WORKTREES` | `6` | Max worktrees per shared `rust-analyzer` backend before sharding (`0` = unlimited) |
 | `JATO_MEMORY` | `0` | Uncompressed hot-object RAM budget on non-cloning filesystems |

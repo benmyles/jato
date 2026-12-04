@@ -372,8 +372,7 @@ impl Manifest {
         let mut hash = blake3::Hasher::new_derive_key("jato command result v1");
         hash.update(recipe);
         hash.update(conditions);
-        // Saved state depends on nothing. One lot is told from the next by
-        // when it was saved.
+        // Saved sessions with the same observations can be taken at different times.
         if !self.saved.is_empty() {
             hash.update(&self.saved_at.to_le_bytes());
         }

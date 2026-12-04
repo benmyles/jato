@@ -2565,22 +2565,12 @@ fn stage_full_inc_session_from_dir(
 fn stage_full_inc_session_from_cas(
     store: &Store,
     state_recipe: &Digest,
+    roots: &Roots,
     dst_crate_dir: &Path,
     id: &BuildIncIdentity,
     clones: bool,
 ) -> bool {
-    let Ok(candidates) = store.candidates(state_recipe) else {
-        return false;
-    };
-    let mut lots: Vec<Manifest> = candidates
-        .iter()
-        .filter_map(|c| {
-            let stored = store.record(c)?;
-            Manifest::decode_verified(&stored, state_recipe, &c.key).ok()
-        })
-        .collect();
-    lots.sort_by_key(|m| std::cmp::Reverse(m.saved_at));
-    for manifest in lots {
+    for (_, manifest) in crate::incremental::candidates(store, state_recipe, roots, None) {
         let mut sname: Option<OsString> = None;
         let mut files: Vec<(&crate::manifest::Output, OsString)> = Vec::new();
         let mut total_bytes = 0u64;
@@ -2719,7 +2709,14 @@ fn seed_inc_for_crate(
         && !plan.test_harness
         && let Some(ref state_recipe) = plan.state_recipe
     {
-        let _ = stage_full_inc_session_from_cas(store, state_recipe, &dst_crate_dir, &id, clones);
+        let _ = stage_full_inc_session_from_cas(
+            store,
+            state_recipe,
+            reloc_roots,
+            &dst_crate_dir,
+            &id,
+            clones,
+        );
     }
     Some(id.dir_name)
 }

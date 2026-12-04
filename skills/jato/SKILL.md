@@ -26,6 +26,10 @@ A normal `jato test -p PACKAGE` runs the package’s doctests within rustdoc’s
 
 For a tool that starts Cargo itself, prefix its command with `RUSTC_WRAPPER="$(command -v jato)"`. Single compilations are then reused, which is slower for a large restored build than `jato build` but needs no other change. If the task calls for persistent project integration, merge `rustc-wrapper = "jato"` into `[build]` in `.cargo/config.toml`. Check the role of any existing wrapper before replacing it. Every developer and CI runner using that config needs `jato` on `PATH`.
 
+## Trying incremental variants
+
+With Jato 0.22.25 or newer, prefix individual Cargo commands with `JATO_ACCELERATE=1` to retain and select nearby rustc sessions across worktrees, prefer previously observed compiler outputs when seeding an empty target from another command, and recognize additional native build tools. Use the prefix while populating a trial cache as well as while measuring the edit. Compare identical revisions in separate caches and targets, run both resulting programs, and inspect `jato stats --json` for `state_variant_saved`, `state_older_given`, `state_clone_bytes`, `build_seeded`, and `tool_hit`. A warm target with its own rustc session keeps that session. Removing the prefix restores standard selection.
+
 ## Upgrading from 0.22.23 or earlier
 
 0.22.24 fixes stale results after a directory listing or a build script's inputs change. Keep the cache. For a target that may already hold a stale executable, use an empty target once or run `jato cargo clean -p PACKAGE` for each affected input-owning package in the existing target before repeating the original command.
