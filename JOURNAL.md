@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-04 — 0.22.13 restore append-only counter slot indices in `stamps-v3.cache` and close missing-upstream-plan soundness gap
+
+- **Fixed `COUNTER_NAMES` slot-index shift on existing `stamps-v3.cache` files (`src/stamps.rs`):**
+  - `0.22.12` inserted `"diag_verdict_hit"` before `"diag_inc_seeded"` instead of appending it after `"diag_fb_rustc_inc"`, shifting those 5 telemetry counter labels by one slot when reading an existing `stamps-v3.cache` header.
+  - Moved `"diag_verdict_hit"` to the end of `COUNTER_NAMES` (slot 83), documented `COUNTER_NAMES` as strictly append-only, and added `counter_slots_preserve_append_only_on_disk_indices` to lock all historical slot indices.
+- **Prevented stale-`.rmeta` `jato diag` runs when an upstream workspace crate lacks a `lib` `CheckPlan` (`src/diag.rs`, `src/cas.rs`, `tests/cargo.rs`):**
+  - Previously `workspace_crates` only inspected loaded non-test library plans, so if an upstream workspace crate had no `lib` `CheckPlan` (e.g., its build ran unwatched under `JATO_BUSY` or was uncacheable), `jato diag` mistook it for an external third-party dependency and compiled downstream crates against stale `.rmeta` on disk instead of falling back to Cargo.
+  - Now populates `workspace_crates` from all loaded workspace plans plus a lazy `Cargo.toml` workspace-member discovery helper (`discover_workspace_member_crates`, zero overhead on the normal fast path), logs `put_check_plans` errors instead of swallowing them, and covers both with `workspace_member_crates_discovers_members_globs_excludes_and_lib_renames` and `diag_falls_back_when_upstream_workspace_crate_lacks_lib_check_plan`.
+- **Fixed `decode_for_reuse` and `workspace_twin` handling for legacy `0.22.11` whole-build `jato` exe inputs (`src/manifest.rs`, `src/roots.rs`, `src/command.rs`):**
+  - `Manifest::decode_for_reuse()` leaves `own`/`asked`/`parts`/`scripts` in the unparsed tail during `holds()`, which made `is_build_manifest()` return `false` on legacy `0.22.11` whole builds, and worktrees under `$HOME` also store a `..`-prefixed `WORK` twin for `~/.cargo/bin/jato`.
+  - Marked `unparsed_build_tail` in `decode_for_reuse()` and lexically normalized `..` in `roots::is_own_jato_path()`, covering both in `build_manifest_skips_own_jato_exe_and_matches_idempotent_out_dir_output`.
+- **Hardened copied-binary integration test spawns against Linux `ETXTBSY` (`tests/cargo.rs`):**
+  - Added bounded `ETXTBSY` retry helpers (`spawn_retry_etxtbsy`, `output_retry_etxtbsy`) around spawning copied test binaries under multi-threaded `cargo test`.
+
 ## 2026-12-03 — 0.22.12 binary `CheckPlan` + `rmeta` index, verified `diag` verdict cache, safe upgrades, `OUT_DIR` healing, test stem backoff, and bounded `incremental/`
 
 - **Safe in-flight upgrades & zero patch-upgrade whole-build invalidation (`src/roots.rs`, `src/main.rs`, `src/manifest.rs`, `src/session.rs`, `src/command.rs`, `src/tests_cache.rs`):**

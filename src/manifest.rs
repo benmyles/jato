@@ -222,6 +222,10 @@ pub struct Manifest {
     /// The positions of the outputs the command's own program wrote:
     /// what Cargo keeps for itself in a target directory.
     pub ours: Vec<u32>,
+    /// True when `decode_for_reuse` left a non-zero build tail unparsed so
+    /// `is_build_manifest()` still recognizes whole-build manifests during
+    /// `holds()` before `decode_tail()` runs.
+    pub(crate) unparsed_build_tail: bool,
 }
 
 /// How an output's stored bytes relate to what is written on restore.
@@ -482,10 +486,11 @@ impl Manifest {
         {
             return Ok(ReuseDecode::PinnedOut(why, raw));
         }
-        let (m, cond_end, out_end) = Self::decode_core_from_raw(&raw)?;
+        let (mut m, cond_end, out_end) = Self::decode_core_from_raw(&raw)?;
         let key = m.key_from_conditions(recipe, &raw[..cond_end]);
         ensure!(key == *expected, "manifest key mismatch");
         let tail = raw[out_end..].to_vec();
+        m.unparsed_build_tail = tail.iter().any(|&b| b != 0);
         Ok(ReuseDecode::Core(Box::new(m), tail))
     }
 
@@ -729,6 +734,7 @@ impl Manifest {
         self.strays = read_positions(&mut r, self.inputs.len())?;
         self.ours = read_positions(&mut r, self.outputs.len())?;
         ensure!(r.0.is_empty(), "trailing manifest bytes");
+        self.unparsed_build_tail = false;
         Ok(())
     }
 }
@@ -1365,10 +1371,18 @@ impl Manifest {
     }
 
     fn is_build_manifest(&self) -> bool {
-        !self.own.is_empty()
+        self.unparsed_build_tail
+            || !self.own.is_empty()
             || !self.parts.is_empty()
             || !self.asked.is_empty()
             || !self.scripts.is_empty()
+    }
+
+    fn is_legacy_own_jato_input(&self, input: &Input, joined: &Path) -> bool {
+        self.is_build_manifest()
+            && (input.root == crate::roots::ABSOLUTE
+                || (input.root == crate::roots::WORK && input.path.starts_with("..")))
+            && crate::roots::is_own_jato_path(joined)
     }
 
     fn output_at(&self, root: u8, path: &Path) -> Option<&Output> {
@@ -1442,17 +1456,14 @@ impl Manifest {
         mut seen_local: Option<&mut Vec<(PathBuf, Seen)>>,
         hashed: &mut u64,
     ) -> Result<(), (String, Changed)> {
-        if input.root == crate::roots::ABSOLUTE
-            && self.is_build_manifest()
-            && crate::roots::is_own_jato_path(&input.path)
-        {
-            return Ok(());
-        }
         let other = |why: String| Err((why, Changed::Otherwise));
         if !roots.join_into(input.root, &input.path, path_buf) {
             return other("it was recorded with a target directory this command lacks".into());
         }
         let path: &Path = path_buf.as_path();
+        if self.is_legacy_own_jato_input(input, path) {
+            return Ok(());
+        }
         let from_prior = prior_seen.contains_key(path);
         let mut seen = if let Some(s) = prior_seen.get(path) {
             s.clone()
@@ -1908,16 +1919,13 @@ impl Manifest {
         here: &mut Here<'_>,
         store: &mut Store,
     ) -> Result<(), (String, Changed)> {
-        if input.root == crate::roots::ABSOLUTE
-            && self.is_build_manifest()
-            && crate::roots::is_own_jato_path(&input.path)
-        {
-            return Ok(());
-        }
         let other = |why: String| Err((why, Changed::Otherwise));
         let Some(path) = here.roots.join(input.root, &input.path) else {
             return other("it was recorded with a target directory this command lacks".into());
         };
+        if self.is_legacy_own_jato_input(input, &path) {
+            return Ok(());
+        }
         let seen = match here.examine(&path) {
             Ok(seen) => seen,
             Err(e) => return other(format!("{} cannot be examined: {e}", path.display())),
@@ -2290,6 +2298,7 @@ mod tests {
             read: vec![0],
             strays: vec![2],
             ours: vec![0],
+            unparsed_build_tail: false,
         };
         m.normalize();
         let decoded = Manifest::decode(&m.encode().unwrap()).unwrap();
@@ -2583,7 +2592,7 @@ mod tests {
         let clean_digest = *blake3::hash(clean_bytes).as_bytes();
 
         let own_exe = crate::roots::own_jato_paths()[0].clone();
-        let m = Manifest {
+        let mut m = Manifest {
             inputs: vec![
                 // Legacy 0.22.11 whole-build manifest recording pre-upgrade jato exe digest.
                 Input {
@@ -2618,9 +2627,21 @@ mod tests {
         let env = Env::new();
         let mut store = Store::open_at(cache).unwrap();
 
-        // 1. Empty OUT_DIR + mismatched own_jato digest -> holds (Ask 10).
+        // 1. Empty OUT_DIR + mismatched own_jato digest -> holds (Ask 10),
+        //    including through `decode_for_reuse` before `decode_tail` runs!
         let mut here = Here::new(&roots, &env, &[], None, false);
         assert_eq!(m.holds(&mut here, &mut store), Ok(()));
+        let recipe = [0x42; 32];
+        m.normalize();
+        let (key, encoded) = m.encode_with_key(&recipe).unwrap();
+        let ReuseDecode::Core(core_m, tail) =
+            Manifest::decode_for_reuse(&encoded, &recipe, &key, Some(&roots)).unwrap()
+        else {
+            panic!("expected ReuseDecode::Core");
+        };
+        assert!(!tail.is_empty());
+        let mut here_core = Here::new(&roots, &env, &[], None, false);
+        assert_eq!(core_m.holds(&mut here_core, &mut store), Ok(()));
 
         // 2. Persistent target already has exact matching `flag_check.c` -> holds (Ask 1a).
         fs::write(&out_abs, clean_bytes).unwrap();

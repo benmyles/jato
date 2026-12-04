@@ -4989,8 +4989,12 @@ pub fn record(
                 // this build found it, or not at all if it was not looked
                 // at this time.
                 let planned = replanned_set.contains(&position);
-                let own_jato =
-                    input.root == roots::ABSOLUTE && crate::roots::is_own_jato_path(&input.path);
+                let own_jato = (input.root == roots::ABSOLUTE
+                    || (input.root == roots::WORK && input.path.starts_with("..")))
+                    && job
+                        .roots
+                        .join(input.root, &input.path)
+                        .is_some_and(|p| crate::roots::is_own_jato_path(&p));
                 if !planned
                     && !own_jato
                     && (!made.contains(&place)

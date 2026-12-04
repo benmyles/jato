@@ -41,6 +41,10 @@ const RLIB_RAW_MAP_DEV: u64 = 1u64 << 61;
 /// header page of `stamps-v3.cache`. Incrementing any counter here takes ~5 ns
 /// with zero `libmdbx` write locks, making cache hits 100% read-only against
 /// `index-v3.mdbx`.
+///
+/// APPEND ONLY: slot indices are persisted on disk in `stamps-v3.cache` across
+/// Jato upgrades. Always append new counters at the end; never insert before
+/// or reorder existing entries.
 pub const COUNTER_NAMES: &[&str] = &[
     "hit",
     "miss",
@@ -121,11 +125,11 @@ pub const COUNTER_NAMES: &[&str] = &[
     "diag_fb_uncovered",
     "diag_fb_forced",
     "diag_rmeta_hit",
-    "diag_verdict_hit",
     "diag_inc_seeded",
     "coalesce_waits",
     "coalesce_wait_ms",
     "diag_fb_rustc_inc",
+    "diag_verdict_hit",
 ];
 
 const MAX_COUNTERS: usize = 96;
@@ -727,5 +731,21 @@ mod tests {
         });
         assert!(cache.approx_entries() > 0);
         assert!(cache.capacity_slots() >= 8192);
+    }
+
+    #[test]
+    fn counter_slots_preserve_append_only_on_disk_indices() {
+        // Existing `stamps-v3.cache` files map counter values by slot index.
+        // Never insert before or reorder any historical entry; append only.
+        assert_eq!(counter_slot("hit"), Some(0));
+        assert_eq!(counter_slot("diag_direct"), Some(63));
+        assert_eq!(counter_slot("diag_rmeta_hit"), Some(78));
+        assert_eq!(counter_slot("diag_inc_seeded"), Some(79));
+        assert_eq!(counter_slot("coalesce_waits"), Some(80));
+        assert_eq!(counter_slot("coalesce_wait_ms"), Some(81));
+        assert_eq!(counter_slot("diag_fb_rustc_inc"), Some(82));
+        assert_eq!(counter_slot("diag_verdict_hit"), Some(83));
+        let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
+        assert_eq!(unique.len(), COUNTER_NAMES.len());
     }
 }

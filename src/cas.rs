@@ -1389,7 +1389,7 @@ impl Store {
         if items.is_empty() && deletes.is_empty() {
             return;
         }
-        let _ = (|| -> Result<()> {
+        if let Err(err) = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
             for &k in deletes {
                 let _ = wg.tx.del(self.tables.check_plans, k);
@@ -1398,7 +1398,9 @@ impl Store {
                 wg.tx.put(self.tables.check_plans, k, v)?;
             }
             wg.commit_synced(&self.env, &self.stamps)
-        })();
+        })() {
+            crate::command::log("diag-rec", format_args!("put_check_plans failed: {err:#}"));
+        }
     }
 
     /// Read a single serialized entry from `check_plans` by exact key.

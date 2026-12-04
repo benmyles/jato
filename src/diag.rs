@@ -4066,6 +4066,220 @@ fn discover_pkg_non_default_targets(
     found
 }
 
+/// Lazily discover local workspace crate names from `workspace_root/Cargo.toml`
+/// (and its `[workspace] members` manifests, including glob patterns) so that
+/// an upstream workspace crate whose `lib` `CheckPlan` is missing (for instance
+/// when its prior build ran unwatched under `JATO_BUSY` or was uncacheable) is
+/// never mistaken for an external third-party dependency.
+fn discover_workspace_member_crates(workspace_root: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let root_manifest = workspace_root.join("Cargo.toml");
+    let Ok(text) = fs::read_to_string(&root_manifest) else {
+        return out;
+    };
+    collect_manifest_crate_names(&text, &mut out);
+    let members = parse_toml_string_array(&text, "workspace", "members");
+    let excludes = parse_toml_string_array(&text, "workspace", "exclude");
+    let mut exclude_dirs: HashSet<PathBuf> = HashSet::new();
+    for pat in &excludes {
+        for dir in expand_workspace_member_pattern(workspace_root, pat) {
+            exclude_dirs.insert(dir);
+        }
+    }
+    for pat in &members {
+        for dir in expand_workspace_member_pattern(workspace_root, pat) {
+            if exclude_dirs.contains(&dir) {
+                continue;
+            }
+            if let Ok(m) = fs::read_to_string(dir.join("Cargo.toml")) {
+                collect_manifest_crate_names(&m, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn collect_manifest_crate_names(manifest_text: &str, out: &mut HashSet<String>) {
+    let mut section = "";
+    for raw_line in manifest_text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let trimmed = rest.trim_start_matches('[');
+            if let Some(end) = trimmed.find(']') {
+                section = trimmed[..end].trim();
+            }
+            continue;
+        }
+        if matches!(section, "package" | "lib")
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "name"
+            && let Some(val) = parse_toml_quoted_string(v.trim())
+        {
+            out.insert(val.replace('-', "_"));
+        }
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_toml_quoted_string(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        rest.strip_suffix('"')
+    } else if let Some(rest) = raw.strip_prefix('\'') {
+        rest.strip_suffix('\'')
+    } else {
+        None
+    }
+}
+
+fn parse_toml_string_array(text: &str, want_section: &str, want_key: &str) -> Vec<String> {
+    let mut section = "";
+    let mut collecting = false;
+    let mut buf = String::new();
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !collecting {
+            if let Some(rest) = line.strip_prefix('[') {
+                let trimmed = rest.trim_start_matches('[');
+                if let Some(end) = trimmed.find(']') {
+                    section = trimmed[..end].trim();
+                }
+                continue;
+            }
+            if section == want_section
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim() == want_key
+            {
+                let v = v.trim();
+                if let Some(after) = v.strip_prefix('[') {
+                    if let Some(end) = after.find(']') {
+                        buf.push_str(&after[..end]);
+                        break;
+                    }
+                    buf.push_str(after);
+                    buf.push('\n');
+                    collecting = true;
+                }
+            }
+        } else if let Some(end) = line.find(']') {
+            buf.push_str(&line[..end]);
+            break;
+        } else {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    let mut items = Vec::new();
+    for part in buf.split(',') {
+        let p = part.trim();
+        if let Some(s) = parse_toml_quoted_string(p)
+            && !s.is_empty()
+        {
+            items.push(s.to_owned());
+        }
+    }
+    items
+}
+
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_workspace_member_pattern(workspace_root: &Path, pattern: &str) -> Vec<PathBuf> {
+    let segs: Vec<&str> = pattern
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let mut dirs = vec![workspace_root.to_path_buf()];
+    for seg in segs {
+        let mut next = Vec::new();
+        if seg.contains('*') || seg.contains('?') {
+            for base in dirs {
+                let Ok(entries) = fs::read_dir(&base) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && simple_glob_match(seg, name)
+                    {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            next.push(path);
+                        }
+                    }
+                }
+            }
+        } else {
+            for base in dirs {
+                let path = base.join(seg);
+                if path.is_dir() {
+                    next.push(path);
+                }
+            }
+        }
+        dirs = next;
+    }
+    dirs
+}
+
 fn summarize_target_list(items: &[String]) -> String {
     if items.len() <= 8 {
         items.join(", ")
@@ -4785,9 +4999,7 @@ fn try_direct_diag(
     let mut workspace_crates: HashSet<String> = HashSet::new();
     for (idx, item) in loaded.iter().enumerate() {
         let plan = &item.plan;
-        if !plan.test_harness
-            && matches!(plan.target_kind.as_str(), "lib" | "proc-macro")
-            && workspace_root.join(&plan.crate_root).is_file()
+        if workspace_root.join(&plan.crate_root).is_file()
             && workspace_root.join(&plan.package_manifest).is_file()
         {
             workspace_crates.insert(plan.crate_name.clone());
@@ -5206,6 +5418,15 @@ fn try_direct_diag(
     //    `.rlib`/`.so`), rejecting any unresolved workspace crate stem so direct
     //    diag NEVER compiles against stale metadata on disk or in CAS.
     let stamps = store.stamps();
+    let mut member_crates: Option<HashSet<String>> = None;
+    let mut is_workspace_crate = |name: &str| -> bool {
+        if workspace_crates.contains(name) {
+            return true;
+        }
+        member_crates
+            .get_or_insert_with(|| discover_workspace_member_crates(workspace_root))
+            .contains(name)
+    };
     let mut closure: BTreeSet<usize> = selected.clone();
     let mut rev_deps: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut walk: Vec<usize> = selected.iter().copied().collect();
@@ -5220,7 +5441,7 @@ fn try_direct_diag(
                 if closure.insert(up_idx) {
                     walk.push(up_idx);
                 }
-            } else if workspace_crates.contains(&ext.name) {
+            } else if is_workspace_crate(&ext.name) {
                 return Ok(DirectOutcome::Fallback(
                     "missing upstream workspace CheckPlan",
                 ));
@@ -5236,17 +5457,22 @@ fn try_direct_diag(
                     if closure.insert(up_idx) {
                         walk.push(up_idx);
                     }
-                } else if workspace_crates.contains(cname) {
+                } else if is_workspace_crate(cname) {
                     // For a transitive `target_deps`-only crate (typically a
                     // vendored/patched crate behind a crates.io dep like
                     // `tracing -> vendor/tracing-core`), only fall back when
-                    // its sources actually changed; direct workspace edges are
-                    // always checked strictly via `plans[idx].externs` above.
-                    let cname_dirty = plans.iter().any(|p| {
+                    // its sources actually changed or no plan exists for it.
+                    let has_any_plan = plans.iter().any(|p| {
                         !p.test_harness
                             && (p.crate_name == cname || p.package_name.replace('-', "_") == cname)
-                            && plan_sources_changed(p, workspace_root, stamps, editor_buffers)
                     });
+                    let cname_dirty = !has_any_plan
+                        || plans.iter().any(|p| {
+                            !p.test_harness
+                                && (p.crate_name == cname
+                                    || p.package_name.replace('-', "_") == cname)
+                                && plan_sources_changed(p, workspace_root, stamps, editor_buffers)
+                        });
                     if cname_dirty {
                         return Ok(DirectOutcome::Fallback(
                             "missing upstream workspace CheckPlan",
@@ -8226,5 +8452,54 @@ mod tests {
                 .any(|p| p.live_rmeta_matches && p.plan.produced_rmeta_digest == Some(rmeta_digest)),
             "SCOPE_REPO_BY_RMETA must rescue evicted live `.rmeta` plan in O(1)"
         );
+    }
+
+    #[test]
+    fn workspace_member_crates_discovers_members_globs_excludes_and_lib_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        fs::create_dir_all(ws.join("crates/alpha-core")).unwrap();
+        fs::create_dir_all(ws.join("crates/beta")).unwrap();
+        fs::create_dir_all(ws.join("crates/skipped")).unwrap();
+        fs::create_dir_all(ws.join("extra")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"
+[workspace]
+members = [
+    "crates/*", # glob members
+    "extra",
+]
+exclude = ["crates/skipped"]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/alpha-core/Cargo.toml"),
+            "[package]\nname = \"alpha-core\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"alpha_custom\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/beta/Cargo.toml"),
+            "[package]\nname = \"beta-lib\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/skipped/Cargo.toml"),
+            "[package]\nname = \"skipped-lib\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("extra/Cargo.toml"),
+            "[package]\nname = \"extra-app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let found = discover_workspace_member_crates(ws);
+        assert!(found.contains("alpha_core"), "{found:?}");
+        assert!(found.contains("alpha_custom"), "{found:?}");
+        assert!(found.contains("beta_lib"), "{found:?}");
+        assert!(found.contains("extra_app"), "{found:?}");
+        assert!(!found.contains("skipped_lib"), "{found:?}");
     }
 }

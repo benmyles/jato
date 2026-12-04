@@ -64,9 +64,30 @@ pub fn own_jato_paths() -> &'static [PathBuf] {
     })
 }
 
-/// Whether `path` names this `jato` executable (raw or canonicalized path).
+/// Whether `path` names this `jato` executable (raw, canonicalized, or
+/// lexically normalized `..` workspace-twin path).
 pub fn is_own_jato_path(path: &Path) -> bool {
-    own_jato_paths().iter().any(|p| p == path)
+    let own = own_jato_paths();
+    if own.iter().any(|p| p == path) {
+        return true;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        let mut norm = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    norm.pop();
+                }
+                other => norm.push(other.as_os_str()),
+            }
+        }
+        return own.iter().any(|p| p == &norm);
+    }
+    false
 }
 
 pub const ABSOLUTE: u8 = 0;

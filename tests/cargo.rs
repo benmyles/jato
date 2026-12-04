@@ -219,8 +219,34 @@ impl Project {
     }
 }
 
+fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::process::Child {
+    for attempt in 0..40 {
+        match cmd.spawn() {
+            Ok(child) => return child,
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 39 => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => panic!("spawn {cmd:?}: {err}"),
+        }
+    }
+    unreachable!()
+}
+
+fn output_retry_etxtbsy(cmd: &mut Command) -> Output {
+    for attempt in 0..40 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 39 => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => panic!("output {cmd:?}: {err}"),
+        }
+    }
+    unreachable!()
+}
+
 fn success(cmd: &mut Command) -> Output {
-    let out = cmd.output().unwrap();
+    let out = output_retry_etxtbsy(cmd);
     assert!(
         out.status.success(),
         "{cmd:?}\n{}\n{}",
@@ -8772,26 +8798,24 @@ fn a_queued_test_survives_replacing_the_installed_wrapper() {
     let gate_path = dir.join("gate");
     let gate = fs::File::create(&gate_path).unwrap();
     gate.lock().unwrap();
-    let mut check = p
-        .command_with(&installed, &p.root)
+    let mut check_cmd = p.command_with(&installed, &p.root);
+    check_cmd
         .env("CHECK_GATE", &gate_path)
         .args(["check", "--tests"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let mut check = spawn_retry_etxtbsy(&mut check_cmd);
     wait_for(&mut check, "check to start its build script", &|| {
         gate_path.with_extension("ready").exists()
     });
     let log = dir.join("test.log");
-    let mut test = p
-        .command_with(&installed, &p.root)
+    let mut test_cmd = p.command_with(&installed, &p.root);
+    test_cmd
         .env_remove("CHECK_GATE")
         .env("JATO_LOG", "debug")
         .args(["test", "--test", "bdd"])
         .stdout(Stdio::piped())
-        .stderr(fs::File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
+        .stderr(fs::File::create(&log).unwrap());
+    let mut test = spawn_retry_etxtbsy(&mut test_cmd);
     wait_for(&mut test, "test to queue for the same target", &|| {
         fs::read_to_string(&log)
             .unwrap()
@@ -10773,6 +10797,8 @@ fn diag_upstream_feature_unified_transitive_edits_and_fallback_stats() {
             .env("JATO_WHOLE_BUILDS", "0")
             .env("JATO_BUSY", "0")
             .env("JATO_KEEP_FOR", "0")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
             .env_remove("JATO_SESSION")
             .env_remove("JATO_REMOTE")
             .env_remove("JATO_DISABLE");
@@ -11162,6 +11188,8 @@ fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_mod
             .env("JATO_BUSY", "0")
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_WHOLE_BUILDS", "0")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
             .args(args);
         cmd
     };
@@ -11375,6 +11403,8 @@ fn diag_relocated_plan_respects_live_upstream_divergent_worktrees_and_lockfile_r
             .env("JATO_BUSY", "0")
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_WHOLE_BUILDS", "0")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
             .args(args);
         cmd
     };
@@ -13978,4 +14008,97 @@ fn bdd_connect() {
             && line.contains("it used the network")),
         "jato why must report unobserved run and reason:\n{why}"
     );
+}
+
+#[test]
+fn diag_falls_back_when_upstream_workspace_crate_lacks_lib_check_plan() {
+    if !observes() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(repo.join("core_lib/src")).unwrap();
+    fs::create_dir_all(repo.join("mid_lib/src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"core_lib\", \"mid_lib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("core_lib/src/lib.rs"),
+        "pub fn base(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("mid_lib/Cargo.toml"),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("mid_lib/src/lib.rs"),
+        "pub fn wrap(x: i32) -> i32 { core_lib::base(x) }\n",
+    )
+    .unwrap();
+
+    // 1. Build `core_lib` with plain Cargo (outside Jato), simulating a crate
+    //    whose `lib` CheckPlan was never recorded (e.g. unwatched under load).
+    success(
+        Command::new(env!("CARGO"))
+            .current_dir(&repo)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .args(["check", "-p", "core_lib"]),
+    );
+    // 2. Check `mid_lib` through Jato so ONLY `mid_lib` gets a CheckPlan.
+    let jato_cmd = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
+        cmd.current_dir(&repo)
+            .env("JATO_CACHE_DIR", &cache)
+            .env("JATO_BUSY", "0")
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .args(args);
+        cmd
+    };
+    success(&mut jato_cmd(&["check", "-p", "mid_lib"]));
+
+    // 3. Add a new public function to `core_lib` and call it from `mid_lib`.
+    //    `jato diag` MUST recognize `core_lib` as a workspace crate missing a
+    //    `lib` CheckPlan and fall back to Cargo rather than compiling `mid_lib`
+    //    against the stale `libcore_lib.rmeta` and reporting a false E0425.
+    fs::write(
+        repo.join("core_lib/src/lib.rs"),
+        "pub fn base(x: i32) -> i32 { x + 1 }\npub fn added(x: i32) -> i32 { x * 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("mid_lib/src/lib.rs"),
+        "pub fn wrap(x: i32) -> i32 { core_lib::added(x) }\n",
+    )
+    .unwrap();
+    let out = success(&mut jato_cmd(&["diag", "--json", "mid_lib/src/lib.rs"]));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["compiler_check"], "passed", "{v}");
+    assert_eq!(v["errors"], 0, "{v}");
+    assert_eq!(v["source"], "cargo-check", "{v}");
+    assert_eq!(
+        v["fallback_reason"], "missing upstream workspace CheckPlan",
+        "{v}"
+    );
+    // The fallback populated `core_lib (lib)`'s CheckPlan, so the next diag runs direct.
+    let out2 = success(&mut jato_cmd(&["diag", "--json", "mid_lib/src/lib.rs"]));
+    let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(v2["compiler_check"], "passed", "{v2}");
+    assert_eq!(v2["mode"], "rustc-direct", "{v2}");
 }
