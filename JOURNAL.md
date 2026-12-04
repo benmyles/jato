@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-04 — 0.22.21 treat `jato diag`'s 600 s default as a reporting goal instead of a hard kill
+
+- **Changed `jato diag`'s default 600 s wait from a hard kill to a soft reporting goal (`src/diag.rs`, `src/main.rs`, `tests/cargo.rs`):**
+  - Previously, `jato diag` imposed a default `DIAG_TIMEOUT_SECS = 600` hard wall-clock `SIGKILL` even when `rustc` / `clippy-driver` / `jato check` was actively making progress under heavy multi-lane host load (~380 load average), discarding 10 minutes of compiler work and forcing callers to restart from scratch.
+  - Replaced `DIAG_TIMEOUT_SECS` with `DiagBudget` (`DIAG_SLOW_GOAL_SECS = 600`): when `--timeout` is not passed, crossing 600 s emits a single stderr notice with elapsed seconds and live host load (`jato: diag still checking with rustc after 600 s (host load ... on ... CPUs); letting it finish (pass --timeout SECS for a hard limit)`), transitions to blocking `child.wait()` (zero polling CPU), keeps `--json` stdout valid JSON (adding `"slow_goal_exceeded": true`), increments `diag_slow_goal` in `jato stats` (`<N> past 600 s goal` and `counters.diag_slow_goal` in `--json`), and lets the active compiler finish cleanly.
+  - Explicit `--timeout SECS` (`1..=86400`) remains a strict hard deadline that kills the compiler process group on expiry and returns `"timed out after <SECS> s checking with rustc. Compiler verification is incomplete."`.
+  - Covered with unit tests `diag_budget_soft_goal_reports_once_and_lets_command_finish` and `diag_budget_explicit_timeout_kills_and_bails` (`src/diag.rs`) and real-Cargo integration test `diag_default_soft_goal_reports_and_finishes_while_explicit_timeout_aborts` (`tests/cargo.rs`) exercising both Cargo fallback (`--check`) and direct `rustc` (`try_direct_diag`) paths.
+
 ## 2026-12-04 — 0.22.20 close `left_to_cargo_no_prior`, `dt_fb_no_binding`, and small-tool/whole-build eviction churn
 
 - **Closed `left_to_cargo_no_prior` for multi-command populated targets (`src/session.rs`, `tests/cargo.rs`):**

@@ -1124,12 +1124,16 @@ fn report(stats: &cas::Stats) -> String {
     if diag_direct + diag_cargo > 0 {
         let diag_rmeta = count("diag_rmeta_hit");
         let diag_inc = count("diag_inc_seeded");
+        let diag_slow = count("diag_slow_goal");
         let mut diag_details: Vec<String> = Vec::new();
         if diag_rmeta > 0 {
             diag_details.push(format!("{diag_rmeta} upstream rmeta hits"));
         }
         if diag_inc > 0 {
             diag_details.push(format!("{diag_inc} inc seeds"));
+        }
+        if diag_slow > 0 {
+            diag_details.push(format!("{diag_slow} past 600 s goal"));
         }
         if !diag_details.is_empty() {
             let _ = writeln!(

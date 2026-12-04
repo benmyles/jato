@@ -15764,3 +15764,176 @@ fn sees_config_env() {
     assert_eq!(count("direct_test_direct"), dt0 + 2);
     assert_eq!(count("dt_fb_no_binding"), nb0);
 }
+
+#[test]
+fn diag_default_soft_goal_reports_and_finishes_while_explicit_timeout_aborts() {
+    let dir = scratch();
+    let root = dir.path().join("slowdiag");
+    let cache = dir.path().join("cache");
+    let target = dir.path().join("target");
+    write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"slowdiag\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        root.join("build.rs"),
+        r#"
+fn main() {
+    println!("cargo:rerun-if-env-changed=DIAG_SLEEP_MS");
+    if let Ok(raw) = std::env::var("DIAG_SLEEP_MS") {
+        if let Ok(ms) = raw.parse::<u64>() {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+}
+"#,
+    );
+    write(root.join("src/lib.rs"), "pub fn ok() -> u32 { 42 }\n");
+
+    let jato_exe = env!("CARGO_BIN_EXE_jato");
+
+    // 1. Default (no `--timeout`) with a 80 ms soft goal and a 300 ms build:
+    //    must print the slow-goal notice ONCE to stderr, keep stdout valid JSON,
+    //    finish cleanly (exit 0), set `slow_goal_exceeded: true`, and increment
+    //    `diag_slow_goal` in `jato stats`.
+    let out = Command::new(jato_exe)
+        .current_dir(&root)
+        .env("CARGO_TARGET_DIR", &target)
+        .env("JATO_CACHE_DIR", &cache)
+        .env("JATO_WHOLE_BUILDS", "0")
+        .env("JATO_EDIT_WINDOW", "0")
+        .env("JATO_BUSY", "0")
+        .env("JATO_TEST_DIAG_GOAL_MS", "80")
+        .env("DIAG_SLEEP_MS", "300")
+        .args(["diag", "--check", "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "default soft goal must not abort active diag:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let payload: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("stdout must stay valid JSON when slow goal logs to stderr ({e}): {stdout}")
+    });
+    assert_eq!(payload["compiler_check"], "passed");
+    assert_eq!(payload["slow_goal_exceeded"], true);
+    let notice_hits = stderr
+        .matches("jato: diag still checking with rustc after")
+        .count();
+    assert_eq!(
+        notice_hits, 1,
+        "expected exactly one slow-goal notice on stderr, got {notice_hits}:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("letting it finish"),
+        "expected soft-goal message on stderr:\n{stderr}"
+    );
+
+    let stats_json_out = Command::new(jato_exe)
+        .env("JATO_CACHE_DIR", &cache)
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    let stats_json: Value = serde_json::from_slice(&stats_json_out.stdout).unwrap();
+    assert_eq!(stats_json["counters"]["diag_slow_goal"].as_u64(), Some(1));
+
+    let stats_txt_out = Command::new(jato_exe)
+        .env("JATO_CACHE_DIR", &cache)
+        .args(["stats"])
+        .output()
+        .unwrap();
+    let stats_txt = String::from_utf8_lossy(&stats_txt_out.stdout);
+    assert!(
+        stats_txt.contains("1 past 600 s goal"),
+        "expected `1 past 600 s goal` in `jato stats`:\n{stats_txt}"
+    );
+
+    // 2. Explicit `--timeout 1` remains a hard deadline that kills the compiler
+    //    and reports timeout without emitting the soft-goal notice or incrementing
+    //    `diag_slow_goal`.
+    let started = std::time::Instant::now();
+    let timed = Command::new(jato_exe)
+        .current_dir(&root)
+        .env("CARGO_TARGET_DIR", &target)
+        .env("JATO_CACHE_DIR", &cache)
+        .env("JATO_WHOLE_BUILDS", "0")
+        .env("JATO_EDIT_WINDOW", "0")
+        .env("JATO_BUSY", "0")
+        .env("JATO_TEST_DIAG_GOAL_MS", "80")
+        .env("DIAG_SLEEP_MS", "15000")
+        .args(["diag", "--check", "--timeout", "1"])
+        .output()
+        .unwrap();
+    let timed_err = String::from_utf8_lossy(&timed.stderr);
+    assert!(!timed.status.success(), "explicit --timeout must fail");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "explicit --timeout 1 took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        timed_err.contains("timed out after 1 s checking with rustc"),
+        "expected explicit timeout error:\n{timed_err}"
+    );
+    assert!(
+        !timed_err.contains("letting it finish"),
+        "explicit --timeout must not emit soft-goal notice:\n{timed_err}"
+    );
+
+    let stats_after: Value = serde_json::from_slice(
+        &Command::new(jato_exe)
+            .env("JATO_CACHE_DIR", &cache)
+            .args(["stats", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(stats_after["counters"]["diag_slow_goal"].as_u64(), Some(1));
+
+    // 3. Direct `rustc` path (`try_direct_diag`, without `--check`) also
+    //    honors the soft goal and finishes cleanly on an edited file.
+    write(root.join("src/lib.rs"), "pub fn ok() -> u32 { 43 }\n");
+    let direct_out = Command::new(jato_exe)
+        .current_dir(&root)
+        .env("CARGO_TARGET_DIR", &target)
+        .env("JATO_CACHE_DIR", &cache)
+        .env("JATO_WHOLE_BUILDS", "0")
+        .env("JATO_EDIT_WINDOW", "0")
+        .env("JATO_BUSY", "0")
+        .env("JATO_TEST_DIAG_GOAL_MS", "0")
+        .env("DIAG_SLEEP_MS", "300")
+        .args(["diag", "src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    let direct_stderr = String::from_utf8_lossy(&direct_out.stderr);
+    let direct_stdout = String::from_utf8_lossy(&direct_out.stdout);
+    assert!(
+        direct_out.status.success(),
+        "direct diag soft goal must finish cleanly:\nstdout={direct_stdout}\nstderr={direct_stderr}"
+    );
+    let direct_payload: Value = serde_json::from_str(&direct_stdout).unwrap();
+    assert_eq!(direct_payload["source"], "rustc-direct");
+    assert_eq!(direct_payload["compiler_check"], "passed");
+    assert_eq!(direct_payload["slow_goal_exceeded"], true);
+    assert_eq!(
+        direct_stderr
+            .matches("jato: diag still checking with rustc after")
+            .count(),
+        1,
+        "expected exactly one slow-goal notice on direct path:\n{direct_stderr}"
+    );
+
+    let stats_final: Value = serde_json::from_slice(
+        &Command::new(jato_exe)
+            .env("JATO_CACHE_DIR", &cache)
+            .args(["stats", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(stats_final["counters"]["diag_slow_goal"].as_u64(), Some(2));
+}

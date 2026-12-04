@@ -39,14 +39,14 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHECK_PLAN_VERSION: u32 = 1;
 const DIAG_RMETA_VERSION: u32 = 1;
 const DIAG_VERDICT_VERSION: u32 = 1;
-const DIAG_TIMEOUT_SECS: u64 = 600;
+const DIAG_SLOW_GOAL_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
 const DIAG_OVERLAY_MAX_AGE_SECS: u64 = 48 * 3600;
@@ -90,7 +90,7 @@ Options:
   --errors-only               Only report error-severity diagnostics
   --severity LEVEL            Minimum severity: error, warning (default), info, hint
   --manifest-path PATH        Locate workspace from PATH instead of current directory
-  --timeout SECS              Max seconds to wait (1..=86400; default: 600)
+  --timeout SECS              Hard max seconds to wait before aborting (1..=86400; default: none; reports if still running after 600 s)
   --json                      Emit structured JSON output
   -- CLIPPY_ARGS...           Extra lint flags forwarded to `clippy-driver` / `jato clippy` (e.g. `-- -D warnings`)
   -h, --help                  Show this help
@@ -5064,11 +5064,105 @@ pub(crate) fn parse_depfile_sources(
     }
 }
 
-fn capture_command_with_deadline(
+/// Wait policy for `jato diag` compiler subprocesses.
+///
+/// By default (when `--timeout` is not passed), `DIAG_SLOW_GOAL_SECS` (600 s)
+/// is a soft reporting goal: if compiler verification is still active past it,
+/// Jato prints one notice to stderr with live host load and lets the running
+/// compiler finish instead of killing and discarding in-progress work.
+/// Explicit `--timeout SECS` enforces a hard wall-clock deadline that kills
+/// the compiler process group on expiry.
+struct DiagBudget {
+    started: Instant,
+    hard_deadline: Option<(Instant, u64)>,
+    slow_goal: Duration,
+    tool_label: &'static str,
+    slow_reported: AtomicBool,
+}
+
+impl DiagBudget {
+    fn new(
+        started: Instant,
+        timeout_secs: Option<u64>,
+        slow_goal: Duration,
+        tool_label: &'static str,
+    ) -> Self {
+        let hard_deadline = timeout_secs.map(|raw| {
+            let secs = raw.min(MAX_TIMEOUT_SECS);
+            let deadline = started
+                .checked_add(Duration::from_secs(secs))
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(secs));
+            (deadline, secs)
+        });
+        Self {
+            started,
+            hard_deadline,
+            slow_goal,
+            tool_label,
+            slow_reported: AtomicBool::new(false),
+        }
+    }
+
+    fn from_cli(started: Instant, timeout_secs: Option<u64>, want_clippy: bool) -> Self {
+        let slow_goal = env::var("JATO_TEST_DIAG_GOAL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| Duration::from_secs(DIAG_SLOW_GOAL_SECS));
+        let tool_label = if want_clippy { "clippy" } else { "rustc" };
+        Self::new(started, timeout_secs, slow_goal, tool_label)
+    }
+
+    fn check_before_step(&self) -> Result<()> {
+        if let Some((deadline, timeout_secs)) = self.hard_deadline {
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out after {} s checking with rustc. Compiler verification is incomplete.",
+                    timeout_secs
+                );
+            }
+        } else {
+            self.maybe_report_slow();
+        }
+        Ok(())
+    }
+
+    fn maybe_report_slow(&self) {
+        if self.hard_deadline.is_none()
+            && self.started.elapsed() >= self.slow_goal
+            && !self.slow_reported.swap(true, Ordering::AcqRel)
+        {
+            let elapsed_secs = self.started.elapsed().as_secs();
+            let pressure = crate::jobs::sample_host_pressure();
+            let cpus = thread::available_parallelism().map_or(0, |n| n.get());
+            eprintln!(
+                "{}",
+                format_slow_notice(self.tool_label, elapsed_secs, pressure.load1, cpus)
+            );
+        }
+    }
+
+    fn was_slow_reported(&self) -> bool {
+        self.slow_reported.load(Ordering::Acquire)
+    }
+}
+
+fn format_slow_notice(tool_label: &str, elapsed_secs: u64, load1: f64, cpus: usize) -> String {
+    if load1 > 0.0 && cpus > 0 {
+        format!(
+            "jato: diag still checking with {tool_label} after {elapsed_secs} s (host load {load1:.1} on {cpus} CPUs); letting it finish (pass --timeout SECS for a hard limit)"
+        )
+    } else {
+        format!(
+            "jato: diag still checking with {tool_label} after {elapsed_secs} s; letting it finish (pass --timeout SECS for a hard limit)"
+        )
+    }
+}
+
+fn capture_command_with_budget(
     mut cmd: Command,
     cwd: &Path,
-    deadline: Instant,
-    timeout_secs: u64,
+    budget: &DiagBudget,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -5078,20 +5172,31 @@ fn capture_command_with_deadline(
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
     let mut child = cmd.spawn().context("starting compiler for diagnostics")?;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
+    let status = if budget.hard_deadline.is_none() && budget.was_slow_reported() {
+        child.wait()?
+    } else {
+        loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if let Some((deadline, timeout_secs)) = budget.hard_deadline {
+                if Instant::now() >= deadline {
+                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!(
+                        "timed out after {} s checking with rustc. Compiler verification is incomplete.",
+                        timeout_secs
+                    );
+                }
+            } else {
+                budget.maybe_report_slow();
+                if budget.was_slow_reported() {
+                    break child.wait()?;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
         }
-        if Instant::now() >= deadline {
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "timed out after {} s checking with rustc. Compiler verification is incomplete.",
-                timeout_secs
-            );
-        }
-        thread::sleep(Duration::from_millis(15));
     };
     stdout.rewind()?;
     stderr.rewind()?;
@@ -5114,8 +5219,7 @@ fn try_direct_diag(
     want_clippy: bool,
     extra_args: &[OsString],
     max_sev: u8,
-    deadline: Instant,
-    timeout_secs: u64,
+    budget: &DiagBudget,
     editor_buffers: &BTreeMap<PathBuf, String>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<DirectOutcome> {
@@ -6037,12 +6141,7 @@ fn try_direct_diag(
     let max_threads = thread::available_parallelism().map_or(8, |n| n.get());
 
     for wave in waves {
-        if Instant::now() >= deadline {
-            bail!(
-                "timed out after {} s checking with rustc. Compiler verification is incomplete.",
-                timeout_secs
-            );
-        }
+        budget.check_before_step()?;
 
         // Compute content-addressed fingerprints for this wave and reuse:
         // 1. Previously rebuilt upstream `.rmeta`s (from `overlay/cache/` or
@@ -6443,8 +6542,7 @@ fn try_direct_diag(
             } else {
                 workspace_root.join(&plan.cwd)
             };
-            let (status, _stdout, stderr) =
-                capture_command_with_deadline(cmd, &run_cwd, deadline, timeout_secs)?;
+            let (status, _stdout, stderr) = capture_command_with_budget(cmd, &run_cwd, budget)?;
             let parsed = parse_rustc_json_diagnostics(
                 &stderr,
                 workspace_root,
@@ -6866,15 +6964,14 @@ fn collect_pkg_metadata_targets(
 fn workspace_metadata(
     workspace: &Path,
     manifest_path: Option<&Path>,
-    deadline: Instant,
-    timeout_secs: u64,
+    budget: &DiagBudget,
 ) -> Result<WorkspaceMetadata> {
     let mut cmd = crate::cargo_command(&[], crate::CargoOptions::default())?;
     cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
     if let Some(mp) = manifest_path {
         cmd.arg("--manifest-path").arg(mp);
     }
-    let (status, out, err) = capture_command_with_deadline(cmd, workspace, deadline, timeout_secs)?;
+    let (status, out, err) = capture_command_with_budget(cmd, workspace, budget)?;
     if !status.success() {
         bail!(
             "could not identify Cargo packages for diagnostics: {}",
@@ -7011,16 +7108,14 @@ impl CargoCheckScope {
         workspace: &Path,
         manifest_path: Option<&Path>,
         files: &[PathBuf],
-        deadline: Instant,
-        timeout_secs: u64,
+        budget: &DiagBudget,
     ) -> Result<Self> {
         let mut cmd = crate::cargo_command(&[], crate::CargoOptions::default())?;
         cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
         if let Some(mp) = manifest_path {
             cmd.arg("--manifest-path").arg(mp);
         }
-        let (status, out, err) =
-            capture_command_with_deadline(cmd, workspace, deadline, timeout_secs)?;
+        let (status, out, err) = capture_command_with_budget(cmd, workspace, budget)?;
         if !status.success() {
             bail!(
                 "could not identify Cargo packages for diagnostics: {}",
@@ -7222,8 +7317,7 @@ fn run_cargo_once(
     manifest_path: Option<&Path>,
     filter_files: &[PathBuf],
     max_sev: u8,
-    deadline: Instant,
-    timeout_secs: u64,
+    budget: &DiagBudget,
     mut scope: Option<&mut CargoCheckScope>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<CargoOnceResult> {
@@ -7247,8 +7341,7 @@ fn run_cargo_once(
     if let Some(ed) = editor_overlay {
         ed.apply_cargo(&mut cmd)?;
     }
-    let (status, stdout, stderr) =
-        capture_command_with_deadline(cmd, workspace_root, deadline, timeout_secs)?;
+    let (status, stdout, stderr) = capture_command_with_budget(cmd, workspace_root, budget)?;
 
     let filter_set: HashSet<PathBuf> = filter_files
         .iter()
@@ -7403,8 +7496,7 @@ fn run_cargo_diag(
     want_no_deps: bool,
     extra_args: &[OsString],
     max_sev: u8,
-    deadline: Instant,
-    timeout_secs: u64,
+    budget: &DiagBudget,
     editor_buffers: &BTreeMap<PathBuf, String>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<DiagRunResult> {
@@ -7414,235 +7506,112 @@ fn run_cargo_diag(
     let mut targets_checked: Vec<String> = Vec::new();
     let mut targets_unchecked: Vec<String> = Vec::new();
     let mut targets_skipped: Vec<String> = Vec::new();
-    let (diags, failed, other_failed) =
-        if force_check || !explicit_packages.is_empty() || target_files.is_empty() {
-            let mut selection = Vec::new();
-            let mut requested_pkgs: BTreeSet<String> = BTreeSet::new();
-            if explicit_packages.is_empty() {
-                selection.push(OsString::from("--workspace"));
-            } else {
-                for pkg in explicit_packages {
-                    selection.extend([OsString::from("--package"), pkg.clone()]);
-                    let name = pkg.to_string_lossy().into_owned();
-                    requested_pkgs.insert(name.clone());
-                    checked_packages.push(name);
-                }
-            }
-            let files_need_all = !target_files.is_empty()
-                && target_files.iter().any(|f| {
-                    let is_non_src_dir = f.strip_prefix(workspace_root).ok().is_some_and(|rel| {
-                        rel.components().any(|c| {
-                            matches!(
-                                c.as_os_str().to_str(),
-                                Some("tests" | "examples" | "benches")
-                            )
-                        })
-                    });
-                    is_non_src_dir || file_has_inline_tests(f, editor_buffers)
-                });
-            let use_all_targets = want_all_targets || force_all_targets || files_need_all;
-            let mut res = run_cargo_once(
-                store,
-                workspace_root,
-                canon_cwd,
-                want_clippy,
-                want_no_deps,
-                extra_args,
-                &selection,
-                use_all_targets,
-                manifest_path,
-                target_files,
-                max_sev,
-                deadline,
-                timeout_secs,
-                None,
-                editor_overlay,
-            )?;
-            let ws_meta = workspace_metadata(workspace_root, manifest_path, deadline, timeout_secs)
-                .unwrap_or_default();
-            if requested_pkgs.is_empty() {
-                requested_pkgs = ws_meta.all_pkgs.clone();
-            }
-            let mut seen_targets =
-                resolve_cargo_event_targets(&res.seen_events, &ws_meta.manifest_to_pkg, true);
-            let error_targets =
-                resolve_cargo_event_targets(&res.error_events, &ws_meta.manifest_to_pkg, false);
-            seen_targets.extend(error_targets);
-            targets_checked = seen_targets.iter().cloned().collect();
-            if !use_all_targets && target_files.is_empty() {
-                let mut skipped_set = BTreeSet::new();
-                for pkg in &requested_pkgs {
-                    if let Some(non_def) = ws_meta.pkg_non_default_targets.get(pkg) {
-                        skipped_set.extend(non_def.iter().cloned());
-                    }
-                }
-                targets_skipped = skipped_set.into_iter().collect();
-            }
-            if res.failed {
-                let seen_pkgs =
-                    resolve_cargo_event_packages(&res.seen_events, &ws_meta.manifest_to_pkg);
-                let error_pkgs =
-                    resolve_cargo_event_packages(&res.error_events, &ws_meta.manifest_to_pkg);
-                if !requested_pkgs.is_empty() {
-                    let mut checked_set: BTreeSet<String> = BTreeSet::new();
-                    let mut unchecked_set: BTreeSet<String> = BTreeSet::new();
-                    let mut unchecked_tset: BTreeSet<String> = BTreeSet::new();
-                    for pkg in &requested_pkgs {
-                        if seen_pkgs.contains(pkg) {
-                            checked_set.insert(pkg.clone());
-                        } else {
-                            unchecked_set.insert(pkg.clone());
-                        }
-                        if let Some(def) = ws_meta.pkg_default_targets.get(pkg) {
-                            for t in def {
-                                if !seen_targets.contains(t) {
-                                    unchecked_tset.insert(t.clone());
-                                    unchecked_set.insert(pkg.clone());
-                                }
-                            }
-                        }
-                        if use_all_targets
-                            && let Some(non_def) = ws_meta.pkg_non_default_targets.get(pkg)
-                        {
-                            for t in non_def {
-                                if !seen_targets.contains(t) {
-                                    unchecked_tset.insert(t.clone());
-                                    unchecked_set.insert(pkg.clone());
-                                }
-                            }
-                        }
-                    }
-                    checked_set.extend(error_pkgs);
-                    checked_packages = checked_set.into_iter().collect();
-                    unchecked_packages = unchecked_set.into_iter().collect();
-                    targets_unchecked = unchecked_tset.into_iter().collect();
-                }
-                if !target_files.is_empty() && !unchecked_packages.is_empty() {
-                    let errors_here: HashSet<PathBuf> = res
-                        .diags
-                        .iter()
-                        .filter(|d| d.severity == "error")
-                        .map(|d| {
-                            let p = canon_cwd.join(&d.file);
-                            fs::canonicalize(&p).unwrap_or(p)
-                        })
-                        .collect();
-                    unverified_files = target_files
-                        .iter()
-                        .filter(|p| !errors_here.contains(*p))
-                        .map(|p| display_path(p, canon_cwd))
-                        .collect();
-                }
-                if !unchecked_packages.is_empty() || !unverified_files.is_empty() {
-                    res.diags.extend(res.other_errors);
-                    res.diags.sort();
-                    res.diags.dedup();
-                }
-            }
-            (res.diags, res.failed, res.other_failed)
+    let (diags, failed, other_failed) = if force_check
+        || !explicit_packages.is_empty()
+        || target_files.is_empty()
+    {
+        let mut selection = Vec::new();
+        let mut requested_pkgs: BTreeSet<String> = BTreeSet::new();
+        if explicit_packages.is_empty() {
+            selection.push(OsString::from("--workspace"));
         } else {
-            let mut scope = CargoCheckScope::from_metadata(
-                workspace_root,
-                manifest_path,
-                target_files,
-                deadline,
-                timeout_secs,
-            )?;
-            let requested_pkgs: BTreeSet<String> = scope
-                .packages
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            checked_packages = requested_pkgs.iter().cloned().collect();
-            if scope.packages.is_empty() {
-                unverified_files = target_files
-                    .iter()
-                    .map(|p| display_path(p, canon_cwd))
-                    .collect();
-                (Vec::new(), false, false)
-            } else {
-                let pkg_selection: Vec<OsString> = scope
-                    .packages
-                    .iter()
-                    .flat_map(|p| [OsString::from("-p"), p.clone()])
-                    .collect();
-                let (first_sel, first_all) = if want_all_targets || force_all_targets {
-                    (pkg_selection.clone(), true)
-                } else {
-                    scope.initial_check_args(target_files, &pkg_selection, editor_buffers)
-                };
-                let first_res = run_cargo_once(
-                    store,
-                    workspace_root,
-                    canon_cwd,
-                    want_clippy,
-                    want_no_deps,
-                    extra_args,
-                    &first_sel,
-                    first_all,
-                    manifest_path,
-                    target_files,
-                    max_sev,
-                    deadline,
-                    timeout_secs,
-                    Some(&mut scope),
-                    editor_overlay,
-                )?;
-                let mut items = first_res.diags;
-                let mut other_errors = first_res.other_errors;
-                let mut failed = first_res.failed;
-                let mut other = first_res.other_failed;
-                let mut seen_events = first_res.seen_events;
-                let mut error_events = first_res.error_events;
-                if !first_all && !failed {
-                    let errors_so_far: HashSet<PathBuf> = items
-                        .iter()
-                        .filter(|d| d.severity == "error")
-                        .map(|d| {
-                            let p = canon_cwd.join(&d.file);
-                            fs::canonicalize(&p).unwrap_or(p)
-                        })
-                        .collect();
-                    let uncovered = target_files
-                        .iter()
-                        .any(|p| !scope.covered.contains(p) && !errors_so_far.contains(p));
-                    if uncovered {
-                        let more_res = run_cargo_once(
-                            store,
-                            workspace_root,
-                            canon_cwd,
-                            want_clippy,
-                            want_no_deps,
-                            extra_args,
-                            &pkg_selection,
-                            true,
-                            manifest_path,
-                            target_files,
-                            max_sev,
-                            deadline,
-                            timeout_secs,
-                            Some(&mut scope),
-                            editor_overlay,
-                        )?;
-                        items.extend(more_res.diags);
-                        items.sort();
-                        items.dedup();
-                        other_errors.extend(more_res.other_errors);
-                        failed |= more_res.failed;
-                        other |= more_res.other_failed;
-                        seen_events.extend(more_res.seen_events);
-                        error_events.extend(more_res.error_events);
+            for pkg in explicit_packages {
+                selection.extend([OsString::from("--package"), pkg.clone()]);
+                let name = pkg.to_string_lossy().into_owned();
+                requested_pkgs.insert(name.clone());
+                checked_packages.push(name);
+            }
+        }
+        let files_need_all = !target_files.is_empty()
+            && target_files.iter().any(|f| {
+                let is_non_src_dir = f.strip_prefix(workspace_root).ok().is_some_and(|rel| {
+                    rel.components().any(|c| {
+                        matches!(
+                            c.as_os_str().to_str(),
+                            Some("tests" | "examples" | "benches")
+                        )
+                    })
+                });
+                is_non_src_dir || file_has_inline_tests(f, editor_buffers)
+            });
+        let use_all_targets = want_all_targets || force_all_targets || files_need_all;
+        let mut res = run_cargo_once(
+            store,
+            workspace_root,
+            canon_cwd,
+            want_clippy,
+            want_no_deps,
+            extra_args,
+            &selection,
+            use_all_targets,
+            manifest_path,
+            target_files,
+            max_sev,
+            budget,
+            None,
+            editor_overlay,
+        )?;
+        let ws_meta = workspace_metadata(workspace_root, manifest_path, budget).unwrap_or_default();
+        if requested_pkgs.is_empty() {
+            requested_pkgs = ws_meta.all_pkgs.clone();
+        }
+        let mut seen_targets =
+            resolve_cargo_event_targets(&res.seen_events, &ws_meta.manifest_to_pkg, true);
+        let error_targets =
+            resolve_cargo_event_targets(&res.error_events, &ws_meta.manifest_to_pkg, false);
+        seen_targets.extend(error_targets);
+        targets_checked = seen_targets.iter().cloned().collect();
+        if !use_all_targets && target_files.is_empty() {
+            let mut skipped_set = BTreeSet::new();
+            for pkg in &requested_pkgs {
+                if let Some(non_def) = ws_meta.pkg_non_default_targets.get(pkg) {
+                    skipped_set.extend(non_def.iter().cloned());
+                }
+            }
+            targets_skipped = skipped_set.into_iter().collect();
+        }
+        if res.failed {
+            let seen_pkgs =
+                resolve_cargo_event_packages(&res.seen_events, &ws_meta.manifest_to_pkg);
+            let error_pkgs =
+                resolve_cargo_event_packages(&res.error_events, &ws_meta.manifest_to_pkg);
+            if !requested_pkgs.is_empty() {
+                let mut checked_set: BTreeSet<String> = BTreeSet::new();
+                let mut unchecked_set: BTreeSet<String> = BTreeSet::new();
+                let mut unchecked_tset: BTreeSet<String> = BTreeSet::new();
+                for pkg in &requested_pkgs {
+                    if seen_pkgs.contains(pkg) {
+                        checked_set.insert(pkg.clone());
+                    } else {
+                        unchecked_set.insert(pkg.clone());
+                    }
+                    if let Some(def) = ws_meta.pkg_default_targets.get(pkg) {
+                        for t in def {
+                            if !seen_targets.contains(t) {
+                                unchecked_tset.insert(t.clone());
+                                unchecked_set.insert(pkg.clone());
+                            }
+                        }
+                    }
+                    if use_all_targets
+                        && let Some(non_def) = ws_meta.pkg_non_default_targets.get(pkg)
+                    {
+                        for t in non_def {
+                            if !seen_targets.contains(t) {
+                                unchecked_tset.insert(t.clone());
+                                unchecked_set.insert(pkg.clone());
+                            }
+                        }
                     }
                 }
-                let mut seen_targets =
-                    resolve_cargo_event_targets(&seen_events, &scope.manifest_to_pkg, true);
-                seen_targets.extend(resolve_cargo_event_targets(
-                    &error_events,
-                    &scope.manifest_to_pkg,
-                    false,
-                ));
-                targets_checked = seen_targets.into_iter().collect();
-                let errors_here: HashSet<PathBuf> = items
+                checked_set.extend(error_pkgs);
+                checked_packages = checked_set.into_iter().collect();
+                unchecked_packages = unchecked_set.into_iter().collect();
+                targets_unchecked = unchecked_tset.into_iter().collect();
+            }
+            if !target_files.is_empty() && !unchecked_packages.is_empty() {
+                let errors_here: HashSet<PathBuf> = res
+                    .diags
                     .iter()
                     .filter(|d| d.severity == "error")
                     .map(|d| {
@@ -7652,35 +7621,150 @@ fn run_cargo_diag(
                     .collect();
                 unverified_files = target_files
                     .iter()
-                    .filter(|p| !scope.covered.contains(*p) && !errors_here.contains(*p))
+                    .filter(|p| !errors_here.contains(*p))
                     .map(|p| display_path(p, canon_cwd))
                     .collect();
-                if failed {
-                    let seen_pkgs =
-                        resolve_cargo_event_packages(&seen_events, &scope.manifest_to_pkg);
-                    let error_pkgs =
-                        resolve_cargo_event_packages(&error_events, &scope.manifest_to_pkg);
-                    let mut checked_set: BTreeSet<String> = BTreeSet::new();
-                    let mut unchecked_set: BTreeSet<String> = BTreeSet::new();
-                    for pkg in &requested_pkgs {
-                        if seen_pkgs.contains(pkg) {
-                            checked_set.insert(pkg.clone());
-                        } else {
-                            unchecked_set.insert(pkg.clone());
-                        }
-                    }
-                    checked_set.extend(error_pkgs);
-                    checked_packages = checked_set.into_iter().collect();
-                    unchecked_packages = unchecked_set.into_iter().collect();
-                    if !unchecked_packages.is_empty() || !unverified_files.is_empty() {
-                        items.extend(other_errors);
-                        items.sort();
-                        items.dedup();
+            }
+            if !unchecked_packages.is_empty() || !unverified_files.is_empty() {
+                res.diags.extend(res.other_errors);
+                res.diags.sort();
+                res.diags.dedup();
+            }
+        }
+        (res.diags, res.failed, res.other_failed)
+    } else {
+        let mut scope =
+            CargoCheckScope::from_metadata(workspace_root, manifest_path, target_files, budget)?;
+        let requested_pkgs: BTreeSet<String> = scope
+            .packages
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        checked_packages = requested_pkgs.iter().cloned().collect();
+        if scope.packages.is_empty() {
+            unverified_files = target_files
+                .iter()
+                .map(|p| display_path(p, canon_cwd))
+                .collect();
+            (Vec::new(), false, false)
+        } else {
+            let pkg_selection: Vec<OsString> = scope
+                .packages
+                .iter()
+                .flat_map(|p| [OsString::from("-p"), p.clone()])
+                .collect();
+            let (first_sel, first_all) = if want_all_targets || force_all_targets {
+                (pkg_selection.clone(), true)
+            } else {
+                scope.initial_check_args(target_files, &pkg_selection, editor_buffers)
+            };
+            let first_res = run_cargo_once(
+                store,
+                workspace_root,
+                canon_cwd,
+                want_clippy,
+                want_no_deps,
+                extra_args,
+                &first_sel,
+                first_all,
+                manifest_path,
+                target_files,
+                max_sev,
+                budget,
+                Some(&mut scope),
+                editor_overlay,
+            )?;
+            let mut items = first_res.diags;
+            let mut other_errors = first_res.other_errors;
+            let mut failed = first_res.failed;
+            let mut other = first_res.other_failed;
+            let mut seen_events = first_res.seen_events;
+            let mut error_events = first_res.error_events;
+            if !first_all && !failed {
+                let errors_so_far: HashSet<PathBuf> = items
+                    .iter()
+                    .filter(|d| d.severity == "error")
+                    .map(|d| {
+                        let p = canon_cwd.join(&d.file);
+                        fs::canonicalize(&p).unwrap_or(p)
+                    })
+                    .collect();
+                let uncovered = target_files
+                    .iter()
+                    .any(|p| !scope.covered.contains(p) && !errors_so_far.contains(p));
+                if uncovered {
+                    let more_res = run_cargo_once(
+                        store,
+                        workspace_root,
+                        canon_cwd,
+                        want_clippy,
+                        want_no_deps,
+                        extra_args,
+                        &pkg_selection,
+                        true,
+                        manifest_path,
+                        target_files,
+                        max_sev,
+                        budget,
+                        Some(&mut scope),
+                        editor_overlay,
+                    )?;
+                    items.extend(more_res.diags);
+                    items.sort();
+                    items.dedup();
+                    other_errors.extend(more_res.other_errors);
+                    failed |= more_res.failed;
+                    other |= more_res.other_failed;
+                    seen_events.extend(more_res.seen_events);
+                    error_events.extend(more_res.error_events);
+                }
+            }
+            let mut seen_targets =
+                resolve_cargo_event_targets(&seen_events, &scope.manifest_to_pkg, true);
+            seen_targets.extend(resolve_cargo_event_targets(
+                &error_events,
+                &scope.manifest_to_pkg,
+                false,
+            ));
+            targets_checked = seen_targets.into_iter().collect();
+            let errors_here: HashSet<PathBuf> = items
+                .iter()
+                .filter(|d| d.severity == "error")
+                .map(|d| {
+                    let p = canon_cwd.join(&d.file);
+                    fs::canonicalize(&p).unwrap_or(p)
+                })
+                .collect();
+            unverified_files = target_files
+                .iter()
+                .filter(|p| !scope.covered.contains(*p) && !errors_here.contains(*p))
+                .map(|p| display_path(p, canon_cwd))
+                .collect();
+            if failed {
+                let seen_pkgs = resolve_cargo_event_packages(&seen_events, &scope.manifest_to_pkg);
+                let error_pkgs =
+                    resolve_cargo_event_packages(&error_events, &scope.manifest_to_pkg);
+                let mut checked_set: BTreeSet<String> = BTreeSet::new();
+                let mut unchecked_set: BTreeSet<String> = BTreeSet::new();
+                for pkg in &requested_pkgs {
+                    if seen_pkgs.contains(pkg) {
+                        checked_set.insert(pkg.clone());
+                    } else {
+                        unchecked_set.insert(pkg.clone());
                     }
                 }
-                (items, failed, other)
+                checked_set.extend(error_pkgs);
+                checked_packages = checked_set.into_iter().collect();
+                unchecked_packages = unchecked_set.into_iter().collect();
+                if !unchecked_packages.is_empty() || !unverified_files.is_empty() {
+                    items.extend(other_errors);
+                    items.sort();
+                    items.dedup();
+                }
             }
-        };
+            (items, failed, other)
+        }
+    };
 
     store.count("diag_cargo", 1);
     Ok(DiagRunResult {
@@ -7716,7 +7800,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let mut packages: Vec<OsString> = Vec::new();
     let mut max_sev: u8 = 2; // error + warning
     let mut json_out = false;
-    let mut timeout_secs = DIAG_TIMEOUT_SECS;
+    let mut timeout_secs: Option<u64> = None;
     let mut raw_manifest: Option<PathBuf> = None;
     let mut files_arg: Vec<PathBuf> = Vec::new();
 
@@ -7766,10 +7850,10 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 let v = next_flag_value(args, &mut i, "--timeout")?
                     .to_str()
                     .context("non-UTF-8 --timeout")?;
-                timeout_secs = parse_timeout(v)?;
+                timeout_secs = Some(parse_timeout(v)?);
             }
             s if s.starts_with("--timeout=") => {
-                timeout_secs = parse_timeout(&s["--timeout=".len()..])?;
+                timeout_secs = Some(parse_timeout(&s["--timeout=".len()..])?);
             }
             s if s.starts_with('-') => {
                 bail!("unknown option `{s}` for `jato diag` (run `jato diag --help`)")
@@ -7789,9 +7873,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         bail!("`--no-deps` is only supported with `--clippy`");
     }
 
-    let deadline = started
-        .checked_add(Duration::from_secs(timeout_secs.min(MAX_TIMEOUT_SECS)))
-        .unwrap_or_else(|| Instant::now() + Duration::from_secs(DIAG_TIMEOUT_SECS));
+    let budget = DiagBudget::from_cli(started, timeout_secs, want_clippy);
     let cwd = env::current_dir()?;
     let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
     let manifest_path = raw_manifest
@@ -7868,77 +7950,80 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         .filter_map(|p| fs::metadata(p).ok().map(|m| (p.clone(), Stamp::of(&m))))
         .collect();
 
-    let run = if !force_check {
-        match try_direct_diag(
-            &mut store,
-            &workspace_root,
-            &canon_cwd,
-            &target_files,
-            &packages,
-            workspace_all,
-            all_targets,
-            want_clippy,
-            &extra_args,
-            max_sev,
-            deadline,
-            timeout_secs,
-            &editor_buffers,
-            editor_overlay.as_ref(),
-        )? {
-            DirectOutcome::Complete(res) => *res,
-            DirectOutcome::Fallback(reason) => {
-                store.count(fallback_counter(reason), 1);
-                crate::command::log("diag", format_args!("Cargo fallback: {reason}"));
-                let force_all_targets = matches!(
-                    reason,
-                    "missing upstream workspace CheckPlan" | "missing test-harness CheckPlan"
-                ) && (all_targets
-                    || (packages.is_empty() && !workspace_all));
-                let mut res = run_cargo_diag(
-                    &mut store,
-                    &workspace_root,
-                    &canon_cwd,
-                    &target_files,
-                    &packages,
-                    manifest_path.as_deref(),
-                    false,
-                    all_targets,
-                    force_all_targets,
-                    want_clippy,
-                    want_no_deps,
-                    &extra_args,
-                    max_sev,
-                    deadline,
-                    timeout_secs,
-                    &editor_buffers,
-                    editor_overlay.as_ref(),
-                )?;
-                res.fallback_reason = Some(reason);
-                res
+    let run_res: Result<DiagRunResult> = (|| {
+        if !force_check {
+            match try_direct_diag(
+                &mut store,
+                &workspace_root,
+                &canon_cwd,
+                &target_files,
+                &packages,
+                workspace_all,
+                all_targets,
+                want_clippy,
+                &extra_args,
+                max_sev,
+                &budget,
+                &editor_buffers,
+                editor_overlay.as_ref(),
+            )? {
+                DirectOutcome::Complete(res) => Ok(*res),
+                DirectOutcome::Fallback(reason) => {
+                    store.count(fallback_counter(reason), 1);
+                    crate::command::log("diag", format_args!("Cargo fallback: {reason}"));
+                    let force_all_targets = matches!(
+                        reason,
+                        "missing upstream workspace CheckPlan" | "missing test-harness CheckPlan"
+                    ) && (all_targets
+                        || (packages.is_empty() && !workspace_all));
+                    let mut res = run_cargo_diag(
+                        &mut store,
+                        &workspace_root,
+                        &canon_cwd,
+                        &target_files,
+                        &packages,
+                        manifest_path.as_deref(),
+                        false,
+                        all_targets,
+                        force_all_targets,
+                        want_clippy,
+                        want_no_deps,
+                        &extra_args,
+                        max_sev,
+                        &budget,
+                        &editor_buffers,
+                        editor_overlay.as_ref(),
+                    )?;
+                    res.fallback_reason = Some(reason);
+                    Ok(res)
+                }
             }
+        } else {
+            store.count("diag_fb_forced", 1);
+            run_cargo_diag(
+                &mut store,
+                &workspace_root,
+                &canon_cwd,
+                &target_files,
+                &packages,
+                manifest_path.as_deref(),
+                true,
+                all_targets,
+                false,
+                want_clippy,
+                want_no_deps,
+                &extra_args,
+                max_sev,
+                &budget,
+                &editor_buffers,
+                None,
+            )
         }
-    } else {
-        store.count("diag_fb_forced", 1);
-        run_cargo_diag(
-            &mut store,
-            &workspace_root,
-            &canon_cwd,
-            &target_files,
-            &packages,
-            manifest_path.as_deref(),
-            true,
-            all_targets,
-            false,
-            want_clippy,
-            want_no_deps,
-            &extra_args,
-            max_sev,
-            deadline,
-            timeout_secs,
-            &editor_buffers,
-            None,
-        )?
-    };
+    })();
+    if budget.was_slow_reported() {
+        store.count("diag_slow_goal", 1);
+    }
+    let run = run_res?;
 
     // Confirm no selected saved file changed on disk mid-run, and no dirty
     // editor buffer changed mid-run.
@@ -7997,6 +8082,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         }
         if let Some(reason) = run.fallback_reason {
             payload["fallback_reason"] = json!(reason);
+        }
+        if budget.was_slow_reported() {
+            payload["slow_goal_exceeded"] = json!(true);
         }
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
@@ -8770,5 +8858,51 @@ exclude = ["crates/skipped"]
         assert!(effective_extra_args(&plan, &deny).is_empty());
         let pedantic = os(&["-W", "clippy::pedantic"]);
         assert_eq!(effective_extra_args(&plan, &pedantic), pedantic.as_slice());
+    }
+
+    #[test]
+    fn diag_budget_soft_goal_reports_once_and_lets_command_finish() {
+        assert_eq!(
+            format_slow_notice("rustc", 600, 380.24, 64),
+            "jato: diag still checking with rustc after 600 s (host load 380.2 on 64 CPUs); letting it finish (pass --timeout SECS for a hard limit)"
+        );
+        assert_eq!(
+            format_slow_notice("clippy", 605, 0.0, 0),
+            "jato: diag still checking with clippy after 605 s; letting it finish (pass --timeout SECS for a hard limit)"
+        );
+
+        let budget = DiagBudget::new(Instant::now(), None, Duration::from_millis(40), "rustc");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.12; printf 'finished-ok'"]);
+        let (st, out, _err) = capture_command_with_budget(cmd, Path::new("/"), &budget)
+            .expect("soft goal must not kill");
+        assert!(st.success());
+        assert_eq!(out, b"finished-ok");
+        assert!(budget.was_slow_reported());
+
+        // Subsequent step under the same budget also succeeds cleanly without error.
+        budget.check_before_step().unwrap();
+        let mut cmd2 = Command::new("sh");
+        cmd2.args(["-c", "printf 'second-ok'"]);
+        let (st2, out2, _) = capture_command_with_budget(cmd2, Path::new("/"), &budget).unwrap();
+        assert!(st2.success());
+        assert_eq!(out2, b"second-ok");
+    }
+
+    #[test]
+    fn diag_budget_explicit_timeout_kills_and_bails() {
+        let started = Instant::now();
+        let budget = DiagBudget::new(started, Some(1), Duration::from_millis(10), "rustc");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let err = capture_command_with_budget(cmd, Path::new("/"), &budget)
+            .expect_err("explicit --timeout must abort");
+        assert!(
+            err.to_string()
+                .contains("timed out after 1 s checking with rustc"),
+            "unexpected error: {err:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(!budget.was_slow_reported());
     }
 }

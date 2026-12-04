@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.21
+
+- [x] Change `jato diag`'s default 600 s wait from a hard kill to a soft reporting goal (`DiagBudget` in `src/diag.rs`, `diag_slow_goal` in `src/main.rs`, `tests/cargo.rs`): report once to stderr with live host load and let active `rustc`/`clippy`/`jato check` finish (adding `slow_goal_exceeded: true` to `--json` and `diag_slow_goal` to `jato stats`), while keeping explicit `--timeout SECS` as a hard process-group kill deadline.
+
 ## 0.22.20
 
 - [x] Close `left_to_cargo_no_prior` / `left_to_cargo_evicted` when a populated target holds another verified recorded build in `.jato-builds-v16` by falling back to `command::rest_on()` inside `session::build()` and `session::ready()` (`src/session.rs`, `tests/cargo.rs`).
