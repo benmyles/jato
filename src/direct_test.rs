@@ -3021,6 +3021,30 @@ fn is_target_bin_exe_val(v: &[u8], reloc_roots: &Roots, effective_target: &Path)
         .is_some_and(|u| Path::new(OsStr::from_bytes(&u)).starts_with(effective_target))
 }
 
+fn plan_feature_cfgs(plan: &BuildPlan) -> BTreeSet<Vec<u8>> {
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while i < plan.args.len() {
+        let a = plan.args[i].as_slice();
+        if a == b"--cfg" {
+            if let Some(v) = plan.args.get(i + 1)
+                && v.starts_with(b"feature=")
+            {
+                out.insert(v.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix(b"--cfg=")
+            && v.starts_with(b"feature=")
+        {
+            out.insert(v.to_vec());
+        }
+        i += 1;
+    }
+    out
+}
+
 fn fallback_log(store: &mut Store, reason: &str) {
     store.count("direct_test_cargo", 1);
     store.settle();
@@ -3234,12 +3258,40 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                         bin_name.replace('-', "_"),
                     ))
                 });
-            let Some(cands) = cands.filter(|c| c.len() == 1) else {
+            let target_feats = plan_feature_cfgs(&plans[target_idx]);
+            let chosen = cands.and_then(|c| {
+                if c.len() == 1 {
+                    return Some(c[0]);
+                }
+                let by_feat: Vec<usize> = c
+                    .iter()
+                    .copied()
+                    .filter(|&i| plan_feature_cfgs(&plans[i]) == target_feats)
+                    .collect();
+                if by_feat.len() == 1 {
+                    return Some(by_feat[0]);
+                }
+                let live_d = reloc_roots
+                    .unmark(v)
+                    .and_then(|u| digest_file_fast(Path::new(OsStr::from_bytes(&u)), &stamps));
+                if let Some(ld) = live_d {
+                    let by_live: Vec<usize> = c
+                        .iter()
+                        .copied()
+                        .filter(|&i| plans[i].primary_artifact_digest == Some(ld))
+                        .collect();
+                    if by_live.len() == 1 {
+                        return Some(by_live[0]);
+                    }
+                }
+                None
+            });
+            let Some(bidx) = chosen else {
                 fallback_log(&mut store, "missing BuildPlan for CARGO_BIN_EXE dependency");
                 return Ok(None);
             };
-            selected.insert(cands[0]);
-            bin_exe_deps.push((k.clone(), v.clone(), cands[0]));
+            selected.insert(bidx);
+            bin_exe_deps.push((k.clone(), v.clone(), bidx));
         }
     }
 
@@ -3411,10 +3463,10 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         dirty.insert(d);
     }
 
-    // If any `CARGO_BIN_EXE_*` binary is not verified live at its recorded
-    // `effective_target` path (e.g. cold worktree where it will be materialized
-    // in `overlay_target` instead of `effective_target`), mark `target_idx` dirty
-    // so compile-time `env!("CARGO_BIN_EXE_*")` gets rewritten to the overlay path.
+    // Check whether all `CARGO_BIN_EXE_*` binaries and the test binary itself
+    // are verified live at their recorded `effective_target` paths.
+    let target_live_ok =
+        verified_live_ws_deps.contains_key(&plans[target_idx].primary_artifact_rel);
     let bins_live_ok = bin_exe_deps.iter().all(|(_, raw_val, bidx)| {
         verified_live_ws_deps.contains_key(&plans[*bidx].primary_artifact_rel)
             && reloc_roots.unmark(raw_val).is_some_and(|u| {
@@ -3424,6 +3476,24 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                     .is_some_and(|exp| digest_file_fast(p, &stamps) == Some(exp))
             })
     });
+
+    // When 0 crates are dirty and the live target/binary artifacts are missing
+    // on disk (e.g. fresh unedited checkout or `rm -rf target`), defer cleanly
+    // to Cargo / `session::ready()` so a whole-build `build_hit` restores
+    // `target/` in place and keeps `tests_cache` roots aligned on `target/`.
+    if dirty.is_empty() && (!target_live_ok || !bins_live_ok) {
+        log(
+            "direct-test",
+            "clean target missing on disk: deferring to whole-build restore",
+        );
+        return Ok(None);
+    }
+
+    // When crates are dirty and any `CARGO_BIN_EXE_*` binary is not verified
+    // live at its recorded `effective_target` path (e.g. edited cold worktree
+    // where it will be rebuilt/materialized in the overlay), mark `target_idx`
+    // dirty so compile-time `env!("CARGO_BIN_EXE_*")` is rewritten to the
+    // overlay path.
     if !bins_live_ok {
         dirty.insert(target_idx);
     }
@@ -3469,8 +3539,6 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
     };
 
     // ---- FAST PATH: 0 dirty crates & live binary verified on disk! ---------
-    let target_live_ok =
-        verified_live_ws_deps.contains_key(&plans[target_idx].primary_artifact_rel);
     if dirty.is_empty() && target_live_ok && bins_live_ok {
         let exe_path = effective_target.join(&plans[target_idx].primary_artifact_rel);
         let Some(runtime_env) = crate::direct_exec::build_runtime_env(&exec_target, &reloc_roots)
@@ -4192,6 +4260,10 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         return Ok(None);
     };
     for (env_key, _, bidx) in &bin_exe_deps {
+        let key_os = OsStr::from_bytes(env_key);
+        if !runtime_env.contains_key(key_os) {
+            continue;
+        }
         let bplan = &plans[*bidx];
         let bpath = if let Some((p, _)) = produced_artifacts.get(&bplan.produced_stem) {
             Some(p.clone())
@@ -4201,7 +4273,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             None
         };
         if let Some(p) = bpath {
-            runtime_env.insert(OsString::from_vec(env_key.clone()), p.into_os_string());
+            runtime_env.insert(key_os.to_os_string(), p.into_os_string());
         }
     }
     if !materialized_dirs.is_empty() {

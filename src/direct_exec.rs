@@ -14,7 +14,7 @@ use crate::observe::Report;
 use crate::roots::{self, Roots};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -22,7 +22,8 @@ use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 /// Key prefix inside `index-v3.mdbx`'s `check_plans` sub-DB, disjoint from
 /// `diag.rs`'s `SCOPE_WORKSPACE = 0` and `SCOPE_REPO = 1`.
@@ -806,12 +807,55 @@ fn resolve_cargo_env(saved: Option<&[u8]>) -> Option<OsString> {
     Some(cargo)
 }
 
+/// Cargo 1.94.0+ forwards `CARGO_BIN_EXE_<name>` to integration test binaries
+/// at runtime as well as to `rustc` at compile time; earlier Cargo versions
+/// (including our 1.89.0 MSRV) pass it only at compile time.
+fn cargo_sets_runtime_bin_exe(cargo_exe: Option<&OsStr>) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<OsString, bool>>> = OnceLock::new();
+    let Some(exe) = cargo_exe else {
+        return true;
+    };
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(exe) {
+        return cached;
+    }
+    let sets = Command::new(exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| {
+            let text = String::from_utf8(o.stdout).ok()?;
+            let ver = text.split_whitespace().nth(1)?;
+            let mut parts = ver.split('.');
+            let major: u32 = parts.next()?.parse().ok()?;
+            let minor: u32 = parts
+                .next()?
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()?;
+            Some(major > 1 || (major == 1 && minor >= 94))
+        })
+        .unwrap_or(true);
+    map.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(exe.to_os_string(), sets);
+    sets
+}
+
 pub(crate) fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<Env> {
     let mut env_map: Env = own_environment().collect();
-    if let Some(cargo) = resolve_cargo_env(target.cargo_exe.as_deref()) {
+    let cargo = resolve_cargo_env(target.cargo_exe.as_deref());
+    let runtime_bin_exe = cargo_sets_runtime_bin_exe(cargo.as_deref());
+    if let Some(cargo) = cargo {
         env_map.insert(OsString::from("CARGO"), cargo);
     }
     for (k, marked_v) in &target.extra_env {
+        if !runtime_bin_exe && k.starts_with(b"CARGO_BIN_EXE_") {
+            continue;
+        }
         let unmarked = roots.unmark(marked_v)?;
         let key = OsString::from_vec(k.clone());
         if cargo_default_if_absent_env(k) && env_map.contains_key(&key) {
