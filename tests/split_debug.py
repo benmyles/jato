@@ -107,3 +107,29 @@ sentinel.write_bytes(b"preexisting different debug file")
 collision = build(d, "declined-handoff", whole=False)
 assert "[leaf] stored:" in collision and "[leaf] given the compiler" not in collision, collision
 assert sentinel.read_bytes() == b"preexisting different debug file"
+
+# A newer donor and an older native session coexist in the same warm target.
+# Verify the linked executable and every referenced split DWARF companion.
+env["JATO_ACCELERATE"] = "1"
+env["JATO_CACHE_DIR"] = str(base / "warm-cache")
+warm = base / "warm"
+donor = base / "donor"
+for root in (warm, donor):
+    shutil.copytree(a, root, ignore=shutil.ignore_patterns("target"))
+    (root / "leaf/src/lib.rs").write_text(
+        "mod one; mod two; mod three; pub fn n()->u32 {one::f()+two::f()+three::f()}"
+    )
+
+
+def terms(root, one, two, three):
+    for name, expr in (("one", one), ("two", two), ("three", three)):
+        (root / f"leaf/src/{name}.rs").write_text(f"#[inline(never)] pub fn f()->u32 {{ {expr} }}")
+
+
+terms(warm, 10, 60, "8")
+build(warm, "warm-original", whole=False)
+terms(donor, 20, 50, "8")
+build(donor, "warm-donor", whole=False)
+terms(warm, 20, 50, "7+1")
+merged = build(warm, "warm-merged", whole=False)
+assert "[leaf] offered a newer, closer session" in merged, merged

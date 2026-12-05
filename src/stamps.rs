@@ -142,9 +142,11 @@ pub const COUNTER_NAMES: &[&str] = &[
     "state_variant_saved",
     "state_older_given",
     "state_clone_bytes",
+    "state_warm_given",
 ];
 
-const MAX_COUNTERS: usize = 96;
+// The entire 4096-byte header is reserved in every existing v3 store.
+const MAX_COUNTERS: usize = 128;
 const _: () = assert!(COUNTER_NAMES.len() <= MAX_COUNTERS);
 
 /// Look up the lock-free header counter slot for `name`, if it is a known hot counter.
@@ -769,6 +771,7 @@ mod tests {
         assert_eq!(counter_slot("state_variant_saved"), Some(93));
         assert_eq!(counter_slot("state_older_given"), Some(94));
         assert_eq!(counter_slot("state_clone_bytes"), Some(95));
+        assert_eq!(counter_slot("state_warm_given"), Some(96));
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());
     }

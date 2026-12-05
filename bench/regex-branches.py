@@ -15,7 +15,7 @@ import time
 OLD = "4226f214c56e584304520adb9080bcc4c792390e"
 NEW = "fde4946d4a3cb367338a21493ec91ec7106a12b4"
 STATES = [(OLD, 0), (NEW, 0), (OLD, 1), (NEW, 2)]
-COUNTERS = ("hit", "miss", "state_given", "state_variant_saved", "state_older_given", "state_clone_bytes")
+COUNTERS = ("hit", "miss", "state_given", "state_variant_saved", "state_older_given", "state_clone_bytes", "state_warm_given")
 
 
 def git(root, *args):
@@ -88,6 +88,10 @@ def main():
     args.add_argument("--runs", type=int, default=3)
     args.add_argument("--scratch", type=Path, default=Path("/var/tmp"))
     args.add_argument("--defaults", action="store_true", help="include whole builds and normal recording policies")
+    args.add_argument("--warm-merge", action="store_true",
+                      help="build each revision, then merge the edited update into the first populated target")
+    args.add_argument("--baseline-opt-in", action="store_true",
+                      help="enable JATO_ACCELERATE on the baseline binary as well")
     options = args.parse_args()
     binaries = {"cargo": shutil.which("cargo"), "baseline": options.baseline.resolve(),
                 "candidate": options.candidate.resolve()}
@@ -110,22 +114,28 @@ def main():
             home.mkdir()
             (home / "registry").symlink_to(registry.resolve(), target_is_directory=True)
         for run in range(options.runs):
-            for step, commit in enumerate(commits):
-                checkouts = {label: root / f"{label}-{run}-{step}" for label in binaries}
+            sequence = (0, 1, 3) if options.warm_merge else range(len(commits))
+            for step, source in enumerate(sequence):
+                warm = options.warm_merge and step == 2
+                destination = 0 if warm else step
+                checkouts = {label: root / f"{label}-{run}-{destination}" for label in binaries}
                 for work in checkouts.values():
-                    git(repo, "worktree", "add", "-q", "--detach", str(work), commit)
+                    if warm:
+                        git(work, "checkout", "-q", "--detach", commits[source])
+                    else:
+                        git(repo, "worktree", "add", "-q", "--detach", str(work), commits[source])
                 with ThreadPool(processes=len(binaries)) as pool:
                     pending = []
                     for label, command in binaries.items():
                         work = checkouts[label]
                         env = dict(base, CARGO_HOME=str(root / f"{label}-cargo"),
                                    JATO_CACHE_DIR=str(root / f"{label}-{run}-cache"),
-                                   JATO_ACCELERATE="1" if label == "candidate" else "0")
+                                   JATO_ACCELERATE="1" if label == "candidate" or (label == "baseline" and options.baseline_opt_in) else "0")
                         pending.append((label, pool.apply_async(lane, (command, env, work, label))))
                     for label, future in pending:
                         rows.append(dict(contender=label, run=run, step=step, **future.get()))
                 outputs = {row["output"] for row in rows[-len(binaries):]}
-                expected = f"{144667 if STATES[step][0] == OLD else 162226} {STATES[step][1]}"
+                expected = f"{144667 if STATES[source][0] == OLD else 162226} {STATES[source][1]}"
                 if outputs != {expected}:
                     raise ValueError(f"step {step + 1} returned {outputs}, expected {expected}")
     print(json.dumps(rows, indent=2))

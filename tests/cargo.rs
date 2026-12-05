@@ -236,6 +236,21 @@ fn spawn_retry_etxtbsy(cmd: &mut Command) -> std::process::Child {
 }
 
 fn output_retry_etxtbsy(cmd: &mut Command) -> Output {
+    // Shell launchers inspect PWD and OLDPWD on startup. Isolate fixture
+    // commands from the parent shell's checkout while honoring an explicit
+    // environment override in a test.
+    if let Some(dir) = cmd
+        .get_current_dir()
+        .filter(|dir| dir.is_absolute())
+        .map(Path::to_owned)
+    {
+        if !cmd.get_envs().any(|(key, _)| key == "PWD") {
+            cmd.env("PWD", dir);
+        }
+        if !cmd.get_envs().any(|(key, _)| key == "OLDPWD") {
+            cmd.env_remove("OLDPWD");
+        }
+    }
     for attempt in 0..40 {
         match cmd.output() {
             Ok(out) => return out,
@@ -602,15 +617,31 @@ fn a_build_whose_program_names_its_checkout_is_started_from_in_another() {
 
 #[test]
 fn a_path_cargo_must_escape_keeps_its_results_where_they_were_made() {
-    let p = Project::named("project with spaces");
-    assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n");
-    p.clean();
-    let (hits, misses) = p.during(|| assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n"));
-    if observes() {
-        assert_eq!((hits, misses), (2, 0), "{}", p.stats());
+    for mode in ["0", "1"] {
+        let p = Project::named("project with spaces");
+        let run = |root: &Path| {
+            success(
+                p.command_in(root)
+                    .env("JATO_ACCELERATE", mode)
+                    .args(["run", "-q"]),
+            )
+            .stdout
+        };
+        assert_eq!(run(&p.root), b"one:none\n");
+        p.clean();
+        let (hits, misses) = p.during(|| assert_eq!(run(&p.root), b"one:none\n"));
+        if observes() {
+            assert_eq!((hits, misses), (2, 0), "{}", p.stats());
+        }
+        write(p.root.join("leaf/src/text file"), "two");
+        assert_eq!(run(&p.root), b"two:none\n");
+        let copy = p.temp.path().join("another checkout with spaces");
+        populate(&copy);
+        write(copy.join("leaf/src/text file"), "three");
+        assert_eq!(run(&copy), b"three:none\n");
+        assert_eq!(p.count("state_variant_saved"), 0);
+        assert_eq!(p.count("state_warm_given"), 0);
     }
-    write(p.root.join("leaf/src/text file"), "two");
-    assert_eq!(p.run(&["run", "-q"]).stdout, b"two:none\n");
 }
 
 /// A project in `dir/ws` that takes a crate from beside itself, `dir/shared`,
@@ -17322,5 +17353,217 @@ fn a_versioned_native_compiler_selected_by_the_build_script_is_cached() {
         ))
         .stdout,
         b"42\n"
+    );
+}
+
+#[test]
+fn a_newer_closer_saved_state_can_supply_a_warm_compiler() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let sibling = p.temp.path().join("donor");
+    populate(&sibling);
+    let trace = p.temp.path().join("session-trace");
+    let nightly = std::env::var_os("JATO_TEST_NIGHTLY");
+    let slow = p.temp.path().join("slow/rustc");
+    if nightly.is_some() {
+        write(
+            &slow,
+            "#!/bin/sh\nsleep 0.25\nexec \"$JATO_TEST_REAL_NIGHTLY\" \"$@\"\n",
+        );
+        fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let sources = |root: &Path, branch: i32, edit: i32| {
+        write(
+            root.join("leaf/src/lib.rs"),
+            "mod a; mod b; mod c; pub fn value() -> String {format!(\"{} {} {}\", a::n(),b::n(),c::n())}",
+        );
+        for (file, n) in [("a", branch), ("b", branch + 1), ("c", edit)] {
+            write(
+                root.join(format!("leaf/src/{file}.rs")),
+                &format!("#[inline(never)] pub fn n() -> i32 {{ {n} }}"),
+            );
+        }
+    };
+    let build = |root: &Path| {
+        let mut cmd = p.command_in(root);
+        cmd.env("JATO_ACCELERATE", "1")
+            .env("JATO_KEEP_FOR", "600")
+            .env("JATO_LOG", &trace);
+        if let Some(rustc) = nightly.as_deref() {
+            cmd.env("CARGO", Path::new(rustc).with_file_name("cargo"))
+                .env("RUSTC", &slow)
+                .env("JATO_TEST_REAL_NIGHTLY", rustc)
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env("RUSTFLAGS", "-Zincremental-verify-ich -Zincremental-info");
+        }
+        let result = success(cmd.arg("build"));
+        assert!(
+            !String::from_utf8_lossy(&result.stderr).contains("ignoring cache"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        success(&mut Command::new(root.join("target/debug/app"))).stdout
+    };
+    // Inspect only the newest finished session for this exact crate. Objects
+    // merely present in the donor session do not establish that rustc reused them.
+    let objects = |root: &Path| -> (PathBuf, Vec<(blake3::Hash, std::time::SystemTime)>) {
+        let inc = root.join("target/debug/incremental");
+        let crate_dir = fs::read_dir(inc)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("leaf-"))
+            .unwrap()
+            .path();
+        let session = fs::read_dir(crate_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_type().unwrap().is_dir()
+                    && e.file_name().to_string_lossy().starts_with("s-")
+                    && !e.file_name().to_string_lossy().ends_with("-working")
+            })
+            .map(|e| e.path())
+            .max()
+            .unwrap();
+        let files = fs::read_dir(&session)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension() == Some(OsStr::new("o")))
+            .map(|e| {
+                (
+                    blake3::hash(&fs::read(e.path()).unwrap()),
+                    e.metadata().unwrap().modified().unwrap(),
+                )
+            })
+            .collect();
+        (session, files)
+    };
+    sources(&p.root, 10, 0);
+    assert_eq!(build(&p.root), b"10 11 0\n");
+    let (original, local) = objects(&p.root);
+    fs::copy(p.root.join("Cargo.lock"), sibling.join("Cargo.lock")).unwrap();
+    sources(&sibling, 20, 0);
+    assert_eq!(build(&sibling), b"20 21 0\n");
+    let (foreign, donor) = objects(&sibling);
+    let given = p.count("state_warm_given");
+    sources(&p.root, 20, 1);
+    assert_eq!(build(&p.root), b"20 21 1\n");
+    assert!(
+        p.count("state_warm_given") > given,
+        "{}",
+        fs::read_to_string(&trace).unwrap()
+    );
+    if nightly.is_some() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let log = fs::read_to_string(&trace).unwrap();
+        let event = log
+            .lines()
+            .find(|line| line.contains("[leaf] offered a newer, closer session"))
+            .unwrap();
+        let (sec, ms) = event
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .split_once('.')
+            .unwrap();
+        // The log is written after all donor files are staged and before the
+        // paused compiler begins. Allow for its millisecond time resolution.
+        let handed = UNIX_EPOCH
+            + Duration::from_secs(sec.parse().unwrap())
+            + Duration::from_millis(ms.parse::<u64>().unwrap() + 1);
+        let (finished, merged) = objects(&p.root);
+        assert_ne!(finished, original);
+        assert_ne!(finished.file_name(), foreign.file_name());
+        assert!(
+            merged.iter().any(|(digest, when)| *when <= handed
+                && donor.iter().any(|(d, _)| d == digest)
+                && !local.iter().any(|(d, _)| d == digest)),
+            "rustc did not retain a donor-only object\n{log}"
+        );
+        assert!(
+            merged.iter().any(|(_, when)| *when > handed),
+            "the edited module was not generated"
+        );
+    }
+    let warm = p.count("state_warm_given");
+    sources(&p.root, 20, 2);
+    assert_eq!(build(&p.root), b"20 21 2\n");
+    assert_eq!(
+        p.count("state_warm_given"),
+        warm,
+        "closely related native state takes priority on ties"
+    );
+    sources(&p.root, 10, 3);
+    assert_eq!(build(&p.root), b"10 11 3\n");
+    assert_eq!(
+        p.count("state_warm_given"),
+        warm,
+        "an earlier donor must never displace the newest native session"
+    );
+}
+
+#[test]
+fn warm_session_uses_current_macro_listings_and_build_script_values() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = migration_project();
+    let lib = p.root.join("leaf/src/lib.rs");
+    let mut original = fs::read_to_string(&lib).unwrap();
+    original.push_str(
+        "\nmod part_one; mod part_two; pub const PAIR:(u8,u8)=(part_one::N,part_two::N);\n",
+    );
+    write(lib, &original);
+    let sources = |root: &Path, value| {
+        for name in ["part_one", "part_two"] {
+            write(
+                root.join(format!("leaf/src/{name}.rs")),
+                &format!("pub const N:u8={value};"),
+            );
+        }
+    };
+    sources(&p.root, 10);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "two editable modules"]);
+    let donor = p.temp.path().join("donor");
+    git(
+        &p.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            donor.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let trace = p.temp.path().join("macro-trace");
+    let build = |root: &Path| {
+        success(
+            p.command_in(root)
+                .env("JATO_ACCELERATE", "1")
+                .env("JATO_WHOLE_BUILDS", "0")
+                .env("JATO_LOG", &trace)
+                .arg("build"),
+        );
+        success(&mut Command::new(root.join("target/debug/app"))).stdout
+    };
+    assert_eq!(build(&p.root), b"base:first:base\n");
+    let change = |root: &Path, marker: &str| {
+        sources(root, 20);
+        write(root.join("leaf/assets").join(marker), "");
+        write(root.join("leaf/hidden.txt"), marker);
+        write(root.join("leaf/rule"), marker);
+    };
+    change(&donor, "donor");
+    assert_eq!(build(&donor), b"base,donor:donor:donor\n");
+    change(&p.root, "local");
+    assert_eq!(build(&p.root), b"base,local:local:local\n");
+    let evidence = fs::read_to_string(trace).unwrap();
+    assert!(
+        evidence.contains("[leaf] offered a newer, closer session"),
+        "{evidence}"
     );
 }

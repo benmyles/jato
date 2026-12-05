@@ -7265,9 +7265,42 @@ enum SavedState {
     None,
 }
 
-/// Before a compilation that has no saved state of rustc's to start from:
-/// give it the state kept for the same command and output directory, from
-/// this checkout or another. The compiler then recompiles what differs
+fn compiler_writing(crate_dir: &Path) -> bool {
+    fs::read_dir(crate_dir).map_or(true, |mut entries| {
+        entries.any(|e| {
+            e.map_or(true, |entry| {
+                entry.file_name().as_bytes().ends_with(b"-working")
+            })
+        })
+    })
+}
+
+/// Hold the donor's own lock while publishing it. Cover flock and the
+/// compiler's POSIX record lock without waiting for a current holder.
+fn session_publication_lock(path: &Path) -> Option<crate::ofd_lock::OfdLock> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.nlink() != 1 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    file.try_lock().ok()?;
+    let guard = crate::ofd_lock::OfdLock::try_lock_open(file, 0).ok()??;
+    let named = fs::symlink_metadata(path).ok()?;
+    (opened.dev() == named.dev() && opened.ino() == named.ino()).then_some(guard)
+}
+
+/// Offer a verified session for the same command and output directory. With
+/// a known local session, only a strictly closer, newer one can be offered
+/// alongside it; rustc chooses between the two. The compiler then recompiles what differs
 /// instead of everything. Checks the exact crate-hash session directory so a
 /// lib target never hides a same-named bin target's missing state.
 fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState {
@@ -7278,13 +7311,15 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
         return SavedState::None;
     }
     let kept = state_recipe(job, recipe);
-    let lots = crate::incremental::candidates(store, &kept, &job.roots, Some(directory));
+    let here_where = whereabouts(&job.roots);
+    let selection =
+        crate::incremental::candidates(store, &kept, &job.roots, Some((directory, &here_where)));
+    let lots = selection.records;
     let newest = lots
         .iter()
         .filter(|(_, m)| !m.inputs.is_empty())
         .map(|(c, m)| (m.saved_at, c.used))
         .max();
-    let here_where = whereabouts(&job.roots);
     for (candidate, manifest) in &lots {
         let Some(first) = manifest.saved.first() else {
             continue;
@@ -7308,10 +7343,19 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
         {
             continue;
         }
-        // The compiler's own state for this crate is better than any other.
-        if session
-            .parent()
-            .is_some_and(|crate_dir| finished_session(crate_dir).is_some())
+        let Some(parent) = session.parent() else {
+            continue;
+        };
+        let existing = finished_session(parent);
+        let eligible = |current: &Path| {
+            selection.warm.as_ref().is_some_and(|(key, against)| {
+                *key == candidate.key
+                    && against == current
+                    && session.file_name() > current.file_name()
+            })
+        };
+        if let Some(ref current) = existing
+            && (!eligible(current) || compiler_writing(parent))
         {
             return SavedState::Own;
         }
@@ -7335,9 +7379,6 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
         {
             continue;
         }
-        let Some(parent) = session.parent() else {
-            continue;
-        };
         if fs::create_dir_all(parent).is_err() {
             continue;
         }
@@ -7411,21 +7452,33 @@ fn give_saved_state(job: &Job, store: &mut Store, recipe: &Digest) -> SavedState
         if ready.is_none() {
             continue;
         }
-        let Some(lock) = lock else { continue };
-        if fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock)
-            .is_err()
-            || !crate::split_debug::publish_saved(job, store, &companions, staging.path(), &session)
-        {
+        let Some(_publication) = lock.as_deref().and_then(session_publication_lock) else {
+            continue;
+        };
+        // A native compiler may have begun or finished another session while
+        // the donor was staged. Preserve any new or unrecognized local state.
+        let now_local = finished_session(parent);
+        if let Some(live) = now_local.as_deref() {
+            if !eligible(live) || compiler_writing(parent) {
+                return SavedState::Own;
+            }
+        } else if existing.is_some() && compiler_writing(parent) {
+            return SavedState::None;
+        }
+        if !crate::split_debug::publish_saved(job, store, &companions, staging.path(), &session) {
             continue;
         }
         if cloned_bytes > 0 {
             store.count("state_clone_bytes", cloned_bytes);
         }
         store.touch(&candidate.key);
+        if now_local.is_some() {
+            store.count("state_warm_given", 1);
+            log(
+                job.name(),
+                "offered a newer, closer session alongside the compiler's local state",
+            );
+        }
         store.count("state_given", 1);
         if !manifest.inputs.is_empty()
             && newest.is_some_and(|n| n > (manifest.saved_at, candidate.used))
@@ -8294,6 +8347,21 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warm_publication_respects_session_locks_and_active_writers() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = root.path().join("s-session.lock");
+        let first = session_publication_lock(&lock).unwrap();
+        assert!(session_publication_lock(&lock).is_none());
+        drop(first);
+        assert!(session_publication_lock(&lock).is_some());
+        assert!(!compiler_writing(root.path()));
+        fs::create_dir(root.path().join("s-session-working")).unwrap();
+        assert!(compiler_writing(root.path()));
+        assert!(compiler_writing(&root.path().join("missing")));
+    }
 
     #[test]
     fn cargo_names_the_variables_it_watches_in_both_layouts() {

@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.27
+
+- [x] On an opt-in warm target, offer a strictly closer and newer recorded compiler session alongside the recognized local session. Preserve native priority on ties, active sessions, unknown provenance and older alternatives. Verify actual reuse of a donor-only object under nightly incremental checks.
+
 ## 0.22.26
 
 - [x] Reclaim interrupted snapshot staging on retry and during maintenance while protecting active publishers. Bound speculative source reads on the open descriptor and use existing digests for target artifacts.

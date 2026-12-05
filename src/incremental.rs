@@ -174,9 +174,9 @@ fn load(store: &Store, key: &Digest) -> Vec<(Candidate, Manifest)> {
 /// Check only observations on which snapshots disagree. Common source files
 /// cannot change their relative ordering. Charge uncached bytes to one budget
 /// for the entire decision; unknown observations contribute no score.
-fn rank(entries: &mut [(Candidate, Manifest)], roots: &Roots, store: &Store) {
+fn scores(entries: &[(Candidate, Manifest)], roots: &Roots, store: &Store) -> [i32; VARIANTS] {
     if entries.len() < 2 || entries.len() > VARIANTS {
-        return;
+        return [0; VARIANTS];
     }
     let mut paths = BTreeMap::new();
     for (index, (_, m)) in entries.iter().enumerate() {
@@ -241,50 +241,101 @@ fn rank(entries: &mut [(Candidate, Manifest)], roots: &Roots, store: &Store) {
             }
         }
     }
-    // Stable sort keeps the newer candidate first when scores tie.
-    let by_key: BTreeMap<_, _> = entries
+    scores
+}
+
+#[derive(Default)]
+pub struct Selection {
+    pub records: Vec<(Candidate, Manifest)>,
+    /// A strictly better, genuinely newer session, and the existing local
+    /// session it was compared with. Both keep their original rustc names.
+    pub warm: Option<(Digest, PathBuf)>,
+}
+
+fn session_path(manifest: &Manifest, roots: &Roots, inc: &Path) -> Option<PathBuf> {
+    let first = manifest.saved.first()?;
+    let path = roots.join(first.root, &first.path)?;
+    let session = path.parent()?;
+    (session.parent()?.parent()? == inc).then(|| session.to_owned())
+}
+
+fn order_variants(
+    records: &mut [(Candidate, Manifest)],
+    roots: &Roots,
+    store: &Store,
+    local: Option<(&Path, &Digest)>,
+) -> Option<(Digest, PathBuf)> {
+    if records.len() < 2 || records.len() > VARIANTS {
+        return None;
+    }
+    if let Some((inc, here)) = local.filter(|(inc, _)| inc.is_dir()) {
+        let paths: Vec<_> = records
+            .iter()
+            .map(|(_, m)| session_path(m, roots, inc))
+            .collect();
+        for path in paths.iter().flatten() {
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let Some(own) = crate::command::finished_session(parent) else {
+                continue;
+            };
+            let Some(current) = records.iter().enumerate().position(|(i, (_, m))| {
+                m.saved_in == *here && paths[i].as_deref() == Some(own.as_path())
+            }) else {
+                // A locally completed session with unknown provenance gets
+                // priority without scanning any workspace files.
+                return None;
+            };
+            let newer: Vec<_> = paths
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    let candidate = p.as_deref()?;
+                    (candidate.parent() == Some(parent) && candidate.file_name() > own.file_name())
+                        .then_some(i)
+                })
+                .collect();
+            if !newer.is_empty() {
+                let overlap = scores(records, roots, store);
+                if let Some(best) = newer
+                    .into_iter()
+                    .filter(|&i| overlap[i] > overlap[current])
+                    .max_by_key(|&i| (overlap[i], Reverse(i)))
+                {
+                    records.swap(0, best);
+                    return Some((records[0].0.key, own));
+                }
+            }
+            records.swap(0, current);
+            return None;
+        }
+    }
+    let by_key: BTreeMap<_, _> = records
         .iter()
-        .zip(scores)
-        .map(|((c, _), score)| (c.key, score))
+        .zip(scores(records, roots, store))
+        .map(|((c, _), s)| (c.key, s))
         .collect();
-    entries.sort_by_key(|(c, _)| Reverse(by_key[&c.key]));
+    records.sort_by_key(|(c, _)| Reverse(by_key[&c.key]));
+    None
 }
 
 pub fn candidates(
     store: &Store,
     base: &Digest,
     roots: &Roots,
-    local: Option<&Path>,
-) -> Vec<(Candidate, Manifest)> {
+    local: Option<(&Path, &Digest)>,
+) -> Selection {
     if std::env::var_os("JATO_SAVED_STATE").is_some_and(|v| v == "0") {
-        return Vec::new();
+        return Selection::default();
     }
-    let mut ranked = Vec::new();
+    let mut selection = Selection::default();
     if crate::accelerated() {
-        ranked = load(store, &recipe(base));
-        // A populated target already has rustc's preferred session. Avoid
-        // hashing branch differences when the compiler will use it anyway.
-        let own = local.filter(|dir| dir.is_dir()).and_then(|dir| {
-            ranked.iter().position(|(_, m)| {
-                let Some(first) = m.saved.first() else {
-                    return false;
-                };
-                let Some(path) = roots.join(first.root, &first.path) else {
-                    return false;
-                };
-                path.parent().and_then(Path::parent).is_some_and(|krate| {
-                    krate.parent() == Some(dir) && crate::command::finished_session(krate).is_some()
-                })
-            })
-        });
-        if let Some(index) = own {
-            ranked.swap(0, index)
-        } else {
-            rank(&mut ranked, roots, store)
-        }
+        selection.records = load(store, &recipe(base));
+        selection.warm = order_variants(&mut selection.records, roots, store, local);
     }
-    ranked.extend(load(store, base));
-    ranked
+    selection.records.extend(load(store, base));
+    selection
 }
 
 #[cfg(test)]

@@ -1,5 +1,10 @@
 # Work journal
 
+## 2026-12-04 · 0.22.27 warm worktree merges
+
+- A newer incremental session may be published alongside an exact known local session when it better matches observed files. Both use their original compiler-generated names. Native priority is rechecked after staging, and publication takes the donor’s session lock.
+- The pinned nightly compiled a real merge from both different inputs and retained a donor-only object installed before the paused compiler began. The merged program and subsequent edits produced their own expected output. Separate tests verified split DWARF identities and current directory listings, macro-read data and build-script values after warm handoff.
+
 ## 2026-12-04 · 0.22.26 interrupted snapshot restores
 
 - Killing 0.22.25 during a private regex-syntax build left 14,578,246 unpublished bytes after an otherwise correct retry. Unpublished sessions now share a staging directory per incremental root. A kernel directory lock protects each live publisher. Each retry reclaims at most one abandoned session and a maintenance pass reclaims up to eight per incremental root. With the fix, killing the same real build at 14,578,246 bytes and retrying reduced the abandoned directory to zero bytes and returned the expected executable output.

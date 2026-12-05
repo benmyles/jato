@@ -2570,7 +2570,7 @@ fn stage_full_inc_session_from_cas(
     id: &BuildIncIdentity,
     clones: bool,
 ) -> bool {
-    for (_, manifest) in crate::incremental::candidates(store, state_recipe, roots, None) {
+    for (_, manifest) in crate::incremental::candidates(store, state_recipe, roots, None).records {
         let mut sname: Option<OsString> = None;
         let mut files: Vec<(&crate::manifest::Output, OsString)> = Vec::new();
         let mut total_bytes = 0u64;

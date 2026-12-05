@@ -103,13 +103,18 @@ impl OfdLock {
     /// Non-blockingly lock 1 byte at `offset` in `<cache_dir>/locks/<pool>.lock`.
     /// Returns `Ok(None)` if another thread or process holds this offset.
     pub fn try_lock(cache_dir: &Path, pool: &str, offset: i64) -> Result<Option<Self>> {
-        let file = open_pool_file(cache_dir, pool)?;
+        Self::try_lock_open(open_pool_file(cache_dir, pool)?, offset)
+    }
+
+    /// The same lock on a file already opened by the caller. On Linux it also
+    /// conflicts with an existing POSIX record lock over this byte.
+    pub fn try_lock_open(file: File, offset: i64) -> Result<Option<Self>> {
         #[cfg(target_os = "linux")]
         {
             match fcntl_ofd(&file, F_OFD_SETLK, offset) {
                 Ok(()) => Ok(Some(Self { file, offset })),
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => Ok(None),
-                Err(e) => Err(e).with_context(|| format!("try_lock {pool}:{offset}")),
+                Err(e) => Err(e).with_context(|| format!("try_lock at offset {offset}")),
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -118,7 +123,7 @@ impl OfdLock {
             match file.try_lock() {
                 Ok(()) => Ok(Some(Self { file })),
                 Err(fs::TryLockError::WouldBlock) => Ok(None),
-                Err(e) => Err(e).with_context(|| format!("try_lock {pool}")),
+                Err(e) => Err(e).with_context(|| "try_lock"),
             }
         }
     }

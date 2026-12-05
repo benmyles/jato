@@ -3671,6 +3671,7 @@ fn seed_overlay_inc_for_crate(
             .as_ref()
             .map(|sr| {
                 crate::incremental::candidates(store, sr, reloc_roots, None)
+                    .records
                     .into_iter()
                     .map(|(_, m)| m)
                     .collect::<Vec<_>>()

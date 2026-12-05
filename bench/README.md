@@ -21,6 +21,19 @@ The 0.22.26 cancellation fix was also compared with opt-in 0.22.25 under the nor
 
 Run `python3 bench/regex-branches.py --regex /path/to/regex --baseline /path/to/old/jato --candidate /path/to/new/jato`. The clone must contain both revisions and Cargo must have cached their registry resolution for offline use. Add `--defaults` to include whole-build reuse and the normal recording policy. [Benchmark source](regex-branches.py)
 
+### Merging into an already-populated target
+
+The warm merge builds the original Unicode tables in one worktree and the updated tables in a sibling. It then checks out the updated tables plus a one-function edit in the first worktree, preserving its Cargo target and native incremental session. The expected executable output includes the count of 162,226 word characters and the new edit marker. The 0.22.27 compiler can receive a newer, better matching session alongside its existing one. All three opt-in runs in each configuration recorded one `state_warm_given`. A separate pinned-nightly test verifies reuse of a donor-only object in the newly completed session.
+
+On the same machine and toolchain, with three repetitions and two opt-in Jato versions, the merge step gave these medians. Values show wall seconds followed by user plus system CPU seconds.
+
+| Configuration | Stock Cargo | Jato 0.22.26 | Jato 0.22.27 |
+| --- | ---: | ---: | ---: |
+| Normal recording policies, load 107–114 | 3.93 / 3.35 | 4.50 / 3.58 | 3.28 / 2.21 |
+| Unit recording in isolation, load 80–112 | 4.56 / 3.23 | 5.49 / 3.50 | 5.27 / 2.14 |
+
+Add `--warm-merge --baseline-opt-in` to the branch benchmark command above, with 0.22.26 as the baseline and 0.22.27 as the candidate. Add `--defaults` for the normal-policy comparison.
+
 ### Build-script descriptor sets
 
 A separate local stress fixture generated a Protobuf descriptor set from 48 imported source files containing 26,400 messages. The parent build script also reads a setting that changes on each build. Four changes to that setting kept the schemas identical. The opt-in recorded four tool hits. Each resulting executable reported the same descriptor digest as stock Cargo and the current setting. On the same host, at load 146–185, median entire-build wall times were 1.59 s for stock Cargo, 2.79 s for 0.22.24 and 2.30 s with the opt-in. Median user plus system CPU was 0.86 s, 1.01 s and 0.40 s respectively. Observing a small build can still cost more wall time than regenerating its descriptor set.
@@ -28,6 +41,8 @@ A separate local stress fixture generated a Protobuf descriptor set from 48 impo
 ## Ruff
 
 On December 2, 2026, we measured Jato 0.20.14, Kache 2.4.0 and sccache 0.20.1 on Ruff 0.17.6. The full CLI workload builds a working linter and formatter. The parser workload checks a single package and runs its unit, integration and documentation tests. The workspace workload checks all 55 packages. [Ruff source at the measured commit](https://github.com/astral-sh/ruff/tree/a7ba68b4919e56b6af949a42b2da38fe4eec67a9)
+
+As a December 4 control on the same Ruff revision, paired 0.22.24 and opt-in 0.22.25 runs first checked `ruff_python_parser` and then ran its package tests. Both builds compiled 95 units and passed 811 tests. At load 88 the first test took 85.72 s versus 85.10 s, with 129.14 versus 127.52 CPU seconds. This is one paired run.
 
 ### How the builds were measured
 
