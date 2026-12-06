@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.28
+
+An older whole-build record for one Cargo selection could restore an executable from another selection after its library changed. For example, repeating an unrelated test build in the same target could replace a newly built server with the previous binary. Version 0.22.28 records which intermediate outputs each compiler examined and follows those dependencies when reusing a build after an edit. It starts a new whole-build cache generation. Existing compiler-unit results remain eligible under their original input checks.
+
+After upgrading, rebuild any affected executable with its usual `jato build` command before using it. In targets with a v18 whole-build history, Jato verifies Cargo's existing freshness records for the selected units and asks Cargo to rebuild when their provenance is unknown. A process or copy already running from an older executable needs the rebuilt file. The cache budget and analyzer settings require no adjustment.
+
 ## Upgrading to 0.22.24
 
 Earlier versions could reuse an executable that omitted files added to a directory enumerated by a procedural macro or build script. A direct compiler plan could also reuse an environment value after the file its build script read changed. Version 0.22.24 records new whole builds, build scripts and direct compiler plans. It retains eligible single-compiler results. Keep the existing Jato cache.

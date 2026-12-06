@@ -17567,3 +17567,104 @@ fn warm_session_uses_current_macro_listings_and_build_script_values() {
         "{evidence}"
     );
 }
+
+#[test]
+fn replaying_an_unrelated_test_preserves_the_rebuilt_executable() {
+    verify_unrelated_replay(false);
+}
+
+#[test]
+fn an_unrelated_test_cannot_replay_an_old_build_script_directive() {
+    verify_unrelated_replay(true);
+}
+
+fn verify_unrelated_replay(script: bool) {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf','probe']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(
+        p.root.join("src/lib.rs"),
+        "pub fn answer()->String { leaf::value() }",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main(){ println!(\"{}\", app::answer()); }",
+    );
+    write(
+        p.root.join("probe/Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("probe/tests/one.rs"), "#[test] fn one() {}\n");
+    if script {
+        write(
+            p.root.join("leaf/build.rs"),
+            r#"fn main(){
+            println!("cargo:rerun-if-changed=src/text file");
+            println!("cargo:rustc-env=PROBE={}:none", std::fs::read_to_string("src/text file").unwrap());
+        }"#,
+        );
+        write(
+            p.root.join("leaf/src/value.rs"),
+            r#"pub fn value() -> String { env!("PROBE").to_owned() }"#,
+        );
+    }
+    let build = ["build", "-q", "-p", "app", "--bin", "app"];
+    let test = ["test", "-q", "-p", "probe", "--test", "one", "--no-run"];
+    let exe = p.root.join("target/debug/app");
+    let value = || success(&mut Command::new(&exe)).stdout;
+    success(p.command().args(build));
+    success(p.command().args(test));
+    assert_eq!(value(), b"one:none\n");
+    write(p.root.join("leaf/src/text file"), "two");
+    success(p.command().args(test));
+    success(p.command().args(build));
+    assert_eq!(value(), b"two:none\n");
+    success(p.command().args(test));
+    assert_eq!(value(), b"two:none\n");
+    let before = p.count("build_hit");
+    success(p.command().args(test));
+    assert_eq!(p.count("build_hit"), before + 1, "{}", p.stats());
+    assert_eq!(value(), b"two:none\n");
+    fs::remove_dir_all(p.root.join("target")).unwrap();
+    success(p.command().args(test));
+    if exe.exists() {
+        assert_eq!(
+            value(),
+            b"two:none\n",
+            "the unrelated test replayed an old executable"
+        );
+    }
+    success(p.command().args(build));
+    assert_eq!(value(), b"two:none\n");
+}
+
+#[test]
+fn a_target_from_before_compiler_dependency_tracking_revalidates_fresh_units() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    success(p.command().env("JATO_DISABLE", "1").arg("build"));
+    let previous = if cfg!(target_arch = "aarch64") {
+        ".jato-builds-v18-arm64"
+    } else {
+        ".jato-builds-v18"
+    };
+    write(p.root.join("target").join(previous), "");
+    let file = p.root.join("leaf/src/text file");
+    write(&file, "current");
+    make_old(&file);
+    success(p.command().args(["build", "-q"]));
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+        b"current:none\n"
+    );
+    let hits = p.count("build_hit");
+    success(p.command().args(["build", "-q"]));
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+}

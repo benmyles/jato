@@ -28,9 +28,9 @@ use std::time::Instant;
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
 const EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole build v18 arm64 open flags"
+    "jato whole build v19 arm64 open flags"
 } else {
-    "jato whole build v18"
+    "jato whole build v19"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -696,6 +696,21 @@ impl Job {
                 crate::subcommand(&self.request.args),
                 Some((_, "test" | "t"))
             )
+    }
+
+    /// A pre-v19 target can hold fresh-looking Cargo fingerprints beside an
+    /// executable replayed by another selection. Verify the selected units
+    /// on a miss; an exact current-epoch whole hit has already proved them.
+    pub fn verify_target_units(&self) -> bool {
+        self.test_build()
+            || self.roots.path(roots::TARGET).is_some_and(|dir| {
+                let previous = if cfg!(target_arch = "aarch64") {
+                    ".jato-builds-v18-arm64"
+                } else {
+                    ".jato-builds-v18"
+                };
+                dir.join(previous).is_file()
+            })
     }
 
     pub fn recipe(&self) -> Digest {
@@ -2282,7 +2297,7 @@ fn cargo_dep_marker(path: &Path) -> bool {
 /// such a decision. On the first encounter with an unverified marker, have
 /// Cargo redo the selected units. Include markers Cargo just wrote so the
 /// retry can stand alone and will record the actual compiler inputs.
-pub fn recheck_test_units(job: &Job, report: &Report, start: Option<&Start>) -> Result<bool> {
+pub fn recheck_target_units(job: &Job, report: &Report, start: Option<&Start>) -> Result<bool> {
     let Some(target) = job.roots.path(roots::TARGET) else {
         return Ok(false);
     };
@@ -2591,7 +2606,7 @@ pub fn start_from_cached(
                 continue;
             }
         };
-        match manifest.stale_parts(&differences) {
+        match manifest.stale_parts(&differences, elsewhere.is_some()) {
             Ok(stale) if !stale.replanned.is_empty() && manifest.replans >= REPLANS => {
                 why.get_or_insert_with(|| {
                     format!(
@@ -2601,15 +2616,10 @@ pub fn start_from_cached(
                 });
             }
             Ok(Stale {
-                mut again,
+                again,
                 scripts,
                 replanned,
             }) => {
-                if elsewhere.is_some() {
-                    for &part in &manifest.pinned {
-                        again[part as usize] = true;
-                    }
-                }
                 let count = again.iter().filter(|again| **again).count();
                 // A manifest that differs may have Cargo compile nothing
                 // or everything. It is taken for a few compilations, so
@@ -3030,10 +3040,10 @@ fn continue_in_target(
         }
     };
     let Stale {
-        mut again,
+        again,
         scripts,
         replanned,
-    } = match manifest.stale_parts(&differences) {
+    } = match manifest.stale_parts(&differences, elsewhere.is_some()) {
         Ok(s) => s,
         Err((at, why)) => {
             if other {
@@ -3089,11 +3099,6 @@ fn continue_in_target(
     if !replanned.is_empty() && manifest.replans >= REPLANS {
         store.end_read();
         return Err("left_to_cargo_non_compiler");
-    }
-    if elsewhere.is_some() {
-        for &part in &manifest.pinned {
-            again[part as usize] = true;
-        }
     }
     let count = again.iter().filter(|a| **a).count();
     let mut leave = vec![false; manifest.outputs.len()];
@@ -3290,9 +3295,9 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
 const BUILDS: &str = if cfg!(target_arch = "aarch64") {
-    ".jato-builds-v18-arm64"
+    ".jato-builds-v19-arm64"
 } else {
-    ".jato-builds-v18"
+    ".jato-builds-v19"
 };
 
 /// The builds noted in this target directory.
@@ -3499,7 +3504,7 @@ fn rest_on_over_stale(
         if manifest.parts.is_empty() {
             continue;
         }
-        if job.test_build()
+        if job.verify_target_units()
             && manifest
                 .inputs
                 .iter()
@@ -3520,7 +3525,7 @@ fn rest_on_over_stale(
             })
             .collect();
         let there = placed.iter().filter(|p| **p).count();
-        if there * 2 < placed.len() || (job.test_build() && there != placed.len()) {
+        if there * 2 < placed.len() || (job.verify_target_units() && there != placed.len()) {
             continue;
         }
         let b_keys: HashSet<CompiledOutputKey> = manifest
@@ -3638,7 +3643,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         if manifest.parts.is_empty() {
             continue;
         }
-        if job.test_build()
+        if job.verify_target_units()
             && manifest
                 .inputs
                 .iter()
@@ -3663,7 +3668,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
             })
             .collect();
         let there = placed.iter().filter(|placed| **placed).count();
-        if there * 2 < placed.len() || (job.test_build() && there != placed.len()) {
+        if there * 2 < placed.len() || (job.verify_target_units() && there != placed.len()) {
             continue;
         }
         // Prefer the up-to-date build in this target directory that covers the
@@ -4028,19 +4033,20 @@ fn seed_from_in_read(
             continue;
         };
         let Ok(Stale {
-            mut again,
+            again,
             scripts,
             replanned,
-        }) = manifest.stale_parts(&differences)
+        }) = manifest.stale_parts(&differences, elsewhere.is_some())
         else {
             continue;
         };
-        if elsewhere.is_some() {
-            for &part in &manifest.pinned {
-                again[part as usize] = true;
-            }
-        }
         let count = again.iter().filter(|a| **a).count();
+        // A different selection may never revalidate a compiler that received
+        // a changed script directive through Cargo. Source-only edits retain
+        // their transitive, observed compiler dependency information.
+        if scripts.iter().any(|changed| *changed) {
+            continue;
+        }
         // Only seed when at least half of the recorded build's parts hold.
         if count * 2 > manifest.parts.len() {
             continue;
@@ -4385,10 +4391,10 @@ pub fn seed_target_for_workspace(
             }
         };
         let Stale {
-            mut again,
+            again,
             scripts,
             replanned,
-        } = match manifest.stale_parts(&differences) {
+        } = match manifest.stale_parts(&differences, elsewhere.is_some()) {
             Ok(s) => s,
             Err(e) => {
                 log(
@@ -4398,6 +4404,9 @@ pub fn seed_target_for_workspace(
                 continue;
             }
         };
+        if scripts.iter().any(|changed| *changed) {
+            continue;
+        }
         // Standalone pre-seeding has no post-Cargo prune pass, so skip
         // candidates whose manifests/targets/lockfile changed (`replanned`).
         if !replanned.is_empty() {
@@ -4409,11 +4418,6 @@ pub fn seed_target_for_workspace(
                 ),
             );
             continue;
-        }
-        if elsewhere.is_some() {
-            for &part in &manifest.pinned {
-                again[part as usize] = true;
-            }
         }
         let count = again.iter().filter(|a| **a).count();
         if count * 2 > manifest.parts.len() {
@@ -6308,6 +6312,24 @@ pub fn record(
                 }
             }
         }
+        // Unit inputs include intermediate artifacts that are deliberately
+        // absent from the whole build's external input list. Keep their
+        // output positions before translating the rest to external inputs.
+        let mut produced = vec![None; parts.numbers.len()];
+        for (place, number) in &parts.numbers {
+            produced[*number as usize] = output_at(place).or_else(|| {
+                if place.0 != roots::TARGET
+                    || !place
+                        .1
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return None;
+                }
+                let path = roots.join(place.0, &place.1)?.canonicalize().ok()?;
+                output_index.get(&roots.split(&path)).copied()
+            });
+        }
         let mut apart: Vec<Part> = Vec::with_capacity(parts.units.len() + kept.len());
         let mut theirs: Vec<u32> = parts
             .loose
@@ -6331,7 +6353,17 @@ pub fn record(
                 if *names {
                     pinned.push(apart.len() as u32);
                 }
-                apart.push(Part { inputs, outputs });
+                let reads = ordered(
+                    examined
+                        .iter()
+                        .filter_map(|n| produced[*n as usize])
+                        .collect(),
+                );
+                apart.push(Part {
+                    inputs,
+                    reads,
+                    outputs,
+                });
             }
         }
         let mut borrowed = Vec::new();
@@ -6369,7 +6401,28 @@ pub fn record(
                     if *names {
                         pinned.push(apart.len() as u32);
                     }
-                    apart.push(Part { inputs, outputs });
+                    let mut reads = Vec::with_capacity(part.reads.len());
+                    for &at in &part.reads {
+                        let prior = &base.outputs[at as usize];
+                        let Some(now) = output_at(&start.place(at)) else {
+                            return Err(format!(
+                                "a retained compiler read a missing output: {}",
+                                prior.path.display()
+                            ));
+                        };
+                        if manifest.outputs[now as usize].digest != prior.digest {
+                            return Err(format!(
+                                "a retained compiler read an output that changed: {}",
+                                prior.path.display()
+                            ));
+                        }
+                        reads.push(now);
+                    }
+                    apart.push(Part {
+                        inputs,
+                        reads: ordered(reads),
+                        outputs,
+                    });
                 }
             }
         }

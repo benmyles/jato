@@ -107,6 +107,8 @@ pub struct Walk {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Part {
     pub inputs: Vec<u32>,
+    /// Files produced inside the whole build that this compiler examined.
+    pub reads: Vec<u32>,
     pub outputs: Vec<u32>,
 }
 
@@ -447,6 +449,11 @@ impl Manifest {
         positions(&mut w, &self.read);
         positions(&mut w, &self.strays);
         positions(&mut w, &self.ours);
+        if self.parts.iter().any(|part| !part.reads.is_empty()) {
+            for part in &self.parts {
+                positions(&mut w, &part.reads);
+            }
+        }
         ensure!(w.0.len() <= MAX_MANIFEST, "too many inputs to record");
         let mut packer = zstd::bulk::Compressor::new(1)?;
         packer.include_checksum(true)?;
@@ -723,6 +730,7 @@ impl Manifest {
         for _ in 0..n_parts {
             self.parts.push(Part {
                 inputs: read_positions(&mut r, self.inputs.len())?,
+                reads: Vec::new(),
                 outputs: read_positions(&mut r, self.outputs.len())?,
             });
         }
@@ -745,6 +753,11 @@ impl Manifest {
         self.read = read_positions(&mut r, self.inputs.len())?;
         self.strays = read_positions(&mut r, self.inputs.len())?;
         self.ours = read_positions(&mut r, self.outputs.len())?;
+        if !r.0.is_empty() {
+            for part in &mut self.parts {
+                part.reads = read_positions(&mut r, self.outputs.len())?;
+            }
+        }
         ensure!(r.0.is_empty(), "trailing manifest bytes");
         self.unparsed_build_tail = false;
         Ok(())
@@ -1622,7 +1635,11 @@ impl Manifest {
     /// given the inputs that differ, and which of those inputs are left
     /// to Cargo. An error is the position of an input whose change leaves
     /// nothing to start from, and why.
-    pub fn stale_parts(&self, differences: &[Difference]) -> Result<Stale, (u32, &'static str)> {
+    pub fn stale_parts(
+        &self,
+        differences: &[Difference],
+        elsewhere: bool,
+    ) -> Result<Stale, (u32, &'static str)> {
         let mut stale = Stale {
             again: vec![false; self.parts.len()],
             scripts: vec![false; self.scripts.len()],
@@ -1706,7 +1723,83 @@ impl Manifest {
                 }
             }
         }
+        if elsewhere {
+            for &part in &self.pinned {
+                stale.again[part as usize] = true;
+            }
+        }
+        self.invalidate_consumers(&mut stale);
         Ok(stale)
+    }
+
+    /// A compiler that read a stale library cannot supply a finished binary,
+    /// even when this Cargo selection never asks for that binary. Cargo may
+    /// have copied an output to another path before a consumer opened it.
+    fn invalidate_consumers(&self, stale: &mut Stale) {
+        if !stale.again.iter().chain(&stale.scripts).any(|v| *v)
+            || (self.theirs.is_empty() && self.parts.iter().all(|part| part.reads.is_empty()))
+        {
+            return;
+        }
+        let n = self.parts.len();
+        let mut readers: HashMap<Digest, Vec<usize>> = HashMap::new();
+        for (i, part) in self.parts.iter().enumerate() {
+            for &at in &part.reads {
+                readers
+                    .entry(self.outputs[at as usize].digest)
+                    .or_default()
+                    .push(i);
+            }
+        }
+        for (i, script) in self.scripts.iter().enumerate() {
+            readers
+                .entry(self.outputs[script.program as usize].digest)
+                .or_default()
+                .push(n + i);
+        }
+        let mut pending: Vec<_> = stale
+            .again
+            .iter()
+            .chain(&stale.scripts)
+            .enumerate()
+            .filter_map(|(i, dirty)| dirty.then_some(i))
+            .collect();
+        let mut borrowed = self.theirs.iter();
+        while let Some(i) = pending.pop() {
+            // Cargo passes script directives to rustc in its environment and
+            // arguments. A borrowed compiler can depend on those without ever
+            // opening a file the script wrote. This Cargo selection may never
+            // ask for it, so withhold borrowed parts when a script changes.
+            if i >= n {
+                for &part in borrowed.by_ref() {
+                    let j = part as usize;
+                    if !stale.again[j] {
+                        stale.again[j] = true;
+                        pending.push(j);
+                    }
+                }
+            }
+            let outputs = if i < n {
+                &self.parts[i].outputs
+            } else {
+                &self.scripts[i - n].outputs
+            };
+            for &out in outputs {
+                if let Some(used_by) = readers.remove(&self.outputs[out as usize].digest) {
+                    for j in used_by {
+                        let dirty = if j < n {
+                            &mut stale.again[j]
+                        } else {
+                            &mut stale.scripts[j - n]
+                        };
+                        if !*dirty {
+                            *dirty = true;
+                            pending.push(j);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Whether an input that differs, and that Cargo's own program
@@ -2315,6 +2408,7 @@ mod tests {
             parts: vec![
                 Part {
                     inputs: vec![1],
+                    reads: vec![0],
                     outputs: vec![0],
                 },
                 Part::default(),
@@ -2384,10 +2478,12 @@ mod tests {
             parts: vec![
                 Part {
                     inputs: vec![1, 3],
+                    reads: vec![],
                     outputs: vec![0],
                 },
                 Part {
                     inputs: vec![2, 3],
+                    reads: vec![],
                     outputs: vec![1],
                 },
             ],
@@ -2404,7 +2500,7 @@ mod tests {
             entries: false,
         };
         let again = |differences: &[Difference]| {
-            m.stale_parts(differences)
+            m.stale_parts(differences, false)
                 .map(|s| s.again)
                 .map_err(|(at, _)| at)
         };
@@ -2422,18 +2518,24 @@ mod tests {
         // A file Cargo asked about that is gone is Cargo's to miss: the
         // compiler that read it is left out, and Cargo plans again.
         assert_eq!(
-            m.stale_parts(&[gone(1)]),
+            m.stale_parts(&[gone(1)], false),
             Ok(Stale {
                 again: vec![true, false],
                 scripts: vec![],
                 replanned: vec![1],
             })
         );
-        assert_eq!(m.stale_parts(&[gone(4)]).map(|s| s.replanned), Ok(vec![4]));
+        assert_eq!(
+            m.stale_parts(&[gone(4)], false).map(|s| s.replanned),
+            Ok(vec![4])
+        );
         // An input in no list is the build's own.
         let mut loose = m.clone();
         loose.own.clear();
-        assert_eq!(loose.stale_parts(&[other(0)]).map_err(|(at, _)| at), Err(0));
+        assert_eq!(
+            loose.stale_parts(&[other(0)], false).map_err(|(at, _)| at),
+            Err(0)
+        );
 
         // A manifest that only Cargo examined is Cargo's to plan with
         // again: nothing is made again for it here, and Cargo is left to
@@ -2450,7 +2552,7 @@ mod tests {
             entries: true,
         };
         assert_eq!(
-            planned.stale_parts(&[other(0), other(2)]),
+            planned.stale_parts(&[other(0), other(2)], false),
             Ok(Stale {
                 again: vec![false, true],
                 scripts: vec![],
@@ -2458,23 +2560,29 @@ mod tests {
             })
         );
         assert_eq!(
-            planned.stale_parts(&[entries(5)]).map(|s| s.replanned),
+            planned
+                .stale_parts(&[entries(5)], false)
+                .map(|s| s.replanned),
             Ok(vec![5])
         );
         // One that is gone is Cargo's to miss.
         assert_eq!(
-            planned.stale_parts(&[gone(0)]).map(|s| s.replanned),
+            planned.stale_parts(&[gone(0)], false).map(|s| s.replanned),
             Ok(vec![0])
         );
         // Settings are Cargo's own too, and no plan: they reach
         // compilers in ways Cargo does not remember.
         assert_eq!(
-            planned.stale_parts(&[other(6)]).map_err(|(at, _)| at),
+            planned
+                .stale_parts(&[other(6)], false)
+                .map_err(|(at, _)| at),
             Err(6)
         );
         planned.cargos = vec![5];
         assert_eq!(
-            planned.stale_parts(&[other(0)]).map_err(|(at, _)| at),
+            planned
+                .stale_parts(&[other(0)], false)
+                .map_err(|(at, _)| at),
             Err(0)
         );
 
@@ -2509,7 +2617,7 @@ mod tests {
             outputs: vec![],
         }];
         assert_eq!(
-            scripted.stale_parts(&[other(7)]),
+            scripted.stale_parts(&[other(7)], false),
             Ok(Stale {
                 again: vec![true, false],
                 scripts: vec![true],
@@ -2517,7 +2625,7 @@ mod tests {
             })
         );
         assert_eq!(
-            scripted.stale_parts(&[other(0)]),
+            scripted.stale_parts(&[other(0)], false),
             Ok(Stale {
                 again: vec![true, false],
                 scripts: vec![true],
@@ -2526,13 +2634,15 @@ mod tests {
         );
         // A file the script read that is gone is the script's to miss.
         assert_eq!(
-            scripted.stale_parts(&[gone(7)]).map(|s| s.scripts),
+            scripted.stale_parts(&[gone(7)], false).map(|s| s.scripts),
             Ok(vec![true])
         );
         // Something that cannot be run again read it as well.
         scripted.strays = vec![7];
         assert_eq!(
-            scripted.stale_parts(&[other(7)]).map_err(|(at, _)| at),
+            scripted
+                .stale_parts(&[other(7)], false)
+                .map_err(|(at, _)| at),
             Err(7)
         );
         // No compiler of the build made the program.
@@ -2541,7 +2651,9 @@ mod tests {
         scripted.parts[0].outputs = vec![1];
         scripted.parts[1].outputs = vec![];
         assert_eq!(
-            scripted.stale_parts(&[other(7)]).map_err(|(at, _)| at),
+            scripted
+                .stale_parts(&[other(7)], false)
+                .map_err(|(at, _)| at),
             Err(7)
         );
     }
@@ -2570,6 +2682,7 @@ mod tests {
         });
         m.parts.push(Part {
             inputs: vec![0, 1, 2],
+            reads: vec![],
             outputs: vec![0],
         });
         m.own = vec![3, 4];

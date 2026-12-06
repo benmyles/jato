@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-06 · 0.22.28 mixed Cargo selections
+
+A Cargo workspace with a program, a library and an unrelated integration test reproduced a stale executable on 0.22.24. After editing the library and building the new program, repeating the unrelated test build put the previous executable back. The same test record also restored the old executable into an empty target.
+
+Whole builds now keep observed reads of intermediate outputs with each compiler. A changed producer invalidates downstream compilers and Cargo's copies of their outputs. A changed build script also invalidates borrowed compilers that could have received its directives. The regression suite executes the resulting program after replays and covers a directive delivered through the compiler environment. Version 0.22.28 separates whole-build records and target markers from v18 and rechecks inherited Cargo freshness in legacy targets.
+
 ## 2026-12-04 · 0.22.27 warm worktree merges
 
 - A newer incremental session may be published alongside an exact known local session when it better matches observed files. Both use their original compiler-generated names. Native priority is rechecked after staging, and publication takes the donor’s session lock.

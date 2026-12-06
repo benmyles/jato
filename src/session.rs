@@ -1742,7 +1742,9 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     // lightweight supervisor sharing pooled stores, the lock-free mmap stamp
     // cache with per-inode singleflight deduplication, and bounded background
     // recording.
-    if !job.test_build() && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
+    if !job.verify_target_units()
+        && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache))
+    {
         let continued =
             match command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)) {
                 Ok(start) => Ok(start),
@@ -1934,7 +1936,7 @@ fn make(
     let start = command::start_from_cached(&job, &mut store, &recipe, cache)
         .or_else(|| command::rest_on(&job, &mut store, &recipe))
         .or_else(|| command::seed_from(&job, &mut store, &recipe));
-    let again = (start.is_some() || job.test_build()).then(|| copy_of(&cmd));
+    let again = (start.is_some() || job.verify_target_units()).then(|| copy_of(&cmd));
     let prepared = Prepared { job, store, recipe };
     match supervise(cmd, prepared, name, begun, whole, start, target_lock)? {
         Supervised::Doubted => {
@@ -2068,7 +2070,9 @@ pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
         Ok(None) => (),
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
     }
-    if !job.test_build() && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache)) {
+    if !job.verify_target_units()
+        && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache))
+    {
         let continued =
             match command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)) {
                 Ok(start) => Ok(start),
@@ -2121,7 +2125,7 @@ pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
         }
         return Ok(ReadyOutcome::Ready(None));
     }
-    let verify_tests = job.test_build();
+    let verify_units = job.verify_target_units();
     let prepared = Prepared { job, store, recipe };
     let outcome = match make(
         cmd,
@@ -2132,14 +2136,14 @@ pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
         Some(&mut cache),
         target_lock.as_ref(),
     ) {
-        Err(e) if verify_tests => return Err(e),
-        Ok(Supervised::Doubted) if verify_tests => {
-            bail!("Cargo could not verify the prepared test artifacts")
+        Err(e) if verify_units => return Err(e),
+        Ok(Supervised::Doubted) if verify_units => {
+            bail!("Cargo could not verify the prepared artifacts")
         }
-        Ok(Supervised::Unwatched(_)) if verify_tests => {
-            bail!("could not observe Cargo to verify the test build")
+        Ok(Supervised::Unwatched(_)) if verify_units => {
+            bail!("could not observe Cargo to verify the prepared build")
         }
-        Ok(Supervised::Ran(code, _)) if verify_tests && code != 0 => ReadyOutcome::Exit(code),
+        Ok(Supervised::Ran(code, _)) if verify_units && code != 0 => ReadyOutcome::Exit(code),
         Ok(Supervised::Ran(0, exec)) => ReadyOutcome::Ready(exec),
         Err(e) => {
             log(
@@ -2252,15 +2256,23 @@ fn supervise(
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
     // A discarded verification pass must not publish stale --message-format=json
     // artifacts. Keep arbitrary stdout on disk until this pass is accepted.
-    let verify_existing = job.test_build() && !command::target_is_empty(&job.roots);
-    let mut pending = (whole && job.test_build())
+    let verify_units = job.verify_target_units();
+    let verified_build = if job.test_build() {
+        "test build"
+    } else {
+        "build"
+    };
+    let verify_existing = verify_units && !command::target_is_empty(&job.roots);
+    let mut pending = (whole && verify_units)
         .then(|| tempfile::tempfile_in(&store.dir))
         .transpose()?;
     let spool = pending.as_ref().map(std::fs::File::try_clone).transpose()?;
     let (mut child, session) = match observe::spawn(&mut cmd, config) {
         Ok(started) => started,
         Err(e) if verify_existing => {
-            return Err(e).context("could not observe Cargo to verify the existing test build");
+            return Err(e).with_context(|| {
+                format!("could not observe Cargo to verify the existing {verified_build}")
+            });
         }
         Err(e) => {
             log(name, format_args!("not observed: {e:#}"));
@@ -2442,17 +2454,28 @@ fn supervise(
         && verify_existing
         && let Some(why) = &report.incomplete
     {
-        bail!("could not verify the existing test build: {why}");
+        bail!("could not verify the existing {verified_build}: {why}");
     }
-    if job.test_build()
+    if verify_units
         && ran.success
-        && command::recheck_test_units(&job, &report, parts.start.as_ref().filter(|_| !overlapped))?
+        && command::recheck_target_units(
+            &job,
+            &report,
+            parts.start.as_ref().filter(|_| !overlapped),
+        )?
     {
-        store.count("test_build_rechecked", 1);
+        store.count(
+            if job.test_build() {
+                "test_build_rechecked"
+            } else {
+                "build_doubted"
+            },
+            1,
+        );
         store.settle();
         return Ok(Supervised::Doubted);
     }
-    if job.test_build() && !whole && !ran.success {
+    if verify_units && !whole && !ran.success {
         // The execution phase must not attempt to run an old binary after
         // a failed verification build. Show the diagnostics captured here.
         io::stdout().write_all(ran.stdout.as_deref().unwrap_or_default())?;

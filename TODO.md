@@ -1,5 +1,10 @@
 # Jato checklist
 
+## 0.22.28
+
+- [x] Track which build outputs each compiler read. Invalidate consuming units, Cargo copies and inherited script directives when a producer changes. Exercise unrelated whole-test replays over a current executable and into an empty target.
+- [x] Separate whole builds and target histories from v18. Revalidate pre-existing Cargo freshness on an affected target's next selected build.
+
 ## 0.22.27
 
 - [x] On an opt-in warm target, offer a strictly closer and newer recorded compiler session alongside the recognized local session. Preserve native priority on ties, active sessions, unknown provenance and older alternatives. Verify actual reuse of a donor-only object under nightly incremental checks.
