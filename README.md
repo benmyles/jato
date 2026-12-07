@@ -230,6 +230,8 @@ An exact hit says `restored the complete build`. Its elapsed milliseconds cover 
 
 A complete restore takes no compiler or linker permit. On Btrfs the default restore can clone a raw cached file after checking its length. Packed objects and objects containing relocatable paths are hashed as they are read. Verifying an existing destination can also require hashing it.
 
+Starting with 0.22.32, each successful whole-build recording reports `target_files`, the number of pre-existing files the record requires in the target. A positive count includes a sample path. A new empty target lacks those files. A populated target can qualify when the recorded files and other inputs match. A separate `whole-build location requires` line identifies any workspace or target path the exact replay also requires. These lines belong to the individual invocation, including after another workspace updates the cache-wide history.
+
 A whole-build miss reports the first mismatch encountered while trying cached records. For example, `config.toml now exists` means a candidate recorded the path as absent and the current lookup found it. Comparing two commits or landings requires their own records or source trees.
 
 ### Build servers & remote caches

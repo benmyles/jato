@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.32
+
+- [x] Show pre-existing target file requirements and output location restrictions for the actual recorded build. Check a populated target, a second checkout, and an executable that embeds its checkout location.
+
 ## 0.22.31
 
 - [x] Retain whole-build decisions and elapsed restore phases per Cargo target. Exercise a quiet exact restore, a different target in the same workspace, a failed build, an escaped target path, bounded retention and read-only inspection of a missing target.

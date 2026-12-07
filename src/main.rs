@@ -1092,7 +1092,7 @@ fn report(stats: &cas::Stats) -> String {
     if let Some((_, why)) = &stats.only_there {
         let _ = writeln!(
             out,
-            "           the last build recorded is only put back where it was made: {why}"
+            "           the last recorded build requires pre-existing target files: {why}"
         );
     }
     let (hits, misses, edits) = (count("hit"), count("miss"), count("continued"));
@@ -1702,7 +1702,7 @@ fn run() -> Result<i32> {
             if let Some((ago, why)) = &stats.only_there {
                 let _ = writeln!(
                     out,
-                    "Last recorded build pinned to its target ({ago} s ago): {why}"
+                    "Last recorded build requires pre-existing target files ({ago} s ago): {why}"
                 );
             }
             if !stats.clones && stats.memory_bytes == 0 {

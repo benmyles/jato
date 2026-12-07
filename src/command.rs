@@ -8151,29 +8151,41 @@ pub fn finish(
     }
     if job.scope == Scope::Build {
         store.note_unrecorded(recorded.as_ref().err().map(String::as_str));
-        // A build made where Cargo found things built that Jato has no
-        // record of rests on them, and is of no use anywhere else. Whoever
-        // wonders why a new worktree compiles everything is told.
-        let found: Vec<&Input> = recorded
-            .iter()
-            .flat_map(|manifest| &manifest.inputs)
-            .filter(|input| input.root == roots::TARGET && matches!(input.state, State::File(_)))
-            .collect();
-        let why = found.first().map(|first| {
-            format!(
-                "Cargo used {} files that were in the target directory already and that Jato has no record of, {} for one; a build made in an empty target directory is put back anywhere",
-                found.len(),
-                first.path.display()
-            )
-        });
-        if let Some(why) = &why {
-            log(job.name(), format_args!("only put back here: {why}"));
-        }
-        if recorded.is_ok() {
-            store.note_only_there(why.as_deref());
+        if let Ok(manifest) = &recorded {
+            explain_build_requirements(job, store, manifest);
         }
     }
     recorded
+}
+
+/// An exact replay must find any target files the build used but did not
+/// supply. Its output can independently require the original root locations.
+fn explain_build_requirements(job: &Job, store: &mut Store, manifest: &Manifest) {
+    let mut files = manifest
+        .inputs
+        .iter()
+        .filter(|input| input.root == roots::TARGET && matches!(input.state, State::File(_)));
+    let first = files.next();
+    let count = usize::from(first.is_some()) + files.count();
+    let example = first.map_or_else(String::new, |input| format!(" example={:?}", input.path));
+    job.explain(&format!(
+        "whole-build prerequisites target_files={count}{example}"
+    ));
+    for (root, label) in [(roots::WORK, "workspace"), (roots::TARGET, "target")] {
+        if let Some((_, path)) = manifest.pins.iter().find(|(id, _)| *id == root) {
+            job.explain(&format!("whole-build location requires {label}={path:?}"));
+        }
+    }
+    let why = first.map(|input| {
+        format!(
+            "Cargo needed pre-existing target data (files={count}), including {}",
+            input.path.display()
+        )
+    });
+    if let Some(why) = &why {
+        log(job.name(), why);
+    }
+    store.note_only_there(why.as_deref());
 }
 
 /// Note a wait for a place among the running compilers, if there was one

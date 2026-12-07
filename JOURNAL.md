@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-07 · 0.22.32 prerequisites for replaying a recorded build
+
+A successful Clippy recording in a persistent target appeared beside a cache-wide notice about pre-existing target files. Another process could replace that notice before anyone read it. Jato now records the prerequisite count and one sample path in the invocation’s own report. Any required workspace or target location is reported separately. The regression runs Cargo in a persistent target, records a second checkout into the same cache and reads both reports. In a separate three-checkout trial, Cargo reran a script when its one required target file was missing. A third checkout supplied the matching file, restored the original build whole and ran the expected program.
+
 ## 2026-12-07 · 0.22.31 explaining time spent in a build
 
 Host-wide counters made a five-minute Cargo build look like a whole-build restore. A later command in the same workspace had also replaced the workspace’s report. The build’s Cargo fingerprints established which units took time, but the quiet command had discarded the restore timings.

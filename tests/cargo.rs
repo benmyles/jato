@@ -661,6 +661,18 @@ fn a_build_whose_program_names_its_checkout_is_started_from_in_another() {
     p.run(&["build"]);
     assert_eq!(program(&p.root), says(&p.root));
     assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    let explanation = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    assert!(
+        explanation.contains("whole-build prerequisites target_files=0"),
+        "{explanation}"
+    );
+    assert!(
+        explanation.contains(&format!(
+            "whole-build location requires workspace={:?}",
+            p.root
+        )),
+        "{explanation}"
+    );
     // Where it was made it is put back whole.
     p.clean();
     p.run(&["build"]);
@@ -1334,9 +1346,23 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
     assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
     let said = p.stats()["only_there"][1].as_str().map(str::to_owned);
     let said = said.unwrap_or_default();
-    assert!(said.contains("in the target directory already"), "{said}");
+    assert!(said.contains("pre-existing target"), "{said}");
+    let why_target =
+        || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    let original = why_target();
+    let requirements = original
+        .lines()
+        .find(|line| line.contains("whole-build prerequisites"))
+        .expect(&original);
+    assert!(
+        requirements.contains(" example=") && !requirements.contains("target_files=0"),
+        "{original}"
+    );
     let shown = String::from_utf8(p.run(&["stats"]).stdout).unwrap();
-    assert!(shown.contains("only put back where it was made"), "{shown}");
+    assert!(
+        shown.contains("requires pre-existing target files"),
+        "{shown}"
+    );
     // Another checkout gets nothing from it, and makes a build that any
     // checkout can have.
     let second = p.temp.path().join("second/checkout");
@@ -1346,6 +1372,16 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
     assert_eq!(out.stdout, b"one:none\n");
     assert_eq!(p.count("build_hit"), 0, "{}", p.stats());
     assert!(p.stats()["only_there"].is_null(), "{}", p.stats());
+    assert_eq!(why_target(), original);
+    let fresh = success(
+        p.command_in(&second)
+            .args(["why", "--target-dir", "target"]),
+    );
+    assert!(
+        String::from_utf8(fresh.stdout)
+            .unwrap()
+            .contains("whole-build prerequisites target_files=0")
+    );
     let third = p.temp.path().join("third/checkout");
     populate(&third);
     fs::copy(p.root.join("Cargo.lock"), third.join("Cargo.lock")).unwrap();
