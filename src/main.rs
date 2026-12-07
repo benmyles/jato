@@ -179,6 +179,7 @@ Usage
   jato stats [--json] [--storage]  Show cache counters, recent admissions, and per-target exclusive bytes
   jato stats --disk [-- COMMAND]   Update the object disk sample (Btrfs uses compsize)
   jato why                         Explain compiler and test decisions in this workspace
+  jato why --target-dir DIR        Read the last supervised build decisions and timings for DIR
   jato limit [SIZE|--unset]         Read or set this cache directory's budget
   jato memory [SIZE|--unset]       Set RAM budget for hot uncompressed tier & index cache
   jato remote [URL|--unset]        Read or set shared/remote cache (file:// or http://)
@@ -1658,7 +1659,30 @@ fn run() -> Result<i32> {
             }
             return say(&report(&stats));
         }
-        Some("why") if args.len() == 1 => {
+        Some("why") if args.len() > 1 => {
+            use std::os::unix::ffi::OsStrExt;
+            let target = match &args[1..] {
+                [flag, dir] if flag == "--target-dir" => Some(dir.as_os_str()),
+                [flag] => flag
+                    .as_bytes()
+                    .strip_prefix(b"--target-dir=")
+                    .map(OsStr::from_bytes),
+                _ => None,
+            };
+            let target = Path::new(
+                target
+                    .filter(|s| !s.is_empty())
+                    .context("usage: jato why [--target-dir DIR]")?,
+            );
+            return match why::for_target(&cache_dir()?, target)? {
+                Some(report) => say(&report),
+                None => say(&format!(
+                    "No retained Jato build report for {}.\n",
+                    target.display()
+                )),
+            };
+        }
+        Some("why") => {
             let stats = Store::open()?.stats(false)?;
             let mut out = String::new();
             use std::fmt::Write;

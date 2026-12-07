@@ -341,6 +341,136 @@ fn a_cleared_target_is_restored_and_edits_are_compiled() {
 }
 
 #[test]
+fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let cold = p.root.join("target");
+    let restored = p.temp.path().join("second-target");
+    let why = |target: &Path| {
+        String::from_utf8(success(p.command().args(["why", "--target-dir"]).arg(target)).stdout)
+            .unwrap()
+    };
+    p.run(&["build", "-q"]);
+    let cold_report = why(&cold);
+    assert!(cold_report.contains("Cargo ran cargo_ms="), "{cold_report}");
+    assert!(
+        cold_report.contains("whole-build recording record_ms="),
+        "{cold_report}"
+    );
+    assert!(
+        !cold_report.contains("restored the complete build"),
+        "{cold_report}"
+    );
+
+    let hits = p.count("build_hit");
+    success(
+        p.command()
+            .env("CARGO_TARGET_DIR", &restored)
+            .args(["build", "-q"]),
+    );
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    let report = why(&restored);
+    for field in [
+        "Cargo build",
+        "restored the complete build",
+        "whole restore files=",
+        "logical_bytes=",
+        "prepare_ms=",
+        "write_ms=",
+        "publish_ms=",
+        "inputs_ms=",
+        "lookup_other_ms=",
+        "finalize_ms=",
+        "target_lock_ms=",
+        "total_ms=",
+        "after_lookup_ms=",
+    ] {
+        assert!(report.contains(field), "{field}: {report}");
+    }
+    assert!(!report.contains("Cargo ran cargo_ms="), "{report}");
+    assert_eq!(why(&cold), cold_report);
+    let alias = p.temp.path().join("target alias");
+    std::os::unix::fs::symlink(&restored, &alias).unwrap();
+    let aliased = p.run(&["why", &format!("--target-dir={}", alias.display())]);
+    assert_eq!(String::from_utf8(aliased.stdout).unwrap(), report);
+    assert!(
+        String::from_utf8(p.run(&["why"]).stdout)
+            .unwrap()
+            .contains("whole restore files=")
+    );
+
+    // The older command finishes last. Its target keeps its result and
+    // the newer command still owns the workspace report.
+    let hold = p.temp.path().join("resume");
+    let mut replay = p
+        .command()
+        .env("CARGO_TARGET_DIR", &restored)
+        .env("JATO_TEST_HOLD", &hold)
+        .args(["build", "-q"])
+        .spawn()
+        .unwrap();
+    let waiting = hold.with_extension("waiting");
+    for _ in 0..4000 {
+        if waiting.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(waiting.exists(), "the restore never reached placement");
+    let escaped = p.temp.path().join("private target");
+    success(
+        p.command()
+            .env("CARGO_TARGET_DIR", &escaped)
+            .args(["check", "-q"]),
+    );
+    write(&hold, "");
+    assert!(replay.wait().unwrap().success());
+    let report = why(&restored);
+    assert!(report.contains("whole-build completion"), "{report}");
+    let escaped_report = why(&escaped);
+    assert!(
+        escaped_report.contains("Cargo ran cargo_ms="),
+        "{escaped_report}"
+    );
+    assert!(
+        escaped_report.contains("target_lock=uncontended"),
+        "{escaped_report}"
+    );
+    let workspace = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    assert!(
+        workspace.contains("Cargo check") && !workspace.contains("whole restore files="),
+        "{workspace}"
+    );
+
+    write(p.root.join("src/main.rs"), "fn main() { invalid_rust }");
+    assert!(
+        !p.command()
+            .args(["build", "-q"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let failure = why(&cold);
+    assert!(failure.contains("failed with exit status"), "{failure}");
+    assert!(failure.contains("first recorded mismatch"), "{failure}");
+    assert_eq!(why(&restored), report);
+
+    let absent_cache = p.temp.path().join("no-cache");
+    let absent_target = p.temp.path().join("no-target");
+    let missing = success(
+        p.command()
+            .env("JATO_CACHE_DIR", &absent_cache)
+            .args(["why", "--target-dir"])
+            .arg(&absent_target),
+    );
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("No retained Jato build report"));
+    assert!(!absent_cache.exists() && !absent_target.exists());
+}
+
+#[test]
 fn a_new_file_the_compiler_would_find_is_not_overlooked() {
     let p = Project::new();
     p.run(&["build", "-q"]);

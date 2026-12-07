@@ -1171,8 +1171,22 @@ fn may_configure_target(request: &Request) -> bool {
     false
 }
 
+struct CargoDirs {
+    work: Option<PathBuf>,
+    target: Option<PathBuf>,
+}
+
+impl CargoDirs {
+    fn roots(&self) -> Roots {
+        Roots {
+            work: self.work.as_deref().and_then(Root::new),
+            target: self.target.as_deref().and_then(Root::target),
+        }
+    }
+}
+
 /// Resolve the target before checking its cache or acquiring its build lock.
-fn locate(request: &Request) -> Result<(Roots, Vec<usize>)> {
+fn locate(request: &Request) -> Result<(CargoDirs, Vec<usize>)> {
     let args = &request.args;
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let mut target = None;
@@ -1240,11 +1254,7 @@ fn locate(request: &Request) -> Result<(Roots, Vec<usize>)> {
             .or_else(|| work.as_ref().map(|w| w.join("target")));
         (work, target)
     };
-    let roots = Roots {
-        work: work.as_deref().and_then(Root::new),
-        target: target.as_deref().and_then(Root::target),
-    };
-    Ok((roots, skipped))
+    Ok((CargoDirs { work, target }, skipped))
 }
 
 /// A terminal pair for a child's diagnostics, so Cargo behaves as it does
@@ -1578,6 +1588,7 @@ impl<W: Write> Write for ProgressOnly<W> {
 
 /// A Cargo command made ready to be looked up.
 struct Prepared {
+    dirs: CargoDirs,
     job: Job,
     store: Store,
     recipe: crate::scan::Digest,
@@ -1612,7 +1623,7 @@ fn prepare_session(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
         env,
         spare: false,
     };
-    let (roots, skipped) = match locate(&request) {
+    let (dirs, skipped) = match locate(&request) {
         Ok(location) => location,
         Err(e) => {
             log(name, format_args!("leaving the target to Cargo: {e:#}"));
@@ -1642,7 +1653,7 @@ fn prepare_session(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
             skipped.push(i);
         }
     }
-    let mut job = Job::build(request, name, roots, salt);
+    let mut job = Job::build(request, name, dirs.roots(), salt);
     job.facts.skipped = skipped;
     let store = match Store::open() {
         Ok(store) => store,
@@ -1652,7 +1663,12 @@ fn prepare_session(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
         }
     };
     let recipe = job.recipe();
-    Ok(Some(Prepared { job, store, recipe }))
+    Ok(Some(Prepared {
+        dirs,
+        job,
+        store,
+        recipe,
+    }))
 }
 
 /// Serialize concurrent whole-build operations targeting the exact same
@@ -1662,24 +1678,70 @@ fn prepare_session(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
 ///
 /// Skipped when already nested inside an active `JATO_SESSION` (e.g. a build
 /// script invoking `jato`) to prevent self-deadlock.
-fn lock_target(store: &mut Store, job: &Job, name: &str) -> Option<crate::ofd_lock::OfdLock> {
+fn lock_target(
+    prepared: &mut Prepared,
+    name: &str,
+    begun: Instant,
+) -> Option<crate::ofd_lock::OfdLock> {
     if std::env::var_os("JATO_SESSION").is_some() {
         return None;
     }
-    let target = job.roots.path(crate::roots::TARGET)?;
+    // Cargo may use paths that cannot be relocated in recorded output.
+    // Those are still real, shared targets for locking and reporting.
+    let target = prepared.dirs.target.as_deref()?;
     let canonical = canonical_target(target);
+    let store = &mut prepared.store;
+    let job = &prepared.job;
     let offset =
         crate::ofd_lock::key_offset("jato target lock v1", canonical.as_os_str().as_bytes());
     let dir = store.dir.clone();
-    crate::ofd_lock::OfdLock::lock_with_wait_hook(&dir, "targets", offset, || {
+    let before_lock = Instant::now();
+    let lease = crate::ofd_lock::OfdLock::lock_with_wait_hook(&dir, "targets", offset, || {
         store.flush();
         log(
             name,
             "waiting for another jato build in this target directory",
         );
     })
-    .ok()
-    .map(|(lock, _)| lock)
+    .ok();
+    let lock_time = before_lock.elapsed();
+    let state = match &lease {
+        Some((_, true)) => "contended",
+        Some((_, false)) => "uncontended",
+        None => "unavailable",
+    };
+    let command = crate::subcommand(&job.request.args).map_or(name, |(_, sub)| sub);
+    crate::why::begin_target(
+        &dir,
+        &canonical,
+        prepared.dirs.work.as_deref().unwrap_or(&job.request.cwd),
+        command,
+    );
+    crate::why::build_event(
+        name,
+        &format!(
+            "build setup_ms={} target_lock_ms={} target_lock={state}",
+            before_lock.duration_since(begun).as_millis(),
+            lock_time.as_millis()
+        ),
+    );
+    lease.map(|(lock, _)| lock)
+}
+
+fn finish_hit(job: &Job, store: &mut Store, locked: bool, begun: Instant, lookup_done: Instant) {
+    if let Some(target) = job.roots.path(crate::roots::TARGET) {
+        crate::sweep::maybe_sweep_target(target, locked, store);
+    }
+    store.settle();
+    let finished = Instant::now();
+    crate::why::build_event(
+        job.name(),
+        &format!(
+            "whole-build completion total_ms={} after_lookup_ms={}",
+            finished.duration_since(begun).as_millis(),
+            finished.duration_since(lookup_done).as_millis()
+        ),
+    );
 }
 
 /// Run a Cargo command that only builds, or fill in what it would build.
@@ -1698,18 +1760,17 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         };
     }
     let begun = Instant::now();
-    let Some(Prepared {
-        job,
-        mut store,
-        recipe,
-    }) = prepare(&cmd, name)?
-    else {
+    let Some(mut prepared) = prepare(&cmd, name)? else {
         return command::passthrough(cmd);
     };
-    let target_lock = lock_target(&mut store, &job, name);
+    let target_lock = lock_target(&mut prepared, name, begun);
+    let Prepared {
+        job, store, recipe, ..
+    } = &mut prepared;
     let mut cache = LookupCache::new(&job.roots);
-    match command::reuse_cached(&job, &mut store, &recipe, true, Some(&mut cache)) {
+    match command::reuse_cached(job, store, recipe, true, Some(&mut cache)) {
         Ok(Some((outcome, manifest))) => {
+            let lookup_done = Instant::now();
             // Cargo reports each artifact it did not have to rebuild.
             let fresh = String::from_utf8_lossy(&outcome.stdout)
                 .replace("\"fresh\":false", "\"fresh\":true");
@@ -1728,10 +1789,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                 colour,
                 target_ctx,
             ))?;
-            if let Some(target) = job.roots.path(crate::roots::TARGET) {
-                crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
-            }
-            store.settle();
+            finish_hit(job, store, target_lock.is_some(), begun, lookup_done);
             return Ok(outcome.code);
         }
         Ok(None) => (),
@@ -1743,20 +1801,18 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     // cache with per-inode singleflight deduplication, and bounded background
     // recording.
     if !job.verify_target_units()
-        && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache))
+        && command::mostly_built_cached(job, store, recipe, Some(&mut cache))
     {
-        let continued =
-            match command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)) {
-                Ok(start) => Ok(start),
-                Err(reason @ ("left_to_cargo_no_prior" | "left_to_cargo_evicted")) => {
-                    command::rest_on(&job, &mut store, &recipe).ok_or(reason)
-                }
-                Err(reason) => Err(reason),
-            };
+        let continued = match command::continue_from_cached(job, store, recipe, Some(&mut cache)) {
+            Ok(start) => Ok(start),
+            Err(reason @ ("left_to_cargo_no_prior" | "left_to_cargo_evicted")) => {
+                command::rest_on(job, store, recipe).ok_or(reason)
+            }
+            Err(reason) => Err(reason),
+        };
         match continued {
             Ok(start) => {
                 let again = copy_of(&cmd);
-                let prepared = Prepared { job, store, recipe };
                 return match supervise(
                     cmd,
                     prepared,
@@ -1796,6 +1852,10 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                 };
             }
             Err(reason) => {
+                crate::why::build_event(
+                    name,
+                    &format!("delegated the populated target to Cargo ({reason})"),
+                );
                 log(
                     name,
                     format_args!(
@@ -1805,11 +1865,15 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                 store.count("build_left_to_cargo", 1);
                 store.count(reason, 1);
                 store.settle();
-                return supervise_unwatched(cmd, job, store, target_lock.as_ref());
+                return supervise_unwatched(
+                    cmd,
+                    prepared.job,
+                    prepared.store,
+                    target_lock.as_ref(),
+                );
             }
         }
     }
-    let prepared = Prepared { job, store, recipe };
     match make(
         cmd,
         prepared,
@@ -1826,6 +1890,17 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         }
         Supervised::Doubted => bail!("a build from nothing cannot be in doubt"),
     }
+}
+
+fn note_cargo_exit(name: &str, cargo_started: Instant, status: std::process::ExitStatus) {
+    crate::why::build_event(
+        name,
+        &format!(
+            "Cargo ran cargo_ms={} exit={}",
+            cargo_started.elapsed().as_millis(),
+            command::exit_code(status)
+        ),
+    );
 }
 
 /// Run Cargo completely unwatched (for a target that is already mostly built)
@@ -1859,6 +1934,7 @@ fn supervise_unwatched(
         crate::scripts_cache::offer(&mut cmd, &store.dir, target);
     }
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
+    let cargo_started = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => {
@@ -1893,6 +1969,7 @@ fn supervise_unwatched(
         unsafe { libc::kill(kill_pid, libc::SIGTERM) };
     });
     let status = child.wait().context("waiting for Cargo")?;
+    note_cargo_exit(job.name(), cargo_started, status);
     drop(tokens);
     server.stop.store(true, Ordering::Release);
     server.boost_recorders();
@@ -1921,7 +1998,7 @@ fn supervise_unwatched(
 /// nothing.
 fn make(
     cmd: Command,
-    prepared: Prepared,
+    mut prepared: Prepared,
     name: &str,
     begun: Instant,
     whole: bool,
@@ -1929,15 +2006,12 @@ fn make(
     target_lock: Option<&crate::ofd_lock::OfdLock>,
 ) -> Result<Supervised> {
     let Prepared {
-        job,
-        mut store,
-        recipe,
-    } = prepared;
-    let start = command::start_from_cached(&job, &mut store, &recipe, cache)
-        .or_else(|| command::rest_on(&job, &mut store, &recipe))
-        .or_else(|| command::seed_from(&job, &mut store, &recipe));
+        job, store, recipe, ..
+    } = &mut prepared;
+    let start = command::start_from_cached(job, store, recipe, cache)
+        .or_else(|| command::rest_on(job, store, recipe))
+        .or_else(|| command::seed_from(job, store, recipe));
     let again = (start.is_some() || job.verify_target_units()).then(|| copy_of(&cmd));
-    let prepared = Prepared { job, store, recipe };
     match supervise(cmd, prepared, name, begun, whole, start, target_lock)? {
         Supervised::Doubted => {
             let Some(cmd) = again else {
@@ -1997,6 +2071,7 @@ pub fn try_run_fresh(args: &[OsString], at: usize, build_cmds: &[Command]) -> Re
             job,
             mut store,
             recipe,
+            ..
         }) = prepare(cmd, "cargo")?
         else {
             return Ok(None);
@@ -2044,46 +2119,40 @@ pub fn try_run_fresh(args: &[OsString], at: usize, build_cmds: &[Command]) -> Re
 /// falls back to Cargo.
 pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
     let begun = Instant::now();
-    let Some(Prepared {
-        job,
-        mut store,
-        recipe,
-    }) = prepare(&cmd, name)?
-    else {
+    let Some(mut prepared) = prepare(&cmd, name)? else {
         return Ok(ReadyOutcome::Ready(None));
     };
-    let target_lock = lock_target(&mut store, &job, name);
+    let target_lock = lock_target(&mut prepared, name, begun);
+    let Prepared {
+        job, store, recipe, ..
+    } = &mut prepared;
     let mut cache = LookupCache::new(&job.roots);
-    match command::reuse_cached(&job, &mut store, &recipe, true, Some(&mut cache)) {
+    match command::reuse_cached(job, store, recipe, true, Some(&mut cache)) {
         Ok(Some((outcome, manifest))) => {
+            let lookup_done = Instant::now();
             let ready_exec = if outcome.code == 0 {
-                crate::direct_exec::load(&store, &manifest, &job.roots, &outcome.stderr)
+                crate::direct_exec::load(store, &manifest, &job.roots, &outcome.stderr)
             } else {
                 None
             };
-            if let Some(target) = job.roots.path(crate::roots::TARGET) {
-                crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
-            }
-            store.settle();
+            finish_hit(job, store, target_lock.is_some(), begun, lookup_done);
             return Ok(ReadyOutcome::Ready(ready_exec));
         }
         Ok(None) => (),
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
     }
     if !job.verify_target_units()
-        && command::mostly_built_cached(&job, &store, &recipe, Some(&mut cache))
+        && command::mostly_built_cached(job, store, recipe, Some(&mut cache))
     {
-        let continued =
-            match command::continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)) {
-                Ok(start) => Ok(start),
-                Err(reason @ ("left_to_cargo_no_prior" | "left_to_cargo_evicted")) => {
-                    command::rest_on(&job, &mut store, &recipe).ok_or(reason)
-                }
-                Err(reason) => Err(reason),
-            };
+        let continued = match command::continue_from_cached(job, store, recipe, Some(&mut cache)) {
+            Ok(start) => Ok(start),
+            Err(reason @ ("left_to_cargo_no_prior" | "left_to_cargo_evicted")) => {
+                command::rest_on(job, store, recipe).ok_or(reason)
+            }
+            Err(reason) => Err(reason),
+        };
         if let Ok(start) = continued {
             let again = copy_of(&cmd);
-            let prepared = Prepared { job, store, recipe };
             let res = match supervise(
                 cmd,
                 prepared,
@@ -2123,10 +2192,15 @@ pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
             }
             return Ok(ReadyOutcome::Ready(ready_exec));
         }
+        if let Err(reason) = continued {
+            crate::why::build_event(
+                name,
+                &format!("delegated the populated target to Cargo ({reason})"),
+            );
+        }
         return Ok(ReadyOutcome::Ready(None));
     }
     let verify_units = job.verify_target_units();
-    let prepared = Prepared { job, store, recipe };
     let outcome = match make(
         cmd,
         prepared,
@@ -2192,6 +2266,7 @@ fn supervise(
         job,
         mut store,
         recipe,
+        ..
     } = prepared;
     let terminal_out = io::stderr().is_terminal();
     let record_build = !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
@@ -2267,6 +2342,7 @@ fn supervise(
         .then(|| tempfile::tempfile_in(&store.dir))
         .transpose()?;
     let spool = pending.as_ref().map(std::fs::File::try_clone).transpose()?;
+    let cargo_started = Instant::now();
     let (mut child, session) = match observe::spawn(&mut cmd, config) {
         Ok(started) => started,
         Err(e) if verify_existing => {
@@ -2275,6 +2351,10 @@ fn supervise(
             });
         }
         Err(e) => {
+            crate::why::build_event(
+                name,
+                &format!("delegated to Cargo after observation failed ({e:#})"),
+            );
             log(name, format_args!("not observed: {e:#}"));
             drop(tokens);
             fallback
@@ -2350,6 +2430,7 @@ fn supervise(
         let _ = child.kill();
     }
     let status = child.wait().context("waiting for Cargo")?;
+    note_cargo_exit(name, cargo_started, status);
     drop(tokens);
     server.stop.store(true, Ordering::Release);
     server.boost_recorders();
@@ -2507,6 +2588,7 @@ fn supervise(
     if overlapped {
         let reason = "another Cargo acquired the target before this build could be recorded";
         store.note_unrecorded(Some(reason));
+        crate::why::build_event(name, reason);
         log(name, reason);
     } else if record_build
         && let Ok(manifest) =
@@ -2600,47 +2682,35 @@ mod tests {
                 .collect(),
             spare: false,
         };
-        let (roots, skipped) = locate(&request(&["build"], &[])).unwrap();
-        assert_eq!(roots.path(crate::roots::WORK), Some(root.as_path()));
-        assert_eq!(
-            roots.path(crate::roots::TARGET),
-            Some(root.join("target").as_path())
-        );
+        let (dirs, skipped) = locate(&request(&["build"], &[])).unwrap();
+        assert_eq!(dirs.work.as_deref(), Some(root.as_path()));
+        assert_eq!(dirs.target.as_deref(), Some(root.join("target").as_path()));
         assert!(skipped.is_empty());
-        let (roots, _) = locate(&request(
+        let (dirs, _) = locate(&request(
             &["build"],
             &[("CARGO_TARGET_DIR", "/elsewhere/t")],
         ))
         .unwrap();
-        assert_eq!(
-            roots.path(crate::roots::TARGET),
-            Some(Path::new("/elsewhere/t"))
-        );
-        let (roots, skipped) = locate(&request(
+        assert_eq!(dirs.target.as_deref(), Some(Path::new("/elsewhere/t")));
+        let (dirs, skipped) = locate(&request(
             &["build", "--target-dir", "out", "--", "--target-dir", "x"],
             &[("CARGO_TARGET_DIR", "/elsewhere/t")],
         ))
         .unwrap();
         assert_eq!(
-            roots.path(crate::roots::TARGET),
+            dirs.target.as_deref(),
             Some(root.join("crates/a/out").as_path())
         );
         assert_eq!(skipped, [1, 2]);
-        let (roots, skipped) = locate(&request(&["build", "--target-dir=/abs/out"], &[])).unwrap();
-        assert_eq!(
-            roots.path(crate::roots::TARGET),
-            Some(Path::new("/abs/out"))
-        );
+        let (dirs, skipped) = locate(&request(&["build", "--target-dir=/abs/out"], &[])).unwrap();
+        assert_eq!(dirs.target.as_deref(), Some(Path::new("/abs/out")));
         assert_eq!(skipped, [1]);
-        let (roots, _) = locate(&request(
+        let (dirs, _) = locate(&request(
             &["build"],
             &[("CARGO_TARGET_DIR", "/elsewhere/t/")],
         ))
         .unwrap();
-        assert_eq!(
-            roots.path(crate::roots::TARGET),
-            Some(Path::new("/elsewhere/t"))
-        );
+        assert_eq!(dirs.target.as_deref(), Some(Path::new("/elsewhere/t")));
     }
 
     #[test]

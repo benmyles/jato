@@ -1,5 +1,5 @@
-//! The last top-level Cargo invocation in each workspace. A process that
-//! finishes late continues writing to its own inode after a newer run starts.
+//! Reports for the last top-level Cargo invocation in a workspace and the
+//! last supervised build in a target. Each writer keeps its own open inode.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 const RUN: &str = "JATO_WHY_RUN";
 const MAX: u64 = 8 << 20;
 static REPORT: OnceLock<Option<(String, File)>> = OnceLock::new();
+static TARGET_REPORT: OnceLock<Option<File>> = OnceLock::new();
+const TARGET_MAX: u64 = 32 << 10;
 
 fn workspace() -> io::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
@@ -125,8 +127,9 @@ pub fn begin(subcommand: &str) {
             serde_json::to_string(&root.to_string_lossy()).ok()?
         )
         .ok()?;
+        let writer = OpenOptions::new().append(true).open(file.path()).ok()?;
         file.persist(dir.join(workspace)).ok()?;
-        open(token)
+        Some((token, writer))
     });
 }
 
@@ -134,6 +137,70 @@ pub fn pass(cmd: &mut Command) {
     if let Some(Some((token, _))) = REPORT.get() {
         cmd.env(RUN, token);
     }
+}
+
+const TARGETS_PER_SHARD: usize = 16;
+
+fn target_report_path(cache: &Path, id: &str) -> PathBuf {
+    cache.join("why-targets").join(&id[..2]).join(&id[2..])
+}
+
+// Only a new target enumerates its shard. Ordinary repeats cost one rename.
+fn trim_target_reports(shard: &Path, current: &Path) {
+    let Ok(entries) = fs::read_dir(shard) else {
+        return;
+    };
+    let mut older: Vec<_> = entries
+        .take(TARGETS_PER_SHARD * 4)
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p != current
+                && p.file_name().is_some_and(|s| {
+                    s.len() == 62 && s.as_bytes().iter().all(u8::is_ascii_hexdigit)
+                })
+        })
+        .collect();
+    if older.len() < TARGETS_PER_SHARD {
+        return;
+    }
+    older.sort_by_cached_key(|p| fs::symlink_metadata(p).and_then(|s| s.modified()).ok());
+    for p in &older[..older.len() + 1 - TARGETS_PER_SHARD] {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// Called once the supervisor has taken its turn in the resolved target.
+/// A later run can replace the name but never the open report.
+pub fn begin_target(cache: &Path, target: &Path, work: &Path, subcommand: &str) {
+    TARGET_REPORT.get_or_init(|| {
+        let id = key(target);
+        let path = target_report_path(cache, &id);
+        let dir = path.parent()?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .ok()?;
+        let mut file = tempfile::NamedTempFile::new_in(dir).ok()?;
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis();
+        writeln!(
+            file,
+            "{id}\nCargo {subcommand}\nWorkspace {}\nTarget {}\nObserved at Unix ms {at}",
+            serde_json::to_string(&work.to_string_lossy()).ok()?,
+            serde_json::to_string(&target.to_string_lossy()).ok()?,
+        )
+        .ok()?;
+        let new_target = !path.exists();
+        let published = file.persist(&path).ok()?;
+        if new_target {
+            trim_target_reports(dir, &path);
+        }
+        Some(published)
+    });
 }
 
 pub fn bounded(text: &str, max: usize) -> &str {
@@ -148,7 +215,18 @@ pub fn event(name: &str, message: &str) {
     let Some((_, file)) = REPORT.get_or_init(|| open(std::env::var(RUN).ok()?)) else {
         return;
     };
-    if file.metadata().is_ok_and(|m| m.len() < MAX) {
+    append(file, MAX, name, message);
+}
+
+pub fn build_event(name: &str, message: &str) {
+    event(name, message);
+    if let Some(Some(file)) = TARGET_REPORT.get() {
+        append(file, TARGET_MAX, name, message);
+    }
+}
+
+fn append(file: &File, limit: u64, name: &str, message: &str) {
+    if file.metadata().is_ok_and(|m| m.len() < limit) {
         let mut line = format!("[{name}] {message}");
         if line.len() > 2048 {
             line.truncate(bounded(&line, 2048).len());
@@ -156,6 +234,23 @@ pub fn event(name: &str, message: &str) {
         let line = line.replace(['\n', '\r'], " ") + "\n";
         let _ = (&*file).write(line.as_bytes());
     }
+}
+
+/// Read only the requested target. In particular, do not open the cache
+/// index or create a missing target or cache just to explain a build.
+pub fn for_target(cache: &Path, path: &Path) -> io::Result<Option<String>> {
+    let target = crate::roots::canonical_target(&std::env::current_dir()?.join(path));
+    let id = key(&target);
+    let file = match File::open(target_report_path(cache, &id)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut text = String::new();
+    file.take(TARGET_MAX + 2049).read_to_string(&mut text)?;
+    Ok(text
+        .split_once('\n')
+        .and_then(|(header, rest)| (header == id).then(|| rest.to_owned())))
 }
 
 pub fn last(cache: &Path) -> Option<String> {
@@ -167,4 +262,37 @@ pub fn last(cache: &Path) -> Option<String> {
         .ok()?;
     let text = String::from_utf8_lossy(&bytes);
     Some(text.split_once('\n')?.1.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_reports_check_identity_and_keep_a_bounded_shard() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = scratch.path();
+        let target = cache.join("target");
+        let id = key(&crate::roots::canonical_target(&target));
+        let report = target_report_path(cache, &id);
+        let shard = report.parent().unwrap();
+        fs::create_dir_all(shard).unwrap();
+        fs::write(&report, format!("{id}\nCargo check\n")).unwrap();
+        assert_eq!(
+            for_target(cache, &target).unwrap().as_deref(),
+            Some("Cargo check\n")
+        );
+        fs::write(&report, "different header\nCargo build\n").unwrap();
+        assert!(for_target(cache, &target).unwrap().is_none());
+        assert!(!target.exists());
+
+        let unrelated = shard.join("z".repeat(62));
+        fs::write(&unrelated, "").unwrap();
+        for n in 0..TARGETS_PER_SHARD + 2 {
+            fs::write(shard.join(format!("{n:062x}")), "").unwrap();
+        }
+        trim_target_reports(shard, &report);
+        assert!(report.is_file() && unrelated.is_file());
+        assert_eq!(fs::read_dir(shard).unwrap().count(), TARGETS_PER_SHARD + 1);
+    }
 }

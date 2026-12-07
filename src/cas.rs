@@ -488,6 +488,16 @@ pub struct Restored {
     pub took: [std::time::Duration; 3],
 }
 
+impl Restored {
+    pub fn phases(&self, outputs: usize) -> String {
+        let [prepare, write, publish] = self.took.map(|phase| phase.as_millis());
+        format!(
+            "files={}/{} logical_bytes={} prepare_ms={prepare} write_ms={write} publish_ms={publish}",
+            self.files, outputs, self.bytes
+        )
+    }
+}
+
 pub struct Store {
     env: Env,
     tables: Tables,

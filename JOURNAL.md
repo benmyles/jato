@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-07 · 0.22.31 explaining time spent in a build
+
+Host-wide counters made a five-minute Cargo build look like a whole-build restore. A later command in the same workspace had also replaced the workspace’s report. The build’s Cargo fingerprints established which units took time, but the quiet command had discarded the restore timings.
+
+`jato why --target-dir DIR` now retains build decisions for the specified target. A complete restore reports target lock time, candidate lookup, input validation, preparing and writing files, publication and completion. A build that starts Cargo records its elapsed time and the subsequent recording cost. A miss gives the number of candidates checked and identifies the first mismatch. Cargo’s resolved target path identifies the report and its lock even when the path needs escaping in Cargo output.
+
 ## 2026-12-07 · 0.22.30 recording directory changes across builds
 
 A script and a procedural macro both enumerated a directory. With an extra file already present in the next worktree, check and Clippy rebuilt the right units, then discarded the whole-build result because recording mixed the script's old listing with its new one.

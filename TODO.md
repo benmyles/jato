@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.31
+
+- [x] Retain whole-build decisions and elapsed restore phases per Cargo target. Exercise a quiet exact restore, a different target in the same workspace, a failed build, an escaped target path, bounded retention and read-only inspection of a missing target.
+
 ## 0.22.30
 
 - [x] Record a changed directory from a build script that ran again. Exercise additions and removals shared with a procedural macro, exact replay and a second script that still depends on the old input.

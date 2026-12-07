@@ -23,7 +23,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
@@ -659,6 +659,8 @@ impl Job {
                     version.to_string_lossy()
                 ),
             );
+        } else if self.scope == Scope::Build {
+            crate::why::build_event(self.name(), decision);
         } else {
             crate::why::event(self.name(), decision);
         }
@@ -1193,8 +1195,19 @@ pub fn reuse_cached(
     tree: bool,
     mut cache: Option<&mut LookupCache>,
 ) -> Result<Option<(Outcome, Manifest)>> {
+    let lookup_start = Instant::now();
     let mut forget = Vec::new();
-    let mut found = store.read(|s| search(job, s, recipe, tree, &mut forget, cache.as_deref_mut()));
+    let mut found = store.read(|s| {
+        search(
+            job,
+            s,
+            recipe,
+            tree,
+            &mut forget,
+            cache.as_deref_mut(),
+            lookup_start,
+        )
+    });
     for key in forget {
         store.forget(&key);
     }
@@ -1212,7 +1225,17 @@ pub fn reuse_cached(
                 c.manifests.clear();
             }
             let mut forget_remote = Vec::new();
-            found = store.read(|s| search(job, s, recipe, tree, &mut forget_remote, cache));
+            found = store.read(|s| {
+                search(
+                    job,
+                    s,
+                    recipe,
+                    tree,
+                    &mut forget_remote,
+                    cache,
+                    lookup_start,
+                )
+            });
             for key in forget_remote {
                 store.forget(&key);
             }
@@ -1233,6 +1256,7 @@ fn search(
     tree: bool,
     forget: &mut Vec<Digest>,
     mut cache: Option<&mut LookupCache>,
+    lookup_start: Instant,
 ) -> Result<Option<(Outcome, Manifest)>> {
     let candidates = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_ref()) {
         cached.clone()
@@ -1401,6 +1425,7 @@ fn search(
             nearest.get_or_insert("its outputs could not be placed in this target".into());
             continue;
         };
+        let files_ready = Instant::now();
         if remap_out.is_some()
             && let Some(out) = &job.tool_out
         {
@@ -1433,6 +1458,19 @@ fn search(
             crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, None);
             job.explain("restored the complete build");
             note_build(&job.roots, recipe, &candidate.key);
+            let finished = Instant::now();
+            let finalize = finished.duration_since(files_ready);
+            let other = finished
+                .duration_since(lookup_start)
+                .saturating_sub(held + restored.took.iter().sum::<Duration>() + finalize);
+            job.explain(&format!(
+                "whole restore {} inputs={} inputs_ms={} lookup_other_ms={} finalize_ms={}",
+                restored.phases(manifest.outputs.len()),
+                manifest.inputs.len(),
+                held.as_millis(),
+                other.as_millis(),
+                finalize.as_millis(),
+            ));
             let [looked, written, placed] = restored.took.map(|took| took.as_millis());
             log(
                 job.name(),
@@ -1462,7 +1500,14 @@ fn search(
         c.seen = here.into_seen();
     }
     let why = nearest.unwrap_or_else(|| "recorded output unavailable".into());
-    job.explain(&format!("miss: {why}"));
+    if tree {
+        job.explain(&format!(
+            "miss: {why} (first recorded mismatch, candidates_checked={})",
+            candidates.len()
+        ));
+    } else {
+        job.explain(&format!("miss: {why}"));
+    }
     log(
         job.name(),
         format_args!("miss: {} (of {} recorded)", why, candidates.len()),
@@ -2804,6 +2849,10 @@ pub fn start_from_cached(
         .collect();
     store.count("build_near", 1);
     store.count("restored_bytes", restored.bytes);
+    job.explain(&format!(
+        "partial restore from this recipe {}",
+        restored.phases(manifest.outputs.len())
+    ));
     #[cfg(target_os = "linux")]
     crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, Some(&leave));
     let first = differences
@@ -4173,6 +4222,10 @@ fn seed_from_in_read(
         .collect();
     store.count("build_seeded", 1);
     store.count("restored_bytes", restored.bytes);
+    job.explain(&format!(
+        "partial restore from another recipe {}",
+        restored.phases(manifest.outputs.len())
+    ));
     #[cfg(target_os = "linux")]
     crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, Some(&leave));
     log(
@@ -8019,6 +8072,12 @@ pub fn finish(
     }
     let begun = Instant::now();
     let recorded = record(job, store, recipe, ran, report, parts);
+    if job.scope == Scope::Build {
+        job.explain(&format!(
+            "whole-build recording record_ms={}",
+            begun.elapsed().as_millis()
+        ));
+    }
     // How the command was watched: what it told of itself and what the
     // kernel had to report.
     store.count("noted", report.noted);

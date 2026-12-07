@@ -216,12 +216,21 @@ jato stats                  # Cache hits, saved time, budget, free space, tracke
 jato stats --storage        # Recent new bytes charged + per-target exclusive/shared bytes (btrfs fi du)
 jato stats --json           # Machine-readable counters and permit pool status
 jato why                    # Explain per-crate misses and test outcomes from the last command
+jato why --target-dir DIR   # Read the last whole-build lookup and its timings for this target
 jato limit [SIZE|--unset]   # View or set the cache budget (e.g. `jato limit 100GiB`)
 jato memory [SIZE|--unset]  # Set uncompressed hot-tier RAM budget on non-cloning filesystems (ext4)
 jato remote [URL|--unset]   # Configure a shared remote cache (`file://` or `http://`)
 jato gc [SIZE]              # Optional manual trim to a smaller size (not required for normal operation)
 jato sweep [--dry-run]      # Sweep idle incremental dirs across all tracked targets (skips busy locks)
 ```
+
+Quiet builds keep this report too. Give `--target-dir` the Cargo target root, such as `target` or `.ci/gate/target`. The command reads the report from the same Jato cache as the build. A later build using another target in the same workspace has its own report. The header gives the workspace, target, command and lookup time. Reports start with 0.22.31 and have bounded retention. A running or interrupted build shows the last phase it reached.
+
+An exact hit says `restored the complete build`. Its elapsed milliseconds cover setup, the target lock, checking the matched record’s inputs, other lookup work, preparing destinations, writing files, publishing them, and finishing the lookup and build. `files` counts outputs needing placement against all recorded outputs. `logical_bytes` counts their recorded sizes before duplicate files share storage. Partial restores say whether the earlier build used the same Cargo command. When Cargo runs under Jato, `cargo_ms` measures elapsed time through its exit and `record_ms` measures the subsequent attempt to store the whole build.
+
+A complete restore takes no compiler or linker permit. On Btrfs the default restore can clone a raw cached file after checking its length. Packed objects and objects containing relocatable paths are hashed as they are read. Verifying an existing destination can also require hashing it.
+
+A whole-build miss reports the first mismatch encountered while trying cached records. For example, `config.toml now exists` means a candidate recorded the path as absent and the current lookup found it. Comparing two commits or landings requires their own records or source trees.
 
 ### Build servers & remote caches
 
