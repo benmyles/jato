@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.30
+
+When a build script and a procedural macro list the same directory, adding or removing a file can make Cargo rerun both. Earlier releases could finish that build successfully and then decline to cache it with `inconsistent directory observations`. Version 0.22.30 records the new observations so the next matching build can be restored. Keep the existing cache and the build script's directory inputs.
+
 ## Upgrading to 0.22.29
 
 When several Cargo commands share a target, a narrower build or test now leaves previously built helper executables available to running tests. In 0.22.28 a shared-library edit could make those helpers disappear. Replaying a cached build could also replace a helper built with different features. If either happened, rebuild the helper once with its usual package and features. Existing 0.22.28 cache records work with this release.

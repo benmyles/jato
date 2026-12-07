@@ -17056,6 +17056,91 @@ fn concurrent_worktrees_retain_proc_macro_directory_listings_across_builds() {
 }
 
 #[test]
+fn a_rebuilt_script_and_macro_can_record_a_new_directory_listing() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = migration_project();
+    let check = ["check", "--workspace", "--all-targets"];
+    p.run(&check);
+    let next = p.temp.path().join("changed-listing");
+    git(
+        &p.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            next.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let assets = next.join("leaf/assets");
+    write(assets.join("added"), "");
+    for (remove, expected) in [
+        (false, "added,base:first:base\n"),
+        (true, "added:first:base\n"),
+    ] {
+        if remove {
+            fs::remove_file(assets.join("base")).unwrap();
+        }
+        let stored = p.count("build_stored");
+        success(p.command_in(&next).args(check));
+        assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
+        let hits = p.count("build_hit");
+        success(p.command_in(&next).args(check));
+        assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+        let program = success(p.command_in(&next).args(["run", "-q", "-p", "app"]));
+        assert_eq!(program.stdout, expected.as_bytes());
+    }
+}
+
+#[test]
+fn a_retained_script_still_owns_a_listing_another_script_stops_reading() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(p.root.join("shared/one"), "");
+    write(p.root.join("choice"), "read");
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=../shared");
+            println!("cargo:rustc-env=ENTRIES={}", std::fs::read_dir("../shared").unwrap().count());
+        }"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub const N: &str = env!("ENTRIES");"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=choice");
+            let value = if std::fs::read_to_string("choice").unwrap() == "read" {
+                println!("cargo:rerun-if-changed=shared");
+                std::fs::read_dir("shared").unwrap().count()
+            } else { 0 };
+            println!("cargo:rustc-env=OWN={value}");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{} {}", leaf::N, env!("OWN")); }"#,
+    );
+    let run = || p.run(&["run", "-q"]).stdout;
+    assert_eq!(run(), b"1 1\n");
+    write(p.root.join("choice"), "skip");
+    assert_eq!(run(), b"1 0\n");
+    let hits = p.count("build_hit");
+    assert_eq!(run(), b"1 0\n");
+    assert_eq!(p.count("build_hit"), hits + 1);
+    write(p.root.join("shared/two"), "");
+    assert_eq!(run(), b"2 0\n");
+}
+
+#[test]
 fn direct_plans_check_script_env_inputs_and_files_read_by_macros() {
     if !observes() || !has_git() {
         return;

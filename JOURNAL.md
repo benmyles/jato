@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-07 · 0.22.30 recording directory changes across builds
+
+A script and a procedural macro both enumerated a directory. With an extra file already present in the next worktree, check and Clippy rebuilt the right units, then discarded the whole-build result because recording mixed the script's old listing with its new one.
+
+The recorder now takes inputs from the script execution that supplied the result. Dependencies of retained scripts, compilers and Cargo continue to apply. A private upgrade from 0.22.28 recorded the changed check and Clippy builds, and an identical checkout restored the check after both an addition and a removal. Running the program verified the macro's file set and the script's computed value.
+
 ## 2026-12-07 · 0.22.29 executables in shared Cargo targets
 
 A private workspace reproduced two failures on 0.22.28. After editing a dependency shared by two helper binaries and an app, building or testing just the app could remove both helpers. An exact replay could also replace a helper built with different features. Stock Cargo kept the helper selected by the last explicit build.

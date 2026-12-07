@@ -1,5 +1,9 @@
 # Jato checklist
 
+## 0.22.30
+
+- [x] Record a changed directory from a build script that ran again. Exercise additions and removals shared with a procedural macro, exact replay and a second script that still depends on the old input.
+
 ## 0.22.29
 
 - [x] Keep previously published executables available during narrower builds and tests after a shared source edit. Exercise a backdated edit, an ignored test that launches both helpers, a forced build retry, an empty target and an explicit rebuild.

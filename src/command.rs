@@ -4732,7 +4732,7 @@ pub fn record(
                 .filter(|place| !parts.outputs.contains_key(place)),
         );
     }
-    let mut dropped_scripts: Vec<bool> = Vec::new();
+    let mut superseded_scripts = Vec::new();
     if let Some(start) = start {
         let base = &start.manifest;
         let mut theirs: HashSet<u32> = HashSet::new();
@@ -4811,14 +4811,15 @@ pub fn record(
                     report.paths.get(&path).is_some_and(|access| access.written)
                 })
         };
-        dropped_scripts = vec![false; base.scripts.len()];
-        for (i, script) in base.scripts.iter().enumerate() {
+        for script in &base.scripts {
             let program = start.place(script.program);
             let outputs = script.outputs.iter().map(|at| start.place(*at));
-            if gone.contains(&program) {
-                dropped_scripts[i] = true;
+            let dropped = gone.contains(&program);
+            let reran = ran.contains(&program);
+            superseded_scripts.push(dropped || reran);
+            if dropped {
                 gone.extend(outputs);
-            } else if ran.contains(&program) {
+            } else if reran {
                 gone.extend(outputs.filter(|place| !written_now(place)));
             }
         }
@@ -5699,17 +5700,20 @@ pub fn record(
             for &position in &base.asked {
                 asked.insert(carry(position, &mut manifest)?);
             }
-            let mut dropped_script_only: HashSet<u32> = HashSet::new();
-            for (script, &is_dropped) in base.scripts.iter().zip(&dropped_scripts) {
-                if is_dropped {
-                    dropped_script_only.extend(&script.inputs);
+            // A script that ran this time supplies its current observations,
+            // including any new directory entries. Carry the earlier input
+            // only where another retained reader still depends on it.
+            let mut superseded_inputs = HashSet::<u32>::new();
+            for (script, &superseded) in base.scripts.iter().zip(&superseded_scripts) {
+                if superseded {
+                    superseded_inputs.extend(&script.inputs);
                 }
             }
-            if !dropped_script_only.is_empty() {
-                for (script, &is_dropped) in base.scripts.iter().zip(&dropped_scripts) {
-                    if !is_dropped {
+            if !superseded_inputs.is_empty() {
+                for (script, &superseded) in base.scripts.iter().zip(&superseded_scripts) {
+                    if !superseded {
                         for at in &script.inputs {
-                            dropped_script_only.remove(at);
+                            superseded_inputs.remove(at);
                         }
                     }
                 }
@@ -5740,7 +5744,7 @@ pub fn record(
                 let listed = f & F_OWN != 0;
                 let nowhere = !apart[pos_usize] && (f & F_ASKED == 0);
                 if listed || nowhere {
-                    if dropped_script_only.contains(&position)
+                    if superseded_inputs.contains(&position)
                         && (f & (F_CARGOS | F_READ | F_STRAYS)) == 0
                     {
                         continue;
