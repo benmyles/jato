@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.29
+
+When several Cargo commands share a target, a narrower build or test now leaves previously built helper executables available to running tests. In 0.22.28 a shared-library edit could make those helpers disappear. Replaying a cached build could also replace a helper built with different features. If either happened, rebuild the helper once with its usual package and features. Existing 0.22.28 cache records work with this release.
+
 ## Upgrading to 0.22.28
 
 An older whole-build record for one Cargo selection could restore an executable from another selection after its library changed. For example, repeating an unrelated test build in the same target could replace a newly built server with the previous binary. Version 0.22.28 records which intermediate outputs each compiler examined and follows those dependencies when reusing a build after an edit. It starts a new whole-build cache generation. Existing compiler-unit results remain eligible under their original input checks.

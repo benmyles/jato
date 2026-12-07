@@ -869,7 +869,8 @@ fn lookup_test(
             let mut here = Here::new(roots, &req.env, &path, None, false);
             for candidate in &candidates {
                 let stored = store.record(candidate).unwrap_or_default();
-                let manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key) {
+                let mut manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key)
+                {
                     Ok(m) => m,
                     _ => {
                         forget.push(candidate.key);
@@ -883,7 +884,7 @@ fn lookup_test(
                 let mut damaged = false;
                 let restored = store.restore(
                     candidate,
-                    &manifest,
+                    &mut manifest,
                     roots,
                     crate::cas::Placing::default(),
                     &mut damaged,

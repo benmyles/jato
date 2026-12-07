@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-07 · 0.22.29 executables in shared Cargo targets
+
+A private workspace reproduced two failures on 0.22.28. After editing a dependency shared by two helper binaries and an app, building or testing just the app could remove both helpers. An exact replay could also replace a helper built with different features. Stock Cargo kept the helper selected by the last explicit build.
+
+Jato now keeps Cargo's published copies of borrowed executables in an occupied target while invalidating rustc's intermediate files. If a restore would overwrite a different live copy, Jato lets Cargo resolve the selection. The same ownership evidence is available in existing v19 records.
+
 ## 2026-12-06 · 0.22.28 mixed Cargo selections
 
 A Cargo workspace with a program, a library and an unrelated integration test reproduced a stale executable on 0.22.24. After editing the library and building the new program, repeating the unrelated test build put the previous executable back. The same test record also restored the old executable into an empty target.

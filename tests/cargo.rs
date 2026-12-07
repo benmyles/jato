@@ -17668,3 +17668,161 @@ fn a_target_from_before_compiler_dependency_tracking_revalidates_fresh_units() {
     success(p.command().args(["build", "-q"]));
     assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
 }
+
+#[test]
+fn a_narrower_build_keeps_both_previously_published_helpers() {
+    verify_unselected_helpers(false);
+}
+
+#[test]
+fn an_ignored_test_can_launch_helpers_built_by_an_earlier_selection() {
+    verify_unselected_helpers(true);
+}
+
+#[test]
+fn an_exact_replay_preserves_another_selections_feature_variant() {
+    if !observes() {
+        return;
+    }
+    let p = workspace_with_published_helpers();
+    let wide = ["build", "-p", "daemon", "-p", "app"];
+    let narrow = ["build", "-p", "other", "-p", "app"];
+    p.run(&wide);
+    p.run(&narrow);
+    p.run(&["build", "-p", "daemon", "--features", "alternate"]);
+    p.run(&narrow);
+    check_published_helpers(&p, "alternate");
+    p.run(&wide);
+    check_published_helpers(&p, "one:none");
+}
+
+#[test]
+fn retrying_a_narrower_build_preserves_already_published_helpers() {
+    if !observes() {
+        return;
+    }
+    let p = workspace_with_published_helpers();
+    let wide = ["build", "-p", "daemon", "-p", "app"];
+    let narrow = ["build", "-p", "other", "-p", "app"];
+    p.run(&wide);
+    p.run(&narrow);
+    p.run(&wide);
+    write(
+        p.root.join("other/src/main.rs"),
+        "fn main() { println!(\"edited {}\", leaf::value()); }",
+    );
+    let before = p.count("build_doubted");
+    success(p.command().env("JATO_TEST_DOUBT", "retry").args(narrow));
+    assert_eq!(p.count("build_doubted"), before + 1);
+    check_published_helpers(&p, "one:none");
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/other"))).stdout,
+        b"edited one:none\n"
+    );
+}
+
+fn workspace_with_published_helpers() -> Project {
+    let p = Project::whole();
+    let cargo_toml = p.root.join("Cargo.toml");
+    let mut workspace = fs::read_to_string(&cargo_toml).unwrap();
+    workspace.push_str("\n[workspace]\nmembers=['leaf','daemon','other']\n");
+    write(&cargo_toml, &workspace);
+    for (package, features) in [("daemon", "[features]\nalternate=[]\n"), ("other", "")] {
+        write(
+            p.root.join(package).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{package}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={{path='../leaf'}}\n{features}"
+            ),
+        );
+    }
+    for bin in ["daemon", "helper"] {
+        write(
+            p.root.join(format!("daemon/src/bin/{bin}.rs")),
+            &format!(
+                r#"fn main() {{
+    let value = if cfg!(feature = "alternate") {{ "alternate".to_owned() }} else {{ leaf::value() }};
+    println!("{bin} {{value}}");
+}}"#
+            ),
+        );
+    }
+    write(
+        p.root.join("other/src/main.rs"),
+        "fn main(){println!(\"{}\",leaf::value());}",
+    );
+    write(
+        p.root.join("tests/published.rs"),
+        r#"
+#[test]
+#[ignore]
+fn uses_published_helpers() {
+    let exe = std::env::current_exe().unwrap();
+    let profile = exe.ancestors().find(|p| p.file_name().is_some_and(|n| n == "debug")).unwrap();
+    let expected = std::env::var("HELPER_VALUE").unwrap();
+    for name in ["daemon", "helper"] {
+        let out = std::process::Command::new(profile.join(name)).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), format!("{name} {expected}"));
+    }
+}
+"#,
+    );
+    p
+}
+
+fn check_published_helpers(p: &Project, expected: &str) {
+    for bin in ["daemon", "helper"] {
+        let exe = p.root.join("target/debug").join(bin);
+        assert_eq!(
+            success(&mut Command::new(exe)).stdout,
+            format!("{bin} {expected}\n").as_bytes()
+        );
+    }
+}
+
+fn verify_unselected_helpers(test_first: bool) {
+    if !observes() {
+        return;
+    }
+    let p = workspace_with_published_helpers();
+    let wide = ["build", "-p", "daemon", "-p", "app"];
+    let narrow = ["build", "-p", "other", "-p", "app"];
+    let test = |expected| {
+        success(
+            p.command()
+                .env("HELPER_VALUE", expected)
+                .env("JATO_CACHE_TESTS", "0")
+                .args(["test", "-p", "app", "--", "--ignored"]),
+        );
+    };
+    let profile = p.root.join("target/debug");
+    p.run(&wide);
+    p.run(&narrow);
+    test("one:none");
+    p.run(&wide);
+    let fixture = p.root.join("leaf/src/text file");
+    write(&fixture, "two");
+    make_old(&fixture);
+    if test_first {
+        test("one:none");
+    }
+    p.run(&narrow);
+    check_published_helpers(&p, "one:none");
+    assert_eq!(
+        success(&mut Command::new(profile.join("app"))).stdout,
+        b"two:none\n"
+    );
+    test("one:none");
+
+    // Bytes left for a live test are not a result to publish elsewhere.
+    let fresh = p.temp.path().join("empty-target");
+    success(p.command().env("CARGO_TARGET_DIR", &fresh).args(narrow));
+    for bin in ["daemon", "helper"] {
+        assert!(!fresh.join("debug").join(bin).exists());
+    }
+    p.run(&wide);
+    check_published_helpers(&p, "two:none");
+    test("two:none");
+    p.run(&narrow);
+    check_published_helpers(&p, "two:none");
+}

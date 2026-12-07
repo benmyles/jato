@@ -1387,17 +1387,18 @@ fn search(
         let held = asked.elapsed();
         let mut damaged = false;
         let how = crate::cas::Placing {
+            build_tail: tail.as_deref(),
             tree,
             leave: None,
             time,
             remap_out,
         };
-        let restored = store.restore(candidate, &manifest, &job.roots, how, &mut damaged)?;
+        let restored = store.restore(candidate, &mut manifest, &job.roots, how, &mut damaged)?;
         let Some(restored) = restored else {
             if damaged {
                 forget.push(candidate.key);
             }
-            nearest.get_or_insert("its files are no longer in the cache".into());
+            nearest.get_or_insert("its outputs could not be placed in this target".into());
             continue;
         };
         if remap_out.is_some()
@@ -2231,6 +2232,10 @@ pub struct Start {
     again: Vec<bool>,
     /// Which of its outputs are in place: put there, or found there.
     placed: Vec<bool>,
+    /// Indices of live Cargo-published programs that were already in the
+    /// target before this selection started. Excluding one from a record
+    /// must not unlink it from an occupied target during pruning or retry.
+    preserved_programs: HashSet<usize>,
     /// Which of those left out Cargo has to have made again: what this
     /// command's own compilers wrote. What another command's wrote, in a
     /// build this one rests on, is left out when its inputs have changed
@@ -2479,8 +2484,11 @@ impl Start {
         };
         let placed = self.manifest.outputs.iter().zip(&self.placed);
         let placed = placed
-            .filter(|(output, placed)| **placed && output.root == roots::TARGET)
-            .map(|(output, _)| target.join(&output.path));
+            .enumerate()
+            .filter(|(i, (output, placed))| {
+                **placed && output.root == roots::TARGET && !self.preserved_programs.contains(i)
+            })
+            .map(|(_, (output, _))| target.join(&output.path));
         let made = parts
             .outputs
             .keys()
@@ -2655,7 +2663,7 @@ pub fn start_from_cached(
         count,
         far,
         at,
-        manifest,
+        mut manifest,
         again,
         differences,
         replanned,
@@ -2757,12 +2765,13 @@ pub fn start_from_cached(
     }
     let mut damaged = false;
     let how = crate::cas::Placing {
+        build_tail: None,
         tree: true,
         leave: Some(&leave),
         time,
         remap_out: None,
     };
-    let restored = store.restore(candidate, &manifest, &job.roots, how, &mut damaged);
+    let restored = store.restore(candidate, &mut manifest, &job.roots, how, &mut damaged);
     store.end_read();
     let restored = match restored {
         Ok(Some(restored)) => restored,
@@ -2772,7 +2781,7 @@ pub fn start_from_cached(
             }
             log(
                 job.name(),
-                "nothing to start from: an earlier build's files are no longer in the cache",
+                "nothing to start from: the earlier build's outputs could not be placed here",
             );
             return None;
         }
@@ -2830,6 +2839,7 @@ pub fn start_from_cached(
         ),
     );
     Some(Start {
+        preserved_programs: restored.preserved_programs,
         placed: leave.iter().map(|left| !left).collect(),
         owed,
         other: false,
@@ -3185,9 +3195,11 @@ fn continue_in_target(
     let Ok(canonical) = target.canonicalize() else {
         return Err("left_to_cargo_other");
     };
+    let preserved_programs = manifest.existing_borrowed_programs(&job.roots, other);
     let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
-    for (output, left) in manifest.outputs.iter().zip(&leave) {
+    for (at, (output, left)) in manifest.outputs.iter().zip(&leave).enumerate() {
         if *left
+            && !preserved_programs.contains(&at)
             && output.root == roots::TARGET
             && let Some(path) = job.roots.join(output.root, &output.path)
         {
@@ -3249,6 +3261,7 @@ fn continue_in_target(
         owed.fill(false);
     }
     Ok(Start {
+        preserved_programs,
         placed: leave.iter().map(|left| !left).collect(),
         owed,
         other,
@@ -3585,6 +3598,7 @@ fn rest_on_over_stale(
         ),
     );
     Some(Start {
+        preserved_programs: best.manifest.existing_borrowed_programs(&job.roots, true),
         again: vec![false; best.manifest.parts.len()],
         owed: vec![false; best.placed.len()],
         other: true,
@@ -3689,6 +3703,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
             ),
         );
         return Some(Start {
+            preserved_programs: manifest.existing_borrowed_programs(&job.roots, true),
             again: vec![false; manifest.parts.len()],
             owed: vec![false; placed.len()],
             other: true,
@@ -4089,7 +4104,7 @@ fn seed_from_in_read(
     let Seed {
         at,
         count,
-        manifest,
+        mut manifest,
         again,
         differences,
         replanned,
@@ -4131,12 +4146,13 @@ fn seed_from_in_read(
     }
     let mut damaged = false;
     let how = crate::cas::Placing {
+        build_tail: None,
         tree: true,
         leave: Some(&leave),
         time,
         remap_out: None,
     };
-    let restored = store.restore(candidate, &manifest, &job.roots, how, &mut damaged);
+    let restored = store.restore(candidate, &mut manifest, &job.roots, how, &mut damaged);
     let restored = match restored {
         Ok(Some(restored)) => restored,
         Ok(None) => {
@@ -4173,6 +4189,7 @@ fn seed_from_in_read(
     let placed: Vec<bool> = leave.iter().map(|left| !left).collect();
     let owed = vec![false; manifest.outputs.len()];
     Some(Start {
+        preserved_programs: restored.preserved_programs,
         placed,
         owed,
         other: true,
@@ -4443,7 +4460,7 @@ pub fn seed_target_for_workspace(
     let Some(SeedPick {
         at,
         count,
-        manifest,
+        mut manifest,
         again,
         scripts,
     }) = best
@@ -4496,12 +4513,13 @@ pub fn seed_target_for_workspace(
 
     let mut damaged = false;
     let how = crate::cas::Placing {
+        build_tail: None,
         tree: true,
         leave: Some(&leave),
         time,
         remap_out: None,
     };
-    let restored = store.restore(candidate, &manifest, &job.roots, how, &mut damaged);
+    let restored = store.restore(candidate, &mut manifest, &job.roots, how, &mut damaged);
     store.end_read();
     let restored = match restored {
         Ok(Some(restored)) => restored,
@@ -4817,8 +4835,9 @@ pub fn record(
         // The directories that leaves empty go with it, the deepest
         // first.
         let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
-        for (output, placed) in base.outputs.iter().zip(&start.placed) {
+        for (at, (output, placed)) in base.outputs.iter().zip(&start.placed).enumerate() {
             if *placed
+                && !start.preserved_programs.contains(&at)
                 && !(start.other && start.in_place)
                 && output.root == roots::TARGET
                 && gone.contains(&(output.root, output.path.clone()))

@@ -438,14 +438,14 @@ pub fn lookup(
                 decoded.push((candidate, manifest, has_dirty_out_input));
             }
             decoded.sort_by_key(|(_, _, dirty)| *dirty);
-            for (candidate, manifest, _) in decoded {
+            for (candidate, mut manifest, _) in decoded {
                 if manifest.placed(roots).is_err() || manifest.holds(&mut here, store).is_err() {
                     continue;
                 }
                 let mut damaged = false;
                 let restored = store.restore(
                     candidate,
-                    &manifest,
+                    &mut manifest,
                     roots,
                     Placing::default(),
                     &mut damaged,

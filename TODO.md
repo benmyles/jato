@@ -1,5 +1,10 @@
 # Jato checklist
 
+## 0.22.29
+
+- [x] Keep previously published executables available during narrower builds and tests after a shared source edit. Exercise a backdated edit, an ignored test that launches both helpers, a forced build retry, an empty target and an explicit rebuild.
+- [x] Check ownership before replacing an existing executable during an exact restore. Exercise two feature variants in a populated target.
+
 ## 0.22.28
 
 - [x] Track which build outputs each compiler read. Invalidate consuming units, Cargo copies and inherited script directives when a producer changes. Exercise unrelated whole-test replays over a current executable and into an empty target.

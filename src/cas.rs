@@ -476,6 +476,8 @@ impl Drop for Staged {
 pub struct Restored {
     /// Keep Cargo out until the caller has applied recorded removals too.
     _cargo_locks: crate::target_lock::CargoLocks,
+    /// Live Cargo copies of another selection's programs, protected during cleanup.
+    pub preserved_programs: HashSet<usize>,
     pub detail: Vec<u8>,
     pub cost_ms: u64,
     pub bytes: u64,
@@ -618,7 +620,9 @@ pub struct Placing<'a> {
     /// A whole build's: files that already hold the right bytes are left,
     /// and the others are written on several threads.
     pub tree: bool,
-    /// Outputs to leave out, and to remove where they are.
+    /// Ownership information deferred by an exact lookup.
+    pub build_tail: Option<&'a [u8]>,
+    /// Outputs to leave out. Cargo must find stale compiler files missing.
     pub leave: Option<&'a [bool]>,
     /// The time to give every file of a whole build.
     pub time: Option<libc::timespec>,
@@ -2541,18 +2545,20 @@ impl Store {
     /// all are given one modification time, so that Cargo finds none of
     /// them newer than another.
     ///
-    /// The outputs `leave` marks are not put in place, and whatever is
-    /// where they belong is taken away: Cargo is to find them missing.
+    /// Leave out the marked outputs and remove the stale compiler files so
+    /// Cargo rebuilds the selected units.
+    /// Executables Cargo previously published for another selection stay live.
     pub fn restore(
         &mut self,
         candidate: &Candidate,
-        manifest: &Manifest,
+        manifest: &mut Manifest,
         roots: &Roots,
         how: Placing<'_>,
         damaged: &mut bool,
     ) -> Result<Option<Restored>> {
         let Placing {
             tree,
+            build_tail,
             leave,
             time,
             remap_out,
@@ -2602,6 +2608,7 @@ impl Store {
             let threads = most.clamp(2, 16);
             let each = dests.len().div_ceil(threads);
             let dests_ref = &dests;
+            let outputs = &manifest.outputs;
             let stamps = &self.stamps;
             let local_shared = SharedStamps::new();
             let shared = self.shared.as_deref().unwrap_or(&local_shared);
@@ -2617,7 +2624,7 @@ impl Store {
                                 continue;
                             }
                             let (ok, _, bytes) = holds_readonly(
-                                &manifest.outputs[i],
+                                &outputs[i],
                                 &dests_ref[i],
                                 None,
                                 roots,
@@ -2656,6 +2663,40 @@ impl Store {
             }
             todo
         };
+        // Consult ownership before unlinking a stale compiler output's Cargo
+        // copy or replacing a live program with another selection's version.
+        // Exact hits in fresh and already matching targets need only the core.
+        let replaces_program = |&i: &usize| {
+            let output = &manifest.outputs[i];
+            output.root == crate::roots::TARGET
+                && output.mode & 0o111 != 0
+                && dests[i].symlink_metadata().is_ok()
+        };
+        let inspect_programs =
+            tree && !target_missing && (leave.is_some() || todo.iter().any(replaces_program));
+        let preserved_programs = if inspect_programs {
+            if manifest.unparsed_build_tail {
+                let Some(tail) = build_tail else {
+                    return Ok(None);
+                };
+                if manifest.decode_tail(tail).is_err() {
+                    *damaged = true;
+                    return Ok(None);
+                }
+            }
+            manifest.existing_borrowed_programs(roots, false)
+        } else {
+            HashSet::new()
+        };
+        if let Some(&i) = todo.iter().find(|i| preserved_programs.contains(i)) {
+            let why = format!(
+                "keeping an existing executable from another build at {}",
+                dests[i].display()
+            );
+            crate::command::log("cargo", &why);
+            crate::why::event("cargo", &why);
+            return Ok(None);
+        }
         // Find every object before writing anything: a result that is not
         // all there is found out before any of it is copied. Small and marked
         // objects are never stored compressed, so skip probing `.zst` for them,
@@ -3020,6 +3061,7 @@ impl Store {
                 // What is left out is taken out of the target directory, for
                 // Cargo to find missing. A file anywhere else is the person's.
                 if left(i)
+                    && !preserved_programs.contains(&i)
                     && manifest.outputs[i].root == crate::roots::TARGET
                     && crate::split_debug::unit_name(&manifest.outputs[i].path).is_none()
                     && let Err(e) = fs::remove_file(dest)
@@ -3305,6 +3347,7 @@ impl Store {
                 let source = manifest.outputs[i].root != crate::roots::TARGET && !written_now;
                 if !source
                     && !left(i)
+                    && !preserved_programs.contains(&i)
                     && let Ok(name) = std::ffi::CString::new(dest.as_os_str().as_bytes())
                 {
                     let times = [
@@ -3333,6 +3376,7 @@ impl Store {
             self.used.push(candidate.key);
         }
         Ok(Some(Restored {
+            preserved_programs,
             _cargo_locks: cargo_locks,
             detail,
             cost_ms,
@@ -4940,7 +4984,13 @@ mod tests {
         let cand = store.candidates(&recipe).unwrap().pop().unwrap();
         let mut damaged = false;
         let restored = store
-            .restore(&cand, &manifest, &roots, Placing::default(), &mut damaged)
+            .restore(
+                &cand,
+                &mut manifest,
+                &roots,
+                Placing::default(),
+                &mut damaged,
+            )
             .unwrap();
         assert!(!damaged);
         assert!(restored.is_some());
@@ -4984,7 +5034,13 @@ mod tests {
         let cand = store.candidates(&recipe).unwrap().pop().unwrap();
         let mut damaged = false;
         let restored = store
-            .restore(&cand, &manifest, &roots, Placing::default(), &mut damaged)
+            .restore(
+                &cand,
+                &mut manifest,
+                &roots,
+                Placing::default(),
+                &mut damaged,
+            )
             .unwrap();
         assert!(!damaged);
         assert!(restored.is_some());
@@ -4999,7 +5055,13 @@ mod tests {
         fs::write(&obj, &bytes[..bytes.len() / 2]).unwrap();
         let mut damaged = false;
         let restored = store
-            .restore(&cand, &manifest, &roots, Placing::default(), &mut damaged)
+            .restore(
+                &cand,
+                &mut manifest,
+                &roots,
+                Placing::default(),
+                &mut damaged,
+            )
             .unwrap();
         assert!(damaged);
         assert!(restored.is_none());
@@ -5057,9 +5119,10 @@ mod tests {
         let restored = store
             .restore(
                 &cand,
-                &manifest,
+                &mut manifest,
                 &roots,
                 Placing {
+                    build_tail: None,
                     tree: true,
                     leave: None,
                     time,
@@ -5087,9 +5150,10 @@ mod tests {
         let fresh = store
             .restore(
                 &cand,
-                &manifest,
+                &mut manifest,
                 &roots,
                 Placing {
+                    build_tail: None,
                     tree: true,
                     leave: None,
                     time,
@@ -5110,9 +5174,10 @@ mod tests {
         let undone = store
             .restore(
                 &cand,
-                &manifest,
+                &mut manifest,
                 &roots,
                 Placing {
+                    build_tail: None,
                     tree: true,
                     leave: None,
                     time,
@@ -5558,7 +5623,7 @@ mod tests {
             key: big_key,
             used: old_ts,
         };
-        let ghost_manifest = Manifest {
+        let mut ghost_manifest = Manifest {
             outputs: vec![crate::manifest::Output {
                 root: crate::roots::TARGET,
                 path: PathBuf::from("big.bin"),
@@ -5573,9 +5638,10 @@ mod tests {
         let res = store
             .restore(
                 &ghost,
-                &ghost_manifest,
+                &mut ghost_manifest,
                 &roots,
                 Placing {
+                    build_tail: None,
                     tree: false,
                     leave: None,
                     time: None,

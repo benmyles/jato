@@ -10,7 +10,7 @@ use crate::roots::{Roots, Surroundings, WORK};
 use crate::scan::Digest;
 use crate::wire::{Reader, Writer};
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -1393,6 +1393,48 @@ impl Manifest {
             return Err(format!("{why}, and more than {most} other files"));
         }
         Ok(all_diffs.into_iter().map(|(d, _)| d).collect())
+    }
+
+    /// Existing executables that Cargo published from another selection's
+    /// compiler outputs. Cargo can use these programs while an unrelated
+    /// package builds or tests. Invalidate rustc's own output to make Cargo
+    /// relink if selected; its separate public copy can stay in place.
+    pub fn existing_borrowed_programs(&self, roots: &Roots, other: bool) -> HashSet<usize> {
+        if self.ours.is_empty() || (!other && self.theirs.is_empty()) {
+            return HashSet::new();
+        }
+        let mut written = HashSet::new();
+        let mut borrowed = HashSet::new();
+        for (index, part) in self.parts.iter().enumerate() {
+            let earlier = other || self.theirs.binary_search(&(index as u32)).is_ok();
+            for &at in &part.outputs {
+                let output = &self.outputs[at as usize];
+                if output.root == crate::roots::TARGET
+                    && output.mode & 0o111 != 0
+                    && output.size > 0
+                {
+                    written.insert(at);
+                    if earlier {
+                        borrowed.insert(output.digest);
+                    }
+                }
+            }
+        }
+        self.ours
+            .iter()
+            .copied()
+            .filter(|at| {
+                let output = &self.outputs[*at as usize];
+                output.root == crate::roots::TARGET
+                    && output.mode & 0o111 != 0
+                    && !written.contains(at)
+                    && borrowed.contains(&output.digest)
+                    && roots
+                        .join(output.root, &output.path)
+                        .is_some_and(|path| path.symlink_metadata().is_ok())
+            })
+            .map(|at| at as usize)
+            .collect()
     }
 
     pub(crate) fn is_build_manifest(&self) -> bool {
