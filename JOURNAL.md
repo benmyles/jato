@@ -1,5 +1,12 @@
 # Work journal
 
+## 2026-12-09 · two tests under the pinned nightly's Cargo
+
+`cross_command_seed_covers_the_larger_requested_library` and `edited_split_debug_units_keep_the_companions_referenced_by_the_linked_program` failed under `cargo +nightly-2026-11-14 test` and pass under CI's `cargo +stable` and 1.89. The agent's sandbox, its PID namespace and btrfs played no part: both passed there under `cargo +stable`.
+
+- **Cause (Cargo 1.102.0-nightly, ede6cefea 2026-11-11), seen with Cargo alone, no Jato:** it leaves a library in its unit's own directory (`target/debug/build/big/<hash>/out/libbig-<hash>.rlib`) and reports it there, where Cargo 1.100.1 also copies it to `target/debug/libbig.rlib`; the first test linked its check against `target/debug`. With its own rustc (not with 1.100.1's, nor 1.100.1's Cargo with the nightly rustc) the `.rlib` holds only a stub of the library's metadata, which is in the `.rmeta` beside it: rustc given the `.rlib` alone says `only metadata stub found for rlib dependency`. And it empties a unit's directory before it compiles the unit: a file under an earlier build's `.dwo` name and a file no build makes are both gone after the build, with that Cargo whichever rustc it runs, and both kept by Cargo 1.100.1 with either rustc. The second test's colliding file was gone before Jato's handover looked, and Jato placed its companions under names nothing held: it replaced nothing.
+- **Change (`tests/cargo.rs`, `tests/split_debug.py`):** the first test gives rustc each library's `.rlib` and `.rmeta` where Cargo's messages say they are, which links under both. The second puts a file no build makes beside its colliding one; where Cargo has removed it, the declined handoff is not run and the test says so, naming Cargo's version, and elsewhere it is checked as before. The rest of the second test, after the collision, now runs under the nightly too.
+
 ## 2026-12-09 · one index shared across PID namespaces
 
 On a host where each agent runs in a PID namespace of its own and all share one cache, commands ended now and then with `Fatal glibc error: pthread_mutex_lock.c:426 (__pthread_mutex_lock_full): assertion failed: e != ESRCH || !robust`, or after their work was done with `ipc-unlock() failed … err 1` and `mdbx:0: panic: Assertion 'lck_rdt_unlock() failed: err 1'`, more often the more agents were building. Scripts had been running such commands again.

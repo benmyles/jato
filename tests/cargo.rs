@@ -10094,13 +10094,18 @@ fn edited_split_debug_units_keep_the_companions_referenced_by_the_linked_program
         return;
     }
     let temp = scratch();
-    success(
+    let out = success(
         Command::new("python3")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/split_debug.py"))
             .arg(temp.path())
             .arg(env!("CARGO_BIN_EXE_jato"))
             .arg(env!("CARGO")),
     );
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if line.starts_with("not run here") {
+            eprintln!("{line}");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -17510,24 +17515,44 @@ fn cross_command_seed_covers_the_larger_requested_library() {
     }
     build(&big, &["build", "-p", "big"]);
     let seeds = p.count("build_seeded");
-    build(&last, &both);
+    let made = build(&last, &[&both[..], &["--message-format=json"][..]].concat());
     assert_eq!(p.count("build_seeded"), seeds + 1, "{}", p.stats());
 
+    // Each library where Cargo says it is, its `.rlib` and its `.rmeta`:
+    // Cargo's nightly 1.102 leaves a library in its unit's own directory,
+    // no longer copied to `target/debug` as earlier Cargo does, and with its
+    // own rustc keeps the library's metadata in the `.rmeta` alone.
+    let made = String::from_utf8(made.stdout).unwrap();
+    let externs = |name: &str| {
+        let files: Vec<String> = made
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["reason"] == "compiler-artifact" && v["target"]["name"] == name)
+            .flat_map(|v| v["filenames"].as_array().cloned().unwrap_or_default())
+            .filter_map(|file| file.as_str().map(str::to_owned))
+            .filter(|file| file.ends_with(".rlib") || file.ends_with(".rmeta"))
+            .collect();
+        assert!(
+            files.iter().any(|file| file.ends_with(".rlib")),
+            "no library of {name} in Cargo's messages:\n{made}"
+        );
+        let name = name.to_owned();
+        files
+            .into_iter()
+            .flat_map(move |file| ["--extern".to_owned(), format!("{name}={file}")])
+    };
     write(
         last.join("verify.rs"),
         "fn main(){assert_eq!(big::TABLE[0]+little::ONE,9);}",
     );
     let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
-    success(Command::new(rustc).current_dir(&last).args([
-        "verify.rs",
-        "--edition=2021",
-        "--extern",
-        "big=target/debug/libbig.rlib",
-        "--extern",
-        "little=target/debug/liblittle.rlib",
-        "-o",
-        "verify",
-    ]));
+    let args = ["verify.rs", "--edition=2021"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(externs("big"))
+        .chain(externs("little"))
+        .chain(["-o", "verify"].map(str::to_owned));
+    success(Command::new(rustc).current_dir(&last).args(args));
     success(&mut Command::new(last.join("verify")));
 }
 
