@@ -1,5 +1,14 @@
 # Work journal
 
+## 2026-12-09 · a rechecked test build says why Cargo runs twice
+
+A warm `jato test -p PACKAGE --no-run` in a long-lived target printed Cargo's `Finished` in about a second and then 780 `Compiling` lines from `libc` up, taking 25 to 50 seconds, with nothing of Jato's between them. It looked like a lost cache or two runs fighting over one target.
+
+- **Cause (`src/command.rs`, `recheck_target_units`; `src/session.rs`, `supervise`):** by design. Every test build verifies its units. The first Cargo run found everything fresh by modification time, from `.fingerprint/*/dep-*` records this build did not see made, so Jato removed the records Cargo read, counted `test_build_rechecked` and ran Cargo again from nothing; the compilers were then mostly answered from the unit cache. The one sentence that says so went through `log`, which writes only where `JATO_LOG` is set.
+- **Change (`src/command.rs`):** `tell` writes a line on stderr whatever `JATO_LOG` says (and to the file it names; with `JATO_LOG=debug`, `log` already writes it to stderr, so it is not said twice). `recheck_target_units` uses it: `jato: Cargo used a pre-existing freshness record at PATH without a verified compilation; rechecking the selected units, so Cargo runs once more`. Nothing else changes: the same records are removed and the same second run is made.
+- **Test (`tests/cargo.rs`, `test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_rebuild`):** the rechecked build's stderr holds the line once with no `JATO_LOG` set, and the next build of the same target, which rechecks nothing, does not hold it.
+- **Not changed:** how often a build is rechecked, and how much of it. A test build that misses its whole-build record in a populated target, with no restored start covering the records Cargo reads, is rechecked each time and redoes every selected unit (seen on one host at each miss in one target: about 50 seconds and 780 units, nearly all answered from the unit cache). Redoing only the units no cached record vouches for is in TODO.md, not judged yet.
+
 ## 2026-12-09 · root justfile for local install and agent skills
 
 Added `justfile` with `install` (running `install-bin` via `cargo install --locked --path . --force` and `install-agent-skills` via `./scripts/install-skill --force`) and documented it in `README.md`.

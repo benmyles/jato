@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [ ] Judge whether a recheck can redo only the units no unit-cache record vouches for. `recheck_target_units` trusts only the records a restored start placed, so a test build that misses its whole-build record in a populated target redoes every selected unit: about 50 s and 780 units on one workspace, nearly all cache hits.
+- [x] Say on stderr why Cargo runs twice when a test build's units are rechecked (`src/command.rs` `tell`, `recheck_target_units`; `tests/cargo.rs`): the explanation went only to `JATO_LOG`, so a warm `jato test --no-run` printed several hundred `Compiling` lines after Cargo's own `Finished` with no word of Jato's.
 - [x] Add root `justfile` with `install` (building/installing `jato` and syncing agent skills), `install-bin`, and `install-agent-skills`.
 
 - [x] Share one index between PID namespaces (`build.rs`, `third_party/libmdbx/mdbx.c`, `third_party/libmdbx/jato_mdbx.c`, `src/mdbx.rs`): the lock file's two mutexes no longer use priority inheritance or error checking, which go by thread ids that mean nothing in another namespace (`assertion failed: e != ESRCH || !robust`; `lck_rdt_unlock() failed: err 1`). Exercise readers and writers of one index in two PID namespaces at once.

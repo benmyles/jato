@@ -240,6 +240,8 @@ A complete restore takes no compiler or linker permit. On Btrfs the default rest
 
 Starting with 0.22.32, each successful whole-build recording reports `target_files`, the number of pre-existing files the record requires in the target. A positive count includes a sample path. A new empty target lacks those files. A populated target can qualify when the recorded files and other inputs match. A separate `whole-build location requires` line identifies any workspace or target path the exact replay also requires. These lines belong to the individual invocation, including after another workspace updates the cache-wide history.
 
+When Cargo runs twice in one command, Jato says why on stderr, with no `JATO_LOG` set: `jato: Cargo used a pre-existing freshness record at PATH without a verified compilation; rechecking the selected units, so Cargo runs once more`. Cargo had called a test (or a library it links) fresh by its modification time alone, from a record Jato did not see made, in a target that was built before Jato saw it or by another tool. Jato removes those records and has Cargo redo the selected units, so the second run names each of them as `Compiling`; most are answered from the cache. It can happen at each test build that misses its whole-build record in a populated target, where no restore of Jato's placed the records Cargo reads; `jato stats` counts it as `test_build_rechecked`.
+
 A whole-build miss reports the first mismatch encountered while trying cached records. For example, `config.toml now exists` means a candidate recorded the path as absent and the current lookup found it. Comparing two commits or landings requires their own records or source trees.
 
 ### Build servers & remote caches

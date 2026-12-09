@@ -6255,6 +6255,23 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
         "--message-format=json",
     ];
     let built = success(p.command().args(args));
+    // Cargo ran twice and named every selected unit as "Compiling" the
+    // second time: the person is told why, once, with no JATO_LOG set.
+    let told = |stderr: &[u8]| {
+        String::from_utf8_lossy(stderr)
+            .lines()
+            .filter(|line| {
+                line.starts_with("jato: Cargo used a pre-existing freshness record at ")
+                    && line.ends_with("so Cargo runs once more")
+            })
+            .count()
+    };
+    assert_eq!(
+        told(&built.stderr),
+        1,
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     let messages: Vec<Value> = String::from_utf8(built.stdout)
         .unwrap()
         .lines()
@@ -6277,8 +6294,15 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
         .as_str()
         .unwrap();
     success(&mut Command::new(exe));
-    success(p.command().args(args));
+    let again = success(p.command().args(args));
     assert_eq!(p.count("test_build_rechecked"), 1, "{}", p.stats());
+    // A build that rechecks nothing says nothing of it.
+    assert_eq!(
+        told(&again.stderr),
+        0,
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
 }
 
 #[test]

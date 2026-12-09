@@ -101,6 +101,16 @@ pub fn log(name: &str, message: impl std::fmt::Display) {
     }
 }
 
+/// What the person is told whatever JATO_LOG says: one line on stderr, and
+/// a line in the file JATO_LOG names where it names one. (With
+/// `JATO_LOG=debug`, `log` writes the line to stderr itself.)
+pub fn tell(name: &str, message: impl std::fmt::Display) {
+    if env::var_os("JATO_LOG").is_none_or(|setting| setting != "debug") {
+        let _ = writeln!(io::stderr(), "jato: {message}");
+    }
+    log(name, message);
+}
+
 pub fn started() -> Instant {
     static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     *STARTED.get_or_init(|| {
@@ -2399,10 +2409,12 @@ pub fn recheck_target_units(job: &Job, report: &Report, start: Option<&Start>) -
     let Some(unknown) = unknown else {
         return Ok(false);
     };
-    log(
+    // Cargo is about to run a second time and name every selected unit as
+    // "Compiling": the person is told why, whatever JATO_LOG says.
+    tell(
         job.name(),
         format_args!(
-            "Cargo used a pre-existing freshness record at {} without a verified compilation; rechecking the selected units",
+            "Cargo used a pre-existing freshness record at {} without a verified compilation; rechecking the selected units, so Cargo runs once more",
             unknown.display()
         ),
     );
