@@ -894,4 +894,271 @@ mod tests {
         let ro = env.begin_ro().unwrap();
         assert_eq!(ro.entries(dbi).unwrap(), 8 * 32);
     }
+
+    /// One index is shared by processes in different PID namespaces: agents
+    /// in sandboxes of their own, containers with one cache between them.
+    /// The mutexes in its lock file must not go by thread ids, which mean
+    /// something in their owner's namespace only. With priority inheritance a
+    /// reader that waited for another namespace's reader ended in glibc's
+    /// "assertion failed: e != ESRCH || !robust", or in
+    /// "lck_rdt_unlock() failed: err 1" (third_party/libmdbx/jato_mdbx.c).
+    ///
+    /// The test runs itself again, twice, each in a PID namespace of its own,
+    /// and has both read and write one index at the same time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_pid_namespaces_read_and_write_one_index() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const STAGE: &str = "JATO_TEST_PIDNS_STAGE";
+        const DIR: &str = "JATO_TEST_PIDNS_DIR";
+        const SKIP: &str = "JATO_TEST_PIDNS_SKIP";
+
+        fn geo() -> Geometry {
+            Geometry {
+                size_lower: 1 << 20,
+                size_now: 2 << 20,
+                size_upper: 128 << 20,
+                growth_step: 1 << 20,
+                shrink_threshold: 4 << 20,
+                max_dbs: 16,
+                max_readers: 128,
+            }
+        }
+
+        /// This test alone, in a process of its own, at a later stage.
+        fn again(stage: &str) -> Command {
+            let module = module_path!();
+            let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--exact")
+                .arg(format!(
+                    "{module}::two_pid_namespaces_read_and_write_one_index"
+                ))
+                .args(["--nocapture", "--test-threads=1"])
+                .env(STAGE, stage);
+            command
+        }
+
+        fn os_error<T>() -> std::io::Result<T> {
+            Err(std::io::Error::last_os_error())
+        }
+
+        /// Between fork and exec (system calls only, nothing allocated): what
+        /// is executed is process 1 of a PID namespace of its own. The user is
+        /// who it was, as a sandbox has it. A process that has asked for a new
+        /// namespace starts no thread any more, so the test cannot be run in
+        /// it: it only waits for process 1 and ends as that ended.
+        fn in_its_own_namespace() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            let files = [
+                (c"/proc/self/setgroups", b"deny".to_vec()),
+                (c"/proc/self/uid_map", format!("{uid} {uid} 1").into_bytes()),
+                (c"/proc/self/gid_map", format!("{gid} {gid} 1").into_bytes()),
+            ];
+            move || unsafe {
+                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWPID) != 0 {
+                    return os_error();
+                }
+                for (name, text) in &files {
+                    let fd = libc::open(name.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    if fd < 0 {
+                        return os_error();
+                    }
+                    let written = libc::write(fd, text.as_ptr().cast(), text.len());
+                    let failed = os_error::<()>();
+                    libc::close(fd);
+                    if written != text.len() as isize {
+                        return failed;
+                    }
+                }
+                // Each ends with the process that started it, and so with the
+                // test. (Set only now: a change of capabilities clears it.)
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return os_error();
+                }
+                match libc::fork() {
+                    -1 => os_error(),
+                    0 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 => os_error(),
+                    0 => Ok(()),
+                    first => {
+                        // Nothing stays open here, least of all the pipe on
+                        // which `Command` hears of an exec that failed.
+                        libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
+                        let mut status = 0;
+                        while libc::waitpid(first, &mut status, 0) == -1
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                        {
+                        }
+                        libc::_exit(if libc::WIFEXITED(status) {
+                            libc::WEXITSTATUS(status)
+                        } else {
+                            128 + libc::WTERMSIG(status)
+                        })
+                    }
+                }
+            }
+        }
+
+        fn worker() {
+            let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+            let skip = std::env::var(SKIP).unwrap();
+            let env = Env::open(&dir.join("index-v3.mdbx"), geo()).unwrap();
+            let dbi = env.begin_ro().unwrap().open_db("kv").unwrap();
+            let namespace = fs::read_link("/proc/self/ns/pid").unwrap();
+            fs::write(
+                dir.join(format!("ready-{skip}")),
+                format!("{} {}", std::process::id(), namespace.display()),
+            )
+            .unwrap();
+            while !dir.join("go").exists() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let until = Instant::now() + Duration::from_millis(1500);
+            let (reads, writes) = std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..3)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut reads = 0u64;
+                            while Instant::now() < until {
+                                let ro = env.begin_ro().unwrap();
+                                assert_eq!(ro.get(dbi, b"k").unwrap(), Some(&b"v"[..]));
+                                reads += 1;
+                            }
+                            reads
+                        })
+                    })
+                    .collect();
+                let mut writes = 0u64;
+                while Instant::now() < until {
+                    let mut rw = env.begin_rw().unwrap();
+                    writes += 1;
+                    rw.put(dbi, skip.as_bytes(), &writes.to_le_bytes()).unwrap();
+                    rw.commit().unwrap();
+                    // As the index does it: pages a commit gave up are only
+                    // used again after a sync.
+                    if writes.is_multiple_of(64) {
+                        env.sync().unwrap();
+                    }
+                }
+                let reads: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+                (reads, writes)
+            });
+            eprintln!("worker {skip}: {reads} reads, {writes} writes");
+            assert!(reads > 0 && writes > 0);
+        }
+
+        match std::env::var(STAGE).as_deref() {
+            // Process 1 of the new namespace. It uses up as many process ids
+            // as it is told to, so that the two workers' ids differ.
+            Ok("first") => {
+                let skip: u32 = std::env::var(SKIP).unwrap().parse().unwrap();
+                for _ in 0..skip {
+                    assert!(again("nothing").status().unwrap().success());
+                }
+                let status = again("worker").status().unwrap();
+                if let Some(signal) = status.signal() {
+                    eprintln!("the worker was ended by signal {signal}");
+                }
+                std::process::exit(status.code().unwrap_or(103));
+            }
+            Ok("nothing") => return,
+            Ok("worker") => return worker(),
+            _ => {}
+        }
+
+        let mut probe = again("nothing");
+        probe.stdout(Stdio::null()).stderr(Stdio::null());
+        unsafe { probe.pre_exec(in_its_own_namespace()) };
+        match probe.status() {
+            Ok(status) if status.success() => {}
+            other => {
+                eprintln!(
+                    "two_pid_namespaces_read_and_write_one_index was not run: this process may not make a PID namespace of its own ({other:?})"
+                );
+                return;
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index-v3.mdbx");
+        {
+            let env = Env::open(&path, geo()).unwrap();
+            let mut rw = env.begin_rw().unwrap();
+            let dbi = rw.open_or_create_db("kv").unwrap();
+            rw.put(dbi, b"k", b"v").unwrap();
+            rw.commit().unwrap();
+        }
+        let skips = ["0", "16"];
+        let mut children: Vec<_> = skips
+            .iter()
+            .map(|skip| {
+                let mut command = again("first");
+                command.env(DIR, dir.path()).env(SKIP, skip);
+                unsafe { command.pre_exec(in_its_own_namespace()) };
+                command.spawn().unwrap()
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut ended = [None, None];
+        let mut started = false;
+        while ended.iter().any(Option::is_none) {
+            if !started
+                && skips
+                    .iter()
+                    .all(|skip| dir.path().join(format!("ready-{skip}")).exists())
+            {
+                fs::write(dir.path().join("go"), b"").unwrap();
+                started = true;
+            }
+            for (child, ended) in children.iter_mut().zip(&mut ended) {
+                if ended.is_none() {
+                    *ended = child.try_wait().unwrap();
+                }
+            }
+            if Instant::now() > deadline {
+                for child in &mut children {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                panic!("the workers did not end: {ended:?}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (skip, status) in skips.iter().zip(ended) {
+            assert!(status.unwrap().success(), "worker {skip}: {status:?}");
+        }
+
+        // Each worker was in a namespace of its own, under a process id of its
+        // own: the same process id in two namespaces is another matter
+        // (TODO.md).
+        let said: Vec<Vec<String>> = skips
+            .iter()
+            .map(|skip| {
+                fs::read_to_string(dir.path().join(format!("ready-{skip}")))
+                    .unwrap()
+                    .split(' ')
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect();
+        let here = fs::read_link("/proc/self/ns/pid").unwrap();
+        assert_ne!(said[0][0], said[1][0], "process ids");
+        assert_ne!(said[0][1], said[1][1], "namespaces");
+        for worker in &said {
+            assert_ne!(worker[1], here.display().to_string());
+        }
+
+        let env = Env::open(&path, geo()).unwrap();
+        let ro = env.begin_ro().unwrap();
+        let dbi = ro.open_db("kv").unwrap();
+        assert_eq!(ro.entries(dbi).unwrap(), 3);
+        for skip in skips {
+            assert!(ro.get(dbi, skip.as_bytes()).unwrap().is_some());
+        }
+    }
 }

@@ -25,6 +25,9 @@ fn main() {
         .define("MDBX_DISABLE_VALIDATION", "0")
         .define("MDBX_BUILD_FLAGS", "\"-O2\"")
         .define("NDEBUG", None)
+        // One index is shared by processes in different PID namespaces: the
+        // mutexes in its lock file must not go by thread ids (jato_mdbx.c).
+        .define("JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES", "1")
         .opt_level(2)
         .warnings(false)
         .compile("jato_mdbx");

@@ -1,6 +1,31 @@
 /* Thin ABI-stable C shim over vendored libmdbx (Apache-2.0).
  * Keeps Rust FFI free of C struct layout / enum value assumptions across
- * x86_64, aarch64, and non-Linux targets, with zero bindgen requirement. */
+ * x86_64, aarch64, and non-Linux targets, with zero bindgen requirement.
+ *
+ * Changes to mdbx.c (keep them when the amalgamation is replaced):
+ *
+ * - JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES, which build.rs defines, leaves
+ *   PTHREAD_PRIO_INHERIT and PTHREAD_MUTEX_ERRORCHECK off the two mutexes
+ *   kept in the lock file (lck_init: the reader table's and the
+ *   writer's). One index is shared by processes in different PID
+ *   namespaces (sandboxes, containers), and both go by thread ids, which
+ *   mean something in the owner's namespace only. With priority
+ *   inheritance a waiter has the kernel look the owner up by that id
+ *   (FUTEX_LOCK_PI): the kernel finds nobody (ESRCH, at which glibc ends
+ *   the process: "assertion failed: e != ESRCH || !robust") or somebody
+ *   else, and an owner that unlocks hands the lock on under the id its
+ *   own namespace has for the waiter, which the waiter does not know as
+ *   its own: its unlock is refused (EPERM: "lck_rdt_unlock() failed: err
+ *   1"). An
+ *   error-checking mutex answers EDEADLK to a waiter whose own id equals
+ *   the owner's. The mutexes stay robust and shared: an owner that dies
+ *   is still found out by the kernel, which compares the id inside the
+ *   dying owner's own namespace.
+ *
+ *   The kind of a mutex is kept in the lock file by the process that made
+ *   it, the first to open the index while nobody else has it open. A
+ *   process built this way still follows the older kind in a lock file it
+ *   found in use, and the reverse. */
 #include "mdbx.h"
 #include <stddef.h>
 #include <stdint.h>

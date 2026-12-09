@@ -25111,7 +25111,13 @@ __cold int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniq
     goto bailout;
 #endif /* MDBX_LOCKING == MDBX_LOCKING_POSIX2008 */
 
-#if defined(_POSIX_THREAD_PRIO_INHERIT) && _POSIX_THREAD_PRIO_INHERIT >= 0 && !defined(MDBX_SAFE4QEMU)
+  /* Jato (see jato_mdbx.c, "Changes to mdbx.c"): with JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES
+   * the two shared mutexes are robust and nothing more. Priority inheritance has the
+   * kernel look the owner up by a thread id that only means something in the owner's
+   * PID namespace, and an error-checking mutex takes a waiter whose own thread id
+   * equals the owner's for the owner. */
+#if defined(_POSIX_THREAD_PRIO_INHERIT) && _POSIX_THREAD_PRIO_INHERIT >= 0 && !defined(MDBX_SAFE4QEMU) &&              \
+    !defined(JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES)
   rc = pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT);
   if (rc == ENOTSUP)
     rc = pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_NONE);
@@ -25119,9 +25125,11 @@ __cold int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniq
     goto bailout;
 #endif /* PTHREAD_PRIO_INHERIT */
 
+#if !defined(JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES)
   rc = pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_ERRORCHECK);
   if (rc && rc != ENOTSUP)
     goto bailout;
+#endif /* !JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES */
 
   rc = pthread_mutex_init(&env->lck_mmap.lck->rdt_lock, &ma);
   if (rc)
