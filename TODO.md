@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Add root `justfile` with `install` (building/installing `jato` and syncing agent skills), `install-bin`, and `install-agent-skills`.
+
 - [x] Share one index between PID namespaces (`build.rs`, `third_party/libmdbx/mdbx.c`, `third_party/libmdbx/jato_mdbx.c`, `src/mdbx.rs`): the lock file's two mutexes no longer use priority inheritance or error checking, which go by thread ids that mean nothing in another namespace (`assertion failed: e != ESRCH || !robust`; `lck_rdt_unlock() failed: err 1`). Exercise readers and writers of one index in two PID namespaces at once.
 - [ ] Exercise two processes that have the same process id in two PID namespaces on one index. libmdbx marks a live process by a byte lock at its process id, on the lock file (`lck_rpid_set`) and on the index file, so the second is expected to be refused while the first has the index open. If so, give each process an id of its own there.
 - [x] Find out why `cross_command_seed_covers_the_larger_requested_library` and `edited_split_debug_units_keep_the_companions_referenced_by_the_linked_program` fail under `cargo +nightly-2026-11-14 test` while CI passes them (`tests/cargo.rs`, `tests/split_debug.py`). Not the sandbox, its PID namespace or btrfs: the nightly's Cargo (1.102.0-nightly, ede6cefea 2026-11-11) no longer copies a library to `target/debug`, with its own rustc keeps a library's metadata in its `.rmeta` alone, and empties a unit's directory before it compiles the unit. The first test gives rustc each library's `.rlib` and `.rmeta` where Cargo's messages say they are; the second says where its declined handoff could not be set up, and why.

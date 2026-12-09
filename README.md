@@ -105,12 +105,20 @@ Or from a local checkout:
 cargo install --locked --path .
 ```
 
+Or install both `jato` and the coding-agent skills together with [`just`](https://github.com/casey/just):
+
+```bash
+just install
+```
+
 ### Coding agent skill
 
 To teach Claude Code, Codex, Pi, or Antigravity how to use Jato in your repositories:
 
 ```bash
 ./scripts/install-skill
+# or:
+just install-agent-skills
 ```
 
 ---

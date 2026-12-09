@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-09 · root justfile for local install and agent skills
+
+Added `justfile` with `install` (running `install-bin` via `cargo install --locked --path . --force` and `install-agent-skills` via `./scripts/install-skill --force`) and documented it in `README.md`.
+
 ## 2026-12-09 · two tests under the pinned nightly's Cargo
 
 `cross_command_seed_covers_the_larger_requested_library` and `edited_split_debug_units_keep_the_companions_referenced_by_the_linked_program` failed under `cargo +nightly-2026-11-14 test` and pass under CI's `cargo +stable` and 1.89. The agent's sandbox, its PID namespace and btrfs played no part: both passed there under `cargo +stable`.
