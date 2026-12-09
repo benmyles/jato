@@ -115,6 +115,9 @@ impl Project {
             .env_remove("JATO_STRAY_GRACE_SECS")
             .env_remove("JATO_KEEP_INCREMENTAL")
             .env_remove("JATO_INCREMENTAL_GRACE")
+            .env_remove("JATO_INCREMENTAL_MAX_AGE")
+            .env_remove("JATO_TARGET_INCREMENTAL_MAX_BYTES")
+            .env_remove("JATO_RA_INCREMENTAL_MAX_BYTES")
             .env_remove("JATO_SWEEP_INTERVAL")
             .env_remove("JATO_RA_TARGET_MAX_AGE")
             .env_remove("JATO_MEMORY")
@@ -5257,7 +5260,13 @@ fn a_program_found_earlier_on_path_is_noticed() {
     }
     let Some(system_cc) = std::env::split_paths(&search)
         .map(|dir| dir.join("cc"))
-        .find(|cc| cc.is_file())
+        .find(|cc| {
+            cc.is_file()
+                && !cc.canonicalize().is_ok_and(|real| {
+                    real.file_name()
+                        .is_some_and(|n| n == "ccache" || n == "sccache")
+                })
+        })
     else {
         return;
     };
@@ -5325,6 +5334,27 @@ fn fast_development_profile_keeps_project_settings_and_argument_boundaries() {
     assert_eq!(app["profile"]["opt_level"], "1");
     assert_eq!(app["profile"]["debug_assertions"], true);
     assert!(p.root.join("target/jato-dev/app").is_file());
+    // Workspace debug info must be emitted as unpacked `.dwo` companions
+    // beside the objects instead of copied into the linked executable.
+    fn has_dwo_in(dir: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && has_dwo_in(&path) {
+                return true;
+            }
+            if path.extension().is_some_and(|ext| ext == "dwo") {
+                return true;
+            }
+        }
+        false
+    }
+    assert!(
+        has_dwo_in(&p.root.join("target/jato-dev")),
+        "jato dev should emit unpacked split-debuginfo .dwo files"
+    );
     assert_eq!(
         p.run(&["dev", "run", "-q", "--", "--profile=release", "two words"])
             .stdout,
@@ -17577,7 +17607,13 @@ fn a_versioned_native_compiler_selected_by_the_build_script_is_cached() {
     let path = std::env::var_os("PATH").unwrap();
     let cc = std::env::split_paths(&path)
         .map(|dir| dir.join("cc"))
-        .find(|p| p.is_file())
+        .find(|p| {
+            p.is_file()
+                && !p.canonicalize().is_ok_and(|real| {
+                    real.file_name()
+                        .is_some_and(|n| n == "ccache" || n == "sccache")
+                })
+        })
         .unwrap();
     let name = "fixture-linux-gnu-gcc-14";
     std::os::unix::fs::symlink(cc, tools.join(name)).unwrap();
@@ -18076,4 +18112,182 @@ fn verify_unselected_helpers(test_first: bool) {
     test("two:none");
     p.run(&narrow);
     check_published_helpers(&p, "two:none");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_test_pipelines_transitive_libraries_and_renders_json_diagnostics() {
+    if !observes() {
+        return;
+    }
+    let dir = scratch();
+    let cache = dir.path().join("cache");
+    let cargo_home = dir.path().join("cargo");
+    let repo = dir.path().join("repo");
+    let log_path = dir.path().join("jato.log");
+    let jato = env!("CARGO_BIN_EXE_jato");
+
+    write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core\", \"crates/mid\", \"crates/top\", \"crates/app\"]\n",
+    );
+    write(
+        repo.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let make_core = |tag: &str| -> String {
+        let mut s = format!("pub fn tag() -> &'static str {{ \"{tag}\" }}\n");
+        for i in 0..80 {
+            s.push_str(&format!(
+                "#[inline(never)] pub fn work_{i}(x: u64) -> u64 {{ x.wrapping_mul({}).wrapping_add({i}) }}\n",
+                i * 31 + 7
+            ));
+        }
+        s.push_str("pub fn checksum(x: u64) -> u64 { let mut v = x; ");
+        for i in 0..80 {
+            s.push_str(&format!("v = work_{i}(v); "));
+        }
+        s.push_str("v }\n");
+        s
+    };
+    write(repo.join("crates/core/src/lib.rs"), &make_core("v1"));
+    write(
+        repo.join("crates/mid/Cargo.toml"),
+        "[package]\nname = \"mid_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_pkg = { path = \"../core\" }\n",
+    );
+    write(
+        repo.join("crates/mid/src/lib.rs"),
+        "pub fn mid_label() -> String { format!(\"{}:{}\", core_pkg::tag(), core_pkg::checksum(3) & 0xff) }\n",
+    );
+    write(
+        repo.join("crates/top/Cargo.toml"),
+        "[package]\nname = \"top_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmid_pkg = { path = \"../mid\" }\n",
+    );
+    write(
+        repo.join("crates/top/src/lib.rs"),
+        "pub fn top_label() -> String { format!(\"top:{}\", mid_pkg::mid_label()) }\n",
+    );
+    write(
+        repo.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ntop_pkg = { path = \"../top\" }\n",
+    );
+    write(
+        repo.join("crates/app/tests/pipe.rs"),
+        concat!(
+            "#[test]\n",
+            "fn transitive_chain() {\n",
+            "    let label = top_pkg::top_label();\n",
+            "    println!(\"LABEL={label}\");\n",
+            "    assert!(label.starts_with(\"top:v\"), \"unexpected label: {label}\");\n",
+            "}\n",
+        ),
+    );
+
+    let cmd = || {
+        let mut c = Command::new(jato);
+        c.current_dir(&repo)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_TARGET_DIR", repo.join("target"))
+            .env("JATO_CACHE_DIR", &cache)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO", env!("CARGO"))
+            .env("JATO_EDIT_WINDOW", "0")
+            .env("JATO_BUSY", "0")
+            .env("JATO_LOAD_AWARE", "0")
+            .env("JATO_STATE_MIN_MS", "0")
+            .env("JATO_LOG", &log_path)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("JATO_DISABLE")
+            .env_remove("JATO_DIRECT_TEST")
+            .env_remove("JATO_WHOLE_BUILDS")
+            .env_remove("JATO_SESSION")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUST_TEST_THREADS");
+        c
+    };
+    let count = |name: &str| -> u64 {
+        let out = success(cmd().args(["stats", "--json"]));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["counters"][name].as_u64().unwrap_or(0)
+    };
+
+    // 1. Cold Cargo run records the 4-crate BuildPlan chain (`core -> mid -> top -> app/pipe`).
+    let r1 = success(cmd().args([
+        "test",
+        "-p",
+        "app_pkg",
+        "--test",
+        "pipe",
+        "--",
+        "--nocapture",
+    ]));
+    assert!(String::from_utf8_lossy(&r1.stdout).contains("LABEL=top:v1:"));
+
+    // 2. Edit `core_pkg` -> dirty chain (`core`, `mid`, `top`, `app/pipe`) runs directly
+    //    via the pipelined DAG scheduler and links the final test binary cleanly.
+    let _ = fs::remove_file(&log_path);
+    write(repo.join("crates/core/src/lib.rs"), &make_core("v2"));
+    let d0 = count("direct_test_direct");
+    let r2 = success(cmd().args([
+        "test",
+        "-p",
+        "app_pkg",
+        "--test",
+        "pipe",
+        "--",
+        "--nocapture",
+    ]));
+    assert!(String::from_utf8_lossy(&r2.stdout).contains("LABEL=top:v2:"));
+    assert_eq!(count("direct_test_direct"), d0 + 1);
+
+    // 3. Introduce a compile error in `core_pkg` (which runs with `--error-format=json
+    //    --json=artifacts` because `mid_pkg` is a pipelined dependent): verify human-readable
+    //    diagnostics are rendered (never raw JSON) and the stale test binary is NOT executed.
+    write(
+        repo.join("crates/core/src/lib.rs"),
+        "pub fn tag() -> &'static str { 12345 }\npub fn checksum(x: u64) -> u64 { x }\n",
+    );
+    let err_out = cmd()
+        .args(["test", "-p", "app_pkg", "--test", "pipe"])
+        .output()
+        .unwrap();
+    assert!(
+        !err_out.status.success(),
+        "compile error in pipelined upstream crate must fail"
+    );
+    let err_stderr = String::from_utf8_lossy(&err_out.stderr);
+    let err_stdout = String::from_utf8_lossy(&err_out.stdout);
+    assert!(
+        err_stderr.contains("E0308"),
+        "expected rendered E0308 diagnostic on stderr, got:\n{err_stderr}"
+    );
+    assert!(
+        !err_stderr.contains("\"$message_type\""),
+        "raw rustc JSON must not leak to user stderr:\n{err_stderr}"
+    );
+    assert!(
+        !err_stdout.contains("transitive_chain ... ok"),
+        "stale test binary must not execute on upstream compile error"
+    );
+
+    // 4. Switch `core_pkg` back to `v2`: the units produced during the pipelined run in step 2
+    //    were persisted to the direct-test unit cache, so step 4 hits the unit cache cleanly.
+    write(repo.join("crates/core/src/lib.rs"), &make_core("v2"));
+    let uh0 = count("direct_test_unit_hit");
+    let r4 = success(cmd().args([
+        "test",
+        "-p",
+        "app_pkg",
+        "--test",
+        "pipe",
+        "--",
+        "--nocapture",
+    ]));
+    assert!(String::from_utf8_lossy(&r4.stdout).contains("LABEL=top:v2:"));
+    assert!(
+        count("direct_test_unit_hit") >= uh0 + 4,
+        "returning to pipelined state v2 should reuse all 4 cached direct-test units"
+    );
 }

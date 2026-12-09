@@ -56,16 +56,17 @@ use crate::roots::{self, Root, Roots};
 use crate::scan::{self, Digest};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -3097,10 +3098,123 @@ fn classify_rustc_failure(stderr: &[u8]) -> BuildRustcFallback {
     }
 }
 
+fn is_pure_library(plan: &BuildPlan) -> bool {
+    if plan.test_harness || plan.target_kind != "lib" {
+        return false;
+    }
+    let mut saw_crate_type = false;
+    let mut i = 0;
+    while i < plan.args.len() {
+        let arg = plan.args[i].as_slice();
+        let val = if arg == b"--crate-type" {
+            i += 1;
+            plan.args.get(i).map(Vec::as_slice)
+        } else {
+            arg.strip_prefix(b"--crate-type=")
+        };
+        if let Some(v) = val {
+            let Ok(s) = std::str::from_utf8(v) else {
+                return false;
+            };
+            for part in s.split(',') {
+                saw_crate_type = true;
+                if part != "lib" && part != "rlib" {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    saw_crate_type
+}
+
+fn can_emit_pipelined_rmeta(plan: &BuildPlan) -> bool {
+    if !is_pure_library(plan) || plan.produced_rmeta_rel.is_none() {
+        return false;
+    }
+    let has_meta = plan.emit_arg.split(',').any(|e| e == "metadata");
+    let has_link = plan.emit_arg.split(',').any(|e| e == "link");
+    if !has_meta || !has_link {
+        return false;
+    }
+    !plan.args.iter().any(|a| {
+        a == b"--error-format"
+            || a.starts_with(b"--error-format=")
+            || a == b"--json"
+            || a.starts_with(b"--json=")
+            || a == b"--color"
+            || a.starts_with(b"--color=")
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RustcJsonLine {
+    MetadataArtifact(PathBuf),
+    RenderedDiagnostic(String),
+    Ignore,
+    Raw(String),
+}
+
+fn parse_rustc_json_line(line: &str) -> RustcJsonLine {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if !trimmed.starts_with('{') {
+        return RustcJsonLine::Raw(trimmed.to_owned());
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return RustcJsonLine::Raw(trimmed.to_owned());
+    };
+    match val.get("$message_type").and_then(|v| v.as_str()) {
+        Some("artifact") => {
+            if val.get("emit").and_then(|v| v.as_str()) == Some("metadata")
+                && let Some(path) = val
+                    .get("artifact")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            {
+                RustcJsonLine::MetadataArtifact(PathBuf::from(path))
+            } else {
+                RustcJsonLine::Ignore
+            }
+        }
+        Some("diagnostic") => match val.get("rendered").and_then(|v| v.as_str()) {
+            Some(rendered) => RustcJsonLine::RenderedDiagnostic(rendered.to_owned()),
+            None => RustcJsonLine::Ignore,
+        },
+        Some("future_incompat") => RustcJsonLine::Ignore,
+        _ => RustcJsonLine::Raw(trimmed.to_owned()),
+    }
+}
+
+fn publish_pipelined_rmeta(rmeta_src: &Path, meta_dir: &Path) -> Option<PathBuf> {
+    if rmeta_src.extension() != Some(OsStr::new("rmeta")) || !rmeta_src.is_file() {
+        return None;
+    }
+    let name = rmeta_src.file_name()?;
+    fs::create_dir_all(meta_dir).ok()?;
+    let dst = meta_dir.join(name);
+    if dst.is_file() {
+        // Already published immutably for this run; never unlink while a
+        // pipelined downstream `rustc` may be opening it.
+        return Some(dst);
+    }
+    if fs::hard_link(rmeta_src, &dst).is_ok() {
+        return Some(dst);
+    }
+    let tmp = meta_dir.join(format!(".tmp-{}.rmeta", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    fs::copy(rmeta_src, &tmp).ok()?;
+    if fs::rename(&tmp, &dst).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return dst.is_file().then_some(dst);
+    }
+    Some(dst)
+}
+
 fn rewrite_build_extern_arg(
     val_bytes: &[u8],
     reloc_roots: &Roots,
     produced_artifacts: &HashMap<String, (PathBuf, Option<PathBuf>)>,
+    pipelined_rmeta: Option<&HashMap<String, PathBuf>>,
     materialized_rel: &HashSet<PathBuf>,
     overlay_target: &Path,
     effective_target: &Path,
@@ -3116,15 +3230,18 @@ fn rewrite_build_extern_arg(
         return unm;
     };
     let p = Path::new(path_str);
-    if let Some(stem) = p.file_stem().and_then(OsStr::to_str)
-        && let Some((primary, rmeta)) = produced_artifacts.get(stem)
-    {
-        let chosen = if p.extension() == Some(OsStr::new("rmeta")) {
-            rmeta.as_ref().unwrap_or(primary)
-        } else {
-            primary
-        };
-        return format!("{name}={}", chosen.display()).into_bytes();
+    if let Some(stem) = p.file_stem().and_then(OsStr::to_str) {
+        if let Some((primary, rmeta)) = produced_artifacts.get(stem) {
+            let chosen = if p.extension() == Some(OsStr::new("rmeta")) {
+                rmeta.as_ref().unwrap_or(primary)
+            } else {
+                primary
+            };
+            return format!("{name}={}", chosen.display()).into_bytes();
+        }
+        if let Some(meta_path) = pipelined_rmeta.and_then(|m| m.get(stem)) {
+            return format!("{name}={}", meta_path.display()).into_bytes();
+        }
     }
     if let Ok(rel) = p.strip_prefix(effective_target)
         && materialized_rel.contains(rel)
@@ -3144,6 +3261,64 @@ fn capture_rustc(mut cmd: Command, cwd: &Path) -> Result<(i32, bool, Vec<u8>)> {
     stderr.rewind()?;
     let mut err_bytes = Vec::new();
     stderr.read_to_end(&mut err_bytes)?;
+    Ok((
+        crate::command::exit_code(status),
+        status.success(),
+        err_bytes,
+    ))
+}
+
+fn capture_rustc_pipelined(
+    mut cmd: Command,
+    cwd: &Path,
+    mut on_metadata: impl FnMut(&Path),
+) -> Result<(i32, bool, Vec<u8>)> {
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("starting pipelined direct rustc")?;
+    let mut err_bytes = Vec::new();
+    let mut notified = false;
+    if let Some(stderr) = child.stderr.take() {
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            match parse_rustc_json_line(&line) {
+                RustcJsonLine::MetadataArtifact(art) => {
+                    if !notified {
+                        let resolved = if art.is_absolute() {
+                            art
+                        } else {
+                            cwd.join(art)
+                        };
+                        if resolved.is_file() {
+                            notified = true;
+                            on_metadata(&resolved);
+                        }
+                    }
+                }
+                RustcJsonLine::RenderedDiagnostic(rendered) => {
+                    err_bytes.extend_from_slice(rendered.as_bytes());
+                    if !rendered.is_empty() && !rendered.ends_with('\n') {
+                        err_bytes.push(b'\n');
+                    }
+                }
+                RustcJsonLine::Ignore => {}
+                RustcJsonLine::Raw(raw) => {
+                    err_bytes.extend_from_slice(raw.as_bytes());
+                    err_bytes.push(b'\n');
+                }
+            }
+        }
+    }
+    let status = child.wait().context("waiting for pipelined direct rustc")?;
     Ok((
         crate::command::exit_code(status),
         status.success(),
@@ -3917,6 +4092,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
     //    (plus clean CAS-backed target binary if needed in a cold worktree).
     let overlay = DirectTestOverlay::acquire(&store.dir, &workspace_root)?;
     let overlay_deps = overlay.dir.join("deps");
+    let overlay_meta = overlay.dir.join("meta");
     let overlay_inc = overlay.dir.join("inc");
     let overlay_target = overlay.dir.join("target");
     let overlay_cache = overlay.dir.join("cache");
@@ -3926,6 +4102,10 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         let _ = fs::remove_dir_all(&overlay_deps);
     }
     fs::create_dir_all(&overlay_deps)?;
+    if overlay_meta.exists() {
+        let _ = fs::remove_dir_all(&overlay_meta);
+    }
+    fs::create_dir_all(&overlay_meta)?;
     if overlay_target.exists() {
         let _ = fs::remove_dir_all(&overlay_target);
     }
@@ -4144,11 +4324,13 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         target: Root::target(&overlay_target),
     };
     let mut plan_up_stems: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    let mut plan_up_indices: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     let mut plan_mat_dirs: HashMap<usize, BTreeSet<PathBuf>> = HashMap::new();
     for &idx in &dirty {
         let mut visited = HashSet::new();
         let mut stack = vec![idx];
         let mut stems = BTreeSet::new();
+        let mut up_indices = BTreeSet::new();
         let mut mdirs = BTreeSet::new();
         while let Some(cur) = stack.pop() {
             if !visited.insert(cur) {
@@ -4156,6 +4338,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             }
             if cur != idx {
                 stems.insert(plans[cur].produced_stem.clone());
+                up_indices.insert(cur);
             }
             for dep in &plans[cur].target_deps {
                 if materialized_rel.contains(&dep.rel_path)
@@ -4189,10 +4372,11 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
             }
         }
         plan_up_stems.insert(idx, stems);
+        plan_up_indices.insert(idx, up_indices);
         plan_mat_dirs.insert(idx, mdirs);
     }
 
-    let mut waves: Vec<Vec<usize>> = Vec::new();
+    let mut topo_order: Vec<usize> = Vec::with_capacity(in_degree.len());
     let mut remaining = in_degree.len();
     while remaining > 0 {
         let mut wave: Vec<usize> = in_degree
@@ -4211,6 +4395,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
         for &idx in &wave {
             in_degree.remove(&idx);
             remaining -= 1;
+            topo_order.push(idx);
             if let Some(deps) = dependents.get(&idx) {
                 for &dep_idx in deps {
                     if let Some(d) = in_degree.get_mut(&dep_idx) {
@@ -4219,62 +4404,201 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                 }
             }
         }
-        waves.push(wave);
     }
 
-    // 7. Execute waves with shared content-addressed cache + incremental state!
-    let mut produced_artifacts: HashMap<String, (PathBuf, Option<PathBuf>)> = HashMap::new();
-    let mut produced_digests: HashMap<String, Digest> = HashMap::new();
-    let mut unit_hits = 0u64;
+    // 7. Execute dirty DAG with Cargo-style metadata pipelining, shared
+    //    content-addressed unit cache, and incremental state seeding.
+    //    Pure-library edges unblock as soon as the upstream library flushes
+    //    its `.rmeta` artifact JSON notification (published into immutable
+    //    `overlay_meta/<stem>/` so downstream `rustc` never reads a half-written
+    //    `.rlib`); linking targets (binaries, tests, proc-macros, dylibs) wait
+    //    for full upstream completion.
+    let pure_libs: HashSet<usize> = topo_order
+        .iter()
+        .copied()
+        .filter(|&idx| idx != target_idx && is_pure_library(&plans[idx]))
+        .collect();
+    let emits_meta: HashSet<usize> = topo_order
+        .iter()
+        .copied()
+        .filter(|&idx| can_emit_pipelined_rmeta(&plans[idx]))
+        .collect();
+    let mut pipelined_dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut full_dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut sched_unmet_deps: HashMap<usize, usize> = HashMap::with_capacity(topo_order.len());
+    for &down_idx in &topo_order {
+        if pure_libs.contains(&down_idx) {
+            let ups = direct_up.get(&down_idx).map(Vec::as_slice).unwrap_or(&[]);
+            sched_unmet_deps.insert(down_idx, ups.len());
+            for &up_idx in ups {
+                if emits_meta.contains(&up_idx) {
+                    pipelined_dependents
+                        .entry(up_idx)
+                        .or_default()
+                        .push(down_idx);
+                } else {
+                    full_dependents.entry(up_idx).or_default().push(down_idx);
+                }
+            }
+        } else {
+            // Non-pure-library targets (tests, bins, proc-macros, dylibs) link
+            // against every transitive dirty upstream crate's full `.rlib`, so
+            // they must wait for all transitive dirty upstreams to finish
+            // codegen even if an intermediate pure library finished early via
+            // pipelining.
+            let empty = BTreeSet::new();
+            let ups = plan_up_indices.get(&down_idx).unwrap_or(&empty);
+            sched_unmet_deps.insert(down_idx, ups.len());
+            for &up_idx in ups {
+                full_dependents.entry(up_idx).or_default().push(down_idx);
+            }
+        }
+    }
+
+    struct CompileResult {
+        idx: usize,
+        code: i32,
+        success: bool,
+        stderr: Vec<u8>,
+        fallback: BuildRustcFallback,
+        primary_path: PathBuf,
+        rmeta_path: Option<PathBuf>,
+        depfile: PathBuf,
+        content_digest: Option<Digest>,
+        pre_fp: Option<Digest>,
+        rmeta_signaled: bool,
+    }
+
+    struct SchedState {
+        unmet_deps: HashMap<usize, usize>,
+        ready_queue: VecDeque<usize>,
+        in_flight: usize,
+        completed_idx: HashSet<usize>,
+        rmeta_signaled: HashSet<usize>,
+        produced_artifacts: HashMap<String, (PathBuf, Option<PathBuf>)>,
+        produced_rmeta: HashMap<String, PathBuf>,
+        produced_digests: HashMap<String, Digest>,
+        compile_results: HashMap<usize, CompileResult>,
+        unit_hits: u64,
+        pipelined_starts: u64,
+        stop_launching: bool,
+        fatal_error: Option<String>,
+    }
+
+    let mut initial_ready: Vec<usize> = sched_unmet_deps
+        .iter()
+        .filter_map(|(&idx, &deg)| (deg == 0).then_some(idx))
+        .collect();
+    initial_ready.sort_unstable();
+
+    let sched = Mutex::new(SchedState {
+        unmet_deps: sched_unmet_deps,
+        ready_queue: VecDeque::from(initial_ready),
+        in_flight: 0,
+        completed_idx: HashSet::new(),
+        rmeta_signaled: HashSet::new(),
+        produced_artifacts: HashMap::new(),
+        produced_rmeta: HashMap::new(),
+        produced_digests: HashMap::new(),
+        compile_results: HashMap::new(),
+        unit_hits: 0,
+        pipelined_starts: 0,
+        stop_launching: false,
+        fatal_error: None,
+    });
+    let sched_cv = Condvar::new();
+
     let color_tty = io::stderr().is_terminal();
     let cache_dir_ref = store.dir.clone();
     let store_clones = store.supports_clones();
     let max_threads = thread::available_parallelism().map_or(8, |n| n.get());
+    let total_dirty = topo_order.len();
+    let workers = total_dirty.min(max_threads).max(1);
 
-    for wave in waves {
-        let mut wave_fps: HashMap<usize, Digest> = HashMap::new();
-        let mut wave_bin_overrides: HashMap<usize, Vec<(Vec<u8>, PathBuf, Digest)>> =
-            HashMap::new();
-        let mut to_compile: Vec<usize> = Vec::with_capacity(wave.len());
-        for idx in wave {
+    let bin_overrides_for = |idx: usize,
+                             produced_artifacts: &HashMap<String, (PathBuf, Option<PathBuf>)>,
+                             produced_digests: &HashMap<String, Digest>|
+     -> Vec<(Vec<u8>, PathBuf, Digest)> {
+        let mut bin_ov = Vec::new();
+        if idx == target_idx {
+            for (env_key, _, bidx) in &bin_exe_deps {
+                let bplan = &plans[*bidx];
+                if let Some((p, _)) = produced_artifacts.get(&bplan.produced_stem)
+                    && let Some(&d) = produced_digests.get(&bplan.produced_stem)
+                {
+                    bin_ov.push((env_key.clone(), p.clone(), d));
+                } else if materialized_rel.contains(&bplan.primary_artifact_rel)
+                    && let Some(&d) = materialized_digests.get(&bplan.primary_artifact_rel)
+                {
+                    bin_ov.push((
+                        env_key.clone(),
+                        overlay_target.join(&bplan.primary_artifact_rel),
+                        d,
+                    ));
+                }
+            }
+            bin_ov.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        bin_ov
+    };
+
+    let worker_loop = || {
+        loop {
+            let (idx, all_up_done, snap_artifacts, snap_rmeta, snap_digests) = {
+                let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if st.stop_launching {
+                        return;
+                    }
+                    if let Some(next) = st.ready_queue.pop_front() {
+                        let up_done = plan_up_indices
+                            .get(&next)
+                            .is_none_or(|ups| ups.iter().all(|u| st.completed_idx.contains(u)));
+                        if !up_done {
+                            st.pipelined_starts += 1;
+                        }
+                        st.in_flight += 1;
+                        break (
+                            next,
+                            up_done,
+                            st.produced_artifacts.clone(),
+                            st.produced_rmeta.clone(),
+                            st.produced_digests.clone(),
+                        );
+                    }
+                    if st.completed_idx.len() == total_dirty || st.in_flight == 0 {
+                        return;
+                    }
+                    st = sched_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
             let plan = &plans[idx];
             let has_out_dir_mat = plan
                 .out_dir_rel
                 .as_deref()
                 .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
-            let mut bin_ov: Vec<(Vec<u8>, PathBuf, Digest)> = Vec::new();
-            if idx == target_idx {
-                for (env_key, _, bidx) in &bin_exe_deps {
-                    let bplan = &plans[*bidx];
-                    if let Some((p, _)) = produced_artifacts.get(&bplan.produced_stem)
-                        && let Some(&d) = produced_digests.get(&bplan.produced_stem)
-                    {
-                        bin_ov.push((env_key.clone(), p.clone(), d));
-                    } else if materialized_rel.contains(&bplan.primary_artifact_rel)
-                        && let Some(&d) = materialized_digests.get(&bplan.primary_artifact_rel)
-                    {
-                        bin_ov.push((
-                            env_key.clone(),
-                            overlay_target.join(&bplan.primary_artifact_rel),
-                            d,
-                        ));
-                    }
-                }
-                bin_ov.sort_by(|a, b| a.0.cmp(&b.0));
-            }
-            if let Some(fp) = build_unit_fingerprint(
-                plan,
-                &workspace_root,
-                &effective_target,
-                &stamps,
-                &produced_digests,
-                &verified_live_ws_deps,
-                &materialized_digests,
-                &rebuilt_stems,
-                has_out_dir_mat,
-                &bin_ov,
-            ) {
-                wave_fps.insert(idx, fp);
+            let bin_ov = bin_overrides_for(idx, &snap_artifacts, &snap_digests);
+
+            // Synchronous unit-cache lookup whenever all direct upstreams have finished.
+            let pre_fp = if all_up_done {
+                build_unit_fingerprint(
+                    plan,
+                    &workspace_root,
+                    &effective_target,
+                    &stamps,
+                    &snap_digests,
+                    &verified_live_ws_deps,
+                    &materialized_digests,
+                    &rebuilt_stems,
+                    has_out_dir_mat,
+                    &bin_ov,
+                )
+            } else {
+                None
+            };
+
+            if let Some(fp) = pre_fp {
                 let stem_out = overlay_deps.join(&plan.produced_stem);
                 let local_unit = overlay_cache.join(&plan.produced_stem);
                 let hex = fp_hex(&fp);
@@ -4296,350 +4620,561 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                     if !parsed.quiet && !hit.stderr.is_empty() {
                         let _ = io::stderr().write_all(&hit.stderr);
                     }
-                    produced_artifacts.insert(
+                    let published_meta = hit.rmeta_path.as_deref().and_then(|rp| {
+                        publish_pipelined_rmeta(rp, &overlay_meta.join(&plan.produced_stem))
+                    });
+                    let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight -= 1;
+                    st.produced_artifacts.insert(
                         plan.produced_stem.clone(),
                         (hit.primary_path, hit.rmeta_path),
                     );
-                    produced_digests.insert(plan.produced_stem.clone(), hit.content_digest);
-                    unit_hits += 1;
-                    continue;
-                }
-            }
-            if !bin_ov.is_empty() {
-                wave_bin_overrides.insert(idx, bin_ov);
-            }
-            to_compile.push(idx);
-        }
-
-        if to_compile.is_empty() {
-            continue;
-        }
-
-        struct CompileResult {
-            idx: usize,
-            code: i32,
-            success: bool,
-            stderr: Vec<u8>,
-            fallback: BuildRustcFallback,
-            primary_path: PathBuf,
-            rmeta_path: Option<PathBuf>,
-            depfile: PathBuf,
-        }
-
-        let compile_one = |idx: usize| -> Result<CompileResult> {
-            let plan = &plans[idx];
-            let has_out_dir_mat = plan
-                .out_dir_rel
-                .as_deref()
-                .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
-            let stem_out = overlay_deps.join(&plan.produced_stem);
-            fs::create_dir_all(&stem_out)?;
-            let run_cwd = if plan.cwd.as_os_str().is_empty() {
-                workspace_root.clone()
-            } else {
-                workspace_root.join(&plan.cwd)
-            };
-
-            // Determine scheduler priority (HeavyLink for parallel-linked test/bin).
-            let raw_os_args: Vec<OsString> = plan
-                .args
-                .iter()
-                .map(|a| {
-                    let unm = reloc_roots
-                        .unmark(a)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|| a.clone());
-                    OsString::from_vec(unm)
-                })
-                .collect();
-            let mut probe_args_for_facts = raw_os_args.clone();
-            probe_args_for_facts.push(OsString::from(format!("--emit={}", plan.emit_arg)));
-            let facts = Facts::parse(&probe_args_for_facts, &run_cwd);
-            let priority = if facts.heavy_link() {
-                crate::jobs::Priority::HeavyLink
-            } else {
-                crate::jobs::Priority::Normal
-            };
-            let permit = crate::jobs::take_with_priority(&cache_dir_ref, priority).ok();
-            let mold_threads_args = if facts.parallel_linker != ParallelLinker::None {
-                crate::jobs::recommended_mold_threads(permit.as_ref())
-                    .and_then(|t| facts.mold_thread_args(t))
-            } else {
-                None
-            };
-
-            let inc_dir_name = Store::open().ok().and_then(|st| {
-                seed_inc_for_crate(
-                    &st,
-                    &overlay_inc,
-                    &effective_target,
-                    &overlay_target,
-                    &workspace_root,
-                    &reloc_roots,
-                    &overlay_roots,
-                    plan,
-                    has_out_dir_mat,
-                    store_clones,
-                    mold_threads_args.as_ref(),
-                )
-            });
-
-            if !parsed.quiet {
-                if color_tty {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "\x1b[1m\x1b[92m   Compiling\x1b[0m {} ({})",
-                        plan.package_name,
-                        plan.crate_name
-                    );
-                } else {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "   Compiling {} ({})",
-                        plan.package_name,
-                        plan.crate_name
-                    );
-                }
-            }
-
-            let build_cmd = |use_inc: bool| -> Command {
-                let mut cmd = Command::new(&plan.program);
-                cmd.env_clear();
-                for (k, v) in &plan.env {
-                    let roots_for_val = if k == b"OUT_DIR" && has_out_dir_mat {
-                        &overlay_roots
-                    } else {
-                        &reloc_roots
-                    };
-                    let unm = roots_for_val
-                        .unmark(v)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|| v.clone());
-                    cmd.env(OsStr::from_bytes(k), OsStr::from_bytes(&unm));
-                }
-                if let Some(ov) = wave_bin_overrides.get(&idx) {
-                    for (k, p, _) in ov {
-                        cmd.env(OsStr::from_bytes(k), p);
+                    if let Some(mp) = published_meta {
+                        st.produced_rmeta.insert(plan.produced_stem.clone(), mp);
                     }
-                }
-                if let Some(up_stems) = plan_up_stems.get(&idx) {
-                    for stem in up_stems {
-                        if produced_artifacts.contains_key(stem) {
-                            let d = overlay_deps.join(stem);
-                            if d.is_dir() {
-                                cmd.arg("-L").arg(format!("dependency={}", d.display()));
+                    st.produced_digests
+                        .insert(plan.produced_stem.clone(), hit.content_digest);
+                    st.completed_idx.insert(idx);
+                    st.rmeta_signaled.insert(idx);
+                    st.unit_hits += 1;
+                    for dep_list in [pipelined_dependents.get(&idx), full_dependents.get(&idx)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        for &dep_idx in dep_list {
+                            if let Some(d) = st.unmet_deps.get_mut(&dep_idx) {
+                                *d = d.saturating_sub(1);
+                                if *d == 0 {
+                                    st.ready_queue.push_back(dep_idx);
+                                }
                             }
                         }
                     }
+                    sched_cv.notify_all();
+                    continue;
                 }
-                let mat_dirs = plan_mat_dirs.get(&idx).unwrap_or(&materialized_dirs);
-                for dir_rel in mat_dirs {
-                    let d = overlay_target.join(dir_rel);
-                    if d.is_dir() {
-                        cmd.arg("-L").arg(format!("dependency={}", d.display()));
-                        cmd.arg("-L").arg(format!("native={}", d.display()));
-                    }
-                }
-                for (path, alias) in [
-                    (workspace_root.as_path(), "/proc/self/cwd"),
-                    (effective_target.as_path(), "/proc/self/cwd/target"),
-                ] {
-                    let mut map = OsString::from("--remap-path-prefix=");
-                    map.push(path);
-                    map.push("=");
-                    map.push(alias);
-                    cmd.arg(map);
-                }
-                if has_out_dir_mat {
-                    let mut map = OsString::from("--remap-path-prefix=");
-                    map.push(&overlay_target);
-                    map.push("=/proc/self/cwd/target");
-                    cmd.arg(map);
-                }
-                let mut a = 0;
-                while a < plan.args.len() {
-                    let raw = &plan.args[a];
-                    if raw == b"--extern"
-                        && let Some(val) = plan.args.get(a + 1)
-                    {
-                        let rw = rewrite_build_extern_arg(
-                            val,
-                            &reloc_roots,
-                            &produced_artifacts,
-                            &materialized_rel,
-                            &overlay_target,
-                            &effective_target,
-                        );
-                        cmd.arg("--extern").arg(OsString::from_vec(rw));
-                        a += 2;
-                        continue;
-                    }
-                    if let Some(rest) = raw.strip_prefix(b"--extern=") {
-                        let rw = rewrite_build_extern_arg(
-                            rest,
-                            &reloc_roots,
-                            &produced_artifacts,
-                            &materialized_rel,
-                            &overlay_target,
-                            &effective_target,
-                        );
-                        let mut full = b"--extern=".to_vec();
-                        full.extend_from_slice(&rw);
-                        cmd.arg(OsString::from_vec(full));
-                        a += 1;
-                        continue;
-                    }
-                    let unm = reloc_roots
-                        .unmark(raw)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|| raw.clone());
-                    cmd.arg(OsString::from_vec(unm));
-                    a += 1;
-                }
-                cmd.arg(format!("--emit={}", plan.emit_arg))
-                    .arg("--out-dir")
-                    .arg(&stem_out)
-                    .arg(if color_tty {
-                        "--color=always"
-                    } else {
-                        "--color=never"
-                    });
-                if let Some(ref margs) = mold_threads_args {
-                    cmd.args(margs);
-                }
-                if use_inc {
-                    cmd.arg("-C")
-                        .arg(format!("incremental={}", overlay_inc.display()));
-                }
-                crate::jobs::Place::attach(permit.as_ref(), &mut cmd);
-                cmd
-            };
+            }
 
-            let (mut code, mut success, mut stderr) = capture_rustc(build_cmd(true), &run_cwd)?;
-            let mut fb = if success {
-                BuildRustcFallback::None
-            } else {
-                classify_rustc_failure(&stderr)
-            };
-            if fb == BuildRustcFallback::Incremental {
-                if let Some(ref dname) = inc_dir_name {
-                    let _ = fs::remove_dir_all(overlay_inc.join(dname));
+            let is_pure_lib = pure_libs.contains(&idx);
+            let want_pipe_json = pipelined_dependents
+                .get(&idx)
+                .is_some_and(|v| !v.is_empty());
+
+            let run_one = || -> Result<CompileResult> {
+                let stem_out = overlay_deps.join(&plan.produced_stem);
+                fs::create_dir_all(&stem_out)?;
+                let run_cwd = if plan.cwd.as_os_str().is_empty() {
+                    workspace_root.clone()
+                } else {
+                    workspace_root.join(&plan.cwd)
+                };
+
+                let raw_os_args: Vec<OsString> = plan
+                    .args
+                    .iter()
+                    .map(|a| {
+                        let unm = reloc_roots
+                            .unmark(a)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|| a.clone());
+                        OsString::from_vec(unm)
+                    })
+                    .collect();
+                let mut probe_args_for_facts = raw_os_args.clone();
+                probe_args_for_facts.push(OsString::from(format!("--emit={}", plan.emit_arg)));
+                let facts = Facts::parse(&probe_args_for_facts, &run_cwd);
+                let priority = if facts.heavy_link() {
+                    crate::jobs::Priority::HeavyLink
+                } else {
+                    crate::jobs::Priority::Normal
+                };
+                let permit = crate::jobs::take_with_priority(&cache_dir_ref, priority).ok();
+                let mold_threads_args = if facts.parallel_linker != ParallelLinker::None {
+                    crate::jobs::recommended_mold_threads(permit.as_ref())
+                        .and_then(|t| facts.mold_thread_args(t))
+                } else {
+                    None
+                };
+
+                let inc_dir_name = Store::open().ok().and_then(|st| {
+                    seed_inc_for_crate(
+                        &st,
+                        &overlay_inc,
+                        &effective_target,
+                        &overlay_target,
+                        &workspace_root,
+                        &reloc_roots,
+                        &overlay_roots,
+                        plan,
+                        has_out_dir_mat,
+                        store_clones,
+                        mold_threads_args.as_ref(),
+                    )
+                });
+
+                if !parsed.quiet {
+                    if color_tty {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "\x1b[1m\x1b[92m   Compiling\x1b[0m {} ({})",
+                            plan.package_name,
+                            plan.crate_name
+                        );
+                    } else {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "   Compiling {} ({})",
+                            plan.package_name,
+                            plan.crate_name
+                        );
+                    }
                 }
-                let retry = capture_rustc(build_cmd(false), &run_cwd)?;
-                code = retry.0;
-                success = retry.1;
-                stderr = retry.2;
-                fb = if success {
+
+                let build_cmd = |use_inc: bool, use_json_artifacts: bool| -> Command {
+                    let mut cmd = Command::new(&plan.program);
+                    cmd.env_clear();
+                    for (k, v) in &plan.env {
+                        let roots_for_val = if k == b"OUT_DIR" && has_out_dir_mat {
+                            &overlay_roots
+                        } else {
+                            &reloc_roots
+                        };
+                        let unm = roots_for_val
+                            .unmark(v)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|| v.clone());
+                        cmd.env(OsStr::from_bytes(k), OsStr::from_bytes(&unm));
+                    }
+                    for (k, p, _) in &bin_ov {
+                        cmd.env(OsStr::from_bytes(k), p);
+                    }
+                    if let Some(up_stems) = plan_up_stems.get(&idx) {
+                        for stem in up_stems {
+                            if snap_artifacts.contains_key(stem) {
+                                let d = overlay_deps.join(stem);
+                                if d.is_dir() {
+                                    cmd.arg("-L").arg(format!("dependency={}", d.display()));
+                                }
+                            } else if is_pure_lib && snap_rmeta.contains_key(stem) {
+                                let d = overlay_meta.join(stem);
+                                if d.is_dir() {
+                                    cmd.arg("-L").arg(format!("dependency={}", d.display()));
+                                }
+                            }
+                        }
+                    }
+                    let mat_dirs = plan_mat_dirs.get(&idx).unwrap_or(&materialized_dirs);
+                    for dir_rel in mat_dirs {
+                        let d = overlay_target.join(dir_rel);
+                        if d.is_dir() {
+                            cmd.arg("-L").arg(format!("dependency={}", d.display()));
+                            cmd.arg("-L").arg(format!("native={}", d.display()));
+                        }
+                    }
+                    for (path, alias) in [
+                        (workspace_root.as_path(), "/proc/self/cwd"),
+                        (effective_target.as_path(), "/proc/self/cwd/target"),
+                    ] {
+                        let mut map = OsString::from("--remap-path-prefix=");
+                        map.push(path);
+                        map.push("=");
+                        map.push(alias);
+                        cmd.arg(map);
+                    }
+                    if has_out_dir_mat {
+                        let mut map = OsString::from("--remap-path-prefix=");
+                        map.push(&overlay_target);
+                        map.push("=/proc/self/cwd/target");
+                        cmd.arg(map);
+                    }
+                    let pipe_rmeta_map = is_pure_lib.then_some(&snap_rmeta);
+                    let mut a = 0;
+                    while a < plan.args.len() {
+                        let raw = &plan.args[a];
+                        if raw == b"--extern"
+                            && let Some(val) = plan.args.get(a + 1)
+                        {
+                            let rw = rewrite_build_extern_arg(
+                                val,
+                                &reloc_roots,
+                                &snap_artifacts,
+                                pipe_rmeta_map,
+                                &materialized_rel,
+                                &overlay_target,
+                                &effective_target,
+                            );
+                            cmd.arg("--extern").arg(OsString::from_vec(rw));
+                            a += 2;
+                            continue;
+                        }
+                        if let Some(rest) = raw.strip_prefix(b"--extern=") {
+                            let rw = rewrite_build_extern_arg(
+                                rest,
+                                &reloc_roots,
+                                &snap_artifacts,
+                                pipe_rmeta_map,
+                                &materialized_rel,
+                                &overlay_target,
+                                &effective_target,
+                            );
+                            let mut full = b"--extern=".to_vec();
+                            full.extend_from_slice(&rw);
+                            cmd.arg(OsString::from_vec(full));
+                            a += 1;
+                            continue;
+                        }
+                        let unm = reloc_roots
+                            .unmark(raw)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|| raw.clone());
+                        cmd.arg(OsString::from_vec(unm));
+                        a += 1;
+                    }
+                    cmd.arg(format!("--emit={}", plan.emit_arg))
+                        .arg("--out-dir")
+                        .arg(&stem_out);
+                    if use_json_artifacts {
+                        cmd.arg("--error-format=json").arg(if color_tty {
+                            "--json=diagnostic-rendered-ansi,artifacts"
+                        } else {
+                            "--json=artifacts"
+                        });
+                    } else {
+                        cmd.arg(if color_tty {
+                            "--color=always"
+                        } else {
+                            "--color=never"
+                        });
+                    }
+                    if let Some(ref margs) = mold_threads_args {
+                        cmd.args(margs);
+                    }
+                    if use_inc {
+                        cmd.arg("-C")
+                            .arg(format!("incremental={}", overlay_inc.display()));
+                    }
+                    crate::jobs::Place::attach(permit.as_ref(), &mut cmd);
+                    cmd
+                };
+
+                let signaled_rmeta = AtomicBool::new(false);
+                let notify_metadata = |rmeta_src: &Path| {
+                    let Some(pub_meta) =
+                        publish_pipelined_rmeta(rmeta_src, &overlay_meta.join(&plan.produced_stem))
+                    else {
+                        return;
+                    };
+                    signaled_rmeta.store(true, Ordering::Relaxed);
+                    let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.stop_launching || !st.rmeta_signaled.insert(idx) {
+                        return;
+                    }
+                    st.produced_rmeta
+                        .insert(plan.produced_stem.clone(), pub_meta);
+                    if let Some(pdeps) = pipelined_dependents.get(&idx) {
+                        for &dep_idx in pdeps {
+                            if let Some(d) = st.unmet_deps.get_mut(&dep_idx) {
+                                *d = d.saturating_sub(1);
+                                if *d == 0 {
+                                    st.ready_queue.push_back(dep_idx);
+                                }
+                            }
+                        }
+                    }
+                    sched_cv.notify_all();
+                };
+
+                let (mut code, mut success, mut stderr) = if want_pipe_json {
+                    capture_rustc_pipelined(build_cmd(true, true), &run_cwd, notify_metadata)?
+                } else {
+                    capture_rustc(build_cmd(true, false), &run_cwd)?
+                };
+                let mut fb = if success {
                     BuildRustcFallback::None
                 } else {
                     classify_rustc_failure(&stderr)
                 };
-            }
-            drop(permit);
-
-            let primary_name = plan
-                .primary_artifact_rel
-                .file_name()
-                .unwrap_or(OsStr::new(&plan.produced_stem));
-            let primary_path = stem_out.join(primary_name);
-            let rmeta_path = plan
-                .produced_rmeta_rel
-                .as_ref()
-                .and_then(|r| r.file_name())
-                .map(|n| stem_out.join(n))
-                .filter(|p| p.is_file());
-            let depfile = stem_out.join(format!("{}{}.d", plan.crate_name, plan.extra_filename));
-            Ok(CompileResult {
-                idx,
-                code,
-                success,
-                stderr,
-                fallback: fb,
-                primary_path,
-                rmeta_path,
-                depfile,
-            })
-        };
-
-        let results: Vec<Result<CompileResult>> = if to_compile.len() <= 1 {
-            to_compile.into_iter().map(compile_one).collect()
-        } else {
-            let workers = to_compile.len().min(max_threads);
-            let queue = std::sync::Mutex::new(to_compile.into_iter());
-            thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut lane = Vec::new();
-                            loop {
-                                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
-                                let Some(idx) = next else { break };
-                                lane.push(compile_one(idx));
-                            }
-                            lane
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
-            })
-        };
-
-        for res in results {
-            let item = res?;
-            if item.fallback != BuildRustcFallback::None {
-                let fb_counter = match item.fallback {
-                    BuildRustcFallback::Incremental => "dt_fb_rustc_inc",
-                    BuildRustcFallback::ExternOrLinker => "dt_fb_rustc_extern",
-                    BuildRustcFallback::None => unreachable!(),
-                };
-                fallback_log(
-                    &mut store,
-                    fb_counter,
-                    "direct rustc hit extern/linker/incremental mismatch",
-                );
-                return Ok(None);
-            }
-            if !item.success {
-                // Real user compile error: render rustc stderr directly and stop
-                // without running any stale test binary.
-                log(
-                    "direct-test",
-                    format_args!(
-                        "direct rustc failed for {} (code={}, stderr={}B)",
-                        plans[item.idx].crate_name,
-                        item.code,
-                        item.stderr.len()
-                    ),
-                );
-                let _ = io::stderr().write_all(&item.stderr);
-                store.count("direct_test_direct", 1);
-                if unit_hits > 0 {
-                    store.count("direct_test_unit_hit", unit_hits);
+                if fb == BuildRustcFallback::Incremental && !signaled_rmeta.load(Ordering::Relaxed)
+                {
+                    if let Some(ref dname) = inc_dir_name {
+                        let _ = fs::remove_dir_all(overlay_inc.join(dname));
+                    }
+                    let retry = if want_pipe_json {
+                        capture_rustc_pipelined(build_cmd(false, true), &run_cwd, notify_metadata)?
+                    } else {
+                        capture_rustc(build_cmd(false, false), &run_cwd)?
+                    };
+                    code = retry.0;
+                    success = retry.1;
+                    stderr = retry.2;
+                    fb = if success {
+                        BuildRustcFallback::None
+                    } else {
+                        classify_rustc_failure(&stderr)
+                    };
                 }
-                store.settle();
-                return Ok(Some(if item.code == 0 { 101 } else { item.code }));
+                drop(permit);
+
+                let primary_name = plan
+                    .primary_artifact_rel
+                    .file_name()
+                    .unwrap_or(OsStr::new(&plan.produced_stem));
+                let primary_path = stem_out.join(primary_name);
+                let rmeta_path = plan
+                    .produced_rmeta_rel
+                    .as_ref()
+                    .and_then(|r| r.file_name())
+                    .map(|n| stem_out.join(n))
+                    .filter(|p| p.is_file());
+                let content_digest =
+                    if success && fb == BuildRustcFallback::None && primary_path.is_file() {
+                        rlib_digest_fast(&primary_path, &stamps)
+                            .or_else(|| digest_file_fast(&primary_path, &stamps))
+                    } else {
+                        None
+                    };
+                let depfile =
+                    stem_out.join(format!("{}{}.d", plan.crate_name, plan.extra_filename));
+                Ok(CompileResult {
+                    idx,
+                    code,
+                    success,
+                    stderr,
+                    fallback: fb,
+                    primary_path,
+                    rmeta_path,
+                    depfile,
+                    content_digest,
+                    pre_fp,
+                    rmeta_signaled: signaled_rmeta.load(Ordering::Relaxed),
+                })
+            };
+
+            match run_one() {
+                Ok(item) => {
+                    let ok_with_digest = item.success
+                        && item.fallback == BuildRustcFallback::None
+                        && item.primary_path.is_file()
+                        && item.content_digest.is_some();
+                    let fallback_meta = if ok_with_digest && !item.rmeta_signaled {
+                        item.rmeta_path.as_deref().and_then(|rp| {
+                            publish_pipelined_rmeta(rp, &overlay_meta.join(&plan.produced_stem))
+                        })
+                    } else {
+                        None
+                    };
+                    let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight -= 1;
+                    if ok_with_digest {
+                        let cd = item.content_digest.unwrap();
+                        st.produced_artifacts.insert(
+                            plan.produced_stem.clone(),
+                            (item.primary_path.clone(), item.rmeta_path.clone()),
+                        );
+                        if let Some(mp) = fallback_meta {
+                            st.produced_rmeta
+                                .entry(plan.produced_stem.clone())
+                                .or_insert(mp);
+                        }
+                        st.produced_digests.insert(plan.produced_stem.clone(), cd);
+                        st.completed_idx.insert(idx);
+                        // Release full-completion dependents, plus any pipelined
+                        // dependents whose metadata notification never fired.
+                        if st.rmeta_signaled.insert(idx)
+                            && let Some(pdeps) = pipelined_dependents.get(&idx)
+                        {
+                            for &dep_idx in pdeps {
+                                if let Some(d) = st.unmet_deps.get_mut(&dep_idx) {
+                                    *d = d.saturating_sub(1);
+                                    if *d == 0 {
+                                        st.ready_queue.push_back(dep_idx);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(fdeps) = full_dependents.get(&idx) {
+                            for &dep_idx in fdeps {
+                                if let Some(d) = st.unmet_deps.get_mut(&dep_idx) {
+                                    *d = d.saturating_sub(1);
+                                    if *d == 0 {
+                                        st.ready_queue.push_back(dep_idx);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        st.stop_launching = true;
+                    }
+                    st.compile_results.insert(idx, item);
+                    sched_cv.notify_all();
+                }
+                Err(e) => {
+                    let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight -= 1;
+                    st.stop_launching = true;
+                    if st.fatal_error.is_none() {
+                        st.fatal_error = Some(e.to_string());
+                    }
+                    sched_cv.notify_all();
+                }
             }
-            if !item.primary_path.is_file() {
-                fallback_log(
-                    &mut store,
-                    "dt_fb_rustc_failed",
-                    "direct rustc did not emit expected primary artifact",
-                );
-                return Ok(None);
+        }
+    };
+
+    if workers <= 1 {
+        worker_loop();
+    } else {
+        thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers).map(|_| scope.spawn(worker_loop)).collect();
+            for h in handles {
+                let _ = h.join();
             }
-            if !parsed.quiet && !item.stderr.is_empty() {
-                let _ = io::stderr().write_all(&item.stderr);
+        });
+    }
+
+    let mut st = sched.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Some(err) = st.fatal_error {
+        anyhow::bail!("{err}");
+    }
+    let produced_artifacts = st.produced_artifacts;
+    let produced_digests = st.produced_digests;
+    let unit_hits = st.unit_hits;
+    let pipelined_starts = st.pipelined_starts;
+    if pipelined_starts > 0 {
+        log(
+            "direct-test",
+            format_args!("pipelined {pipelined_starts} library compilation(s) on upstream .rmeta"),
+        );
+    }
+
+    // Check fallbacks and compile errors deterministically in topological order.
+    for &idx in &topo_order {
+        let Some(item) = st.compile_results.get(&idx) else {
+            continue;
+        };
+        if item.fallback != BuildRustcFallback::None {
+            let fb_counter = match item.fallback {
+                BuildRustcFallback::Incremental => "dt_fb_rustc_inc",
+                BuildRustcFallback::ExternOrLinker => "dt_fb_rustc_extern",
+                BuildRustcFallback::None => unreachable!(),
+            };
+            fallback_log(
+                &mut store,
+                fb_counter,
+                "direct rustc hit extern/linker/incremental mismatch",
+            );
+            return Ok(None);
+        }
+    }
+    for &idx in &topo_order {
+        let Some(item) = st.compile_results.get(&idx) else {
+            continue;
+        };
+        if !item.success {
+            log(
+                "direct-test",
+                format_args!(
+                    "direct rustc failed for {} (code={}, stderr={}B)",
+                    plans[item.idx].crate_name,
+                    item.code,
+                    item.stderr.len()
+                ),
+            );
+            let _ = io::stderr().write_all(&item.stderr);
+            store.count("direct_test_direct", 1);
+            if unit_hits > 0 {
+                store.count("direct_test_unit_hit", unit_hits);
             }
-            let plan = &plans[item.idx];
-            let content_digest = if let Some(&fp) = wave_fps.get(&item.idx) {
-                let local_unit = overlay_cache.join(&plan.produced_stem);
-                let hex = fp_hex(&fp);
-                let shared_unit = shared_root.join(&hex[..2]).join(&hex);
-                let d1 = save_cached_unit(
-                    &local_unit,
+            if pipelined_starts > 0 {
+                store.count("direct_test_pipelined", pipelined_starts);
+            }
+            store.settle();
+            return Ok(Some(if item.code == 0 { 101 } else { item.code }));
+        }
+        if !item.primary_path.is_file() {
+            fallback_log(
+                &mut store,
+                "dt_fb_rustc_failed",
+                "direct rustc did not emit expected primary artifact",
+            );
+            return Ok(None);
+        }
+        if item.content_digest.is_none() {
+            fallback_log(
+                &mut store,
+                "dt_fb_rustc_failed",
+                "failed to digest direct rustc output",
+            );
+            return Ok(None);
+        }
+    }
+
+    // Emit warnings and publish freshly compiled units (including pipelined
+    // libraries now that every upstream digest is finalized) into the local and
+    // cross-worktree shared unit caches.
+    for &idx in &topo_order {
+        let Some(item) = st.compile_results.remove(&idx) else {
+            continue;
+        };
+        if !parsed.quiet && !item.stderr.is_empty() {
+            let _ = io::stderr().write_all(&item.stderr);
+        }
+        let plan = &plans[idx];
+        let has_out_dir_mat = plan
+            .out_dir_rel
+            .as_deref()
+            .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
+        let fp = item.pre_fp.or_else(|| {
+            let bin_ov = bin_overrides_for(idx, &produced_artifacts, &produced_digests);
+            build_unit_fingerprint(
+                plan,
+                &workspace_root,
+                &effective_target,
+                &stamps,
+                &produced_digests,
+                &verified_live_ws_deps,
+                &materialized_digests,
+                &rebuilt_stems,
+                has_out_dir_mat,
+                &bin_ov,
+            )
+        });
+        if let Some(fp) = fp {
+            let local_unit = overlay_cache.join(&plan.produced_stem);
+            let hex = fp_hex(&fp);
+            let shared_unit = shared_root.join(&hex[..2]).join(&hex);
+            let _ = save_cached_unit(
+                &local_unit,
+                fp,
+                &item.primary_path,
+                item.rmeta_path.as_deref(),
+                &item.depfile,
+                &item.stderr,
+                &workspace_root,
+                &stamps,
+            );
+            // Only publish portable (non-pinned) units to the cross-worktree
+            // shared cache: scan emitted artifacts for workspace/target/
+            // overlay paths so checkout-specific binaries/rlibs (e.g.
+            // `env!("CARGO_MANIFEST_DIR")`) are never shared across trees.
+            let portable_shared = !plan.pinned && {
+                let needles: [&[u8]; 5] = [
+                    workspace_root.as_os_str().as_bytes(),
+                    effective_target.as_os_str().as_bytes(),
+                    overlay_deps.as_os_str().as_bytes(),
+                    overlay_target.as_os_str().as_bytes(),
+                    overlay_meta.as_os_str().as_bytes(),
+                ];
+                let primary_ok = scan::digest_file(&item.primary_path, &needles)
+                    .is_ok_and(|(_, _, hits)| hits.is_empty());
+                let rmeta_ok = item.rmeta_path.as_deref().is_none_or(|rp| {
+                    scan::digest_file(rp, &needles).is_ok_and(|(_, _, hits)| hits.is_empty())
+                });
+                primary_ok && rmeta_ok
+            };
+            if portable_shared {
+                let _ = save_cached_unit(
+                    &shared_unit,
                     fp,
                     &item.primary_path,
                     item.rmeta_path.as_deref(),
@@ -4648,54 +5183,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
                     &workspace_root,
                     &stamps,
                 );
-                // Only publish portable (non-pinned) units to the cross-worktree
-                // shared cache: scan emitted artifacts for workspace/target/
-                // overlay paths so checkout-specific binaries/rlibs (e.g.
-                // `env!("CARGO_MANIFEST_DIR")`) are never shared across trees.
-                let portable_shared = !plan.pinned && {
-                    let needles: [&[u8]; 4] = [
-                        workspace_root.as_os_str().as_bytes(),
-                        effective_target.as_os_str().as_bytes(),
-                        overlay_deps.as_os_str().as_bytes(),
-                        overlay_target.as_os_str().as_bytes(),
-                    ];
-                    let primary_ok = scan::digest_file(&item.primary_path, &needles)
-                        .is_ok_and(|(_, _, hits)| hits.is_empty());
-                    let rmeta_ok = item.rmeta_path.as_deref().is_none_or(|rp| {
-                        scan::digest_file(rp, &needles).is_ok_and(|(_, _, hits)| hits.is_empty())
-                    });
-                    primary_ok && rmeta_ok
-                };
-                if portable_shared {
-                    let _ = save_cached_unit(
-                        &shared_unit,
-                        fp,
-                        &item.primary_path,
-                        item.rmeta_path.as_deref(),
-                        &item.depfile,
-                        &item.stderr,
-                        &workspace_root,
-                        &stamps,
-                    );
-                }
-                d1
-            } else {
-                rlib_digest_fast(&item.primary_path, &stamps)
-                    .or_else(|| digest_file_fast(&item.primary_path, &stamps))
-            };
-            let Some(cd) = content_digest else {
-                fallback_log(
-                    &mut store,
-                    "dt_fb_rustc_failed",
-                    "failed to digest direct rustc output",
-                );
-                return Ok(None);
-            };
-            produced_artifacts.insert(
-                plan.produced_stem.clone(),
-                (item.primary_path, item.rmeta_path),
-            );
-            produced_digests.insert(plan.produced_stem.clone(), cd);
+            }
         }
     }
 
@@ -4757,6 +5245,9 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
     store.count("direct_test_direct", 1);
     if unit_hits > 0 {
         store.count("direct_test_unit_hit", unit_hits);
+    }
+    if pipelined_starts > 0 {
+        store.count("direct_test_pipelined", pipelined_starts);
     }
     store.settle();
     log(
@@ -4970,5 +5461,156 @@ mod tests {
             &by_stem,
             &mut is_ws
         ));
+    }
+
+    #[test]
+    fn pipelined_library_eligibility_and_json_line_parsing() {
+        let mut plan = BuildPlan {
+            version: BUILD_PLAN_VERSION,
+            recorded_at_secs: 1_700_000_000,
+            package_name: "up".into(),
+            package_manifest: PathBuf::from("up/Cargo.toml"),
+            crate_name: "up".into(),
+            target_kind: "lib".into(),
+            test_harness: false,
+            crate_root: PathBuf::from("up/src/lib.rs"),
+            extra_filename: "-0123456789abcdef".into(),
+            produced_stem: "libup-0123456789abcdef".into(),
+            profile_deps_rel: PathBuf::from("debug/deps"),
+            emit_arg: "dep-info,metadata,link".into(),
+            primary_artifact_rel: PathBuf::from("debug/deps/libup-0123456789abcdef.rlib"),
+            primary_artifact_digest: Some([0x11; 32]),
+            primary_rlib_digest: Some([0x22; 32]),
+            primary_artifact_size: 4096,
+            primary_artifact_mode: 0o644,
+            produced_rmeta_rel: Some(PathBuf::from("debug/deps/libup-0123456789abcdef.rmeta")),
+            produced_rmeta_digest: Some([0x33; 32]),
+            produced_rmeta_size: 1024,
+            produced_rmeta_mode: 0o644,
+            pinned: false,
+            program: PathBuf::from("/usr/bin/rustc"),
+            rustc_stamp: [1, 2, 3, 4],
+            args: vec![b"--crate-type".to_vec(), b"lib".to_vec()],
+            cwd: PathBuf::new(),
+            env: Vec::new(),
+            out_dir_rel: None,
+            sources: Vec::new(),
+            externs: Vec::new(),
+            target_deps: Vec::new(),
+            guard_files: Vec::new(),
+            external_guards: Vec::new(),
+            watched_env: Vec::new(),
+            captured_target_dir: PathBuf::from("/tmp/target"),
+            state_recipe: None,
+            captured_inc_mark: None,
+            exec_target: None,
+        };
+        assert!(is_pure_library(&plan));
+        assert!(can_emit_pipelined_rmeta(&plan));
+
+        // Mixed cdylib+lib or test harness or proc-macro must NOT be pipelined.
+        let mut cdylib = plan.clone();
+        cdylib.args = vec![b"--crate-type=lib,cdylib".to_vec()];
+        assert!(!is_pure_library(&cdylib));
+        assert!(!can_emit_pipelined_rmeta(&cdylib));
+
+        let mut harness = plan.clone();
+        harness.test_harness = true;
+        assert!(!is_pure_library(&harness));
+
+        plan.emit_arg = "dep-info,link".into();
+        assert!(!can_emit_pipelined_rmeta(&plan));
+
+        // JSON line parser: metadata artifact, non-metadata artifact, diagnostic, raw.
+        assert_eq!(
+            parse_rustc_json_line(
+                r#"{"$message_type":"artifact","artifact":"/tmp/libup.rmeta","emit":"metadata"}"#
+            ),
+            RustcJsonLine::MetadataArtifact(PathBuf::from("/tmp/libup.rmeta"))
+        );
+        assert_eq!(
+            parse_rustc_json_line(
+                r#"{"$message_type":"artifact","artifact":"/tmp/libup.rlib","emit":"link"}"#
+            ),
+            RustcJsonLine::Ignore
+        );
+        assert_eq!(
+            parse_rustc_json_line(
+                r#"{"$message_type":"diagnostic","rendered":"warning: unused\n"}"#
+            ),
+            RustcJsonLine::RenderedDiagnostic("warning: unused\n".into())
+        );
+        assert_eq!(
+            parse_rustc_json_line("ld: error: undefined symbol"),
+            RustcJsonLine::Raw("ld: error: undefined symbol".into())
+        );
+
+        // `rewrite_build_extern_arg` uses pipelined `.rmeta` while upstream `.rlib` is in flight.
+        let roots = Roots {
+            work: Root::new(Path::new("/w")),
+            target: Root::target(Path::new("/t")),
+        };
+        let produced = HashMap::new();
+        let mut pipe_rmeta = HashMap::new();
+        pipe_rmeta.insert(
+            "libup-0123456789abcdef".into(),
+            PathBuf::from("/ov/meta/libup-0123456789abcdef/libup-0123456789abcdef.rmeta"),
+        );
+        let rewritten = rewrite_build_extern_arg(
+            b"up=/t/debug/deps/libup-0123456789abcdef.rlib",
+            &roots,
+            &produced,
+            Some(&pipe_rmeta),
+            &HashSet::new(),
+            Path::new("/ov/target"),
+            Path::new("/t"),
+        );
+        assert_eq!(
+            rewritten,
+            b"up=/ov/meta/libup-0123456789abcdef/libup-0123456789abcdef.rmeta"
+        );
+    }
+
+    #[test]
+    fn capture_rustc_pipelined_fires_callback_before_child_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let rmeta = dir.path().join("libup-0123456789abcdef.rmeta");
+        let gate = dir.path().join("gate");
+        fs::write(&rmeta, b"fake rmeta bytes").unwrap();
+
+        // Child emits the metadata artifact JSON line and a diagnostic, then
+        // blocks until `on_metadata` creates `gate` (proving the callback fires
+        // concurrently while the child is still alive, with zero timing flake).
+        let script = dir.path().join("fake-rustc.sh");
+        fs::write(
+            &script,
+            concat!(
+                "#!/bin/sh\n",
+                "printf '{\"$message_type\":\"artifact\",\"artifact\":\"%s\",\"emit\":\"metadata\"}\\n' \"$1\" >&2\n",
+                "printf '{\"$message_type\":\"diagnostic\",\"rendered\":\"warning: demo\\\\n\"}\\n' >&2\n",
+                "i=0\n",
+                "while [ ! -f \"$2\" ] && [ \"$i\" -lt 200 ]; do\n",
+                "  sleep 0.01\n",
+                "  i=$((i + 1))\n",
+                "done\n",
+                "test -f \"$2\"\n",
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new(&script);
+        cmd.arg(&rmeta).arg(&gate);
+        let mut callback_seen = None;
+        let (code, ok, stderr) = capture_rustc_pipelined(cmd, dir.path(), |p| {
+            callback_seen = Some(p.to_path_buf());
+            let _ = fs::write(&gate, b"go");
+        })
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert!(ok, "child should see gate file created during callback");
+        assert_eq!(callback_seen.as_deref(), Some(rmeta.as_path()));
+        assert_eq!(String::from_utf8_lossy(&stderr), "warning: demo\n");
     }
 }

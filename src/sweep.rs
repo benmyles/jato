@@ -28,29 +28,34 @@ use std::time::{Duration, SystemTime};
 
 /// Default number of newest `<crate>-<hash>` incremental directories kept per
 /// crate in each Cargo profile directory. `0` disables automatic sweeping.
-pub const DEFAULT_KEEP_INCREMENTAL: usize = 2;
+pub const DEFAULT_KEEP_INCREMENTAL: usize = 1;
 
 /// Default minimum age (seconds) before an excess incremental directory may be
 /// reclaimed. Protects active multi-branch / multi-feature workflows.
 pub const DEFAULT_INCREMENTAL_GRACE_SECS: u64 = 3600;
 
 /// Default maximum idle age (seconds) before even a crate's newest
-/// `<crate>-<hash>` incremental directory is reclaimed (18 h; `0` disables).
+/// `<crate>-<hash>` incremental directory is reclaimed (12 h; `0` disables).
 /// Reseeded from Jato's CAS saved state when the crate is next compiled.
-pub const DEFAULT_INCREMENTAL_MAX_AGE_SECS: u64 = 18 * 3600;
+pub const DEFAULT_INCREMENTAL_MAX_AGE_SECS: u64 = 12 * 3600;
 
 /// Default per-target byte cap for `incremental/` directories across all
-/// profiles (8 GiB; `0` disables). Oldest unlocked crates past `grace` are
+/// profiles (2 GiB; `0` disables). Oldest unlocked crates past `grace` are
 /// reclaimed first until the target fits under budget.
-pub const DEFAULT_TARGET_INCREMENTAL_MAX_BYTES: u64 = 8 << 30;
+pub const DEFAULT_TARGET_INCREMENTAL_MAX_BYTES: u64 = 2 << 30;
+
+/// Default per-target byte cap for `incremental/` inside shared
+/// `<cache>-ra-targets/` directories (1 GiB; `0` disables). Shared analyzer
+/// targets only run metadata checks and reseed from Jato's cache on demand.
+pub const DEFAULT_RA_INCREMENTAL_MAX_BYTES: u64 = 1 << 30;
 
 /// Default minimum interval (seconds) between opportunistic sweeps of the same
 /// target directory so back-to-back builds pay only one `fstat`.
 pub const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 300;
 
 /// Default maximum idle age (seconds) before an unowned directory inside
-/// `<cache>-ra-targets/` is removed. `0` disables expiry.
-pub const DEFAULT_RA_TARGET_MAX_AGE_SECS: u64 = 7 * 86_400;
+/// `<cache>-ra-targets/` is removed (3 d; `0` disables expiry).
+pub const DEFAULT_RA_TARGET_MAX_AGE_SECS: u64 = 3 * 86_400;
 
 /// Origin marker file stored inside each `<cache>-ra-targets/<hash>` directory
 /// recording the canonical git common dir or workspace path it belongs to.
@@ -145,6 +150,20 @@ pub fn target_incremental_max_bytes() -> Option<u64> {
         .and_then(|v| parse_byte_budget(&v))
         .unwrap_or(DEFAULT_TARGET_INCREMENTAL_MAX_BYTES);
     (bytes > 0).then_some(bytes)
+}
+
+pub fn ra_target_incremental_max_bytes() -> Option<u64> {
+    if let Some(bytes) = env::var("JATO_RA_INCREMENTAL_MAX_BYTES")
+        .ok()
+        .and_then(|v| parse_byte_budget(&v))
+    {
+        return (bytes > 0).then_some(bytes);
+    }
+    let default = DEFAULT_RA_INCREMENTAL_MAX_BYTES;
+    match target_incremental_max_bytes() {
+        Some(target_cap) => Some(default.min(target_cap)),
+        None => Some(default),
+    }
 }
 
 pub fn sweep_interval() -> Duration {
@@ -1080,6 +1099,8 @@ pub fn sweep_ra_targets_with_report(
         active_targets,
         keep_incremental(),
         incremental_grace(),
+        incremental_max_age(),
+        ra_target_incremental_max_bytes(),
         ra_target_max_age(),
         SystemTime::now(),
     )
@@ -1094,14 +1115,27 @@ pub(crate) fn sweep_ra_targets_at(
     max_age: Option<Duration>,
     now: SystemTime,
 ) -> SweepSummary {
-    sweep_ra_targets_detailed_at(cache_dir, active_targets, keep, grace, max_age, now).0
+    sweep_ra_targets_detailed_at(
+        cache_dir,
+        active_targets,
+        keep,
+        grace,
+        incremental_max_age(),
+        ra_target_incremental_max_bytes(),
+        max_age,
+        now,
+    )
+    .0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sweep_ra_targets_detailed_at(
     cache_dir: &Path,
     active_targets: &HashSet<PathBuf>,
     keep: usize,
     grace: Duration,
+    inc_max_age: Option<Duration>,
+    ra_inc_max_bytes: Option<u64>,
     max_age: Option<Duration>,
     now: SystemTime,
 ) -> (SweepSummary, Vec<(PathBuf, u64, u64)>) {
@@ -1163,13 +1197,13 @@ fn sweep_ra_targets_detailed_at(
                 continue;
             }
         }
-        if keep > 0 {
+        if keep > 0 || inc_max_age.is_some() || ra_inc_max_bytes.is_some() {
             let sub = sweep_target_incremental_bounded_at(
                 &path,
                 keep,
                 grace,
-                incremental_max_age(),
-                target_incremental_max_bytes(),
+                inc_max_age,
+                ra_inc_max_bytes,
                 now,
             );
             if sub.remaining_dirs > 0 || sub.removed_dirs > 0 {
@@ -1360,10 +1394,12 @@ pub fn sweep_tracked_targets(
         incremental_grace(),
         incremental_max_age(),
         target_incremental_max_bytes(),
+        ra_target_incremental_max_bytes(),
         SystemTime::now(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sweep_tracked_targets_at(
     store: &mut crate::cas::Store,
     dry_run: bool,
@@ -1371,15 +1407,23 @@ pub(crate) fn sweep_tracked_targets_at(
     grace: Duration,
     max_age: Option<Duration>,
     max_bytes: Option<u64>,
+    ra_max_bytes: Option<u64>,
     now: SystemTime,
 ) -> anyhow::Result<SweepReport> {
     let paths = store.tracked_target_paths()?;
     let cache_dir = store.dir.clone();
+    let ra_root = ra_target_root(&cache_dir);
+    let ra_root_canon = fs::canonicalize(&ra_root).unwrap_or(ra_root);
     let stale_working_cutoff = now.checked_sub(Duration::from_secs(ORPHAN_WORKING_GRACE_SECS));
     let mut entries = Vec::with_capacity(paths.len());
 
     for path in paths {
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let effective_max_bytes = if canon.starts_with(&ra_root_canon) {
+            ra_max_bytes
+        } else {
+            max_bytes
+        };
         let target_offset =
             crate::ofd_lock::key_offset("jato target lock v1", canon.as_os_str().as_bytes());
         let Ok(Some(_target_lock)) =
@@ -1475,14 +1519,14 @@ pub(crate) fn sweep_tracked_targets_at(
                     }
                     remaining_dirs += 1;
                     remaining_bytes = remaining_bytes.saturating_add(bytes);
-                    if !in_grace && max_bytes.is_some() {
+                    if !in_grace && effective_max_bytes.is_some() {
                         evictable.push((mtime, bytes, dir_path));
                     }
                 }
             }
         }
 
-        if let Some(cap) = max_bytes
+        if let Some(cap) = effective_max_bytes
             && remaining_bytes > cap
             && !evictable.is_empty()
         {
@@ -2071,6 +2115,7 @@ mod tests {
             Duration::from_secs(3600),
             Some(Duration::from_secs(18 * 3600)),
             Some(8 << 30),
+            Some(1 << 30),
             now,
         )
         .unwrap();
@@ -2092,6 +2137,7 @@ mod tests {
             Duration::from_secs(3600),
             Some(Duration::from_secs(18 * 3600)),
             Some(8 << 30),
+            Some(1 << 30),
             now,
         )
         .unwrap();
@@ -2102,5 +2148,45 @@ mod tests {
         assert!(busy_drop.exists(), "busy target must be skipped");
 
         cargo_lock.unlock().unwrap();
+    }
+
+    #[test]
+    fn ra_targets_sweep_enforces_dedicated_ra_incremental_byte_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("jato");
+        fs::create_dir_all(&cache).unwrap();
+        let ra_root = ra_target_root(&cache);
+        let ra_check = ra_root.join("aaaa1111aaaa1111-check");
+        let inc = ra_check.join("debug/incremental");
+        fs::create_dir_all(&inc).unwrap();
+        let now = SystemTime::now();
+
+        let old_big = make_inc_session(&inc, "alpha-11111111a", 3 * 3600, false, now);
+        let new_big = make_inc_session(&inc, "beta-22222222b", 300, false, now);
+        let blob = vec![0x55u8; 256 << 10];
+        fs::write(old_big.join("s-aaa-bbb-finalhash/dep-graph.bin"), &blob).unwrap();
+        fs::write(new_big.join("s-aaa-bbb-finalhash/dep-graph.bin"), &blob).unwrap();
+        set_mtime(&old_big.join("s-aaa-bbb-finalhash"), 3 * 3600, now);
+        set_mtime(&old_big, 3 * 3600, now);
+        set_mtime(&new_big.join("s-aaa-bbb-finalhash"), 300, now);
+        set_mtime(&new_big, 300, now);
+
+        let active = HashSet::from([ra_check.clone()]);
+        let (summary, _) = sweep_ra_targets_detailed_at(
+            &cache,
+            &active,
+            1,
+            Duration::from_secs(3600),
+            Some(Duration::from_secs(12 * 3600)),
+            Some(300 << 10),
+            Some(Duration::from_secs(3 * 86_400)),
+            now,
+        );
+        assert_eq!(summary.removed_dirs, 1);
+        assert!(
+            !old_big.exists(),
+            "old RA incremental crate past grace must yield to RA byte cap"
+        );
+        assert!(new_big.exists(), "recent RA crate inside grace must stay");
     }
 }

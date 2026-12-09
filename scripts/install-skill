@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the Jato skill for this user's Claude Code, Codex and Antigravity CLI."""
+"""Install the Jato skill for this user's Claude Code, Codex, Pi, and Antigravity CLI."""
 
 import argparse
 import os
@@ -53,7 +53,7 @@ def main():
         parser.error("HOME and CLAUDE_CONFIG_DIR must be absolute paths")
     roots = {
         "Claude Code": claude / "skills",
-        "Codex": home / ".agents/skills",
+        "Codex / Pi": home / ".agents/skills",
         "agy": home / ".gemini/antigravity-cli/skills",
     }
     source = Path(__file__).resolve().parents[1] / "skills/jato/SKILL.md"

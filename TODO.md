@@ -1,5 +1,11 @@
 # Jato checklist
 
+## Unreleased
+
+- [x] Pipeline pure-library `.rmeta` metadata handoffs across dirty DAG chains in `direct_test` (`src/direct_test.rs`, `src/stamps.rs`, `src/main.rs`, `tests/cargo.rs`), keeping linking targets gated on all transitive dirty upstream `.rlib`s, rendering JSON diagnostics to human stderr, and persisting pipelined units into the direct-test unit cache (`direct_test_pipelined` counter).
+- [x] Shrink dev build and cache footprint: tighten default incremental sweeping (`JATO_KEEP_INCREMENTAL=1`, `JATO_INCREMENTAL_MAX_AGE=12h`, `JATO_TARGET_INCREMENTAL_MAX_BYTES=2GiB`, dedicated `JATO_RA_INCREMENTAL_MAX_BYTES=1GiB`, `JATO_RA_TARGET_MAX_AGE=3d`), auto-reclaim orphaned pre-v2 `JATOROOT` `<cache>/store/` pack directories inline (`src/cas.rs`), and add `split-debuginfo = "unpacked"` to `jato dev` (`src/dev.rs`).
+- [x] Update `skills/jato/SKILL.md` with workspace feature-unification guidance, checkout-path literal pinning avoidance, `jato diag` metadata-first iteration, slim `jato dev` profile, and updated `direct_test` / sweep behavior.
+
 ## 0.22.32
 
 - [x] Show pre-existing target file requirements and output location restrictions for the actual recorded build. Check a populated target, a second checkout, and an executable that embeds its checkout location.

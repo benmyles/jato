@@ -143,6 +143,7 @@ pub const COUNTER_NAMES: &[&str] = &[
     "state_older_given",
     "state_clone_bytes",
     "state_warm_given",
+    "direct_test_pipelined",
 ];
 
 // The entire 4096-byte header is reserved in every existing v3 store.

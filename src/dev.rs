@@ -9,9 +9,11 @@ Usage
   jato dev watch [WATCH_OPTIONS...]
 
 With no action, build the workspace's default members. The jato-dev Cargo
-profile inherits dev, uses 16 codegen units, keeps workspace line tables, and
-omits debug information for dependencies outside the workspace. Outputs use
-target/jato-dev. An explicit --release or --profile takes precedence.
+profile inherits dev, uses 16 codegen units, keeps workspace line tables in
+unpacked split debuginfo files beside each crate's objects (rather than
+copying DWARF into every executable), and omits debug information for
+dependencies outside the workspace. Outputs use target/jato-dev. An explicit
+--release or --profile takes precedence.
 
 Examples
   jato dev
@@ -19,10 +21,11 @@ Examples
   jato dev test --workspace
 ";
 
-const PROFILE: [&str; 4] = [
+const PROFILE: [&str; 5] = [
     "profile.jato-dev.inherits=\"dev\"",
     "profile.jato-dev.codegen-units=16",
     "profile.jato-dev.debug=\"line-tables-only\"",
+    "profile.jato-dev.split-debuginfo=\"unpacked\"",
     "profile.jato-dev.package.\"*\".debug=\"none\"",
 ];
 

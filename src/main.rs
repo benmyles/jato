@@ -216,19 +216,22 @@ Environment
                       before sharding onto a fresh backend (default 6; 0 unlimited)
   JATO_KEEP_INCREMENTAL
                       Newest `<crate>-<hash>` incremental dirs kept per crate
-                      in each target profile (default 2; 0 disables sweeping)
+                      in each target profile (default 1; 0 disables sweeping)
   JATO_INCREMENTAL_GRACE
                       Minimum age in seconds before an excess incremental dir
                       may be reclaimed (default 3600)
   JATO_INCREMENTAL_MAX_AGE
                       Max idle seconds before even a crate's newest incremental
-                      dir is reclaimed (default 64800 = 18h; 0 disables)
+                      dir is reclaimed (default 43200 = 12h; 0 disables)
   JATO_TARGET_INCREMENTAL_MAX_BYTES
                       Per-target byte budget for `incremental/` across profiles
-                      (default 8GiB; supports K/M/G/KiB/MiB/GiB; 0 disables)
+                      (default 2GiB; supports K/M/G/KiB/MiB/GiB; 0 disables)
+  JATO_RA_INCREMENTAL_MAX_BYTES
+                      Per-target byte budget for `incremental/` inside shared
+                      `<cache>-ra-targets` dirs (default 1GiB; 0 disables)
   JATO_RA_TARGET_MAX_AGE
                       Max idle seconds before unowned `<cache>-ra-targets` dirs
-                      are removed (default 604800 = 7d; 0 disables)
+                      are removed (default 259200 = 3d; 0 disables)
   JATO_MEMORY         RAM budget for hot uncompressed objects on non-cloning
                       filesystems (e.g. 64GiB on a 128GiB server); also `jato memory`
   JATO_JOBS           Compilers running at once across all builds using this
@@ -1194,9 +1197,10 @@ fn report(stats: &cas::Stats) -> String {
     if dt_direct + dt_cargo > 0 {
         let dt_clean = count("direct_test_clean");
         let dt_unit_hit = count("direct_test_unit_hit");
+        let dt_pipelined = count("direct_test_pipelined");
         let _ = writeln!(
             out,
-            "DirectTest {dt_direct} direct single-target test runs ({dt_clean} clean instant, {dt_unit_hit} unit cache hits), {dt_cargo} Cargo fallbacks"
+            "DirectTest {dt_direct} direct single-target test runs ({dt_clean} clean instant, {dt_unit_hit} unit cache hits, {dt_pipelined} pipelined), {dt_cargo} Cargo fallbacks"
         );
         const DT_FB: &[(&str, &str)] = &[
             ("dt_fb_no_binding", "no_binding"),
@@ -1548,6 +1552,7 @@ fn report(stats: &cas::Stats) -> String {
         "direct_test_direct",
         "direct_test_clean",
         "direct_test_unit_hit",
+        "direct_test_pipelined",
         "direct_test_cargo",
         "dt_fb_no_binding",
         "dt_fb_no_plan",

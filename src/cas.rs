@@ -4725,7 +4725,7 @@ fn inline_sweep_step(rw: &mut crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Pat
         .ok()
         .flatten()
         .unwrap_or(0)
-        < 2;
+        < 3;
     if wrapped || grace == 0 || legacy_pending {
         if wrapped || grace == 0 {
             sweep_temp_objects(dir, Some(grace));
@@ -4733,7 +4733,7 @@ fn inline_sweep_step(rw: &mut crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Pat
         let locks_remain = sweep_legacy_locks(dir, Some(grace), Some(512));
         let (_, formats_remain) = remove_earlier_formats_checked(dir, Some(grace));
         if legacy_pending && !locks_remain && !formats_remain {
-            let _ = index::set_u64_setting(rw, tables, b"legacy_cleaned", 2);
+            let _ = index::set_u64_setting(rw, tables, b"legacy_cleaned", 3);
         }
     }
 }
@@ -4819,6 +4819,20 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
             } else {
                 remaining = true;
             }
+        }
+    }
+    // Reclaim orphaned pre-v2 pack stores (`store/ROOT` starting with `JATOROOT `).
+    let legacy_store = dir.join("store");
+    let legacy_root = legacy_store.join("ROOT");
+    if legacy_store.is_dir()
+        && legacy_root.is_file()
+        && fs::read(&legacy_root).is_ok_and(|raw| raw.starts_with(b"JATOROOT "))
+    {
+        if old_enough(&legacy_store) && old_enough(&legacy_root) {
+            freed += size(&legacy_store);
+            let _ = fs::remove_dir_all(&legacy_store);
+        } else {
+            remaining = true;
         }
     }
     (freed, remaining)
@@ -5331,6 +5345,14 @@ mod tests {
         fs::write(&legacy_v2, b"legacy sqlite").unwrap();
         set_old(&legacy_v2);
 
+        let legacy_store = cache.join("store");
+        fs::create_dir_all(legacy_store.join("packs")).unwrap();
+        let legacy_root = legacy_store.join("ROOT");
+        fs::write(&legacy_root, b"JATOROOT 1\ngeneration 1\n").unwrap();
+        fs::write(legacy_store.join("packs/dead.jpk"), b"legacy pack bytes").unwrap();
+        set_old(&legacy_root);
+        set_old(&legacy_store);
+
         // One ordinary commit triggers inline shard-00 + temp + legacy cleanup
         // with zero manual `jato gc` call.
         let roots = Roots::default();
@@ -5358,6 +5380,21 @@ mod tests {
         assert!(!stale_lock.exists(), "legacy 40-hex lock swept inline");
         assert!(!stale_probe.exists(), "dead probe dir swept inline");
         assert!(!legacy_v2.exists(), "legacy v2 sqlite swept inline");
+        assert!(
+            !legacy_store.exists(),
+            "legacy JATOROOT pack store swept inline"
+        );
+
+        // An unrelated `store/` directory without the `JATOROOT ` marker must never be deleted.
+        let foreign_store = cache.join("store");
+        fs::create_dir_all(&foreign_store).unwrap();
+        fs::write(foreign_store.join("ROOT"), b"NOT_JATO\n").unwrap();
+        let (freed, _) = remove_earlier_formats_checked(&cache, Some(0));
+        assert_eq!(freed, 0);
+        assert!(
+            foreign_store.exists(),
+            "foreign store dir without JATOROOT header must survive"
+        );
 
         // Active OFD lock pool files (`*.lock`) must survive untouched.
         assert!(cache.join("locks/index-writer.lock").exists());
