@@ -6,6 +6,7 @@ ShiftUp reported that `jato test --no-run` removed its scenario executable for t
 
 The Cargo regression reads the old executable during a failing compilation, launches it after failure, and checks the test names after repair and after replay. The hardlink restore test checks directory events for publication of both names. In a bare Cargo 1.100.1 build on this host the native linker unlinked the old path before its final rename.
 
+The diagnostics worktree fixture now gives each checkout its own Cargo target. With a populated outer `CARGO_TARGET_DIR`, the fixture could inherit fresh artifacts that its private cache had never observed, leaving it without the compiler plan it expected.
 
 ## 2026-12-10 · a build whose script starts a Cargo inside the target is put back where it was made
 

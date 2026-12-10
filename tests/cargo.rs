@@ -11252,6 +11252,7 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
     let cmd_in = |ws: &Path| {
         let mut c = Command::new(jato);
         c.current_dir(ws)
+            .env("CARGO_TARGET_DIR", ws.join("target"))
             .env("JATO_CACHE_DIR", &cache)
             .env("JATO_WHOLE_BUILDS", "0")
             .env("JATO_EDIT_WINDOW", "0")
