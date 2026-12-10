@@ -6250,6 +6250,66 @@ fn a_build_script_writing_a_pinned_output_still_lets_another_checkout_start_from
 }
 
 #[test]
+fn rebuilding_a_test_keeps_its_executable_available() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let source = p.root.join("tests/scenario.rs");
+    let args = [
+        "test",
+        "--test",
+        "scenario",
+        "--no-run",
+        "--message-format=json",
+    ];
+    let old = "#[test] fn old_scenario() {}";
+    write(&source, old);
+    let built = p.run(&args);
+    let exe = String::from_utf8(built.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|m| {
+            (m["target"]["name"] == "scenario")
+                .then(|| PathBuf::from(m["executable"].as_str().unwrap()))
+        })
+        .unwrap();
+    let listed = || String::from_utf8(success(Command::new(&exe).arg("--list")).stdout).unwrap();
+
+    // A front-end error stops rustc before it can link. The old program
+    // must still run at Cargo's published path after this failed build.
+    write(
+        &source,
+        &format!("const _: &[u8] = include_bytes!({exe:?}); compile_error!(\"before linking\");"),
+    );
+    make_old(&source);
+    let failed = p.command().args(args).output().unwrap();
+    assert!(!failed.status.success());
+    let diagnostics = String::from_utf8(failed.stdout).unwrap();
+    let errors: Vec<_> = diagnostics
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|m| m["message"]["level"] == "error")
+        .map(|m| m["message"]["message"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(errors, ["before linking"]);
+    assert!(listed().contains("old_scenario: test"));
+
+    write(&source, "#[test] fn new_scenario() {}");
+    make_old(&source);
+    p.run(&args);
+    assert!(listed().contains("new_scenario: test"));
+
+    // An exact restore must replace the executable at the same path.
+    write(&source, old);
+    let hits = p.count("build_hit");
+    p.run(&args);
+    assert_eq!(p.count("build_hit"), hits + 1);
+    assert!(listed().contains("old_scenario: test"));
+}
+
+#[test]
 fn a_populated_target_never_decides_a_changed_test_by_source_mtime() {
     if !observes() {
         return;

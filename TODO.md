@@ -14,6 +14,10 @@
 - [x] Shrink dev build and cache footprint: tighten default incremental sweeping (`JATO_KEEP_INCREMENTAL=1`, `JATO_INCREMENTAL_MAX_AGE=12h`, `JATO_TARGET_INCREMENTAL_MAX_BYTES=2GiB`, dedicated `JATO_RA_INCREMENTAL_MAX_BYTES=1GiB`, `JATO_RA_TARGET_MAX_AGE=3d`), auto-reclaim orphaned pre-v2 `JATOROOT` `<cache>/store/` pack directories inline (`src/cas.rs`), and add `split-debuginfo = "unpacked"` to `jato dev` (`src/dev.rs`).
 - [x] Update `skills/jato/SKILL.md` with workspace feature-unification guidance, checkout-path literal pinning avoidance, `jato diag` metadata-first iteration, slim `jato dev` profile, and updated `direct_test` / sweep behavior.
 
+## 0.22.34
+
+- [x] Keep a live test executable available during rebuild preparation. Exercise a backdated compile error, the repaired test, and an exact restore. Verify atomic replacement of both names of a hardlinked executable.
+
 ## 0.22.33
 
 - [x] Put a whole build back in the target that made it when its build script started a Cargo with a target directory inside that target (`src/manifest.rs` `own_output_found_absent`, `src/cas.rs` `holds_readonly`; `tests/cargo.rs`). A file a part of the build looked for and then wrote is recorded as missing and as an output; the record held only where it was still missing, or was a raw file in `OUT_DIR` with the output's bytes. It now holds wherever in the target the file is exactly the record's own output (bytes, mode, marked text). Exercise the same build again in place, with one such file gone, and with one changed.

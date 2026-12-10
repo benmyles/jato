@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.34
+
+When `jato test --no-run` rebuilds a recorded test, Jato keeps the previous executable at the path Cargo reported and invalidates the test’s Cargo fingerprint. A compile error before linking leaves the previous executable runnable. A cache hit replaces an executable by atomic rename. On a fresh compilation, Cargo and the configured linker control the final replacement. To run one specific revision throughout a scenario, keep a per-run copy.
+
 ## Upgrading to 0.22.30
 
 When a build script and a procedural macro list the same directory, adding or removing a file can make Cargo rerun both. Earlier releases could finish that build successfully and then decline to cache it with `inconsistent directory observations`. Version 0.22.30 records the new observations so the next matching build can be restored. Keep the existing cache and the build script's directory inputs.

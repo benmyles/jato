@@ -2563,7 +2563,7 @@ fn supervise(
             // The tests name a file here to go through what follows.
             let pretended = || std::env::var_os("JATO_TEST_DOUBT").map(PathBuf::from);
             start
-                .unmade(&job.roots, &report, &parts.replaced_companions())
+                .unmade(&job.roots, &report, &parts)
                 .or_else(|| start.unrun(&job.roots, &report))
                 .or_else(pretended)
         });

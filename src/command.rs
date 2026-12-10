@@ -2322,34 +2322,90 @@ pub struct Start {
     cost_ms: u64,
 }
 
-/// Cargo's per-unit source-freshness record, in both its target layouts.
+/// Profile directory and unit hash of a Cargo freshness record in either
+/// layout. The profile includes the target triple in a cross build.
+fn cargo_dep_unit(path: &Path) -> Option<(&Path, &[u8])> {
+    path.file_name()?.as_bytes().strip_prefix(b"dep-")?;
+    let dir = path.parent()?;
+    let parent = dir.parent()?;
+    let (profile, hash) = if parent.file_name()? == ".fingerprint" {
+        (
+            parent.parent()?,
+            dir.file_name()?.as_bytes().rsplit(|c| *c == b'-').next()?,
+        )
+    } else {
+        let build = parent.parent()?.parent()?;
+        if dir.file_name()? != "fingerprint" || build.file_name()? != "build" {
+            return None;
+        }
+        (build.parent()?, parent.file_name()?.as_bytes())
+    };
+    (hash.len() == 16 && hash.iter().all(u8::is_ascii_hexdigit)).then_some((profile, hash))
+}
+
 fn cargo_dep_marker(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    if !path
-        .file_name()
-        .is_some_and(|n| n.as_bytes().starts_with(b"dep-"))
-    {
-        return false;
+    cargo_dep_unit(path).is_some()
+}
+
+/// A test executable can already be in use by name. Leave it for the
+/// linker and invalidate Cargo's observed dep-info marker for its unit
+/// instead. Stay within one profile (including its target triple) and
+/// match Cargo's unit hash in either layout.
+pub(crate) fn keep_live_tests(
+    manifest: &Manifest,
+    target: &Path,
+    leave: &mut [bool],
+) -> HashSet<usize> {
+    let mut markers = HashMap::new();
+    for &index in &manifest.ours {
+        let out = &manifest.outputs[index as usize];
+        if out.root == roots::TARGET
+            && out
+                .path
+                .file_name()
+                .is_some_and(|n| n.as_bytes().starts_with(b"dep-test-"))
+            && let Some(unit) = cargo_dep_unit(&out.path)
+        {
+            markers.insert(unit, index as usize);
+        }
     }
-    let Some(grand) = parent.parent() else {
-        return false;
-    };
-    let hash = |bytes: &[u8]| bytes.len() == 16 && bytes.iter().all(u8::is_ascii_hexdigit);
-    if grand.file_name().is_some_and(|n| n == ".fingerprint") {
-        return parent
-            .file_name()
-            .and_then(|n| n.as_bytes().rsplit(|b| *b == b'-').next())
-            .is_some_and(hash);
+    if markers.is_empty() {
+        return HashSet::new();
     }
-    parent.file_name().is_some_and(|n| n == "fingerprint")
-        && grand.file_name().is_some_and(|n| hash(n.as_bytes()))
-        && grand
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == "build")
+    let mut keep = HashSet::new();
+    for (i, out) in manifest.outputs.iter().enumerate() {
+        if !leave[i] || out.root != roots::TARGET || out.mode & 0o111 == 0 {
+            continue;
+        }
+        let Some((_, hash)) = out
+            .path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .and_then(|n| n.rsplit_once('-'))
+        else {
+            continue;
+        };
+        let Some(dir) = out.path.parent() else {
+            continue;
+        };
+        let profile = match dir.file_name().and_then(OsStr::to_str) {
+            Some("deps") => dir.parent(),
+            Some("out") if dir.parent().and_then(Path::file_name) == Some(OsStr::new(hash)) => {
+                dir.ancestors().nth(4)
+            }
+            _ => None,
+        };
+        if let Some(marker) = profile.and_then(|p| markers.get(&(p, hash.as_bytes())))
+            && target
+                .join(&out.path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            leave[*marker] = true;
+            keep.insert(i);
+        }
+    }
+    keep
 }
 
 /// Cargo can declare a pre-existing test (or its library dependency) fresh
@@ -2450,26 +2506,32 @@ impl Start {
     /// still missing after a build that Cargo called done. Cargo runs a
     /// compiler again when what it wrote is gone. If it ever did not, what
     /// had been built on the missing file would be out of date and nothing
-    /// else would say so.
+    /// else would say so. For a program left live, its existence alone
+    /// proves nothing. Check that this build wrote or restored it.
     ///
     /// Where Cargo planned the build again, a compilation that was left
     /// out may be none of this build's any more, under another name or
     /// gone. Cargo asks about what each compilation of a build wrote
     /// before it decides anything, so a file it never asked about is one
     /// it did not have to make.
-    pub fn unmade(
-        &self,
-        roots: &Roots,
-        report: &Report,
-        replaced: &HashSet<u32>,
-    ) -> Option<PathBuf> {
+    pub fn unmade(&self, roots: &Roots, report: &Report, parts: &Parts) -> Option<PathBuf> {
+        let replaced = parts.replaced_companions();
         let owed = self.manifest.outputs.iter().zip(&self.owed);
         owed.enumerate()
             .filter(|(i, (_, owed))| **owed && !replaced.contains(&(*i as u32)))
-            .map(|(_, pair)| pair)
-            .filter_map(|(output, _)| roots.join(output.root, &output.path))
-            .filter(|path| self.replanned.is_empty() || report.paths.contains_key(path))
-            .find(|path| !path.exists())
+            .find_map(|(i, (output, _))| {
+                let path = roots.join(output.root, &output.path)?;
+                let access = report.paths.get(&path);
+                if !self.replanned.is_empty() && access.is_none() {
+                    return None;
+                }
+                let rebuilt = !self.preserved_programs.contains(&i)
+                    || access.is_some_and(|a| a.written)
+                    || parts
+                        .outputs
+                        .contains_key(&(output.root, output.path.clone()));
+                (!rebuilt || !path.exists()).then_some(path)
+            })
     }
 
     /// A build script that had to run again, whose program is there and
@@ -2539,13 +2601,18 @@ impl Start {
         let Some(target) = roots.path(roots::TARGET) else {
             return;
         };
-        let placed = self.manifest.outputs.iter().zip(&self.placed);
-        let placed = placed
-            .enumerate()
-            .filter(|(i, (output, placed))| {
-                **placed && output.root == roots::TARGET && !self.preserved_programs.contains(i)
-            })
-            .map(|(_, (output, _))| target.join(&output.path));
+        let keep: HashSet<_> = self
+            .preserved_programs
+            .iter()
+            .map(|&i| target.join(&self.manifest.outputs[i].path))
+            .collect();
+        let placed = self
+            .manifest
+            .outputs
+            .iter()
+            .zip(&self.placed)
+            .filter(|(output, placed)| **placed && output.root == roots::TARGET)
+            .map(|(output, _)| target.join(&output.path));
         let made = parts
             .outputs
             .keys()
@@ -2557,7 +2624,7 @@ impl Start {
             .filter(|path| path.starts_with(target));
         let mut directories: BTreeSet<PathBuf> = BTreeSet::new();
         for path in placed.chain(made).chain(written) {
-            if crate::target_lock::cargo_lock(&path) {
+            if crate::target_lock::cargo_lock(&path) || keep.contains(&path) {
                 continue;
             }
             if fs::remove_file(&path).is_ok() {
@@ -2824,7 +2891,7 @@ pub fn start_from_cached(
     let how = crate::cas::Placing {
         build_tail: None,
         tree: true,
-        leave: Some(&leave),
+        leave: Some(&mut leave),
         time,
         remap_out: None,
     };
@@ -3234,6 +3301,7 @@ fn continue_in_target(
             return Err("left_to_cargo_locked");
         }
     };
+    let live_tests = keep_live_tests(&manifest, target, &mut leave);
     // Every kept output must still match what the recorded build left on disk;
     // otherwise an earlier unwatched edit diverged the target and we fall back.
     if !manifest.target_holds(&job.roots, store)
@@ -3256,7 +3324,8 @@ fn continue_in_target(
     let Ok(canonical) = target.canonicalize() else {
         return Err("left_to_cargo_other");
     };
-    let preserved_programs = manifest.existing_borrowed_programs(&job.roots, other);
+    let mut preserved_programs = manifest.existing_borrowed_programs(&job.roots, other);
+    preserved_programs.extend(live_tests);
     let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
     for (at, (output, left)) in manifest.outputs.iter().zip(&leave).enumerate() {
         if *left
@@ -4209,7 +4278,7 @@ fn seed_from_in_read(
     let how = crate::cas::Placing {
         build_tail: None,
         tree: true,
-        leave: Some(&leave),
+        leave: Some(&mut leave),
         time,
         remap_out: None,
     };
@@ -4580,7 +4649,7 @@ pub fn seed_target_for_workspace(
     let how = crate::cas::Placing {
         build_tail: None,
         tree: true,
-        leave: Some(&leave),
+        leave: Some(&mut leave),
         time,
         remap_out: None,
     };

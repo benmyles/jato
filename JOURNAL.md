@@ -1,5 +1,12 @@
 # Work journal
 
+## 2026-12-10 · keep a test executable available during recompilation
+
+ShiftUp reported that `jato test --no-run` removed its scenario executable for the duration of a rebuild. On 0.22.33 a backdated compile error reproduced the loss. Partial restore now removes the matching Cargo dep-info fingerprint for a live test and checks that the build produced the executable again. Whole restores publish both large executable files and their hardlinked copies by rename. Existing records carry the required paths and ownership.
+
+The Cargo regression reads the old executable during a failing compilation, launches it after failure, and checks the test names after repair and after replay. The hardlink restore test checks directory events for publication of both names. In a bare Cargo 1.100.1 build on this host the native linker unlinked the old path before its final rename.
+
+
 ## 2026-12-10 · a build whose script starts a Cargo inside the target is put back where it was made
 
 A whole build that had just been recorded missed in the target directory that made it: `[cargo] miss: …/target/armadad/aarch64-unknown-linux-musl/.rustc_info.json now exists (of 1 recorded)`. The next command there (a test build after a build, the two halves of a release's test step) then ran Cargo, rechecked its units and compiled. Met in Olo, where two crates' build scripts build another package with a Cargo of their own into `target/armadad/TRIPLE`.

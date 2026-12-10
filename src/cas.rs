@@ -476,7 +476,7 @@ impl Drop for Staged {
 pub struct Restored {
     /// Keep Cargo out until the caller has applied recorded removals too.
     _cargo_locks: crate::target_lock::CargoLocks,
-    /// Live Cargo copies of another selection's programs, protected during cleanup.
+    /// Existing borrowed programs and live tests kept through rebuild and retry.
     pub preserved_programs: HashSet<usize>,
     pub detail: Vec<u8>,
     pub cost_ms: u64,
@@ -625,15 +625,16 @@ pub(crate) fn object_path(dir: &Path, digest: &Digest, packed: bool) -> PathBuf 
 }
 
 /// How a result's files are to be put in place.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct Placing<'a> {
     /// A whole build's: files that already hold the right bytes are left,
     /// and the others are written on several threads.
     pub tree: bool,
     /// Ownership information deferred by an exact lookup.
     pub build_tail: Option<&'a [u8]>,
-    /// Outputs to leave out. Cargo must find stale compiler files missing.
-    pub leave: Option<&'a [bool]>,
+    /// Outputs to omit. In a populated target the restore also marks the
+    /// freshness records of stale test executables it leaves available.
+    pub leave: Option<&'a mut [bool]>,
     /// The time to give every file of a whole build.
     pub time: Option<libc::timespec>,
     /// Override the destination path of a single-output result (for C
@@ -2569,11 +2570,10 @@ impl Store {
         let Placing {
             tree,
             build_tail,
-            leave,
+            mut leave,
             time,
             remap_out,
         } = how;
-        let left = |i: usize| leave.is_some_and(|leave| leave[i]);
         let begun = std::time::Instant::now();
         let mut dests = Vec::with_capacity(manifest.outputs.len());
         if let Some(dest) = remap_out
@@ -2599,6 +2599,13 @@ impl Store {
                 return Ok(None);
             }
         }
+        let live_tests = match (leave.as_deref_mut(), target_root) {
+            (Some(omit), Some(target)) if !target_missing => {
+                crate::command::keep_live_tests(manifest, target, omit)
+            }
+            _ => HashSet::new(),
+        };
+        let left = |i: usize| leave.as_ref().is_some_and(|omit| omit[i]);
         let todo: Vec<usize> = if !tree {
             (0..dests.len()).filter(|&i| !left(i)).collect()
         } else if target_missing {
@@ -2684,7 +2691,7 @@ impl Store {
         };
         let inspect_programs =
             tree && !target_missing && (leave.is_some() || todo.iter().any(replaces_program));
-        let preserved_programs = if inspect_programs {
+        let mut preserved_programs = if inspect_programs {
             if manifest.unparsed_build_tail {
                 let Some(tail) = build_tail else {
                     return Ok(None);
@@ -2707,6 +2714,7 @@ impl Store {
             crate::why::event("cargo", &why);
             return Ok(None);
         }
+        preserved_programs.extend(live_tests);
         // Find every object before writing anything: a result that is not
         // all there is found out before any of it is copied. Small and marked
         // objects are never stored compressed, so skip probing `.zst` for them,
@@ -3189,10 +3197,11 @@ impl Store {
                     // On ext4, renaming a newly-written large file over an
                     // existing non-empty file triggers `auto_da_alloc`
                     // synchronous block allocation/writeback (~40x slower on
-                    // gigabytes of debug binaries). Unlinking the replaced
-                    // TARGET artifact right before same-dir rename avoids it.
+                    // gigabytes of debug data). Only use the unlink shortcut
+                    // for data files. An executable must be available by name.
                     if unlink_large
                         && manifest.outputs[*at].root == crate::roots::TARGET
+                        && manifest.outputs[*at].mode & 0o111 == 0
                         && manifest.outputs[*at].size >= 1 << 20
                     {
                         let _ = fs::remove_file(&dests_ref[*at]);
@@ -3242,10 +3251,21 @@ impl Store {
                 return Err(e.into());
             }
         }
-        // Link deduplicated large TARGET outputs into an existing target dir
-        // after their primaries have been moved into place. Unlink + hard_link
-        // runs in parallel so replacing dozens of 150 MiB binaries on `undo`
-        // does not serialize ext4 unlink work on a single thread.
+        // Publish duplicate paths atomically too. Stage the hardlink beside
+        // an existing destination so a failed link leaves the old file live.
+        let link = |src: &Path, dst: &Path| -> io::Result<()> {
+            let parent = dst.parent().unwrap();
+            fs::create_dir_all(parent)?;
+            match fs::hard_link(src, dst) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let staged = tempfile::Builder::new()
+                        .prefix(".jato-link-")
+                        .make_in(parent, |tmp| fs::hard_link(src, tmp))?;
+                    fs::rename(staged.path(), dst)
+                }
+                result => result,
+            }
+        };
         if !hardlinks.is_empty() {
             let mut relinked: HashSet<usize> = HashSet::new();
             let mut fallbacks: Vec<Work<'_>> = Vec::new();
@@ -3270,11 +3290,7 @@ impl Store {
                             scope.spawn(move || {
                                 let mut res = Vec::with_capacity(chunk.len());
                                 for (_, src, dst) in chunk {
-                                    if let Some(p) = dst.parent() {
-                                        let _ = fs::create_dir_all(p);
-                                    }
-                                    let _ = fs::remove_file(dst);
-                                    res.push(fs::hard_link(src, dst).is_ok());
+                                    res.push(link(src, dst).is_ok());
                                 }
                                 res
                             })
@@ -3296,11 +3312,7 @@ impl Store {
                 for (primary_at, work) in hardlinks {
                     let src = &dests[primary_at];
                     let dst = &dests[work.at];
-                    if let Some(p) = dst.parent() {
-                        let _ = fs::create_dir_all(p);
-                    }
-                    let _ = fs::remove_file(dst);
-                    if fs::hard_link(src, dst).is_ok() {
+                    if link(src, dst).is_ok() {
                         relinked.insert(primary_at);
                     } else {
                         fallbacks.push(work);
@@ -5107,7 +5119,7 @@ mod tests {
         };
         let src = dir.path().join("app.bin");
         // >= 64 KiB raw binary so tree-mode restore deduplicates it with a hardlink.
-        let payload: Vec<u8> = (0..(128 * 1024 + 7))
+        let payload: Vec<u8> = (0..(1024 * 1024 + 7))
             .map(|i| ((i * 17 + (i >> 7)) % 251) as u8)
             .collect();
         fs::write(&src, &payload).unwrap();
@@ -5194,6 +5206,21 @@ mod tests {
         // 3. Overwriting both files in an existing target (`undo` path).
         fs::write(&a, vec![0u8; payload.len()]).unwrap();
         fs::write(&b, vec![1u8; payload.len()]).unwrap();
+        #[cfg(target_os = "linux")]
+        let mut watch = {
+            use inotify::{Inotify, WatchMask};
+            let watch = Inotify::init().unwrap();
+            for path in [&a, &b] {
+                watch
+                    .watches()
+                    .add(
+                        path.parent().unwrap(),
+                        WatchMask::DELETE | WatchMask::MOVED_TO,
+                    )
+                    .unwrap();
+            }
+            watch
+        };
         let mut damaged = false;
         let undone = store
             .restore(
@@ -5219,6 +5246,17 @@ mod tests {
         let mb2 = fs::metadata(&b).unwrap();
         assert_eq!((ma2.dev(), ma2.ino()), (mb2.dev(), mb2.ino()));
         assert_eq!(ma2.nlink(), 2);
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf = [0; 4096];
+            let events: Vec<_> = watch
+                .read_events(&mut buf)
+                .unwrap()
+                .filter(|e| e.name == a.file_name() || e.name == b.file_name())
+                .map(|e| e.mask)
+                .collect();
+            assert_eq!(events, [inotify::EventMask::MOVED_TO; 2]);
+        }
     }
 
     #[test]
