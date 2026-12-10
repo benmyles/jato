@@ -1,5 +1,22 @@
 # Work journal
 
+## 2026-12-10 · a build whose script starts a Cargo inside the target is put back where it was made
+
+A whole build that had just been recorded missed in the target directory that made it: `[cargo] miss: …/target/armadad/aarch64-unknown-linux-musl/.rustc_info.json now exists (of 1 recorded)`. The next command there (a test build after a build, the two halves of a release's test step) then ran Cargo, rechecked its units and compiled. Met in Olo, where two crates' build scripts build another package with a Cargo of their own into `target/armadad/TRIPLE`.
+
+- **Cause (`src/command.rs`, `record_build`; `src/manifest.rs`, `as_recorded` and `check_readonly`):** a file that a build script, or anything it started, looked for and then wrote is recorded twice, as an input that was missing and as an output. That is right: a script may write it only where it is missing. The record then held only where the file was still missing, with one exception, a raw file inside a build script's `OUT_DIR` found with the output's bytes. A nested Cargo asks for what it keeps in its own target directory before it writes it (`.rustc_info.json`, a unit's fingerprint, the program it links into place), none of it in `OUT_DIR`. So the build's own files kept its record from holding in the one place they were.
+- **Change (`src/manifest.rs`, `own_output_found_absent`; `src/cas.rs`, `holds_readonly` now `pub(crate)`):** an input recorded as missing anywhere in the target directory holds where the file there is exactly this record's own output: bytes and mode, and text or a Cargo `dep-*` file compared with marks for the roots (`Store::holds` on the serial path, `holds_readonly` on the parallel one, the checks a restore into a used target already makes). Putting the record back then leaves what a build from nothing leaves. A file there with other bytes or another mode misses as before. The `OUT_DIR` rule is this rule's case; it now also takes a marked text file and asks for the mode.
+- **`EPOCH` is not changed:** records are written as before. What changed is where one that was already written holds.
+- **Test (`tests/cargo.rs`, `a_build_whose_script_starts_a_cargo_inside_the_target_is_put_back_where_it_was_made`):** a build script builds another package of the workspace with `cargo build --release --target-dir TARGET/nested`. The same build again in place is a whole-build hit with no file to put back; with the nested program removed it is a hit that puts the one file back; with a byte added to the nested `.rustc_info.json` it misses. Without the change the second build misses with `…/target/nested/.rustc_info.json now exists (of 1 recorded)`.
+
+## 2026-12-10 · a stop reaches the Cargo that runs now
+
+A `jato test` stopped with Ctrl-C during a rechecked build's second Cargo run left that Cargo and its compilers running.
+
+- **Cause (`src/session.rs`, `supervise` and `supervise_unwatched`):** each run of Cargo set a `ctrlc` handler that closed over that Cargo's process id. `ctrlc` takes one handler a process and refuses the second, so in a build that runs Cargo twice (a rechecked test build, a doubted build) a stop went to the first Cargo, which had ended; its id could by then be another process's.
+- **Change (`src/session.rs`, `pass_stops_to`, `wait_for`):** one handler, set once, which reads the Cargo supervised now from a mutex and sends it SIGTERM. A stop that comes between the two runs is passed to the second as it starts. Cargo's end is waited for without reaping it (`waitid` with `WNOWAIT`), the id is cleared, and only then is it reaped, so the handler never signals an id the system has given to another process.
+- **Test (`tests/cargo.rs`, `a_stop_during_a_rechecked_builds_second_cargo_run_ends_that_cargo`):** a build script records the Cargo above it (its parent, or further up where Jato runs the script from a process of its own) and stays while that Cargo lives; SIGTERM sent to Jato alone during the second run ends Jato with 143 and that Cargo with it. With `src/session.rs` as it was, Jato still runs 30 s after its stop.
+
 ## 2026-12-09 · a rechecked test build says why Cargo runs twice
 
 A warm `jato test -p PACKAGE --no-run` in a long-lived target printed Cargo's `Finished` in about a second and then 780 `Compiling` lines from `libc` up, taking 25 to 50 seconds, with nothing of Jato's between them. It looked like a lost cache or two runs fighting over one target.

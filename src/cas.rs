@@ -4461,7 +4461,7 @@ impl Drop for Store {
 /// Lock-free mirror of `Store::holds` for parallel existing-target restore
 /// checks (`fresh` and `undo`). Probes `StampCache` directly (~30 ns/lookup)
 /// and writes newly hashed digests directly into `stamps`.
-fn holds_readonly(
+pub(crate) fn holds_readonly(
     output: &crate::manifest::Output,
     dest: &Path,
     pre_meta: Option<&fs::Metadata>,

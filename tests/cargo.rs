@@ -1501,6 +1501,96 @@ fn a_file_a_build_script_writes_that_names_its_checkout_is_the_same_file_in_anot
 }
 
 #[test]
+fn a_build_whose_script_starts_a_cargo_inside_the_target_is_put_back_where_it_was_made() {
+    if !observes() {
+        return;
+    }
+    // A build script builds another package of the workspace with a Cargo
+    // of its own, into a directory of its own inside the target directory:
+    // a program that one crate carries in another. That Cargo looks for
+    // what it keeps there (what it remembers of the compiler, each unit's
+    // fingerprint, the program it links into place) before it writes it.
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[workspace]\nmembers=['inner']\n",
+    );
+    write(
+        p.root.join("inner/Cargo.toml"),
+        "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("inner/src/main.rs"),
+        "fn main() { println!(\"inner\"); }",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"use std::path::{Path, PathBuf};
+use std::process::Command;
+fn main() {
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=inner/src");
+    let profile = out
+        .ancestors()
+        .find(|d| d.file_name().is_some_and(|n| n == "build"))
+        .and_then(Path::parent)
+        .unwrap();
+    let nested = profile.parent().unwrap().join("nested");
+    let mut cargo = Command::new(std::env::var("CARGO").unwrap());
+    cargo
+        .current_dir(&root)
+        .args(["build", "--release", "-p", "inner", "--target-dir"])
+        .arg(&nested);
+    for (name, _) in std::env::vars() {
+        if name == "CARGO_TARGET_DIR"
+            || name.starts_with("CARGO_CFG_")
+            || name.starts_with("CARGO_FEATURE_")
+            || name.starts_with("CARGO_PROFILE_")
+        {
+            cargo.env_remove(name);
+        }
+    }
+    assert!(cargo.status().unwrap().success());
+}
+"#,
+    );
+    p.run(&["build"]);
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    let nested = p.root.join("target/nested");
+    let program = nested.join("release/inner");
+    let remembered = nested.join(".rustc_info.json");
+    assert!(program.is_file() && remembered.is_file());
+    // The same build again, in the target directory that made it: every
+    // file that Cargo looked for and wrote is there as the record has it.
+    // The record holds, and nothing is compiled or run.
+    let hits = p.count("build_hit");
+    let again = p.run(&["build"]);
+    assert_eq!(
+        p.count("build_hit"),
+        hits + 1,
+        "{}\n{}",
+        String::from_utf8_lossy(&again.stderr),
+        p.stats()
+    );
+    // With one of them gone, the record holds as it does in a new target
+    // directory, and the file is put back.
+    fs::remove_file(&program).unwrap();
+    p.run(&["build"]);
+    assert_eq!(p.count("build_hit"), hits + 2, "{}", p.stats());
+    assert!(program.is_file());
+    // A file there that is not the one the build wrote is another matter:
+    // the record was made without it, and does not hold.
+    let was = fs::read(&remembered).unwrap();
+    let mut other = was.clone();
+    other.extend_from_slice(b"\n");
+    fs::write(&remembered, &other).unwrap();
+    p.run(&["build"]);
+    assert_eq!(p.count("build_hit"), hits + 2, "{}", p.stats());
+}
+
+#[test]
 fn what_a_build_script_reads_of_a_repository_is_an_input() {
     if !observes() || !has_git() {
         return;
@@ -6303,6 +6393,193 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
         "{}",
         String::from_utf8_lossy(&again.stderr)
     );
+}
+
+/// A rechecked build starts Cargo a second time in one process. A stop
+/// that comes during the second run goes to that Cargo. The handler was
+/// once set at the first run alone, with the first Cargo's process id, so
+/// the second Cargo ran on and Jato waited for it.
+/// Where each thread of process `pid` waits, and what it started: for a
+/// test's message when the process should have ended.
+fn where_it_waits(pid: u32) -> String {
+    let mut said = String::new();
+    let read = |path: String| fs::read_to_string(path).unwrap_or_default();
+    for task in fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let dir = task.path();
+        let call = read(format!("{}/syscall", dir.display()));
+        // The call's first argument is a file descriptor for the calls a
+        // thread waits in (read, poll's is not): say what it is open on.
+        let on = call
+            .split_whitespace()
+            .nth(1)
+            .and_then(|arg| u64::from_str_radix(arg.trim_start_matches("0x"), 16).ok())
+            .and_then(|fd| fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok());
+        said.push_str(&format!(
+            "thread {} in call {} on {:?}\n",
+            read(format!("{}/comm", dir.display())).trim(),
+            call.trim(),
+            on
+        ));
+    }
+    for other in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let stat = read(format!("{}/stat", other.path().display()));
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        if rest.split_whitespace().nth(1) == Some(pid.to_string().as_str()) {
+            said.push_str(&format!(
+                "child {} {:?}: {}\n",
+                other.file_name().to_string_lossy(),
+                fs::read_link(other.path().join("exe")),
+                rest.split_whitespace().next().unwrap_or_default()
+            ));
+        }
+    }
+    said
+}
+
+#[test]
+fn a_stop_during_a_rechecked_builds_second_cargo_run_ends_that_cargo() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let runs = p.temp.path().join("script runs");
+    let slow = p.temp.path().join("slow");
+    // The build script notes the Cargo above it: its parent, or further up
+    // where Jato runs the script from a process of its own. While `slow` is
+    // there it then stays for as long as that Cargo lives, 90 s at most.
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, fs::OpenOptions, io::Write, path::Path, thread::sleep, time::{Duration, Instant}};
+        unsafe extern "C" { fn getppid() -> i32; }
+        // A process's name, its state and its parent, from /proc.
+        fn of(pid: i32) -> Option<(String, String, i32)> {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (head, rest) = stat.rsplit_once(") ")?;
+            let mut rest = rest.split_whitespace();
+            Some((head.split_once('(')?.1.to_owned(), rest.next()?.to_owned(), rest.next()?.parse().ok()?))
+        }
+        fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let mut cargo = unsafe { getppid() };
+            loop {
+                let (name, _, parent) = of(cargo).expect("a process above the build script");
+                if name == "cargo" {
+                    break;
+                }
+                assert!(parent > 1, "no Cargo above the build script");
+                cargo = parent;
+            }
+            let mut runs = OpenOptions::new().append(true).create(true).open(env::var_os("SCRIPT_RUNS").unwrap()).unwrap();
+            writeln!(runs, "{cargo}").unwrap();
+            let slow = env::var_os("SCRIPT_SLOW").unwrap();
+            let end = Instant::now() + Duration::from_secs(90);
+            let lives = || of(cargo).is_some_and(|(name, state, _)| name == "cargo" && state != "Z");
+            while Path::new(&slow).exists() && lives() && Instant::now() < end {
+                sleep(Duration::from_millis(20));
+            }
+        }"#,
+    );
+    let fixture = p.root.join("leaf/src/text file");
+    write(&fixture, "old");
+    write(
+        p.root.join("tests/content.rs"),
+        r#"#[test] fn content() { assert_eq!(leaf::value(), "new:none"); }"#,
+    );
+    let args = ["test", "--test", "content", "--no-run"];
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env("SCRIPT_RUNS", &runs)
+            .env("SCRIPT_SLOW", &slow)
+            .args(args);
+        cmd
+    };
+    success(command().env("JATO_DISABLE", "1"));
+    let script_runs = || {
+        fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .map(|pid| pid.parse::<i32>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(script_runs().len(), 1);
+    // As in the test above: Cargo calls the old library fresh, Jato cannot
+    // verify that, and Cargo runs once more.
+    write(&fixture, "new");
+    make_old(&fixture);
+    write(
+        p.root.join("tests/content.rs"),
+        r#"#[test] fn changed_test() { assert_eq!(leaf::value(), "new:none"); }"#,
+    );
+    write(&slow, "");
+    let log = p.temp.path().join("stop.log");
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = KillOnDrop(
+        command()
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(fs::File::create(&log).unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let said = || fs::read_to_string(&log).unwrap_or_default();
+    // The script's second run is in Cargo's second: a first Cargo run that
+    // started it would never end to be followed by another.
+    let end = Instant::now() + Duration::from_secs(120);
+    while !(said().contains("so Cargo runs once more") && script_runs().len() == 2) {
+        assert!(
+            Instant::now() < end && child.0.try_wait().unwrap().is_none(),
+            "no second Cargo run with the build script in it: script runs {:?}\n{}",
+            script_runs(),
+            said()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let second_cargo = script_runs()[1];
+    assert!(
+        Path::new(&format!("/proc/{second_cargo}")).exists(),
+        "{}",
+        said()
+    );
+    // To Jato alone: a terminal's Ctrl-C reaches Cargo by itself.
+    unsafe {
+        libc::kill(child.0.id() as i32, libc::SIGTERM);
+    }
+    let stopped = Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            stopped.elapsed() < Duration::from_secs(30),
+            "Jato still runs 30 s after its stop, its second Cargo alive: {}\n{}\n{}",
+            Path::new(&format!("/proc/{second_cargo}")).exists(),
+            where_it_waits(child.0.id()),
+            said()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // A build alone (`--no-run`) ends as the Cargo it stopped did: 128 + SIGTERM.
+    assert_eq!(status.code(), Some(143), "{}", said());
+    assert!(
+        !Path::new(&format!("/proc/{second_cargo}")).exists(),
+        "the second Cargo outlived Jato: exe {:?}, stat {:?}",
+        fs::read_link(format!("/proc/{second_cargo}/exe")),
+        fs::read_to_string(format!("/proc/{second_cargo}/stat"))
+    );
+    assert_eq!(script_runs().len(), 2, "{}", said());
 }
 
 #[test]

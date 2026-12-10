@@ -1487,27 +1487,29 @@ impl Manifest {
         saw_build && saw_out && has_child_after_out
     }
 
-    /// True if `input` was recorded as `State::Absent` strictly inside a Cargo
-    /// build script's `OUT_DIR` AND this manifest's own `outputs` writes a raw
-    /// file at that exact path whose digest matches the file already on disk.
+    /// The output of this manifest's own that stands where `input` was
+    /// recorded as missing: a file in the target directory that a part of
+    /// the build looked for, did not find, and then wrote.
     ///
     /// Build scripts such as `cc-rs` (`flag_check.c`) and `aws-lc-sys`
-    /// (`include/openssl/*.h`) check `!path.exists()` before creating helper
-    /// files in `OUT_DIR`. A clean run records them as `State::Absent` inputs
-    /// AND as outputs. When a persistent target already holds the exact same
-    /// bytes on disk, reusing the clean record is observationally identical and
-    /// avoids re-running and poisoning persistent builds with `only_there`
-    /// `TARGET` inputs (while any foreign/modified bytes still miss).
-    fn idempotent_out_dir_output(&self, input: &Input) -> Option<&Output> {
+    /// (`include/openssl/*.h`) ask `!path.exists()` before they write a
+    /// helper file in `OUT_DIR`. A Cargo that a build script starts, with a
+    /// target directory of its own inside this one, asks the same of what it
+    /// keeps there before it writes it (`.rustc_info.json`, a unit's
+    /// fingerprint, the program it links into place). A build from nothing
+    /// records each as missing and as an output. In a target directory that
+    /// holds such a file exactly as this record would put it back (bytes and
+    /// mode, text compared with marks for the roots), putting the record
+    /// back leaves what a build from nothing leaves. Any other file there
+    /// still misses.
+    fn own_output_found_absent(&self, input: &Input) -> Option<&Output> {
         if input.root != crate::roots::TARGET
             || input.state != State::Absent
             || input.link.is_some()
-            || !Self::is_build_script_out_path(&input.path)
         {
             return None;
         }
-        let out = self.output_at(crate::roots::TARGET, &input.path)?;
-        (!out.encoding.is_marked()).then_some(out)
+        self.output_at(crate::roots::TARGET, &input.path)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1558,28 +1560,13 @@ impl Manifest {
                 Ok(())
             }
             (State::Absent, Kind::File) => {
-                if let Some(out) = self.idempotent_out_dir_output(input) {
-                    let stamp = seen.stamp.unwrap();
-                    if stamp.size == out.size {
-                        let digest = match seen.digest {
-                            Some(d) => Ok(d),
-                            None => match crate::cas::digest_for_check(
-                                path, stamp, true, roots, stamps, shared,
-                            ) {
-                                Ok((d, _learned, bytes)) => {
-                                    *hashed += bytes;
-                                    seen.digest = Some(d);
-                                    Ok(d)
-                                }
-                                Err(e) => Err(e),
-                            },
-                        };
-                        if let Ok(d) = digest
-                            && d == out.digest
-                        {
-                            push_seen(seen);
-                            return Ok(());
-                        }
+                if let Some(out) = self.own_output_found_absent(input) {
+                    let (same, _, bytes) =
+                        crate::cas::holds_readonly(out, path, None, roots, stamps, shared);
+                    *hashed += bytes;
+                    if same {
+                        push_seen(seen);
+                        return Ok(());
                     }
                 }
                 push_seen(seen);
@@ -2091,23 +2078,10 @@ impl Manifest {
         match (&input.state, seen.kind) {
             (State::Absent, Kind::Absent) => Ok(()),
             (State::Absent, Kind::File) => {
-                if let Some(out) = self.idempotent_out_dir_output(input) {
-                    let stamp = seen.stamp.unwrap();
-                    if stamp.size == out.size {
-                        let digest = match seen.digest {
-                            Some(d) => Ok(d),
-                            None => store.digest_placed(&path, stamp, here.roots).inspect(|&d| {
-                                if let Some(s) = here.seen.get_mut(&path) {
-                                    s.digest = Some(d);
-                                }
-                            }),
-                        };
-                        if let Ok(d) = digest
-                            && d == out.digest
-                        {
-                            return Ok(());
-                        }
-                    }
+                if let Some(out) = self.own_output_found_absent(input)
+                    && store.holds(out, &path, here.roots)
+                {
+                    return Ok(());
                 }
                 other(format!("{} now exists", path.display()))
             }
@@ -2767,7 +2741,7 @@ mod tests {
     }
 
     #[test]
-    fn build_manifest_skips_own_jato_exe_and_matches_idempotent_out_dir_output() {
+    fn build_manifest_skips_own_jato_exe_and_matches_its_own_output_found_absent() {
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().join("ws");
         let target = work.join("target");

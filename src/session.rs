@@ -1963,12 +1963,8 @@ fn supervise_unwatched(
         parent_env: command::own_environment().collect(),
     });
     let accept = server.accept(listener);
-    let kill_pid = pid as i32;
-    let _ = ctrlc::set_handler(move || {
-        STOPPED.store(true, Ordering::Release);
-        unsafe { libc::kill(kill_pid, libc::SIGTERM) };
-    });
-    let status = child.wait().context("waiting for Cargo")?;
+    let stops = pass_stops_to(pid);
+    let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
     note_cargo_exit(job.name(), cargo_started, status);
     drop(tokens);
     server.stop.store(true, Ordering::Release);
@@ -2238,6 +2234,71 @@ pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
 /// Set when this process was asked to stop while a build it supervises ran.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
+/// The Cargo a stop of this process is passed on to: the one it supervises
+/// now, 0 while none runs. A build can start Cargo more than once in one
+/// process (a doubted build runs it again), and `ctrlc` takes one handler a
+/// process, so the handler reads the process here each time it is called.
+static CARGO: Mutex<i32> = Mutex::new(0);
+
+/// Until dropped, a stop of this process is passed on to the Cargo named.
+struct PassedStops;
+
+impl Drop for PassedStops {
+    fn drop(&mut self) {
+        *CARGO.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    }
+}
+
+/// Pass a stop of this process (SIGINT, SIGTERM, SIGHUP) on to `cargo`, which
+/// it has just started, as SIGTERM.
+fn pass_stops_to(cargo: u32) -> PassedStops {
+    {
+        let mut now = CARGO.lock().unwrap_or_else(|e| e.into_inner());
+        *now = cargo as i32;
+        // A stop that came while no Cargo ran, between a doubted build's two
+        // runs, was passed on to nobody.
+        if STOPPED.load(Ordering::Acquire) {
+            unsafe { libc::kill(*now, libc::SIGTERM) };
+        }
+    }
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    HANDLER.call_once(|| {
+        let _ = ctrlc::set_handler(|| {
+            STOPPED.store(true, Ordering::Release);
+            // Held across the signal: `wait_for` takes it before Cargo's
+            // process id is given back, so the id is still Cargo's here.
+            let cargo = CARGO.lock().unwrap_or_else(|e| e.into_inner());
+            if *cargo > 0 {
+                unsafe { libc::kill(*cargo, libc::SIGTERM) };
+            }
+        });
+    });
+    PassedStops
+}
+
+/// Wait for Cargo to end. Stops are no longer passed on to it from before its
+/// process id is given back: a stop that came later would go to whatever
+/// process the system gave the id to next.
+fn wait_for(
+    cargo: &mut std::process::Child,
+    stops: PassedStops,
+) -> io::Result<std::process::ExitStatus> {
+    // Wait for its end and leave it unreaped, so the id stays its own.
+    let mut ended = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    while unsafe {
+        libc::waitid(
+            libc::P_PID,
+            cargo.id() as libc::id_t,
+            ended.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    } == -1
+        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+    {}
+    drop(stops);
+    cargo.wait()
+}
+
 /// How a build that was to be watched went.
 enum Supervised {
     /// To the end, with this exit status and optional direct-exec metadata.
@@ -2394,11 +2455,7 @@ fn supervise(
     let accept = server.accept(listener);
     // Stopping this process alone would leave the compilers waiting for
     // answers to their system calls. Pass the signal on and wait.
-    let pid = child.id() as i32;
-    let _ = ctrlc::set_handler(move || {
-        STOPPED.store(true, Ordering::Release);
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-    });
+    let stops = pass_stops_to(child.id());
     let out = child.stdout.take().unwrap();
     let copy_out = std::thread::spawn(move || {
         if let Some(spool) = spool {
@@ -2429,7 +2486,7 @@ fn supervise(
     if streamed.and(streamed_out).is_err() {
         let _ = child.kill();
     }
-    let status = child.wait().context("waiting for Cargo")?;
+    let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
     note_cargo_exit(name, cargo_started, status);
     drop(tokens);
     server.stop.store(true, Ordering::Release);

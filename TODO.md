@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [ ] Take the clock out of `jobs::tests::fast_metadata_lane_bypasses_saturated_normal_pool_and_shares_fairly` (`src/jobs.rs`): it asserts its work ends within ten seconds, and failed once on a 64-processor host at load 60 and more while every other test passed. Judge it by what was granted and in what order.
 - [ ] Judge whether a recheck can redo only the units no unit-cache record vouches for. `recheck_target_units` trusts only the records a restored start placed, so a test build that misses its whole-build record in a populated target redoes every selected unit: about 50 s and 780 units on one workspace, nearly all cache hits.
 - [x] Say on stderr why Cargo runs twice when a test build's units are rechecked (`src/command.rs` `tell`, `recheck_target_units`; `tests/cargo.rs`): the explanation went only to `JATO_LOG`, so a warm `jato test --no-run` printed several hundred `Compiling` lines after Cargo's own `Finished` with no word of Jato's.
 - [x] Add root `justfile` with `install` (building/installing `jato` and syncing agent skills), `install-bin`, and `install-agent-skills`.
@@ -12,6 +13,11 @@
 - [x] Pipeline pure-library `.rmeta` metadata handoffs across dirty DAG chains in `direct_test` (`src/direct_test.rs`, `src/stamps.rs`, `src/main.rs`, `tests/cargo.rs`), keeping linking targets gated on all transitive dirty upstream `.rlib`s, rendering JSON diagnostics to human stderr, and persisting pipelined units into the direct-test unit cache (`direct_test_pipelined` counter).
 - [x] Shrink dev build and cache footprint: tighten default incremental sweeping (`JATO_KEEP_INCREMENTAL=1`, `JATO_INCREMENTAL_MAX_AGE=12h`, `JATO_TARGET_INCREMENTAL_MAX_BYTES=2GiB`, dedicated `JATO_RA_INCREMENTAL_MAX_BYTES=1GiB`, `JATO_RA_TARGET_MAX_AGE=3d`), auto-reclaim orphaned pre-v2 `JATOROOT` `<cache>/store/` pack directories inline (`src/cas.rs`), and add `split-debuginfo = "unpacked"` to `jato dev` (`src/dev.rs`).
 - [x] Update `skills/jato/SKILL.md` with workspace feature-unification guidance, checkout-path literal pinning avoidance, `jato diag` metadata-first iteration, slim `jato dev` profile, and updated `direct_test` / sweep behavior.
+
+## 0.22.33
+
+- [x] Put a whole build back in the target that made it when its build script started a Cargo with a target directory inside that target (`src/manifest.rs` `own_output_found_absent`, `src/cas.rs` `holds_readonly`; `tests/cargo.rs`). A file a part of the build looked for and then wrote is recorded as missing and as an output; the record held only where it was still missing, or was a raw file in `OUT_DIR` with the output's bytes. It now holds wherever in the target the file is exactly the record's own output (bytes, mode, marked text). Exercise the same build again in place, with one such file gone, and with one changed.
+- [x] Pass a stop on to the Cargo that runs now (`src/session.rs` `pass_stops_to`, `wait_for`; `tests/cargo.rs`): `ctrlc` takes one handler a process, so in a command that runs Cargo twice a stop went to the first Cargo's process id, which had ended.
 
 ## 0.22.32
 
