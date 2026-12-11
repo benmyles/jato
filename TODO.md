@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [ ] Measure shared index writer wait and hold times by operation under concurrent real builds, including publication, eviction, sweeping and steady sync. On 0.22.37 a supervisor held the writer and later queued behind another while a compiler completed. Kernel samples showed more than 170 waiting threads, but did not identify the work inside the long transactions.
+
 - [ ] Take the clock out of `jobs::tests::fast_metadata_lane_bypasses_saturated_normal_pool_and_shares_fairly` (`src/jobs.rs`): it asserts its work ends within ten seconds, and failed once on a 64-processor host at load 60 and more while every other test passed. Judge it by what was granted and in what order.
 - [ ] Measure how often mixed selections or changed fingerprints still cause a second Cargo pass on a large workspace. Investigate whether prior unit records can verify the remaining skipped units and supply all their observed dependencies to the whole-build record.
 - [x] Say on stderr why Cargo runs twice when a test build's units are rechecked (`src/command.rs` `tell`, `recheck_target_units`; `tests/cargo.rs`): the explanation went only to `JATO_LOG`, so a warm `jato test --no-run` printed several hundred `Compiling` lines after Cargo's own `Finished` with no word of Jato's.

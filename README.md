@@ -284,7 +284,7 @@ A whole-build miss reports the first mismatch encountered while trying cached re
 
 ### Private scratch caches on Linux
 
-When you set `JATO_CACHE_DIR` inside your own private `TMPDIR`, Jato registers that cache the next time it opens it. The default idle lifetime is seven days. Set `JATO_SCRATCH_MAX_AGE` in seconds on first use to choose a different lifetime, or `0` to keep this cache out of idle expiry. Registration requires a private cache directory and a private `TMPDIR` on the same filesystem with hard-link support.
+When you set `JATO_CACHE_DIR` inside your own private `TMPDIR`, Jato registers that cache the next time it opens it. The default idle lifetime is seven days. Set `JATO_SCRATCH_MAX_AGE` in seconds on first use to choose a different lifetime, or `0` to keep this cache out of idle expiry. The cache directory must belong to you and share a filesystem with your private `TMPDIR`. The filesystem must support hard links.
 
 Supervised builds sharing that `TMPDIR` check for expired caches at most once every five minutes. Each pass evicts up to 64 entries from one idle cache and unlinks the indexed objects whose last reference it removed. Jato checks the identities of the cache index and object directory and requires exclusive use of the index. User files, cache settings, Cargo target directories and their executables stay in place.
 
