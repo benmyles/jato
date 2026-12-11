@@ -6650,6 +6650,110 @@ fn test_only_dependencies_are_rechecked_alongside_verified_server_outputs() {
     assert_eq!(mtime(&server_only), server_time);
 }
 
+#[test]
+fn repeated_test_selection_keeps_real_compiler_probes_fresh() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn main() {
+    let rustc = std::env::var_os("RUSTC").unwrap();
+    let out = std::env::var_os("OUT_DIR").unwrap();
+    let out_path = std::path::Path::new(&out);
+    let previous = std::fs::metadata(out_path.join("librust_out.rmeta"));
+    let previous = if previous.is_ok_and(|meta| meta.len() == 0) { "empty" } else { "normal" };
+    let marker = out_path.join("probe.marker");
+    let supplied = marker.is_file() && std::fs::read(&marker).unwrap() == b"supplied";
+    std::fs::write(&marker, "generated").unwrap();
+    for source in ["pub fn first() {}", "pub fn second() {}"] {
+        let mut cmd = match std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
+            Some(wrapper) => {
+                let mut cmd = Command::new(wrapper);
+                cmd.arg(&rustc);
+                cmd
+            }
+            None => Command::new(&rustc),
+        };
+        let mut child = cmd.args(["--crate-type=rlib", "--emit=metadata", "--out-dir"])
+            .arg(&out).arg("-").stdin(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{source}").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=PROBE_RESULT={previous}, supplied={supplied}");
+}"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn value() -> &'static str { env!("PROBE_RESULT") }"#,
+    );
+    for name in ["first", "second"] {
+        write(
+            p.root.join(format!("tests/{name}.rs")),
+            r#"#[test] fn sees_the_probe() { println!("probe target was {}", leaf::value()); }"#,
+        );
+    }
+
+    let args = [
+        "test",
+        "--test",
+        "first",
+        "--test",
+        "second",
+        "--",
+        "--show-output",
+    ];
+    success(p.command().env("JATO_DISABLE", "1").args(args));
+    let run_tests = |previous| {
+        let output = success(
+            p.command()
+                .env("JATO_CACHE_TESTS", "0")
+                .env("JATO_TEST_EVENT_LIMIT", "0")
+                .args(args),
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.matches("1 passed").count(), 2, "{stdout}");
+        assert_eq!(
+            stdout
+                .matches(&format!("probe target was {previous}"))
+                .count(),
+            2,
+            "{stdout}"
+        );
+    };
+    run_tests("normal, supplied=false");
+    let rechecked = p.count("test_build_rechecked");
+    assert_eq!(rechecked, 1, "{}", p.stats());
+    let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    run_tests("normal, supplied=false");
+    let report = why();
+    assert!(
+        report.contains("partial restore from this recipe"),
+        "{report}"
+    );
+    assert_eq!(p.count("test_build_rechecked"), rechecked, "{report}");
+
+    let target = p.root.join("target");
+    let files = files_of(&target);
+    let output = |name| {
+        target.join(
+            files
+                .iter()
+                .find(|path| path.file_name() == Some(OsStr::new(name)))
+                .unwrap(),
+        )
+    };
+    fs::write(output("librust_out.rmeta"), []).unwrap();
+    fs::write(output("probe.marker"), "supplied").unwrap();
+    run_tests("empty, supplied=true");
+    assert_eq!(p.count("test_build_rechecked"), rechecked, "{}", why());
+}
+
 /// A rechecked build starts Cargo a second time in one process. A stop
 /// that comes during the second run goes to that Cargo. The handler was
 /// once set at the first run alone, with the first Cargo's process id, so

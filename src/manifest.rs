@@ -23,6 +23,9 @@ pub enum State {
     /// A directory, and the digest of its entry names if they were read.
     Dir(Option<Digest>),
     File(Digest),
+    /// A build script examined a file before replacing it. A later build
+    /// can keep the rest of the record if it makes Cargo run that script.
+    Replaced,
 }
 
 impl State {
@@ -323,6 +326,7 @@ impl Manifest {
                     w.0.push(3);
                     w.0.extend_from_slice(digest)
                 }
+                State::Replaced => w.0.push(4),
             }
         }
         w.number(self.env.len() as u64);
@@ -531,7 +535,7 @@ impl Manifest {
             let _ = r.bytes()?;
             let _ = r.optional()?;
             match r.byte()? {
-                0 | 1 => (),
+                0 | 1 | 4 => (),
                 2 | 3 => {
                     let _ = r.digest()?;
                 }
@@ -635,6 +639,7 @@ impl Manifest {
                 1 => State::Dir(None),
                 2 => State::Dir(Some(r.digest()?)),
                 3 => State::File(r.digest()?),
+                4 => State::Replaced,
                 _ => bail!("unknown manifest state"),
             };
             m.inputs.push(Input {
@@ -1083,14 +1088,31 @@ impl Manifest {
 
     /// A plain Cargo may have acquired the target while a candidate was
     /// being selected. Recheck its external target inputs under Cargo's lock
-    /// using fresh filesystem observations.
-    pub fn target_holds(&self, roots: &Roots, store: &mut Store) -> bool {
+    /// using fresh filesystem observations. A partial restore can leave a
+    /// build script and its replaced input for Cargo to handle together.
+    pub fn target_holds(&self, roots: &Roots, store: &mut Store, leave: Option<&[bool]>) -> bool {
         let env = Env::new();
         let mut here = Here::new(roots, &env, &[], None, false);
         self.inputs
             .iter()
-            .filter(|i| i.root == crate::roots::TARGET)
-            .all(|i| self.as_recorded(i, &mut here, store).is_ok())
+            .enumerate()
+            .filter(|(_, input)| input.root == crate::roots::TARGET)
+            .all(|(position, input)| {
+                if input.state == State::Replaced
+                    && let Some(leave) = leave
+                {
+                    let position = position as u32;
+                    let mut scripts = self.scripts.iter().filter(|s| s.inputs.contains(&position));
+                    return scripts.next().is_some_and(|s| leave[s.program as usize])
+                        && scripts.all(|s| leave[s.program as usize])
+                        && !self
+                            .parts
+                            .iter()
+                            .filter(|p| p.inputs.contains(&position))
+                            .any(|p| p.outputs.iter().any(|&o| !leave[o as usize]));
+                }
+                self.as_recorded(input, &mut here, store).is_ok()
+            })
     }
 
     /// Pre-index output child names per parent directory once so parallel
@@ -1555,6 +1577,13 @@ impl Manifest {
         }
         let changed = || format!("{} changed", path.display());
         match (&input.state, seen.kind) {
+            (State::Replaced, _) => {
+                push_seen(seen);
+                other(format!(
+                    "{} needs its build script to run again",
+                    path.display()
+                ))
+            }
             (State::Absent, Kind::Absent) => {
                 push_seen(seen);
                 Ok(())
@@ -2076,6 +2105,10 @@ impl Manifest {
         }
         let changed = || format!("{} changed", path.display());
         match (&input.state, seen.kind) {
+            (State::Replaced, _) => other(format!(
+                "{} needs its build script to run again",
+                path.display()
+            )),
             (State::Absent, Kind::Absent) => Ok(()),
             (State::Absent, Kind::File) => {
                 if let Some(out) = self.own_output_found_absent(input)

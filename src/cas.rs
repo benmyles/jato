@@ -2595,7 +2595,7 @@ impl Store {
         let mut cargo_locks = crate::target_lock::CargoLocks::default();
         if !target_missing && let (Some(profiles), Some(target)) = (&profiles, target_root) {
             cargo_locks = profiles.lock(target)?;
-            if !manifest.target_holds(roots, self) {
+            if !manifest.target_holds(roots, self, leave.as_deref()) {
                 return Ok(None);
             }
         }
@@ -3155,7 +3155,7 @@ impl Store {
                         }
                     };
                 }
-                if !manifest.target_holds(roots, self) {
+                if !manifest.target_holds(roots, self, leave.as_deref()) {
                     give_up(&staged, &staging_target);
                     return Ok(None);
                 }

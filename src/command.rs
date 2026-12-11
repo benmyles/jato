@@ -32,6 +32,11 @@ const EPOCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "jato whole build v19"
 };
+const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
+    "jato whole test build v20 arm64 open flags"
+} else {
+    "jato whole test build v20"
+};
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
 pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state variants v1";
@@ -740,7 +745,9 @@ impl Job {
     }
 
     fn recipe_and(&self, mut said: Option<&mut Vec<u8>>) -> Digest {
-        let mut hash = blake3::Hasher::new_derive_key(if self.scope == Scope::Build {
+        let mut hash = blake3::Hasher::new_derive_key(if self.test_build() {
+            TEST_BUILD_EPOCH
+        } else if self.scope == Scope::Build {
             EPOCH
         } else {
             UNIT_EPOCH
@@ -3459,7 +3466,7 @@ fn continue_in_target(
     let live_tests = keep_live_tests(&manifest, target, &mut leave);
     // Every kept output must still match what the recorded build left on disk;
     // otherwise an earlier unwatched edit diverged the target and we fall back.
-    if !manifest.target_holds(&job.roots, store)
+    if !manifest.target_holds(&job.roots, store, None)
         || !store.holds_all_parallel(&manifest.outputs, &leave, &job.roots)
     {
         if other {
@@ -5436,14 +5443,38 @@ pub fn record(
                 && access.first < access.made
                 && now.as_ref().is_ok_and(|m| m.is_file())
             {
+                let place = (root, rel.to_owned());
                 if access.kind != Kind::Absent || access.link.is_some() {
+                    // Keep the observations for the other units. Cargo has
+                    // to run this script again, with the file it finds there.
+                    if job.test_build()
+                        && root == roots::TARGET
+                        && access.kind == Kind::File
+                        && access.link.is_none()
+                        && !access.own_read
+                        && !access.own_wrote
+                        && !access.stray
+                        && access.by.as_slice() == [access.wrote]
+                        && Manifest::is_build_script_out_path(rel)
+                        && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
+                        && let Some(did) = scripts_did.get_mut(usize::from(access.wrote) - 1)
+                    {
+                        own.insert(place.clone());
+                        did.0.push(place);
+                        manifest.inputs.push(Input {
+                            root,
+                            path: rel.to_owned(),
+                            link: None,
+                            state: State::Replaced,
+                        });
+                        continue;
+                    }
                     return Err(format!(
                         "{} examined {} before writing it",
                         named(access.writer.as_deref()),
                         path.display()
                     ));
                 }
-                let place = (root, rel.to_owned());
                 conditional_outputs.insert(place.clone());
                 own.insert(place.clone());
                 if let Some(did) = scripts_did.get_mut(usize::from(access.wrote) - 1) {

@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-11 · keep the verified parts of a test build that runs compiler probes
+
+Olo ran the same three AppServer test targets twice. Cargo found every unit fresh on the second invocation, but Jato had kept no whole-build record and asked Cargo to recheck 496 units. The build script for `io-lifetimes` passed source to rustc on stdin. On a warm build, rustc inspected the previous `librust_out.rmeta` before replacing it. The linker for the `libudev-sys` probe also read its previous output before replacing it.
+
+Test preparation keeps a partial record when a build script alone inspects and replaces an ordinary file in `OUT_DIR`. Jato keeps the file in place and requires Cargo to run that script again. It can restore other verified units once it has left out the script and any recorded compiler that read the replaced file. There is a new test-build recipe generation. Other build recipes and compiler records keep their existing generation.
+
+The regression starts with a populated Cargo target and runs two test binaries twice. It checks that the repeat uses a partial restore without another verification retry. It then changes two previous outputs and checks that both tests see what the build script learned from one file’s metadata and the other file’s contents.
+
+With the fix, the unchanged repeat of the AppServer selection used one Cargo pass. Cargo requested six compilations and ran all 20 tests.
+
 ## 2026-12-11 · a test built after its server in the same target
 
 ShiftUp’s b31 BDD job spent 362.562 seconds in Cargo and another 55.174 seconds after Jato found an unverified walkdir fingerprint. In an isolated Cargo project, building the server and test, editing the server and repeating both commands reproduced the warning when the test selected one additional library. The trace identified a verified server build as the second test’s starting point. The b31 excerpt did not retain that decision.
