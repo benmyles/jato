@@ -1241,6 +1241,8 @@ pub struct TargetSweepEntry {
 /// Aggregate result reported by `jato sweep [--dry-run] [--json]`.
 #[derive(Debug, Clone, Serialize)]
 pub struct SweepReport {
+    #[cfg(target_os = "linux")]
+    pub scratch_caches: Vec<crate::scratch::Trim>,
     pub dry_run: bool,
     pub targets: Vec<TargetSweepEntry>,
     pub total_dirs: u64,
@@ -1624,6 +1626,8 @@ pub(crate) fn sweep_tracked_targets_at(
     });
 
     Ok(SweepReport {
+        #[cfg(target_os = "linux")]
+        scratch_caches: crate::scratch::maintain(store, dry_run, false),
         dry_run,
         targets: entries,
         total_dirs,

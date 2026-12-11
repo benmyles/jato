@@ -87,6 +87,8 @@ mod remote;
 mod roots;
 mod scan;
 #[cfg(target_os = "linux")]
+mod scratch;
+#[cfg(target_os = "linux")]
 mod scripts_cache;
 mod sweep;
 #[cfg(not(target_os = "linux"))]
@@ -185,7 +187,7 @@ Usage
   jato memory [SIZE|--unset]       Set RAM budget for hot uncompressed tier & index cache
   jato remote [URL|--unset]        Read or set shared/remote cache (file:// or http://)
   jato gc [SIZE]                   Evict least-recently-used results to SIZE
-  jato sweep [--dry-run] [--json]  Sweep idle incremental dirs across tracked targets
+  jato sweep [--dry-run] [--json]  Sweep idle incremental dirs and registered scratch cache objects
   jato --version
 
 Examples
@@ -202,6 +204,8 @@ recorded and restored only by the commands above.
 
 Environment
   JATO_CACHE_DIR      Private local cache, default $XDG_CACHE_HOME/jato
+  JATO_SCRATCH_MAX_AGE  Idle lifetime in seconds at first use of a private Linux TMPDIR cache
+                      (default 7 days, 0 keeps it out of scratch expiry)
   JATO_MAX_SIZE       Cache budget when none is stored with `jato limit`
   JATO_MIN_FREE       Filesystem headroom to preserve before trimming large caches
                       (default 5% of filesystem up to 50GiB; 0 disables)
@@ -1425,6 +1429,14 @@ fn report(stats: &cas::Stats) -> String {
             mib(swept_bytes)
         );
     }
+    let scratch_entries = count("scratch_swept_entries");
+    if scratch_entries > 0 {
+        let _ = writeln!(
+            out,
+            "Scratch    {scratch_entries} idle private-cache entries ({} of objects removed)",
+            mib(count("scratch_swept_bytes"))
+        );
+    }
     if let Some(recent) = &stats.recent_storage {
         use std::collections::BTreeMap;
         let _ = writeln!(
@@ -1508,6 +1520,8 @@ fn report(stats: &cas::Stats) -> String {
         stats.remembered_files
     );
     const SHOWN: &[&str] = &[
+        "scratch_swept_entries",
+        "scratch_swept_bytes",
         "hit",
         "miss",
         "uncacheable",
@@ -1790,6 +1804,16 @@ fn run() -> Result<i32> {
                 mib(report.total_logical_bytes),
                 report.targets.len()
             );
+            #[cfg(target_os = "linux")]
+            for cache in &report.scratch_caches {
+                let _ = writeln!(
+                    out,
+                    "  {} scratch objects in {} entries at {}",
+                    mib(cache.object_bytes),
+                    cache.entries,
+                    cache.path.escape_debug()
+                );
+            }
             for t in &report.targets {
                 if t.skipped_busy {
                     let _ = writeln!(

@@ -10832,6 +10832,129 @@ fn orphaned_test_output_never_blocks_the_next_binary() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn scratch_cache_sweep_expires_only_registered_idle_objects() {
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::process::Stdio;
+    use std::time::{Duration, SystemTime};
+
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let tmp = p.temp.path().join("private-tmp");
+    fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
+    let idle = tmp.join("build cache");
+    // A builder may pre-create this directory with the ordinary mkdir mode.
+    fs::DirBuilder::new().mode(0o755).create(&idle).unwrap();
+    let outside = p.temp.path().join("persistent");
+    let run = |cache: &Path| {
+        let mut cmd = p.command();
+        cmd.env("TMPDIR", &tmp)
+            .env("JATO_CACHE_DIR", cache)
+            .env_remove("JATO_SCRATCH_MAX_AGE");
+        cmd
+    };
+    let sweep = |flags: &[&str]| -> Value {
+        let out = success(run(&outside).args(["sweep", "--json"]).args(flags));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        println!("{}", leaf::value());
+    }"#,
+    );
+    success(run(&idle).args(["build", "-q"]));
+    let target = p.root.join("target");
+    let mut exe = Command::new(target.join("debug/app"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let durable = tmp.join("long-lived");
+    success(
+        run(&durable)
+            .env("JATO_SCRATCH_MAX_AGE", "0")
+            .env("CARGO_TARGET_DIR", p.temp.path().join("long-lived-target"))
+            .args(["check", "-q"]),
+    );
+    let marker = idle.join(".jato-scratch-cache-v1");
+    let old = SystemTime::now() - Duration::from_secs(9 * 86400);
+    fs::File::open(durable.join(".jato-scratch-cache-v1"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let held = fs::File::open(&marker).unwrap();
+
+    assert_eq!(
+        sweep(&["--dry-run"])["scratch_caches"],
+        serde_json::json!([])
+    );
+    assert!(!outside.join(".jato-scratch-cache-v1").exists());
+    held.lock_shared().unwrap();
+    held.set_modified(old).unwrap();
+    assert_eq!(sweep(&[])["scratch_caches"], serde_json::json!([]));
+    held.unlock().unwrap();
+    let away = tmp.join("moved");
+    fs::rename(&idle, &away).unwrap();
+    symlink(&away, &idle).unwrap();
+    assert_eq!(sweep(&[])["scratch_caches"], serde_json::json!([]));
+    fs::remove_file(&idle).unwrap();
+    fs::rename(&away, &idle).unwrap();
+
+    let keep = idle.join("objects/ab/persons-file");
+    write(&keep, "keep");
+    let dry = sweep(&["--dry-run"]);
+    let candidate = &dry["scratch_caches"][0];
+    assert_eq!(candidate["path"].as_str(), idle.to_str(), "{dry}");
+    assert!(candidate["object_bytes"].as_u64().unwrap() > 0, "{dry}");
+    assert_eq!(
+        sweep(&["--dry-run"])["scratch_caches"],
+        dry["scratch_caches"]
+    );
+    let live = sweep(&[]);
+    assert_eq!(live["scratch_caches"], dry["scratch_caches"]);
+    assert_eq!(sweep(&[])["scratch_caches"], serde_json::json!([]));
+    assert_eq!(fs::read(&keep).unwrap(), b"keep");
+    let stats: Value =
+        serde_json::from_slice(&success(run(&outside).args(["stats", "--json"])).stdout).unwrap();
+    assert_eq!(
+        stats["counters"]["scratch_swept_bytes"],
+        candidate["object_bytes"]
+    );
+    assert!(
+        String::from_utf8(success(run(&outside).arg("stats")).stdout)
+            .unwrap()
+            .contains("idle private-cache entries")
+    );
+    drop(exe.stdin.take());
+    let result = exe.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"one:none\n");
+    assert!(target.join("debug/app").is_file());
+
+    // Repopulate the retired cache and drive maintenance through a normal build.
+    success(run(&idle).args(["cargo", "clean"]));
+    success(run(&idle).args(["build", "-q"]));
+    held.set_modified(old).unwrap();
+    let stamp = tmp.join(".jato-scratch-caches-v1/.last-sweep");
+    fs::File::open(stamp).unwrap().set_modified(old).unwrap();
+    success(run(&outside).args(["check", "-q"]));
+    assert_eq!(
+        sweep(&["--dry-run"])["scratch_caches"],
+        serde_json::json!([])
+    );
+    let after: Value =
+        serde_json::from_slice(&success(run(&outside).args(["stats", "--json"])).stdout).unwrap();
+    assert!(
+        after["counters"]["scratch_swept_bytes"].as_u64().unwrap()
+            > candidate["object_bytes"].as_u64().unwrap()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn automatic_incremental_sweep_bounds_target_dirs_and_reports_in_stats() {
     use std::os::unix::ffi::OsStrExt;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};

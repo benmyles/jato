@@ -51,6 +51,7 @@ unsafe extern "C" {
         shrink_threshold: isize,
         max_dbs: u64,
         max_readers: u64,
+        exclusive: c_int,
         out_env: *mut *mut RawEnv,
     ) -> c_int;
     fn jato_mdbx_close(env: *mut RawEnv) -> c_int;
@@ -190,6 +191,7 @@ fn registry() -> &'static Mutex<HashMap<EnvRegistryKey, Weak<EnvInner>>> {
 struct EnvInner {
     raw: *mut RawEnv,
     reg_key: EnvRegistryKey,
+    exclusive: bool,
     write_mu: Mutex<()>,
 }
 
@@ -235,6 +237,15 @@ impl Env {
     /// Open or reuse the process-wide `libmdbx` environment at `path` (single-file
     /// `MDBX_NOSUBDIR` layout, so `path` is e.g. `<cache>/index-v3.mdbx`).
     pub fn open(path: &Path, geo: Geometry) -> Result<Self> {
+        Self::open_mode(path, geo, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_idle(path: &Path) -> Result<Self> {
+        Self::open_mode(path, Geometry::default(), true)
+    }
+
+    fn open_mode(path: &Path, geo: Geometry, exclusive: bool) -> Result<Self> {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow!("mdbx path {} has no parent directory", path.display()))?;
@@ -249,6 +260,8 @@ impl Env {
 
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = reg.get(&reg_key).and_then(Weak::upgrade) {
+            drop(reg);
+            anyhow::ensure!(!exclusive && !existing.exclusive, "cache is in use");
             return Ok(Self { inner: existing });
         }
 
@@ -265,6 +278,7 @@ impl Env {
                 geo.shrink_threshold,
                 geo.max_dbs,
                 geo.max_readers,
+                i32::from(exclusive),
                 &mut raw,
             )
         };
@@ -272,6 +286,7 @@ impl Env {
         let inner = Arc::new(EnvInner {
             raw,
             reg_key: reg_key.clone(),
+            exclusive,
             write_mu: Mutex::new(()),
         });
         reg.insert(reg_key, Arc::downgrade(&inner));
@@ -893,6 +908,46 @@ mod tests {
         });
         let ro = env.begin_ro().unwrap();
         assert_eq!(ro.entries(dbi).unwrap(), 8 * 32);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scratch_cleanup_respects_an_index_user_without_a_scratch_lease() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "JATO_TEST_ACTIVE_SCRATCH_INDEX";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let _env = Env::open(Path::new(&path), Geometry::default()).unwrap();
+            println!("scratch index is open");
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index-v3.mdbx");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mdbx::tests::scratch_cleanup_respects_an_index_user_without_a_scratch_lease",
+                "--nocapture",
+            ])
+            .env(CHILD, &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        assert!(
+            stdout
+                .by_ref()
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains("scratch index is open"))
+        );
+        assert!(Env::open_idle(&path).is_err());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(Env::open_idle(&path).is_ok());
     }
 
     /// One index is shared by processes in different PID namespaces: agents

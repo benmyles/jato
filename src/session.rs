@@ -1655,13 +1655,14 @@ fn prepare_session(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
     }
     let mut job = Job::build(request, name, dirs.roots(), salt);
     job.facts.skipped = skipped;
-    let store = match Store::open() {
+    let mut store = match Store::open() {
         Ok(store) => store,
         Err(e) => {
             log(name, format_args!("no cache: {e:#}"));
             return Ok(None);
         }
     };
+    crate::scratch::maintain(&mut store, false, true);
     let recipe = job.recipe();
     Ok(Some(Prepared {
         dirs,

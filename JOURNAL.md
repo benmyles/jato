@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-11 · reclaim idle private cache objects
+
+Olo reported gigabytes left in private caches after builders finished a task. On Linux, Jato registers explicitly located caches under the caller’s private `TMPDIR`. It expires indexed objects in bounded batches on later builds and reports candidate sizes before an explicit sweep. A hard-linked registration identifies the index and object directory. A live trim needs an exclusive lease and an exclusive MDBX open, including when an older tool has the cache open. The Cargo regression covers a held lease, a replaced path, an opted-out cache, a running target program, a dry run and a subsequent automatic sweep.
+
 ## 2026-12-11 · opt out of the Cargo diagnostics fallback
 
 Olo reported that a targeted diagnostics fallback ran a workspace build script that packaged two release binaries and held the target lock. `jato diag --no-fallback` returns exit 2 and the reason when direct diagnostics are unavailable. The regression uses a Cargo build script with a visible side effect, then checks a type error from the recorded plan.

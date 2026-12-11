@@ -48,6 +48,7 @@ int jato_mdbx_open(
     intptr_t shrink_threshold,
     uint64_t max_dbs,
     uint64_t max_readers,
+    int exclusive,
     MDBX_env **out_env
 ) {
     MDBX_env *env = NULL;
@@ -83,7 +84,8 @@ int jato_mdbx_open(
             MDBX_NOSTICKYTHREADS |
             MDBX_NORDAHEAD |
             MDBX_SAFE_NOSYNC;
-        rc = mdbx_env_open(env, path, flags, 0600);
+        if (exclusive) flags |= MDBX_EXCLUSIVE;
+        rc = mdbx_env_open(env, path, flags, exclusive ? 0 : 0600);
     }
     if (rc != MDBX_SUCCESS) {
         mdbx_env_close_ex(env, true);

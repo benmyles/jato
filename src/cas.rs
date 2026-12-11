@@ -516,6 +516,8 @@ pub struct Store {
     used: Vec<Digest>,
     noted: Vec<Digest>,
     remote: Option<crate::remote::Remote>,
+    #[cfg(target_os = "linux")]
+    scratch_lease: Option<crate::scratch::Lease>,
 }
 
 /// Whether an error says the index file itself cannot be trusted.
@@ -1391,7 +1393,11 @@ impl Store {
                 .mode(0o700)
                 .create(dir.join(sub))?;
         }
+        #[cfg(target_os = "linux")]
+        let scratch_lease = crate::scratch::lease(&dir)?;
         let (env, tables) = index::open_index(&dir)?;
+        #[cfg(target_os = "linux")]
+        let scratch_lease = scratch_lease.or_else(|| crate::scratch::register(&dir));
         let stamps = StampCache::open(&dir)?;
         // Btrfs checksums every block it returns. Elsewhere a damaged
         // object would go unnoticed unless its bytes are read back.
@@ -1413,6 +1419,8 @@ impl Store {
             used: Vec::new(),
             noted: Vec::new(),
             remote: None,
+            #[cfg(target_os = "linux")]
+            scratch_lease,
         })
     }
 
@@ -4467,6 +4475,10 @@ fn noted_in(ro: &crate::mdbx::RoTxn<'_>, tables: &Tables, name: &[u8]) -> Option
 impl Drop for Store {
     fn drop(&mut self) {
         self.flush();
+        #[cfg(target_os = "linux")]
+        if let Some(lease) = &self.scratch_lease {
+            lease.remember(&self.env, &self.tables);
+        }
     }
 }
 

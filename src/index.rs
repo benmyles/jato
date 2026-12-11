@@ -56,7 +56,7 @@ pub struct Tables {
 }
 
 impl Tables {
-    fn open_ro(ro: &RoTxn<'_>) -> Result<Self> {
+    pub(crate) fn open_ro(ro: &RoTxn<'_>) -> Result<Self> {
         Ok(Self {
             settings: ro.open_db("settings")?,
             counters: ro.open_db("counters")?,
@@ -742,6 +742,17 @@ pub fn set_entry_lru_bytes(
 
 /// Remove an entry, its `builds` seeds, and every object whose refcount hits 0.
 pub fn remove_entry(rw: &mut RwTxn<'_>, tables: &Tables, dir: &Path, key: &Digest) -> Result<bool> {
+    remove_entry_with(rw, tables, key, |digest, obj| {
+        let _ = fs::remove_file(object_path(dir, digest, obj.packed));
+    })
+}
+
+pub(crate) fn remove_entry_with(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    key: &Digest,
+    mut unlink: impl FnMut(&Digest, &ObjectRow),
+) -> Result<bool> {
     let Some(row) = rw.get(tables.entries, key)?.and_then(EntryRow::decode) else {
         return Ok(false);
     };
@@ -773,7 +784,7 @@ pub fn remove_entry(rw: &mut RwTxn<'_>, tables: &Tables, dir: &Path, key: &Diges
         };
         if obj.refcount <= 1 {
             let _ = rw.del(tables.objects, &digest)?;
-            let _ = fs::remove_file(object_path(dir, &digest, obj.packed));
+            unlink(&digest, &obj);
             freed = freed.saturating_add(obj.stored);
             stored_delta -= obj.stored as i64;
             logical_delta -= obj.size as i64;

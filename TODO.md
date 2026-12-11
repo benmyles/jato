@@ -14,6 +14,11 @@
 - [x] Shrink dev build and cache footprint: tighten default incremental sweeping (`JATO_KEEP_INCREMENTAL=1`, `JATO_INCREMENTAL_MAX_AGE=12h`, `JATO_TARGET_INCREMENTAL_MAX_BYTES=2GiB`, dedicated `JATO_RA_INCREMENTAL_MAX_BYTES=1GiB`, `JATO_RA_TARGET_MAX_AGE=3d`), auto-reclaim orphaned pre-v2 `JATOROOT` `<cache>/store/` pack directories inline (`src/cas.rs`), and add `split-debuginfo = "unpacked"` to `jato dev` (`src/dev.rs`).
 - [x] Update `skills/jato/SKILL.md` with workspace feature-unification guidance, checkout-path literal pinning avoidance, `jato diag` metadata-first iteration, slim `jato dev` profile, and updated `direct_test` / sweep behavior.
 
+## 0.22.39
+
+- [x] Reclaim indexed objects in registered idle private scratch caches, with an automatic bounded pass, a dry run and removal counters.
+- [ ] Measure the residual size of scratch indexes and overlays after object expiry. Whole-directory disposal needs an ownership and lifetime agreement for those files and their consumers.
+
 ## 0.22.38
 
 - [x] Keep the verified parts of a test build when a script probes and replaces an output in its own `OUT_DIR`.

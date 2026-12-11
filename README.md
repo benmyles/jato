@@ -259,7 +259,7 @@ jato limit [SIZE|--unset]   # View or set the cache budget (e.g. `jato limit 100
 jato memory [SIZE|--unset]  # Set uncompressed hot-tier RAM budget on non-cloning filesystems (ext4)
 jato remote [URL|--unset]   # Configure a shared remote cache (`file://` or `http://`)
 jato gc [SIZE]              # Optional manual trim to a smaller size (not required for normal operation)
-jato sweep [--dry-run]      # Sweep idle incremental dirs across all tracked targets (skips busy locks)
+jato sweep [--dry-run]      # Preview or reclaim idle incremental directories and scratch cache objects
 ```
 
 Quiet builds keep this report too. Give `--target-dir` the Cargo target root, such as `target` or `.ci/gate/target`. The command reads the report from the same Jato cache as the build. A later build using another target in the same workspace has its own report. The header gives the workspace, target, command and lookup time. Reports start with 0.22.31 and have bounded retention. A running or interrupted build shows the last phase it reached.
@@ -281,6 +281,14 @@ Starting with 0.22.38, a build script that probes and replaces an ordinary file 
 `jato why --target-dir DIR` reports when Jato uses another command’s verified files and how many fingerprints it removed before Cargo ran. If Cargo accepts a fingerprint whose provenance Jato still cannot verify, the report and stderr give its path. Jato then rechecks the selected units. Each `Cargo ran cargo_ms=` line gives one pass’s elapsed time. `jato stats` counts these retries as `test_build_rechecked`.
 
 A whole-build miss reports the first mismatch encountered while trying cached records. For example, `config.toml now exists` means a candidate recorded the path as absent and the current lookup found it. Comparing two commits or landings requires their own records or source trees.
+
+### Private scratch caches on Linux
+
+When you set `JATO_CACHE_DIR` inside your own private `TMPDIR`, Jato registers that cache the next time it opens it. The default idle lifetime is seven days. Set `JATO_SCRATCH_MAX_AGE` in seconds on first use to choose a different lifetime, or `0` to keep this cache out of idle expiry. Registration requires a private cache directory and a private `TMPDIR` on the same filesystem with hard-link support.
+
+Supervised builds sharing that `TMPDIR` check for expired caches at most once every five minutes. Each pass evicts up to 64 entries from one idle cache and unlinks the indexed objects whose last reference it removed. Jato checks the identities of the cache index and object directory and requires exclusive use of the index. User files, cache settings, Cargo target directories and their executables stay in place.
+
+Run `jato sweep --dry-run --json` from your usual cache to see candidate paths and their last recorded object sizes in `scratch_caches`. A preview reads registration records, so an interrupted writer can leave an older estimate. A live `jato sweep` checks the current index and finishes the outstanding batches. The **Scratch** line in `jato stats` for the cache that ran maintenance reports entries retired and object bytes unlinked. Filesystem space recovered depends on hard links, shared extents and compression.
 
 ### Build servers & remote caches
 
