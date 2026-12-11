@@ -18,7 +18,7 @@ pub fn cargo_lock(path: &Path) -> bool {
 // Cargo takes .cargo-lock in each profile directory (shared in the split
 // build/artifact lock layout, exclusive in the legacy layout). Identify the
 // profile by observed target paths, including target/<triple>/<profile>/.
-fn profile(path: &Path) -> Option<&Path> {
+pub(crate) fn profile(path: &Path) -> Option<&Path> {
     let mut parts = path.components();
     if !matches!(parts.next(), Some(Component::Normal(_))) {
         return None;

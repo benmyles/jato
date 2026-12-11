@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-11 · verify a repeated test selection on the first Cargo pass
+
+ShiftUp’s BDD build spent 5m39s in a second Cargo invocation after a whole-build miss across checkouts. The first pass used a pre-existing `dep-lib-markup5ever` from the persistent target. Cargo had skipped that compilation, so the first pass had no observations establishing its inputs.
+
+A prior record for the exact command in the same target can identify fingerprints Cargo wrote. When Jato has no verified start, it acquires Cargo’s profile locks and removes regular fingerprints that still match that record’s contents and mode. It skips records with borrowed units. Cargo requests the affected units during the first pass, which still has to pass the usual verification. Existing manifests already carry the required paths, ownership and digests.
+
+The regression runs the built test after a backdated edit to a library fixture. It checks one Cargo invocation, preserves another selection’s fingerprint, and exercises the retry when a marker with a changed mode still looks fresh to Cargo. A separate two-checkout fixture ran BDD, then eval, then BDD in the same target and verified the executable in the second checkout.
+
 ## 2026-12-10 · keep a test executable available during recompilation
 
 ShiftUp reported that `jato test --no-run` removed its scenario executable for the duration of a rebuild. On 0.22.33 a backdated compile error reproduced the loss. Partial restore now removes the matching Cargo dep-info fingerprint for a live test and checks that the build produced the executable again. Whole restores publish both large executable files and their hardlinked copies by rename. Existing records carry the required paths and ownership.

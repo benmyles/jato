@@ -2007,6 +2007,9 @@ fn make(
     let start = command::start_from_cached(job, store, recipe, cache)
         .or_else(|| command::rest_on(job, store, recipe))
         .or_else(|| command::seed_from(job, store, recipe));
+    if start.is_none() && target_lock.is_some() && job.verify_target_units() {
+        command::recheck_previous_selection(job, store, recipe);
+    }
     let again = (start.is_some() || job.verify_target_units()).then(|| copy_of(&cmd));
     match supervise(cmd, prepared, name, begun, whole, start, target_lock)? {
         Supervised::Doubted => {

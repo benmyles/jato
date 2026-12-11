@@ -2347,6 +2347,84 @@ fn cargo_dep_marker(path: &Path) -> bool {
     cargo_dep_unit(path).is_some()
 }
 
+/// With no verified start, every pre-existing fingerprint Cargo accepts
+/// would force the whole selection to run again. Look at the last record of
+/// this command in this target for fingerprints Cargo itself wrote. They
+/// tell us which units to request again, never which units to trust.
+pub(crate) fn recheck_previous_selection(job: &Job, store: &mut Store, recipe: &Digest) {
+    let Some(target) = job.roots.path(roots::TARGET) else {
+        return;
+    };
+    let Some((_, key)) = builds_here(&job.roots)
+        .into_iter()
+        .rev()
+        .find(|(r, _)| r == recipe)
+    else {
+        return;
+    };
+    let Some(manifest) = store
+        .entry(&key)
+        .ok()
+        .flatten()
+        .and_then(|entry| store.record(&entry))
+        .and_then(|record| Manifest::decode_verified(&record, recipe, &key).ok())
+    else {
+        return;
+    };
+    // Borrowed builds can contain Cargo outputs from a different selection.
+    if !manifest.theirs.is_empty() {
+        return;
+    }
+    let markers: Vec<_> = manifest
+        .ours
+        .iter()
+        .filter_map(|&i| {
+            let output = manifest.outputs.get(i as usize)?;
+            if output.root != roots::TARGET {
+                return None;
+            }
+            let (profile, _) = cargo_dep_unit(&output.path)?;
+            // Only touch a marker covered by the lock on its own profile.
+            (crate::target_lock::profile(&output.path) == Some(profile)
+                && output
+                    .path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && target.join(profile).is_dir())
+            .then_some(output)
+        })
+        .collect();
+    if markers.is_empty() {
+        return;
+    }
+    let Ok(root) = target.canonicalize() else {
+        return;
+    };
+    let profiles = crate::target_lock::Profiles::new(markers.iter().map(|o| o.path.as_path()));
+    let Ok(_locks) = profiles.lock(&root) else {
+        return;
+    };
+    let mut removed = 0;
+    for output in markers {
+        let dest = root.join(&output.path);
+        let parent = dest.parent().unwrap();
+        if parent.canonicalize().is_ok_and(|p| p == parent)
+            && store.holds(output, &dest, &job.roots)
+            && fs::remove_file(&dest).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        crate::why::build_event(
+            job.name(),
+            &format!(
+                "rechecking {removed} fingerprints from the previous selection before Cargo runs"
+            ),
+        );
+    }
+}
+
 /// A test executable can already be in use by name. Leave it for the
 /// linker and invalidate Cargo's observed dep-info marker for its unit
 /// instead. Stay within one profile (including its target triple) and

@@ -6455,6 +6455,104 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
     );
 }
 
+/// A previous build of this exact test command saw the fingerprints its
+/// Cargo wrote. Even if that build cannot be restored, asking for those
+/// units up front lets Cargo link the changed dependency on the first pass.
+#[test]
+fn previous_test_selection_rechecks_a_populated_target_in_one_cargo_pass() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let config = p.root.join(".cargo/config.toml");
+    write(&config, "# original\n");
+    write(
+        p.root.join("tests/content.rs"),
+        r#"#[test] fn content() { assert_eq!(leaf::value(), "new:none"); }"#,
+    );
+    write(p.root.join("tests/other.rs"), "#[test] fn other() {}");
+    let args = [
+        "test",
+        "--test",
+        "content",
+        "--no-run",
+        "--message-format=json",
+    ];
+    p.run(&args);
+    assert!(p.count("build_stored") > 0);
+    success(
+        p.command()
+            .env("JATO_DISABLE", "1")
+            .args(["test", "--test", "other", "--no-run"]),
+    );
+    let target = p.root.join("target");
+    let marker = |name: &str| {
+        target.join(
+            files_of(&target)
+                .into_iter()
+                .find(|p| p.file_name() == Some(OsStr::new(name)))
+                .unwrap(),
+        )
+    };
+    let other = marker("dep-test-integration-test-other");
+    let other_time = fs::metadata(&other).unwrap().modified().unwrap();
+    let fixture = p.root.join("leaf/src/text file");
+    write(&fixture, "new");
+    make_old(&fixture);
+    // Cargo's settings are an input which Jato cannot replan.
+    write(&config, "# changed\n");
+    let built = p.run(&args);
+    let run_prepared = |built: &Output| {
+        let artifacts: Vec<Value> = std::str::from_utf8(&built.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let exe = artifacts
+            .iter()
+            .find(|v| v["target"]["name"] == "content")
+            .unwrap()["executable"]
+            .as_str()
+            .unwrap();
+        success(&mut Command::new(exe));
+    };
+    run_prepared(&built);
+    let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    let report = why();
+    assert!(
+        report.contains("fingerprints from the previous selection"),
+        "{report}"
+    );
+    assert_eq!(report.matches("Cargo ran cargo_ms=").count(), 1, "{report}");
+    assert_eq!(
+        fs::metadata(&other).unwrap().modified().unwrap(),
+        other_time
+    );
+    assert_eq!(
+        p.count("test_build_rechecked"),
+        0,
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    // A marker with a different mode still looks fresh to Cargo. The
+    // historical hint skips it and the post-build check catches it.
+    let leaf = marker("dep-lib-leaf");
+    let mode = fs::metadata(&leaf).unwrap().permissions().mode() ^ 0o100;
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(mode)).unwrap();
+    write(&config, "# changed again\n");
+    write(&fixture, "third");
+    make_old(&fixture);
+    write(
+        p.root.join("tests/content.rs"),
+        r#"#[test] fn content() { assert_eq!(leaf::value(), "third:none"); }"#,
+    );
+    run_prepared(&p.run(&args));
+    assert_eq!(p.count("test_build_rechecked"), 1, "{}", why());
+}
+
 /// A rechecked build starts Cargo a second time in one process. A stop
 /// that comes during the second run goes to that Cargo. The handler was
 /// once set at the first run alone, with the first Cargo's process id, so
