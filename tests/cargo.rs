@@ -6553,6 +6553,103 @@ fn previous_test_selection_rechecks_a_populated_target_in_one_cargo_pass() {
     assert_eq!(p.count("test_build_rechecked"), 1, "{}", why());
 }
 
+#[test]
+fn test_only_dependencies_are_rechecked_alongside_verified_server_outputs() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let config = p.root.join(".cargo/config.toml");
+    write(&config, "# original\n");
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['bdd']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(
+        p.root.join("bdd/Cargo.toml"),
+        "[package]\nname='bdd'\nversion='0.1.0'\nedition='2021'\n[dev-dependencies]\napp={path='..'}\ntestonly={path='../testonly'}\n",
+    );
+    write(p.root.join("src/lib.rs"), "pub use leaf::value;");
+    write(
+        p.root.join("testonly/Cargo.toml"),
+        "[package]\nname='testonly'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let fixture = p.root.join("testonly/src/value");
+    write(&fixture, "old");
+    write(
+        p.root.join("testonly/src/lib.rs"),
+        "pub const VALUE: &str = include_str!(\"value\");",
+    );
+    write(
+        p.root.join("bdd/tests/bdd.rs"),
+        "#[test] fn content() { assert_eq!(testonly::VALUE, app::value()); }",
+    );
+    let server = ["build", "--bin", "app"];
+    let bdd = [
+        "test",
+        "-p",
+        "bdd",
+        "--test",
+        "bdd",
+        "--no-run",
+        "--message-format=json",
+    ];
+    p.run(&server);
+    p.run(&bdd);
+    let target = p.root.join("target");
+    let marker = |name: &str| {
+        target.join(
+            files_of(&target)
+                .into_iter()
+                .find(|path| path.file_name() == Some(OsStr::new(name)))
+                .unwrap(),
+        )
+    };
+    let server_only = marker("dep-bin-app");
+    let shared = marker("dep-lib-leaf");
+    write(&fixture, "new");
+    make_old(&fixture);
+    write(
+        p.root.join("src/lib.rs"),
+        "pub fn value() -> &'static str { \"new\" }",
+    );
+    p.run(&server);
+    let mtime = |file: &Path| fs::metadata(file).unwrap().modified().unwrap();
+    let shared_time = mtime(&shared);
+    let server_time = mtime(&server_only);
+    let result = p.run(&bdd);
+    let report = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    let why = report();
+    assert!(
+        why.contains("verified files from another Cargo command"),
+        "{why}"
+    );
+    assert!(
+        why.contains("fingerprints from the previous selection"),
+        "{why}"
+    );
+    assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
+    assert_eq!(mtime(&shared), shared_time);
+    let exe: PathBuf = std::str::from_utf8(&result.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| value["target"]["name"] == "bdd")
+        .unwrap()["executable"]
+        .as_str()
+        .unwrap()
+        .into();
+    success(&mut Command::new(exe));
+
+    // Without a usable server build, preflight still only invalidates what
+    // BDD selected. Its record includes the server binary's fingerprint too.
+    write(&config, "# changed\n");
+    p.run(&bdd);
+    let why = report();
+    assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
+    assert_eq!(mtime(&server_only), server_time);
+}
+
 /// A rechecked build starts Cargo a second time in one process. A stop
 /// that comes during the second run goes to that Cargo. The handler was
 /// once set at the first run alone, with the first Cargo's process id, so

@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-11 · a test built after its server in the same target
+
+ShiftUp’s b31 BDD job spent 362.562 seconds in Cargo and another 55.174 seconds after Jato found an unverified walkdir fingerprint. In an isolated Cargo project, building the server and test, editing the server and repeating both commands reproduced the warning when the test selected one additional library. The trace identified a verified server build as the second test’s starting point. The b31 excerpt did not retain that decision.
+
+Mixed build records now have a bounded auxiliary bitmap identifying the Cargo fingerprints observed for their own selection. It is checked against the verified manifest key and used only to ask Cargo to recheck units. A prior selection’s matching fingerprints can be removed under the profile lock even when another command supplies the verified start, leaving its inputs and outputs intact. The target report identifies the borrowed start and retains the path of the fingerprint that triggered a second pass.
+
+The release binary asked for two uncovered fingerprints before Cargo ran and used one pass in the fixture. Starting with a mixed record written by 0.22.36 exercised the fallback and kept the walkdir warning in the target report.
+
 ## 2026-12-11 · wait for active builds before replacing Jato
 
 A merge gate measured different Jato identities before and after its prebuild when a source install replaced the executable in between. The managed installer now takes an exclusive POSIX record lock and logs the wait and admission. Builds and diagnostics share that lock across targets and caches. A process handing off to native Cargo keeps its lock through exec. On Linux, a build that loaded the old image while an install was publishing checks its inode after admission and starts the installed image.

@@ -14,6 +14,10 @@
 - [x] Shrink dev build and cache footprint: tighten default incremental sweeping (`JATO_KEEP_INCREMENTAL=1`, `JATO_INCREMENTAL_MAX_AGE=12h`, `JATO_TARGET_INCREMENTAL_MAX_BYTES=2GiB`, dedicated `JATO_RA_INCREMENTAL_MAX_BYTES=1GiB`, `JATO_RA_TARGET_MAX_AGE=3d`), auto-reclaim orphaned pre-v2 `JATOROOT` `<cache>/store/` pack directories inline (`src/cas.rs`), and add `split-debuginfo = "unpacked"` to `jato dev` (`src/dev.rs`).
 - [x] Update `skills/jato/SKILL.md` with workspace feature-unification guidance, checkout-path literal pinning avoidance, `jato diag` metadata-first iteration, slim `jato dev` profile, and updated `direct_test` / sweep behavior.
 
+## 0.22.37
+
+- [x] Recheck test-only dependencies on the first pass when a server prebuild supplies the shared units. Exercise a backdated test-only input, the built executable, a shared fingerprint, and a server-only fingerprint carried by the test record.
+
 ## 0.22.36
 
 - [x] Serialize shared-account installs with active builds and tests, and document how a gate can protect its before/after identity checks. Exercise a real Cargo install, concurrent builds in separate caches, a native test handoff, a waiting old image, and failed publication.

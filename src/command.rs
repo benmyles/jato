@@ -2348,11 +2348,52 @@ fn cargo_dep_marker(path: &Path) -> bool {
     cargo_dep_unit(path).is_some()
 }
 
-/// With no verified start, every pre-existing fingerprint Cargo accepts
-/// would force the whole selection to run again. Look at the last record of
-/// this command in this target for fingerprints Cargo itself wrote. They
-/// tell us which units to request again, never which units to trust.
-pub(crate) fn recheck_previous_selection(job: &Job, store: &mut Store, recipe: &Digest) {
+/// A build based on another selection carries Cargo files from both. Keep
+/// the indices of the fingerprints this Cargo actually examined in a bounded
+/// hint tied to the verified manifest. Missing hints only cost a retry.
+fn note_selected_markers(
+    store: &Store,
+    key: &Digest,
+    manifest: &Manifest,
+    target: &Path,
+    report: &Report,
+) {
+    let len = manifest.ours.len().div_ceil(8);
+    if len > 64 * 1024 {
+        return;
+    }
+    let mut selected = vec![0u8; len];
+    for (bit, &index) in manifest.ours.iter().enumerate() {
+        let output = &manifest.outputs[index as usize];
+        if output.root == roots::TARGET
+            && cargo_dep_marker(&output.path)
+            && report
+                .paths
+                .get(&target.join(&output.path))
+                .is_some_and(|a| a.own_read || a.own_wrote)
+        {
+            selected[bit / 8] |= 1 << (bit % 8);
+        }
+    }
+    let stamp = blake3::keyed_hash(key, &selected);
+    selected.extend_from_slice(stamp.as_bytes());
+    store.put_aux(crate::index::AUX_KIND_TEST_MARKERS, key, &selected);
+}
+
+/// Request previously selected units whose markers this start cannot vouch
+/// for. Historical fingerprints tell us what to recheck, never what to trust.
+pub(crate) fn recheck_previous_selection(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    start: Option<&Start>,
+) {
+    if let Some(start) = start {
+        if !start.other {
+            return;
+        }
+        job.explain("using verified files from another Cargo command for this selection");
+    }
     let Some(target) = job.roots.path(roots::TARGET) else {
         return;
     };
@@ -2372,16 +2413,52 @@ pub(crate) fn recheck_previous_selection(job: &Job, store: &mut Store, recipe: &
     else {
         return;
     };
-    // Borrowed builds can contain Cargo outputs from a different selection.
-    if !manifest.theirs.is_empty() {
-        return;
-    }
+    let selected = if manifest.theirs.is_empty() {
+        None
+    } else {
+        let Some((_, bytes)) = store.get_aux(crate::index::AUX_KIND_TEST_MARKERS, &key) else {
+            return;
+        };
+        let Some((bits, stamp)) = bytes.split_at_checked(manifest.ours.len().div_ceil(8)) else {
+            return;
+        };
+        if blake3::keyed_hash(&key, bits).as_bytes() != stamp {
+            return;
+        }
+        Some(bytes)
+    };
+    // The selected start owns these paths. Leave them to its normal
+    // placement and verification, including any inherited prerequisites.
+    let protected: HashSet<&Path> = start
+        .into_iter()
+        .flat_map(|s| {
+            s.manifest
+                .outputs
+                .iter()
+                .filter(|o| o.root == roots::TARGET)
+                .map(|o| o.path.as_path())
+                .chain(
+                    s.manifest
+                        .inputs
+                        .iter()
+                        .filter(|i| i.root == roots::TARGET)
+                        .map(|i| i.path.as_path()),
+                )
+                .filter(|p| cargo_dep_marker(p))
+        })
+        .collect();
     let markers: Vec<_> = manifest
         .ours
         .iter()
-        .filter_map(|&i| {
+        .enumerate()
+        .filter(|(bit, _)| {
+            selected
+                .as_ref()
+                .is_none_or(|bits| bits[bit / 8] & (1 << (bit % 8)) != 0)
+        })
+        .filter_map(|(_, &i)| {
             let output = manifest.outputs.get(i as usize)?;
-            if output.root != roots::TARGET {
+            if output.root != roots::TARGET || protected.contains(output.path.as_path()) {
                 return None;
             }
             let (profile, _) = cargo_dep_unit(&output.path)?;
@@ -2546,13 +2623,12 @@ pub fn recheck_target_units(job: &Job, report: &Report, start: Option<&Start>) -
     };
     // Cargo is about to run a second time and name every selected unit as
     // "Compiling": the person is told why, whatever JATO_LOG says.
-    tell(
-        job.name(),
-        format_args!(
-            "Cargo used a pre-existing freshness record at {} without a verified compilation; rechecking the selected units, so Cargo runs once more",
-            unknown.display()
-        ),
+    let reason = format!(
+        "Cargo used a pre-existing freshness record at {} without a verified compilation; rechecking the selected units, so Cargo runs once more",
+        unknown.display()
     );
+    job.explain(&reason);
+    tell(job.name(), &reason);
     let root = target.canonicalize()?;
     for path in markers {
         let parent = match path.parent().unwrap().canonicalize() {
@@ -6947,6 +7023,12 @@ pub fn record(
             }
             if job.scope == Scope::Build {
                 note_build(roots, recipe, &key);
+                if !manifest.theirs.is_empty()
+                    && job.verify_target_units()
+                    && let Some(target) = roots.path(roots::TARGET)
+                {
+                    note_selected_markers(store, &key, &manifest, target, report);
+                }
                 let (env_tag, kind) = build_profile_tag(job);
                 store.note_whole_build(recipe, &key, manifest.outputs.len(), &env_tag, kind);
             }
