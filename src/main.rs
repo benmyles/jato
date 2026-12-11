@@ -43,6 +43,7 @@ mod diag {
     }
 }
 mod facts;
+mod install_lock;
 mod jobs;
 mod manifest;
 mod mount;
@@ -922,6 +923,7 @@ fn build_only_run_variants(args: &[OsString], at: usize) -> Vec<Vec<OsString>> {
 /// that goes on to run what it built has its build filled in or made first,
 /// so that it too is recorded as a whole, and is then left to Cargo.
 fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
+    install_lock::enter()?;
     let sub = subcommand(args);
     if let Some((
         _,
@@ -1616,7 +1618,10 @@ fn run() -> Result<i32> {
         }
         Some("watch") => return watch::run(&args[1..], options),
         Some("rust-analyzer") => return ra::main(&args[1..]),
-        Some("diag") => return diag::cli_diag(&args[1..]),
+        Some("diag") => {
+            install_lock::enter()?;
+            return diag::cli_diag(&args[1..]);
+        }
         Some("def") => return ra::cli_def(&args[1..]),
         Some("refs") => return ra::cli_refs(&args[1..]),
         Some("hover") => return ra::cli_hover(&args[1..]),

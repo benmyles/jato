@@ -60,6 +60,8 @@ With Jato 0.22.25 or newer, prefix individual Cargo commands with `JATO_ACCELERA
 
 ## On a build server
 
+For shared-account upgrades from a Jato checkout, use `just install` or `./scripts/install-bin`. Starting with 0.22.36, builds and the managed installer coordinate through `~/.local/state/jato/install.lock` across caches. For a gate that samples toolchain identity before and after several commands, take a shared POSIX record lock on that file in the gate owner across both samples. Coordinate the first upgrade from an earlier release with active users.
+
 - Keep the cache and the checkouts on a filesystem that clones files, Btrfs or XFS: a build is then put back without copying anything, and target directories share their room with the cache. `jato stats` says which the cache directory is on.
 - On a high-RAM server without reflinks (such as ext4), set a memory budget (`jato memory 64GiB` or `JATO_MEMORY=64GiB`) so hot objects stay uncompressed in the Linux page cache and restore via single-pass SIMD BLAKE3 at memory bandwidth (~0.7–1.3 s for 21 GiB on ext4).
 

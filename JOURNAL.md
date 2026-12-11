@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-11 · wait for active builds before replacing Jato
+
+A merge gate measured different Jato identities before and after its prebuild when a source install replaced the executable in between. The managed installer now takes an exclusive POSIX record lock and logs the wait and admission. Builds and diagnostics share that lock across targets and caches. A process handing off to native Cargo keeps its lock through exec. On Linux, a build that loaded the old image while an install was publishing checks its inode after admission and starts the installed image.
+
+The regression holds a real build and a native Cargo test in separate targets and caches, then holds the outer gate through its identity check. It runs the managed installer on a small Cargo package, starts another command during publication, and checks the replacement image and recovery from a failed install. The lock governs command admission and publication, outside the cache record format.
+
 ## 2026-12-11 · verify a repeated test selection on the first Cargo pass
 
 ShiftUp’s BDD build spent 5m39s in a second Cargo invocation after a whole-build miss across checkouts. The first pass used a pre-existing `dep-lib-markup5ever` from the persistent target. Cargo had skipped that compilation, so the first pass had no observations establishing its inputs.

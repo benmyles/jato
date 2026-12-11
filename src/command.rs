@@ -65,6 +65,7 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 }
 
 pub fn passthrough(mut cmd: Command) -> Result<i32> {
+    crate::install_lock::retain_for_exec()?;
     Err(cmd.exec()).context("starting the original command")
 }
 

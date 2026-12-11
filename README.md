@@ -115,6 +115,29 @@ Or install both `jato` and the coding-agent skills together with [`just`](https:
 just install
 ```
 
+### Upgrading a shared installation
+
+Use `just install` (binary and skills), `just install-bin`, or `./scripts/install-bin` for shared-account source upgrades. These installers create `~/.local/state/jato/install.lock`, log when they wait, and log the UTC time when they acquire the exclusive lock and start Cargo. Cargo keeps the lock through publication. Direct archive copies and bare `cargo install` bypass this coordination.
+
+Starting with 0.22.36, Cargo commands and diagnostics open the same file and hold a shared lock. The first such command creates the file if needed. For read-only home mounts, provision the file in the shared home before starting builds. Builds can overlap each other, including builds using separate targets or caches. A native Cargo handoff keeps the lock through test execution. Idle watchers and analyzer daemons can stay running. For the first upgrade from an older release, arrange a quiet interval with users of that installation.
+
+A gate that samples the executable identity outside a Jato command needs to cover the gap between commands as well. Hold a shared **POSIX record lock** on the same file in the gate owner, from before the first sample until after the final check.
+
+```python
+import fcntl
+from pathlib import Path
+
+lock = Path.home() / ".local/state/jato/install.lock"
+lock.parent.mkdir(parents=True, exist_ok=True)
+with lock.open("a+b") as handle:
+    fcntl.lockf(handle, fcntl.LOCK_SH)
+    before = toolchain_identity()
+    run_gate()
+    check_toolchain_identity(before)
+```
+
+Keep the lock file at its original path and inode. Python’s `lockf` uses the POSIX protocol. The Linux `flock` command uses a separate protocol by default.
+
 ### Coding agent skill
 
 To teach Claude Code, Codex, Pi, or Antigravity how to use Jato in your repositories:

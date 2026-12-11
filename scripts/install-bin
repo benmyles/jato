@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Wait for this account's Jato builds and gates, then let Cargo install."""
+
+import errno
+import fcntl
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+import stat
+import sys
+
+
+def report(message):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    print(f"jato install [{now}] {message}", file=sys.stderr, flush=True)
+
+
+def main():
+    path = Path.home() / ".local/state/jato/install.lock"
+    if not path.is_absolute():
+        sys.exit("jato install requires an absolute home directory")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        sys.exit(f"jato install expected a regular file at {path}")
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        if error.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        report("waiting for active Jato commands, gates or another installer")
+        fcntl.lockf(fd, fcntl.LOCK_EX)
+    report("exclusive install lock acquired, proceeding with cargo install")
+    # Cargo owns the lock until it finishes publication, including if the
+    # invoking terminal or just process exits. Its children cannot retain it.
+    os.set_inheritable(fd, True)
+    os.execvp("cargo", ["cargo", "install", "--locked", "--path", ".", "--force"])
+
+
+if __name__ == "__main__":
+    main()

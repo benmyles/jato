@@ -10548,6 +10548,19 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn managed_install_waits_for_builds_native_tests_and_gate_identity_checks() {
+    let temp = scratch();
+    success(
+        Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/install_lock.py"))
+            .arg(temp.path())
+            .arg(env!("CARGO_BIN_EXE_jato"))
+            .arg(env!("CARGO")),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn edited_split_debug_units_keep_the_companions_referenced_by_the_linked_program() {
     if !observes() {
         return;
