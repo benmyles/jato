@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-11 · opt out of the Cargo diagnostics fallback
+
+Olo reported that a targeted diagnostics fallback ran a workspace build script that packaged two release binaries and held the target lock. `jato diag --no-fallback` returns exit 2 and the reason when direct diagnostics are unavailable. The regression uses a Cargo build script with a visible side effect, then checks a type error from the recorded plan.
+
 ## 2026-12-11 · keep the verified parts of a test build that runs compiler probes
 
 Olo ran the same three AppServer test targets twice. Cargo found every unit fresh on the second invocation, but Jato had kept no whole-build record and asked Cargo to recheck 496 units. The build script for `io-lifetimes` passed source to rustc on stdin. On a warm build, rustc inspected the previous `librust_out.rmeta` before replacing it. The linker for the `libudev-sys` probe also read its previous output before replacing it.

@@ -200,6 +200,7 @@ Use direct incremental compiler diagnostics (`jato diag`) and the warm shared da
 ```bash
 jato diag                                # Direct incremental rustc check on git-edited Rust files
 jato diag src/lib.rs --json              # Structured compiler diagnostics for specific files
+jato diag --no-fallback src/lib.rs       # Between edits, skip the Cargo fallback
 jato diag --clippy src/lib.rs            # Direct incremental clippy-driver diagnostics
 jato diag --clippy --no-deps -p my-crate --all-targets -- -D warnings  # Direct clippy lint gate
 jato diag -p my-crate                    # Direct package check (lib + bins; add --all-targets for tests)
@@ -209,6 +210,8 @@ jato hover src/lib.rs:42:12              # Type signature & doc comments
 jato symbols src/lib.rs                  # File outline (<15 ms warm)
 jato symbols --query ParseError          # Workspace symbol search
 ```
+
+Use `--no-fallback` when a between-edits check must leave Cargo builds to your gate. It works with both rustc and `--clippy`. If a direct check cannot give a verdict, Jato skips the Cargo fallback and exits 2. Text output gives the reason. With `--json`, look for `"compiler_check": "incomplete"` and `fallback_reason`. A direct check that finds a compiler error exits 1, and a complete clean check exits 0.
 
 ---
 
@@ -272,6 +275,8 @@ Starting with 0.22.33, a build whose build script starts a Cargo of its own, wit
 When a test build misses in a populated target, Cargo can call an existing library fresh even after a backdated source edit. Jato looks for the previous build of the same command in this target. Under Cargo’s profile locks, it removes matching fingerprints for previously selected units that need verification. Cargo requests those units on its first pass. Jato can then observe the compilation or serve a verified compiler-cache hit.
 
 Starting with 0.22.37, this also works when the test starts from another command’s verified build. For example, a server build can supply shared libraries while Cargo rechecks libraries used only by the integration test. When a recorded build includes borrowed units, Jato saves which fingerprints that Cargo invocation examined. Older mixed records and records whose selection information has expired can still require a second pass. A changed selection may also require Cargo to refresh a fingerprint on its next use.
+
+Starting with 0.22.38, a build script that probes and replaces an ordinary file in its `OUT_DIR` can leave a partial test-build record. Cargo reruns each script and compilation whose result depended on the previous file. The first invocation of a selection after upgrading creates a new test-build record.
 
 `jato why --target-dir DIR` reports when Jato uses another command’s verified files and how many fingerprints it removed before Cargo ran. If Cargo accepts a fingerprint whose provenance Jato still cannot verify, the report and stderr give its path. Jato then rechecks the selected units. Each `Cargo ran cargo_ms=` line gives one pass’s elapsed time. `jato stats` counts these retries as `test_build_rechecked`.
 

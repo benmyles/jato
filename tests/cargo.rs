@@ -11030,7 +11030,7 @@ fn diag_explicit_files_scope_targets_and_chain_workspace_crates() {
         "pub fn ok() -> &'static str { \"str\" }\n",
     );
     let out = base_cmd()
-        .args(["diag", "crates/beta/src/lib.rs", "--json"])
+        .args(["diag", "--no-fallback", "crates/beta/src/lib.rs", "--json"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -11651,6 +11651,14 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
         repo.join("crates/db/build.rs"),
         "fn main() {\n    println!(\"cargo:rustc-env=DB_BUILD_TABLES=users posts items\");\n}\n",
     );
+    let skipped = cmd_in(&repo)
+        .args(["diag", "--no-fallback", "crates/db/src/lib.rs", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(skipped.status.code(), Some(2), "{skipped:?}");
+    let skipped: Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    assert_eq!(skipped["compiler_check"], "incomplete");
+    assert_eq!(skipped["fallback_reason"], "structural guard file changed");
     let out = cmd_in(&repo)
         .args(["diag", "crates/db/src/lib.rs", "--json"])
         .output()
@@ -11662,6 +11670,63 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
         val["fallback_reason"], "structural guard file changed",
         "{val}"
     );
+}
+
+#[test]
+fn diag_no_fallback_leaves_cargo_build_scripts_for_an_explicit_check() {
+    let p = Project::new();
+    let marker = p.root.join("build-script-ran");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() { std::fs::write("build-script-ran", "ran").unwrap(); }"#,
+    );
+
+    let cold = p
+        .command()
+        .args([
+            "diag",
+            "--no-fallback",
+            "--errors-only",
+            "--json",
+            "src/main.rs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cold.status.code(), Some(2), "{cold:?}");
+    let report: Value = serde_json::from_slice(&cold.stdout).unwrap();
+    assert_eq!(report["compiler_check"], "incomplete");
+    assert_eq!(report["fallback_reason"], "no recorded CheckPlan");
+    assert_eq!(
+        report["unverified_files"],
+        serde_json::json!(["src/main.rs"])
+    );
+    assert_eq!(report["files_checked"], 0);
+
+    let clippy = p
+        .command()
+        .args(["diag", "--clippy", "--no-fallback", "-p", "app"])
+        .output()
+        .unwrap();
+    assert_eq!(clippy.status.code(), Some(2), "{clippy:?}");
+    assert!(String::from_utf8_lossy(&clippy.stderr).contains("no recorded CheckPlan"));
+    for flag in ["--check", "--rustc"] {
+        let conflict = p
+            .command()
+            .args(["diag", flag, "--no-fallback"])
+            .output()
+            .unwrap();
+        assert!(!conflict.status.success());
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("--no-fallback conflicts"));
+    }
+    assert!(!marker.exists());
+    assert_eq!(p.count("diag_cargo"), 0);
+
+    let checked = p.run(&["diag", "--json", "src/main.rs"]);
+    let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(report["compiler_check"], "passed");
+    assert_eq!(report["fallback_reason"], "no recorded CheckPlan");
+    assert!(marker.exists());
+    assert!(p.count("diag_cargo") > 0);
 }
 
 #[test]

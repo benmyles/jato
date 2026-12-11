@@ -85,6 +85,7 @@ Options:
   --all-targets               Also check test, example, and bench targets
   --clippy                    Run clippy lint diagnostics (`clippy-driver` / `jato clippy`)
   --no-deps                   With `--clippy`, skip linting dependency crates
+  --no-fallback               Skip the Cargo check or clippy fallback (exit 2 if direct diagnostics are unavailable)
   --check, --rustc            Force a full Cargo check on saved files on disk
   -p, --package SPEC          Check specific Cargo package(s) (repeatable; lib and bins unless --all-targets)
   --errors-only               Only report error-severity diagnostics
@@ -8006,6 +8007,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let mut workspace_all = false;
     let mut all_targets = false;
     let mut force_check = false;
+    let mut no_fallback = false;
     let mut want_clippy = false;
     let mut want_no_deps = false;
     let mut extra_args: Vec<OsString> = Vec::new();
@@ -8027,6 +8029,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             "--workspace" | "--all" => workspace_all = true,
             "--all-targets" => all_targets = true,
             "--check" | "--rustc" => force_check = true,
+            "--no-fallback" => no_fallback = true,
             "--clippy" => want_clippy = true,
             "--no-deps" => want_no_deps = true,
             "--" => {
@@ -8075,6 +8078,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         i += 1;
     }
 
+    if force_check && no_fallback {
+        bail!("--no-fallback conflicts with --check and --rustc, which require Cargo");
+    }
     if !packages.is_empty() && workspace_all {
         bail!("choose either --workspace or --package for diagnostics");
     }
@@ -8162,8 +8168,11 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         .filter_map(|p| fs::metadata(p).ok().map(|m| (p.clone(), Stamp::of(&m))))
         .collect();
 
-    let run_res: Result<DiagRunResult> = (|| {
-        if !force_check {
+    let run_res: Result<DirectOutcome> = (|| {
+        let fallback_reason = if force_check {
+            store.count("diag_fb_forced", 1);
+            None
+        } else {
             match try_direct_diag(
                 &mut store,
                 &workspace_root,
@@ -8179,63 +8188,66 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 &editor_buffers,
                 editor_overlay.as_ref(),
             )? {
-                DirectOutcome::Complete(res) => Ok(*res),
+                complete @ DirectOutcome::Complete(_) => return Ok(complete),
+                skipped @ DirectOutcome::Fallback(_) if no_fallback => return Ok(skipped),
                 DirectOutcome::Fallback(reason) => {
                     store.count(fallback_counter(reason), 1);
                     crate::command::log("diag", format_args!("Cargo fallback: {reason}"));
-                    let force_all_targets = matches!(
-                        reason,
-                        "missing upstream workspace CheckPlan" | "missing test-harness CheckPlan"
-                    ) && (all_targets
-                        || (packages.is_empty() && !workspace_all));
-                    let mut res = run_cargo_diag(
-                        &mut store,
-                        &workspace_root,
-                        &canon_cwd,
-                        &target_files,
-                        &packages,
-                        manifest_path.as_deref(),
-                        false,
-                        all_targets,
-                        force_all_targets,
-                        want_clippy,
-                        want_no_deps,
-                        &extra_args,
-                        max_sev,
-                        &budget,
-                        &editor_buffers,
-                        editor_overlay.as_ref(),
-                    )?;
-                    res.fallback_reason = Some(reason);
-                    Ok(res)
+                    Some(reason)
                 }
             }
-        } else {
-            store.count("diag_fb_forced", 1);
-            run_cargo_diag(
-                &mut store,
-                &workspace_root,
-                &canon_cwd,
-                &target_files,
-                &packages,
-                manifest_path.as_deref(),
-                true,
-                all_targets,
-                false,
-                want_clippy,
-                want_no_deps,
-                &extra_args,
-                max_sev,
-                &budget,
-                &editor_buffers,
-                None,
-            )
-        }
+        };
+        let force_all_targets = matches!(
+            fallback_reason,
+            Some("missing upstream workspace CheckPlan" | "missing test-harness CheckPlan")
+        ) && (all_targets || (packages.is_empty() && !workspace_all));
+        let mut res = run_cargo_diag(
+            &mut store,
+            &workspace_root,
+            &canon_cwd,
+            &target_files,
+            &packages,
+            manifest_path.as_deref(),
+            force_check,
+            all_targets,
+            force_all_targets,
+            want_clippy,
+            want_no_deps,
+            &extra_args,
+            max_sev,
+            &budget,
+            &editor_buffers,
+            editor_overlay.as_ref(),
+        )?;
+        res.fallback_reason = fallback_reason;
+        Ok(DirectOutcome::Complete(Box::new(res)))
     })();
     if budget.was_slow_reported() {
         store.count("diag_slow_goal", 1);
     }
-    let run = run_res?;
+    let run = match run_res? {
+        DirectOutcome::Complete(run) => run,
+        DirectOutcome::Fallback(reason) => {
+            if json_out {
+                let payload = json!({
+                    "workspace": workspace_root,
+                    "mode": "direct-unavailable",
+                    "compiler_check": "incomplete",
+                    "fallback_reason": reason,
+                    "files_checked": 0,
+                    "unverified_files": target_files.iter().map(|p| display_path(p, &canon_cwd)).collect::<Vec<_>>(),
+                    "diagnostics": [],
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                eprintln!(
+                    "Diagnostics incomplete: {reason}. Cargo fallback disabled by --no-fallback."
+                );
+            }
+            return Ok(2);
+        }
+    };
 
     // Confirm no selected saved file changed on disk mid-run, and no dirty
     // editor buffer changed mid-run.
