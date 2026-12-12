@@ -18,8 +18,9 @@ use crate::scan::Digest;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ENTRY_OVERHEAD: u64 = 512;
@@ -192,7 +193,11 @@ impl Drop for WriterTiming {
                 capacity.elapsed.as_micros(),
                 capacity.entries,
                 capacity.pending,
-                variants.unlinks + capacity.unlinks,
+                if self.committed {
+                    variants.unlinks + capacity.unlinks
+                } else {
+                    0
+                },
                 (variants.unlink_time + capacity.unlink_time).as_micros(),
             );
             crate::command::log("index-trim", &detail);
@@ -280,6 +285,12 @@ impl<'env> WriteGuard<'env> {
         let mut attempted_sync = false;
         if committed.is_ok() {
             on_commit();
+            // No new writer can adopt these names until the OFD lease
+            // drops. An abort leaves all previously published files intact.
+            if let Some((variants, capacity)) = &mut timing.removals {
+                variants.unlink_committed();
+                capacity.unlink_committed();
+            }
             timing.committed = true;
             stamps.sync_if_due(force, || {
                 attempted_sync = true;
@@ -890,18 +901,12 @@ pub fn set_entry_lru_bytes(
     )
 }
 
-/// Remove an entry, its `builds` seeds, and every object whose refcount hits 0.
-pub fn remove_entry(rw: &mut RwTxn<'_>, tables: &Tables, dir: &Path, key: &Digest) -> Result<bool> {
-    remove_entry_with(rw, tables, key, |digest, obj| {
-        let _ = fs::remove_file(object_path(dir, digest, obj.packed));
-    })
-}
-
+/// The caller owns cleanup of orphaned files after committing the rows.
 pub(crate) fn remove_entry_with(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
     key: &Digest,
-    mut unlink: impl FnMut(&Digest, &ObjectRow),
+    mut orphan: impl FnMut(&Digest, &ObjectRow) -> Result<()>,
 ) -> Result<bool> {
     let Some(row) = rw.get(tables.entries, key)?.and_then(EntryRow::decode) else {
         return Ok(false);
@@ -934,7 +939,7 @@ pub(crate) fn remove_entry_with(
         };
         if obj.refcount <= 1 {
             let _ = rw.del(tables.objects, &digest)?;
-            unlink(&digest, &obj);
+            orphan(&digest, &obj)?;
             freed = freed.saturating_add(obj.stored);
             stored_delta -= obj.stored as i64;
             logical_delta -= obj.size as i64;
@@ -967,7 +972,67 @@ pub(crate) fn remove_entry_with(
     Ok(true)
 }
 
+/// Keep small trims in memory. Explicit GC can drop millions of objects,
+/// so spill complete batches to an anonymous file in the cache. Only a
+/// verified batch may supply names for deletion. Any unreadable remainder
+/// is unindexed and will be collected by the ordinary stray sweep.
+const UNLINK_BATCH: usize = 8192;
+
 #[derive(Default)]
+struct PendingUnlinks {
+    dir: PathBuf,
+    records: Vec<[u8; 33]>,
+    spill: Option<fs::File>,
+}
+
+impl PendingUnlinks {
+    fn push(&mut self, digest: &Digest, packed: bool) -> std::io::Result<()> {
+        if self.records.len() == UNLINK_BATCH {
+            if self.spill.is_none() {
+                self.spill = Some(tempfile::tempfile_in(&self.dir)?);
+            }
+            let file = self.spill.as_mut().unwrap();
+            let batch = self.records.as_flattened();
+            file.write_all(blake3::hash(batch).as_bytes())?;
+            file.write_all(batch)?;
+            self.records.clear();
+        }
+        let mut record = [0; 33];
+        record[..32].copy_from_slice(digest);
+        record[32] = u8::from(packed);
+        self.records.push(record);
+        Ok(())
+    }
+
+    fn unlink(mut self) -> u64 {
+        let unlink = |records: &[[u8; 33]]| {
+            for record in records {
+                let (digest, packed) = record.split_first_chunk::<32>().unwrap();
+                let _ = fs::remove_file(object_path(&self.dir, digest, packed[0] != 0));
+            }
+        };
+        unlink(&self.records);
+        let mut attempts = self.records.len() as u64;
+        if let Some(mut file) = self.spill
+            && file.rewind().is_ok()
+        {
+            self.records.resize(UNLINK_BATCH, [0; 33]);
+            let mut checksum = [0; 32];
+            while file.read_exact(&mut checksum).is_ok() {
+                let bytes = self.records.as_flattened_mut();
+                if file.read_exact(bytes).is_err() || blake3::hash(bytes).as_bytes() != &checksum {
+                    break;
+                }
+                unlink(&self.records);
+                attempts += UNLINK_BATCH as u64;
+            }
+        }
+        attempts
+    }
+}
+
+#[derive(Default)]
+#[must_use = "pass removals to WriteGuard::record_removals before committing"]
 pub struct Removals {
     pub entries: u64,
     pub pending: bool,
@@ -975,9 +1040,18 @@ pub struct Removals {
     elapsed: Duration,
     unlinks: u64,
     unlink_time: Duration,
+    files: Option<Box<PendingUnlinks>>,
 }
 
 impl Removals {
+    pub fn retire(rw: &mut RwTxn<'_>, tables: &Tables, dir: &Path, key: &Digest) -> Result<Self> {
+        let started = Instant::now();
+        let mut removed = Self::default();
+        removed.remove(rw, tables, dir, key)?;
+        removed.elapsed = started.elapsed();
+        Ok(removed)
+    }
+
     fn remove(
         &mut self,
         rw: &mut RwTxn<'_>,
@@ -986,14 +1060,51 @@ impl Removals {
         key: &Digest,
     ) -> Result<bool> {
         let removed = remove_entry_with(rw, tables, key, |digest, obj| {
-            let path = object_path(dir, digest, obj.packed);
-            let started = Instant::now();
-            let _ = fs::remove_file(path);
-            self.unlink_time += started.elapsed();
+            let files = self.files.get_or_insert_with(|| {
+                Box::new(PendingUnlinks {
+                    dir: dir.to_owned(),
+                    ..PendingUnlinks::default()
+                })
+            });
+            files.push(digest, obj.packed)?;
             self.unlinks += 1;
+            Ok(())
         })?;
         self.entries += u64::from(removed);
         Ok(removed)
+    }
+
+    pub fn replace_state(
+        &mut self,
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        dir: &Path,
+        recipe: &Digest,
+        published: &Digest,
+        earlier: &[crate::cas::Candidate],
+    ) -> Result<()> {
+        let started = Instant::now();
+        for old in earlier {
+            if old.key != *published
+                && rw
+                    .get(tables.entries, &old.key)?
+                    .and_then(EntryRow::decode)
+                    .is_some_and(|row| &row.recipe == recipe)
+            {
+                self.remove(rw, tables, dir, &old.key)?;
+            }
+        }
+        self.elapsed += started.elapsed();
+        Ok(())
+    }
+
+    fn unlink_committed(&mut self) {
+        if let Some(files) = self.files.take() {
+            let started = Instant::now();
+            self.unlinks = files.unlink();
+            self.unlink_time = started.elapsed();
+            self.elapsed += self.unlink_time;
+        }
     }
 }
 
@@ -1329,4 +1440,49 @@ pub fn aux_put(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn large_removals_spill_in_checked_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = object_path(dir.path(), &[1; 32], true);
+        let last = object_path(dir.path(), &[2; 32], false);
+        for path in [&first, &last] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        for corrupt in [false, true] {
+            let mut files = PendingUnlinks {
+                dir: dir.path().to_owned(),
+                ..PendingUnlinks::default()
+            };
+            fs::write(&first, b"packed").unwrap();
+            fs::write(&last, b"raw").unwrap();
+            for _ in 0..UNLINK_BATCH {
+                files.push(&[1; 32], true).unwrap();
+            }
+            files.push(&[2; 32], false).unwrap();
+            assert_eq!(files.records.len(), 1);
+            if corrupt {
+                // A bad record anywhere must disqualify the entire batch.
+                files
+                    .spill
+                    .as_ref()
+                    .unwrap()
+                    .write_all_at(&[3], 32)
+                    .unwrap();
+            }
+            assert!(first.exists() && last.exists());
+            assert_eq!(
+                files.unlink(),
+                if corrupt { 1 } else { UNLINK_BATCH as u64 + 1 }
+            );
+            assert_eq!(first.exists(), corrupt);
+            assert!(!last.exists());
+        }
+    }
 }

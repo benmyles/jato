@@ -589,7 +589,14 @@ pub struct PlanWrite {
 #[derive(Clone, Copy)]
 pub enum RecordIndex<'a> {
     Plans(&'a [PlanWrite]),
-    Build { env_tag: Digest, kind: u8 },
+    Build {
+        env_tag: Digest,
+        kind: u8,
+    },
+    State {
+        replace: &'a [Candidate],
+        origin: Option<&'a Path>,
+    },
 }
 
 /// A single run or test can open several short-lived stores. Keep only
@@ -3815,7 +3822,8 @@ impl Store {
         let dir = self.dir.clone();
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "retire")?;
-            index::remove_entry(&mut wg.tx, &self.tables, &dir, key)?;
+            let removed = index::Removals::retire(&mut wg.tx, &self.tables, &dir, key)?;
+            wg.record_removals(removed, Default::default());
             wg.commit_synced(&self.env, &self.stamps)?;
             Ok(())
         })();
@@ -4069,6 +4077,21 @@ impl Store {
             .collect();
         let write_secondary = |tx: &mut crate::mdbx::RwTxn<'_>| match secondary {
             RecordIndex::Plans(plans) => self.write_unit_plans(tx, plans),
+            RecordIndex::State { origin, .. } => {
+                if let Some(path) = origin
+                    && tx.exists(self.tables.entries, &key)?
+                {
+                    index::aux_put(
+                        tx,
+                        &self.tables,
+                        index::AUX_KIND_STATE_ORIGIN,
+                        &key,
+                        now() / 1_000_000,
+                        path.as_os_str().as_bytes(),
+                    )?;
+                }
+                Ok(())
+            }
             RecordIndex::Build { env_tag, kind } => {
                 // Capacity eviction can retire this very entry. Never
                 // replace a usable seed with a reference to a missing key.
@@ -4087,6 +4110,18 @@ impl Store {
                 Ok(())
             }
         };
+        // Charge only the net change before enforcing capacity. Keep
+        // sessions a concurrent publisher added while this one staged.
+        let replace_state =
+            |tx: &mut crate::mdbx::RwTxn<'_>, trimmed: &mut index::Removals| -> Result<()> {
+                if let RecordIndex::State { replace, .. } = secondary
+                    && !replace.is_empty()
+                    && tx.exists(self.tables.entries, &key)?
+                {
+                    trimmed.replace_state(tx, &self.tables, &dir, recipe, &key, replace)?;
+                }
+                Ok(())
+            };
         let time = now();
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "publish")?;
         let mut guard = CommitGuard::new();
@@ -4108,6 +4143,11 @@ impl Store {
                 &self.noted,
                 time,
             )?;
+            let mut replaced = index::Removals::default();
+            replace_state(&mut wg.tx, &mut replaced)?;
+            if replaced.entries > 0 {
+                wg.record_removals(replaced, Default::default());
+            }
             write_secondary(&mut wg.tx)?;
             wg.commit_synced(&self.env, &self.stamps)?;
             self.counts.clear();
@@ -4215,8 +4255,9 @@ impl Store {
         } else {
             variants
         };
-        let trimmed =
+        let mut trimmed =
             index::trim_recipe_variants(&mut wg.tx, &self.tables, &dir, recipe, variants)?;
+        replace_state(&mut wg.tx, &mut trimmed)?;
         let reasked_1h =
             index::take_evicted_key_within(&mut wg.tx, &self.tables, &key, time, 3_600_000_000)?;
         let evicted = evict_with_headroom(
@@ -4317,6 +4358,9 @@ impl Store {
         let time = now();
         let evicted = {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "prune")?;
+            // Sweep against the committed view. After trimming, an old
+            // object could look stray even though an abort still needs it.
+            sweep_strays(&wg.tx, &self.tables, &dir)?;
             let evicted =
                 evict_with_headroom(&mut wg.tx, &self.tables, &dir, limit, limit, false, time)?;
             index::expire_old_ran(
@@ -4325,9 +4369,10 @@ impl Store {
                 time - index::RAN_MAX_AGE_US,
                 usize::MAX,
             )?;
-            sweep_strays(&wg.tx, &self.tables, &dir)?;
+            let count = evicted.entries;
+            wg.record_removals(Default::default(), evicted);
             wg.commit_and_sync_now(&self.env, &self.stamps)?;
-            evicted.entries
+            count
         };
         let ra_sweep = crate::sweep::sweep_ra_targets(&dir, &HashSet::new());
         #[cfg(target_os = "linux")]
@@ -5557,10 +5602,35 @@ mod tests {
         );
         assert_eq!(store.whole_builds(&env_tag, &[9u8; 32]).unwrap().len(), 1);
 
+        // Neither a failed capacity trim nor a failed variant replacement
+        // may unlink the files of a record that survives the abort.
+        let object = object_path(&cache, &digest, staged[0].packed);
+        let bytes = fs::read(&object).unwrap();
+        for capacity in [true, false] {
+            let mut wg = WriteGuard::begin(&store.env, &cache, "test-abort").unwrap();
+            if capacity {
+                let evicted =
+                    index::evict_entries(&mut wg.tx, &store.tables, &cache, 0, 0, now()).unwrap();
+                assert_eq!(evicted.entries, 1);
+                wg.record_removals(Default::default(), evicted);
+            } else {
+                let trimmed =
+                    index::trim_recipe_variants(&mut wg.tx, &store.tables, &cache, &recipe, 0)
+                        .unwrap();
+                assert_eq!(trimmed.entries, 1);
+                wg.record_removals(trimmed, Default::default());
+            }
+            assert!(!wg.tx.exists(store.tables.entries, &key).unwrap());
+            drop(wg);
+            assert!(store.entry_still_present(&key));
+            assert_eq!(fs::read(&object).unwrap(), bytes);
+        }
+
         // Retiring the entry must also remove its `builds` row and object.
         store.retire(&key);
         assert_eq!(store.whole_builds(&env_tag, &[9u8; 32]).unwrap().len(), 0);
         assert!(!store.has_object(&digest));
+        assert!(!object.exists());
 
         // A failed commit referencing a missing second object must roll back
         // and clean up the first staged object file it moved into `objects/`.
@@ -6059,6 +6129,73 @@ mod tests {
     }
 
     #[test]
+    fn renewing_state_reclaims_old_bytes_before_capacity_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        store.env_limit = Some(32 * 1024);
+        let src = dir.path().join("work");
+        let detail = crate::command::encode_detail(0, &[42; 12 * 1024], &[]);
+        // The unrelated entry is oldest. Two lots of state and this entry
+        // exceed the budget, but replacing the old lot fits comfortably.
+        let unrelated = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        let keep = store
+            .commit("compiler", &[4; 32], &unrelated, &detail, 1, &mut [])
+            .unwrap()
+            .unwrap();
+        let recipe = [5; 32];
+        let mut previous = None;
+        for version in 1..=3 {
+            fs::write(&src, [version; 42]).unwrap();
+            let file = store.stage(&src, &Roots::default()).unwrap();
+            let path = object_path(&store.dir, &file.digest, file.packed);
+            let manifest = Manifest {
+                saved_at: u64::from(version),
+                saved: vec![crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path: src.clone(),
+                    digest: file.digest,
+                    size: file.size,
+                    mode: file.mode,
+                    encoding: file.encoding,
+                }],
+                detail: unrelated.detail,
+                ..Manifest::default()
+            };
+            let mut earlier = store.candidates(&recipe).unwrap();
+            // A malformed candidate list must never retire a different recipe.
+            earlier.extend(store.candidates(&[4; 32]).unwrap());
+            let secondary = RecordIndex::State {
+                replace: &earlier,
+                origin: None,
+            };
+            let CommitOutcome::Stored(key) = store
+                .commit_with_missing(
+                    "saved state",
+                    &recipe,
+                    &manifest,
+                    &detail,
+                    0,
+                    &mut [file],
+                    secondary,
+                )
+                .unwrap()
+            else {
+                panic!("saved state must fit")
+            };
+            assert!(store.entry_still_present(&keep));
+            assert!(store.entry_still_present(&key));
+            assert!(path.exists());
+            if let Some((old, old_path)) = previous.replace((key, path)) {
+                assert!(!store.entry_still_present(&old));
+                assert!(!old_path.exists());
+            }
+        }
+    }
+
+    #[test]
     fn small_capacity_trims_keep_the_regular_sync_schedule() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
@@ -6150,10 +6287,11 @@ mod tests {
                 n.pending,
                 index::usage_rw(&wg.tx, tables).unwrap() > limit - limit / 10 && n.entries != 0
             );
-            let n = (n.entries, n.force_sync);
+            let result = (n.entries, n.force_sync);
+            wg.record_removals(Default::default(), n);
             assert!(index::usage_rw(&wg.tx, tables).unwrap() <= limit);
             wg.commit_synced(&peer.env, &peer.stamps).unwrap();
-            n
+            result
         };
         let limit = 2048 * COST;
         assert_eq!(trim(limit), (64, false));
@@ -6279,6 +6417,7 @@ mod tests {
             )
             .unwrap();
             assert!(evicted.entries >= 1);
+            wg.record_removals(Default::default(), evicted);
             wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
         }
         assert!(
@@ -6521,6 +6660,7 @@ mod tests {
             )
             .unwrap();
             assert!(ev.entries >= 1);
+            wg.record_removals(Default::default(), ev);
             wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
         }
         assert!(

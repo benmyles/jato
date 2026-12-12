@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · rollback and compiler state renewal
+
+Aborting a trim left the cache entry intact but its object file missing. Both variant and capacity trims now defer deletion until the index commits, while the writer still excludes competing publishers. Large trims spill batches of 8,192 names to an anonymous file. A damaged batch is left for the stray sweep. The rollback test now reads the original bytes and checks that successful retirement removes the file.
+
+Replacing saved compiler state used to request the writer again to retire the previous session. One transaction now accounts for both sessions before enforcing capacity. The regression keeps an older unrelated entry in a 32 KiB cache across three renewals.
+
+Paired release binaries (88da2c5 and this change) ran one cold build and three edits of eight libraries linked by a single executable. Each pair ran concurrently in private targets and caches with the dev profile, four Cargo jobs, immediate state renewal and whole builds disabled. Every executable printed the expected sum and each build saved nine sessions. The cold builds each issued 21 writer requests. The edits fell from 27 to 18 requests apiece. Elapsed seconds were 7.60, 12.80, 3.99 before and 7.62, 6.68, 5.06 after. The timings varied too much to establish a speedup. The host had 64 x86_64 CPUs, Linux 7.3.4, Btrfs and rustc 1.100.1. One-minute load ranged from 201 to 228 at completion.
+
 ## 2026-12-12 · identify the missing upstream check
 
 Two builders saw `missing upstream workspace CheckPlan` in new worktrees. Direct diagnostics now name the unverified dependency when known. JSON keeps the reason and adds `upstream_crate`. A test builds the dependency outside Jato and edits it. The restricted command exits 2 and names the crate. Allowing Cargo verifies the edit and the next restricted call succeeds directly.

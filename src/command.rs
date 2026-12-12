@@ -7480,8 +7480,12 @@ pub fn keep_state(
         record.saved_at = now;
         let detail = encode_detail(0, b"", b"");
         record.detail = *blake3::hash(&detail).as_bytes();
-        let Some(new) = store
-            .commit(
+        let secondary = RecordIndex::State {
+            replace: if ranked { &[] } else { &earlier },
+            origin: (ranked && store.supports_clones()).then_some(session.as_path()),
+        };
+        match store
+            .commit_with_missing(
                 if ranked {
                     crate::incremental::PRODUCER
                 } else {
@@ -7492,23 +7496,16 @@ pub fn keep_state(
                 &detail,
                 0,
                 &mut staged,
+                secondary,
             )
             .map_err(|e| format!("commit: {e:#}"))?
-        else {
-            return Err("exceeded half the cache budget".into());
-        };
-        // The new state is in. What it replaces goes, apart from the
-        // files the two have in common.
-        if ranked && store.supports_clones() {
-            store.put_aux(
-                crate::index::AUX_KIND_STATE_ORIGIN,
-                &new,
-                session.as_os_str().as_bytes(),
-            );
-        }
-        if !ranked {
-            for candidate in earlier.iter().filter(|c| c.key != new) {
-                store.retire(&candidate.key);
+        {
+            crate::cas::CommitOutcome::Stored(_) => {}
+            crate::cas::CommitOutcome::TooLarge => {
+                return Err("exceeded half the cache budget".into());
+            }
+            crate::cas::CommitOutcome::Missing(_) => {
+                return Err("an output was evicted while it was being recorded".into());
             }
         }
         Ok(true)

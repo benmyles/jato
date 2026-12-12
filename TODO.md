@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Preserve referenced objects across aborted capacity and variant trims. Bound deferred deletion memory and skip damaged batches. Report time spent on retirement and deletion.
+- [x] Renew saved compiler state in one transaction. Account for the replaced session before capacity eviction. Exercise tight budgets, an unrelated recipe and real builds in another checkout.
+- [ ] Measure writer queues under sustained shared storage pressure after the publication changes. Check whether syncing, removing files or updating the index dominates long holds, and compare against time waiting for compiler recordings after Cargo exits.
+
 - [x] Identify an unverified upstream crate in direct diagnostics, preserve the fallback reason and prove an explicit Cargo check can supply the next direct check.
 - [x] Exercise the self-bound socket test with a long temporary directory while retaining external and leaked socket rejection.
 

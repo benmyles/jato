@@ -4089,14 +4089,22 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
     fs::copy(p.root.join("Cargo.lock"), third.join("Cargo.lock")).unwrap();
     success(command(&third).args(["build"]));
     edit_leaf(&third, "renewed");
+    let trace = p.temp.path().join("state-renewal.log");
     let out = success(
         command(&third)
+            .env("JATO_LOG", &trace)
             .env("JATO_KEEP_FOR", "0")
             .args(["run", "-q"]),
     );
     assert_eq!(out.stdout, b"renewed\n");
     assert_eq!(p.count("state_given"), 6, "{}", p.stats());
     assert_eq!(p.count("state_saved"), 4, "{}", p.stats());
+    let log = fs::read_to_string(&trace).unwrap();
+    assert!(log.contains("[index-writer] operation=publish "));
+    assert!(
+        !log.contains("[index-writer] operation=retire "),
+        "renewal requested a second writer"
+    );
     // Two crate results plus the continued whole build, and no extra state
     // entries (the older state lot was replaced in place).
     assert_eq!(

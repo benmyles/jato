@@ -421,6 +421,7 @@ fn trim_idle_objects(
         for key in keys {
             if index::remove_entry_with(&mut write, &tables, &key, |digest, object| {
                 orphaned.push((*digest, *object));
+                Ok(())
             })? {
                 removed += 1;
             }
