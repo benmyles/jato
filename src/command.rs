@@ -4,7 +4,7 @@
 //! command wrote and what it printed, and it may stand in for a later run of
 //! the same command line when everything the earlier run looked at is as it
 //! was. What it looked at is observed, not inferred from its arguments.
-use crate::cas::{RecordIndex, Staged, Store};
+use crate::cas::{RecordIndex, Staged, Store, TestSelection};
 use crate::facts::{Facts, keyed};
 use crate::manifest::{
     Difference, Encoding, Env, Here, Input, Manifest, Output, Part, Place, Script, Stale, State,
@@ -2384,15 +2384,27 @@ fn cargo_dep_marker(path: &Path) -> bool {
     cargo_dep_unit(path).is_some()
 }
 
-/// A build based on another selection carries Cargo files from both. Keep
-/// the indices of the fingerprints this Cargo actually examined in a bounded
-/// hint tied to the verified manifest. Missing hints only cost a retry.
-fn selected_markers(manifest: &Manifest, target: &Path, report: &Report) -> Option<Vec<u8>> {
+// Bound both the stored hint and the work of preparing it. A hint can
+// request recompilation, but can never make a fingerprint trustworthy.
+const MAX_SELECTION: usize = 128 * 1024;
+const MAX_SELECTION_RAW: usize = 1024 * 1024;
+
+/// Keep just the markers Cargo actually examined. The build's key binds
+/// the payload at publication. Include the recipe too, since a target's
+/// build list is only a local hint about which key belongs to a command.
+fn selected_markers(
+    manifest: &Manifest,
+    target: &Path,
+    report: &Report,
+    recipe: &Digest,
+) -> Option<TestSelection> {
     let len = manifest.ours.len().div_ceil(8);
     if len > 64 * 1024 {
         return None;
     }
     let mut selected = vec![0u8; len];
+    let mut files = Manifest::default();
+    let mut room = Some(MAX_SELECTION_RAW - 1024);
     for (bit, &index) in manifest.ours.iter().enumerate() {
         let output = &manifest.outputs[index as usize];
         if output.root == roots::TARGET
@@ -2403,9 +2415,65 @@ fn selected_markers(manifest: &Manifest, target: &Path, report: &Report) -> Opti
                 .is_some_and(|a| a.own_read || a.own_wrote)
         {
             selected[bit / 8] |= 1 << (bit % 8);
+            room = room.and_then(|left| left.checked_sub(output.path.as_os_str().len() + 64));
+            if room.is_some() {
+                files.outputs.push(output.clone());
+            }
         }
     }
-    Some(selected)
+    if room.is_some()
+        && !files.outputs.is_empty()
+        && let Ok((_, packed)) = files.encode_with_key(recipe)
+        && packed.len() + recipe.len() <= MAX_SELECTION
+    {
+        return Some(TestSelection::Files([recipe.as_slice(), &packed].concat()));
+    }
+    (!manifest.theirs.is_empty()).then_some(TestSelection::Bits(selected))
+}
+
+fn selection_files(payload: &[u8], recipe: &Digest, key: &Digest) -> Option<Vec<Output>> {
+    let (body, stamp) = payload.split_at_checked(payload.len().checked_sub(32)?)?;
+    if body.len() > MAX_SELECTION || blake3::keyed_hash(key, body).as_bytes() != stamp {
+        return None;
+    }
+    let packed = body.strip_prefix(recipe.as_slice())?;
+    let raw = zstd::bulk::decompress(packed, MAX_SELECTION_RAW).ok()?;
+    Some(Manifest::decode_from_raw(&raw).ok()?.outputs)
+}
+
+/// Older records and oversized selections need the full manifest to
+/// interpret their positions. Its absence costs a retry.
+fn previous_markers(store: &mut Store, recipe: &Digest, key: &Digest) -> Option<Vec<Output>> {
+    if let Some((_, payload)) = store.get_aux(crate::index::AUX_KIND_TEST_FILES, key) {
+        return selection_files(&payload, recipe, key);
+    }
+    let entry = store.entry(key).ok()??;
+    let manifest = Manifest::decode_verified(&store.record(&entry)?, recipe, key).ok()?;
+    let selected = if manifest.theirs.is_empty() {
+        None
+    } else {
+        let (_, bytes) = store.get_aux(crate::index::AUX_KIND_TEST_MARKERS, key)?;
+        let (bits, stamp) = bytes.split_at_checked(manifest.ours.len().div_ceil(8))?;
+        if blake3::keyed_hash(key, bits).as_bytes() != stamp {
+            return None;
+        }
+        Some(bytes)
+    };
+    Some(
+        manifest
+            .ours
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| {
+                selected
+                    .as_ref()
+                    .is_none_or(|bits| bits[bit / 8] & (1 << (bit % 8)) != 0)
+            })
+            .filter_map(|(_, &i)| manifest.outputs.get(i as usize))
+            .filter(|o| o.root == roots::TARGET && cargo_dep_marker(&o.path))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Request previously selected units whose markers this start cannot vouch
@@ -2432,28 +2500,9 @@ pub(crate) fn recheck_previous_selection(
     else {
         return;
     };
-    let Some(manifest) = store
-        .entry(&key)
-        .ok()
-        .flatten()
-        .and_then(|entry| store.record(&entry))
-        .and_then(|record| Manifest::decode_verified(&record, recipe, &key).ok())
-    else {
+    let Some(previous) = previous_markers(store, recipe, &key) else {
+        job.explain("previous test selection unavailable for fingerprint recheck");
         return;
-    };
-    let selected = if manifest.theirs.is_empty() {
-        None
-    } else {
-        let Some((_, bytes)) = store.get_aux(crate::index::AUX_KIND_TEST_MARKERS, &key) else {
-            return;
-        };
-        let Some((bits, stamp)) = bytes.split_at_checked(manifest.ours.len().div_ceil(8)) else {
-            return;
-        };
-        if blake3::keyed_hash(&key, bits).as_bytes() != stamp {
-            return;
-        }
-        Some(bytes)
     };
     // The selected start owns these paths. Leave them to its normal
     // placement and verification, including any inherited prerequisites.
@@ -2475,17 +2524,9 @@ pub(crate) fn recheck_previous_selection(
                 .filter(|p| cargo_dep_marker(p))
         })
         .collect();
-    let markers: Vec<_> = manifest
-        .ours
+    let markers: Vec<_> = previous
         .iter()
-        .enumerate()
-        .filter(|(bit, _)| {
-            selected
-                .as_ref()
-                .is_none_or(|bits| bits[bit / 8] & (1 << (bit % 8)) != 0)
-        })
-        .filter_map(|(_, &i)| {
-            let output = manifest.outputs.get(i as usize)?;
+        .filter_map(|output| {
             if output.root != roots::TARGET || protected.contains(output.path.as_path()) {
                 return None;
             }
@@ -7079,10 +7120,10 @@ fn record(
     let (selected, exec);
     let secondary = if job.scope == Scope::Build {
         let (env_tag, kind) = build_profile_tag(job);
-        selected = if !manifest.theirs.is_empty() && job.verify_target_units() {
+        selected = if job.verify_target_units() {
             roots
                 .path(roots::TARGET)
-                .and_then(|target| selected_markers(&manifest, target, report))
+                .and_then(|target| selected_markers(&manifest, target, report, recipe))
         } else {
             None
         };
@@ -7092,7 +7133,7 @@ fn record(
         RecordIndex::Build {
             env_tag,
             kind,
-            selected: selected.as_deref(),
+            selected: selected.as_ref(),
             exec: exec.as_ref(),
         }
     } else {
@@ -8937,6 +8978,40 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selection_hint_requires_its_own_recipe_and_build_key() {
+        let mut files = Manifest::default();
+        files.outputs.push(Output {
+            root: roots::TARGET,
+            path: "debug/.fingerprint/leaf-0123456789abcdef/dep-lib-leaf".into(),
+            digest: [3; 32],
+            size: 42,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        });
+        let recipe = [1; 32];
+        let key = [2; 32];
+        let pack = |packed: &[u8]| {
+            let mut body = [recipe.as_slice(), packed].concat();
+            let stamp = blake3::keyed_hash(&key, &body);
+            body.extend_from_slice(stamp.as_bytes());
+            body
+        };
+        let mut bytes = pack(&files.encode().unwrap());
+        assert_eq!(
+            selection_files(&bytes, &recipe, &key).unwrap(),
+            files.outputs
+        );
+        assert!(selection_files(&bytes, &[9; 32], &key).is_none());
+        assert!(selection_files(&bytes, &recipe, &[9; 32]).is_none());
+        assert!(selection_files(&bytes[..20], &recipe, &key).is_none());
+        bytes[36] ^= 1;
+        assert!(selection_files(&bytes, &recipe, &key).is_none());
+        assert!(selection_files(&pack(b"bad data"), &recipe, &key).is_none());
+        let too_large = zstd::bulk::compress(&vec![0; MAX_SELECTION_RAW + 1], 1).unwrap();
+        assert!(selection_files(&pack(&too_large), &recipe, &key).is_none());
+    }
 
     #[test]
     fn marker_inputs_need_proof_that_cargo_did_not_use_them() {

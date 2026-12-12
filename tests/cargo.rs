@@ -7017,6 +7017,100 @@ fn test_only_dependencies_are_rechecked_alongside_verified_server_outputs() {
 }
 
 #[test]
+fn evicted_test_build_can_still_request_its_units_on_the_first_pass() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['bdd','loops']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(p.root.join("src/lib.rs"), "pub const VALUE: u8 = 1;");
+    write(
+        p.root.join("bdd/Cargo.toml"),
+        "[package]\nname='bdd'\nversion='0.1.0'\nedition='2021'\n[dev-dependencies]\napp={path='..'}\ncommon={path='../common'}\n",
+    );
+    write(
+        p.root.join("loops/Cargo.toml"),
+        "[package]\nname='loops'\nversion='0.1.0'\nedition='2021'\n[dev-dependencies]\ncommon={path='../common'}\n",
+    );
+    write(
+        p.root.join("common/Cargo.toml"),
+        "[package]\nname='common'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let fixture = p.root.join("common/src/data");
+    write(&fixture, "old");
+    write(
+        p.root.join("common/src/lib.rs"),
+        r#"pub const DATA: &str = include_str!("data");"#,
+    );
+    write(p.root.join("loops/tests/evals.rs"), "#[test] fn evals() {}");
+    write(
+        p.root.join("bdd/tests/bdd.rs"),
+        r#"#[test] fn content() { assert_eq!((app::VALUE, common::DATA), (2, "new")); }"#,
+    );
+    let server = ["build", "--bin", "app"];
+    let bdd = [
+        "test",
+        "-p",
+        "bdd",
+        "--test",
+        "bdd",
+        "--no-run",
+        "--message-format=json",
+    ];
+    p.run(&server);
+    p.run(&bdd);
+    p.run(&["test", "-q", "-p", "loops", "--test", "evals", "--no-run"]);
+    let target = p.root.join("target");
+    let marker = |name: &str| {
+        target.join(
+            files_of(&target)
+                .into_iter()
+                .find(|file| file.file_name() == Some(OsStr::new(name)))
+                .unwrap(),
+        )
+    };
+    let other = marker("dep-test-integration-test-evals");
+    let mtime = |file: &Path| fs::metadata(file).unwrap().modified().unwrap();
+    let other_time = mtime(&other);
+    p.run(&["gc", "0"]);
+    // Give the server a complete fresh build. BDD has to recheck its
+    // own dependency even though Cargo sees no newer source there.
+    fs::remove_file(marker("dep-lib-leaf")).unwrap();
+    write(p.root.join("src/lib.rs"), "pub const VALUE: u8 = 2;");
+    write(&fixture, "new");
+    make_old(&fixture);
+    p.run(&server);
+    let shared = marker("dep-lib-leaf");
+    let shared_time = mtime(&shared);
+    let result = p.run(&bdd);
+    let report = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    assert!(
+        report.contains("verified files from another Cargo command"),
+        "{report}"
+    );
+    assert_eq!(report.matches("Cargo ran cargo_ms=").count(), 1, "{report}");
+    assert!(
+        report.contains("fingerprints from the previous selection"),
+        "{report}"
+    );
+    assert_eq!(mtime(&shared), shared_time);
+    assert_eq!(mtime(&other), other_time);
+    let exe: PathBuf = std::str::from_utf8(&result.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v["target"]["name"] == "bdd")
+        .unwrap()["executable"]
+        .as_str()
+        .unwrap()
+        .into();
+    success(&mut Command::new(exe));
+}
+
+#[test]
 fn repeated_test_selection_keeps_real_compiler_probes_fresh() {
     if !observes() {
         return;

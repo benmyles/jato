@@ -32,6 +32,7 @@ pub const AUX_KIND_PROBE: u8 = 2;
 pub const AUX_KIND_SCRIPT_INPUTS: u8 = 3;
 pub const AUX_KIND_STATE_ORIGIN: u8 = 4;
 pub const AUX_KIND_TEST_MARKERS: u8 = 5;
+pub const AUX_KIND_TEST_FILES: u8 = 6;
 
 #[derive(Clone, Copy)]
 pub struct Tables {

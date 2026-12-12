@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-12 · Recheck a test selection after its build is evicted
+
+A server build, BDD build, eval build, server edit and repeat in one target used one pass for the warm BDD selection. Evicting the earlier builds from a private cache reproduced two passes. Keep a bounded compressed list of the fingerprint outputs Cargo examined, with the recipe and a checksum keyed by the build. It can only request work. Check the file under the profile lock as before. The regression takes one pass after eviction, executes the test against a backdated change and leaves the server dependency and eval fingerprints alone. A missing hint can still cost a retry.
+
 ## 2026-12-12 · Distinguish script data from Cargo freshness decisions
 
 A real build script read a different project’s dep-info in a shared target. After a source edit the same test selection took two Cargo passes. It now takes one. Require the same test recipe, no borrowed units, a regular unlinked input attributed to a script, and no Cargo read or unattributed use. Deleting the file still fails the script. An unverified dependency still forces a retry. The target report explains which evidence was missing. A similar retry in a large workspace remains unconfirmed.

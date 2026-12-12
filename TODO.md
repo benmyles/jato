@@ -5,7 +5,8 @@
 - [x] Keep verified test units when a build script reads an unrelated fingerprint. Explain the reason for a second Cargo pass in the target report.
 - [x] Identify the package, crate and target kind for a failed diagnostic guard.
 - [ ] Trace a lockfile mismatch on a clean worktree immediately after a successful test build. Check which dependency plans were refreshed and whether another valid plan was available.
-- [ ] Trace fingerprint coverage when alternating server, BDD and eval builds in the same target after an edit. Include eviction of a previous selection by a sibling worktree.
+- [x] Reproduce a second Cargo pass after alternating server, BDD and eval builds in one target and evicting the previous selection. Keep bounded fingerprint hints after eviction.
+- [ ] Check hint coverage on large selections under concurrent worktree churn. Measure the size distribution and frequency of missing hints.
 
 - [x] Report the selected partial restore and how much of publication went to timestamp updates in `jato why`.
 - [ ] Measure timestamp updates in populated targets on a loaded build server before changing the order or concurrency of those writes.

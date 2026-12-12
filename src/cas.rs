@@ -649,6 +649,13 @@ impl Drop for WaitingPlans<'_> {
     }
 }
 
+/// A small selection can outlive its build. For a larger one, keep
+/// only the positions of selected markers in the original manifest.
+pub enum TestSelection {
+    Files(Vec<u8>),
+    Bits(Vec<u8>),
+}
+
 /// Secondary lookups published atomically with a record. A build can
 /// seed other commands, while an individual unit can supply compiler plans.
 #[derive(Clone, Copy)]
@@ -657,7 +664,7 @@ pub enum RecordIndex<'a> {
     Build {
         env_tag: Digest,
         kind: u8,
-        selected: Option<&'a [u8]>,
+        selected: Option<&'a TestSelection>,
         exec: Option<&'a PlanWrite>,
     },
     State {
@@ -4214,11 +4221,15 @@ impl Store {
         // taking the writer. No separate publication can race eviction.
         let markers = match secondary {
             RecordIndex::Build {
-                selected: Some(bits),
+                selected: Some(selection),
                 ..
             } => {
-                let stamp = blake3::keyed_hash(&key, bits);
-                Some([bits, stamp.as_bytes()].concat())
+                let (kind, payload) = match selection {
+                    TestSelection::Files(files) => (index::AUX_KIND_TEST_FILES, files.as_slice()),
+                    TestSelection::Bits(bits) => (index::AUX_KIND_TEST_MARKERS, bits.as_slice()),
+                };
+                let stamp = blake3::keyed_hash(&key, payload);
+                Some((kind, [payload, stamp.as_bytes()].concat()))
             }
             _ => None,
         };
@@ -4261,15 +4272,8 @@ impl Store {
                     if let Some(plan) = exec {
                         self.write_plans(tx, std::slice::from_ref(plan))?;
                     }
-                    if let Some(payload) = &markers {
-                        index::aux_put(
-                            tx,
-                            &self.tables,
-                            index::AUX_KIND_TEST_MARKERS,
-                            &key,
-                            now() / 1_000_000,
-                            payload,
-                        )?;
+                    if let Some((kind, payload)) = &markers {
+                        index::aux_put(tx, &self.tables, *kind, &key, now() / 1_000_000, payload)?;
                     }
                 }
                 Ok(())
@@ -5778,7 +5782,7 @@ mod tests {
                     RecordIndex::Build {
                         env_tag,
                         kind: 1,
-                        selected: Some(bits),
+                        selected: Some(&TestSelection::Bits(bits.to_vec())),
                         exec: None,
                     },
                 )
