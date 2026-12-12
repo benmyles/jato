@@ -318,6 +318,15 @@ pub fn run(args: &[OsString], cargo: CargoOptions) -> Result<i32> {
         let _ = signal.wake.send(&[1]);
     })?;
     let mut workspace = Workspace::load(&options)?;
+    // When the last cache user exits, the next process must initialize
+    // and synchronously flush MDBX's lock region. Keep one handle across
+    // automatic checks, without a transaction, target or install lock.
+    // Opening the cache is optional, just as it is for a single check.
+    let _cache = if options.job.is_empty() && env::var_os("JATO_DISABLE").is_none_or(|v| v != "1") {
+        crate::cas::Store::open().ok()
+    } else {
+        None
+    };
     let mut tree = Tree::new(&workspace, inbox.clone())?;
     eprintln!("jato watch: watching {}", env::current_dir()?.display());
     let mut handoff = Changes::default();

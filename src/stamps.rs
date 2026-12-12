@@ -144,6 +144,14 @@ pub const COUNTER_NAMES: &[&str] = &[
     "state_clone_bytes",
     "state_warm_given",
     "direct_test_pipelined",
+    "index_writes",
+    "index_wait_us",
+    "index_held_us",
+    "index_commit_us",
+    "index_sync_us",
+    "index_long_waits",
+    "index_long_holds",
+    "index_publish_us",
 ];
 
 // The entire 4096-byte header is reserved in every existing v3 store.
@@ -597,54 +605,26 @@ impl StampCache {
         out
     }
 
-    /// Coordinate cross-process `libmdbx` steady syncs across short-lived
-    /// processes. Returns `true` for at most one process every `txn_interval`
-    /// commits or `secs_interval` seconds so `MDBX_SAFE_NOSYNC` retired pages
-    /// recycle continuously without per-commit fsync overhead.
-    pub fn note_commit_needs_sync(&self, txn_interval: u64, secs_interval: u64) -> bool {
-        let hdr = self.header();
-        let count = hdr.txns_since_sync.fetch_add(1, Ordering::Relaxed) + 1;
-        let now = u64::from(now_secs_u32());
-        let last = hdr.last_sync_secs.load(Ordering::Relaxed);
-        let time_due = now.saturating_sub(last) >= secs_interval;
-        if count < txn_interval && !time_due {
-            return false;
-        }
-        // Only one concurrent process wins the sync turn.
-        if time_due {
-            if hdr
-                .last_sync_secs
-                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                hdr.txns_since_sync.store(0, Ordering::Relaxed);
-                return true;
-            }
-            return false;
-        }
-        loop {
-            let cur = hdr.txns_since_sync.load(Ordering::Relaxed);
-            if cur < txn_interval {
-                return false;
-            }
-            if hdr
-                .txns_since_sync
-                .compare_exchange_weak(cur, 0, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                hdr.last_sync_secs.store(now, Ordering::Relaxed);
-                return true;
-            }
-        }
+    /// Called with index-writer.lock held across the commit and sync. No
+    /// other publisher can increment the shared counter during this call.
+    /// Measure the interval from completion so a slow sync cannot leave
+    /// another one immediately due for the first writer in the queue.
+    pub fn sync_if_due(&self, force: bool, sync: impl FnOnce()) {
+        self.sync_at(force, || u64::from(now_secs_u32()), sync);
     }
 
-    /// Record that an explicit sync just happened so the next periodic sync
-    /// resets its counter and timer cleanly.
-    pub fn mark_synced(&self) {
+    fn sync_at(&self, force: bool, clock: impl Fn() -> u64, sync: impl FnOnce()) {
         let hdr = self.header();
+        let count = hdr.txns_since_sync.fetch_add(1, Ordering::Relaxed) + 1;
+        if !force
+            && count < 128
+            && clock().saturating_sub(hdr.last_sync_secs.load(Ordering::Relaxed)) < 5
+        {
+            return;
+        }
+        sync();
         hdr.txns_since_sync.store(0, Ordering::Relaxed);
-        hdr.last_sync_secs
-            .store(u64::from(now_secs_u32()), Ordering::Relaxed);
+        hdr.last_sync_secs.store(clock(), Ordering::Relaxed);
     }
 
     pub fn disk_bytes(&self, dir: &Path) -> u64 {
@@ -749,6 +729,25 @@ mod tests {
     }
 
     #[test]
+    fn slow_steady_sync_starts_the_next_interval_when_it_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StampCache::open(dir.path()).unwrap();
+        let peer = StampCache::open(dir.path()).unwrap();
+        let clock = std::cell::Cell::new(100);
+        cache.sync_at(true, || clock.get(), || {});
+        clock.set(105);
+        peer.sync_at(false, || clock.get(), || clock.set(113));
+        assert_eq!(clock.get(), 113);
+        for _ in 0..127 {
+            cache.sync_at(false, || 117, || panic!("a second sync was too early"));
+        }
+        peer.sync_at(false, || 117, || clock.set(118));
+        assert_eq!(clock.get(), 118);
+        cache.sync_at(false, || 122, || clock.set(123));
+        assert_eq!(clock.get(), 123);
+    }
+
+    #[test]
     fn counter_slots_preserve_append_only_on_disk_indices() {
         // Existing `stamps-v3.cache` files map counter values by slot index.
         // Never insert before or reorder any historical entry; append only.
@@ -773,6 +772,15 @@ mod tests {
         assert_eq!(counter_slot("state_older_given"), Some(94));
         assert_eq!(counter_slot("state_clone_bytes"), Some(95));
         assert_eq!(counter_slot("state_warm_given"), Some(96));
+        assert_eq!(counter_slot("direct_test_pipelined"), Some(97));
+        assert_eq!(counter_slot("index_writes"), Some(98));
+        assert_eq!(counter_slot("index_wait_us"), Some(99));
+        assert_eq!(counter_slot("index_held_us"), Some(100));
+        assert_eq!(counter_slot("index_commit_us"), Some(101));
+        assert_eq!(counter_slot("index_sync_us"), Some(102));
+        assert_eq!(counter_slot("index_long_waits"), Some(103));
+        assert_eq!(counter_slot("index_long_holds"), Some(104));
+        assert_eq!(counter_slot("index_publish_us"), Some(105));
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());
     }

@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- [ ] Measure shared index writer wait and hold times by operation under concurrent real builds, including publication, eviction, sweeping and steady sync. On 0.22.37 a supervisor held the writer and later queued behind another while a compiler completed. Kernel samples showed more than 170 waiting threads, but did not identify the work inside the long transactions.
+- [x] Measure index writer wait and hold time per operation and keep ordinary directory scans and local object placement out of the writer. Exercise a concurrent adopter, a replaced file, rollback, zero grace, a live writer during cleanup and native compiler probes with logging enabled.
+- [ ] Measure the remaining shared writer delays under sustained capacity eviction and at steady sync. Distinguish variant trimming, index updates and object unlinks within slow publications. Compare post-Cargo waits as the number of simultaneous builds grows.
+- [x] Keep the MDBX lock region initialized across automatic checks on save. Verify that the watcher does not hold the installation lock between checks.
+- [ ] Profile remaining slow saves in `bench/feedback.py` across both package and workspace checks, including the time from a fixed source to a successful check on a busy machine.
 
 - [ ] Take the clock out of `jobs::tests::fast_metadata_lane_bypasses_saturated_normal_pool_and_shares_fairly` (`src/jobs.rs`): it asserts its work ends within ten seconds, and failed once on a 64-processor host at load 60 and more while every other test passed. Judge it by what was granted and in what order.
 - [ ] Measure how often mixed selections or changed fingerprints still cause a second Cargo pass on a large workspace. Investigate whether prior unit records can verify the remaining skipped units and supply all their observed dependencies to the whole-build record.

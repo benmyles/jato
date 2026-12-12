@@ -7,8 +7,8 @@
 //! cache and every target directory share one copy on disk. Elsewhere an
 //! object is a zstd stream and a restore decompresses it.
 //!
-//! Object files are renamed into place and unlinked only while this process
-//! holds the index writer lock, so the index and the directory agree.
+//! Only complete objects may appear at a vacant digest path. Adoption,
+//! replacement and removal are serialized under the index writer lock.
 use crate::index::{self, ENTRY_OVERHEAD, Tables, WriteGuard};
 use crate::manifest::{Encoding, Manifest};
 use crate::mdbx::Env;
@@ -268,6 +268,71 @@ pub enum CommitOutcome {
     Stored(Digest),
     TooLarge,
     Missing(Vec<Digest>),
+}
+
+/// An immutable staging file may be linked into a vacant digest path
+/// without blocking other writers. Keep its private name until the caller
+/// drops Staged, so a sweep or eviction cannot take away the only copy.
+struct PreparedObject {
+    digest: Digest,
+    packed: bool,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl PreparedObject {
+    fn link(dir: &Path, output: &Staged) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let temp = output.temp.as_ref()?;
+        let path = object_path(dir, &output.digest, output.packed);
+        let meta = fs::symlink_metadata(temp).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        // A collision, unsupported hard links, or any other error leaves
+        // the ordinary locked rename available.
+        let parent = path.parent()?;
+        if !parent.is_dir() {
+            let _ = fs::create_dir(parent);
+        }
+        fs::hard_link(temp, &path).ok()?;
+        Some(Self {
+            digest: output.digest,
+            packed: output.packed,
+            path,
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+
+    /// Under the writer, take responsibility only for our own, still
+    /// unindexed links. A concurrent publisher can already have adopted
+    /// one, or stored the same digest in the other representation.
+    fn claim(
+        self,
+        rw: &crate::mdbx::RwTxn<'_>,
+        tables: &Tables,
+        guard: &mut CommitGuard,
+    ) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let indexed = rw.get(tables.objects, &self.digest)?;
+        if let Some(row) = indexed
+            && index::ObjectRow::decode(row)
+                .context("invalid object row")?
+                .packed
+                == self.packed
+        {
+            return Ok(false);
+        }
+        if !fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.identity) {
+            return Ok(false);
+        }
+        if indexed.is_some() {
+            let _ = fs::remove_file(self.path);
+            return Ok(false);
+        }
+        guard.track(self.path);
+        Ok(true)
+    }
 }
 
 /// Remove newly moved object files if a commit transaction rolls back before
@@ -1436,7 +1501,7 @@ impl Store {
     pub fn put_aux(&self, kind: u8, key: &[u8], payload: &[u8]) {
         let now_secs = now() / 1_000_000;
         let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "aux")?;
             index::aux_put(&mut wg.tx, &self.tables, kind, key, now_secs, payload)?;
             wg.commit_synced(&self.env, &self.stamps)
         })();
@@ -1457,7 +1522,7 @@ impl Store {
             return;
         }
         if let Err(err) = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
             for &k in deletes {
                 let _ = wg.tx.del(self.tables.check_plans, k);
             }
@@ -1653,7 +1718,7 @@ impl Store {
 
     /// Persist or clear the remote cache URL in the local index.
     pub fn set_remote_url(&mut self, url: Option<&str>) -> Result<Option<String>> {
-        let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_remote")?;
         match url {
             Some(raw) => {
                 let parsed = crate::remote::Remote::parse(raw)?;
@@ -1879,7 +1944,7 @@ impl Store {
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
         let time = now();
-        let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "remote_publish")?;
         if wg.tx.exists(self.tables.entries, key)? {
             for (_, tmp, ..) in fetched {
                 let _ = fs::remove_file(tmp);
@@ -1976,19 +2041,9 @@ impl Store {
             true,
             time,
         )?;
-        inline_sweep_step(
-            &mut wg.tx,
-            &self.tables,
-            &dir,
-            if evicted > 0 { 4 } else { 1 },
-        );
-        if evicted > 0 {
-            wg.commit_and_sync_now(&self.env, &self.stamps)?;
-            guard.commit();
-        } else {
-            wg.commit_synced(&self.env, &self.stamps)?;
-            guard.commit();
-        }
+        let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted > 0);
+        wg.finish(&self.env, &self.stamps, evicted > 0, move || guard.commit())?;
+        self.run_inline_sweep(sweep);
         Ok(true)
     }
 
@@ -2001,7 +2056,7 @@ impl Store {
     }
 
     pub fn set_memory_budget(&mut self, size: Option<u64>) -> Result<u64> {
-        let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_memory")?;
         match size {
             Some(size) if size > 0 => {
                 index::set_u64_setting(&mut wg.tx, &self.tables, b"memory", size)?
@@ -2055,7 +2110,7 @@ impl Store {
     ) {
         let now_secs = now() / 1_000_000;
         let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "target_usage")?;
             index::record_target(
                 &mut wg.tx,
                 &self.tables,
@@ -2078,7 +2133,7 @@ impl Store {
     }
 
     pub fn set_budget(&mut self, size: Option<u64>) -> Result<u64> {
-        let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "set_budget")?;
         match size {
             Some(size) => index::set_u64_setting(&mut wg.tx, &self.tables, b"limit", size)?,
             None => {
@@ -2539,7 +2594,7 @@ impl Store {
 
     pub fn remember_reason(&self, recipe: &Digest, why: &str) {
         let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "reason")?;
             index::put_reason(&mut wg.tx, &self.tables, recipe, now(), why)?;
             wg.commit_synced(&self.env, &self.stamps)
         })();
@@ -3545,7 +3600,7 @@ impl Store {
         kind: u8,
     ) {
         let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "whole_build_index")?;
             index::note_build(
                 &mut wg.tx,
                 &self.tables,
@@ -3746,7 +3801,7 @@ impl Store {
     pub fn retire(&mut self, key: &Digest) {
         let dir = self.dir.clone();
         let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "retire")?;
             index::remove_entry(&mut wg.tx, &self.tables, &dir, key)?;
             wg.commit_synced(&self.env, &self.stamps)?;
             Ok(())
@@ -3939,7 +3994,7 @@ impl Store {
 
     /// Like [`Store::commit`], but if a concurrent capacity eviction removed an
     /// object referenced by `record` or `staged` before the write transaction
-    /// began, aborts cleanly without moving any temporary files and returns
+    /// began, aborts cleanly while retaining all temporary files and returns
     /// `CommitOutcome::Missing(digests)` so the caller can re-stage them from
     /// disk and retry.
     pub fn commit_with_missing(
@@ -3966,9 +4021,39 @@ impl Store {
         }
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
+        // Prefer a private copy when two outputs have the same digest
+        // and one of them depends on an object that could be evicted.
+        let mut unique = HashSet::with_capacity(staged.len());
+        let outputs: Vec<_> = staged
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.has_temp())
+            .chain(staged.iter().enumerate().filter(|(_, s)| !s.has_temp()))
+            .filter_map(|(i, s)| unique.insert(s.digest).then_some(i))
+            .collect();
+        let prepared: Vec<_> = outputs
+            .iter()
+            .filter_map(|&i| PreparedObject::link(&dir, &staged[i]))
+            .collect();
+        let mut linked_set = HashSet::with_capacity(record.outputs.len() + record.saved.len());
+        let linked_vec: Vec<_> = record
+            .outputs
+            .iter()
+            .chain(&record.saved)
+            .filter_map(|o| linked_set.insert(o.digest).then_some(o.digest))
+            .collect();
         let time = now();
-        let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "publish")?;
+        let mut guard = CommitGuard::new();
+        let mut placed = HashSet::with_capacity(prepared.len());
+        for object in prepared {
+            let digest = object.digest;
+            if object.claim(&wg.tx, &self.tables, &mut guard)? {
+                placed.insert(digest);
+            }
+        }
         if wg.tx.exists(self.tables.entries, &key)? {
+            drop(guard);
             index::touch_entry(&mut wg.tx, &self.tables, &key, time)?;
             index::write_bookkeeping(
                 &mut wg.tx,
@@ -3984,46 +4069,25 @@ impl Store {
             self.noted.clear();
             return Ok(CommitOutcome::Stored(key));
         }
-        // Deduplicate digests so Cargo hardlinked twins only increment refcount once.
-        let mut linked_set: HashSet<Digest> =
-            HashSet::with_capacity(record.outputs.len() + record.saved.len());
-        let mut linked_vec: Vec<Digest> =
-            Vec::with_capacity(record.outputs.len() + record.saved.len());
-        for output in record.outputs.iter().chain(&record.saved) {
-            if linked_set.insert(output.digest) {
-                linked_vec.push(output.digest);
-            }
-        }
-        // Pre-flight check under the write lock before moving any temp files:
-        // verify every required object is either already in `objects`, backed by
-        // a staged temp file, or still present on disk. If a concurrent eviction
-        // removed any, return the missing digests cleanly so the caller can
-        // re-stage them from TARGET without losing the build.
-        let mut staged_have_temp: HashSet<Digest> = HashSet::with_capacity(staged.len());
-        let mut staged_disk_ok: HashSet<Digest> = HashSet::new();
-        for output in staged.iter() {
-            if output.temp.is_some() {
-                staged_have_temp.insert(output.digest);
-            } else if object_path(&dir, &output.digest, output.packed).is_file() {
-                staged_disk_ok.insert(output.digest);
-            }
-        }
-        let mut missing_set: HashSet<Digest> = HashSet::new();
-        let mut missing: Vec<Digest> = Vec::new();
-        for d in staged
-            .iter()
-            .map(|s| s.digest)
-            .chain(linked_vec.iter().copied())
-        {
-            if staged_have_temp.contains(&d)
-                || staged_disk_ok.contains(&d)
-                || missing_set.contains(&d)
-            {
+        // Decide which objects need index rows before consuming any
+        // temporary files. On a miss, roll back the prepared links and
+        // retain the temporary names for the retry.
+        let mut insert = Vec::new();
+        let mut missing = Vec::new();
+        for i in outputs {
+            let output = &staged[i];
+            if wg.tx.exists(self.tables.objects, &output.digest)? {
                 continue;
             }
-            if !wg.tx.exists(self.tables.objects, &d)? {
-                missing_set.insert(d);
-                missing.push(d);
+            if !output.has_temp() && !object_path(&dir, &output.digest, output.packed).is_file() {
+                missing.push(output.digest);
+            } else {
+                insert.push(i);
+            }
+        }
+        for digest in &linked_vec {
+            if !unique.contains(digest) && !wg.tx.exists(self.tables.objects, digest)? {
+                missing.push(*digest);
             }
         }
         if !missing.is_empty() {
@@ -4042,42 +4106,30 @@ impl Store {
         let metadata = ENTRY_OVERHEAD + (manifest.len() + detail.len()) as u64;
         let mut charge = metadata;
         let mut inserted = HashMap::new();
-        let mut verified_objs: HashSet<Digest> = HashSet::with_capacity(staged.len());
-        let mut guard = CommitGuard::new();
-        for output in staged.iter_mut() {
-            let known = verified_objs.contains(&output.digest)
-                || wg.tx.exists(self.tables.objects, &output.digest)?;
-            if !known {
+        for i in insert {
+            let output = &mut staged[i];
+            if !placed.contains(&output.digest)
+                && let Some(temp) = output.temp.take()
+            {
                 let path = object_path(&dir, &output.digest, output.packed);
-                match output.temp.take() {
-                    Some(temp) => {
-                        let moved = fs::create_dir(path.parent().unwrap())
-                            .or_else(|e| match e.kind() {
-                                io::ErrorKind::AlreadyExists => Ok(()),
-                                _ => Err(e),
-                            })
-                            .and_then(|()| fs::rename(&temp, &path));
-                        if let Err(e) = moved {
-                            let _ = fs::remove_file(&temp);
-                            return Err(e.into());
-                        }
-                        guard.track(path);
-                    }
-                    // The file was found in place when the output was read.
-                    None => ensure!(path.is_file(), "a stored output went away"),
+                let moved = fs::create_dir_all(path.parent().unwrap())
+                    .and_then(|()| fs::rename(&temp, &path));
+                if let Err(e) = moved {
+                    let _ = fs::remove_file(&temp);
+                    return Err(e.into());
                 }
-                index::insert_object(
-                    &mut wg.tx,
-                    &self.tables,
-                    &output.digest,
-                    output.size,
-                    output.stored,
-                    output.packed,
-                )?;
-                charge += output.stored;
-                inserted.insert(output.digest, output.stored);
+                guard.track(path);
             }
-            verified_objs.insert(output.digest);
+            index::insert_object(
+                &mut wg.tx,
+                &self.tables,
+                &output.digest,
+                output.size,
+                output.stored,
+                output.packed,
+            )?;
+            charge += output.stored;
+            inserted.insert(output.digest, output.stored);
         }
         let Some(entry_stored_bytes) =
             index::link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
@@ -4130,12 +4182,7 @@ impl Store {
             time,
         )?;
         index::expire_old_ran(&mut wg.tx, &self.tables, time - index::RAN_MAX_AGE_US, 64)?;
-        inline_sweep_step(
-            &mut wg.tx,
-            &self.tables,
-            &dir,
-            if evicted > 0 { 4 } else { 1 },
-        );
+        let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted > 0);
         index::write_bookkeeping(
             &mut wg.tx,
             &self.tables,
@@ -4144,19 +4191,11 @@ impl Store {
             &self.noted,
             time,
         )?;
-        if evicted > 0 {
-            wg.commit_and_sync_now(&self.env, &self.stamps)?;
-            guard.commit();
-            self.counts.clear();
-            self.used.clear();
-            self.noted.clear();
-        } else {
-            wg.commit_synced(&self.env, &self.stamps)?;
-            guard.commit();
-            self.counts.clear();
-            self.used.clear();
-            self.noted.clear();
-        }
+        wg.finish(&self.env, &self.stamps, evicted > 0, move || guard.commit())?;
+        self.counts.clear();
+        self.used.clear();
+        self.noted.clear();
+        self.run_inline_sweep(sweep);
         if reasked_1h {
             self.count(
                 if record.is_build_manifest() {
@@ -4192,7 +4231,7 @@ impl Store {
         }
         let time = now();
         let result = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "bookkeeping")?;
             index::write_bookkeeping(
                 &mut wg.tx,
                 &self.tables,
@@ -4227,7 +4266,7 @@ impl Store {
         let dir = self.dir.clone();
         let time = now();
         let evicted = {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "prune")?;
             let evicted =
                 evict_with_headroom(&mut wg.tx, &self.tables, &dir, limit, limit, false, time)?;
             index::expire_old_ran(
@@ -4260,7 +4299,7 @@ impl Store {
         let btrfs = filesystem(&self.dir).is_some_and(|info| info.f_type as i64 == 0x9123_683e);
         let sample = storage::sample(&self.dir, btrfs, helper)?;
         let encoded = serde_json::to_string(&sample)?;
-        let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "disk_sample")?;
         wg.tx
             .put(self.tables.settings, b"disk_sample", encoded.as_bytes())?;
         wg.commit_synced(&self.env, &self.stamps)?;
@@ -4437,7 +4476,7 @@ impl Store {
     /// Note `why` under `name` with the time, or forget what was noted.
     fn note(&mut self, name: &[u8], why: Option<&str>) {
         let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir)?;
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "build_note")?;
             match why {
                 Some(why) => {
                     let text = format!("{}\t{why}", now() / 1_000_000);
@@ -4616,7 +4655,9 @@ fn temp_pid_dead(name: &str) -> bool {
 fn sweep_temp_objects(dir: &Path, grace_secs: Option<u64>) {
     let now = SystemTime::now();
     let dead_age = grace_secs.unwrap_or(3600).min(3600);
-    let any_age = grace_secs.map_or(7200, |g| if g == 0 { 0 } else { 7200 });
+    // A publisher can still be staging even with zero orphan grace.
+    // Keep the age fallback for stale names with a reused PID.
+    let any_age = 7200;
     for entry in fs::read_dir(dir.join("objects"))
         .into_iter()
         .flatten()
@@ -4689,75 +4730,159 @@ fn sweep_legacy_locks(dir: &Path, min_age_secs: Option<u64>, max_removals: Optio
     remaining
 }
 
-/// Remove unknown object files in `count` hex shards starting at `start_shard`.
-/// If `min_age_secs` is `Some`, only removes files older than that threshold.
-fn sweep_object_shards(
-    rw: &crate::mdbx::RwTxn<'_>,
-    tables: &Tables,
-    dir: &Path,
-    start_shard: u32,
-    count: u32,
-    min_age_secs: Option<u64>,
-) -> Result<()> {
-    let now = SystemTime::now();
-    let objects_dir = dir.join("objects");
-    for offset in 0..count {
-        let shard_num = (start_shard + offset) % 256;
-        let name = format!("{shard_num:02x}");
-        let shard_path = objects_dir.join(&name);
-        for file in fs::read_dir(&shard_path).into_iter().flatten().flatten() {
-            if let Some(min_age) = min_age_secs
-                && !entry_older_than(&file, min_age, now)
-            {
-                continue;
-            }
-            let rest = file.file_name();
-            let rest = rest.to_string_lossy();
-            let text = format!("{name}{}", rest.trim_end_matches(".zst"));
-            let mut digest = [0u8; 32];
-            let known = text.len() == 64
-                && text.is_ascii()
-                && (0..32).all(|i| {
-                    u8::from_str_radix(&text[2 * i..2 * i + 2], 16)
-                        .map(|b| digest[i] = b)
-                        .is_ok()
-                })
-                && rw.exists(tables.objects, &digest)?;
-            if !known {
-                let _ = fs::remove_file(file.path());
-            }
-        }
+fn shard_digest(shard: u32, file: &fs::DirEntry) -> Option<Digest> {
+    let name = file.file_name();
+    let text = name.to_str()?.trim_end_matches(".zst");
+    if text.len() != 62 || !text.is_ascii() {
+        return None;
     }
-    Ok(())
+    let mut digest = [0; 32];
+    digest[0] = shard as u8;
+    for (i, byte) in digest[1..].iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(digest)
 }
 
-/// Clean 1–4 rotating object shards inline during normal commits/evictions so
-/// SIGKILL leftovers and upgraded v2 objects clean themselves continuously as
-/// you go without any scheduled maintenance pass.
-fn inline_sweep_step(rw: &mut crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Path, count: u32) {
-    let grace = stray_grace_secs();
-    let start_shard = index::get_u64_setting_rw(rw, tables, b"sweep_shard")
-        .ok()
-        .flatten()
-        .unwrap_or(0)
-        .rem_euclid(256) as u32;
-    let _ = sweep_object_shards(rw, tables, dir, start_shard, count, Some(grace));
-    let next_shard = (start_shard + count) % 256;
-    let _ = index::set_u64_setting(rw, tables, b"sweep_shard", u64::from(next_shard));
-    let wrapped = start_shard == 0 || next_shard < start_shard;
-    let legacy_pending = index::get_u64_setting_rw(rw, tables, b"legacy_cleaned")
-        .ok()
-        .flatten()
-        .unwrap_or(0)
-        < 3;
-    if wrapped || grace == 0 || legacy_pending {
-        if wrapped || grace == 0 {
-            sweep_temp_objects(dir, Some(grace));
+struct Stray {
+    file: fs::DirEntry,
+    digest: Option<Digest>,
+}
+
+impl Stray {
+    fn remove_if_still_stray(
+        &self,
+        rw: &crate::mdbx::RwTxn<'_>,
+        tables: &Tables,
+        grace: u64,
+    ) -> Result<()> {
+        if let Some(digest) = self.digest
+            && rw.exists(tables.objects, &digest)?
+        {
+            return Ok(());
         }
-        let locks_remain = sweep_legacy_locks(dir, Some(grace), Some(512));
-        let (_, formats_remain) = remove_earlier_formats_checked(dir, Some(grace));
-        if legacy_pending && !locks_remain && !formats_remain {
-            let _ = index::set_u64_setting(rw, tables, b"legacy_cleaned", 3);
+        if entry_older_than(&self.file, grace, SystemTime::now()) {
+            let _ = fs::remove_file(self.file.path());
+        }
+        Ok(())
+    }
+}
+
+struct InlineSweep {
+    start: u32,
+    count: u32,
+    grace: u64,
+    legacy_pending: bool,
+}
+
+impl InlineSweep {
+    /// Claim the next shards transactionally, once per second across the
+    /// cache. A crashed publisher skips one turn until the cursor wraps.
+    fn reserve(rw: &mut crate::mdbx::RwTxn<'_>, tables: &Tables, evicted: bool) -> Option<Self> {
+        Self::reserve_at(
+            rw,
+            tables,
+            evicted,
+            stray_grace_secs(),
+            now().max(0) as u64 / 1_000_000,
+        )
+    }
+
+    fn reserve_at(
+        rw: &mut crate::mdbx::RwTxn<'_>,
+        tables: &Tables,
+        evicted: bool,
+        grace: u64,
+        second: u64,
+    ) -> Option<Self> {
+        if grace != 0
+            && index::get_u64_setting_rw(rw, tables, b"sweep_second").ok()? == Some(second)
+        {
+            return None;
+        }
+        let start = (index::get_u64_setting_rw(rw, tables, b"sweep_shard")
+            .ok()?
+            .unwrap_or(0)
+            % 256) as u32;
+        let count = if evicted { 4 } else { 1 };
+        let legacy_pending = index::get_u64_setting_rw(rw, tables, b"legacy_cleaned")
+            .ok()?
+            .unwrap_or(0)
+            < 3;
+        index::set_u64_setting(rw, tables, b"sweep_shard", u64::from((start + count) % 256))
+            .ok()?;
+        index::set_u64_setting(rw, tables, b"sweep_second", second).ok()?;
+        Some(Self {
+            start,
+            count,
+            grace,
+            legacy_pending,
+        })
+    }
+
+    fn candidates(&self, store: &Store) -> Result<Vec<Stray>> {
+        let read = store.env.begin_ro()?;
+        let now = SystemTime::now();
+        let mut candidates = Vec::new();
+        for offset in 0..self.count {
+            let shard = (self.start + offset) % 256;
+            let path = store.dir.join("objects").join(format!("{shard:02x}"));
+            for file in fs::read_dir(path).into_iter().flatten().flatten() {
+                let digest = shard_digest(shard, &file);
+                if let Some(digest) = digest
+                    && read.exists(store.tables.objects, &digest)?
+                {
+                    continue;
+                }
+                if entry_older_than(&file, self.grace, now) {
+                    candidates.push(Stray { file, digest });
+                    if candidates.len() == 64 {
+                        return Ok(candidates);
+                    }
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
+    fn run(self, store: &Store) -> Result<()> {
+        let wrapped = self.start == 0 || self.start + self.count >= 256;
+        if wrapped || self.grace == 0 {
+            sweep_temp_objects(&store.dir, Some(self.grace));
+        }
+        let mut cleaned = false;
+        if wrapped || self.grace == 0 || self.legacy_pending {
+            let locks_remain = sweep_legacy_locks(&store.dir, Some(self.grace), Some(512));
+            let (_, formats_remain) = remove_earlier_formats_checked(&store.dir, Some(self.grace));
+            cleaned = self.legacy_pending && !locks_remain && !formats_remain;
+        }
+        let candidates = self.candidates(store)?;
+        if candidates.is_empty() && !cleaned {
+            return Ok(());
+        }
+        // A publication or a staging touch may have rescued a candidate
+        // since the read snapshot. Validate both again under the writer.
+        let Some(mut wg) = WriteGuard::try_begin(&store.env, &store.dir, "strays")? else {
+            // Another publication already has the writer. Leave these files
+            // for the next rotation instead of adding a maintenance waiter.
+            return Ok(());
+        };
+        for candidate in candidates {
+            candidate.remove_if_still_stray(&wg.tx, &store.tables, self.grace)?;
+        }
+        if cleaned {
+            index::set_u64_setting(&mut wg.tx, &store.tables, b"legacy_cleaned", 3)?;
+        }
+        wg.commit_synced(&store.env, &store.stamps)
+    }
+}
+
+impl Store {
+    fn run_inline_sweep(&self, sweep: Option<InlineSweep>) {
+        if let Some(sweep) = sweep
+            && let Err(error) = sweep.run(self)
+        {
+            crate::command::log("sweep", format_args!("skipped inline cleanup: {error:#}"));
         }
     }
 }
@@ -4768,7 +4893,14 @@ fn sweep_strays(rw: &crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Path) -> Res
     let grace = stray_grace_secs().min(60);
     let _ = sweep_legacy_locks(dir, Some(0), None);
     sweep_temp_objects(dir, Some(grace));
-    sweep_object_shards(rw, tables, dir, 0, 256, Some(grace))
+    for shard in 0..256 {
+        let path = dir.join("objects").join(format!("{shard:02x}"));
+        for file in fs::read_dir(path).into_iter().flatten().flatten() {
+            let digest = shard_digest(shard, &file);
+            Stray { file, digest }.remove_if_still_stray(rw, tables, grace)?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove the files of cache formats before `index-v3.mdbx` (v1 and v2 SQLite
@@ -5350,6 +5482,121 @@ mod tests {
     }
 
     #[test]
+    fn prepared_links_survive_racing_adoption_and_check_inode_before_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let source = dir.path().join("file");
+        fs::write(&source, b"complete").unwrap();
+        let roots = Roots::default();
+        let staged = store.stage(&source, &roots).unwrap();
+        let path = object_path(&store.dir, &staged.digest, staged.packed);
+        // A busy writer need not delay placement. The path is usable only
+        // after a writer has installed the corresponding index row.
+        let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+        let prepared = PreparedObject::link(&store.dir, &staged).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+        assert!(!wg.tx.exists(store.tables.objects, &staged.digest).unwrap());
+        assert!(PreparedObject::link(&store.dir, &staged).is_none());
+        index::insert_object(
+            &mut wg.tx,
+            &store.tables,
+            &staged.digest,
+            staged.size,
+            staged.stored,
+            staged.packed,
+        )
+        .unwrap();
+        wg.commit_synced(&store.env, &store.stamps).unwrap();
+
+        let wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+        let mut guard = CommitGuard::new();
+        assert!(!prepared.claim(&wg.tx, &store.tables, &mut guard).unwrap());
+        drop(guard);
+        drop(wg);
+        drop(staged);
+        assert_eq!(fs::read(path).unwrap(), b"complete");
+
+        fs::write(&source, b"another").unwrap();
+        let staged = store.stage(&source, &roots).unwrap();
+        let prepared = PreparedObject::link(&store.dir, &staged).unwrap();
+        let path = prepared.path.clone();
+        let wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        let mut guard = CommitGuard::new();
+        assert!(!prepared.claim(&wg.tx, &store.tables, &mut guard).unwrap());
+        drop(guard);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(fs::read(staged.temp.as_ref().unwrap()).unwrap(), b"another");
+    }
+
+    #[test]
+    fn sweep_claims_are_shared_and_recheck_publications_and_touches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("cache")).unwrap();
+        let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+        let sweep = InlineSweep::reserve_at(&mut wg.tx, &store.tables, false, 600, 10).unwrap();
+        assert_eq!((sweep.start, sweep.count), (0, 1));
+        wg.commit_synced(&store.env, &store.stamps).unwrap();
+        let other = Store::at(store.dir.clone()).unwrap();
+        let mut wg = WriteGuard::begin(&other.env, &other.dir, "test").unwrap();
+        assert!(InlineSweep::reserve_at(&mut wg.tx, &other.tables, false, 600, 10).is_none());
+        let next = InlineSweep::reserve_at(&mut wg.tx, &other.tables, true, 600, 11).unwrap();
+        assert_eq!((next.start, next.count), (1, 4));
+        let forced = InlineSweep::reserve_at(&mut wg.tx, &other.tables, false, 0, 11).unwrap();
+        assert_eq!(forced.start, 5);
+        drop(wg);
+
+        let mut digests = [[0; 32]; 3];
+        let shard = store.dir.join("objects/00");
+        fs::create_dir_all(&shard).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        for (i, digest) in digests.iter_mut().enumerate() {
+            digest[1] = i as u8;
+            let path = object_path(&store.dir, digest, i == 0);
+            File::create(path).unwrap().set_modified(old).unwrap();
+        }
+        let candidates = sweep.candidates(&store).unwrap();
+        assert_eq!(candidates.len(), 3);
+        let mut wg = WriteGuard::begin(&other.env, &other.dir, "test").unwrap();
+        index::insert_object(&mut wg.tx, &other.tables, &digests[0], 0, 0, true).unwrap();
+        touch_path_now(&object_path(&store.dir, &digests[1], false));
+        wg.commit_synced(&other.env, &other.stamps).unwrap();
+        let wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+        for file in candidates {
+            file.remove_if_still_stray(&wg.tx, &store.tables, sweep.grace)
+                .unwrap();
+        }
+        assert!(object_path(&store.dir, &digests[0], true).exists());
+        assert!(object_path(&store.dir, &digests[1], false).exists());
+        assert!(!object_path(&store.dir, &digests[2], false).exists());
+        for n in 0..80 {
+            File::create(shard.join(format!("orphan-{n}")))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        // Even when a writer is busy, discovery succeeds and cleanup defers.
+        assert_eq!(sweep.candidates(&store).unwrap().len(), 64);
+        sweep.run(&store).unwrap();
+        assert_eq!(fs::read_dir(shard).unwrap().count(), 82);
+        wg.commit_synced(&store.env, &store.stamps).unwrap();
+    }
+
+    #[test]
+    fn zero_grace_does_not_unlink_live_staging_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = dir.path().join("objects");
+        fs::create_dir(&objects).unwrap();
+        for prefix in ["tmp", "tmp-clone", "remote"] {
+            let path = objects.join(format!("{prefix}-{}-1", std::process::id()));
+            fs::write(&path, b"publishing").unwrap();
+            sweep_temp_objects(dir.path(), Some(0));
+            assert_eq!(fs::read(&path).unwrap(), b"publishing");
+        }
+    }
+
+    #[test]
     fn inline_commit_sweeps_strays_and_legacy_v2_files_without_manual_gc() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("cache");
@@ -5691,7 +5938,7 @@ mod tests {
         // Age both entries past the 60 s fresh cutoff so cost-density decides.
         let old_ts = now() - 600_000_000;
         {
-            let mut wg = WriteGuard::begin(&store.env, &store.dir).unwrap();
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
             index::touch_entry(&mut wg.tx, &store.tables, &small_key, old_ts).unwrap();
             index::touch_entry(&mut wg.tx, &store.tables, &big_key, old_ts + 1).unwrap();
             let evicted = index::evict_entries(
@@ -5842,7 +6089,7 @@ mod tests {
         // Stale eviction (> 1h ago) must not increment.
         store.prune(Some(0)).unwrap();
         {
-            let mut wg = WriteGuard::begin(&store.env, &store.dir).unwrap();
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
             index::put_evicted_key(&mut wg.tx, &store.tables, &build_key, now() - 4_000_000_000)
                 .unwrap();
             wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
@@ -5932,7 +6179,7 @@ mod tests {
 
         let old2 = now() - 1_800_000_000;
         {
-            let mut wg = WriteGuard::begin(&store.env, &store.dir).unwrap();
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
             index::touch_entry(&mut wg.tx, &store.tables, &tiny_key, old2).unwrap();
             index::touch_entry(&mut wg.tx, &store.tables, &wb_key, old2 + 1).unwrap();
             index::touch_entry(&mut wg.tx, &store.tables, &big_key_again, old2 + 2).unwrap();

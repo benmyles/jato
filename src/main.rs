@@ -1519,7 +1519,26 @@ fn report(stats: &cas::Stats) -> String {
         mib(stats.database_bytes),
         stats.remembered_files
     );
+    if count("index_writes") > 0 {
+        let _ = writeln!(
+            out,
+            "Writers    {} commits, {} ms waiting, {} ms holding the index ({} waits and {} holds of at least 1 s)",
+            count("index_writes"),
+            count("index_wait_us") / 1000,
+            count("index_held_us") / 1000,
+            count("index_long_waits"),
+            count("index_long_holds"),
+        );
+    }
     const SHOWN: &[&str] = &[
+        "index_writes",
+        "index_wait_us",
+        "index_held_us",
+        "index_commit_us",
+        "index_sync_us",
+        "index_publish_us",
+        "index_long_waits",
+        "index_long_holds",
         "scratch_swept_entries",
         "scratch_swept_bytes",
         "hit",

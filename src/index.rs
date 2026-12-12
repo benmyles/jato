@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ENTRY_OVERHEAD: u64 = 512;
 pub const RAN_MAX_AGE_US: i64 = 14 * 86_400_000_000;
@@ -133,47 +133,154 @@ pub fn open_index(dir: &Path) -> Result<(Env, Tables)> {
     Ok((env, tables))
 }
 
-/// Exclusive inter-process + intra-process write transaction guard.
+/// Drop the transaction before the OFD lock, including on errors. Report
+/// timing only after releasing both so the log itself cannot stall writers.
 pub struct WriteGuard<'env> {
     pub tx: RwTxn<'env>,
-    _ofd: OfdLock,
+    ofd: OfdLock,
+    timing: WriterTiming,
+}
+
+struct WriterTiming {
+    operation: &'static str,
+    requested: Instant,
+    acquired: Instant,
+    committed: bool,
+    sync: Duration,
+    commit: Duration,
+    released: Option<Instant>,
+}
+
+impl Drop for WriterTiming {
+    fn drop(&mut self) {
+        let released = self.released.unwrap_or_else(Instant::now);
+        let wait = self.acquired.duration_since(self.requested);
+        let held = released.duration_since(self.acquired);
+        let slow = wait.max(held) >= Duration::from_secs(1);
+        if !slow && std::env::var_os("JATO_LOG").is_none() {
+            return;
+        }
+        // A compiler stand-in probing options inside a watched script must
+        // not create an observed write to JATO_LOG or the workspace report.
+        // Its committed timings still contribute to the shared counters.
+        if std::env::var_os("JATO_SESSION").is_some()
+            || std::env::var_os("JATO_SCRIPT_TARGET").is_some()
+        {
+            return;
+        }
+        let detail = format!(
+            "operation={} wait_us={} held_us={} commit_us={} sync_us={} committed={}",
+            self.operation,
+            wait.as_micros(),
+            held.as_micros(),
+            self.commit.as_micros(),
+            self.sync.as_micros(),
+            self.committed
+        );
+        crate::command::log("index-writer", &detail);
+        if slow {
+            crate::why::event("index-writer", &detail);
+        }
+    }
 }
 
 impl<'env> WriteGuard<'env> {
-    pub fn begin(env: &'env Env, dir: &Path) -> Result<Self> {
+    pub fn begin(env: &'env Env, dir: &Path, operation: &'static str) -> Result<Self> {
+        let requested = Instant::now();
         let ofd = OfdLock::lock(dir, "index-writer", 0)?;
+        Self::acquired(env, ofd, operation, requested)
+    }
+
+    pub fn try_begin(env: &'env Env, dir: &Path, operation: &'static str) -> Result<Option<Self>> {
+        let requested = Instant::now();
+        let Some(ofd) = OfdLock::try_lock(dir, "index-writer", 0)? else {
+            return Ok(None);
+        };
+        Self::acquired(env, ofd, operation, requested).map(Some)
+    }
+
+    fn acquired(
+        env: &'env Env,
+        ofd: OfdLock,
+        operation: &'static str,
+        requested: Instant,
+    ) -> Result<Self> {
+        let acquired = Instant::now();
         let tx = env.begin_rw()?;
-        Ok(Self { tx, _ofd: ofd })
+        let timing = WriterTiming {
+            operation,
+            requested,
+            acquired,
+            committed: false,
+            sync: Duration::ZERO,
+            commit: Duration::ZERO,
+            released: None,
+        };
+        Ok(Self { tx, ofd, timing })
     }
 
-    /// Commit the write transaction and periodically coordinate a cross-process
-    /// `libmdbx` steady sync + dead-reader cleanup via `stamps` so retired
-    /// MVCC pages recycle continuously across short-lived processes.
-    ///
-    /// Keeps `_ofd` (`index-writer.lock`) held across `env.sync()` so every
-    /// caller follows one strict lock order (`index-writer.lock -> write_mu ->
-    /// libmdbx lck_txn_lock`) and only one process syncs at a time.
     pub fn commit_synced(self, env: &Env, stamps: &crate::stamps::StampCache) -> Result<()> {
-        let Self { tx, _ofd } = self;
-        tx.commit()?;
-        if stamps.note_commit_needs_sync(128, 5) {
-            let _ = env.reader_check();
-            let _ = env.sync();
-        }
-        drop(_ofd);
-        Ok(())
+        self.finish(env, stamps, false, || {})
     }
 
-    /// Commit the write transaction and unconditionally run `reader_check()`
-    /// and `env.sync()` while still holding `index-writer.lock`.
     pub fn commit_and_sync_now(self, env: &Env, stamps: &crate::stamps::StampCache) -> Result<()> {
-        let Self { tx, _ofd } = self;
-        tx.commit()?;
-        let _ = env.reader_check();
-        let _ = env.sync();
-        stamps.mark_synced();
-        drop(_ofd);
-        Ok(())
+        self.finish(env, stamps, true, || {})
+    }
+
+    /// Retain the OFD lease across steady sync. Lock order is always
+    /// index-writer.lock -> write_mu -> libmdbx's transaction lock.
+    pub fn finish(
+        self,
+        env: &Env,
+        stamps: &crate::stamps::StampCache,
+        force: bool,
+        on_commit: impl FnOnce(),
+    ) -> Result<()> {
+        let Self {
+            tx,
+            ofd,
+            mut timing,
+        } = self;
+        let committing = Instant::now();
+        let committed = tx.commit();
+        timing.commit = committing.elapsed();
+        // A publisher passes its rollback guard by value. On failure it must
+        // clean up before a new writer can adopt any of the same files.
+        if committed.is_ok() {
+            on_commit();
+            timing.committed = true;
+            stamps.sync_if_due(force, || {
+                let sync = Instant::now();
+                let _ = env.reader_check();
+                let _ = env.sync();
+                timing.sync = sync.elapsed();
+            });
+        } else {
+            drop(on_commit);
+        }
+        drop(ofd);
+        let released = Instant::now();
+        timing.released = Some(released);
+        if timing.committed {
+            let wait = timing.acquired.duration_since(timing.requested);
+            let held = released.duration_since(timing.acquired);
+            let count = |name, value| {
+                if value > 0 {
+                    stamps.add_counter(crate::stamps::counter_slot(name).unwrap(), value);
+                }
+            };
+            count("index_writes", 1);
+            count("index_wait_us", wait.as_micros() as u64);
+            count("index_held_us", held.as_micros() as u64);
+            count("index_commit_us", timing.commit.as_micros() as u64);
+            count("index_sync_us", timing.sync.as_micros() as u64);
+            count("index_long_waits", u64::from(wait.as_secs() > 0));
+            count("index_long_holds", u64::from(held.as_secs() > 0));
+            if matches!(timing.operation, "publish" | "remote_publish") {
+                count("index_publish_us", held.as_micros() as u64);
+            }
+        }
+        committed
     }
 }
 

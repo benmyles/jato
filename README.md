@@ -167,6 +167,8 @@ Use `jato` anywhere you would run `cargo`. Keep all your flags, features, packag
 | Continuous check on save | `jato watch` (or `jato watch -- test -p parser`) |
 | Fast, slim local dev profile (unpacked split-debuginfo) | `jato dev build` / `jato dev test` |
 
+For automatic checks, `jato watch` keeps the cache open between saves so the next check can reuse the initialized index. While idle it holds no database transaction, target lock or installation lock. The watcher closes the cache on exit. Custom commands after `--` and `JATO_DISABLE=1` skip this optimization.
+
 > **Tip:** To record a reusable whole build for the first time, start from a clean target directory (or a new worktree). If Cargo already populated `target/`, Jato will still cache newly compiled crates and warn in `jato stats` if the build is pinned to that directory.
 
 ### 2. Compiler-wrapper mode (for tools that invoke Cargo directly)
@@ -281,6 +283,14 @@ Starting with 0.22.38, a build script that probes and replaces an ordinary file 
 `jato why --target-dir DIR` reports when Jato uses another command’s verified files and how many fingerprints it removed before Cargo ran. If Cargo accepts a fingerprint whose provenance Jato still cannot verify, the report and stderr give its path. Jato then rechecks the selected units. Each `Cargo ran cargo_ms=` line gives one pass’s elapsed time. `jato stats` counts these retries as `test_build_rechecked`.
 
 A whole-build miss reports the first mismatch encountered while trying cached records. For example, `config.toml now exists` means a candidate recorded the path as absent and the current lookup found it. Comparing two commits or landings requires their own records or source trees.
+
+### Shared cache writer delays
+
+Starting with 0.22.40, the **Writers** line in `jato stats` sums the time spent waiting for the cache index writer and the time spent holding it. Concurrent waits overlap, so these totals can exceed elapsed time. Compare two samples of `jato stats --json` for the same cache. The `counters` object includes `index_writes` (committed transactions), `index_wait_us`, `index_held_us`, and the counts of waits and holds of at least one second (`index_long_waits`, `index_long_holds`). Within the hold time, `index_publish_us` covers local and remote publication, while `index_commit_us` and `index_sync_us` measure commit and steady sync across operations. These measurements overlap.
+
+To isolate one build, give it a private, absolute `JATO_LOG` file. Look for `[index-writer]` lines with `operation`, `wait_us`, `held_us`, `commit_us`, `sync_us` and `committed`. The workspace report from `jato why` also records waits or holds of at least a second. Capture it before the next build. Nested compiler wrappers inside an observed build leave file logging to the supervisor. The target report from `jato why --target-dir DIR` tracks a different lock, which protects the Cargo target.
+
+Local publishers can hard-link complete staging files into vacant object paths before requesting the writer. Under the lock, Jato checks whether another writer adopted the object and verifies the file identity before indexing it. A missing link or a filesystem without hard links falls back to a locked rename. Normal publication reserves a rotating cleanup scan at most once per second per cache by default. The scan runs outside the writer lock. Cleanup rechecks at most 64 deletion candidates under the lock and defers if another writer is busy.
 
 ### Private scratch caches on Linux
 

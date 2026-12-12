@@ -5528,6 +5528,24 @@ fn check_watcher(fast: bool) {
         }
     };
     wait("finished in");
+    #[cfg(target_os = "linux")]
+    {
+        // The watcher itself keeps MDBX open between saves. A check
+        // process keeping its install lock here would stall an upgrade.
+        let files: Vec<_> = fs::read_dir(format!("/proc/{}/fd", child.0.id()))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .collect();
+        assert!(
+            files.iter().any(|p| p.ends_with("index-v3.mdbx-lck")),
+            "{files:?}"
+        );
+        assert!(
+            !files.iter().any(|p| p.ends_with("install.lock")),
+            "{files:?}"
+        );
+    }
     if fast {
         assert!(p.root.join("target/jato-dev").is_dir());
     }
@@ -11300,7 +11318,30 @@ fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
     let cache = p.temp.path().join("cache");
 
     // 1. Run builds, edits, restores, and saved-state handoff across two checkouts.
-    success(p.command().args(["build", "-q"]));
+    let trace = p.temp.path().join("writer.log");
+    success(p.command().env("JATO_LOG", &trace).args(["build", "-q"]));
+    let log = fs::read_to_string(trace).unwrap();
+    let publication = log
+        .lines()
+        .find(|line| {
+            line.contains("[index-writer] operation=publish ") && line.ends_with(" committed=true")
+        })
+        .expect("missing index publication timing");
+    let micros = |field: &str| {
+        publication
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(field))
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+    };
+    let _ = micros("wait_us=");
+    assert!(
+        micros("commit_us=") + micros("sync_us=") <= micros("held_us="),
+        "{publication}"
+    );
+    assert!(p.count("index_writes") > 0);
+    assert!(p.count("index_held_us") >= p.count("index_publish_us"));
     let second = p.temp.path().join("second");
     populate(&second);
     fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();

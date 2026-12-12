@@ -10,7 +10,9 @@ contender's store and daemon, as they would on a developer's machine.
 Reported per contender: seconds until the last build finished, processor
 seconds used by all of them, the largest number of compilers running at
 one moment, and the largest total resident memory of everything the
-builds started (shared pages are counted once per process).
+builds started (shared pages are counted once per process). Jato 0.22.40+
+also reports cumulative index writer counters for each private cache.
+Concurrent waits can overlap and exceed the elapsed time.
 """
 import argparse
 import json
@@ -31,34 +33,28 @@ PAGE = os.sysconf("SC_PAGE_SIZE")
 TICK = os.sysconf("SC_CLK_TCK")
 
 
-def processes():
-    """Every process: its parent, name, state, resident bytes and processor seconds."""
+def processes(roots):
+    """Sample just the benchmark's process trees, including children of worker threads."""
     found = {}
-    for proc in Path("/proc").glob("[0-9]*"):
+    pending = list(roots)
+    while pending:
+        pid = pending.pop()
+        if pid in found:
+            continue
+        proc = Path("/proc") / str(pid)
         try:
             head, rest = proc.joinpath("stat").read_text().rsplit(") ", 1)
             fields = rest.split()
-            found[int(proc.name)] = dict(parent=int(fields[1]), name=head.split("(", 1)[1], state=fields[0],
-                                         rss=int(fields[21]) * PAGE,
-                                         cpu=sum(int(fields[i]) for i in (11, 12, 13, 14)) / TICK)
+            found[pid] = dict(name=head.split("(", 1)[1], state=fields[0], rss=int(fields[21]) * PAGE,
+                              cpu=sum(int(fields[i]) for i in (11, 12, 13, 14)) / TICK)
+            for children in proc.glob("task/*/children"):
+                try:
+                    pending.extend(map(int, children.read_text().split()))
+                except OSError:
+                    continue  # A thread can exit during sampling.
         except (OSError, IndexError, ValueError):
             continue
     return found
-
-
-def beneath(roots, table):
-    """The processes in `table` that descend from any of `roots`, the roots included."""
-    children = {}
-    for pid, info in table.items():
-        children.setdefault(info["parent"], []).append(pid)
-    seen, pending = set(), list(roots)
-    while pending:
-        pid = pending.pop()
-        if pid in seen or pid not in table:
-            continue
-        seen.add(pid)
-        pending.extend(children.get(pid, []))
-    return seen
 
 
 def daemon_pids(private):
@@ -152,8 +148,8 @@ def main():
                         command = [*front, "build", "--locked", "--config", setting,
                                    *[a for p in options.package for a in ("-p", p)]]
                         builds.append((project, command))
-                    watched = daemon_pids(private)
-                    served = sum(processes().get(pid, {}).get("cpu", 0) for pid in watched)
+                    watched = daemon_pids(private) if tool == "kache" else []
+                    served = sum(processes([pid]).get(pid, {}).get("cpu", 0) for pid in watched)
                     before = resource.getrusage(resource.RUSAGE_CHILDREN)
                     load = os.getloadavg()[0]
                     start = time.perf_counter()
@@ -166,8 +162,8 @@ def main():
                     def watch():
                         roots = [p.pid for p in running] + watched
                         while not done.wait(0.2):
-                            table = processes()
-                            ours = beneath(roots, table)
+                            table = processes(roots)
+                            ours = table.keys()
                             peak["rss"] = max(peak["rss"], sum(table[pid]["rss"] for pid in ours))
                             compilers = [pid for pid in ours if table[pid]["name"] == "rustc"]
                             peak["compilers"] = max(peak["compilers"], len(compilers))
@@ -187,7 +183,7 @@ def main():
                     watcher.join()
                     after = resource.getrusage(resource.RUSAGE_CHILDREN)
                     cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
-                    cpu += sum(processes().get(pid, {}).get("cpu", 0) for pid in watched) - served
+                    cpu += sum(processes([pid]).get(pid, {}).get("cpu", 0) for pid in watched) - served
                     if options.verify:
                         for project, _ in builds:
                             subprocess.run([project / "target" / options.profile_dir / options.verify[0], *options.verify[1:]],
@@ -197,6 +193,8 @@ def main():
                                   peak_rss_mib=round(peak["rss"] / 2**20), load_before=round(load, 1))
                     if tool.startswith("jato"):
                         stats = json.loads(subprocess.check_output([jato, "stats", "--json"], env=env, cwd=source))
+                        sample.update((key, value) for key, value in stats["counters"].items()
+                                      if key.startswith("index_"))
                         sample["queued"] = stats["counters"].get("queued", 0)
                         sample["queued_seconds"] = round(stats["counters"].get("queued_ms", 0) / 1000, 1)
                     samples[tool].append(sample)

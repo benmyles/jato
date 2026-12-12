@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-11 · checks between saves
+
+One warm check spent 1.84 seconds synchronizing the MDBX lock file on open. Automatic watchers now keep the cache open between checks. In `bench/feedback.py` on the same host as below, a three-cycle trace counted two synchronous lock-file flushes instead of 14. In a separate paired run of 20 cycles at load 130–143, the two-crate debug workspace’s median save-to-diagnostic time was 487 ms with the open handle and 566 ms without. Idle proportional memory rose by 732 KiB. The watcher test checks that the idle process holds no install lock.
+
+## 2026-12-11 · shorten shared cache writes
+
+Moved rotating directory scans and ordinary local object placement outside the writer. The writer checks index ownership, inode identity and cleanup eligibility before changing the cache. A compiler stand-in writing its own timing log spoiled a native build-script replay in testing. Keeping that logging in the supervisor restored the cross-checkout hit. The five-second steady sync interval now starts at completion so a slow sync cannot immediately trigger another one.
+
+On a 64-processor x86_64 Linux 7.3.4 host with Btrfs, Rust 1.100.1 and load around 110–126, a traced cold debug build with 1,100 files in each of four shards went from 4,400 unrelated metadata checks under the writer on 0.22.39 to zero (one run each). A separate nine-crate trace still spent 836 ms in 83 locked renames after moving scans. Preparing links first removed all 83 locked renames in the repeat. Four concurrent benchmark rounds per configuration ran three separate cold debug builds per version side by side and verified each program. Median batch times for 0.22.39 and 0.22.40 were 3.57 and 3.26 seconds with the normal compiler limit, 1.98 and 2.01 seconds without it. Repeating those four rounds at load 125–140 on the final candidate yielded 7.72 and 6.67 seconds with the limit, 4.49 and 4.91 without. One unlimited batch spent 5.91 of 6.06 writer seconds in sync. The wide variation leaves the wall-time effect uncertain.
+
 ## 2026-12-11 · reclaim idle private cache objects
 
 Olo reported gigabytes left in private caches after builders finished a task. On Linux, Jato registers explicitly located caches under the caller’s private `TMPDIR`. It expires indexed objects in bounded batches on later builds and reports candidate sizes before an explicit sweep. A hard-linked registration identifies the index and object directory. A live trim needs an exclusive lease and an exclusive MDBX open, including when an older tool has the cache open. The Cargo regression covers a held lease, a replaced path, an opted-out cache, a running target program, a dry run and a subsequent automatic sweep.
