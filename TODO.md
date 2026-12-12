@@ -8,7 +8,7 @@
 - [ ] Compare repeated incremental crashes in Cargo diagnostics with direct retries. Check for repeated queries after a native session is rejected.
 - [ ] Measure direct plan recovery after upgrading a populated workspace. Investigate whether verified unit records can supply the missing environment guard when Cargo leaves an unchanged dependency fresh.
 - [ ] Compare a real worktree's colliding crate identities with Cargo's dependency selection. Check transitive metadata in the direct compiler's search paths.
-- [ ] Measure whole-build misses when a release build restores into an empty target and a subsequent test expects the empty `release/examples` directory. Preserve checks on every directory a script or compiler listed.
+- [ ] Measure checkout-specific hits and cold lookup costs on a large workspace with more than eight active worktrees. Track variant trims separately from capacity eviction.
 - [ ] Check the next slow missing-metadata diagnostic against the new phase timings and compiler detail. The original report did not identify the unavailable artifact.
 - [ ] Compare shared-cache writer holds and end-of-build flush times across deployed Olo and ShiftUp gates. Break down the remaining time inside publication by object adoption, trim, commit and sync.
 - [ ] Measure the remaining long calls that truncate the lock file on final close. Preserve the final synchronized close protocol.
@@ -27,6 +27,12 @@
 
 ## 0.22.50
 
+- [x] Protect checks inside `OUT_DIR` when restoring a build script independently of the whole build.
+- [x] Check local history before unrelated whole builds. Bound additional checkout-specific records by newly stored bytes, and verify the executable in four real worktrees.
+- [x] Restore a release build followed by a test into an empty target when git walks unignored Cargo output directories. Keep package discovery and script listings guarded.
+- [x] Keep the existence of a directory probed by a build script in another target profile. Exercise an empty checkout and both script-cache settings.
+- [x] Preserve verified server units when rechecking test-only dependencies during Cargo selection. Exercise the first test build after a backdated edit and its immediate repeat.
+- [x] Recheck unverified dep-info while Cargo selects test units in a populated target with no verified starting build. Exercise reordered Cargo 1.89 paths, backdated edits, script reads and the second-pass fallback.
 - [x] Exercise new compile-time environment reads in direct checks and tests. Check both a changed and a removed variable after warming the verdict and unit caches.
 - [x] Keep workspace defaults distinct from forced or script-supplied values in direct runs and tests.
 - [x] Carry forward plain version 3 plans. Require fresh observations where older plans could have omitted workspace defaults or script exports.

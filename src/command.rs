@@ -28,14 +28,14 @@ use std::time::{Duration, Instant};
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
 const EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole build v20 arm64 open flags"
+    "jato whole build v21 arm64 open flags"
 } else {
-    "jato whole build v20"
+    "jato whole build v21"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v21 arm64 open flags"
+    "jato whole test build v22 arm64 open flags"
 } else {
-    "jato whole test build v21"
+    "jato whole test build v22"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -1138,6 +1138,7 @@ impl Job {
                 .filter_map(|said| crate::jobs::named_pipe(said)),
         );
         observe::Config {
+            recheck: None,
             roots: self.roots.clone(),
             test_event_limit: None,
             fast: observe::fast_library(&store.dir),
@@ -1331,7 +1332,10 @@ fn search(
     let candidates = if let Some(cached) = cache.as_ref().and_then(|c| c.candidates.as_ref()) {
         cached.clone()
     } else {
-        let found = store.candidates(recipe)?;
+        let mut found = store.candidates(recipe)?;
+        if tree {
+            prefer_local_build(&job.roots, recipe, &mut found);
+        }
         if let Some(c) = cache.as_deref_mut() {
             c.candidates = Some(found.clone());
         }
@@ -1609,7 +1613,8 @@ pub fn verify_live_run<T>(
     seen: &mut crate::manifest::SeenCache,
     mut select: impl FnMut(&Store, &Manifest, &[u8]) -> Option<(PathBuf, T)>,
 ) -> Result<Option<(T, u64)>> {
-    let candidates = store.candidates(recipe)?;
+    let mut candidates = store.candidates(recipe)?;
+    prefer_local_build(&job.roots, recipe, &mut candidates);
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -1713,9 +1718,10 @@ pub fn mostly_built_cached(
             None => return false,
         }
     } else {
-        let Ok(c) = store.candidates(recipe) else {
+        let Ok(mut c) = store.candidates(recipe) else {
             return false;
         };
+        prefer_local_build(&job.roots, recipe, &mut c);
         let Some(first) = c.first().cloned() else {
             return false;
         };
@@ -2421,6 +2427,27 @@ fn cargo_dep_marker(path: &Path) -> bool {
     cargo_dep_unit(path).is_some()
 }
 
+/// Only recognize Cargo's own top-level profile or target/triple/profile
+/// layout. A script can run another Cargo deeper inside this target.
+pub(crate) fn profile_marker(path: &Path, target: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(rel) = path.strip_prefix(target) else {
+        return false;
+    };
+    let Some((profile, _)) = cargo_dep_unit(rel) else {
+        return false;
+    };
+    crate::target_lock::profile(rel) == Some(profile)
+        && fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 == 0)
+        && rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && path
+            .parent()
+            .is_some_and(|p| p.canonicalize().is_ok_and(|real| real == p))
+}
+
 // Bound both the stored hint and the work of preparing it. A hint can
 // request recompilation, but can never make a fingerprint trustworthy.
 const MAX_SELECTION: usize = 128 * 1024;
@@ -2721,6 +2748,33 @@ fn inherited_marker(manifest: &Manifest, same_test: bool) -> Option<&Path> {
     })
 }
 
+impl Start {
+    /// A verified starting build can only vouch for its actual outputs
+    /// that are in place. Use the same paths before and after selection.
+    fn placed_markers(&self) -> impl Iterator<Item = &Path> {
+        self.manifest
+            .outputs
+            .iter()
+            .zip(&self.placed)
+            .filter(|(o, placed)| **placed && o.root == roots::TARGET && cargo_dep_marker(&o.path))
+            .map(|(o, _)| o.path.as_path())
+    }
+}
+
+/// A previous build of this test can have live programs, script inputs
+/// and omitted outputs of its own. Leave it to the normal verification.
+/// Another selection without inherited decisions can supply the shared
+/// libraries even on the very first build of this test.
+pub(crate) fn selection_guards(start: Option<&Start>) -> Option<HashSet<PathBuf>> {
+    match start {
+        None => Some(HashSet::new()),
+        Some(s) if s.other && !inherited_fingerprints(&s.manifest) => {
+            Some(s.placed_markers().map(Path::to_owned).collect())
+        }
+        _ => None,
+    }
+}
+
 /// Cargo can declare a pre-existing test (or its library dependency) fresh
 /// by mtime alone. Only markers from a verified start carry evidence for
 /// such a decision. On the first encounter with an unverified marker, have
@@ -2736,16 +2790,7 @@ pub fn recheck_target_units(job: &Job, report: &Report, start: Option<&Start>) -
     let trusted: HashSet<_> = start
         .filter(|_| inherited.is_none())
         .into_iter()
-        .flat_map(|s| {
-            s.manifest
-                .outputs
-                .iter()
-                .zip(&s.placed)
-                .filter(|(o, placed)| {
-                    **placed && o.root == roots::TARGET && cargo_dep_marker(&o.path)
-                })
-                .map(|(o, _)| o.path.as_path())
-        })
+        .flat_map(Start::placed_markers)
         .collect();
     let mut markers = Vec::new();
     let mut unknown = None;
@@ -3001,7 +3046,11 @@ pub fn start_from_cached(
     store.begin_read();
     let candidates = match cache.as_ref().and_then(|c| c.candidates.as_ref()) {
         Some(cached) => cached.clone(),
-        None => store.candidates(recipe).unwrap_or_default(),
+        None => {
+            let mut candidates = store.candidates(recipe).unwrap_or_default();
+            prefer_local_build(&job.roots, recipe, &mut candidates);
+            candidates
+        }
     };
     let seen = cache
         .as_deref_mut()
@@ -3764,19 +3813,56 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
 const BUILDS: &str = if cfg!(target_arch = "aarch64") {
-    ".jato-builds-v20-arm64"
+    ".jato-builds-v21-arm64"
 } else {
-    ".jato-builds-v20"
+    ".jato-builds-v21"
 };
 
 const RECENT_BUILDS: usize = 16;
+
+/// The target's last matching build can be older than several builds
+/// pinned to other checkouts. Try its record first, keeping all the other
+/// candidates in their original order. The hint never supplies a record.
+fn prefer_local_build(roots: &Roots, recipe: &Digest, candidates: &mut [crate::cas::Candidate]) {
+    if candidates.len() < 2 {
+        return;
+    }
+    for (command, key) in builds_here(roots).into_iter().rev() {
+        if &command == recipe
+            && let Some(index) = candidates.iter().position(|c| c.key == key)
+        {
+            candidates[..=index].rotate_right(1);
+            break;
+        }
+    }
+}
 
 /// The builds noted in this target directory.
 fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
     let Some(target) = roots.path(roots::TARGET) else {
         return Vec::new();
     };
-    let text = fs::read_to_string(target.join(BUILDS)).unwrap_or_default();
+    // A target can be supplied by another command. Read at most our
+    // own fixed-size list of hexadecimal pairs, never a device or pipe.
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX_BYTES: usize = RECENT_BUILDS * (64 + 1 + 64 + 1);
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target.join(BUILDS))
+    else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    if !file.metadata().is_ok_and(|info| info.is_file())
+        || file
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_string(&mut text)
+            .is_err()
+        || text.len() > MAX_BYTES
+    {
+        return Vec::new();
+    }
     let digest = |hex: &str| {
         blake3::Hash::from_hex(hex)
             .ok()
@@ -5732,12 +5818,31 @@ fn record(
             continue;
         }
         if job.scope == Scope::Build && root == roots::TARGET {
-            // Which directories a target directory already has is how far
-            // an earlier command got in laying it out. Cargo makes those it
-            // needs. And what it remembers of the compiler's answers it
-            // checks against the compiler before believing it.
-            let layout = access.kind == Kind::Dir && listing.is_none();
-            if layout || rel == Path::new(".rustc_info.json") {
+            // Cargo creates the target root before running build scripts.
+            // A script can still depend on the existence of an empty
+            // directory inside it, even if nobody lists that directory.
+            if passed && (rel.as_os_str().is_empty() || !access.others) {
+                continue;
+            }
+            // When git walks an unignored target on Cargo's behalf, it
+            // lists even the empty examples directory of another profile.
+            // It cannot be a package's examples list unless Cargo read a
+            // manifest there. Restoring files need not recreate empty dirs.
+            if !access.others
+                && access.link.is_none()
+                && listing.is_some_and(Vec::is_empty)
+                && rel.ends_with("examples")
+                && crate::target_lock::profile(rel) == rel.parent()
+                && let Some(profile) = path.parent()
+                && !report
+                    .paths
+                    .get(&profile.join("Cargo.toml"))
+                    .is_some_and(|m| m.read)
+            {
+                continue;
+            }
+            // Only Cargo verifies its saved compiler answers on reuse.
+            if !access.others && rel == Path::new(".rustc_info.json") {
                 continue;
             }
         }
@@ -9073,6 +9178,68 @@ mod tests {
         assert!(claim(1, 0).unwrap().is_none());
         drop(publisher);
         assert!(claim(1, KEEP_FOR).unwrap().is_some());
+    }
+
+    #[test]
+    fn only_plain_cargo_profile_markers_can_be_rechecked_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().canonicalize().unwrap();
+        let legacy = "debug/.fingerprint/leaf-0123456789abcdef/dep-lib-leaf";
+        let current = "debug/build/leaf/0123456789abcdef/fingerprint/dep-lib-leaf";
+        for (name, valid) in [
+            (legacy.to_owned(), true),
+            (current.to_owned(), true),
+            (format!("aarch64-unknown-linux-gnu/{current}"), true),
+            (format!("debug/other/target/{legacy}"), false),
+            (format!("debug/../{legacy}"), false),
+            (legacy.replace("0123456789abcdef", "unrelated"), false),
+            (current.replace("dep-lib-leaf", "lib-leaf"), false),
+        ] {
+            let path = target.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"dep-info").unwrap();
+            assert_eq!(profile_marker(&path, &target), valid, "{path:?}");
+        }
+        let link = target.join("another");
+        std::os::unix::fs::symlink(target.join("debug"), &link).unwrap();
+        assert!(!profile_marker(
+            &target.join(legacy.replace("debug", "another")),
+            &target
+        ));
+        let alias = target.join(current.replace("dep-lib-leaf", "dep-lib-alias"));
+        std::os::unix::fs::symlink(target.join(current), &alias).unwrap();
+        assert!(!profile_marker(&alias, &target));
+        assert!(!profile_marker(
+            &target.join(current),
+            &target.join("other")
+        ));
+    }
+
+    #[test]
+    fn a_target_history_only_reorders_candidates_already_in_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: None,
+            target: crate::roots::Root::new(dir.path()),
+        };
+        let recipe = [10; 32];
+        let mut entries = [1, 2, 3].map(|id| crate::cas::Candidate {
+            key: [id; 32],
+            used: 0,
+        });
+        note_build(&roots, &recipe, &[2; 32]);
+        note_build(&roots, &recipe, &[3; 32]);
+        note_build(&roots, &recipe, &[4; 32]);
+        note_build(&roots, &[11; 32], &[1; 32]);
+        prefer_local_build(&roots, &recipe, &mut entries);
+        assert_eq!(entries.each_ref().map(|c| c.key[0]), [3, 1, 2]);
+        let file = dir.path().join(BUILDS);
+        let bytes = fs::read(&file).unwrap();
+        fs::write(&file, bytes.repeat(RECENT_BUILDS)).unwrap();
+        assert!(builds_here(&roots).is_empty());
+        fs::rename(&file, dir.path().join("prior")).unwrap();
+        std::os::unix::fs::symlink("prior", file).unwrap();
+        assert!(builds_here(&roots).is_empty());
     }
 
     #[test]

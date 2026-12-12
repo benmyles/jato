@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.50
+
+Keep your target and cache. Jato records build scripts, whole builds and target histories anew because earlier records could omit a script’s check for an empty directory inside the target, including a subdirectory of `OUT_DIR`. Individual compiler records remain eligible. The first test selection in a populated target may ask Cargo to recheck many units.
+
+When a build embeds its checkout path, other checkouts can share the libraries and generated files but need their own build records. Jato tries the latest matching record from the current target first. For large checkout-specific builds, Jato can raise the number of records kept for one command to eight when the additional storage fits its budget. The overall cache limit still applies.
+
 ## Upgrading to 0.22.41
 
 This release reduces shared index writes, stages fewer duplicate outputs and reuses the build index when running tests. Existing cache records remain usable. If a Cargo target runner was configured with dotted keys, quoted target names or the legacy configuration filename, Jato now leaves execution to that runner. A rejection from the runner can surface even when a previous Jato version replayed a pass.
@@ -341,6 +347,8 @@ Jato 0.22.44 keeps a compressed list of the fingerprint files Cargo examined, bo
 
 In 0.22.49, trimming that table preserves up to 256 recent compressed test selections. If the newest selection is unavailable, Jato checks for an older list for the same command among the target’s last 16 builds. The list can only ask Cargo to recheck matching files. The checks after Cargo still catch unverified units, including new dependencies.
 
+In 0.22.50, a test in a populated target can recheck dependencies during Cargo’s first pass. This works when there is no verified starting build and when a different command provides verified outputs without inherited fingerprints. In the latter case Jato protects the verified files actually in place. When the main Cargo process opens an unverified binary dep-info file for reading, Jato reports it missing to Cargo. Cargo selects the unit again. The file stays on disk and build scripts still see its contents. This handles a missing selection list and cases where Cargo changed the order of paths inside a fingerprint. Jato still checks the selected units after Cargo finishes. Set `JATO_EARLY_RECHECK=0` to disable the in-pass request while keeping both the earlier selection list and the final verification.
+
 Starting with 0.22.38, a build script that probes and replaces an ordinary file in its `OUT_DIR` can leave a partial test-build record. Cargo reruns each script and compilation whose result depended on the previous file. The first invocation of a selection after upgrading creates a new test-build record.
 
 A build script can copy a compiled program into `OUT_DIR` and pass the path to `include_bytes!`. During a partial restore Jato keeps that copy with the script that wrote it, even if its bytes match a compiler output Cargo needs to rebuild. Whole builds and test builds recorded before this fix start cold once. Individual compiler records remain usable.
@@ -454,6 +462,7 @@ Run `jato sweep --dry-run --json` from your usual cache to see candidate paths a
 | `JATO_WHOLE_BUILDS` | Enabled | Set `0` to reuse single compilations only |
 | `JATO_SAVED_STATE` | Enabled | Set `0` to skip storing/restoring `rustc` incremental state snapshots |
 | `JATO_MOUNT` | Enabled | Set `0` to disable mount-namespace target canonicalization |
+| `JATO_EARLY_RECHECK` | Enabled | Set `0` to disable rechecking unverified fingerprints during Cargo test selection. Final checks still apply. |
 | `JATO_NOTES` | Enabled | Set `0` to observe every file call via kernel only (no `LD_PRELOAD` shim) |
 | `JATO_KEY_ENV` | — | Comma-separated env vars that a proc macro reads outside normal Cargo tracking |
 | `JATO_REMOTE` | — | Remote cache URL (`file://...` or `http://...`) |

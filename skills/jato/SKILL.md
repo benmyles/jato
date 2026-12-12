@@ -111,6 +111,10 @@ For a repeated test build, count the `Cargo ran cargo_ms=` lines in the target r
 
 In 0.22.49, `using an older selection in this target for fingerprint recheck` means the newest record was unavailable. Jato found a list from the same command in this target. If a second pass occurs, keep the `rechecking Cargo freshness because` line and the preceding lookup lines.
 
+On upgrade to 0.22.50, keep the cache and target. Build scripts, whole builds and target histories start over to protect directory checks, including checks inside `OUT_DIR`. Compiler results remain usable.
+
+In 0.22.50, `rechecking Cargo fingerprints during selection (reads=N)` counts requests made within a Cargo pass. In a populated target, a verified server build can supply shared libraries while Cargo rechecks unverified test dependencies. Count `Cargo ran cargo_ms=` lines to tell how many passes actually ran. For a comparison, `JATO_EARLY_RECHECK=0` leaves the final verification in place.
+
 Starting with 0.22.43, if `diag --no-fallback` reports a changed structural input, inspect `guard_path` in JSON or the path in the text report. A relative path starts at the workspace root. Compiler stamp and watched environment changes have separate reasons. A changed input can require Cargo to refresh the plan.
 
 With 0.22.48 or later, direct checks compare the caller's Cargo flags, profile overrides, build target, compiler and toolchain settings. Keep those settings consistent between the build and the check. Older diagnostic plans need a new observed compilation. Keep the target and cache. If `--no-fallback` reports a changed Cargo build environment, colliding crate identities or no recorded plan, use regular `diag` when Cargo may run. A fresh Cargo result can leave the direct plan unavailable until the crate next compiles.

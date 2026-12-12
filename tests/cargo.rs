@@ -106,6 +106,7 @@ impl Project {
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env_remove("CARGO_BUILD_BUILD_DIR")
             .env_remove("JATO_DISABLE")
+            .env_remove("JATO_EARLY_RECHECK")
             .env_remove("JATO_LOG")
             .env_remove("JATO_MAX_SIZE")
             .env_remove("JATO_MIN_FREE")
@@ -6780,6 +6781,15 @@ fn a_fingerprint_read_by_a_script_does_not_discredit_verified_test_units() {
 
 #[test]
 fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_rebuild() {
+    recheck_unverified_dependency(false);
+}
+
+#[test]
+fn cargo_rechecks_an_unverified_dependency_during_its_first_selection() {
+    recheck_unverified_dependency(true);
+}
+
+fn recheck_unverified_dependency(early: bool) {
     if !observes() {
         return;
     }
@@ -6810,11 +6820,32 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
         "--no-run",
         "--message-format=json",
     ];
-    let built = success(p.command().args(args));
-    // Cargo ran twice and named every selected unit as "Compiling" the
-    // second time: the person is told why, once, with no JATO_LOG set.
+    let build = || {
+        let mut command = p.command();
+        if !early {
+            command.env("JATO_EARLY_RECHECK", "0");
+        }
+        success(command.args(args))
+    };
+    let built = build();
+    // Only a real second pass should explain the retry on stderr.
     let report = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
-    assert!(report.contains("no verified starting build"), "{report}");
+    let retries = u64::from(!early);
+    assert_eq!(
+        report.matches("Cargo ran cargo_ms=").count(),
+        1 + retries as usize,
+        "{report}"
+    );
+    assert_eq!(
+        report.contains("rechecking Cargo fingerprints during selection"),
+        early,
+        "{report}"
+    );
+    assert_eq!(
+        report.contains("no verified starting build"),
+        !early,
+        "{report}"
+    );
     let told = |stderr: &[u8]| {
         String::from_utf8_lossy(stderr)
             .lines()
@@ -6826,7 +6857,7 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
     };
     assert_eq!(
         told(&built.stderr),
-        1,
+        retries as usize,
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
@@ -6842,7 +6873,7 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
             .count(),
         1
     );
-    assert_eq!(p.count("test_build_rechecked"), 1, "{}", p.stats());
+    assert_eq!(p.count("test_build_rechecked"), retries, "{}", p.stats());
     // Exercise the prepared executable itself, before another Cargo run
     // gets a chance to repair anything.
     let exe = messages
@@ -6852,8 +6883,9 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
         .as_str()
         .unwrap();
     success(&mut Command::new(exe));
-    let again = success(p.command().args(args));
-    assert_eq!(p.count("test_build_rechecked"), 1, "{}", p.stats());
+    let again = build();
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    assert_eq!(p.count("test_build_rechecked"), retries, "{}", p.stats());
     // A build that rechecks nothing says nothing of it.
     assert_eq!(
         told(&again.stderr),
@@ -7001,6 +7033,13 @@ fn recheck_uses_an_older_local_selection_if_the_last_build_is_unavailable() {
     success(&mut Command::new(exe["executable"].as_str().unwrap()));
     let report = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
     assert_eq!(report.matches("Cargo ran cargo_ms=").count(), 1, "{report}");
+    // Cargo 1.89 may reorder leaf's source paths in binary dep-info. The
+    // older hint can still remove the matching single-source fingerprints.
+    // Any remaining dep-info must be rechecked during this same pass.
+    assert!(
+        report.contains("fingerprints from the previous selection"),
+        "{report}"
+    );
     assert!(report.contains("older selection"), "{report}");
 }
 
@@ -7111,6 +7150,85 @@ fn test_only_dependencies_are_rechecked_alongside_verified_server_outputs() {
     let why = report();
     assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
     assert_eq!(mtime(&server_only), server_time);
+}
+
+#[test]
+fn first_test_selection_keeps_verified_server_units_and_rechecks_only_the_rest() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['testonly']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[dev-dependencies]\ntestonly={path='testonly'}\n",
+    );
+    write(
+        p.root.join("testonly/Cargo.toml"),
+        "[package]\nname='testonly'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let fixture = p.root.join("testonly/src/data");
+    write(&fixture, "old");
+    write(
+        p.root.join("testonly/src/lib.rs"),
+        r#"pub const DATA: &str = include_str!("data");"#,
+    );
+    write(
+        p.root.join("tests/content.rs"),
+        r#"#[test] fn content() { assert_eq!(leaf::value(), "one:none"); assert_eq!(testonly::DATA, "new"); }"#,
+    );
+
+    // A plain build left a fresh-looking test-only library behind. Jato
+    // then observed the server but has never observed this test selection.
+    success(
+        p.command()
+            .env("JATO_DISABLE", "1")
+            .args(["build", "-p", "testonly"]),
+    );
+    p.run(&["build", "--bin", "app"]);
+    let target = p.root.join("target");
+    let shared = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|path| path.ends_with("dep-lib-leaf"))
+            .unwrap(),
+    );
+    let before = fs::metadata(&shared).unwrap().modified().unwrap();
+    write(&fixture, "new");
+    make_old(&fixture);
+    let prepare = || {
+        let out = p.run(&[
+            "test",
+            "--test",
+            "content",
+            "--no-run",
+            "--message-format=json",
+        ]);
+        let artifact = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| v["target"]["name"] == "content")
+            .unwrap();
+        success(&mut Command::new(artifact["executable"].as_str().unwrap()));
+        String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap()
+    };
+    let why = prepare();
+    assert!(
+        why.contains("verified files from another Cargo command"),
+        "{why}"
+    );
+    assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
+    assert!(
+        why.contains("rechecking Cargo fingerprints during selection"),
+        "{why}"
+    );
+    assert_eq!(fs::metadata(&shared).unwrap().modified().unwrap(), before);
+    p.clean();
+    let restored = prepare();
+    assert!(
+        restored.contains("restored the complete build"),
+        "{restored}"
+    );
 }
 
 #[test]
@@ -7266,6 +7384,15 @@ fn diag_follows_a_replanned_lockfile_only_for_verified_test_units() {
 
 #[test]
 fn repeated_test_selection_keeps_real_compiler_probes_fresh() {
+    check_compiler_probes(true);
+}
+
+#[test]
+fn repeated_test_selection_keeps_real_compiler_probes_fresh_after_a_second_pass() {
+    check_compiler_probes(false);
+}
+
+fn check_compiler_probes(early: bool) {
     if !observes() {
         return;
     }
@@ -7326,6 +7453,7 @@ fn main() {
     let run_tests = |previous| {
         let output = success(
             p.command()
+                .env("JATO_EARLY_RECHECK", if early { "1" } else { "0" })
                 .env("JATO_CACHE_TESTS", "0")
                 .env("JATO_TEST_EVENT_LIMIT", "0")
                 .args(args),
@@ -7342,8 +7470,14 @@ fn main() {
     };
     run_tests("normal, supplied=false");
     let rechecked = p.count("test_build_rechecked");
-    assert_eq!(rechecked, 1, "{}", p.stats());
     let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    let initial = why();
+    assert_eq!(rechecked, u64::from(!early), "{initial}");
+    assert_eq!(
+        initial.matches("Cargo ran cargo_ms=").count(),
+        if early { 1 } else { 2 },
+        "{initial}"
+    );
     run_tests("normal, supplied=false");
     let report = why();
     assert!(
@@ -7474,7 +7608,8 @@ fn a_stop_during_a_rechecked_builds_second_cargo_run_ends_that_cargo() {
     let args = ["test", "--test", "content", "--no-run"];
     let command = || {
         let mut cmd = p.command();
-        cmd.env("SCRIPT_RUNS", &runs)
+        cmd.env("JATO_EARLY_RECHECK", "0")
+            .env("SCRIPT_RUNS", &runs)
             .env("SCRIPT_SLOW", &slow)
             .args(args);
         cmd
@@ -16366,6 +16501,124 @@ fn main() {
         "swapping jato binary between builds must NOT invalidate whole builds: {}",
         p.stats()
     );
+}
+
+#[test]
+fn an_empty_examples_directory_from_a_release_build_is_not_a_package_target() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    write(p.root.join("build.rs"), "fn main() {}");
+    write(
+        p.root.join("tests/smoke.rs"),
+        "#[test] fn works() { assert_eq!(leaf::value(), \"one:none\"); }",
+    );
+    // Leave target unignored. Cargo asks git for the package's files
+    // and walks the existing release profile during the test build.
+    p.run(&["cargo", "generate-lockfile"]);
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "-A"]);
+    git(&p.root, &["commit", "-q", "-m", "first"]);
+    let release = ["build", "--release", "--locked"];
+    let test = ["test", "--no-run", "--locked", "--test", "smoke"];
+    p.run(&release);
+    p.run(&test);
+    let hits = p.count("build_hit");
+    fs::rename(p.root.join("target"), p.temp.path().join("prior")).unwrap();
+    p.run(&release);
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    p.run(&test);
+    let why = p.run(&["why", "--target-dir", "target"]);
+    assert_eq!(
+        p.count("build_hit"),
+        hits + 2,
+        "{}",
+        String::from_utf8_lossy(&why.stdout)
+    );
+}
+
+#[test]
+fn a_script_hit_requires_the_subdirectory_it_probed_inside_out_dir() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"
+fn main() {
+    let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("flag");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    println!("cargo:rustc-env=FOUND={}", dir.is_dir());
+}
+"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}", env!("FOUND")); }"#,
+    );
+    // Ask Cargo where the script runs without populating either cache.
+    let args = ["build", "--message-format=json"];
+    let first = success(p.command().env("JATO_DISABLE", "1").args(args));
+    let dir = first
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|s| serde_json::from_slice::<Value>(s).ok())
+        .find_map(|event| event["out_dir"].as_str().map(PathBuf::from))
+        .unwrap();
+    let run = || {
+        success(p.command().env("JATO_NEAR", "0").args(args));
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout
+    };
+    p.clean();
+    fs::create_dir_all(dir.join("flag")).unwrap();
+    assert_eq!(run(), b"true");
+    let hits = p.count("script_hit");
+    p.clean();
+    assert_eq!(run(), b"false");
+    assert_eq!(p.count("script_hit"), hits, "{}", p.stats());
+}
+
+#[test]
+fn a_build_script_can_depend_on_an_empty_directory_in_another_target_profile() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["1", "0"] {
+        let p = Project::whole();
+        let probe = p.root.join("target/release/examples");
+        fs::create_dir_all(&probe).unwrap();
+        write(
+            p.root.join("build.rs"),
+            r#"
+fn main() {
+    let path = std::path::Path::new("target/release/examples");
+    println!("cargo:rerun-if-changed={}", path.display());
+    println!("cargo:rustc-env=FOUND={}", path.is_dir());
+}
+"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() { print!("{}", env!("FOUND")); }"#,
+        );
+        let run = || {
+            success(p.command().env("JATO_CACHE_SCRIPTS", scripts).arg("build"));
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout
+        };
+        assert_eq!(run(), b"true");
+        let hits = p.count("build_hit");
+        assert_eq!(run(), b"true");
+        assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+
+        // The debug build never made the directory. Its existence was an
+        // input even though the script never listed its contents.
+        fs::remove_dir(&probe).unwrap();
+        assert_eq!(run(), b"false", "script cache {scripts}");
+        assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    }
 }
 
 #[test]

@@ -6,9 +6,25 @@ An edit that added `env!` or `option_env!` failed a direct check for each of thr
 
 A warm program printed the configuration default after its caller supplied a new value. The corresponding test failed. Both now observe the override and the return to the default. Verified a force setting and a conflicting build-script export. A sibling checkout rebuilt an edited test dependency after just the caller’s environment changed.
 
-Formatting, Clippy, skill installation and benchmark checks passed. Each of the default, kernel-only and packed suites passed 196 unit tests, 219 Cargo tests and 40 mount processes with upstream mold and the pinned nightly available.
-
 Upgrading a plain crate from 0.22.49 kept its direct check available. Two more crates, one with workspace settings and one with a build script, needed one observed compilation each. Their next direct checks passed with the existing target and cache.
+
+Cargo 1.89 wrote the same three leaf input paths in different orders after switching caches. Jato correctly skipped removing the changed fingerprint, then ran Cargo twice. On a populated target without a verified start, ask Cargo to recheck that unit when it opens the file. Preserve the observed read for final verification and let scripts see the real file. Six consecutive backdated edits on 1.89 took one pass each with this change. Ran each resulting executable.
+
+On x86_64 Linux with 64 logical CPUs, Btrfs, rustc 1.100.1 and load 101–106, alternated the original and revised candidates in a 96-package Git workspace. With fresh caches and one populated dev target, the integration test took 2, 1, 1 and 2 Cargo passes. The middle two each rechecked 94 reads. All four immediate repeats restored the complete build. Wall times overlapped.
+
+A server build supplied verified libraries to a first integration test. A backdated edit to a test-only dependency used to require a second Cargo pass. Cargo now selects just the unverified dependency again during the first pass. The shared library kept its timestamp, the executable saw the edit and the repeat hit the cache with both observers.
+
+An executable kept printing `true` after a directory probed by its build script disappeared. Reproduced with script caching on and off. Keep that observation, start new whole-build recipes and target histories, and keep the compiler recipes. In the opposite case, a release restore followed by a test missed on an empty `release/examples` listed by Cargo alone. Both now hit in a fresh target. Ran the binaries and checked a changed script input.
+
+With the whole build already rejected, the standalone script cache still returned `true` for a missing subdirectory of `OUT_DIR`. Keep that probe in the script record and start new script recipes. The executable now prints `false`, `true`, `false` as the directory appears and disappears with both observers.
+
+Rotated twice through four Git worktrees on the same x86_64 host with a private 8 GiB cache. Each dev build embedded its checkout path and generated an identical 1,030 MiB sparse file. At load 127–130, two of four return visits restored the build. Charging extra records by their added bytes and trying the local record first restored all four at load 142–148. Both runs reported 1,103,063,259 artifact bytes after four builds. Ran every executable and checked its path.
+
+Repeated the rotation with nine worktrees of the 96-package workspace at load 138–183. The ninth build trimmed one record. No entry was evicted for capacity. The oldest checkout used Cargo on return and the other eight restored their complete builds. All 18 binaries printed the correct checkout path.
+
+Alternated six pairs of integration test builds in a 32-module package with plain Cargo on the same host at load 163–183, using separate targets, dev settings with incremental compilation off and a new Jato cache per pair. Each edited test build took one pass. Verified every test binary. With a fresh cache, setup and recording outweighed any savings. A subsequent warm hit spent 2.79 seconds flushing the index lock header and 30 ms checking the build.
+
+Formatting, Clippy, skill installation and benchmark checks passed. The default, kernel-only and packed suites with upstream mold and the pinned nightly available each passed 199 unit tests, 225 Cargo tests and the mount check in 40 fresh processes. The full default run on Rust 1.89 passed the same counts.
 
 ## 2026-12-12 · Jato 0.22.49
 

@@ -21,7 +21,7 @@
 
 use core::arch::asm;
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 include!("abi.rs");
 
@@ -121,6 +121,9 @@ const O_CLOEXEC: c_int = 0o2000000;
 const S_IFMT: u32 = 0o170000;
 const S_IFSOCK: u32 = 0o140000;
 const MSG_NOSIGNAL: usize = 0x4000;
+
+/// Let the kernel report Cargo's dep-info opens during a test recheck.
+static RECHECK: AtomicBool = AtomicBool::new(false);
 
 /// The socket to Jato, or -1 while there is none, and the socket's inode.
 static SOCKET_FD: AtomicI32 = AtomicI32::new(-1);
@@ -347,6 +350,17 @@ unsafe fn note(kind: u8, dirfd: c_int, name: *const c_char) -> bool {
     // Names under /proc/self mean something else to whoever reads them
     // later, and an empty name means the descriptor itself.
     if name_length == 0 || name_bytes.starts_with(b"/proc/") {
+        return false;
+    }
+    // Cargo must wait for the supervisor's freshness decision before
+    // opening binary dep-info. The kernel reports this read in both modes.
+    if kind == OPENED
+        && RECHECK.load(Ordering::Relaxed)
+        && name_bytes
+            .rsplit(|b| *b == b'/')
+            .next()
+            .is_some_and(|n| n.starts_with(b"dep-"))
+    {
         return false;
     }
     let mut buffer = [0u8; LONGEST];
@@ -813,9 +827,9 @@ unsafe fn init_state_dir(handed: *const *const c_char) {
 }
 
 /// The value of `JATO_NOTES_TO` in this program's environment: the socket's
-/// descriptor and inode. The environment is the C library's once it has
-/// one, and before that the one the loader hands to whatever it starts.
-unsafe fn told(handed: *const *const c_char) -> Option<(c_int, u64)> {
+/// descriptor, inode and optional recheck flag. Use the C library's
+/// environment when available, otherwise the one supplied by the loader.
+unsafe fn told(handed: *const *const c_char) -> Option<(c_int, u64, bool)> {
     let mut entry = unsafe { environ };
     if entry.is_null() {
         entry = handed;
@@ -846,7 +860,8 @@ unsafe fn told(handed: *const *const c_char) -> Option<(c_int, u64)> {
             };
             let fd = number(parts.next()?)?;
             let inode = number(parts.next()?)?;
-            return (fd < 1 << 20).then_some((fd as c_int, inode));
+            let recheck = parts.next() == Some(b"recheck".as_slice());
+            return (fd < 1 << 20).then_some((fd as c_int, inode, recheck));
         }
         entry = unsafe { entry.add(1) };
     }
@@ -863,7 +878,7 @@ extern "C" fn start(_: c_int, _: *const *const c_char, handed: *const *const c_c
     const MAP_ANONYMOUS: usize = 0x20;
     const MAP_FIXED_NOREPLACE: usize = 0x100000;
     unsafe {
-        let Some((fd, inode)) = told(handed) else {
+        let Some((fd, inode, recheck)) = told(handed) else {
             return;
         };
         let page = call(
@@ -926,6 +941,7 @@ extern "C" fn start(_: c_int, _: *const *const c_char, handed: *const *const c_c
         }
         SOCKET_INODE.store(inode, Ordering::Relaxed);
         if still_the_socket(fd) {
+            RECHECK.store(recheck, Ordering::Relaxed);
             SOCKET_FD.store(fd, Ordering::Relaxed);
             init_state_dir(handed);
         }

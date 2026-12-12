@@ -186,6 +186,21 @@ fn variants_for_bytes(stored_bytes: u64, cache_limit: u64) -> usize {
     by_budget.clamp(floor, VARIANTS)
 }
 
+/// A whole build pinned to one checkout can share almost all of its
+/// objects with the other checkouts. When the additional charge fits in
+/// the recipe budget, keep a few more such manifests. Bound the extra
+/// work on a cold lookup even for tiny differences. Capacity eviction
+/// still accounts for every byte and every reference.
+fn variants_for_record(record: &Manifest, linked: u64, charge: u64, limit: u64) -> usize {
+    const PINNED_HISTORY: usize = 8;
+    let ordinary = variants_for_bytes(linked, limit);
+    if ordinary >= PINNED_HISTORY || record.pins.is_empty() || !record.is_build_manifest() {
+        return ordinary;
+    }
+    let affordable = (limit / 100 / charge.max(1)).min(PINNED_HISTORY as u64) as usize;
+    ordinary.max(affordable)
+}
+
 /// Refresh an entry's LRU timestamp on hit once it is older than 5 minutes so
 /// hot shared dependencies stay fresh even under high turnover, while still
 /// keeping >99% of hits strictly read-only.
@@ -2254,7 +2269,7 @@ impl Store {
             &self.tables,
             &dir,
             recipe,
-            variants_for_bytes(entry_stored_bytes, limit),
+            variants_for_record(record, entry_stored_bytes, charge, limit),
         )?;
         let evicted = evict_with_headroom(
             &mut wg.tx,
@@ -4503,7 +4518,7 @@ impl Store {
             inserted,
         )?;
         // Keep a size-aware bounded history for each command line.
-        let variants = variants_for_bytes(entry_stored_bytes, limit);
+        let variants = variants_for_record(record, entry_stored_bytes, charge, limit);
         let variants = if producer == crate::incremental::PRODUCER {
             variants.min(crate::incremental::VARIANTS)
         } else {
@@ -6947,6 +6962,32 @@ mod tests {
             (0, false),
             "a larger budget must cancel the old trim"
         );
+    }
+
+    #[test]
+    fn checkout_specific_builds_share_the_cost_of_existing_objects() {
+        let limit = 8 << 30;
+        let linked = 1 << 30;
+        let charged = 5 << 20;
+        let mut record = Manifest::default();
+        record
+            .pins
+            .push((crate::roots::WORK, PathBuf::from("/work")));
+        // A compiler result keeps its normal limit.
+        assert_eq!(variants_for_record(&record, linked, charged, limit), 2);
+        record.inputs.push(crate::manifest::Input {
+            root: crate::roots::WORK,
+            path: PathBuf::from("missing"),
+            link: None,
+            state: crate::manifest::State::Absent,
+        });
+        record.own.push(0);
+        assert_eq!(variants_for_record(&record, linked, linked, limit), 2);
+        assert_eq!(variants_for_record(&record, linked, 20 << 20, limit), 4);
+        assert_eq!(variants_for_record(&record, linked, charged, limit), 8);
+        assert_eq!(variants_for_record(&record, charged, charged, limit), 24);
+        record.pins.clear();
+        assert_eq!(variants_for_record(&record, linked, charged, limit), 2);
     }
 
     #[test]

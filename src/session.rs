@@ -247,6 +247,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 unlisted,
                 state,
                 programs_in: None,
+                recheck: None,
                 mount: mounted.map(|(real, mp)| (mp.to_owned(), real.to_owned())),
             };
             let waited = place.as_ref().map_or(0, |p| p.waited.as_millis() as u64);
@@ -629,6 +630,7 @@ impl Server {
                     state: None,
                     programs_in: None,
                     mount: None,
+                    recheck: None,
                 };
                 scopes.begin_script(pid, obs, under);
                 let done =
@@ -2533,6 +2535,13 @@ fn supervise(
             .filter_map(std::env::var_os)
             .filter_map(|said| crate::jobs::named_pipe(&said)),
     );
+    let verify_units = job.verify_target_units();
+    let verified_build = if job.test_build() {
+        "test build"
+    } else {
+        "build"
+    };
+    let verify_existing = verify_units && !command::target_is_empty(&job.roots);
     let config = observe::Config {
         roots: job.roots.clone(),
         test_event_limit: None,
@@ -2544,6 +2553,15 @@ fn supervise(
         // and everything it starts examines and writes.
         programs_in: job.roots.path(crate::roots::TARGET).map(Path::to_owned),
         mount: None,
+        recheck: if verify_existing
+            && job.test_build()
+            && target_lock.is_some()
+            && std::env::var_os("JATO_EARLY_RECHECK").is_none_or(|v| v != "0")
+        {
+            command::selection_guards(start.as_ref())
+        } else {
+            None
+        },
     };
     let mut fallback = copy_of(&cmd);
     if let Some(target) = job.roots.path(crate::roots::TARGET) {
@@ -2554,13 +2572,6 @@ fn supervise(
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
     // A discarded verification pass must not publish stale --message-format=json
     // artifacts. Keep arbitrary stdout on disk until this pass is accepted.
-    let verify_units = job.verify_target_units();
-    let verified_build = if job.test_build() {
-        "test build"
-    } else {
-        "build"
-    };
-    let verify_existing = verify_units && !command::target_is_empty(&job.roots);
     let mut pending = (whole && verify_units)
         .then(|| tempfile::tempfile_in(&store.dir))
         .transpose()?;

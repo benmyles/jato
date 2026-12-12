@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v7 arm64 open flags"
+    "jato build script v8 arm64 open flags"
 } else {
-    "jato build script v7"
+    "jato build script v8"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -717,7 +717,14 @@ pub fn record(
             continue;
         }
         let passed = access.kind == Kind::Dir && access.listing.is_none() && access.link.is_none();
-        if passed && (leads_to(path) || in_out_dir(path) || out_dir.starts_with(path)) {
+        // Cargo creates OUT_DIR and its parents before this script runs.
+        // An existing subdirectory that the script examined but did not
+        // make is an input, even if it never listed the directory.
+        if passed
+            && (leads_to(path)
+                || out_dir.starts_with(path)
+                || canon_out.as_ref().is_some_and(|dir| dir.starts_with(path)))
+        {
             continue;
         }
         let state = match access.kind {
@@ -1122,6 +1129,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 state: None,
                 programs_in: None,
                 mount: None,
+                recheck: None,
             };
             let (mut ran, mut report) = match run_script_piped(binary, rest, Some(config), true) {
                 Ok(done) => done,

@@ -39,7 +39,7 @@ pub const O_DIRECTORY: i32 = 1 << 14;
 pub const O_TMPFILE: i32 = (1 << 22) | O_DIRECTORY;
 
 /// Names the socket to Jato in a watched program's environment, as
-/// `descriptor:inode`.
+/// `descriptor:inode` with an optional `:recheck` for Cargo selection.
 pub const SOCKET: &str = "JATO_NOTES_TO";
 
 /// Kinds of note.

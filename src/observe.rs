@@ -4,13 +4,14 @@
 //! open, examine, list, run, create or remove a path to a thread in this
 //! process. Reading where a symbolic link points is not reported: programs
 //! do that for every part of every path they tidy, and the links that
-//! matter are found again from the paths that were used. Every call is allowed to continue;
-//! nothing is denied or emulated. A cache entry is only as sound as its list
-//! of inputs, and this is where that list comes from. It includes what proc
+//! matter are found again from the paths that were used. Calls continue
+//! normally except when a test build asks Cargo to recheck an unverified
+//! freshness record. Then only Cargo's read-only open sees ENOENT. The
+//! observer keeps that read for the final verification. It includes what proc
 //! macros, linkers, assemblers and build scripts open, which rustc's dep-info
 //! never mentions.
 use crate::scan::Digest;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -531,6 +532,9 @@ pub const NEEDS_LISTENER: &str = "a program needs a system call listener of its 
 
 #[derive(Default, Clone)]
 pub struct Config {
+    /// During test selection, ask Cargo to recheck only unverified units.
+    /// Some holds protected target-relative paths. None disables requests.
+    pub recheck: Option<HashSet<PathBuf>>,
     pub roots: crate::roots::Roots,
     /// Limit work spent on a test that can always run directly on a later miss.
     pub test_event_limit: Option<u64>,
@@ -1206,6 +1210,8 @@ mod imp {
         under: u16,
         /// The program the call being looked at is about to start.
         starting: Option<PathBuf>,
+        /// Only valid for the current kernel report, reset for each call.
+        missing_marker: bool,
     }
 
     /// The command line of the program a thread belongs to, for telling
@@ -1688,7 +1694,32 @@ mod imp {
                 return;
             };
             match self.resolve(tid, dirfd, &name) {
-                Some(path) => self.touch(path, how),
+                Some(path) => {
+                    let reading = matches!(how, Use::Read);
+                    self.touch_ref(&path, how);
+                    if let Some(verified) = &self.config.recheck
+                        && !self.others
+                        && reading
+                        && path
+                            .file_name()
+                            .is_some_and(|name| name.as_bytes().starts_with(b"dep-"))
+                        && self.report.paths.get(&path).is_some_and(|a| {
+                            a.kind == Kind::File
+                                && a.own_read
+                                && !a.written
+                                && !a.removed
+                                && a.link.is_none()
+                        })
+                        && self.config.programs_in.as_ref().is_some_and(|target| {
+                            path.strip_prefix(target).is_ok_and(|rel| {
+                                !verified.contains(rel)
+                                    && crate::command::profile_marker(&path, target)
+                            })
+                        })
+                    {
+                        self.missing_marker = true;
+                    }
+                }
                 None => self.lost(tid, "a path could not be resolved"),
             }
         }
@@ -2034,6 +2065,7 @@ mod imp {
     /// that asked for a record of its own.
     struct State {
         whole: Tracker,
+        early_rechecks: u64,
         scopes: HashMap<u32, (ScopeKind, Tracker)>,
         /// The scope each thread's reports belong to, and when that was
         /// last worked out.
@@ -2492,17 +2524,33 @@ mod imp {
         if unsafe { libc::ioctl(listener, IOCTL_RECV as _, &raw mut notif) } != 0 {
             return false;
         }
-        if let Some(state) = state {
-            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-            state.take_notes();
-            state.record_call(&notif.data, notif.pid);
-        }
-        let resp = Resp {
+        let mut resp = Resp {
             id: notif.id,
             val: 0,
             error: 0,
             flags: NOTIF_FLAG_CONTINUE,
         };
+        if let Some(state) = state {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.take_notes();
+            state.whole.missing_marker = false;
+            state.record_call(&notif.data, notif.pid);
+            // Let Cargo handle a missing dep-info record itself. Only the
+            // original Cargo process sees this result, and only for an
+            // observed read of an existing, unverified marker. Keep the read
+            // in the report so an unchanged marker still triggers the normal
+            // verification pass. No file is removed on this path.
+            if state.whole.missing_marker
+                && state.leader == Some(notif.pid)
+                && matches!(notif.data.nr as u32, nr::OPEN | nr::OPENAT)
+                && std::fs::read_link(format!("/proc/{}/exe", notif.pid))
+                    .is_ok_and(|p| p.file_name().is_some_and(|name| name == "cargo"))
+            {
+                state.early_rechecks += 1;
+                resp.flags = 0;
+                resp.error = -libc::ENOENT;
+            }
+        }
         unsafe { libc::ioctl(listener, IOCTL_SEND as _, &raw const resp) };
         true
     }
@@ -2529,6 +2577,7 @@ mod imp {
                         others: true,
                         under: 0,
                         starting: None,
+                        missing_marker: false,
                     },
                 ),
             );
@@ -2553,6 +2602,7 @@ mod imp {
                         others: true,
                         under: 0,
                         starting: None,
+                        missing_marker: false,
                     },
                 ),
             );
@@ -2694,7 +2744,12 @@ mod imp {
         let (reading, writing) = match notes {
             Some((library, (reading, writing))) => {
                 let inode = fs::File::from(writing.try_clone()?).metadata()?.ino();
-                cmd.env(abi::SOCKET, format!("{NOTES_FD}:{inode}"));
+                let recheck = if config.recheck.is_some() {
+                    ":recheck"
+                } else {
+                    ""
+                };
+                cmd.env(abi::SOCKET, format!("{NOTES_FD}:{inode}{recheck}"));
                 // Ahead of whatever else the command loads that way.
                 let given = cmd
                     .get_envs()
@@ -2765,6 +2820,7 @@ mod imp {
         // before the spawn returns.
         let watching_test = config.test_event_limit.is_some();
         let state = Arc::new(Mutex::new(State {
+            early_rechecks: 0,
             whole: Tracker {
                 report: Report::default(),
                 config,
@@ -2774,6 +2830,7 @@ mod imp {
                 others: false,
                 under: 0,
                 starting: None,
+                missing_marker: false,
             },
             scopes: HashMap::new(),
             owner: HashMap::new(),
@@ -2883,6 +2940,14 @@ mod imp {
             // Whatever is still running finds nobody listening, and has
             // its calls reported again.
             state.notes = None;
+            if state.early_rechecks > 0 {
+                let message = format!(
+                    "rechecking Cargo fingerprints during selection (reads={})",
+                    state.early_rechecks
+                );
+                crate::why::build_event("cargo", &message);
+                crate::command::log("cargo", message);
+            }
             let mut report = std::mem::take(&mut state.whole.report);
             report.events = state.events;
             match survivors {
@@ -3352,6 +3417,7 @@ os.rmdir(sess)
                 state: Some(canon_state.clone()),
                 programs_in: None,
                 mount: None,
+                recheck: None,
             };
             let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
             assert!(child.wait().unwrap().success());
