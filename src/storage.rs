@@ -16,11 +16,11 @@ use std::process::{Command, Stdio};
 const MINUTE: i64 = 60_000_000; // index timestamps are microseconds
 
 fn encode_minute_key(minute: i64, checkout: &str, producer: &str, artifact: &str) -> Vec<u8> {
-    let co = if checkout.len() > 512 {
-        &checkout[checkout.len() - 512..]
-    } else {
-        checkout
-    };
+    let mut start = checkout.len().saturating_sub(512);
+    while !checkout.is_char_boundary(start) {
+        start += 1;
+    }
+    let co = &checkout[start..];
     let mut k = Vec::with_capacity(8 + co.len() + producer.len() + artifact.len() + 2);
     k.extend_from_slice(&(minute.max(0) as u64).to_be_bytes());
     k.extend_from_slice(co.as_bytes());
@@ -314,7 +314,7 @@ fn inode_bytes(objects: &Path) -> Result<(u64, u64)> {
     Ok((disk, apparent))
 }
 
-/// Optional live scan, outside any SQLite transaction. A failure preserves
+/// Optional live scan, outside any index transaction. A failure preserves
 /// the last successful sample. No Jato process needs to elevate privileges.
 pub fn sample(dir: &Path, btrfs: bool, helper: &[OsString]) -> Result<DiskSample> {
     let objects = dir.join("objects");
@@ -341,6 +341,20 @@ pub fn sample(dir: &Path, btrfs: bool, helper: &[OsString]) -> Result<DiskSample
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn long_checkout_admissions_start_on_a_character_boundary() {
+        for prefix in ["é", "界", "🦀"] {
+            let suffix = "a".repeat(511);
+            let checkout = format!("/work/{prefix}{suffix}");
+            let key = encode_minute_key(7, &checkout, "Cargo", "record");
+            assert_eq!(
+                decode_minute_key(&key),
+                Some((7, suffix.as_str(), "Cargo", "record"))
+            );
+        }
+    }
+
     #[test]
     fn btrfs_sample_reads_the_total_and_propagates_reader_errors() {
         let dir = tempfile::tempdir().unwrap();

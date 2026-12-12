@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Release the index snapshot before walking targets. Measure a single named target and distinguish unknown extent sharing from a measured zero.
+- [x] Track Cargo targets with spaces independently of whether cached diagnostics can be relocated. Keep truncated checkout names valid UTF-8.
+- [ ] Measure split DWARF accumulation over repeated edits and check whether identical data is already shared before considering reclamation.
+- [ ] Check overlapping diagnostic and direct-test runs in different PID namespaces. Measure the cost of scanning other overlays on a warm request.
+
 - [ ] Check diagnostic coverage of units borrowed from another selection and of sibling plans without a local match.
 - [ ] Check hint coverage on large selections under concurrent worktree churn. Measure the size distribution and frequency of missing hints.
 - [ ] Measure timestamp updates in populated targets on a loaded build server before changing the order or concurrency of those writes.

@@ -220,6 +220,10 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
 
 /// Allocated disk bytes (512-byte blocks) of a path tree without following symlinks.
 fn disk_bytes(path: &Path) -> u64 {
+    allocated_bytes(path, None)
+}
+
+fn allocated_bytes(path: &Path, mut hardlinks: Option<&mut HashSet<(u64, u64)>>) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -248,6 +252,12 @@ fn disk_bytes(path: &Path) -> u64 {
             if m.is_dir() {
                 stack.push(entry.path());
             } else if m.is_file() {
+                if m.nlink() > 1
+                    && let Some(seen) = &mut hardlinks
+                    && !seen.insert((m.dev(), m.ino()))
+                {
+                    continue;
+                }
                 total = total.saturating_add(m.blocks().saturating_mul(512));
             }
         }
@@ -909,10 +919,7 @@ pub(crate) fn mark_overlay_swept(overlay_dir: &Path) {
 /// Opportunistically sweep `target` after a build finishes, throttled per
 /// target directory via the `targets` table in `index-v3.mdbx` (zero lock
 /// files created).
-pub fn maybe_sweep_target(target: &Path, has_target_lock: bool, store: &mut crate::cas::Store) {
-    if !has_target_lock {
-        return;
-    }
+pub fn maybe_sweep_target(target: &Path, store: &mut crate::cas::Store) {
     let keep = keep_incremental();
     let max_age = incremental_max_age();
     let max_bytes = target_incremental_max_bytes();
@@ -1220,8 +1227,8 @@ fn sweep_ra_targets_detailed_at(
 pub struct TargetStorage {
     pub path: String,
     pub total_bytes: u64,
-    pub exclusive_bytes: u64,
-    pub shared_bytes: u64,
+    pub exclusive_bytes: Option<u64>,
+    pub shared_bytes: Option<u64>,
     pub method: String,
 }
 
@@ -1283,41 +1290,42 @@ pub(crate) fn parse_btrfs_du_raw(stdout: &str) -> Vec<(u64, u64, u64)> {
     rows
 }
 
-/// Measure `(total, exclusive, shared)` bytes across `paths` using unprivileged
-/// `btrfs fi du -s --raw`. Returns `None` if `btrfs` is unavailable or returns
-/// no summary rows.
-fn measure_paths_btrfs_du(paths: &[PathBuf]) -> Option<(u64, u64, u64)> {
-    if paths.is_empty() {
-        return Some((0, 0, 0));
+/// A disappeared directory can leave a plausible prefix on stdout.
+fn complete_du_rows(success: bool, stdout: &str, expected: usize) -> Option<Vec<(u64, u64, u64)>> {
+    if !success {
+        return None;
     }
+    let rows = parse_btrfs_du_raw(stdout);
+    (rows.len() == expected && rows.iter().all(|(total, exclusive, _)| exclusive <= total))
+        .then_some(rows)
+}
+
+/// Measure `(total, exclusive, shared)` bytes across `paths` using unprivileged
+/// `btrfs fi du -s --raw`. Require a successful summary for every path.
+fn measure_paths_btrfs_du(paths: &[PathBuf]) -> Option<(u64, u64, u64)> {
     let mut total = 0u64;
     let mut exclusive = 0u64;
     let mut shared = 0u64;
-    let mut any_row = false;
     for chunk in paths.chunks(64) {
         let output = Command::new("btrfs")
-            .args(["fi", "du", "-s", "--raw"])
+            .args(["fi", "du", "-s", "--raw", "--"])
             .args(chunk)
             .output()
             .ok()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let rows = parse_btrfs_du_raw(&stdout);
-        if rows.is_empty() {
-            return None;
-        }
-        any_row = true;
+        let rows = complete_du_rows(output.status.success(), &stdout, chunk.len())?;
         for (t, e, s) in rows {
             total = total.saturating_add(t);
             exclusive = exclusive.saturating_add(e);
             shared = shared.saturating_add(s);
         }
     }
-    any_row.then_some((total, exclusive, shared))
+    Some((total, exclusive, shared))
 }
 
 /// Measure a single target directory's total, exclusive, and shared bytes.
 /// On Btrfs, uses unprivileged `btrfs fi du -s --raw`; elsewhere falls back to
-/// allocated block bytes (`exclusive == total`).
+/// allocated blocks, which cannot tell shared extents from exclusive ones.
 pub fn measure_target_storage(path: &Path) -> Option<TargetStorage> {
     if !is_real_dir(path) {
         return None;
@@ -1328,23 +1336,23 @@ pub fn measure_target_storage(path: &Path) -> Option<TargetStorage> {
         return Some(TargetStorage {
             path: path.display().to_string(),
             total_bytes: total,
-            exclusive_bytes: exclusive,
-            shared_bytes: shared,
+            exclusive_bytes: Some(exclusive),
+            shared_bytes: Some(shared),
             method: "btrfs fi du".to_owned(),
         });
     }
-    let bytes = disk_bytes(path);
+    let bytes = allocated_bytes(path, Some(&mut HashSet::new()));
     Some(TargetStorage {
         path: path.display().to_string(),
         total_bytes: bytes,
-        exclusive_bytes: bytes,
-        shared_bytes: 0,
+        exclusive_bytes: None,
+        shared_bytes: None,
         method: "allocated blocks".to_owned(),
     })
 }
 
 /// Measure on-disk storage for multiple target directories in parallel (capped
-/// at 8 threads), sorted by exclusive bytes descending.
+/// at 8 threads), sorted by exclusive bytes descending, unknowns last.
 pub fn measure_targets_storage(paths: &[PathBuf]) -> Vec<TargetStorage> {
     if paths.is_empty() {
         return Vec::new();
@@ -2084,6 +2092,31 @@ mod tests {
         assert_eq!(
             parse_btrfs_du_raw(sample),
             vec![(1_926_557_696, 1_878_110_208, 44_580_864), (0, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn failed_or_partial_du_cannot_answer_for_a_whole_set() {
+        let row = "16384 8192 8192 /first\n";
+        assert_eq!(
+            complete_du_rows(true, row, 1),
+            Some(vec![(16384, 8192, 8192)])
+        );
+        assert_eq!(complete_du_rows(false, row, 1), None);
+        assert_eq!(complete_du_rows(true, row, 2), None);
+        assert_eq!(complete_du_rows(true, "1 2 0 /broken", 1), None);
+    }
+
+    #[test]
+    fn allocated_target_bytes_count_a_hardlinked_file_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("original");
+        fs::write(&original, vec![1u8; 8192]).unwrap();
+        fs::hard_link(&original, tmp.path().join("alias")).unwrap();
+        let blocks = fs::metadata(&original).unwrap().blocks();
+        assert_eq!(
+            allocated_bytes(tmp.path(), Some(&mut HashSet::new())),
+            blocks * 512
         );
     }
 

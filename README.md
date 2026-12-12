@@ -272,6 +272,7 @@ Every part of Jato's cache is bounded and self-cleaning during normal builds:
 ```bash
 jato stats                  # Cache hits, saved time, budget, free space, tracked incremental dirs
 jato stats --storage        # Recent new bytes charged + per-target exclusive/shared bytes (btrfs fi du)
+jato stats --target-dir DIR # Measure one Cargo target, including an untracked or external target
 jato stats --json           # Machine-readable counters and permit pool status
 jato why                    # Explain per-crate misses and test outcomes from the last command
 jato why --target-dir DIR   # Read the last whole-build lookup and its timings for this target
@@ -281,6 +282,14 @@ jato remote [URL|--unset]   # Configure a shared remote cache (`file://` or `htt
 jato gc [SIZE]              # Optional manual trim to a smaller size (not required for normal operation)
 jato sweep [--dry-run]      # Preview or reclaim idle incremental directories and scratch cache objects
 ```
+
+The cache budget applies to indexed objects and their records. Diagnostic and direct-test overlays, the index files themselves, and Cargo targets also use disk space. A directory total from `du` can count cloned data more than once.
+
+Use `jato stats --target-dir target --json` for one checkout. This implies `--storage` and limits target measurements to the specified directory. Cache counters and the last hour of admissions remain cache-wide. Without a directory, `--storage` measures all tracked targets. Jato releases the index snapshot before walking directories.
+
+On Btrfs, `targets_storage[].exclusive_bytes` is the exclusive column of `btrfs fi du -s --raw`. It estimates file data unique to that target. Compression, snapshots, hard links and concurrent writes affect how much space removal would free. If the measurement is unavailable or incomplete, Jato reports allocated file blocks in `total_bytes`, counting hard links once per target. In 0.22.45 and later, `exclusive_bytes` and `shared_bytes` are then JSON `null` and the text report says `unknown`.
+
+### Reading a build report
 
 Quiet builds keep this report too. Give `--target-dir` the Cargo target root, such as `target` or `.ci/gate/target`. The command reads the report from the same Jato cache as the build. A later build using another target in the same workspace has its own report. The header gives the workspace, target, command and lookup time. Reports start with 0.22.31 and have bounded retention. A running or interrupted build shows the last phase it reached.
 

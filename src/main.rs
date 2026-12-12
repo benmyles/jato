@@ -192,7 +192,8 @@ Usage
   jato refs <FILE:LINE:COL>        Find references via warm rust-analyzer (Linux)
   jato hover <FILE:LINE:COL>       Show type signature and docs via warm rust-analyzer (Linux)
   jato symbols [FILE|--query Q]    List file or workspace symbols via warm rust-analyzer (Linux)
-  jato stats [--json] [--storage]  Show cache counters, recent admissions, and per-target exclusive bytes
+  jato stats [--json] [--storage]  Show cache counters, recent admissions and tracked target sizes
+  jato stats --target-dir DIR      Measure just DIR and show cache-wide counters and admissions
   jato stats --disk [-- COMMAND]   Update the object disk sample (Btrfs uses compsize)
   jato why                         Explain compiler and test decisions in this workspace
   jato why --target-dir DIR        Read the last supervised build decisions and timings for DIR
@@ -1034,6 +1035,63 @@ fn say(text: &str) -> Result<i32> {
     }
 }
 
+fn stats_command(options: &[OsString]) -> Result<i32> {
+    use std::os::unix::ffi::OsStrExt;
+    const USAGE: &str =
+        "usage: jato stats [--json] [--storage] [--target-dir DIR] [--disk [-- COMMAND...]]";
+    let (mut json, mut storage, mut disk) = (false, false, false);
+    let mut target = None;
+    let mut args = options.iter();
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--json") => json = true,
+            Some("--storage") => storage = true,
+            Some("--disk") => disk = true,
+            Some("--") => {
+                anyhow::ensure!(
+                    disk && !args.as_slice().is_empty(),
+                    "a measurement command follows --disk --"
+                );
+                break;
+            }
+            _ => {
+                let value = if flag == "--target-dir" {
+                    args.next()
+                        .map(OsString::as_os_str)
+                        .filter(|s| !s.as_bytes().starts_with(b"-"))
+                } else {
+                    flag.as_bytes()
+                        .strip_prefix(b"--target-dir=")
+                        .map(OsStr::from_bytes)
+                };
+                let path = Path::new(
+                    value
+                        .filter(|s| !s.is_empty() && target.is_none())
+                        .context(USAGE)?,
+                );
+                let canonical = path.canonicalize().with_context(|| {
+                    format!("cannot resolve target directory {}", path.display())
+                })?;
+                anyhow::ensure!(
+                    canonical.is_dir(),
+                    "expected a target directory at {}",
+                    path.display()
+                );
+                target = Some(canonical);
+            }
+        }
+    }
+    let store = Store::open()?;
+    if disk {
+        store.measure_disk(args.as_slice())?;
+    }
+    let stats = store.stats_with_target(storage, target.as_deref())?;
+    if json {
+        return say(&format!("{}\n", serde_json::to_string_pretty(&stats)?));
+    }
+    say(&report(&stats))
+}
+
 /// What the cache holds and what it has done, for a person to read.
 fn report(stats: &cas::Stats) -> String {
     use std::fmt::Write;
@@ -1492,29 +1550,29 @@ fn report(stats: &cas::Stats) -> String {
     if let Some(targets) = &stats.targets_storage
         && !targets.is_empty()
     {
-        let total_excl: u64 = targets
+        let exclusive = targets
             .iter()
-            .map(|t| t.exclusive_bytes)
-            .fold(0, u64::saturating_add);
-        let total_log: u64 = targets
+            .try_fold(0u64, |sum, t| Some(sum.saturating_add(t.exclusive_bytes?)));
+        let total = targets
             .iter()
             .map(|t| t.total_bytes)
             .fold(0, u64::saturating_add);
-        let method = targets[0].method.as_str();
+        let amount = |bytes: Option<u64>| bytes.map(mib).unwrap_or_else(|| "unknown".into());
         let _ = writeln!(
             out,
-            "Target disk {} exclusive, {} logical across {} target(s) ({method})",
-            mib(total_excl),
-            mib(total_log),
+            "Target disk {} exclusive, {} total across {} target(s)",
+            amount(exclusive),
+            mib(total),
             targets.len()
         );
         for t in targets {
             let _ = writeln!(
                 out,
-                "           {:>10} excl / {:>10} log ({:>10} shared)  {}",
-                mib(t.exclusive_bytes),
+                "           {:>10} excl / {:>10} total ({:>10} shared, {})  {}",
+                amount(t.exclusive_bytes),
                 mib(t.total_bytes),
-                mib(t.shared_bytes),
+                amount(t.shared_bytes),
+                t.method,
                 t.path.escape_debug()
             );
         }
@@ -1707,35 +1765,7 @@ fn run() -> Result<i32> {
         Some("__script") if args.len() >= 2 => {
             return scripts_cache::runner(&args[1..]);
         }
-        Some("stats") => {
-            let options = &args[1..];
-            let end = options
-                .iter()
-                .position(|s| s == "--")
-                .unwrap_or(options.len());
-            let flags = &options[..end];
-            anyhow::ensure!(
-                flags
-                    .iter()
-                    .all(|s| matches!(s.to_str(), Some("--json" | "--storage" | "--disk"))),
-                "usage: jato stats [--json] [--storage] [--disk [-- COMMAND...]]"
-            );
-            let disk = flags.iter().any(|s| s == "--disk");
-            let helper = options.get(end + 1..).unwrap_or_default();
-            anyhow::ensure!(
-                end == options.len() || (disk && !helper.is_empty()),
-                "a measurement command follows --disk --"
-            );
-            let store = Store::open()?;
-            if disk {
-                store.measure_disk(helper)?;
-            }
-            let stats = store.stats(flags.iter().any(|s| s == "--storage"))?;
-            if flags.iter().any(|s| s == "--json") {
-                return say(&format!("{}\n", serde_json::to_string_pretty(&stats)?));
-            }
-            return say(&report(&stats));
-        }
+        Some("stats") => return stats_command(&args[1..]),
         Some("why") if args.len() > 1 => {
             use std::os::unix::ffi::OsStrExt;
             let target = match &args[1..] {

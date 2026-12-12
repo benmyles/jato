@@ -1672,6 +1672,31 @@ fn prepare_session(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
     }))
 }
 
+/// Cargo can build in paths which cannot be safely marked in cached text.
+/// Keep the locked location for target accounting independently of replay.
+struct LockedTarget {
+    _guard: crate::ofd_lock::OfdLock,
+    canonical: PathBuf,
+    needs_tag: bool,
+}
+
+impl LockedTarget {
+    fn sweep(&self, store: &mut Store) {
+        if self.canonical.parent().is_none() {
+            return;
+        }
+        // Only extend automatic tracking to directories Cargo has marked.
+        // A command may have failed before creating the requested target.
+        if self.needs_tag
+            && !std::fs::symlink_metadata(self.canonical.join("CACHEDIR.TAG"))
+                .is_ok_and(|meta| meta.is_file())
+        {
+            return;
+        }
+        crate::sweep::maybe_sweep_target(&self.canonical, store);
+    }
+}
+
 /// Serialize concurrent whole-build operations targeting the exact same
 /// `target/` directory so simultaneous `jato build` calls never race restoring
 /// or unlinking files in place, and the second immediately hits the cache
@@ -1679,11 +1704,7 @@ fn prepare_session(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
 ///
 /// Skipped when already nested inside an active `JATO_SESSION` (e.g. a build
 /// script invoking `jato`) to prevent self-deadlock.
-fn lock_target(
-    prepared: &mut Prepared,
-    name: &str,
-    begun: Instant,
-) -> Option<crate::ofd_lock::OfdLock> {
+fn lock_target(prepared: &mut Prepared, name: &str, begun: Instant) -> Option<LockedTarget> {
     if std::env::var_os("JATO_SESSION").is_some() {
         return None;
     }
@@ -1726,12 +1747,22 @@ fn lock_target(
             lock_time.as_millis()
         ),
     );
-    lease.map(|(lock, _)| lock)
+    lease.map(|(lock, _)| LockedTarget {
+        _guard: lock,
+        canonical,
+        needs_tag: job.roots.path(crate::roots::TARGET).is_none(),
+    })
 }
 
-fn finish_hit(job: &Job, store: &mut Store, locked: bool, begun: Instant, lookup_done: Instant) {
-    if let Some(target) = job.roots.path(crate::roots::TARGET) {
-        crate::sweep::maybe_sweep_target(target, locked, store);
+fn finish_hit(
+    job: &Job,
+    store: &mut Store,
+    target_lock: Option<&LockedTarget>,
+    begun: Instant,
+    lookup_done: Instant,
+) {
+    if let Some(target) = target_lock {
+        target.sweep(store);
     }
     store.settle();
     let finished = Instant::now();
@@ -1790,7 +1821,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                 colour,
                 target_ctx,
             ))?;
-            finish_hit(job, store, target_lock.is_some(), begun, lookup_done);
+            finish_hit(job, store, target_lock.as_ref(), begun, lookup_done);
             return Ok(outcome.code);
         }
         Ok(None) => (),
@@ -1957,7 +1988,7 @@ fn supervise_unwatched(
     mut cmd: Command,
     job: Job,
     mut store: Store,
-    target_lock: Option<&crate::ofd_lock::OfdLock>,
+    target_lock: Option<&LockedTarget>,
 ) -> Result<i32> {
     let socket = format!(
         "jato-{}-{:x}",
@@ -2028,8 +2059,8 @@ fn supervise_unwatched(
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     after.mark("flush_stores");
-    if let Some(target) = job.roots.path(crate::roots::TARGET) {
-        crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
+    if let Some(target) = target_lock {
+        target.sweep(&mut store);
     }
     after.mark("sweep");
     store.settle();
@@ -2049,7 +2080,7 @@ fn make(
     begun: Instant,
     whole: bool,
     cache: Option<&mut LookupCache>,
-    target_lock: Option<&crate::ofd_lock::OfdLock>,
+    target_lock: Option<&LockedTarget>,
 ) -> Result<Supervised> {
     let Prepared {
         job, store, recipe, ..
@@ -2196,7 +2227,7 @@ pub fn ready(
             } else {
                 None
             };
-            finish_hit(job, store, target_lock.is_some(), begun, lookup_done);
+            finish_hit(job, store, target_lock.as_ref(), begun, lookup_done);
             return Ok(ReadyOutcome::Ready(ready_exec));
         }
         Ok(None) => (),
@@ -2386,7 +2417,7 @@ fn supervise(
     begun: Instant,
     whole: bool,
     start: Option<command::Start>,
-    target_lock: Option<&crate::ofd_lock::OfdLock>,
+    target_lock: Option<&LockedTarget>,
 ) -> Result<Supervised> {
     let Prepared {
         job,
@@ -2727,8 +2758,8 @@ fn supervise(
     after.mark("publish_build");
     let ready_exec = parts.ready_exec.take();
     drop(parts);
-    if let Some(target) = job.roots.path(crate::roots::TARGET) {
-        crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
+    if let Some(target) = target_lock {
+        target.sweep(&mut store);
     }
     after.mark("sweep");
     store.settle();

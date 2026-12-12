@@ -11234,6 +11234,78 @@ fn a_passing_test_replays_after_removing_jatos_own_compiler_directory_from_path(
 }
 
 #[test]
+fn storage_can_measure_just_one_target_and_report_unknown_sharing() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(&["build"]);
+    let target = p.temp.path().join("another target");
+    success(p.command().env("CARGO_TARGET_DIR", &target).arg("build"));
+    symlink(&target, p.root.join("alias")).unwrap();
+    let all: Value =
+        serde_json::from_slice(&p.run(&["stats", "--json", "--storage"]).stdout).unwrap();
+    assert!(
+        all["targets_storage"].as_array().unwrap().len() >= 2,
+        "{all}"
+    );
+
+    // Even when the tool prints a plausible row before failing we cannot
+    // claim every block under a checkout belongs to that checkout alone.
+    let tools = p.temp.path().join("tools");
+    let du = tools.join("btrfs");
+    write(
+        &du,
+        "#!/bin/sh\nfor last do :; done\necho \"$last\" >> \"$0.calls\"\necho \"1024 512 512 $last\"\nexit 1\n",
+    );
+    fs::set_permissions(&du, fs::Permissions::from_mode(0o755)).unwrap();
+    let result =
+        success(
+            p.command()
+                .env("PATH", &tools)
+                .args(["stats", "--target-dir", "alias", "--json"]),
+        );
+    let scoped: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let rows = scoped["targets_storage"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let canonical = target.canonicalize().unwrap();
+    assert_eq!(rows[0]["path"], canonical.to_str().unwrap());
+    assert_eq!(rows[0]["method"], "allocated blocks");
+    assert!(rows[0]["total_bytes"].as_u64().unwrap() > 0);
+    for field in ["exclusive_bytes", "shared_bytes"] {
+        assert_eq!(rows[0].get(field), Some(&Value::Null));
+    }
+    if let Ok(calls) = fs::read_to_string(tools.join("btrfs.calls")) {
+        assert_eq!(calls, format!("{}\n", canonical.display()));
+    }
+    assert_eq!(scoped["stored_bytes"], all["stored_bytes"]);
+    assert!(scoped["recent_storage"].is_object());
+    if let Some(rows) = scoped["targets_incremental"].as_array() {
+        assert!(
+            rows.iter()
+                .all(|row| row["path"] == canonical.to_str().unwrap())
+        );
+    }
+    let text = p.run(&["stats", "--storage", "--target-dir=../another target"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("across 1 target(s)"));
+    for args in [
+        &["--target-dir"][..],
+        &["--target-dir="],
+        &["--target-dir", "--json"],
+        &["--target-dir", "missing"],
+        &["--target-dir", "Cargo.toml"],
+        &["--target-dir", "alias", "--target-dir=target"],
+    ] {
+        assert!(
+            !output_retry_etxtbsy(p.command().arg("stats").args(args))
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
 fn storage_admissions_charge_new_content_once_and_survive_eviction() {
     if !observes() {
         return;

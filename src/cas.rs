@@ -4647,11 +4647,52 @@ impl Store {
         Ok(())
     }
 
-    /// Existing tracked target directories from `tables.targets` (excluding the
-    /// `<cache>-ra-targets` container root) merged with existing subdirectories
-    /// inside `<cache>-ra-targets/`, deduplicated by canonical path.
+    fn target_records(
+        &self,
+        ro: &crate::mdbx::RoTxn<'_>,
+        target: Option<&Path>,
+    ) -> Result<Vec<TargetIncremental>> {
+        let mut rows = Vec::new();
+        let mut add = |key: &[u8], value: &[u8]| {
+            if value.len() == 32
+                && let Ok(path) = std::str::from_utf8(key)
+            {
+                rows.push(TargetIncremental {
+                    path: path.to_owned(),
+                    dirs: u64::from_le_bytes(value[0..8].try_into().unwrap()),
+                    bytes: u64::from_le_bytes(value[8..16].try_into().unwrap()),
+                    updated_unix_seconds: i64::from_le_bytes(value[16..24].try_into().unwrap())
+                        .max(0) as u64,
+                });
+            }
+        };
+        if let Some(target) = target {
+            // The caller canonicalized this path before opening the snapshot.
+            let key = target.as_os_str().as_encoded_bytes();
+            if key.len() <= index::MAX_TARGET_PATH_BYTES
+                && let Some(value) = ro.get(self.tables.targets, key)?
+            {
+                add(key, value);
+            }
+        } else {
+            let mut cur = ro.cursor(self.tables.targets)?;
+            let mut item = cur.first()?;
+            while let Some((key, value)) = item {
+                add(key, value);
+                item = cur.next()?;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Existing tracked target directories plus shared analyzer targets,
+    /// deduplicated by canonical path. Release the snapshot before any walk.
     pub fn tracked_target_paths(&self) -> Result<Vec<PathBuf>> {
-        let ro = self.env.begin_ro()?;
+        let records = self.target_records(&self.env.begin_ro()?, None)?;
+        Ok(self.existing_targets(&records))
+    }
+
+    fn existing_targets(&self, records: &[TargetIncremental]) -> Vec<PathBuf> {
         let ra_root = crate::sweep::ra_target_root(&self.dir);
         let ra_root_canon = fs::canonicalize(&ra_root).unwrap_or_else(|_| ra_root.clone());
         let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -4668,15 +4709,8 @@ impl Store {
                 out.push(p);
             }
         };
-        {
-            let mut cur = ro.cursor(self.tables.targets)?;
-            let mut item = cur.first()?;
-            while let Some((k, _)) = item {
-                if let Ok(path) = std::str::from_utf8(k) {
-                    push_if_new(PathBuf::from(path));
-                }
-                item = cur.next()?;
-            }
+        for row in records {
+            push_if_new(PathBuf::from(&row.path));
         }
         if let Ok(entries) = fs::read_dir(&ra_root) {
             for entry in entries.flatten() {
@@ -4687,10 +4721,15 @@ impl Store {
             }
         }
         out.sort();
-        Ok(out)
+        out
     }
 
     pub fn stats(&self, recent: bool) -> Result<Stats> {
+        self.stats_with_target(recent, None)
+    }
+
+    pub fn stats_with_target(&self, recent: bool, target: Option<&Path>) -> Result<Stats> {
+        let recent = recent || target.is_some();
         let ro = self.env.begin_ro()?;
         let mut counters = BTreeMap::new();
         let mut object_stored_bytes = 0u64;
@@ -4720,55 +4759,11 @@ impl Store {
                 item = cur.next()?;
             }
         }
-        for &name in crate::stamps::COUNTER_NAMES {
-            counters.entry(name.to_owned()).or_insert(0);
-        }
-        for (name, val) in self.stamps.read_counters() {
-            *counters.entry(name.to_owned()).or_default() += val;
-        }
-        let mdbx_bytes = fs::metadata(self.dir.join("index-v3.mdbx")).map_or(0, |m| m.len());
-        let database_bytes = mdbx_bytes.saturating_add(self.stamps.disk_bytes(&self.dir));
-        let remembered_files = self.stamps.approx_entries();
-
-        let ra_root = crate::sweep::ra_target_root(&self.dir);
-        let mut targets_incremental = Vec::new();
-        {
-            let mut cur = ro.cursor(self.tables.targets)?;
-            let mut item = cur.first()?;
-            while let Some((k, v)) = item {
-                if v.len() == 32
-                    && let Ok(path) = std::str::from_utf8(k)
-                {
-                    let dirs = u64::from_le_bytes(v[0..8].try_into().unwrap());
-                    let bytes = u64::from_le_bytes(v[8..16].try_into().unwrap());
-                    let updated = i64::from_le_bytes(v[16..24].try_into().unwrap()).max(0) as u64;
-                    let p = Path::new(path);
-                    if (dirs > 0 || bytes > 0) && p != ra_root && p.is_dir() {
-                        targets_incremental.push(TargetIncremental {
-                            path: path.to_owned(),
-                            dirs,
-                            bytes,
-                            updated_unix_seconds: updated,
-                        });
-                    }
-                }
-                item = cur.next()?;
-            }
-        }
-        targets_incremental.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
-        let targets_storage = if recent {
-            let paths = self.tracked_target_paths().unwrap_or_default();
-            Some(crate::sweep::measure_targets_storage(&paths))
-        } else {
-            None
-        };
-
+        let mut targets_incremental = self.target_records(&ro, target)?;
         let disk_sample: Option<storage::DiskSample> = ro
             .get(self.tables.settings, b"disk_sample")?
             .and_then(|b| serde_json::from_slice(b).ok());
-        let limit_bytes = index::get_u64_setting(&ro, &self.tables, b"limit")?
-            .or(self.env_limit)
-            .unwrap_or_else(|| default_budget(&self.dir));
+        let limit = index::get_u64_setting(&ro, &self.tables, b"limit")?.or(self.env_limit);
         let memory_bytes = index::get_u64_setting(&ro, &self.tables, b"memory")?
             .or(self.env_memory)
             .unwrap_or(0);
@@ -4785,6 +4780,36 @@ impl Store {
         let unrecorded = noted_in(&ro, &self.tables, b"unrecorded");
         let only_there = noted_in(&ro, &self.tables, b"only_there");
         drop(ro);
+
+        // A slow filesystem or btrfs subprocess must not pin old index pages
+        // while other builds are publishing results.
+        let limit_bytes = limit.unwrap_or_else(|| default_budget(&self.dir));
+        for &name in crate::stamps::COUNTER_NAMES {
+            counters.entry(name.to_owned()).or_insert(0);
+        }
+        for (name, val) in self.stamps.read_counters() {
+            *counters.entry(name.to_owned()).or_default() += val;
+        }
+        let mdbx_bytes = fs::metadata(self.dir.join("index-v3.mdbx")).map_or(0, |m| m.len());
+        let database_bytes = mdbx_bytes.saturating_add(self.stamps.disk_bytes(&self.dir));
+        let remembered_files = self.stamps.approx_entries();
+
+        let ra_root = crate::sweep::ra_target_root(&self.dir);
+        let targets_storage = if let Some(path) = target {
+            let measured = crate::sweep::measure_target_storage(path)
+                .with_context(|| format!("cannot measure target directory {}", path.display()))?;
+            Some(vec![measured])
+        } else if recent {
+            let paths = self.existing_targets(&targets_incremental);
+            Some(crate::sweep::measure_targets_storage(&paths))
+        } else {
+            None
+        };
+        targets_incremental.retain(|row| {
+            let path = Path::new(&row.path);
+            (row.dirs > 0 || row.bytes > 0) && path != ra_root && path.is_dir()
+        });
+        targets_incremental.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
 
         Ok(Stats {
             permits: crate::jobs::stats(&self.dir),

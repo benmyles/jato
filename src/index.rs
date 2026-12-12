@@ -1384,10 +1384,12 @@ pub fn evict_entries(
 
 // ---- targets & aux helpers -------------------------------------------------
 
+pub const MAX_TARGET_PATH_BYTES: usize = 1024;
+
 fn encode_target_path(target: &Path) -> Option<Vec<u8>> {
     let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     let bytes = canonical.as_os_str().as_bytes();
-    if bytes.is_empty() || bytes.len() > 1024 {
+    if bytes.is_empty() || bytes.len() > MAX_TARGET_PATH_BYTES {
         return None;
     }
     Some(bytes.to_vec())

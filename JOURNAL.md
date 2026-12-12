@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-12 · Target disk accounting
+
+A Btrfs scan returned partial output and failed after one input disappeared. Count exclusive and shared bytes only after a complete scan. On a private Btrfs target, the single-directory report and `btrfs fi du` both measured 10 MiB total, 2 MiB exclusive and 8 MiB shared. Release the index snapshot before inspecting files. The two-target test exposed a missing tracking record for a Cargo directory with a space. Use its locked location and require a Cargo tag for targets that cannot be relocated. Bound checkout labels at UTF-8 character boundaries.
+
+A real Cargo test added an unrelated split DWARF file beside the compiler outputs. Both whole-build and single-unit restores left it out and retained the companions the linked program referenced.
+
 ## 2026-12-12 · Jato 0.22.44
 
 Retain test selection hints after eviction, report the evidence behind a second pass and refresh local diagnostic lockfile guards for verified test units. Share incremental session recording, spread temporary files across directories and expose link preparation time.

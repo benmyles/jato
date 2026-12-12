@@ -86,14 +86,22 @@ first = build(b, "checkout-edit")
 assert "[leaf] given the compiler" in first, first
 assert "starting from an earlier build" in first and "[cargo] stored:" in first, first
 (b / "leaf/src/one.rs").write_text("#[inline(never)] pub fn f()->u32 {79-2}")
+# A different session's companion can be left next to a compiler's
+# outputs. Only include names it wrote or its actual DWARF references.
+prior = next((b / "target").rglob("leaf-*.rcgu.dwo"))
+stale = prior.with_name(prior.name.rsplit(".", 3)[0] + ".0000000.rcgu.dwo")
+assert not stale.exists()
+shutil.copyfile(prior, stale)
 second = build(b, "local-edit")
 assert "[cargo] stored:" in second and "[leaf] stored:" in second, second
 shutil.rmtree(b / "target")
 assert "[cargo] hit:" in build(b, "whole-restore")
+assert not stale.exists(), stale
 c = base / "c"
 shutil.copytree(b, c, ignore=shutil.ignore_patterns("target"))
 individual = build(c, "unit-restore", whole=False)
 assert "[leaf] hit" in individual and "[outer] hit" in individual, individual
+assert not (c / stale.relative_to(b)).exists(), stale
 
 # A newer target may already own a different file under one of the saved
 # names. Decline that handoff without replacing the file. Cargo's nightly
