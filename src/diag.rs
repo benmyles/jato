@@ -4596,6 +4596,7 @@ struct DiagFallback {
     reason: &'static str,
     upstream_crate: Option<String>,
     missing_dependency: Option<PathBuf>,
+    guard_path: Option<PathBuf>,
 }
 
 impl DiagFallback {
@@ -4603,6 +4604,9 @@ impl DiagFallback {
         payload["fallback_reason"] = json!(self.reason);
         if let Some(name) = &self.upstream_crate {
             payload["upstream_crate"] = json!(name);
+        }
+        if let Some(path) = &self.guard_path {
+            payload["guard_path"] = json!(path.to_string_lossy());
         }
         if let Some(path) = &self.missing_dependency {
             payload["missing_dependency"] = json!(path.to_string_lossy());
@@ -4616,6 +4620,7 @@ impl DirectOutcome {
             reason,
             upstream_crate: None,
             missing_dependency: None,
+            guard_path: None,
         })
     }
 
@@ -4624,6 +4629,7 @@ impl DirectOutcome {
             reason: "missing upstream workspace CheckPlan",
             upstream_crate: name.map(str::to_owned),
             missing_dependency: None,
+            guard_path: None,
         })
     }
 }
@@ -4660,10 +4666,17 @@ fn live_dependency_matches(
     false
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GuardFailure {
+    Compiler,
+    Input(usize),
+    Environment,
+}
+
 struct LoadedPlan {
     plan: CheckPlan,
     relocated: bool,
-    guards_valid: bool,
+    guard_failure: Option<GuardFailure>,
     live_rmeta_matches: bool,
     sources_match: bool,
 }
@@ -4756,8 +4769,8 @@ fn load_workspace_plans(
     let mut has_obj_cache: HashMap<Digest, bool> = HashMap::new();
     let mut best: HashMap<([u8; 16], String, Option<Digest>), LoadedPlan> = HashMap::new();
     for (relocated, plan) in candidates {
-        let guards_valid =
-            plan_guards_valid(&plan, workspace_root, effective_target, stamps, relocated);
+        let guard_failure = plan_guard_failure(&plan, workspace_root, stamps, relocated);
+        let guards_valid = guard_failure.is_none();
         let live_rmeta_matches = guards_valid
             && plan.produced_rmeta_digest.is_some_and(|expected| {
                 let rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
@@ -4811,7 +4824,7 @@ fn load_workspace_plans(
         match best.get(&dedup_key) {
             Some(prev)
                 if (
-                    prev.guards_valid,
+                    prev.guard_failure.is_none(),
                     prev.live_rmeta_matches,
                     prev.sources_match,
                     !prev.relocated,
@@ -4827,7 +4840,7 @@ fn load_workspace_plans(
                     LoadedPlan {
                         plan,
                         relocated,
-                        guards_valid,
+                        guard_failure,
                         live_rmeta_matches,
                         sources_match,
                     },
@@ -4854,15 +4867,25 @@ fn plan_guards_valid(
     stamps: &crate::stamps::StampCache,
     relocated: bool,
 ) -> bool {
-    // 1. Verify compiler binary unchanged.
+    plan_guard_failure(plan, workspace_root, stamps, relocated).is_none()
+}
+
+// Keep the first failure from the same validation used to rank the plan.
+// Rechecking after selection could report a different input after an edit.
+fn plan_guard_failure(
+    plan: &CheckPlan,
+    workspace_root: &Path,
+    stamps: &crate::stamps::StampCache,
+    relocated: bool,
+) -> Option<GuardFailure> {
     if program_stamp(&plan.program) != Some(plan.rustc_stamp) {
-        return false;
+        return Some(GuardFailure::Compiler);
     }
     // 2. Verify structural workspace/package files unchanged via lock-free stamps.
-    for guard in &plan.guard_files {
+    for (index, guard) in plan.guard_files.iter().enumerate() {
         let full = workspace_root.join(&guard.rel_path);
         let Ok(cur) = guard.current(&full, stamps) else {
-            return false;
+            return Some(GuardFailure::Input(index));
         };
         if cur != guard.digest {
             // In library repos where `Cargo.lock` is gitignored, a fresh sibling
@@ -4876,11 +4899,10 @@ fn plan_guards_valid(
             {
                 continue;
             }
-            return false;
+            return Some(GuardFailure::Input(index));
         }
     }
-    // 3. Verify `env!()` / `option_env!()` variables match current process env.
-    watched_env_valid(&plan.watched_env)
+    (!watched_env_valid(&plan.watched_env)).then_some(GuardFailure::Environment)
 }
 
 /// After a successful Cargo fallback (`jato check` / `jato clippy`), Cargo emits
@@ -4913,7 +4935,7 @@ fn refresh_fresh_plans(
     let mut best_by_stem: HashMap<String, usize> = HashMap::new();
     for (idx, item) in loaded.iter().enumerate() {
         let rank = (
-            item.guards_valid,
+            item.guard_failure.is_none(),
             item.live_rmeta_matches,
             item.sources_match,
             !item.relocated,
@@ -4923,7 +4945,7 @@ fn refresh_fresh_plans(
         match best_by_stem.get(&item.plan.produced_stem).copied() {
             Some(prev)
                 if (
-                    loaded[prev].guards_valid,
+                    loaded[prev].guard_failure.is_none(),
                     loaded[prev].live_rmeta_matches,
                     loaded[prev].sources_match,
                     !loaded[prev].relocated,
@@ -4951,7 +4973,7 @@ fn refresh_fresh_plans(
         let rescued_plan: Option<CheckPlan>;
         let plan: &CheckPlan = if let Some(&idx) = best_by_stem.get(stem) {
             let item = &loaded[idx];
-            if !item.relocated && item.guards_valid {
+            if !item.relocated && item.guard_failure.is_none() {
                 continue;
             }
             &item.plan
@@ -5462,8 +5484,8 @@ fn try_direct_diag(
     if loaded.is_empty() {
         return Ok(DirectOutcome::fallback("no recorded CheckPlan"));
     }
-    let plans: Vec<CheckPlan> = loaded.iter().map(|l| l.plan.clone()).collect();
-    let guards_ok: Vec<bool> = loaded.iter().map(|l| l.guards_valid).collect();
+    // The ranked candidates already own all arguments, dependencies and sources.
+    let plans: Vec<&CheckPlan> = loaded.iter().map(|l| &l.plan).collect();
 
     // For target selection (`--workspace`, `-p`, `FILE...`), pick the single
     // best plan per logical target so stale old-metadata stems never shadow a
@@ -5487,7 +5509,7 @@ fn try_direct_diag(
         if !plan.test_harness {
             let is_lib = matches!(plan.target_kind.as_str(), "lib" | "proc-macro");
             let stem_rank = (
-                item.guards_valid,
+                item.guard_failure.is_none(),
                 is_lib,
                 item.live_rmeta_matches,
                 item.sources_match,
@@ -5501,7 +5523,7 @@ fn try_direct_diag(
             match by_stem.get(&plan.produced_stem).copied() {
                 Some(prev_idx)
                     if (
-                        loaded[prev_idx].guards_valid,
+                        loaded[prev_idx].guard_failure.is_none(),
                         matches!(
                             loaded[prev_idx].plan.target_kind.as_str(),
                             "lib" | "proc-macro"
@@ -5521,7 +5543,7 @@ fn try_direct_diag(
                 }
             }
             if is_lib
-                && item.guards_valid
+                && item.guard_failure.is_none()
                 && item.sources_match
                 && let Some(digest) = plan.produced_rmeta_digest
                 && store.has_object(&digest)
@@ -5622,7 +5644,7 @@ fn try_direct_diag(
             .join(format!("{}.meta", plan.produced_stem))
             .is_file();
         let rank = PrimaryPlanRank {
-            guards_valid: item.guards_valid,
+            guards_valid: item.guard_failure.is_none(),
             live_rmeta_matches: item.live_rmeta_matches,
             all_externs_backed,
             self_present,
@@ -5650,7 +5672,7 @@ fn try_direct_diag(
     if workspace_all && target_files.is_empty() {
         let mut pkg_dirs: BTreeMap<String, (PathBuf, Vec<&CheckPlan>)> = BTreeMap::new();
         for &idx in &primary_indices {
-            let plan = &plans[idx];
+            let plan = plans[idx];
             if all_targets || is_default_check_target(plan) {
                 selected.insert(idx);
                 if is_default_check_target(plan) {
@@ -5667,7 +5689,7 @@ fn try_direct_diag(
         if all_targets {
             let selected_labels: HashSet<String> = selected
                 .iter()
-                .map(|&i| plan_target_label(&plans[i]))
+                .map(|&i| plan_target_label(plans[i]))
                 .collect();
             for (pkg, (pdir, dplans)) in &pkg_dirs {
                 let needed = discover_pkg_non_default_targets(
@@ -5702,7 +5724,7 @@ fn try_direct_diag(
         let mut found_pkgs: HashSet<String> = HashSet::new();
         let mut pkg_dirs: BTreeMap<String, (PathBuf, Vec<&CheckPlan>)> = BTreeMap::new();
         for &idx in &primary_indices {
-            let plan = &plans[idx];
+            let plan = plans[idx];
             if want_pkgs.contains(&plan.package_name) {
                 if all_targets || is_default_check_target(plan) {
                     found_pkgs.insert(plan.package_name.clone());
@@ -5727,7 +5749,7 @@ fn try_direct_diag(
         if all_targets {
             let selected_labels: HashSet<String> = selected
                 .iter()
-                .map(|&i| plan_target_label(&plans[i]))
+                .map(|&i| plan_target_label(plans[i]))
                 .collect();
             for (pkg, (pdir, dplans)) in &pkg_dirs {
                 let needed = discover_pkg_non_default_targets(
@@ -5798,12 +5820,12 @@ fn try_direct_diag(
                 let mut need_test_harness = false;
                 let mut extra_tests = Vec::new();
                 for &idx in &matched {
-                    let p = &plans[idx];
+                    let p = plans[idx];
                     if p.test_harness {
                         continue;
                     }
                     let sibling_test = primary_indices.iter().copied().find(|&cidx| {
-                        let cand = &plans[cidx];
+                        let cand = plans[cidx];
                         cand.test_harness
                             && cand.package_name == p.package_name
                             && cand.crate_root == p.crate_root
@@ -5960,8 +5982,28 @@ fn try_direct_diag(
     // Validate structural guards across the entire workspace closure (including
     // clean upstream crates whose `Cargo.toml`/`build.rs` may have changed).
     for &idx in &closure {
-        if !guards_ok[idx] {
-            return Ok(DirectOutcome::fallback("structural guard file changed"));
+        if let Some(failure) = loaded[idx].guard_failure {
+            return Ok(match failure {
+                GuardFailure::Compiler => DirectOutcome::fallback("compiler stamp changed"),
+                GuardFailure::Environment => DirectOutcome::fallback("watched environment changed"),
+                GuardFailure::Input(index) => {
+                    let path = &plans[idx].guard_files[index].rel_path;
+                    crate::command::log(
+                        "diag",
+                        format_args!(
+                            "guard mismatch for {} at {}",
+                            plans[idx].crate_name,
+                            path.display()
+                        ),
+                    );
+                    DirectOutcome::Fallback(DiagFallback {
+                        reason: "structural guard file changed",
+                        guard_path: Some(path.clone()),
+                        upstream_crate: None,
+                        missing_dependency: None,
+                    })
+                }
+            });
         }
     }
 
@@ -5978,7 +6020,7 @@ fn try_direct_diag(
         if dirty.contains(&idx) {
             continue;
         }
-        let up = &plans[idx];
+        let up = plans[idx];
         if plan_sources_changed(up, workspace_root, stamps, editor_buffers) {
             dirty.insert(idx);
             continue;
@@ -6162,7 +6204,7 @@ fn try_direct_diag(
     let mut materialized_digests: HashMap<PathBuf, Digest> = HashMap::new();
     let mut materialized_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for &idx in &to_run {
-        let plan = &plans[idx];
+        let plan = plans[idx];
         for dep in &plan.target_deps {
             // Skip deps that will be freshly produced by an upstream crate in `to_run`.
             if let Some(stem) = dep.rel_path.file_stem().and_then(OsStr::to_str)
@@ -6256,6 +6298,7 @@ fn try_direct_diag(
                     reason: "missing dependency object in CAS",
                     upstream_crate: None,
                     missing_dependency: Some(mat_rel),
+                    guard_path: None,
                 }));
             }
             if let Some(parent) = mat_rel.parent() {
@@ -6425,7 +6468,7 @@ fn try_direct_diag(
         let mut rmeta_hits = 0u64;
         let mut verdict_hits = 0u64;
         for idx in wave {
-            let plan = &plans[idx];
+            let plan = plans[idx];
             let has_out_dir_mat = plan
                 .out_dir_rel
                 .as_deref()
@@ -6613,7 +6656,7 @@ fn try_direct_diag(
         let mut seeded_stems: HashSet<&str> = HashSet::new();
         let mut inc_dir_by_stem: HashMap<String, String> = HashMap::new();
         for &idx in &to_compile {
-            let plan = &plans[idx];
+            let plan = plans[idx];
             if seeded_stems.insert(plan.produced_stem.as_str()) {
                 let has_out_dir_mat = plan
                     .out_dir_rel
@@ -6659,7 +6702,7 @@ fn try_direct_diag(
         }
 
         let run_one = |idx: usize| -> Result<WaveItemResult> {
-            let plan = &plans[idx];
+            let plan = plans[idx];
             let _permit = crate::jobs::take_metadata(cache_dir_ref).ok();
 
             let mut cmd = Command::new(&plan.program);
@@ -6898,7 +6941,7 @@ fn try_direct_diag(
                 ));
             }
             if item.success {
-                let plan = &plans[item.idx];
+                let plan = plans[item.idx];
                 let plan_extra: &[OsString] = if selected.contains(&item.idx) {
                     effective_extra_args(plan, extra_args)
                 } else {
@@ -6958,7 +7001,7 @@ fn try_direct_diag(
                 }
                 parse_depfile_sources(&item.depfile, workspace_root, &mut covered_files);
             } else {
-                let plan = &plans[item.idx];
+                let plan = plans[item.idx];
                 if verdict_cache_enabled && let Some(&fp) = wave_fps.get(&item.idx) {
                     save_cached_verdict(
                         plan,
@@ -6993,7 +7036,7 @@ fn try_direct_diag(
     let mut label_counts: HashMap<String, usize> = HashMap::new();
     for &idx in &to_run {
         *label_counts
-            .entry(plan_target_label(&plans[idx]))
+            .entry(plan_target_label(plans[idx]))
             .or_insert(0) += 1;
     }
     let format_run_target = |plan: &CheckPlan| -> String {
@@ -7012,7 +7055,7 @@ fn try_direct_diag(
     let mut checked_targets: BTreeSet<String> = BTreeSet::new();
     let mut unchecked_targets: BTreeSet<String> = BTreeSet::new();
     for &idx in &to_run {
-        let plan = &plans[idx];
+        let plan = plans[idx];
         let lbl = format_run_target(plan);
         if executed.contains(&idx) {
             checked_pkgs.insert(plan.package_name.clone());
@@ -7740,7 +7783,9 @@ fn fallback_counter(reason: &str) -> &'static str {
         "missing test-harness CheckPlan" => "diag_fb_test_harness",
         "missing upstream workspace CheckPlan" => "diag_fb_upstream_plan",
         "proc-macro crate requires Cargo" => "diag_fb_proc_macro",
-        "structural guard file changed" => "diag_fb_guard",
+        "structural guard file changed"
+        | "compiler stamp changed"
+        | "watched environment changed" => "diag_fb_guard",
         "missing dependency object in CAS" => "diag_fb_missing_cas",
         "direct rustc reported missing extern/metadata" => "diag_fb_rustc_extern",
         "direct rustc reported incremental/MIR cache mismatch" => "diag_fb_rustc_inc",
@@ -8303,6 +8348,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 eprintln!(
                     "Diagnostics incomplete: {reason}. Cargo fallback disabled by --no-fallback."
                 );
+                if let Some(path) = &fallback.guard_path {
+                    eprintln!("Could not verify the recorded input at {}", path.display());
+                }
                 if let Some(path) = &fallback.missing_dependency {
                     eprintln!(
                         "Missing dependency in the target and cache: {}",
@@ -8788,13 +8836,15 @@ mod tests {
             pinned: false,
         };
         let store = Store::at(ws.join("cache")).unwrap();
-        assert!(!plan_guards_valid(
-            &plan,
-            &ws,
-            &target,
-            store.stamps(),
-            false
-        ));
+        assert_eq!(
+            plan_guard_failure(&plan, &ws, store.stamps(), false),
+            Some(GuardFailure::Environment)
+        );
+        fs::remove_file(&fake_bin).unwrap();
+        assert_eq!(
+            plan_guard_failure(&plan, &ws, store.stamps(), false),
+            Some(GuardFailure::Compiler)
+        );
     }
 
     #[test]

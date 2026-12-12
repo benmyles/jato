@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-12 · Identify the input that prevented a direct diagnostic
+
+An incomplete diagnostic said a structural file had changed even when it was the compiler stamp or a watched environment variable. Keep the first mismatch when ranking each plan, borrow its arguments and dependencies during target selection, and report the recorded path for a file mismatch. Validation and the fallback counter stay the same. The worktree regression previously returned no path after a build script edit. It now identifies the script in JSON and text. A manifest edit names the workspace manifest.
+
+Formatting, Clippy with warnings denied, 16 diagnostic unit tests and 20 Cargo diagnostic tests passed. This change explains a fallback. The cost of the resulting Cargo build on a loaded workspace still needs measurement.
+
 ## 2026-12-12 · Jato 0.22.42
 
 Local qualification passed formatting, Clippy with warnings denied, skill installation and the benchmark checks. Default, kernel-only observation and packed storage each passed 176 unit tests, 204 Cargo tests and the mount check in 40 fresh processes with upstream mold and the pinned nightly.

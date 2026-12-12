@@ -12182,12 +12182,28 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
     let skipped: Value = serde_json::from_slice(&skipped.stdout).unwrap();
     assert_eq!(skipped["compiler_check"], "incomplete");
     assert_eq!(skipped["fallback_reason"], "structural guard file changed");
+    assert_eq!(skipped["guard_path"], "crates/db/build.rs", "{skipped}");
+    let text = cmd_in(&repo)
+        .args([
+            "diag",
+            "--no-fallback",
+            "--errors-only",
+            "crates/db/src/lib.rs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(text.status.code(), Some(2), "{text:?}");
+    assert!(
+        String::from_utf8_lossy(&text.stderr).contains("crates/db/build.rs"),
+        "{text:?}"
+    );
     let out = cmd_in(&repo)
         .args(["diag", "crates/db/src/lib.rs", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["guard_path"], "crates/db/build.rs", "{val}");
     assert_eq!(val["mode"], "check", "{val}");
     assert_eq!(
         val["fallback_reason"], "structural guard file changed",
@@ -12519,6 +12535,7 @@ fn diag_upstream_feature_unified_transitive_edits_and_fallback_stats() {
     let val1: Value = serde_json::from_slice(&out1.stdout).unwrap();
     assert_eq!(val1["mode"], "check", "{val1}");
     assert_eq!(val1["fallback_reason"], "structural guard file changed");
+    assert_eq!(val1["guard_path"], "Cargo.toml", "{val1}");
 
     write(
         ws.join("crates/app_pkg/src/lib.rs"),
