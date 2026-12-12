@@ -2573,7 +2573,7 @@ fn supervise(
     let Mode::Watched { parts, .. } = &server.mode else {
         unreachable!();
     };
-    let parts = parts.lock().unwrap_or_else(|e| e.into_inner());
+    let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
     log(
         name,
         format_args!(
@@ -2704,11 +2704,11 @@ fn supervise(
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     after.mark("flush_stores");
-    let ready_exec = if ran.success {
+    parts.ready_exec = if ran.success {
         crate::direct_exec::finalize(
             &job.roots,
             prior_exec,
-            parts.exec_targets.clone(),
+            std::mem::take(&mut parts.exec_targets),
             &report,
             ran.stderr.as_deref().unwrap_or_default(),
         )
@@ -2721,14 +2721,11 @@ fn supervise(
         store.note_unrecorded(Some(reason));
         crate::why::build_event(name, reason);
         log(name, reason);
-    } else if record_build
-        && let Ok(manifest) =
-            command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts))
-        && let Some(ref exec) = ready_exec
-    {
-        crate::direct_exec::save(&store, &manifest, exec);
+    } else if record_build {
+        let _ = command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts));
     }
     after.mark("publish_build");
+    let ready_exec = parts.ready_exec.take();
     drop(parts);
     if let Some(target) = job.roots.path(crate::roots::TARGET) {
         crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);

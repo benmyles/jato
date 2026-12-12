@@ -649,6 +649,8 @@ pub enum RecordIndex<'a> {
     Build {
         env_tag: Digest,
         kind: u8,
+        selected: Option<&'a [u8]>,
+        exec: Option<&'a PlanWrite>,
     },
     State {
         replace: &'a [Candidate],
@@ -1515,7 +1517,7 @@ impl Store {
         self.clone
     }
 
-    fn write_unit_plans(&self, tx: &mut crate::mdbx::RwTxn<'_>, plans: &[PlanWrite]) -> Result<()> {
+    fn write_plans(&self, tx: &mut crate::mdbx::RwTxn<'_>, plans: &[PlanWrite]) -> Result<()> {
         for plan in plans {
             for key in &plan.deletes {
                 tx.del(self.tables.check_plans, key)?;
@@ -1573,9 +1575,9 @@ impl Store {
         // held while waiting for the writer, publishing or notifying peers.
         let batch = waiting.take().unwrap();
         let result = writer.and_then(|mut wg| {
-            self.write_unit_plans(&mut wg.tx, &plans)?;
+            self.write_plans(&mut wg.tx, &plans)?;
             for (request, _) in &batch.joined {
-                self.write_unit_plans(&mut wg.tx, &**request)?;
+                self.write_plans(&mut wg.tx, &**request)?;
             }
             wg.commit_synced(&self.env, &self.stamps)
         });
@@ -1616,7 +1618,7 @@ impl Store {
         }
         if let Err(err) = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
-            self.write_unit_plans(&mut wg.tx, plans)?;
+            self.write_plans(&mut wg.tx, plans)?;
             wg.commit_synced(&self.env, &self.stamps)
         })() {
             crate::command::log("diag-rec", format_args!("put_unit_plans failed: {err:#}"));
@@ -4136,8 +4138,20 @@ impl Store {
             .chain(&record.saved)
             .filter_map(|o| linked_set.insert(o.digest).then_some(o.digest))
             .collect();
+        // Authenticate the selection against the final manifest key before
+        // taking the writer. No separate publication can race eviction.
+        let markers = match secondary {
+            RecordIndex::Build {
+                selected: Some(bits),
+                ..
+            } => {
+                let stamp = blake3::keyed_hash(&key, bits);
+                Some([bits, stamp.as_bytes()].concat())
+            }
+            _ => None,
+        };
         let write_secondary = |tx: &mut crate::mdbx::RwTxn<'_>| match secondary {
-            RecordIndex::Plans(plans) => self.write_unit_plans(tx, plans),
+            RecordIndex::Plans(plans) => self.write_plans(tx, plans),
             RecordIndex::State { origin, .. } => {
                 if let Some(path) = origin
                     && tx.exists(self.tables.entries, &key)?
@@ -4153,7 +4167,12 @@ impl Store {
                 }
                 Ok(())
             }
-            RecordIndex::Build { env_tag, kind } => {
+            RecordIndex::Build {
+                env_tag,
+                kind,
+                exec,
+                ..
+            } => {
                 // Capacity eviction can retire this very entry. Never
                 // replace a usable seed with a reference to a missing key.
                 if tx.exists(self.tables.entries, &key)? {
@@ -4167,6 +4186,19 @@ impl Store {
                         kind,
                         now(),
                     )?;
+                    if let Some(plan) = exec {
+                        self.write_plans(tx, std::slice::from_ref(plan))?;
+                    }
+                    if let Some(payload) = &markers {
+                        index::aux_put(
+                            tx,
+                            &self.tables,
+                            index::AUX_KIND_TEST_MARKERS,
+                            &key,
+                            now() / 1_000_000,
+                            payload,
+                        )?;
+                    }
                 }
                 Ok(())
             }
@@ -5631,7 +5663,7 @@ mod tests {
                 .find_map(|(name, count)| (name == "index_writes").then_some(count))
                 .unwrap_or(0)
         };
-        let publish = |store: &mut Store, staged: &mut [Staged], env_tag| {
+        let publish = |store: &mut Store, staged: &mut [Staged], env_tag, bits: &[u8]| {
             let CommitOutcome::Stored(key) = store
                 .commit_with_missing(
                     "whole build",
@@ -5640,20 +5672,29 @@ mod tests {
                     &detail,
                     10,
                     staged,
-                    RecordIndex::Build { env_tag, kind: 1 },
+                    RecordIndex::Build {
+                        env_tag,
+                        kind: 1,
+                        selected: Some(bits),
+                        exec: None,
+                    },
                 )
                 .unwrap()
             else {
                 panic!("expected a published build")
             };
+            let (_, payload) = store.get_aux(index::AUX_KIND_TEST_MARKERS, &key).unwrap();
+            let (stored, stamp) = payload.split_at(bits.len());
+            assert_eq!(stored, bits);
+            assert_eq!(stamp, blake3::keyed_hash(&key, bits).as_bytes());
             key
         };
-        let key = publish(&mut store, &mut staged, [5u8; 32]);
+        let key = publish(&mut store, &mut staged, [5u8; 32], &[1]);
         assert_eq!(store.whole_builds(&[5u8; 32], &[9u8; 32]).unwrap().len(), 1);
         // Repeat publication takes the existing-key path. The initial
         // publication may also have completed legacy file cleanup.
         let before = writes();
-        assert_eq!(publish(&mut store, &mut [], env_tag), key);
+        assert_eq!(publish(&mut store, &mut [], env_tag, &[0]), key);
         assert_eq!(writes() - before, 1, "build and seed must commit together");
         assert!(
             store

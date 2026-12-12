@@ -7,7 +7,7 @@
 //! `[env]`, and `LD_LIBRARY_PATH`). Executing an unambiguous target directly
 //! eliminates the second Cargo invocation (and runs `jato test` directly
 //! through `tests_cache`), saving 150–400 ms per invocation on large workspaces.
-use crate::cas::Store;
+use crate::cas::{PlanWrite, Store};
 use crate::command::{Job, log, own_environment};
 use crate::manifest::{Env, Manifest};
 use crate::observe::Report;
@@ -106,18 +106,20 @@ fn decode_stored(bytes: &[u8]) -> Option<StoredExec> {
     serde_json::from_slice(&raw).ok()
 }
 
-pub fn save(store: &Store, manifest: &Manifest, ready: &ReadyExec) {
+/// Prepare the execution metadata before taking the build's index writer.
+pub fn prepare(manifest: &Manifest, ready: &ReadyExec) -> Option<PlanWrite> {
     if ready.targets.is_empty() && ready.stderr_executables.is_empty() {
-        return;
+        return None;
     }
     let stored = StoredExec {
         targets: ready.targets.clone(),
         stderr_executables: ready.stderr_executables.clone(),
     };
-    if let Some(encoded) = encode_stored(&stored) {
-        let key = exec_key(manifest);
-        store.put_check_plans(&[(&key, &encoded)]);
-    }
+    Some(PlanWrite {
+        keys: vec![exec_key(manifest).to_vec()],
+        encoded: encode_stored(&stored)?,
+        deletes: Vec::new(),
+    })
 }
 
 pub fn load(store: &Store, manifest: &Manifest, roots: &Roots, stderr: &[u8]) -> Option<ReadyExec> {

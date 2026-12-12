@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · publish execution metadata and test selection with the build
+
+One app build followed by one integration-test build shared a target in a four-package workspace. We changed both the app library and a test-only dependency twice and ran both commands after each edit. Before this change the six builds each requested another writer for execution metadata, and all three test builds also requested one for their selection hints. All nine follow-up requests disappeared. All six executables per version returned the expected results. The hint keeps its manifest-keyed digest and remains advisory. The current command keeps its execution metadata even if recording fails.
+
+The comparison used release binaries at cc90e64 and with this change, one sequence per binary with a fresh private cache, dev and test profiles, two Cargo jobs. The 64-CPU x86_64 host ran Linux 7.3.4, Btrfs and rustc 1.100.1 at one-minute load 132–144. The sequences ran separately, so only writer requests are compared.
+
+In a separate run with the new sync trace, one cold dev build and four edits each generated eight new 8 MiB files. All five programs verified the edited byte. The four recorded syncs were time-triggered. Reader checks each took under 1 µs, and MDBX environment sync took 12.8–103.2 ms. This was a private index with two Cargo jobs on the same host at load 128–140, alongside the original release-mode binary running the same workload in another worktree. The shared index still needs a sample during a prolonged stall.
+
 ## 2026-12-12 · share a waiting writer for plan refreshes
 
 One Cargo supervisor restoring eight libraries requested eight separate writes for their diagnostic plans. Now a waiting worker accepts up to 15 peers on the same index, capped at 1 MiB including repeated values. It closes admission when it acquires the writer. Callers wait for commit. When a test supplied an invalid key, the transaction rolled back and three valid workers committed their own updates. Tests also cover independent caches and both caps.

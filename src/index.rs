@@ -148,6 +148,9 @@ struct WriterTiming {
     acquired: Instant,
     committed: bool,
     sync: Duration,
+    sync_reason: Option<&'static str>,
+    reader_check: Duration,
+    readers_cleared: i32,
     sync_error: Option<anyhow::Error>,
     commit: Duration,
     released: Option<Instant>,
@@ -185,6 +188,21 @@ impl Drop for WriterTiming {
         crate::command::log("index-writer", &detail);
         if slow || self.sync_error.is_some() {
             crate::why::event("index-writer", &detail);
+        }
+        if let Some(reason) = self.sync_reason {
+            let detail = format!(
+                "operation={} reason={} reader_check_us={} readers_cleared={} env_sync_us={} sync_us={}",
+                self.operation,
+                reason,
+                self.reader_check.as_micros(),
+                self.readers_cleared,
+                (self.sync - self.reader_check).as_micros(),
+                self.sync.as_micros(),
+            );
+            crate::command::log("index-sync", &detail);
+            if slow || self.sync_error.is_some() {
+                crate::why::event("index-sync", &detail);
+            }
         }
         if let Some((variants, capacity)) = &self.removals {
             let detail = format!(
@@ -247,6 +265,9 @@ impl<'env> WriteGuard<'env> {
             acquired,
             committed: false,
             sync: Duration::ZERO,
+            sync_reason: None,
+            reader_check: Duration::ZERO,
+            readers_cleared: 0,
             sync_error: None,
             commit: Duration::ZERO,
             released: None,
@@ -289,7 +310,6 @@ impl<'env> WriteGuard<'env> {
         // A publisher passes its rollback guard by value. On failure it must
         // clean up before a new writer can adopt any of the same files.
         let mut deferred = DeferredClose::default();
-        let mut attempted_sync = false;
         if committed.is_ok() {
             on_commit();
             // No new writer can adopt these names until the OFD lease
@@ -299,10 +319,11 @@ impl<'env> WriteGuard<'env> {
                 capacity.unlink_committed(&mut deferred);
             }
             timing.committed = true;
-            stamps.sync_if_due(force, || {
-                attempted_sync = true;
+            stamps.sync_if_due(force, |reason| {
+                timing.sync_reason = Some(reason);
                 let sync = Instant::now();
-                let _ = env.reader_check();
+                timing.readers_cleared = env.reader_check();
+                timing.reader_check = sync.elapsed();
                 // The transaction has committed. Only retry the sync.
                 timing.sync_error = env.sync().err();
                 timing.sync = sync.elapsed();
@@ -331,7 +352,7 @@ impl<'env> WriteGuard<'env> {
             count("index_wait_us", wait.as_micros() as u64);
             count("index_held_us", held.as_micros() as u64);
             count("index_commit_us", timing.commit.as_micros() as u64);
-            if attempted_sync {
+            if timing.sync_reason.is_some() {
                 count("index_sync_us", timing.sync.as_micros() as u64);
                 count("index_syncs", 1);
                 count("index_forced_syncs", u64::from(force));

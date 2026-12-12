@@ -2079,6 +2079,9 @@ pub struct Parts {
     /// Primary executable targets compiled or restored during this build, used
     /// by `direct_exec` to skip the second Cargo launch on `jato run` / `test`.
     pub exec_targets: Vec<crate::direct_exec::ExecTarget>,
+    /// Finalized after Cargo exits. The current run can use these targets
+    /// even if the build cannot be recorded for another run.
+    pub ready_exec: Option<crate::direct_exec::ReadyExec>,
 }
 
 impl Parts {
@@ -2373,16 +2376,10 @@ fn cargo_dep_marker(path: &Path) -> bool {
 /// A build based on another selection carries Cargo files from both. Keep
 /// the indices of the fingerprints this Cargo actually examined in a bounded
 /// hint tied to the verified manifest. Missing hints only cost a retry.
-fn note_selected_markers(
-    store: &Store,
-    key: &Digest,
-    manifest: &Manifest,
-    target: &Path,
-    report: &Report,
-) {
+fn selected_markers(manifest: &Manifest, target: &Path, report: &Report) -> Option<Vec<u8>> {
     let len = manifest.ours.len().div_ceil(8);
     if len > 64 * 1024 {
-        return;
+        return None;
     }
     let mut selected = vec![0u8; len];
     for (bit, &index) in manifest.ours.iter().enumerate() {
@@ -2397,9 +2394,7 @@ fn note_selected_markers(
             selected[bit / 8] |= 1 << (bit % 8);
         }
     }
-    let stamp = blake3::keyed_hash(key, &selected);
-    selected.extend_from_slice(stamp.as_bytes());
-    store.put_aux(crate::index::AUX_KIND_TEST_MARKERS, key, &selected);
+    Some(selected)
 }
 
 /// Request previously selected units whose markers this start cannot vouch
@@ -7034,9 +7029,25 @@ fn record(
         .map_or(&[][..], |plans| plans.as_slice());
     #[cfg(not(target_os = "linux"))]
     let plans = &[];
+    let (selected, exec);
     let secondary = if job.scope == Scope::Build {
         let (env_tag, kind) = build_profile_tag(job);
-        RecordIndex::Build { env_tag, kind }
+        selected = if !manifest.theirs.is_empty() && job.verify_target_units() {
+            roots
+                .path(roots::TARGET)
+                .and_then(|target| selected_markers(&manifest, target, report))
+        } else {
+            None
+        };
+        exec = parts
+            .and_then(|p| p.ready_exec.as_ref())
+            .and_then(|ready| crate::direct_exec::prepare(&manifest, ready));
+        RecordIndex::Build {
+            env_tag,
+            kind,
+            selected: selected.as_deref(),
+            exec: exec.as_ref(),
+        }
     } else {
         RecordIndex::Plans(plans)
     };
@@ -7139,12 +7150,6 @@ fn record(
             }
             if job.scope == Scope::Build {
                 note_build(roots, recipe, &key);
-                if !manifest.theirs.is_empty()
-                    && job.verify_target_units()
-                    && let Some(target) = roots.path(roots::TARGET)
-                {
-                    note_selected_markers(store, &key, &manifest, target, report);
-                }
             }
             Ok(manifest)
         }

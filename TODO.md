@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Publish executable metadata and test selection hints with whole builds. Exercise direct execution after restore, repeated selections, and a backdated test-only input.
+- [x] Split the stale-reader check from environment sync in writer traces and report the trigger, including retries.
+- [ ] Compare these phases on the shared index during long holds. Check whether elapsed time or the commit threshold triggers most syncs under load.
+
 - [x] Let concurrent unit hits share a pending plan refresh. Bound the batch and test cache isolation, visibility before return, rejection of an invalid update and independent recovery.
 - [ ] Compare plan refresh counts and recorder waits in ordinary builds with many shared library hits after deployment.
 

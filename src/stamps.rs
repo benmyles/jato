@@ -612,28 +612,35 @@ impl StampCache {
     /// other publisher can increment the shared counter during this call.
     /// Measure the interval from completion so a slow sync cannot leave
     /// another one immediately due for the first writer in the queue.
-    pub fn sync_if_due(&self, force: bool, sync: impl FnOnce() -> bool) {
+    pub fn sync_if_due(&self, force: bool, sync: impl FnOnce(&'static str) -> bool) {
         self.sync_at(force, || u64::from(now_secs_u32()), sync);
     }
 
-    fn sync_at(&self, force: bool, clock: impl Fn() -> u64, sync: impl FnOnce() -> bool) {
+    fn sync_at(
+        &self,
+        force: bool,
+        clock: impl Fn() -> u64,
+        sync: impl FnOnce(&'static str) -> bool,
+    ) {
         let hdr = self.header();
         const INTERVAL: u64 = 128;
-        let count = hdr
-            .txns_since_sync
-            .load(Ordering::Relaxed)
-            .saturating_add(1);
-        if !force
-            && count < INTERVAL
-            && clock().saturating_sub(hdr.last_sync_secs.load(Ordering::Relaxed)) < 5
-        {
-            hdr.txns_since_sync.store(count, Ordering::Relaxed);
+        let previous = hdr.txns_since_sync.load(Ordering::Relaxed);
+        let reason = if force {
+            "forced"
+        } else if previous >= INTERVAL {
+            "retry"
+        } else if previous == INTERVAL - 1 {
+            "commits"
+        } else if clock().saturating_sub(hdr.last_sync_secs.load(Ordering::Relaxed)) >= 5 {
+            "elapsed"
+        } else {
+            hdr.txns_since_sync.store(previous + 1, Ordering::Relaxed);
             return;
-        }
+        };
         // Even a forced sync can fail or lose its process. Keep it due
         // for the next writer until the environment confirms success.
         hdr.txns_since_sync.store(INTERVAL, Ordering::Relaxed);
-        if sync() {
+        if sync(reason) {
             hdr.last_sync_secs.store(clock(), Ordering::Relaxed);
             hdr.txns_since_sync.store(0, Ordering::Relaxed);
         }
@@ -746,24 +753,26 @@ mod tests {
         let cache = StampCache::open(dir.path()).unwrap();
         let peer = StampCache::open(dir.path()).unwrap();
         let clock = std::cell::Cell::new(100);
-        cache.sync_at(true, || clock.get(), || true);
+        cache.sync_at(true, || clock.get(), |_| true);
         clock.set(105);
         peer.sync_at(
             false,
             || clock.get(),
-            || {
+            |reason| {
+                assert_eq!(reason, "elapsed");
                 clock.set(113);
                 true
             },
         );
         assert_eq!(clock.get(), 113);
         for _ in 0..127 {
-            cache.sync_at(false, || 117, || panic!("a second sync was too early"));
+            cache.sync_at(false, || 117, |_| panic!("a second sync was too early"));
         }
         peer.sync_at(
             false,
             || 117,
-            || {
+            |reason| {
+                assert_eq!(reason, "commits");
                 clock.set(118);
                 true
             },
@@ -772,7 +781,8 @@ mod tests {
         cache.sync_at(
             false,
             || 122,
-            || {
+            |reason| {
+                assert_eq!(reason, "elapsed");
                 clock.set(123);
                 true
             },
@@ -785,15 +795,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = StampCache::open(dir.path()).unwrap();
         let peer = StampCache::open(dir.path()).unwrap();
-        cache.sync_at(true, || 100, || true);
-        peer.sync_at(true, || 101, || false);
+        cache.sync_at(true, || 100, |_| true);
+        peer.sync_at(true, || 101, |_| false);
         assert_eq!(cache.header().last_sync_secs.load(Ordering::Relaxed), 100);
         let retries = std::cell::Cell::new(0);
         for ok in [false, true] {
             cache.sync_at(
                 false,
                 || 102,
-                || {
+                |reason| {
+                    assert_eq!(reason, "retry");
                     retries.set(retries.get() + 1);
                     ok
                 },
@@ -801,7 +812,7 @@ mod tests {
         }
         assert_eq!(retries.get(), 2);
         assert_eq!(peer.header().last_sync_secs.load(Ordering::Relaxed), 102);
-        peer.sync_at(false, || 106, || panic!("already synced"));
+        peer.sync_at(false, || 106, |_| panic!("already synced"));
     }
 
     #[test]

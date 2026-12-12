@@ -6682,7 +6682,19 @@ fn test_only_dependencies_are_rechecked_alongside_verified_server_outputs() {
         "--message-format=json",
     ];
     p.run(&server);
-    p.run(&bdd);
+    let trace = p.temp.path().join("bdd.log");
+    success(p.command().env("JATO_LOG", &trace).args(bdd));
+    let log = fs::read_to_string(trace).unwrap();
+    let (_, tail) = log
+        .rsplit_once("[index-writer] operation=publish ")
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(tail.contains("whole-build recording "), "{tail}");
+    for operation in ["aux", "check_plans"] {
+        assert!(
+            !tail.contains(&format!("[index-writer] operation={operation} ")),
+            "{tail}"
+        );
+    }
     let target = p.root.join("target");
     let marker = |name: &str| {
         target.join(
@@ -11395,7 +11407,23 @@ fn cold_linked_units_publish_their_plans_without_another_writer() {
     );
     assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n");
     let forced = p.count("index_forced_syncs");
-    p.run(&["gc"]);
+    let trace = p.temp.path().join("gc.log");
+    success(p.command().env("JATO_LOG", &trace).arg("gc"));
+    let log = fs::read_to_string(trace).unwrap();
+    let sync = log
+        .lines()
+        .find(|line| line.contains("[index-sync]") && line.contains(" reason=forced "))
+        .unwrap_or_else(|| panic!("{log}"));
+    let field = |prefix: &str| {
+        sync.split_whitespace()
+            .find_map(|word| word.strip_prefix(prefix))
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+    };
+    let _ = field("readers_cleared=");
+    let phases = field("reader_check_us=") + field("env_sync_us=");
+    assert!((phases..=phases + 1).contains(&field("sync_us=")), "{sync}");
     assert_eq!(p.count("index_forced_syncs"), forced + 1);
     assert!(p.count("index_syncs") > forced);
     assert_eq!(p.count("index_sync_failures"), 0);
@@ -11657,7 +11685,20 @@ fn other_case() {
 
     // 1. Cold `jato run -q -- a b`: 1 watched build + direct exec (no 2nd Cargo!).
     let canon_root = fs::canonicalize(&p.root).unwrap();
-    let out = success(p.command().args(["run", "-q", "--", "a", "b"]));
+    let trace = p.temp.path().join("direct.log");
+    let out = success(
+        p.command()
+            .env("JATO_LOG", &trace)
+            .args(["run", "-q", "--", "a", "b"]),
+    );
+    let log = fs::read_to_string(trace).unwrap();
+    let (_, tail) = log
+        .rsplit_once("whole-build recording ")
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        !tail.contains("[index-writer] operation=check_plans "),
+        "{tail}"
+    );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         text.contains(&format!(
