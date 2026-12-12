@@ -28,14 +28,14 @@ use std::time::{Duration, Instant};
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
 const EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole build v19 arm64 open flags"
+    "jato whole build v20 arm64 open flags"
 } else {
-    "jato whole build v19"
+    "jato whole build v20"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v20 arm64 open flags"
+    "jato whole test build v21 arm64 open flags"
 } else {
-    "jato whole test build v20"
+    "jato whole test build v21"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -2303,6 +2303,17 @@ impl Parts {
     }
 }
 
+/// A script can carry a copy of a compiled program in OUT_DIR. Equal
+/// bytes do not make that file a Cargo uplift. Only the decision to rerun
+/// or drop its script can remove it along with the script's other outputs.
+fn script_outputs(manifest: &Manifest) -> HashSet<u32> {
+    manifest
+        .scripts
+        .iter()
+        .flat_map(|script| script.outputs.iter().copied())
+        .collect()
+}
+
 /// A build made before that another starts from. Its files are put in the
 /// target directory, all but those written by the compilers whose inputs
 /// have changed since. Cargo finds those missing and runs their compilers
@@ -3009,7 +3020,7 @@ pub fn start_from_cached(
     // where Cargo looks.
     let mut leave = vec![false; manifest.outputs.len()];
     let mut owed = vec![false; manifest.outputs.len()];
-    let mut kept: HashSet<u32> = HashSet::new();
+    let mut kept = script_outputs(&manifest);
     // What was left out, by its bytes, and whether it is owed.
     let mut gone: HashMap<Digest, bool> = HashMap::new();
     for (at, (part, again)) in manifest.parts.iter().zip(&again).enumerate() {
@@ -3413,7 +3424,7 @@ fn continue_in_target(
     let count = again.iter().filter(|a| **a).count();
     let mut leave = vec![false; manifest.outputs.len()];
     let mut owed = vec![false; manifest.outputs.len()];
-    let mut kept: HashSet<u32> = HashSet::new();
+    let mut kept = script_outputs(&manifest);
     let mut gone: HashMap<Digest, bool> = HashMap::new();
     for (at, (part, again)) in manifest.parts.iter().zip(&again).enumerate() {
         let own = manifest.theirs.binary_search(&(at as u32)).is_err();
@@ -3610,9 +3621,9 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
 const BUILDS: &str = if cfg!(target_arch = "aarch64") {
-    ".jato-builds-v19-arm64"
+    ".jato-builds-v20-arm64"
 } else {
-    ".jato-builds-v19"
+    ".jato-builds-v20"
 };
 
 /// The builds noted in this target directory.
@@ -4415,7 +4426,7 @@ fn seed_from_in_read(
     } = best?;
     let candidate = &candidates[at].1;
     let mut leave = vec![false; manifest.outputs.len()];
-    let mut kept: HashSet<u32> = HashSet::new();
+    let mut kept = script_outputs(&manifest);
     let mut gone: HashSet<Digest> = HashSet::new();
     for (part, again) in manifest.parts.iter().zip(&again) {
         for &output in &part.outputs {
@@ -4777,7 +4788,7 @@ pub fn seed_target_for_workspace(
 
     let candidate = &candidates[at].1;
     let mut leave = vec![false; manifest.outputs.len()];
-    let mut kept: HashSet<u32> = HashSet::new();
+    let mut kept = script_outputs(&manifest);
     let mut gone: HashSet<Digest> = HashSet::new();
     for (part, again) in manifest.parts.iter().zip(&again) {
         for &output in &part.outputs {
@@ -5070,7 +5081,7 @@ fn record(
     let mut superseded_scripts = Vec::new();
     if let Some(start) = start {
         let base = &start.manifest;
-        let mut theirs: HashSet<u32> = HashSet::new();
+        let mut theirs = script_outputs(base);
         let mut bytes: HashSet<Digest> = HashSet::new();
         for (part, dropped) in base.parts.iter().zip(&dropped) {
             theirs.extend(&part.outputs);

@@ -1552,6 +1552,77 @@ fn a_file_a_build_script_writes_that_names_its_checkout_is_the_same_file_in_anot
 }
 
 #[test]
+fn a_script_output_identical_to_a_stale_compilation_is_not_a_cargo_copy() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let build = || {
+        success(
+            p.command()
+                .env("CARGO_INCREMENTAL", "0")
+                .args(["build", "--message-format=json"]),
+        )
+    };
+    let library = |out: &Output| {
+        let name = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .find(|msg| msg["reason"] == "compiler-artifact" && msg["target"]["name"] == "leaf")
+            .unwrap();
+        let path = name["filenames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|s| s.ends_with(".rlib"))
+            .unwrap();
+        fs::read(path).unwrap()
+    };
+    // Carry a snapshot as a separate input, independent of the current leaf.
+    // Only Cargo's own copies should follow a compiler output when it changes.
+    let bytes = library(&success(
+        p.command()
+            .env("CARGO_INCREMENTAL", "0")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .args(["build", "--message-format=json"]),
+    ));
+    p.clean();
+    fs::write(p.root.join("snapshot"), &bytes).unwrap();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        let path = format!("{}/carried", std::env::var("OUT_DIR").unwrap());
+        std::fs::copy("snapshot", &path).unwrap();
+        println!("cargo:rerun-if-changed=snapshot");
+        println!("cargo:rustc-env=CARRIED={path}");
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+        use std::io::Write;
+        println!("{}", leaf::value());
+        std::io::stdout().write_all(include_bytes!(env!("CARRIED"))).unwrap();
+    }"#,
+    );
+    assert_eq!(library(&build()), bytes);
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    p.clean();
+    write(p.root.join("leaf/src/text file"), "two");
+    build();
+    assert_eq!(p.count("build_near"), 1, "{}", p.stats());
+    let app = p.root.join("target/debug/app");
+    let expected = [b"two:none\n".as_slice(), &bytes].concat();
+    assert_eq!(success(&mut Command::new(&app)).stdout, expected);
+    p.clean();
+    build();
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    assert_eq!(success(&mut Command::new(&app)).stdout, expected);
+}
+
+#[test]
 fn a_build_whose_script_starts_a_cargo_inside_the_target_is_put_back_where_it_was_made() {
     if !observes() {
         return;

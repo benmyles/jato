@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · Keep build-script copies with their producer
+
+Reproduced a missing `include_bytes!` input with a real Cargo project. A script copied a snapshot into `OUT_DIR` and supplied its path with `cargo:rustc-env`. The snapshot initially matched a dependency archive byte for byte. Editing the dependency made a partial restore withhold both files while Cargo still considered the script fresh. The compiler failed with ENOENT.
+
+Exclude recorded script outputs from the digest search for Cargo copies in partial restores, in-place continuation, both seeding paths and pruning. A script that must rerun still loses its old outputs. Earlier whole-build records could have lost files during pruning, so change the whole-build epochs and target history together. Single compiler records keep their keys.
+
+The focused regression passed with the default observer, kernel observation and packed storage. On the pinned nightly, the independent test-build fixture kept the original bytes in both empty and populated targets. An unrelated second Cargo pass remains under investigation. The original large nested cross-build has yet to be repeated.
+
 ## 2026-12-12 · Jato 0.22.41
 
 Local qualification passed formatting, Clippy with warnings denied, skill installation and both benchmark checks. Default, kernel-only observation and packed storage each passed 175 unit tests, 202 Cargo integration tests and the mount check in 40 fresh processes with upstream mold and the pinned nightly enabled.
