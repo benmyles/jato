@@ -2,12 +2,18 @@
 //! byte throughout use and cleanup, including for concurrent temporary runs.
 //! A process ID cannot identify an owner in another PID namespace.
 use crate::ofd_lock::{OfdLock, key_offset};
+use crate::roots::{Roots, TARGET};
+use crate::scan::Digest;
 use crate::sweep;
 use anyhow::{Result, bail, ensure};
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::io;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 pub(crate) struct Pool {
@@ -52,6 +58,99 @@ pub(crate) fn reset_dir(path: &Path) -> io::Result<()> {
         fs::create_dir(path)?;
     }
     Ok(())
+}
+
+pub(crate) struct GeneratedFile<'a> {
+    pub rel: &'a Path,
+    pub digest: Digest,
+    pub rlib_digest: Option<Digest>,
+    pub size: u64,
+    pub mode: u32,
+}
+
+/// Build scripts may export an observed file as an absolute rustc-env
+/// value. Keep unrelated paths, path lists and other text unchanged.
+pub(crate) fn compiler_env(
+    cmd: &mut Command,
+    env: &[(Vec<u8>, Vec<u8>)],
+    live: &Roots,
+    overlay: &Roots,
+    redirected: Option<&Path>,
+    observed: impl Fn(&Path) -> bool,
+) {
+    for (key, marked) in env {
+        let original = live.unmark(marked);
+        let value = original.as_deref().unwrap_or(marked);
+        let redirect = redirected.is_some_and(|out| {
+            if key == b"OUT_DIR" {
+                return true;
+            }
+            let (root, rel) = live.split(Path::new(OsStr::from_bytes(value)));
+            root == TARGET && rel.starts_with(out) && observed(rel)
+        });
+        let replacement = redirect.then(|| overlay.unmark(marked)).flatten();
+        cmd.env(
+            OsStr::from_bytes(key),
+            OsStr::from_bytes(replacement.as_deref().unwrap_or(value)),
+        );
+    }
+}
+
+/// Redirecting OUT_DIR to a restored file hides even the siblings that
+/// passed verification in the real target. Complete the directory after
+/// all plans have staged their missing files, regardless of visit order.
+/// Copy only observed inputs. Never link the live target into the overlay.
+pub(crate) fn complete_out_dir<'a>(
+    out: Option<&Path>,
+    inputs: impl Iterator<Item = GeneratedFile<'a>>,
+    live: &Path,
+    overlay: &Path,
+    restored: &mut HashMap<PathBuf, Digest>,
+) -> Result<bool, PathBuf> {
+    let Some(out) = out else { return Ok(false) };
+    if !restored.keys().any(|p| p.starts_with(out)) {
+        return Ok(false);
+    }
+    for input in inputs.filter(|i| i.rel.starts_with(out)) {
+        let rel = input.rel;
+        let expected = input.rlib_digest.unwrap_or(input.digest);
+        if let Some(&known) = restored.get(rel) {
+            if known != expected {
+                return Err(rel.to_owned());
+            }
+            continue;
+        }
+        if out.as_os_str().is_empty()
+            || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+            || !copy_generated(&input, &live.join(rel), &overlay.join(rel)).unwrap_or(false)
+        {
+            return Err(rel.to_owned());
+        }
+        restored.insert(rel.to_owned(), expected);
+    }
+    Ok(true)
+}
+
+fn copy_generated(input: &GeneratedFile<'_>, src: &Path, dest: &Path) -> io::Result<bool> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != input.size {
+        return Ok(false);
+    }
+    fs::create_dir_all(dest.parent().unwrap())?;
+    let mut copy = fs::File::create_new(dest)?;
+    if crate::cas::clone_file(&file, &copy).is_err() {
+        io::copy(&mut file.take(input.size), &mut copy)?;
+    }
+    let (digest, stamp, _) = crate::scan::digest_file(dest, &[])?;
+    if stamp.size != input.size || digest != input.digest {
+        return Ok(false);
+    }
+    copy.set_permissions(fs::Permissions::from_mode(input.mode & 0o777))?;
+    Ok(true)
 }
 
 fn mark(path: &Path) -> io::Result<()> {
@@ -252,6 +351,106 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     const NAME: &str = "0123456789abcdef";
+
+    #[test]
+    fn only_redirect_exact_observed_generated_paths_in_the_compiler_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let private = tmp.path().join("private");
+        let roots = |dir| Roots {
+            work: None,
+            target: crate::roots::Root::target(dir),
+        };
+        let live = roots(&target);
+        let out = Path::new("debug/build/app-123/out");
+        let rel = out.join("data");
+        let path = target.join(&rel);
+        let prefix = target.join("debug/build/app-123/out-other/data");
+        let list = format!("{}:{}", path.display(), prefix.display());
+        let env = [
+            ("OUT_DIR", target.join(out)),
+            ("FILE", path.clone()),
+            ("SIBLING", target.join(out).join("unread")),
+            ("OTHER", prefix.clone()),
+            ("LIST", PathBuf::from(&list)),
+        ]
+        .map(|(key, value)| {
+            (
+                key.as_bytes().to_vec(),
+                live.mark_os(value.as_os_str()).into_owned(),
+            )
+        });
+        for redirect in [false, true] {
+            let mut cmd = Command::new("rustc");
+            compiler_env(
+                &mut cmd,
+                &env,
+                &live,
+                &roots(&private),
+                redirect.then_some(out),
+                |p| p == rel || p == prefix.strip_prefix(&target).unwrap(),
+            );
+            let vars: HashMap<_, _> = cmd.get_envs().map(|(k, v)| (k, v.unwrap())).collect();
+            let base = if redirect { &private } else { &target };
+            assert_eq!(vars[OsStr::new("OUT_DIR")], base.join(out).as_os_str());
+            assert_eq!(vars[OsStr::new("FILE")], base.join(&rel).as_os_str());
+            assert_eq!(
+                vars[OsStr::new("SIBLING")],
+                target.join(out).join("unread").as_os_str()
+            );
+            assert_eq!(vars[OsStr::new("OTHER")], prefix.as_os_str());
+            assert_eq!(vars[OsStr::new("LIST")], OsStr::new(&list));
+        }
+    }
+
+    #[test]
+    fn redirected_out_dir_copies_only_verified_siblings_and_rejects_conflicts() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("live");
+        let overlay = temp.path().join("overlay");
+        let out = Path::new("debug/build/app-123/out");
+        let rel = out.join("live.rs");
+        let source = live.join(&rel);
+        fs::create_dir_all(live.join(out)).unwrap();
+        fs::write(&source, "good").unwrap();
+        fs::write(live.join(out).join("other"), "unobserved").unwrap();
+        let mut restored = HashMap::new();
+        let fill = |restored: &mut HashMap<_, _>, path: &Path, value: &[u8]| {
+            let file = GeneratedFile {
+                rel: path,
+                digest: *blake3::hash(value).as_bytes(),
+                rlib_digest: None,
+                size: 4,
+                mode: 0o640,
+            };
+            complete_out_dir(Some(out), std::iter::once(file), &live, &overlay, restored)
+        };
+        assert!(!fill(&mut restored, &rel, b"good").unwrap());
+        assert!(!overlay.exists());
+        restored.insert(out.join("missing.rs"), [1; 32]);
+        assert!(fill(&mut restored, &rel, b"good").unwrap());
+        let copy = overlay.join(&rel);
+        assert_eq!(fs::read(&copy).unwrap(), b"good");
+        assert_ne!(
+            copy.metadata().unwrap().ino(),
+            source.metadata().unwrap().ino()
+        );
+        assert_eq!(copy.metadata().unwrap().mode() & 0o777, 0o640);
+        assert!(!overlay.join(out).join("other").exists());
+        assert!(fill(&mut restored, &rel, b"evil").is_err());
+        assert!(fill(&mut restored, &out.join("../escape"), b"good").is_err());
+        let linked = out.join("link.rs");
+        symlink(&source, live.join(&linked)).unwrap();
+        assert!(fill(&mut restored, &linked, b"good").is_err());
+        fs::write(&source, "evil").unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"good");
+        fs::remove_file(copy).unwrap();
+        restored.remove(&rel);
+        assert!(fill(&mut restored, &rel, b"good").is_err());
+        assert!(!restored.contains_key(&rel));
+    }
 
     #[test]
     fn warm_overlay_reuses_empty_deps_and_clears_stale_search_paths() {

@@ -2271,18 +2271,16 @@ fn direct_inc_identity(
         fs::create_dir_all(&state).ok()?;
         let mut cmd = Command::new(&plan.program);
         cmd.env_clear();
-        for (k, v) in &plan.env {
-            let roots_for_val = if k == b"OUT_DIR" && has_out_dir_materialized {
-                overlay_roots
-            } else {
-                reloc_roots
-            };
-            let unm = roots_for_val
-                .unmark(v)
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|| v.clone());
-            cmd.env(OsStr::from_bytes(k), OsStr::from_bytes(&unm));
-        }
+        crate::overlay::compiler_env(
+            &mut cmd,
+            &plan.env,
+            reloc_roots,
+            overlay_roots,
+            plan.out_dir_rel
+                .as_deref()
+                .filter(|_| has_out_dir_materialized),
+            |rel| plan.target_deps.iter().any(|d| d.rel_path == rel),
+        );
         cmd.args(&base_argv);
         if other {
             cmd.arg("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
@@ -2624,7 +2622,11 @@ fn build_unit_fingerprint(
     }
     h.update(&[
         u8::from(plan.test_harness),
-        u8::from(has_out_dir_materialized),
+        if has_out_dir_materialized {
+            crate::command::REDIRECTED_OUT_DIR_EPOCH
+        } else {
+            0
+        },
         u8::from(plan.pinned),
     ]);
     if plan.pinned {
@@ -4148,6 +4150,41 @@ pub fn try_run_direct_test(
         }
     }
 
+    let mut redirected = HashSet::new();
+    for &idx in &dirty {
+        let plan = &plans[idx];
+        let inputs = plan
+            .target_deps
+            .iter()
+            .map(|d| crate::overlay::GeneratedFile {
+                rel: &d.rel_path,
+                digest: d.digest,
+                rlib_digest: d.rlib_digest,
+                size: d.size,
+                mode: d.mode,
+            });
+        match crate::overlay::complete_out_dir(
+            plan.out_dir_rel.as_deref(),
+            inputs,
+            &effective_target,
+            &overlay_target,
+            &mut materialized_digests,
+        ) {
+            Ok(true) => {
+                redirected.insert(idx);
+            }
+            Ok(false) => (),
+            Err(path) => {
+                fallback_log(
+                    &mut store,
+                    "dt_fb_missing_cas",
+                    &format!("could not verify generated file {}", path.display()),
+                );
+                return Ok(None);
+            }
+        }
+    }
+
     // 6. Partition `dirty` into topological waves.
     let mut in_degree: HashMap<usize, usize> = HashMap::new();
     let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -4445,10 +4482,7 @@ pub fn try_run_direct_test(
             };
 
             let plan = &plans[idx];
-            let has_out_dir_mat = plan
-                .out_dir_rel
-                .as_deref()
-                .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
+            let has_out_dir_mat = redirected.contains(&idx);
             let bin_ov = bin_overrides_for(idx, &snap_artifacts, &snap_digests);
 
             // Synchronous unit-cache lookup whenever all direct upstreams have finished.
@@ -4604,18 +4638,14 @@ pub fn try_run_direct_test(
                 let build_cmd = |use_inc: bool, use_json_artifacts: bool| -> Command {
                     let mut cmd = Command::new(&plan.program);
                     cmd.env_clear();
-                    for (k, v) in &plan.env {
-                        let roots_for_val = if k == b"OUT_DIR" && has_out_dir_mat {
-                            &overlay_roots
-                        } else {
-                            &reloc_roots
-                        };
-                        let unm = roots_for_val
-                            .unmark(v)
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|| v.clone());
-                        cmd.env(OsStr::from_bytes(k), OsStr::from_bytes(&unm));
-                    }
+                    crate::overlay::compiler_env(
+                        &mut cmd,
+                        &plan.env,
+                        &reloc_roots,
+                        &overlay_roots,
+                        plan.out_dir_rel.as_deref().filter(|_| has_out_dir_mat),
+                        |rel| plan.target_deps.iter().any(|d| d.rel_path == rel),
+                    );
                     for (k, p, _) in &bin_ov {
                         cmd.env(OsStr::from_bytes(k), p);
                     }
@@ -4991,10 +5021,7 @@ pub fn try_run_direct_test(
             let _ = io::stderr().write_all(&item.stderr);
         }
         let plan = &plans[idx];
-        let has_out_dir_mat = plan
-            .out_dir_rel
-            .as_deref()
-            .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
+        let has_out_dir_mat = redirected.contains(&idx);
         let fp = item.pre_fp.or_else(|| {
             let bin_ov = bin_overrides_for(idx, &produced_artifacts, &produced_digests);
             build_unit_fingerprint(

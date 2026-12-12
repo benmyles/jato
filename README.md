@@ -223,6 +223,12 @@ jato symbols --query ParseError          # Workspace symbol search
 
 Use `--no-fallback` when a between-edits check must leave Cargo builds to your gate. It works with both rustc and `--clippy`. If a direct check cannot give a verdict, Jato skips the Cargo fallback and exits 2. Text output gives the reason. With `--json`, look for `"compiler_check": "incomplete"` and `fallback_reason`. A direct check that finds a compiler error exits 1, and a complete clean check exits 0.
 
+From 0.22.47, if direct rustc reports missing or incompatible metadata, `direct_compiler_error` in JSON gives the target, optional error code and first relevant compiler message. The message can also identify a generated file. With `--no-fallback`, the same detail appears in the text report. If Cargo runs, its diagnostics determine the final verdict.
+
+For a slow direct check, set `JATO_LOG` to a private absolute filename. The `[diag]` lines time plan loading, target selection and verification, dependency preparation and the compiler waves. Each compiler that runs reports its permit wait and execution time. Parallel compilations overlap. A direct check does not run Cargo in its private directory, so `jato why --target-dir` there may have no build to report.
+
+If a direct check or test restores a missing generated file, it also brings the other recorded inputs from that `OUT_DIR` into the private directory. Jato verifies the copies and redirects exact `cargo:rustc-env` paths to those inputs. The original target stays untouched. An incomplete or conflicting set of files requires Cargo.
+
 `missing upstream workspace CheckPlan` means Jato could not verify a workspace dependency for this check. An existing metadata file may describe an older revision. When Jato can identify the crate, the incomplete text report names it and JSON includes `upstream_crate` alongside the same `fallback_reason`, including when a Cargo fallback runs. To obtain a verdict and let Jato record the required compilation, repeat the same diagnostic command without `--no-fallback` when Cargo and its build scripts may run. A compatible verified plan from another worktree can also supply the dependency.
 
 Jato 0.22.44 also names the package and target whose diagnostic plan failed verification. JSON includes `guard_package`, `guard_crate` and `guard_target_kind` alongside `guard_path`. The plan can belong to a dependency. A clean `Cargo.lock` can differ from the one that plan recorded, even after a successful build of another target.

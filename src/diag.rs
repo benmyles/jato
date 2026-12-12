@@ -2987,18 +2987,16 @@ fn diag_inc_identity(
         fs::create_dir_all(&state).ok()?;
         let mut cmd = Command::new(&plan.program);
         cmd.env_clear();
-        for (k, v) in &plan.env {
-            let roots_for_val = if k == b"OUT_DIR" && has_out_dir_materialized {
-                overlay_roots
-            } else {
-                reloc_roots
-            };
-            let unm = roots_for_val
-                .unmark(v)
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|| v.clone());
-            cmd.env(OsStr::from_bytes(k), OsStr::from_bytes(&unm));
-        }
+        crate::overlay::compiler_env(
+            &mut cmd,
+            &plan.env,
+            reloc_roots,
+            overlay_roots,
+            plan.out_dir_rel
+                .as_deref()
+                .filter(|_| has_out_dir_materialized),
+            |rel| plan.target_deps.iter().any(|d| d.rel_path == rel),
+        );
         cmd.args(&base_argv);
         if other {
             cmd.arg("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
@@ -3659,7 +3657,11 @@ fn diag_unit_fingerprint(
         h.update(b);
     };
     h.update(&plan.plan_key_hash());
-    h.update(&[u8::from(has_out_dir_materialized)]);
+    h.update(&[if has_out_dir_materialized {
+        crate::command::REDIRECTED_OUT_DIR_EPOCH
+    } else {
+        0
+    }]);
     feed(&mut h, plan.program.as_os_str().as_bytes());
     for word in plan.rustc_stamp {
         h.update(&word.to_le_bytes());
@@ -4495,9 +4497,37 @@ struct DiagFallback {
     upstream_crate: Option<String>,
     missing_dependency: Option<PathBuf>,
     guard: Option<Box<GuardMismatch>>,
+    compiler: Option<Box<CompilerFailure>>,
+}
+
+#[derive(Serialize)]
+struct CompilerFailure {
+    target: String,
+    code: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for CompilerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Checking {}", self.target)?;
+        if let Some(code) = &self.code {
+            write!(f, " [{code}]")?;
+        }
+        write!(f, " {}", self.message)
+    }
 }
 
 impl DiagFallback {
+    fn new(reason: &'static str) -> Self {
+        Self {
+            reason,
+            upstream_crate: None,
+            missing_dependency: None,
+            guard: None,
+            compiler: None,
+        }
+    }
+
     fn add_to(&self, payload: &mut serde_json::Value) {
         payload["fallback_reason"] = json!(self.reason);
         if let Some(name) = &self.upstream_crate {
@@ -4512,25 +4542,21 @@ impl DiagFallback {
         if let Some(path) = &self.missing_dependency {
             payload["missing_dependency"] = json!(path.to_string_lossy());
         }
+        if let Some(compiler) = &self.compiler {
+            payload["direct_compiler_error"] = json!(compiler);
+        }
     }
 }
 
 impl DirectOutcome {
     fn fallback(reason: &'static str) -> Self {
-        Self::Fallback(DiagFallback {
-            reason,
-            upstream_crate: None,
-            missing_dependency: None,
-            guard: None,
-        })
+        Self::Fallback(DiagFallback::new(reason))
     }
 
     fn unverified_upstream(name: Option<&str>) -> Self {
         Self::Fallback(DiagFallback {
-            reason: "missing upstream workspace CheckPlan",
             upstream_crate: name.map(str::to_owned),
-            missing_dependency: None,
-            guard: None,
+            ..DiagFallback::new("missing upstream workspace CheckPlan")
         })
     }
 }
@@ -5150,10 +5176,13 @@ pub(crate) fn resolve_target_dir(workspace_root: &Path) -> PathBuf {
     fs::canonicalize(&default).unwrap_or(default)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum RustcFallback {
     None,
-    Extern,
+    Extern {
+        code: Option<String>,
+        message: String,
+    },
     Incremental,
 }
 
@@ -5210,11 +5239,25 @@ fn parse_rustc_json_diagnostics(
             {
                 fallback = RustcFallback::Incremental;
             } else if fallback == RustcFallback::None
-                && (matches!(code.as_deref(), Some("E0463" | "E0514" | "E0460" | "E0464"))
-                    || text.contains("couldn't read") && text.contains("/out/")
+                && (matches!(
+                    code.as_deref(),
+                    Some("E0463" | "E0514" | "E0460" | "E0464" | "E0786")
+                ) || (text.contains("couldn't read")
+                    || text.starts_with("couldn't find file") && text.contains("/build/"))
+                    && text.contains("/out/")
+                    || text.starts_with("extern location for ") && text.contains("does not exist")
                     || text.contains("can't find crate"))
             {
-                fallback = RustcFallback::Extern;
+                // Keep only the first relevant compiler message, without
+                // rendered source, spans or arbitrary lines of stderr.
+                fallback = RustcFallback::Extern {
+                    code: code.clone(),
+                    message: text
+                        .chars()
+                        .take(1024)
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect(),
+                };
             }
         }
         let spans = msg
@@ -5503,6 +5546,44 @@ fn capture_command_with_budget(
     Ok((status, out_bytes, err_bytes))
 }
 
+/// Record each completed phase, including the one where a direct check
+/// returned early. Workers in the compiler phase may overlap.
+struct DirectTrace {
+    phase: &'static str,
+    since: Instant,
+}
+
+impl DirectTrace {
+    fn start(phase: &'static str) -> Self {
+        Self {
+            phase,
+            since: Instant::now(),
+        }
+    }
+    fn next(&mut self, phase: &'static str) {
+        self.report();
+        self.phase = phase;
+        self.since = Instant::now();
+    }
+
+    fn report(&self) {
+        crate::command::log(
+            "diag",
+            format_args!(
+                "phase={} elapsed_ms={}",
+                self.phase,
+                self.since.elapsed().as_millis()
+            ),
+        );
+    }
+}
+
+impl Drop for DirectTrace {
+    fn drop(&mut self) {
+        self.report();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_direct_diag(
     store: &mut Store,
@@ -5524,6 +5605,7 @@ fn try_direct_diag(
             "extra compiler flags require Cargo",
         ));
     }
+    let mut trace = DirectTrace::start("plans");
     let effective_target = resolve_target_dir(workspace_root);
     let loaded = load_workspace_plans(
         store,
@@ -5532,6 +5614,7 @@ fn try_direct_diag(
         want_clippy,
         editor_buffers,
     );
+    trace.next("selection");
     if loaded.is_empty() {
         return Ok(DirectOutcome::fallback("no recorded CheckPlan"));
     }
@@ -6048,15 +6131,13 @@ fn try_direct_diag(
                         ),
                     );
                     DirectOutcome::Fallback(DiagFallback {
-                        reason: "structural guard file changed",
                         guard: Some(Box::new(GuardMismatch {
                             path: path.clone(),
                             package: plans[idx].package_name.clone(),
                             crate_name: plans[idx].crate_name.clone(),
                             kind: plans[idx].target_kind.clone(),
                         })),
-                        upstream_crate: None,
-                        missing_dependency: None,
+                        ..DiagFallback::new("structural guard file changed")
                     })
                 }
             });
@@ -6220,6 +6301,7 @@ fn try_direct_diag(
         }
     }
 
+    trace.next("dependencies");
     // 4. Prepare isolated per-worktree overlay and materialize any missing
     //    upstream target dependencies (`.rmeta`/`.rlib`/`.so`/`OUT_DIR`) from CAS.
     let overlay = OVERLAYS.acquire(&store.dir, &overlay_dir_name(workspace_root, want_clippy))?;
@@ -6337,10 +6419,8 @@ fn try_direct_diag(
                     ),
                 );
                 return Ok(DirectOutcome::Fallback(DiagFallback {
-                    reason: "missing dependency object in CAS",
-                    upstream_crate: None,
                     missing_dependency: Some(mat_rel),
-                    guard: None,
+                    ..DiagFallback::new("missing dependency object in CAS")
                 }));
             }
             if let Some(parent) = mat_rel.parent() {
@@ -6351,6 +6431,40 @@ fn try_direct_diag(
         }
     }
 
+    let mut redirected = HashSet::new();
+    for &idx in &to_run {
+        let plan = plans[idx];
+        let inputs = plan
+            .target_deps
+            .iter()
+            .map(|d| crate::overlay::GeneratedFile {
+                rel: &d.rel_path,
+                digest: d.digest,
+                rlib_digest: None,
+                size: d.size,
+                mode: d.mode,
+            });
+        match crate::overlay::complete_out_dir(
+            plan.out_dir_rel.as_deref(),
+            inputs,
+            &effective_target,
+            &overlay_target,
+            &mut materialized_digests,
+        ) {
+            Ok(true) => {
+                redirected.insert(idx);
+            }
+            Ok(false) => (),
+            Err(path) => {
+                return Ok(DirectOutcome::Fallback(DiagFallback {
+                    missing_dependency: Some(path),
+                    ..DiagFallback::new("could not verify a generated file in OUT_DIR")
+                }));
+            }
+        }
+    }
+
+    trace.next("waves");
     // 5. Partition `to_run` into topological waves (honoring both `--extern`
     //    edges and transitive workspace `target_deps` edges) and record
     //    per-plan upstream sets so each crate only receives `-L dependency=`
@@ -6511,10 +6625,7 @@ fn try_direct_diag(
         let mut verdict_hits = 0u64;
         for idx in wave {
             let plan = plans[idx];
-            let has_out_dir_mat = plan
-                .out_dir_rel
-                .as_deref()
-                .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
+            let has_out_dir_mat = redirected.contains(&idx);
             let plan_extra: &[OsString] = if selected.contains(&idx) {
                 effective_extra_args(plan, extra_args)
             } else {
@@ -6700,10 +6811,7 @@ fn try_direct_diag(
         for &idx in &to_compile {
             let plan = plans[idx];
             if seeded_stems.insert(plan.produced_stem.as_str()) {
-                let has_out_dir_mat = plan
-                    .out_dir_rel
-                    .as_deref()
-                    .is_some_and(|out_rel| materialized_rel.iter().any(|p| p.starts_with(out_rel)));
+                let has_out_dir_mat = redirected.contains(&idx);
                 let plan_extra: &[OsString] = if selected.contains(&idx) {
                     effective_extra_args(plan, extra_args)
                 } else {
@@ -6745,26 +6853,23 @@ fn try_direct_diag(
 
         let run_one = |idx: usize| -> Result<WaveItemResult> {
             let plan = plans[idx];
-            let _permit = crate::jobs::take_metadata(cache_dir_ref).ok();
+            let requested = Instant::now();
+            let permit = crate::jobs::take_metadata(cache_dir_ref).ok();
+            let permit_ms = requested.elapsed().as_millis();
 
             let mut cmd = Command::new(&plan.program);
             cmd.env_clear();
-            let mut has_out_dir_materialized = false;
-            if let Some(ref out_rel) = plan.out_dir_rel {
-                has_out_dir_materialized = materialized_rel.iter().any(|p| p.starts_with(out_rel));
-            }
-            for (k, v) in &plan.env {
-                let roots_for_val = if k == b"OUT_DIR" && has_out_dir_materialized {
-                    &overlay_roots
-                } else {
-                    &reloc_roots
-                };
-                let unm = roots_for_val
-                    .unmark(v)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|| v.clone());
-                cmd.env(OsStr::from_bytes(k), OsStr::from_bytes(&unm));
-            }
+            let has_out_dir_materialized = redirected.contains(&idx);
+            crate::overlay::compiler_env(
+                &mut cmd,
+                &plan.env,
+                &reloc_roots,
+                &overlay_roots,
+                plan.out_dir_rel
+                    .as_deref()
+                    .filter(|_| has_out_dir_materialized),
+                |rel| plan.target_deps.iter().any(|d| d.rel_path == rel),
+            );
 
             // For `clippy-driver` (`RUSTC_WORKSPACE_WRAPPER`), `plan.args[0]` is
             // the wrapped `rustc` binary path and MUST stay at argv[1] ahead of
@@ -6897,7 +7002,21 @@ fn try_direct_diag(
             } else {
                 workspace_root.join(&plan.cwd)
             };
-            let (status, _stdout, stderr) = capture_command_with_budget(cmd, &run_cwd, budget)?;
+            let compiling = Instant::now();
+            let captured = capture_command_with_budget(cmd, &run_cwd, budget);
+            drop(permit);
+            crate::command::log(
+                "diag",
+                format_args!(
+                    "package={} crate={} kind={} permit_ms={} compiler_ms={}",
+                    plan.package_name,
+                    plan.crate_name,
+                    plan.target_kind,
+                    permit_ms,
+                    compiling.elapsed().as_millis()
+                ),
+            );
+            let (status, _stdout, stderr) = captured?;
             let parsed = parse_rustc_json_diagnostics(
                 &stderr,
                 workspace_root,
@@ -6968,10 +7087,17 @@ fn try_direct_diag(
                         "direct rustc reported incremental/MIR cache mismatch",
                     ));
                 }
-                RustcFallback::Extern => {
-                    return Ok(DirectOutcome::fallback(
-                        "direct rustc reported missing extern/metadata",
-                    ));
+                RustcFallback::Extern { code, message } => {
+                    let compiler = CompilerFailure {
+                        target: plan_target_label(plans[item.idx]),
+                        code,
+                        message,
+                    };
+                    crate::command::log("diag", &compiler);
+                    return Ok(DirectOutcome::Fallback(DiagFallback {
+                        compiler: Some(Box::new(compiler)),
+                        ..DiagFallback::new("direct rustc reported missing extern/metadata")
+                    }));
                 }
                 RustcFallback::None => {}
             }
@@ -7115,6 +7241,7 @@ fn try_direct_diag(
     all_diags.sort();
     all_diags.dedup();
 
+    drop(trace);
     // 7. Soundness coverage check: every explicitly requested file must either
     //    appear in an emitted `.d` depfile or have a reported error; otherwise
     //    fall back to Cargo `--all-targets` so we never declare an uncompiled
@@ -7828,7 +7955,9 @@ fn fallback_counter(reason: &str) -> &'static str {
         "structural guard file changed"
         | "compiler stamp changed"
         | "watched environment changed" => "diag_fb_guard",
-        "missing dependency object in CAS" => "diag_fb_missing_cas",
+        "missing dependency object in CAS" | "could not verify a generated file in OUT_DIR" => {
+            "diag_fb_missing_cas"
+        }
         "direct rustc reported missing extern/metadata" => "diag_fb_rustc_extern",
         "direct rustc reported incremental/MIR cache mismatch" => "diag_fb_rustc_inc",
         "requested file not covered by CheckPlan depfile" => "diag_fb_uncovered",
@@ -8400,10 +8529,17 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     );
                 }
                 if let Some(path) = &fallback.missing_dependency {
-                    eprintln!(
-                        "Missing dependency in the target and cache: {}",
-                        path.display()
-                    );
+                    if reason == "could not verify a generated file in OUT_DIR" {
+                        eprintln!("Could not verify {}.", path.display());
+                    } else {
+                        eprintln!(
+                            "Missing dependency in the target and cache: {}",
+                            path.display()
+                        );
+                    }
+                }
+                if let Some(compiler) = &fallback.compiler {
+                    eprintln!("{compiler}");
                 }
                 if let Some(name) = &fallback.upstream_crate {
                     eprintln!(
@@ -8629,6 +8765,44 @@ mod tests {
     }
 
     #[test]
+    fn distinguish_unavailable_metadata_from_an_error_in_source() {
+        let root = Path::new(".");
+        for (code, message, unavailable) in [
+            (
+                Some("E0786"),
+                "found invalid metadata files for crate `dep`",
+                true,
+            ),
+            (
+                None,
+                "extern location for dep does not exist: libdep.rmeta",
+                true,
+            ),
+            (
+                None,
+                "couldn't find file `target/debug/build/pkg/out/data`",
+                true,
+            ),
+            (None, "couldn't find file `src/out/data`", false),
+        ] {
+            let line = json!({"level": "error", "code": {"code": code}, "message": message});
+            let parsed = parse_rustc_json_diagnostics(
+                line.to_string().as_bytes(),
+                root,
+                root,
+                &HashSet::new(),
+                1,
+                "rustc",
+            );
+            assert_eq!(
+                matches!(parsed.fallback, RustcFallback::Extern { .. }),
+                unavailable,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_direct_rustc_json_diagnostics_and_flags_missing_crate_fallback() {
         let ws = Path::new("/tmp/ws");
         let line1 = json!({
@@ -8656,7 +8830,10 @@ mod tests {
         assert!(parsed.saw_filtered_error);
         assert_eq!(
             parsed.fallback,
-            RustcFallback::Extern,
+            RustcFallback::Extern {
+                code: Some("E0463".to_owned()),
+                message: "can't find crate for `missing_dep`".to_owned(),
+            },
             "E0463 must trigger automatic Cargo extern fallback"
         );
         assert_eq!(parsed.diags[0].code.as_deref(), Some("E0308"));

@@ -12744,6 +12744,132 @@ fn diag_recovers_a_missing_cached_dependency_only_from_verified_live_bytes() {
 }
 
 #[test]
+fn diag_names_the_direct_compiler_error_without_starting_cargo() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(&["check"]);
+    write(
+        p.root.join("src/main.rs"),
+        "extern crate absent_dependency; fn main() {}",
+    );
+    let args = ["diag", "--no-fallback", "--errors-only", "src/main.rs"];
+    let log = p.temp.path().join("diag.log");
+    let out = p
+        .command()
+        .env("JATO_LOG", &log)
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["compiler_check"], "incomplete");
+    assert_eq!(report["diagnostics"], serde_json::json!([]));
+    let error = &report["direct_compiler_error"];
+    assert_eq!(error["target"], "app (bin)");
+    assert_eq!(error["code"], "E0463");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("absent_dependency")
+    );
+    let trace = fs::read_to_string(log).unwrap();
+    for phase in ["plans", "selection", "dependencies", "waves"] {
+        assert!(
+            trace.contains(&format!("[diag] phase={phase} elapsed_ms=")),
+            "{trace}"
+        );
+    }
+    assert!(trace.contains("permit_ms=") && trace.contains("compiler_ms="));
+    let text = p.command().args(args).output().unwrap();
+    assert_eq!(text.status.code(), Some(2));
+    let detail = String::from_utf8_lossy(&text.stderr);
+    assert!(
+        detail.contains("app (bin)")
+            && detail.contains("E0463")
+            && detail.contains("absent_dependency"),
+        "{detail}"
+    );
+    assert_eq!(p.count("diag_cargo"), 0);
+}
+
+#[test]
+fn direct_compilers_see_both_live_and_restored_out_dir_files() {
+    if !observes() {
+        return;
+    }
+    for test in [false, true] {
+        let p = Project::whole();
+        fs::remove_file(p.root.join("src/main.rs")).unwrap();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::create_dir_all(out.join("sub")).unwrap();
+                std::fs::write(out.join("sub/left.rs"), "const LEFT:u32=19;").unwrap();
+                std::fs::write(out.join("right.rs"), "const RIGHT:u32=23;").unwrap();
+                println!("cargo:rustc-env=RIGHT_FILE={}", out.join("right.rs").display());
+            }"#,
+        );
+        let edit = |n: u32| {
+            write(
+                p.root.join("src/lib.rs"),
+                &format!(
+                    r#"include!(concat!(env!("OUT_DIR"), "/sub/left.rs"));
+                    include!(env!("RIGHT_FILE"));
+                    pub fn value() -> u32 {{ LEFT + RIGHT + {n} }}
+                    const _: [(); 42 + {n}] = [(); (LEFT + RIGHT + {n}) as usize];"#
+                ),
+            );
+        };
+        edit(0);
+        write(
+            p.root.join("tests/bdd.rs"),
+            "#[test] fn arithmetic() { assert!((42..=43).contains(&app::value())); }",
+        );
+        git(&p.root, &["init", "-q"]);
+        success(
+            p.command_with(Path::new(env!("CARGO")), &p.root)
+                .args(["generate-lockfile", "--offline"]),
+        );
+        git(&p.root, &["add", "."]);
+        git(&p.root, &["commit", "-qm", "two generated files"]);
+        let selection = ["test", "-p", "app", "--test", "bdd", "arithmetic"];
+        p.run(if test { &selection } else { &["check"] });
+        let missing = ignore::WalkBuilder::new(p.root.join("target"))
+            .standard_filters(false)
+            .build()
+            .flatten()
+            .find(|e| e.file_name() == "right.rs")
+            .unwrap()
+            .into_path();
+        let live = missing.with_file_name("sub").join("left.rs");
+        fs::remove_file(&missing).unwrap();
+        edit(1);
+        if test {
+            let ran = p.run(&selection);
+            assert!(String::from_utf8_lossy(&ran.stdout).contains("arithmetic ... ok"));
+            assert_eq!(p.count("direct_test_direct"), 1);
+        } else {
+            let out = p.run(&["diag", "--no-fallback", "--json", "src/lib.rs"]);
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["mode"], "rustc-direct");
+            assert_eq!(report["compiler_check"], "passed");
+        }
+        assert!(!missing.exists());
+        assert_eq!(fs::read_to_string(live).unwrap(), "const LEFT:u32=19;");
+    }
+}
+
+#[test]
 fn diag_upstream_feature_unified_transitive_edits_and_fallback_stats() {
     if !observes() {
         return;

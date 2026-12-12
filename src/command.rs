@@ -40,6 +40,9 @@ const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
 pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state variants v1";
+/// Earlier direct checks and tests could see only part of a redirected
+/// OUT_DIR. Keep native OUT_DIR fingerprints and Cargo recipes unchanged.
+pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 2;
 /// Single compiler results already record their own observed inputs.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato command v13 arm64 open flags"

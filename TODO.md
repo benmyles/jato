@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- [ ] Trace the direct diagnostic that reported missing extern or metadata after several minutes. Separate dependency preparation from rustc and identify the unavailable artifact.
+- [ ] Measure whole-build misses when a release build restores into an empty target and a subsequent test expects the empty `release/examples` directory. Preserve checks on every directory a script or compiler listed.
+- [ ] Check the next slow missing-metadata diagnostic against the new phase timings and compiler detail. The original report did not identify the unavailable artifact.
 - [ ] Compare shared-cache writer holds and end-of-build flush times across deployed Olo and ShiftUp gates. Break down the remaining time inside publication by object adoption, trim, commit and sync.
 - [ ] Measure the remaining long calls that truncate the lock file on final close. Preserve the final synchronized close protocol.
+- [ ] Measure Btrfs waits when updating the diagnostic overlay's last-use marker and verdict times. Check whether fewer writes preserve expiry and cleanup behavior under concurrent use.
 - [ ] Investigate the nightly Clippy crash in `shallow_lint_levels_on` if it recurs. Compare native incremental state, a verified restored session and a fresh target with saved state disabled.
 - [ ] Measure unique extents across large split-debug builds and active debug consumers before considering automatic reclamation.
 - [ ] Measure diagnostic and direct-test response times across concurrent large workspaces with warm and expired cleanup intervals.
@@ -17,6 +19,11 @@
 - [ ] Verify a nested cross-build that copies two executables into `OUT_DIR` after a partial restore on a large workspace.
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
 - [ ] Measure second-pass frequency with overlapping BDD selections. Compare remaining rejected markers with verified compiler inputs and outputs.
+
+## 0.22.47
+
+- [x] Reproduce partial restoration of generated siblings in direct diagnostics and tests. Verify the copies, preserve the real target and exercise a file passed through `cargo:rustc-env`.
+- [x] Report the target and compiler message for missing extern or metadata. Separate plan loading, selection, dependency preparation, compiler waits and execution time.
 
 ## 0.22.46
 

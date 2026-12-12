@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.47
+
+A real build script wrote two files and the library included both. Removing one file before a library edit made both direct diagnostics and direct tests report the other file missing. Redirecting `OUT_DIR` had hidden its live sibling. A second case passed the missing filename through `cargo:rustc-env` and still tried to read the original path. Complete the private directory with verified copies of observed siblings and redirect exact recorded paths in compiler launches and probes. Only direct results with a redirected `OUT_DIR` get a new fingerprint.
+
+Report the failing direct target, code and compiler message separately from a verified Cargo verdict. Log diagnostic phase times and compiler permit waits. A real missing crate produced E0463 and exit 2 with `--no-fallback` and no Cargo check.
+
+Formatting and Clippy passed. Each locked run (default, kernel-only and packed) passed 194 unit tests, 211 Cargo integration tests and the mount check in 40 fresh processes with mold 3.0.0 and nightly-2026-11-14 available.
+
+A private Git project built on 0.22.43 kept its release build and integration test hits through 0.22.44, .45, .46 and .47. With an empty target, .47 restored all 26 release files. Cargo ran for the test because the recorded empty `release/examples` directory was absent. The test passed and changing the build script's input changed the program's output.
+
+On the same 96-package workspace and host as .46, 96 alternating pairs per file of optimized warm `diag --no-fallback --json` checks without logging gave medians of 68 and 67 ms on .46 and .47 for the leaf, 67 and 66 ms for the library with 94 dependencies (load 152 to 163). Three .47 checks exceeded one second. Separate traces found delays resizing the lock file on both versions. With .47 alone, alternating 20 groups of eight checks per condition at loads of 144 to 152, 7 idle checks and 6 with another index handle open exceeded 500 ms. Keeping the handle open did not eliminate the delays.
+
 ## 2026-12-12 · Jato 0.22.46
 
 Group pending compiler bookkeeping by index when Cargo finishes. Retry failed batches individually. Keep empty compiler search directories and stop on incomplete cleanup. On Linux Btrfs, reopen a clean idle index without a synchronous flush of the transient lock header. Traces confirmed full lock flushes at creation and after a writer died, and unchanged database syncs.
