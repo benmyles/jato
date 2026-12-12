@@ -2825,11 +2825,9 @@ impl Store {
                         (todo_local, hashed)
                     }));
                 }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
+                crate::parallel::join_all(handles)
+            })
+            .context("an output verification worker failed")?;
             let mut todo = Vec::new();
             let mut hashed_bytes = 0u64;
             for (t, h) in lanes {
@@ -3465,11 +3463,9 @@ impl Store {
                             })
                         })
                         .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().unwrap_or_default())
-                        .collect()
-                });
+                    crate::parallel::join_chunks(handles)
+                })
+                .context("a hardlink worker failed")?;
                 for ((primary_at, work), ok) in hardlinks.into_iter().zip(ok_flags) {
                     if ok {
                         relinked.insert(primary_at);

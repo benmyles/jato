@@ -971,12 +971,20 @@ pub fn own_names<'a>(
     own
 }
 
-/// The names in a directory, without those in `own`.
+type OutputNames<'a> = HashMap<(u8, &'a Path), HashSet<&'a OsStr>>;
+
+/// The names in a directory, without the sorted names in `own`.
 pub fn list(dir: &Path, own: &[OsString]) -> io::Result<Digest> {
+    list_excluding(dir, |name| {
+        own.binary_search_by(|n| n.as_os_str().cmp(name)).is_ok()
+    })
+}
+
+fn list_excluding(dir: &Path, own: impl Fn(&OsStr) -> bool) -> io::Result<Digest> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();
-        if !own.contains(&name) {
+        if !own(&name) {
             names.push(name);
         }
     }
@@ -1115,24 +1123,36 @@ impl Manifest {
             })
     }
 
-    /// Pre-index output child names per parent directory once so parallel
-    /// `State::Dir(Some(_))` checks never scan all 14k outputs per directory.
-    fn index_dir_own(&self) -> HashMap<(u8, &Path), Vec<OsString>> {
-        let mut by_dir: HashMap<(u8, &Path), Vec<OsString>> = HashMap::new();
-        for out in &self.outputs {
-            let mut cur = out.path.as_path();
-            while let Some(parent) = cur.parent() {
-                if let Some(name) = cur.file_name() {
-                    let entry = by_dir.entry((out.root, parent)).or_default();
-                    let name_os = name.to_os_string();
-                    if !entry.contains(&name_os) {
-                        entry.push(name_os);
+    /// Only directories the command listed need exclusions. A large build
+    /// often lists workspace sources but writes thousands of target files.
+    /// Borrow names from the manifest and avoid a linear scan per sibling.
+    fn index_dir_own(&self) -> OutputNames<'_> {
+        let mut by_dir = OutputNames::new();
+        let mut listed = [false; 256];
+        for input in &self.inputs {
+            if matches!(input.state, State::Dir(Some(_))) {
+                listed[usize::from(input.root)] = true;
+                by_dir
+                    .entry((input.root, input.path.as_path()))
+                    .or_default();
+            }
+        }
+        if !by_dir.is_empty() {
+            for out in &self.outputs {
+                if !listed[usize::from(out.root)] {
+                    continue;
+                }
+                let mut cur = out.path.as_path();
+                while let Some(parent) = cur.parent() {
+                    if let Some(names) = by_dir.get_mut(&(out.root, parent))
+                        && let Some(name) = cur.file_name()
+                        && !names.insert(name)
+                    {
+                        // The earlier descendant covered the same ancestors.
+                        break;
                     }
+                    cur = parent;
                 }
-                if parent.as_os_str().is_empty() {
-                    break;
-                }
-                cur = parent;
             }
         }
         by_dir
@@ -1143,15 +1163,7 @@ impl Manifest {
     /// probing the lock-free mmap `StampCache` directly from every worker.
     fn holds_parallel(&self, here: &mut Here<'_>, store: &mut Store) -> Result<(), String> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let has_listed = self
-            .inputs
-            .iter()
-            .any(|i| matches!(i.state, State::Dir(Some(_))));
-        let dir_own = if has_listed {
-            Some(self.index_dir_own())
-        } else {
-            None
-        };
+        let dir_own = self.index_dir_own();
         let mut work_wave: Vec<usize> = Vec::new();
         let mut rest_wave: Vec<usize> = Vec::new();
         for (i, input) in self.inputs.iter().enumerate() {
@@ -1169,7 +1181,7 @@ impl Manifest {
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .clamp(2, 24);
-        let dir_own_ref = dir_own.as_ref();
+        let dir_own_ref = &dir_own;
         let mut wave_offset = 0usize;
         for wave in [&work_wave, &rest_wave] {
             if wave.is_empty() {
@@ -1184,7 +1196,7 @@ impl Manifest {
             let chunk = 64usize;
             type Lane = (Option<(usize, String)>, u64);
             let lanes: Vec<Lane> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads)
+                let handles: Vec<_> = (0..threads.min(wave.len().div_ceil(chunk)))
                     .map(|_| {
                         scope.spawn(|| {
                             let mut err: Option<(usize, String)> = None;
@@ -1228,11 +1240,9 @@ impl Manifest {
                         })
                     })
                     .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or((None, 0)))
-                    .collect()
-            });
+                crate::parallel::join_all(handles)
+            })
+            .ok_or("an input verification worker failed")?;
             let mut first_err: Option<(usize, String)> = None;
             let mut hashed_bytes = 0u64;
             for (err, hashed) in lanes {
@@ -1305,15 +1315,7 @@ impl Manifest {
         save_seen: bool,
     ) -> Result<Vec<Difference>, String> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let has_listed = self
-            .inputs
-            .iter()
-            .any(|i| matches!(i.state, State::Dir(Some(_))));
-        let dir_own = if has_listed {
-            Some(self.index_dir_own())
-        } else {
-            None
-        };
+        let dir_own = self.index_dir_own();
         let mut work_wave: Vec<usize> = Vec::new();
         let mut rest_wave: Vec<usize> = Vec::new();
         for (i, input) in self.inputs.iter().enumerate() {
@@ -1326,7 +1328,7 @@ impl Manifest {
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .clamp(2, 24);
-        let dir_own_ref = dir_own.as_ref();
+        let dir_own_ref = &dir_own;
         let mut all_diffs: Vec<(Difference, String)> = Vec::new();
         for wave in [&work_wave, &rest_wave] {
             if wave.is_empty() || all_diffs.len() > most {
@@ -1341,7 +1343,7 @@ impl Manifest {
             let chunk = 64usize;
             type Lane = (Vec<(Difference, String)>, Vec<(PathBuf, Seen)>, u64);
             let lanes: Vec<Lane> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads)
+                let handles: Vec<_> = (0..threads.min(wave.len().div_ceil(chunk)))
                     .map(|_| {
                         scope.spawn(|| {
                             let mut diffs: Vec<(Difference, String)> = Vec::new();
@@ -1390,11 +1392,9 @@ impl Manifest {
                         })
                     })
                     .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| (Vec::new(), Vec::new(), 0)))
-                    .collect()
-            });
+                crate::parallel::join_all(handles)
+            })
+            .ok_or("an input comparison worker failed")?;
             let mut hashed_bytes = 0u64;
             for (diffs, seen_local, hashed) in lanes {
                 all_diffs.extend(diffs);
@@ -1542,7 +1542,7 @@ impl Manifest {
         prior_seen: &HashMap<PathBuf, Seen>,
         stamps: &crate::stamps::StampCache,
         shared: Option<&crate::cas::SharedStamps>,
-        dir_own: Option<&HashMap<(u8, &Path), Vec<OsString>>>,
+        dir_own: &OutputNames<'_>,
         path_buf: &mut PathBuf,
         mut seen_local: Option<&mut Vec<(PathBuf, Seen)>>,
         hashed: &mut u64,
@@ -1615,33 +1615,15 @@ impl Manifest {
             }
             (State::Dir(Some(recorded)), Kind::Dir) => {
                 push_seen(seen);
-                let mut own_buf: Vec<OsString>;
-                let own: &[OsString] = if let Some(index) = dir_own {
-                    let target_child = roots
-                        .path(crate::roots::TARGET)
-                        .and_then(|t| t.strip_prefix(path).ok())
-                        .and_then(|rest| rest.components().next())
-                        .map(|c| c.as_os_str().to_owned());
-                    match (index.get(&(input.root, input.path.as_path())), target_child) {
-                        (Some(list), None) => list.as_slice(),
-                        (None, None) => &[],
-                        (list, Some(tc)) => {
-                            own_buf = list.cloned().unwrap_or_default();
-                            if !own_buf.contains(&tc) {
-                                own_buf.push(tc);
-                            }
-                            own_buf.as_slice()
-                        }
-                    }
-                } else {
-                    let outputs = self
-                        .outputs
-                        .iter()
-                        .map(|out| (out.root, out.path.as_path()));
-                    own_buf = own_names((input.root, &input.path), path, outputs, roots);
-                    own_buf.as_slice()
-                };
-                match list(path, own) {
+                let own = dir_own.get(&(input.root, input.path.as_path()));
+                let target_child = roots
+                    .path(crate::roots::TARGET)
+                    .and_then(|t| t.strip_prefix(path).ok())
+                    .and_then(|rest| rest.components().next())
+                    .map(|c| c.as_os_str());
+                match list_excluding(path, |name| {
+                    Some(name) == target_child || own.is_some_and(|set| set.contains(name))
+                }) {
                     Ok(names) if names == *recorded => Ok(()),
                     Ok(_) => Err((
                         format!("the entries of {} changed", path.display()),
@@ -2177,6 +2159,80 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_listings_match_serial_checks_and_notice_new_siblings() {
+        use crate::roots::{Root, TARGET};
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("checkout");
+        let dir = work.join("listed");
+        let target = dir.join("build/target");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(dir.join("generated/nested")).unwrap();
+        let odd = OsString::from_vec(vec![b'x', 0xff]);
+        fs::write(dir.join(&odd), "").unwrap();
+        fs::write(dir.join("source"), "").unwrap();
+        let roots = Roots {
+            work: Some(Root::at(work)),
+            target: Some(Root::at(target)),
+        };
+        let env = Env::new();
+        let here = || Here::new(&roots, &env, &[], None, false);
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        let mut manifest = Manifest::default();
+        let output = |root, path| Output {
+            root,
+            path,
+            digest: [0; 32],
+            size: 0,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        manifest
+            .outputs
+            .push(output(WORK, Path::new("listed").join(&odd)));
+        for i in 0..256 {
+            manifest
+                .outputs
+                .push(output(WORK, format!("listed/generated/nested/{i}").into()));
+            manifest
+                .outputs
+                .push(output(TARGET, format!("debug/deps/{i}").into()));
+        }
+        for (path, names) in [
+            ("listed", vec!["source".into()]),
+            ("listed/generated", vec![]),
+        ] {
+            manifest.inputs.push(Input {
+                root: WORK,
+                path: path.into(),
+                link: None,
+                state: State::Dir(Some(listing_digest(names))),
+            });
+        }
+        let own = manifest.index_dir_own();
+        assert_eq!(own.len(), 2);
+        assert_eq!(own[&(WORK, Path::new("listed"))].len(), 2);
+        assert!(own[&(WORK, Path::new("listed/generated"))].contains(OsStr::new("nested")));
+        for changed in [false, true] {
+            if changed {
+                fs::write(dir.join("generated/sibling"), "").unwrap();
+            }
+            let serial = manifest.differences(&mut here(), &mut store, 2).unwrap();
+            let parallel = manifest
+                .differences_parallel(&mut here(), &mut store, 2, true)
+                .unwrap();
+            assert_eq!(serial.len(), usize::from(changed));
+            assert_eq!(serial, parallel);
+            assert_eq!(
+                manifest.holds_parallel(&mut here(), &mut store).is_err(),
+                changed
+            );
+            assert_eq!(manifest.holds(&mut here(), &mut store).is_err(), changed);
+        }
+    }
 
     #[test]
     fn a_registry_symlink_has_a_directory_as_its_relative_parent() {

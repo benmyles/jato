@@ -6828,11 +6828,9 @@ fn try_direct_diag(
                         })
                     })
                     .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
+                crate::parallel::join_chunks(handles)
             })
+            .context("a diagnostic worker failed")?
         };
 
         for res in wave_results {

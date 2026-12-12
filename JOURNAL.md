@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · check wide manifests without quadratic output scans
+
+Parallel verification built lists for every output directory and searched each list linearly before inserting each sibling. It now indexes borrowed names only for listed directories and starts at most one worker per 64-input chunk. A worker panic used to look like a successful check with no differences, or remove a slice from a positional result. The affected paths now join every worker and reject incomplete results. Tests cover two simultaneous failures, nested outputs, a target inside a listed directory and a new sibling that both serial and parallel verification must notice.
+
+One Cargo package in a git checkout used a build script to read 2,100 files and generate 6,000 siblings. Release binaries at 01d3f97 and with this change alternated order on the same populated target and private cache. Across eight dev builds each (2,617 inputs, 6,025 outputs), median input verification fell from 181.5 to 67 ms. Median wall time rose from 513 to 622 ms, with one new run taking 5.78 s despite 32 ms verifying inputs. Load was 195–199. Adding a file invalidated the listing and the rebuilt program reported the new total.
+
+A watcher then kept the index open while the same commands alternated for 12 runs each (2,620 inputs, 6,024 outputs, load 178–189). Median verification fell from 205 to 95.5 ms, process CPU from 174 to 95 ms and wall time from 482 to 406 ms. Both series checked program output on every run. Two Cargo jobs, 64 x86_64 CPUs, Linux 7.3.4, Btrfs, rustc 1.100.1, one-minute load. The short series under changing load do not isolate startup cost.
+
 ## 2026-12-12 · synchronize the test runner cleanup fixture
 
 A busy local run timed out two seconds after releasing the second test binary, after the observer helper had already exited. The fixture now waits for the second binary to reach its gate and for the direct child to be reaped, then requires the helper to exit while the second binary stays blocked. The separate shutdown deadline matches the eight seconds used for the other cases. The fixture and the cross-checkout settings test both passed in the default, kernel observation and packed modes with a fixed Jato executable.

@@ -5400,11 +5400,9 @@ fn record(
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
+            crate::parallel::join_all(handles)
+        })
+        .ok_or("an input recording worker failed")?;
         let mut all = Vec::with_capacity(paths.len());
         let mut hashed_bytes = 0u64;
         for (p, h) in lanes {
@@ -6163,11 +6161,9 @@ fn record(
                             })
                         })
                         .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().unwrap_or_default())
-                        .collect()
+                    crate::parallel::join_chunks(handles)
                 })
+                .ok_or("a carried output worker failed")?
             } else {
                 carried_check
                     .iter()
@@ -6519,11 +6515,9 @@ fn record(
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
+            crate::parallel::join_chunks(handles)
+        })
+        .ok_or("an output metadata worker failed")?;
         for (idx, meta) in fetched {
             metas[idx] = meta;
         }

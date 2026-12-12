@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Avoid quadratic name comparisons on wide output directories. Check nested listings, non-UTF-8 names, target exclusions, sibling additions and agreement between serial and parallel verification.
+- [x] Reject incomplete parallel checks, recording, output placement and diagnostics when a worker panics. Exercise multiple failed workers in one group.
+- [ ] Separate index startup, lock initialization, lookup and process shutdown in repeated standalone builds. Compare the same workload with an open watcher under storage pressure.
+
 - [x] Publish executable metadata and test selection hints with whole builds. Exercise direct execution after restore, repeated selections, and a backdated test-only input.
 - [x] Split the stale-reader check from environment sync in writer traces and report the trigger, including retries.
 - [ ] Compare these phases on the shared index during long holds. Check whether elapsed time or the commit threshold triggers most syncs under load.

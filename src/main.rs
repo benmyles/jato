@@ -53,6 +53,7 @@ mod jobs;
 mod manifest;
 mod mount;
 mod observe;
+mod parallel;
 #[cfg(target_os = "linux")]
 mod ra;
 mod why;
