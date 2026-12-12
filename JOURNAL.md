@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.42
+
+Local qualification passed formatting, Clippy with warnings denied, skill installation and the benchmark checks. Default, kernel-only observation and packed storage each passed 176 unit tests, 204 Cargo tests and the mount check in 40 fresh processes with upstream mold and the pinned nightly.
+
+## 2026-12-12 · A failed lookup is not an inherited Cargo fingerprint
+
+Two private nightly Cargo projects reproduced a second Cargo pass after a verified partial restore, one after a build-script input edit and one with an embedded archive. Cargo had probed for a fingerprint that did not exist. The record listed the absent path among its inputs. Jato treated that single probe as an inherited fingerprint and rejected all the verified fingerprint outputs, even in an empty target.
+
+Use the same rule during selection and after Cargo. Ignore only absent, unlinked marker inputs for this decision. Check absence as before and still require every accepted marker to be a placed output. A pre-existing file, a link, an unknown unit or an overlapping Cargo can still require verification.
+
+Confirmed the new regression fails with one retry before the fix and passes without one after it. The two nightly projects each finished the partial restore in one Cargo pass with both empty and populated targets, and the embedded files matched byte for byte in all four cases. Backdated edits and unverified test-only dependencies still triggered the expected checks.
+
+Compared the optimized binary's partial test build of the embedded archive against a clean build with a private cache and a third build with whole-build reuse disabled. All 41 files counted by the comparison script matched byte for byte. The comparison script rewrote path strings in six files on only one side because the target directories had been moved aside. A raw recursive comparison confirmed they were identical. All four compiler units hit in the third build.
+
 ## 2026-12-12 · Keep build-script copies with their producer
 
 Reproduced a missing `include_bytes!` input with a real Cargo project. A script copied a snapshot into `OUT_DIR` and supplied its path with `cargo:rustc-env`. The snapshot initially matched a dependency archive byte for byte. Editing the dependency made a partial restore withhold both files while Cargo still considered the script fresh. The compiler failed with ENOENT.

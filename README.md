@@ -296,6 +296,8 @@ Starting with 0.22.38, a build script that probes and replaces an ordinary file 
 
 A build script can copy a compiled program into `OUT_DIR` and pass the path to `include_bytes!`. During a partial restore Jato keeps that copy with the script that wrote it, even if its bytes match a compiler output Cargo needs to rebuild. Whole builds and test builds recorded before this fix start cold once. Individual compiler records remain usable.
 
+Cargo sometimes looks for a different test unit’s fingerprint and finds no file. Jato checks that absence with the other recorded inputs. A failed lookup alone leaves the verified fingerprints of the restored units usable. If Cargo relies on an actual pre-existing fingerprint that Jato cannot verify, the second pass still runs.
+
 `jato why --target-dir DIR` reports when Jato uses another command’s verified files and how many fingerprints it removed before Cargo ran. If Cargo accepts a fingerprint whose provenance Jato still cannot verify, the report and stderr give its path. Jato then rechecks the selected units. Each `Cargo ran cargo_ms=` line gives one pass’s elapsed time. `jato stats` counts these retries as `test_build_rechecked`.
 
 A whole-build miss reports the first mismatch encountered while trying cached records. For example, `config.toml now exists` means a candidate recorded the path as absent and the current lookup found it. Comparing two commits or landings requires their own records or source trees.

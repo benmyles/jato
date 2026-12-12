@@ -6574,6 +6574,41 @@ fn a_populated_target_never_decides_a_changed_test_by_source_mtime() {
 /// Cargo has already compiled an old library into a target Jato has never
 /// seen. Even a newly compiled test would link that old library by mtime.
 #[test]
+fn an_absent_fingerprint_does_not_discredit_verified_test_dependencies() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    // Cargo can probe for a separate test unit without ever building it.
+    // After an edit the unrelated library's restored fingerprint is valid.
+    fs::remove_file(p.root.join("src/main.rs")).unwrap();
+    write(
+        p.root.join("src/lib.rs"),
+        r#"pub fn value() -> String { leaf::value() }"#,
+    );
+    let args = ["test", "--no-run"];
+    p.run(&args);
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    p.clean();
+    write(
+        p.root.join("src/lib.rs"),
+        r#"pub fn value() -> String { leaf::value() + "!" }"#,
+    );
+    let out = p.run(&args);
+    assert_eq!(p.count("build_near"), 1, "{}", p.stats());
+    assert_eq!(
+        p.count("test_build_rechecked"),
+        0,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("so Cargo runs once more"));
+    p.clean();
+    p.run(&args);
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+}
+
+#[test]
 fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_rebuild() {
     if !observes() {
         return;

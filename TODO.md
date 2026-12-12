@@ -2,11 +2,14 @@
 
 ## Unreleased
 
-- [x] Keep build-script outputs separate from Cargo copies with identical bytes during partial restore, target seeding and pruning. Exercise an embedded library snapshot and a clean replay after the dependency changes.
 - [ ] Verify a nested cross-build that copies two executables into `OUT_DIR` after a partial restore on a large workspace.
-
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
-- [ ] Reproduce the second Cargo pass with overlapping BDD selections and compare the rejected fingerprints against each unit's verified inputs and outputs.
+- [ ] Measure second-pass frequency with overlapping BDD selections. Compare remaining rejected markers with verified compiler inputs and outputs.
+
+## 0.22.42
+
+- [x] Keep build-script outputs separate from Cargo copies with identical bytes during partial restore, target seeding and pruning. Exercise an embedded library snapshot and a clean replay after the dependency changes.
+- [x] Reproduce the second Cargo pass after a partial test restore when Cargo checked an absent fingerprint. Retain rechecks for inherited markers and backdated edits.
 
 ## 0.22.41
 

@@ -2592,6 +2592,17 @@ pub(crate) fn keep_live_tests(
     keep
 }
 
+/// A failed probe for a different unit's fingerprint cannot supply a
+/// freshness decision. The normal manifest checks still verify the absence.
+/// Keep rejecting records that relied on a pre-existing marker or a link.
+fn inherited_fingerprints(manifest: &Manifest) -> bool {
+    manifest.inputs.iter().any(|i| {
+        i.root == roots::TARGET
+            && (i.state != State::Absent || i.link.is_some())
+            && cargo_dep_marker(&i.path)
+    })
+}
+
 /// Cargo can declare a pre-existing test (or its library dependency) fresh
 /// by mtime alone. Only markers from a verified start carry evidence for
 /// such a decision. On the first encounter with an unverified marker, have
@@ -2604,12 +2615,7 @@ pub fn recheck_target_units(job: &Job, report: &Report, start: Option<&Start>) -
     // A build from a populated target can have inherited some of Cargo's
     // freshness decisions without observing the corresponding compilers.
     let trusted: HashSet<_> = start
-        .filter(|s| {
-            !s.manifest
-                .inputs
-                .iter()
-                .any(|i| i.root == roots::TARGET && cargo_dep_marker(&i.path))
-        })
+        .filter(|s| !inherited_fingerprints(&s.manifest))
         .into_iter()
         .flat_map(|s| {
             s.manifest
@@ -3830,12 +3836,7 @@ fn rest_on_over_stale(
         if manifest.parts.is_empty() {
             continue;
         }
-        if job.verify_target_units()
-            && manifest
-                .inputs
-                .iter()
-                .any(|i| i.root == roots::TARGET && cargo_dep_marker(&i.path))
-        {
+        if job.verify_target_units() && inherited_fingerprints(&manifest) {
             continue;
         }
         if manifest.holds(here, store).is_err() {
@@ -3970,12 +3971,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         if manifest.parts.is_empty() {
             continue;
         }
-        if job.verify_target_units()
-            && manifest
-                .inputs
-                .iter()
-                .any(|i| i.root == roots::TARGET && cargo_dep_marker(&i.path))
-        {
+        if job.verify_target_units() && inherited_fingerprints(&manifest) {
             continue;
         }
         if manifest.holds(&mut here, store).is_err() {
@@ -8861,6 +8857,28 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_absent_marker_is_safe_to_ignore() {
+        for path in [
+            "debug/.fingerprint/foo-0123456789abcdef/dep-lib-foo",
+            "debug/build/foo/0123456789abcdef/fingerprint/dep-lib-foo",
+        ] {
+            let mut manifest = Manifest::default();
+            manifest.inputs.push(Input {
+                root: roots::TARGET,
+                path: PathBuf::from(path),
+                link: None,
+                state: State::Absent,
+            });
+            assert!(!inherited_fingerprints(&manifest));
+            manifest.inputs[0].link = Some(b"elsewhere".to_vec());
+            assert!(inherited_fingerprints(&manifest));
+            manifest.inputs[0].link = None;
+            manifest.inputs[0].state = State::File([0; 32]);
+            assert!(inherited_fingerprints(&manifest));
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
