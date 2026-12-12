@@ -355,14 +355,15 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
         String::from_utf8(success(p.command().args(["why", "--target-dir"]).arg(target)).stdout)
             .unwrap()
     };
-    p.run(&["build", "-q"]);
+    let trace = p.temp.path().join("recording.log");
+    success(p.command().env("JATO_LOG", &trace).args(["build", "-q"]));
     let cold_report = why(&cold);
     assert!(cold_report.contains("Cargo ran cargo_ms="), "{cold_report}");
     let timing = cold_report
         .lines()
         .find(|line| line.contains("after Cargo post_cargo_ms="))
         .unwrap();
-    let millis = |name: &str| -> u64 {
+    let millis = |timing: &str, name: &str| -> u64 {
         timing
             .split_whitespace()
             .find_map(|word| word.strip_prefix(name))
@@ -382,13 +383,35 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
         "settle_ms=",
     ]
     .into_iter()
-    .map(millis)
+    .map(|name| millis(timing, name))
     .sum();
-    assert!(phases <= millis("post_cargo_ms="), "{timing}");
-    assert!(
-        cold_report.contains("whole-build recording record_ms="),
-        "{cold_report}"
-    );
+    assert!(phases <= millis(timing, "post_cargo_ms="), "{timing}");
+    let recording = cold_report
+        .lines()
+        .find(|line| line.contains("whole-build recording record_ms="))
+        .unwrap();
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(trace.contains(recording), "{recording}");
+    let unit = trace
+        .lines()
+        .find(|line| line.contains("unit recording record_ms=") && line.contains(" cleanup_ms="))
+        .unwrap();
+    for line in [recording, unit] {
+        let phases: u64 = [
+            "inputs_ms=",
+            "output_lookup_ms=",
+            "stage_ms=",
+            "prepare_ms=",
+            "publish_ms=",
+            "cleanup_ms=",
+        ]
+        .into_iter()
+        .map(|name| millis(line, name))
+        .sum();
+        assert!(phases <= millis(line, "record_ms="), "{line}");
+        assert!(millis(line, "temps=") <= millis(line, "read="), "{line}");
+        assert!(millis(line, "read=") <= millis(line, "outputs="), "{line}");
+    }
     assert!(
         !cold_report.contains("restored the complete build"),
         "{cold_report}"

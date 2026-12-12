@@ -50,6 +50,17 @@ pub fn digest_open_with(
     needles: &[&[u8]],
     buffer: &mut Vec<u8>,
 ) -> io::Result<(Digest, u64, Vec<bool>)> {
+    digest_and_copy(file, needles, buffer, |_| Ok(()))
+}
+
+/// Hash and scan the same bytes we send to storage. The overlap needed to
+/// recognize paths across blocks never goes into the sink or the digest.
+pub(crate) fn digest_and_copy(
+    file: &mut File,
+    needles: &[&[u8]],
+    buffer: &mut Vec<u8>,
+    mut copy: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<(Digest, u64, Vec<bool>)> {
     let finders: Vec<_> = needles.iter().map(Finder::new).collect();
     // Keep enough of the previous block to see a path that straddles two
     // blocks, and the byte that follows it.
@@ -74,7 +85,10 @@ pub fn digest_open_with(
             }
         }
         let end = filled < buf.len();
-        hasher.update(&buf[carried..filled]);
+        if filled > carried {
+            copy(&buf[carried..filled])?;
+            hasher.update(&buf[carried..filled]);
+        }
         length += (filled - carried) as u64;
         let data = &buf[..filled];
         for ((finder, needle), found) in finders.iter().zip(needles).zip(&mut found) {
@@ -503,6 +517,11 @@ mod tests {
         for (lead, tail, expect) in [
             (BLOCK - 5, &b"/x"[..], true),
             (BLOCK - 5, &b"-other"[..], false),
+            // With overlap the first read holds BLOCK + needle.len() + 1.
+            // Only the next read identifies the end of this spelling.
+            (BLOCK + 1, &b"-other"[..], false),
+            (BLOCK + 1, &b"/lib"[..], true),
+            (BLOCK + 1, &b""[..], true),
             (BLOCK - needle.len(), &b""[..], true),
             (BLOCK - needle.len(), &b"s"[..], false),
             (3 * BLOCK + 17, &b"\0"[..], true),

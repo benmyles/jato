@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · reuse staged outputs and check directory boundaries
+
+A cached 64 KiB binary still caused a staging file creation and deletion. Whole builds now check for either stored representation before staging a raw output. A miss verifies the new copy, and an eviction retry always makes a private copy. The scanner used by raw copies and compression also mistook `/work-old` for `/work` at a read boundary. Both now share the digest scanner, which waits for the following byte or EOF. The tests check exact bytes and path matches.
+
+Paired release binaries (51a6e16 and the staging change before adding the timing fields) each ran one cold dev build and four edits in separate Git worktrees, private caches and targets, two Cargo jobs per build. A build script rewrote 96 files of 64 KiB and four of 2 MiB on each edit. Script caching and busy and edit heuristics were disabled. All 20 executables printed the expected edit number. On 64 x86_64 CPUs, Linux 7.3.4, Btrfs and rustc 1.100.1, inotify counted 421 versus 12 temporary object creations across the default edits and 412 versus 12 under packed storage. Median time after Cargo exited was 4.49 versus 2.34 s at load 147–177 and 3.50 versus 2.03 s at load 224–244, respectively. This fixture isolates repeated outputs. It cannot explain the entire delay in a different workspace.
+
+Target reports and private logs now break recording into phases and count output paths, reads and temporary files. Logs include compiler units. A quiet Cargo build checks the times and counts against the target report.
+
 ## 2026-12-12 · release the writer before closing old objects
 
 Three Git worktrees per version shared a cache, with one private cache per version. Paired release binaries built the nine-crate dev workload below at the same time, two Cargo jobs per build and distinct compiler flags per worktree. With one cold build and four edits per worktree, combining state renewal and retirement cut writer requests across the edits from 324 to 216. Aggregate waits barely changed (27.98 to 27.60 s). Deleting 312 files took 7.34 s of the 17.49 s under the writer. One-minute load was 284–342.

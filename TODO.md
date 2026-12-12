@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Avoid creating and deleting temporary files when a whole build finds its outputs in the cache. Check both storage formats, verify restaging after eviction and count creations in real builds.
+- [x] Use the same path boundary check while hashing, copying and compressing. Cover a directory prefix at the end of a block and a real path ending at EOF.
+- [x] Report input, output lookup, staging, preparation, publication and cleanup times for whole builds and traced units.
+- [ ] Measure cold whole builds with large new raw objects. A miss can require an extra digest pass on filesystems with fast cloning.
+
 - [x] Release the cache writer before closing a bounded set of unlinked files on Linux. Exercise replacement under the same name, low descriptor limits and concurrent edits.
 - [ ] Investigate long gaps between compiler completion and publication on large workspaces. Compare recorder join, verification, staging, temporary file cleanup and incremental sweep timings with local and shared lock waits.
 

@@ -1098,61 +1098,23 @@ fn compress_single_pass(
     source: &mut File,
     out: &mut File,
     needles: &[&[u8]],
-    found_names: &mut [bool],
     scratch: &mut StageScratch,
-) -> io::Result<(Digest, u64)> {
+) -> io::Result<(Digest, u64, Vec<bool>)> {
     use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
     scratch.enc.reinit()?;
-    let finders: Vec<_> = needles.iter().map(memchr::memmem::Finder::new).collect();
-    let keep = needles.iter().map(|n| n.len() + 1).max().unwrap_or(0);
-    let mut tail: Vec<u8> = Vec::new();
-    let mut hasher = blake3::Hasher::new();
-    let mut length = 0u64;
-    let in_cap = scratch.in_buf.len();
     let out_cap = scratch.out_buf.len();
-    loop {
-        let n = source.read(&mut scratch.in_buf[..in_cap])?;
-        if n == 0 {
-            break;
-        }
-        let chunk = &scratch.in_buf[..n];
-        hasher.update(chunk);
-        length += n as u64;
-        if keep > 0 {
-            tail.extend_from_slice(chunk);
-            for ((finder, needle), found) in finders.iter().zip(needles).zip(found_names.iter_mut())
-            {
-                let mut from = 0;
-                while !*found {
-                    let Some(at) = finder.find(&tail[from..]) else {
-                        break;
-                    };
-                    let end = from + at + needle.len();
-                    if tail.get(end).is_none_or(|b| {
-                        !(b.is_ascii_alphanumeric()
-                            || matches!(b, b'.' | b'_' | b'-' | b'+' | b'@' | b'~'))
-                    }) {
-                        *found = true;
-                        break;
-                    }
-                    from += at + 1;
-                }
-            }
-            let drop = tail.len().saturating_sub(keep);
-            tail.drain(..drop);
-        }
-        let mut pos = 0;
-        while pos < n {
-            let mut ib = InBuffer::around(&scratch.in_buf[pos..n]);
+    let scanned = scan::digest_and_copy(source, needles, &mut scratch.in_buf, |chunk| {
+        let mut ib = InBuffer::around(chunk);
+        while ib.pos() < chunk.len() {
             let mut ob = OutBuffer::around(&mut scratch.out_buf[..out_cap]);
             scratch.enc.run(&mut ib, &mut ob)?;
-            pos += ib.pos();
             let produced = ob.pos();
             if produced > 0 {
                 out.write_all(&scratch.out_buf[..produced])?;
             }
         }
-    }
+        Ok(())
+    })?;
     loop {
         let mut ob = OutBuffer::around(&mut scratch.out_buf[..out_cap]);
         let rem = scratch.enc.finish(&mut ob, true)?;
@@ -1164,7 +1126,7 @@ fn compress_single_pass(
             break;
         }
     }
-    Ok((*hasher.finalize().as_bytes(), length))
+    Ok(scanned)
 }
 
 /// Update `path`'s mtime to `NOW` (leaving atime untouched) so an inline stray
@@ -1223,6 +1185,8 @@ fn stage_file(
         packed: false,
         stored: before.size,
     };
+    let precheck = !one_pass && !force_temp;
+    let mut checked = None;
     if before.size <= TEXT_LIMIT {
         let mut bytes = Vec::with_capacity(before.size as usize);
         source.read_to_end(&mut bytes)?;
@@ -1287,142 +1251,100 @@ fn stage_file(
             let digest = staged.digest;
             return Ok((staged, Some((final_stamp, digest))));
         }
+        if precheck {
+            ensure!(
+                bytes.len() as u64 == before.size,
+                "{} changed size",
+                file.display()
+            );
+            checked = Some((*blake3::hash(&bytes).as_bytes(), names));
+        }
+    } else if precheck {
+        // Whole builds often adopt outputs already stored by their units.
+        // Don't even create a staging file until both representations miss.
+        let (digest, length, names) =
+            scan::digest_open_with(&mut source, &needles, &mut scratch.in_buf)?;
+        ensure!(length == before.size, "{} changed size", file.display());
+        checked = Some((digest, names));
+    }
+    let existing = |digest: &Digest| {
+        let packed_first = !clone && !hot;
+        [packed_first, !packed_first]
+            .into_iter()
+            .find_map(|packed| {
+                let path = object_path(dir, digest, packed);
+                let meta = fs::symlink_metadata(&path).ok()?;
+                if !meta.is_file() || (!packed && meta.len() != before.size) {
+                    return None;
+                }
+                touch_path_now(&path);
+                Some((packed, meta.len()))
+            })
+    };
+    if let Some((digest, names)) = checked.as_mut()
+        && let Some((packed, stored)) = existing(digest)
+    {
+        let final_stamp = verify_unchanged(
+            &mut source,
+            file,
+            before,
+            before_nlink,
+            digest,
+            &mut scratch.in_buf,
+        )?;
+        staged.digest = *digest;
+        staged.names = std::mem::take(names);
+        staged.packed = packed;
+        staged.stored = stored;
+        return Ok((staged, Some((final_stamp, *digest))));
+    }
+    if before.size <= TEXT_LIMIT || precheck {
         use std::io::Seek;
         source.rewind()?;
     }
     let mut out = staged.create_temp(dir)?;
-    if clone && clone_file(&source, &out).is_ok() {
-        let (digest, length, names) =
-            scan::digest_open_with(&mut out, &needles, &mut scratch.in_buf)?;
-        ensure!(length == before.size, "{} changed size", file.display());
-        staged.digest = digest;
-        staged.names = names;
+    let cloned = clone && clone_file(&source, &out).is_ok();
+    let (digest, length, names) = if cloned {
+        scan::digest_open_with(&mut out, &needles, &mut scratch.in_buf)?
     } else if hot {
-        let mut hasher = blake3::Hasher::new();
-        let mut tail: Vec<u8> = Vec::new();
-        let keep = needles.iter().map(|n| n.len() + 1).max().unwrap_or(0);
-        let mut length = 0u64;
-        let in_cap = scratch.in_buf.len();
-        loop {
-            let n = source.read(&mut scratch.in_buf[..in_cap])?;
-            if n == 0 {
-                break;
-            }
-            let chunk = &scratch.in_buf[..n];
-            hasher.update(chunk);
-            out.write_all(chunk)?;
-            length += n as u64;
-            if keep > 0 {
-                tail.extend_from_slice(chunk);
-                for (needle, found) in needles.iter().zip(&mut staged.names) {
-                    *found = *found || scan::names_path(&tail, needle);
-                }
-                let drop = tail.len().saturating_sub(keep);
-                tail.drain(..drop);
-            }
-        }
-        ensure!(length == before.size, "{} changed size", file.display());
-        let digest = *hasher.finalize().as_bytes();
-        let final_stamp = verify_unchanged(
-            &mut source,
-            file,
-            before,
-            before_nlink,
-            &digest,
-            &mut scratch.in_buf,
-        )?;
-        staged.digest = digest;
-        if !force_temp {
-            for packed in [false, true] {
-                let existing = object_path(dir, &digest, packed);
-                if let Ok(meta) = fs::metadata(&existing)
-                    && meta.is_file()
-                {
-                    touch_path_now(&existing);
-                    drop(out);
-                    staged.discard_temp();
-                    staged.packed = packed;
-                    staged.stored = meta.len();
-                    return Ok((staged, Some((final_stamp, digest))));
-                }
-            }
-        }
-        staged.packed = false;
-        staged.stored = before.size;
-    } else if one_pass {
-        // Fresh unit output or incremental state: compress, hash, and scan in
-        // a single read pass; only discard the temp file if already stored.
-        let (digest, length) =
-            compress_single_pass(&mut source, &mut out, &needles, &mut staged.names, scratch)?;
-        ensure!(length == before.size, "{} changed size", file.display());
-        let final_stamp = verify_unchanged(
-            &mut source,
-            file,
-            before,
-            before_nlink,
-            &digest,
-            &mut scratch.in_buf,
-        )?;
-        staged.digest = digest;
-        if !force_temp {
-            for packed in [true, false] {
-                let existing = object_path(dir, &digest, packed);
-                if let Ok(meta) = fs::metadata(&existing)
-                    && meta.is_file()
-                {
-                    touch_path_now(&existing);
-                    drop(out);
-                    staged.discard_temp();
-                    staged.packed = packed;
-                    staged.stored = meta.len();
-                    return Ok((staged, Some((final_stamp, digest))));
-                }
-            }
-        }
-        staged.packed = true;
-        staged.stored = out.metadata()?.len();
+        scan::digest_and_copy(&mut source, &needles, &mut scratch.in_buf, |bytes| {
+            out.write_all(bytes)
+        })?
     } else {
-        // Whole-build adoption: check first whether the cache already holds
-        // this file (e.g., stored when a compiler finished).
-        use std::io::Seek;
-        let (digest, length, names) =
-            scan::digest_open_with(&mut source, &needles, &mut scratch.in_buf)?;
-        ensure!(length == before.size, "{} changed size", file.display());
-        for packed in [true, false] {
-            let existing = object_path(dir, &digest, packed);
-            if let Ok(meta) = fs::metadata(&existing)
-                && meta.is_file()
-            {
-                let final_stamp = verify_unchanged(
-                    &mut source,
-                    file,
-                    before,
-                    before_nlink,
-                    &digest,
-                    &mut scratch.in_buf,
-                )?;
-                touch_path_now(&existing);
-                drop(out);
-                staged.discard_temp();
-                staged.digest = digest;
-                staged.names = names;
-                staged.packed = packed;
-                staged.stored = meta.len();
-                return Ok((staged, Some((final_stamp, digest))));
-            }
-        }
-        source.rewind()?;
-        let (digest2, length2) =
-            compress_single_pass(&mut source, &mut out, &needles, &mut staged.names, scratch)?;
-        ensure!(length2 == before.size, "{} changed size", file.display());
+        staged.packed = true;
+        let scanned = compress_single_pass(&mut source, &mut out, &needles, scratch)?;
+        staged.stored = out.metadata()?.len();
+        scanned
+    };
+    ensure!(length == before.size, "{} changed size", file.display());
+    if let Some((expected, _)) = checked {
         ensure!(
-            digest == digest2,
+            digest == expected,
             "{} changed while it was stored",
             file.display()
         );
-        staged.digest = digest2;
-        staged.packed = true;
-        staged.stored = out.metadata()?.len();
+    }
+    staged.digest = digest;
+    staged.names = names;
+    if !cloned {
+        let final_stamp = verify_unchanged(
+            &mut source,
+            file,
+            before,
+            before_nlink,
+            &digest,
+            &mut scratch.in_buf,
+        )?;
+        if one_pass
+            && !force_temp
+            && let Some((packed, stored)) = existing(&digest)
+        {
+            drop(out);
+            staged.discard_temp();
+            staged.packed = packed;
+            staged.stored = stored;
+            return Ok((staged, Some((final_stamp, digest))));
+        }
     }
     out.set_permissions(fs::Permissions::from_mode(0o444))?;
     let after_meta = source.metadata()?;
@@ -3911,6 +3833,9 @@ impl Store {
         max_threads: usize,
     ) -> Vec<Result<Staged>> {
         type Done = Result<(Staged, Option<(Stamp, Digest)>)>;
+        if files.is_empty() {
+            return Vec::new();
+        }
         let most = std::thread::available_parallelism().map_or(4, |n| n.get());
         let threads = most
             .clamp(1, max_threads.max(1))
@@ -6675,6 +6600,101 @@ mod tests {
             !store.entry_still_present(&big_key_again),
             "4 MiB one-off blob must be evicted first"
         );
+    }
+
+    #[test]
+    fn staging_scans_a_whole_directory_name_across_read_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir(dir.join("objects")).unwrap();
+        let src = dir.join("output");
+        let roots = Roots {
+            work: Some(crate::roots::Root::at("/work".into())),
+            target: None,
+        };
+        let mut scratch = StageScratch::new().unwrap();
+        for (suffix, expected) in [("-old", false), ("/src", true), ("", true)] {
+            let mut bytes = vec![0; 5 * 256 * 1024 - 5];
+            bytes.extend_from_slice(b"/work");
+            bytes.extend_from_slice(suffix.as_bytes());
+            fs::write(&src, &bytes).unwrap();
+            for hot in [false, true] {
+                let (staged, _) =
+                    stage_file(dir, false, hot, true, false, &src, &roots, &mut scratch).unwrap();
+                assert_eq!(staged.names, [expected], "hot={hot}, suffix={suffix:?}");
+                assert_eq!(staged.digest, *blake3::hash(&bytes).as_bytes());
+                let stored = fs::read(staged.temp.as_ref().unwrap()).unwrap();
+                let raw = if hot {
+                    stored
+                } else {
+                    zstd::decode_all(&stored[..]).unwrap()
+                };
+                assert_eq!(raw.len(), bytes.len());
+                assert!(raw == bytes);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn staging_cached_build_outputs_creates_no_temporaries() {
+        use inotify::{Inotify, WatchMask};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir(dir.join("objects")).unwrap();
+        let src = dir.join("output");
+        let roots = Roots {
+            work: Some(crate::roots::Root::at("/work".into())),
+            target: None,
+        };
+        let mut scratch = StageScratch::new().unwrap();
+        let mut watch = Inotify::init().unwrap();
+        watch
+            .watches()
+            .add(dir.join("objects"), WatchMask::CREATE | WatchMask::DELETE)
+            .unwrap();
+        let mut buffer = [0; 4096];
+        let mut events = || match watch.read_events(&mut buffer) {
+            Ok(events) => events.count(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
+            Err(e) => panic!("{e}"),
+        };
+        for size in [64 * 1024, 2 * 1024 * 1024] {
+            let mut bytes = vec![0; size];
+            bytes[..9].copy_from_slice(b"/work/lib");
+            fs::write(&src, &bytes).unwrap();
+            let digest = *blake3::hash(&bytes).as_bytes();
+            for packed in [true, false] {
+                let path = object_path(dir, &digest, packed);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let data = if packed {
+                    zstd::encode_all(&bytes[..], 1).unwrap()
+                } else {
+                    bytes.clone()
+                };
+                fs::write(&path, &data).unwrap();
+                for (clone, hot) in [(false, false), (false, true), (true, false)] {
+                    let _ = events();
+                    let (staged, _) =
+                        stage_file(dir, clone, hot, false, false, &src, &roots, &mut scratch)
+                            .unwrap();
+                    assert_eq!(
+                        events(),
+                        0,
+                        "size={size} packed={packed} clone={clone} hot={hot}"
+                    );
+                    assert!(!staged.has_temp());
+                    assert_eq!(staged.digest, digest);
+                    assert_eq!(staged.names, [true]);
+                    assert_eq!(staged.stored, data.len() as u64);
+                    assert_eq!(staged.packed, packed);
+                }
+                let (retry, _) =
+                    stage_file(dir, false, false, true, true, &src, &roots, &mut scratch).unwrap();
+                assert!(retry.has_temp());
+                fs::remove_file(path).unwrap();
+            }
+        }
     }
 
     #[test]

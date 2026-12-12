@@ -4948,16 +4948,45 @@ fn leads_to(path: &Path, places: &[PathBuf]) -> bool {
         .any(|place| place != path && place.starts_with(path))
 }
 
+/// Consecutive wall times within a recording, including a final phase
+/// when verification or staging declined to publish. Normally only whole
+/// builds need the breakdown. A private trace includes individual units.
+struct RecordTiming {
+    phase: &'static str,
+    since: Instant,
+    fields: String,
+    enabled: bool,
+}
+
+impl RecordTiming {
+    fn next(&mut self, phase: &'static str) {
+        if !self.enabled {
+            return;
+        }
+        use std::fmt::Write;
+        let now = Instant::now();
+        let _ = write!(
+            self.fields,
+            " {}_ms={}",
+            self.phase,
+            now.duration_since(self.since).as_millis()
+        );
+        self.since = now;
+        self.phase = phase;
+    }
+}
+
 /// Turn what was observed into a cache entry. An error says why this run
 /// cannot be reused. `parts` holds the records of commands that ran inside
 /// this one under scopes of their own.
-pub fn record(
+fn record(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
     ran: &Ran,
     report: &Report,
     parts: Option<&Parts>,
+    timing: &mut RecordTiming,
 ) -> Result<Manifest, String> {
     if let Some(why) = &report.incomplete {
         return Err(why.clone());
@@ -6452,6 +6481,7 @@ pub fn record(
             _ => (),
         }
     }
+    timing.next("output_lookup");
     let mut staged: Vec<Staged> = Vec::with_capacity(outputs.len());
     let spellings: Vec<u8> = roots.spellings().iter().map(|(id, _)| *id).collect();
     // What becomes of each file: known from one of the parts, the same
@@ -6544,9 +6574,21 @@ pub fn record(
         from.push(From::Read(to_read.len()));
         to_read.push(path);
     }
+    timing.next("stage");
     let mut read: Vec<Option<Staged>> = Vec::with_capacity(to_read.len());
     for output in store.stage_many_with(&to_read, roots, job.scope == Scope::Unit) {
         read.push(Some(output.map_err(|e| format!("{e:#}"))?));
+    }
+    timing.next("prepare");
+    if timing.enabled {
+        use std::fmt::Write;
+        let temps = read.iter().flatten().filter(|s| s.has_temp()).count();
+        let _ = write!(
+            timing.fields,
+            " outputs={} read={} temps={temps}",
+            outputs.len(),
+            read.len()
+        );
     }
     for ((root, rel, path), from) in outputs.iter().zip(&from) {
         let output = match from {
@@ -6998,6 +7040,7 @@ pub fn record(
     } else {
         RecordIndex::Plans(plans)
     };
+    timing.next("publish");
     let mut stored = Err("an output was evicted while it was being recorded".into());
     for attempt in 0..3 {
         match store.commit_with_missing(
@@ -7088,6 +7131,7 @@ pub fn record(
             }
         }
     }
+    timing.next("cleanup");
     match stored {
         Ok(Some(key)) => {
             if !manifest.pins.is_empty() {
@@ -8380,12 +8424,29 @@ pub fn finish(
         return Err("it failed".into());
     }
     let begun = Instant::now();
-    let recorded = record(job, store, recipe, ran, report, parts);
-    if job.scope == Scope::Build {
-        job.explain(&format!(
-            "whole-build recording record_ms={}",
-            begun.elapsed().as_millis()
-        ));
+    let mut timing = RecordTiming {
+        phase: "inputs",
+        since: begun,
+        fields: String::new(),
+        enabled: job.scope == Scope::Build || env::var_os("JATO_LOG").is_some(),
+    };
+    let recorded = record(job, store, recipe, ran, report, parts, &mut timing);
+    if timing.enabled {
+        timing.next("done");
+        let kind = if job.scope == Scope::Build {
+            "whole-build"
+        } else {
+            "unit"
+        };
+        let line = format!(
+            "{kind} recording record_ms={}{}",
+            begun.elapsed().as_millis(),
+            timing.fields
+        );
+        if job.scope == Scope::Build {
+            job.explain(&line);
+        }
+        log(job.name(), line);
     }
     // How the command was watched: what it told of itself and what the
     // kernel had to report.
