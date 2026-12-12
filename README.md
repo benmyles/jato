@@ -223,6 +223,10 @@ jato symbols --query ParseError          # Workspace symbol search
 
 Use `--no-fallback` when a between-edits check must leave Cargo builds to your gate. It works with both rustc and `--clippy`. If a direct check cannot give a verdict, Jato skips the Cargo fallback and exits 2. Text output gives the reason. With `--json`, look for `"compiler_check": "incomplete"` and `fallback_reason`. A direct check that finds a compiler error exits 1, and a complete clean check exits 0.
 
+Starting in 0.22.50, a direct check or test can pick up a new `env!` or `option_env!` after an edit. Jato passes ordinary variables from the current caller and records settings supplied by the workspace’s Cargo configuration and build scripts. Direct runs and tests let the caller override an unforced `[env]` default. A forced value or `cargo:rustc-env` export still wins.
+
+An edit can introduce a read of any caller variable. Jato includes a digest of the forwarded environment when caching a direct compiler result. Changing an unrelated variable can cause another check. If the compiler saw a caller override instead of the configured default, Jato can leave that compilation to Cargo. Older direct plans remain usable when they establish that the workspace had no Cargo configuration file and the crate had no build-script output directory. Other crates may need a new compilation before `diag --no-fallback` can answer.
+
 In 0.22.49, if rustc reports an internal incremental compilation error during `jato diag`, Jato retries the affected direct compilation once with an empty incremental directory. A successful retry leaves fresh state for the next edit. If source errors remain, Jato checks the next edit without importing the rejected session. Cargo's original session stays intact.
 
 If the error comes from Cargo, Jato retries that check or Clippy selection once with fresh private directories for incremental compilations. Both paths keep the original time limit and the caller’s `CARGO_INCREMENTAL` setting. A direct retry works with `--no-fallback`. JSON includes `incremental_retries` when Jato retried.

@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.50
+
+An edit that added `env!` or `option_env!` failed a direct check for each of three sources. Cargo passed all six cases. Forward ordinary caller variables, hash them for each direct result and record observed workspace settings and build-script exports. Keep an existing read on a dependency guarded when an unforced default changes.
+
+A warm program printed the configuration default after its caller supplied a new value. The corresponding test failed. Both now observe the override and the return to the default. Verified a force setting and a conflicting build-script export. A sibling checkout rebuilt an edited test dependency after just the caller’s environment changed.
+
+Formatting, Clippy, skill installation and benchmark checks passed. Each of the default, kernel-only and packed suites passed 196 unit tests, 219 Cargo tests and 40 mount processes with upstream mold and the pinned nightly available.
+
+Upgrading a plain crate from 0.22.49 kept its direct check available. Two more crates, one with workspace settings and one with a build script, needed one observed compilation each. Their next direct checks passed with the existing target and cache.
+
 ## 2026-12-12 · Jato 0.22.49
 
 A diagnostic reported an incremental compiler crash alongside E0425. A wrapper around real rustc reproduced this pair by injecting the crash diagnostic. Retry once with fresh state and retain E0425. A persistent crash stays visible in Cargo diagnostics even with a file filter. Exercise Clippy’s extra Cargo process and reject lookalikes from `compile_error!`. An edit introducing `env!("CARGO_INCREMENTAL")` exposed an omitted variable. Save and check it for direct diagnostics and tests.

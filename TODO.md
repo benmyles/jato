@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- [ ] Exercise edits that introduce compile-time environment reads in direct diagnostics and tests. Retain Cargo’s defaults, build-script values and caller overrides.
+- [ ] Measure direct compiler cache misses from unrelated environment changes and settings overridden during the original compilation. Exercise Cargo configuration inherited from a parent directory or Cargo home.
 - [ ] Measure misses when GCC probes a temporary directory that disappears between runs. Preserve checks on files, directory listings and paths embedded in generated output.
 - [ ] Measure how often repeated selections on loaded hosts use an older list, exceed the compressed size limit or have no history. Compare second passes for each case.
 - [ ] Compare repeated incremental crashes in Cargo diagnostics with direct retries. Check for repeated queries after a native session is rejected.
@@ -24,6 +24,12 @@
 - [ ] Measure guard validation, compiler and Cargo time separately on a large worktree when a structural input changes.
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
 - [ ] Measure second-pass frequency with overlapping BDD selections. Compare remaining rejected markers with verified compiler inputs and outputs.
+
+## 0.22.50
+
+- [x] Exercise new compile-time environment reads in direct checks and tests. Check both a changed and a removed variable after warming the verdict and unit caches.
+- [x] Keep workspace defaults distinct from forced or script-supplied values in direct runs and tests.
+- [x] Carry forward plain version 3 plans. Require fresh observations where older plans could have omitted workspace defaults or script exports.
 
 ## 0.22.49
 

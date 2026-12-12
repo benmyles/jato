@@ -29,7 +29,7 @@ use std::sync::{Mutex, OnceLock};
 /// `diag.rs`'s `SCOPE_WORKSPACE = 0` and `SCOPE_REPO = 1`.
 const SCOPE_EXEC: u8 = 2;
 
-const EXEC_MAGIC: &[u8; 4] = b"JEX1";
+const EXEC_MAGIC: &[u8; 4] = b"JEX2";
 
 /// Serializable metadata for one primary executable target produced by a build.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +55,9 @@ pub struct ExecTarget {
     pub cargo_exe: Option<Vec<u8>>,
     /// Runtime environment variables injected by Cargo (marked with build `Roots`).
     pub extra_env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Cargo configuration values that yield to the current caller.
+    #[serde(default)]
+    pub env_defaults: Vec<Vec<u8>>,
     /// Dynamic library search directories (marked with build `Roots`).
     pub lib_dirs: Vec<Vec<u8>>,
 }
@@ -245,7 +248,7 @@ fn profile_prefix(exe_rel: &Path) -> PathBuf {
 
 /// Extract an `ExecTarget` from a completed unit compilation using only Cargo's
 /// runtime metadata env vars (`CARGO_MANIFEST_DIR`, `CARGO_PKG_*`,
-/// `CARGO_BIN_EXE_*`) and explicitly named `cargo:rustc-env=` build-script keys
+/// `CARGO_BIN_EXE_*`), workspace settings and `cargo:rustc-env=` build-script keys
 /// (used by `direct_test` when no supervisor `parent_env` is available).
 pub(crate) fn extract_target_with_rustc_env(
     job: &Job,
@@ -253,22 +256,7 @@ pub(crate) fn extract_target_with_rustc_env(
     build_roots: &Roots,
     rustc_env_keys: &HashSet<Vec<u8>>,
 ) -> Option<ExecTarget> {
-    let mut target = extract_target(job, manifest, build_roots, &Env::new())?;
-    let target_root = build_roots.path(roots::TARGET);
-    target.extra_env.retain(|(k, v)| {
-        if k.starts_with(b"CARGO_BIN_EXE_") {
-            return target_root.is_some_and(|t| {
-                build_roots
-                    .unmark(v)
-                    .is_some_and(|u| Path::new(OsStr::from_bytes(&u)).starts_with(t))
-            });
-        }
-        cargo_runtime_env(k)
-            || cargo_default_if_absent_env(k)
-            || cargo_toolchain_env(k)
-            || rustc_env_keys.contains(k)
-    });
-    Some(target)
+    capture_target(job, manifest, build_roots, TargetEnv::Plan(rustc_env_keys))
 }
 
 /// Extract an `ExecTarget` from a completed primary `rustc` compilation inside
@@ -280,6 +268,20 @@ pub fn extract_target(
     manifest: &Manifest,
     build_roots: &Roots,
     parent_env: &Env,
+) -> Option<ExecTarget> {
+    capture_target(job, manifest, build_roots, TargetEnv::Build(parent_env))
+}
+
+enum TargetEnv<'a> {
+    Build(&'a Env),
+    Plan(&'a HashSet<Vec<u8>>),
+}
+
+fn capture_target(
+    job: &Job,
+    manifest: &Manifest,
+    build_roots: &Roots,
+    source_env: TargetEnv<'_>,
 ) -> Option<ExecTarget> {
     if job.tool || !job.facts.compiles() || !job.facts.emits_link {
         return None;
@@ -383,21 +385,52 @@ pub fn extract_target(
         crate_name.clone()
     };
 
-    // Capture Cargo-injected runtime env vars, marked with build-level Roots
-    // (WORK / TARGET only) so they relocate cleanly across worktrees.
+    // Observe Cargo's runtime values even when a caller happened to
+    // supply the same value. A later caller can remove or replace it.
+    let script_meta;
+    let script_keys = if let TargetEnv::Plan(keys) = source_env {
+        keys
+    } else {
+        script_meta = job
+            .request
+            .env
+            .get(OsStr::new("OUT_DIR"))
+            .and_then(|out| Path::new(out).strip_prefix(target_dir).ok())
+            .map(|rel| crate::diag::parse_build_script_output(target_dir, rel))
+            .unwrap_or_default();
+        &script_meta.rustc_env_keys
+    };
+    let settings = crate::overlay::workspace_env(work, job, script_keys, None)?;
     let mut extra_env = Vec::new();
     for (k, v) in &job.request.env {
         let kb = k.as_bytes();
         if rustc_only_env(kb) {
             continue;
         }
-        let is_cargo_meta = cargo_runtime_env(kb);
-        let differs_from_parent = parent_env.get(k) != Some(v);
-        if is_cargo_meta || differs_from_parent {
+        let keep = if matches!(source_env, TargetEnv::Plan(_)) && kb.starts_with(b"CARGO_BIN_EXE_")
+        {
+            Path::new(v).starts_with(target_dir)
+        } else {
+            cargo_runtime_env(kb)
+                || script_keys.contains(kb)
+                || settings.iter().any(|s| s.key == kb)
+                || match source_env {
+                    TargetEnv::Build(parent) => parent.get(k) != Some(v),
+                    TargetEnv::Plan(_) => {
+                        cargo_default_if_absent_env(kb) || cargo_toolchain_env(kb)
+                    }
+                }
+        };
+        if keep {
             let marked = build_roots.mark(v.as_bytes()).into_owned();
             extra_env.push((kb.to_vec(), marked));
         }
     }
+    let env_defaults = settings
+        .into_iter()
+        .filter(|s| !s.forced)
+        .map(|s| s.key)
+        .collect();
     extra_env.sort_by(|a, b| a.0.cmp(&b.0));
 
     // Build dynamic library search dirs matching Cargo's LD_LIBRARY_PATH order:
@@ -512,6 +545,7 @@ pub fn extract_target(
         test_label: None,
         cargo_exe,
         extra_env,
+        env_defaults,
         lib_dirs,
     })
 }
@@ -866,7 +900,9 @@ pub(crate) fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<En
         }
         let unmarked = roots.unmark(marked_v)?;
         let key = OsString::from_vec(k.clone());
-        if cargo_default_if_absent_env(k) && env_map.contains_key(&key) {
+        if (cargo_default_if_absent_env(k) || target.env_defaults.contains(k))
+            && env_map.contains_key(&key)
+        {
             continue;
         }
         env_map.insert(key, OsString::from_vec(unmarked.into_owned()));

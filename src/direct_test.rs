@@ -70,8 +70,8 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-const BUILD_PLAN_VERSION: u32 = 3;
-const BINDING_VERSION: u32 = 1;
+const BUILD_PLAN_VERSION: u32 = 4;
+const BINDING_VERSION: u32 = 2;
 const UNIT_CACHE_VERSION: u32 = 3;
 const BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
 const BINDING_MAGIC: &[u8; 4] = b"JTB1";
@@ -149,6 +149,8 @@ struct BuildPlan {
     args: Vec<Vec<u8>>,
     cwd: PathBuf,
     env: Vec<(Vec<u8>, Vec<u8>)>,
+    #[serde(default)]
+    env_defaults: Vec<Vec<u8>>,
     out_dir_rel: Option<PathBuf>,
     sources: Vec<SourceEntry>,
     externs: Vec<PlanExtern>,
@@ -243,7 +245,13 @@ impl BuildPlan {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(BUILD_PLAN_MAGIC)?;
         let raw = zstd::bulk::decompress(rest, 16 << 20).ok()?;
-        let plan: Self = serde_json::from_slice(&raw).ok()?;
+        let mut plan: Self = serde_json::from_slice(&raw).ok()?;
+        if plan.version == 3
+            && plan.env_defaults.is_empty()
+            && crate::overlay::plain_v3_env(&plan.guard_files, plan.out_dir_rel.as_deref())
+        {
+            plan.version = BUILD_PLAN_VERSION;
+        }
         (plan.version == BUILD_PLAN_VERSION).then_some(plan)
     }
 }
@@ -1071,13 +1079,23 @@ pub fn prepare_unit_plan(
                     | b"PATH"
             )
     };
-    let watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)> = manifest
+    let mut watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)> = manifest
         .env
         .iter()
         .filter(|(k, _)| !is_cargo_managed_env(k))
         .cloned()
         .chain(script_env)
         .collect();
+    let Some(env_defaults) = crate::overlay::supplied_env(
+        &canon_work,
+        job,
+        &bs_meta.rustc_env_keys,
+        &guard_files,
+        &mut env_pairs,
+        &mut watched_env,
+    ) else {
+        return;
+    };
 
     let captured_inc_mark = capture_unit_inc_mark(job, report, &crate_name);
     let exec_target = if matches!(target_kind.as_str(), "test" | "bin") {
@@ -1119,6 +1137,7 @@ pub fn prepare_unit_plan(
         args: cleaned_args,
         cwd: cwd_rel,
         env: env_pairs,
+        env_defaults,
         out_dir_rel,
         sources,
         externs,
@@ -1750,6 +1769,7 @@ pub fn record_binding_from_observed(
             test_label: None,
             cargo_exe,
             extra_env,
+            env_defaults: Vec::new(),
             lib_dirs,
         },
     };
@@ -2212,6 +2232,7 @@ fn direct_inc_identity(
         crate::overlay::compiler_env(
             &mut cmd,
             &plan.env,
+            &plan.env_defaults,
             reloc_roots,
             overlay_roots,
             plan.out_dir_rel
@@ -2549,6 +2570,7 @@ fn build_unit_fingerprint(
     bin_env_overrides: &[(Vec<u8>, PathBuf, Digest)],
 ) -> Option<Digest> {
     let mut h = blake3::Hasher::new_derive_key("jato direct_test unit fp v1");
+    crate::overlay::hash_compiler_env(&mut h, &plan.env_defaults);
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
@@ -3313,7 +3335,7 @@ pub fn try_run_direct_test(
             })
     });
 
-    let (target_idx, exec_target) = if let Some(ref bind) = binding {
+    let (target_idx, mut exec_target) = if let Some(ref bind) = binding {
         let stem_matches: Vec<(usize, bool)> = loaded
             .iter()
             .enumerate()
@@ -3392,6 +3414,20 @@ pub fn try_run_direct_test(
         (idx, et)
     };
 
+    // A binding recorded by a test runner only sees the effective
+    // values. Its matching compiler plan also knows which are defaults.
+    let target_plan = &loaded[target_idx].plan;
+    exec_target
+        .env_defaults
+        .clone_from(&target_plan.env_defaults);
+    if let Some(compiler_target) = &target_plan.exec_target {
+        for (key, value) in &compiler_target.extra_env {
+            if crate::overlay::ordinary(key) {
+                exec_target.extra_env.retain(|(k, _)| k != key);
+                exec_target.extra_env.push((key.clone(), value.clone()));
+            }
+        }
+    }
     let plans: Vec<BuildPlan> = loaded.iter().map(|l| l.plan.clone()).collect();
     let guards_ok: Vec<bool> = loaded.iter().map(|l| l.guards_valid).collect();
     let reloc_roots = Roots {
@@ -4582,6 +4618,7 @@ pub fn try_run_direct_test(
                     crate::overlay::compiler_env(
                         &mut cmd,
                         &plan.env,
+                        &plan.env_defaults,
                         &reloc_roots,
                         &overlay_roots,
                         plan.out_dir_rel.as_deref().filter(|_| has_out_dir_mat),
@@ -5238,6 +5275,7 @@ mod tests {
             args: Vec::new(),
             cwd: PathBuf::new(),
             env: Vec::new(),
+            env_defaults: Vec::new(),
             out_dir_rel: None,
             sources: Vec::new(),
             externs: Vec::new(),
@@ -5262,8 +5300,21 @@ mod tests {
         let legacy_enc = plan.encode().expect("encode v1 BuildPlan");
         assert!(BuildPlan::decode(&legacy_enc).is_none());
 
-        // Existing v1 `DirectTestBinding`s remain valid across the 0.22.22 upgrade.
-        let binding = DirectTestBinding {
+        plan.version = 3;
+        assert!(BuildPlan::decode(&plan.encode().unwrap()).is_none());
+        for name in [".cargo/config", ".cargo/config.toml"] {
+            plan.guard_files.push(GuardFile {
+                check: GuardCheck::Contents,
+                rel_path: name.into(),
+                digest: None,
+            });
+        }
+        let upgraded = BuildPlan::decode(&plan.encode().unwrap()).unwrap();
+        assert_eq!(upgraded.version, BUILD_PLAN_VERSION);
+        plan.out_dir_rel = Some("out".into());
+        assert!(BuildPlan::decode(&plan.encode().unwrap()).is_none());
+
+        let mut binding = DirectTestBinding {
             version: BINDING_VERSION,
             recorded_at_secs: 1_700_000_000,
             target_stem: "suite-0123456789abcdef".into(),
@@ -5278,11 +5329,14 @@ mod tests {
                 test_label: None,
                 cargo_exe: None,
                 extra_env: Vec::new(),
+                env_defaults: Vec::new(),
                 lib_dirs: Vec::new(),
             },
         };
-        let b_enc = binding.encode().expect("encode v1 DirectTestBinding");
+        let b_enc = binding.encode().expect("encode DirectTestBinding");
         assert!(DirectTestBinding::decode(&b_enc).is_some());
+        binding.version = 1;
+        assert!(DirectTestBinding::decode(&binding.encode().unwrap()).is_none());
 
         // Step 5 guard refuses any workspace crate (by stem OR by workspace crate name)
         // while allowing third-party crates.io dependencies.
@@ -5338,6 +5392,7 @@ mod tests {
             args: vec![b"--crate-type".to_vec(), b"lib".to_vec()],
             cwd: PathBuf::new(),
             env: Vec::new(),
+            env_defaults: Vec::new(),
             out_dir_rel: None,
             sources: Vec::new(),
             externs: Vec::new(),

@@ -13094,6 +13094,134 @@ fn diag_clippy_retry_leaves_the_cargo_incremental_directory_alone() {
 }
 
 #[test]
+fn direct_runs_and_tests_distinguish_cargo_defaults_from_overrides() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[env]\nAPP_DEFAULT='default'\nAPP_FIXED={value='fixed', force=true}\nAPP_SCRIPT='from-configuration'\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=APP_SCRIPT=generated");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+            for name in ["APP_DEFAULT", "APP_FIXED", "APP_SCRIPT"] {
+                println!("{}", std::env::var(name).unwrap());
+            }
+        }"#,
+    );
+    write(
+        p.root.join("tests/env.rs"),
+        r#"#[test] fn sees_settings() {
+            assert_eq!(std::env::var("APP_DEFAULT"), std::env::var("APP_EXPECTED"));
+            assert_eq!(std::env::var("APP_FIXED").unwrap(), "fixed");
+            assert_eq!(std::env::var("APP_SCRIPT").unwrap(), "generated");
+        }"#,
+    );
+    for args in [&["run", "-q"][..], &["test", "-q", "--test", "env"]] {
+        for value in [None, Some("caller"), None] {
+            let expected = value.unwrap_or("default");
+            let mut c = p.command();
+            c.args(args)
+                .env("JATO_DIRECT_TEST", "1")
+                .env("APP_EXPECTED", expected)
+                .env("APP_FIXED", expected)
+                .env("APP_SCRIPT", expected)
+                .env_remove("APP_DEFAULT");
+            if let Some(value) = value {
+                c.env("APP_DEFAULT", value);
+            }
+            let out = success(&mut c);
+            if args[0] == "run" {
+                assert_eq!(
+                    out.stdout,
+                    format!("{expected}\nfixed\ngenerated\n").as_bytes()
+                );
+            }
+        }
+    }
+    assert!(p.count("direct_exec") >= 3, "{}", p.stats());
+    assert!(p.count("direct_test_direct") >= 2, "{}", p.stats());
+}
+
+#[test]
+fn direct_checks_see_new_environment_reads_after_an_edit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[env]\nCFG_LABEL='value'\nCFG_FIXED={value='fixed', force=true}\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=FROM_GENERATOR=generated");
+        }"#,
+    );
+    let main = p.root.join("src/main.rs");
+    write(&main, "fn main() {}");
+    let command = |visible| {
+        let mut c = p.command();
+        c.env_remove("CFG_LABEL")
+            .env("CFG_FIXED", "caller")
+            .env("FROM_GENERATOR", "caller")
+            .env_remove("FROM_CALLER");
+        if visible {
+            c.env("FROM_CALLER", "from-caller");
+        }
+        c
+    };
+    success(command(true).arg("check"));
+    write(
+        &main,
+        r#"fn main(){
+            const _: () = assert!(option_env!("FROM_CALLER").is_some());
+            const _: () = assert!(env!("FROM_CALLER").len() == 11);
+            const _: () = assert!(env!("FROM_GENERATOR").len() == 9);
+            const _: () = assert!(env!("CFG_LABEL").len() == 5);
+            const _: () = assert!(env!("CFG_FIXED").len() == 5);
+        }"#,
+    );
+    let args = ["diag", "--no-fallback", "--json", "src/main.rs"];
+    let status = |c: &mut Command, expected| {
+        let out = output_retry_etxtbsy(c.args(args));
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+    };
+    status(&mut command(true), 0);
+    status(&mut command(false), 1);
+    status(&mut command(true), 0);
+    status(command(true).env("FROM_CALLER", "short"), 1);
+    // The caller wins over an unforced default, even with a warm verdict.
+    status(command(true).env("CFG_LABEL", "override"), 1);
+    status(&mut command(true), 0);
+
+    // A later Cargo check actually observes both configuration values.
+    // A force=true value still wins over the caller on a direct check.
+    success(command(true).arg("check"));
+    status(command(true).env("CFG_FIXED", "new caller value"), 0);
+    status(command(true).env("CFG_LABEL", "override"), 2);
+}
+
+#[test]
 fn diag_checks_new_incremental_setting_reads_and_ignores_ice_lookalikes() {
     if !observes() {
         return;
@@ -18309,12 +18437,17 @@ fn sees_config_env() {
     //    repo-wide binding directly with 0 `dt_fb_no_binding` fallbacks!
     write(
         wt2.join("src/lib.rs"),
-        "pub fn label() -> &'static str { \"v2\" }\n",
+        r#"pub fn label() -> &'static str {
+            assert_eq!(env!("APP_CFG_ENV_TEST"), "from-config");
+            option_env!("FROM_CALLER").unwrap_or("missing")
+        }"#,
     );
     let mut c2 = Command::new(jato_exe);
     let wt2_out = c2
         .current_dir(&wt2)
         .env_remove("CARGO_TARGET_DIR")
+        .env_remove("APP_CFG_ENV_TEST")
+        .env("FROM_CALLER", "v2")
         .env("JATO_CACHE_DIR", &cache)
         .env("JATO_WHOLE_BUILDS", "0")
         .env("JATO_EDIT_WINDOW", "0")
@@ -18335,6 +18468,11 @@ fn sees_config_env() {
     );
     assert_eq!(count("direct_test_direct"), dt0 + 2);
     assert_eq!(count("dt_fb_no_binding"), nb0);
+
+    // Changing just the caller's environment must invalidate the edited
+    // library and its dependents, even when the compiler plans are unchanged.
+    success(c2.env("FROM_CALLER", "v1"));
+    assert_eq!(count("direct_test_direct"), dt0 + 3);
 }
 
 #[test]

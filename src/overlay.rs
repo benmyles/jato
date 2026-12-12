@@ -120,17 +120,199 @@ pub(crate) struct GeneratedFile<'a> {
     pub mode: u32,
 }
 
+/// Cargo forwards ordinary caller variables even where the original source
+/// did not read them. An edit can introduce env! or option_env! anywhere.
+/// Pass these from the current invocation, never save a copy of the caller's
+/// environment in a shared compiler plan.
+fn inherited() -> &'static (crate::manifest::Env, Digest) {
+    static ENV: std::sync::OnceLock<(crate::manifest::Env, Digest)> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let vars: crate::manifest::Env = crate::command::own_environment()
+            .filter(|(name, _)| ordinary(name.as_bytes()))
+            .collect();
+        let mut h = blake3::Hasher::new_derive_key("jato direct compiler inherited environment v1");
+        for (k, v) in &vars {
+            crate::command::field(&mut h, k.as_bytes());
+            crate::command::field(&mut h, v.as_bytes());
+        }
+        (vars, *h.finalize().as_bytes())
+    })
+}
+
+pub(crate) fn ordinary(k: &[u8]) -> bool {
+    !crate::facts::keyed(k)
+        && !k.starts_with(b"JATO_")
+        && !k.starts_with(b"CARGO_")
+        && !k.starts_with(b"RUST")
+        && !k.starts_with(b"LD_")
+        && !matches!(
+            k,
+            b"CARGO" | b"PATH" | b"NUM_JOBS" | b"MAKEFLAGS" | b"MFLAGS"
+        )
+}
+
+pub(crate) fn hash_compiler_env(h: &mut blake3::Hasher, defaults: &[Vec<u8>]) {
+    h.update(&inherited().1);
+    h.update(&(defaults.len() as u64).to_le_bytes());
+    for name in defaults {
+        crate::command::field(h, name);
+    }
+}
+
+/// A version 3 plan lacks Cargo defaults and unread build-script exports.
+/// Its other guards suffice if neither source existed at compilation.
+pub(crate) fn plain_v3_env(guards: &[crate::diag::GuardFile], out_dir: Option<&Path>) -> bool {
+    out_dir.is_none()
+        && [".cargo/config", ".cargo/config.toml"].iter().all(|path| {
+            guards.iter().any(|g| {
+                g.check == crate::diag::GuardCheck::Contents
+                    && g.rel_path == Path::new(path)
+                    && g.digest.is_none()
+            })
+        })
+}
+
+pub(crate) struct Setting<'a> {
+    pub key: Vec<u8>,
+    pub value: &'a OsStr,
+    pub forced: bool,
+}
+
+/// Read the workspace settings which Cargo actually passed to the compiler.
+/// Direct plans guard these bytes separately. Whole builds check Cargo's
+/// observed configuration with the rest of their inputs.
+pub(crate) fn workspace_env<'a>(
+    work: &Path,
+    job: &'a crate::command::Job,
+    script: &std::collections::HashSet<Vec<u8>>,
+    guards: Option<&[crate::diag::GuardFile]>,
+) -> Option<Vec<Setting<'a>>> {
+    let mut vars = Vec::new();
+    for name in [".cargo/config", ".cargo/config.toml"] {
+        let digest = if let Some(guards) = guards {
+            let guard = guards.iter().find(|g| {
+                g.rel_path == Path::new(name) && g.check == crate::diag::GuardCheck::Contents
+            })?;
+            if guard.digest.is_none() {
+                continue;
+            }
+            guard.digest
+        } else {
+            None
+        };
+        const LIMIT: u64 = 1024 * 1024;
+        let file = match fs::File::open(work.join(name)) {
+            Ok(f) => f,
+            Err(e) if digest.is_none() && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let mut text = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+        if text.len() as u64 > LIMIT
+            || digest.is_some_and(|d| blake3::hash(text.as_bytes()).as_bytes() != &d)
+        {
+            return None;
+        }
+        let config = text.parse::<toml::Table>().ok()?;
+        if let Some(settings) = config.get("env").and_then(toml::Value::as_table) {
+            for (name, setting) in settings {
+                let key = name.as_bytes();
+                if !ordinary(key) || script.contains(key) {
+                    continue;
+                }
+                let value = job.request.env.get(OsStr::new(name))?;
+                let forced = setting.get("force").and_then(toml::Value::as_bool) == Some(true);
+                let mut configured =
+                    PathBuf::from(setting.get("value").unwrap_or(setting).as_str()?);
+                if setting.get("relative").and_then(toml::Value::as_bool) == Some(true) {
+                    configured = work.join(configured);
+                }
+                if value != configured.as_os_str() {
+                    // Never save a caller override as a workspace default.
+                    return None;
+                }
+                vars.push(Setting {
+                    key: key.to_vec(),
+                    value,
+                    forced,
+                });
+            }
+        }
+        // Cargo prefers the extensionless file when both are present.
+        break;
+    }
+    Some(vars)
+}
+
+/// Capture values Cargo supplied to this compiler. The build script's
+/// observed inputs and both workspace configuration files are guarded.
+/// An unforced workspace setting is a default for later invocations.
+/// Only retain a configured value if Cargo actually passed it to rustc.
+pub(crate) fn supplied_env(
+    work: &Path,
+    job: &crate::command::Job,
+    script: &std::collections::HashSet<Vec<u8>>,
+    guards: &[crate::diag::GuardFile],
+    env: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    watched: &mut crate::diag::WatchedEnv,
+) -> Option<Vec<Vec<u8>>> {
+    let mut defaults = Vec::new();
+    let mut capture = |key: &[u8], value: &OsStr| {
+        if !env.iter().any(|(name, _)| name == key) {
+            env.push((key.to_vec(), job.roots.mark(value.as_bytes()).into_owned()));
+        }
+    };
+    for key in script {
+        if ordinary(key) {
+            capture(key, job.request.env.get(OsStr::from_bytes(key))?);
+        }
+    }
+    for setting in workspace_env(work, job, script, Some(guards))? {
+        let key = setting.key;
+        // An unchanged dependency may already have read this variable.
+        // The file guards forced values. Guard a default against any
+        // later caller override as well.
+        let marked = job.roots.mark(setting.value.as_bytes());
+        if watched
+            .iter()
+            .any(|(k, v)| k == &key && v.as_deref() != Some(marked.as_ref()))
+        {
+            return None;
+        }
+        if setting.forced {
+            watched.retain(|(k, _)| k != &key);
+        } else {
+            for (k, expected) in watched.iter_mut() {
+                if k == &key {
+                    *expected = None;
+                }
+            }
+            defaults.push(key.clone());
+        }
+        capture(&key, setting.value);
+    }
+    env.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    defaults.sort_unstable();
+    Some(defaults)
+}
+
 /// Build scripts may export an observed file as an absolute rustc-env
 /// value. Keep unrelated paths, path lists and other text unchanged.
 pub(crate) fn compiler_env(
     cmd: &mut Command,
     env: &[(Vec<u8>, Vec<u8>)],
+    defaults: &[Vec<u8>],
     live: &Roots,
     overlay: &Roots,
     redirected: Option<&Path>,
     observed: impl Fn(&Path) -> bool,
 ) {
+    let (caller, _) = inherited();
+    cmd.envs(caller);
     for (key, marked) in env {
+        if defaults.contains(key) && caller.contains_key(OsStr::from_bytes(key)) {
+            continue;
+        }
         let original = live.unmark(marked);
         let value = original.as_deref().unwrap_or(marked);
         let redirect = redirected.is_some_and(|out| {
@@ -454,6 +636,7 @@ mod tests {
             compiler_env(
                 &mut cmd,
                 &env,
+                &[],
                 &live,
                 &roots(&private),
                 redirect.then_some(out),

@@ -44,9 +44,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// Version 2 did not bind direct checks to the flags supplied to Cargo.
+// Version 4 distinguishes Cargo defaults from forced compiler variables.
 // Only diagnostic plans change. Cargo and individual unit recipes still hold.
-const CHECK_PLAN_VERSION: u32 = 3;
+const CHECK_PLAN_VERSION: u32 = 4;
 
 fn cargo_build_env() -> Digest {
     let mut h = blake3::Hasher::new_derive_key("jato diagnostic Cargo environment v1");
@@ -195,6 +195,8 @@ struct CheckPlan {
     cwd: PathBuf,
     /// Filtered env vars with values marked via `Roots::mark`.
     env: Vec<(Vec<u8>, Vec<u8>)>,
+    #[serde(default)]
+    env_defaults: Vec<Vec<u8>>,
     /// `TARGET`-relative `OUT_DIR` if the crate had a build script `OUT_DIR`.
     out_dir_rel: Option<PathBuf>,
     sources: Vec<SourceEntry>,
@@ -450,6 +452,10 @@ impl CheckPlan {
             }
             None => buf.push(0),
         }
+        buf.extend_from_slice(&(self.env_defaults.len() as u32).to_le_bytes());
+        for k in &self.env_defaults {
+            push_bytes(&mut buf, k);
+        }
         let mut comp = zstd::bulk::Compressor::new(1)?;
         comp.include_checksum(true)?;
         Ok(comp.compress(&buf)?)
@@ -489,7 +495,7 @@ impl CheckPlan {
         }
 
         let version = u32_v(&mut cur)?;
-        if version != CHECK_PLAN_VERSION {
+        if version != CHECK_PLAN_VERSION && version != 3 {
             return None;
         }
         let recorded_at_secs = u64_v(&mut cur)?;
@@ -607,6 +613,18 @@ impl CheckPlan {
             1 => Some(take(&mut cur, 8)?.try_into().ok()?),
             _ => return None,
         };
+        let n_defaults = if version == 3 {
+            0
+        } else {
+            u32_v(&mut cur)? as usize
+        };
+        let mut env_defaults = Vec::with_capacity(n_defaults.min(1024));
+        for _ in 0..n_defaults {
+            env_defaults.push(bytes_v(&mut cur)?);
+        }
+        if !cur.is_empty() {
+            return None;
+        }
         Some(Self {
             version,
             recorded_at_secs,
@@ -627,6 +645,7 @@ impl CheckPlan {
             args,
             cwd,
             env,
+            env_defaults,
             out_dir_rel,
             sources,
             externs,
@@ -644,10 +663,17 @@ impl CheckPlan {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let raw = zstd::bulk::decompress(bytes, 16 << 20).ok()?;
-        if raw.starts_with(CHECK_PLAN_BIN_MAGIC) {
-            return Self::decode_bin(&raw);
+        let mut plan: Self = if raw.starts_with(CHECK_PLAN_BIN_MAGIC) {
+            Self::decode_bin(&raw)?
+        } else {
+            serde_json::from_slice(&raw).ok()?
+        };
+        if plan.version == 3
+            && plan.env_defaults.is_empty()
+            && crate::overlay::plain_v3_env(&plan.guard_files, plan.out_dir_rel.as_deref())
+        {
+            plan.version = CHECK_PLAN_VERSION;
         }
-        let plan: Self = serde_json::from_slice(&raw).ok()?;
         (plan.version == CHECK_PLAN_VERSION).then_some(plan)
     }
 
@@ -2031,13 +2057,23 @@ pub fn prepare_unit_plan(
                     | b"PATH"
             )
     };
-    let watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)> = manifest
+    let mut watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)> = manifest
         .env
         .iter()
         .filter(|(k, _)| !is_cargo_managed_env(k))
         .cloned()
         .chain(script_env)
         .collect();
+    let Some(env_defaults) = crate::overlay::supplied_env(
+        &canon_work,
+        job,
+        &bs_meta.rustc_env_keys,
+        &guard_files,
+        &mut env_pairs,
+        &mut watched_env,
+    ) else {
+        return;
+    };
 
     let is_metadata_only = saw_emit && !emits_non_meta;
     let captured_inc_mark = if is_metadata_only {
@@ -2066,6 +2102,7 @@ pub fn prepare_unit_plan(
         args: cleaned_args,
         cwd: cwd_rel,
         env: env_pairs,
+        env_defaults,
         out_dir_rel,
         sources,
         externs,
@@ -2965,6 +3002,7 @@ fn diag_inc_identity(
         crate::overlay::compiler_env(
             &mut cmd,
             &plan.env,
+            &plan.env_defaults,
             reloc_roots,
             overlay_roots,
             plan.out_dir_rel
@@ -3627,6 +3665,7 @@ fn diag_unit_fingerprint(
     extra_args: &[OsString],
 ) -> Option<Digest> {
     let mut h = blake3::Hasher::new_derive_key("jato diag rmeta v2");
+    crate::overlay::hash_compiler_env(&mut h, &plan.env_defaults);
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
@@ -6912,6 +6951,7 @@ fn try_direct_diag(
             crate::overlay::compiler_env(
                 &mut cmd,
                 &plan.env,
+                &plan.env_defaults,
                 &reloc_roots,
                 &overlay_roots,
                 plan.out_dir_rel
@@ -8876,6 +8916,7 @@ mod tests {
             args: vec![b"--crate-name".to_vec(), b"demo".to_vec()],
             cwd: PathBuf::new(),
             env: vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())],
+            env_defaults: Vec::new(),
             out_dir_rel: None,
             sources: vec![SourceEntry {
                 rel_path: PathBuf::from("src/lib.rs"),
@@ -9254,6 +9295,7 @@ mod tests {
             args: Vec::new(),
             cwd: PathBuf::new(),
             env: vec![(b"APP_RULES".to_vec(), b"deadbeef".to_vec())],
+            env_defaults: Vec::new(),
             out_dir_rel: Some(PathBuf::from("debug/build/demo-abc/out")),
             sources: Vec::new(),
             externs: Vec::new(),
@@ -9469,6 +9511,7 @@ mod tests {
             args: vec![b"--crate-name".to_vec(), b"demo".to_vec()],
             cwd: PathBuf::new(),
             env: vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())],
+            env_defaults: Vec::new(),
             out_dir_rel: None,
             sources: vec![SourceEntry {
                 rel_path: PathBuf::from("src/lib.rs"),
@@ -9498,6 +9541,29 @@ mod tests {
         assert_eq!(dec.state_recipe, Some([0x33; 32]));
         assert!(!dec.pinned);
         assert_eq!(CheckPlan::decode_recorded_at(&bin), plan.recorded_at_secs);
+
+        // Version 3 ended immediately before the defaults count.
+        let previous = |p: &CheckPlan| {
+            let mut raw = zstd::bulk::decompress(&p.encode().unwrap(), 16 << 20).unwrap();
+            raw[4..8].copy_from_slice(&3u32.to_le_bytes());
+            raw.truncate(raw.len() - 4);
+            CheckPlan::decode(&zstd::bulk::compress(&raw, 1).unwrap())
+        };
+        let mut plain = plan.clone();
+        assert!(previous(&plain).is_none());
+        for name in [".cargo/config", ".cargo/config.toml"] {
+            plain.guard_files.push(GuardFile {
+                check: GuardCheck::Contents,
+                rel_path: name.into(),
+                digest: None,
+            });
+        }
+        assert_eq!(previous(&plain).unwrap().version, CHECK_PLAN_VERSION);
+        plain.out_dir_rel = Some("out".into());
+        assert!(previous(&plain).is_none());
+        plain.out_dir_rel = None;
+        plain.guard_files.last_mut().unwrap().digest = Some([0; 32]);
+        assert!(previous(&plain).is_none());
 
         // Verify the `pinned` flag bit round-trips cleanly in JCP2 binary format.
         let mut pinned_plan = plan.clone();
@@ -9652,6 +9718,7 @@ exclude = ["crates/skipped"]
             ],
             cwd: PathBuf::new(),
             env: Vec::new(),
+            env_defaults: Vec::new(),
             out_dir_rel: None,
             sources: Vec::new(),
             externs: Vec::new(),
@@ -9795,6 +9862,7 @@ exclude = ["crates/skipped"]
             args: Vec::new(),
             cwd: PathBuf::new(),
             env: Vec::new(),
+            env_defaults: Vec::new(),
             out_dir_rel: None,
             sources: vec![SourceEntry {
                 rel_path: PathBuf::from("vdep/src/lib.rs"),
@@ -9835,6 +9903,7 @@ exclude = ["crates/skipped"]
             args: Vec::new(),
             cwd: PathBuf::new(),
             env: Vec::new(),
+            env_defaults: Vec::new(),
             out_dir_rel: None,
             sources: vec![SourceEntry {
                 rel_path: PathBuf::from("app/src/lib.rs"),
