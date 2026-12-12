@@ -703,6 +703,8 @@ fn take_for_group_with_priority_inner(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
+        #[cfg(test)]
+        let now_ns = tests::queue_time(now_ns);
         // Normal pool winner: global fair share by total held slots (normal +
         // fast), breaking ties in favor of FastMetadata unless a Normal group
         // with 0 held slots has waited past STARVE_NS.
@@ -784,6 +786,8 @@ fn take_for_group_with_priority_inner(
             lock(f.as_file())?;
             ticket = Some(f);
             let file = open_lock(&gate_path)?;
+            #[cfg(test)]
+            tests::ticket_ready();
             admission.unlock()?;
             // One poller per waiting build per priority class. Followers sleep in the kernel.
             lock(&file)?;
@@ -1575,6 +1579,28 @@ mod tests {
         assert!(take_one_of(dir.path(), 1).unwrap().slot.is_some());
     }
 
+    // Probing waiters() outside admission.lock can unlink a ticket between
+    // creation and flock. Signal after locking it instead. The small-host
+    // test controls the age of the ticket independently of worker delays.
+    thread_local! {
+        static QUEUED: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+        static CLOCK: std::cell::OnceCell<std::sync::Arc<std::sync::atomic::AtomicU64>> = const { std::cell::OnceCell::new() };
+    }
+
+    pub(super) fn ticket_ready() {
+        if let Some(sender) = QUEUED.take() {
+            sender.send(()).unwrap();
+        }
+    }
+
+    pub(super) fn queue_time(real: u128) -> u128 {
+        CLOCK.with(|clock| {
+            clock.get().map_or(real, |now| {
+                u128::from(now.load(std::sync::atomic::Ordering::SeqCst))
+            })
+        })
+    }
+
     #[test]
     fn fast_metadata_lane_bypasses_saturated_normal_pool_and_shares_fairly() {
         let cache = tempfile::tempdir().unwrap();
@@ -1598,26 +1624,21 @@ mod tests {
             let (send, recv) = mpsc::channel();
             for group in [20u32, 30u32] {
                 let send = send.clone();
+                let (ready, queued) = mpsc::channel();
                 scope.spawn(move || {
+                    QUEUED.set(Some(ready));
                     let p = take_for_group_with_priority(cache, 4, group, Priority::FastMetadata)
                         .unwrap();
                     send.send((group, p)).unwrap();
                 });
+                queued.recv().unwrap();
             }
-            let start = Instant::now();
-            while waiters(&cache.join("locks/jobs/waiting"))
-                .unwrap()
-                .total_waiting()
-                != 2
-            {
-                assert!(start.elapsed() < Duration::from_secs(10));
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            drop(send);
             drop(fast_a);
-            let (winner, p1) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (winner, p1) = recv.recv().unwrap();
             assert_eq!(winner, 30, "less-served fast group should win first");
             drop(fast_b);
-            let (second, p2) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (second, p2) = recv.recv().unwrap();
             assert_eq!(second, 20);
             drop((p1, p2));
         });
@@ -1636,65 +1657,46 @@ mod tests {
             .collect();
         std::thread::scope(|scope| {
             let (send, recv) = mpsc::channel();
-            // Normal group 20 queues first, then FastMetadata group 30 queues right after.
-            let s1 = send.clone();
-            scope.spawn(move || {
-                let p = take_for_group_with_priority(cache, 2, 20, Priority::Normal).unwrap();
-                s1.send((20u32, p)).unwrap();
-            });
-            let start = Instant::now();
-            while waiters(&cache.join("locks/jobs/waiting"))
-                .unwrap()
-                .total_waiting()
-                != 1
-            {
-                assert!(start.elapsed() < Duration::from_secs(5));
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let s2 = send.clone();
-            scope.spawn(move || {
-                let p = take_for_group_with_priority(cache, 2, 30, Priority::FastMetadata).unwrap();
-                s2.send((30u32, p)).unwrap();
-            });
-            while waiters(&cache.join("locks/jobs/waiting"))
-                .unwrap()
-                .total_waiting()
-                != 2
-            {
-                assert!(start.elapsed() < Duration::from_secs(5));
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            // Free 1 slot immediately (< 200 ms): FastMetadata (30) wins tie over Normal (20).
+            use std::sync::{
+                Arc,
+                atomic::{AtomicU64, Ordering},
+            };
+            let clock = Arc::new(AtomicU64::new(1));
+            let enqueue = |group, priority| {
+                let (ready, queued) = mpsc::channel();
+                let clock = clock.clone();
+                let send = send.clone();
+                scope.spawn(move || {
+                    CLOCK.with(|cell| cell.set(clock).unwrap());
+                    QUEUED.set(Some(ready));
+                    let p = take_for_group_with_priority(cache, 2, group, priority).unwrap();
+                    send.send((group, p)).unwrap();
+                });
+                queued.recv().unwrap();
+            };
+            enqueue(20, Priority::Normal);
+            clock.store(200_000_000, Ordering::SeqCst);
+            enqueue(30, Priority::FastMetadata);
+            // One nanosecond before the anti-starvation threshold.
             held.pop();
-            let (first, p1) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (first, p1) = recv.recv().unwrap();
             assert_eq!(
                 first, 30,
                 "FastMetadata should win tie when normal is fresh"
             );
 
-            // Wait > 250 ms so Normal group 20 crosses anti-starvation threshold,
-            // then queue a fresh FastMetadata group 40 and free a slot: Normal 20 must win!
-            std::thread::sleep(Duration::from_millis(260));
-            scope.spawn(move || {
-                let p = take_for_group_with_priority(cache, 2, 40, Priority::FastMetadata).unwrap();
-                send.send((40u32, p)).unwrap();
-            });
-            while waiters(&cache.join("locks/jobs/waiting"))
-                .unwrap()
-                .total_waiting()
-                != 2
-            {
-                assert!(start.elapsed() < Duration::from_secs(5));
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            // At exactly 200 ms, the older normal request wins the tie.
+            clock.store(200_000_001, Ordering::SeqCst);
+            enqueue(40, Priority::FastMetadata);
+            drop(send);
             held.pop();
-            let (second, p2) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (second, p2) = recv.recv().unwrap();
             assert_eq!(
                 second, 20,
                 "starved Normal group holding 0 slots must not be starved by fresh FastMetadata"
             );
             drop((p1, p2));
-            let (third, p3) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (third, p3) = recv.recv().unwrap();
             assert_eq!(third, 40);
             drop(p3);
         });

@@ -71,12 +71,9 @@ int jato_mdbx_open(
             -1 /* OS native page size */
         );
     }
-    if (rc == MDBX_SUCCESS) {
-        /* Flush dirty pages asynchronously after 16 MiB or 5 s under SAFE_NOSYNC
-         * so retired COW pages are recycled and trailing space shrinks promptly. */
-        (void)mdbx_env_set_option(env, MDBX_opt_sync_bytes, (uint64_t)16 * 1024 * 1024);
-        (void)mdbx_env_set_option(env, MDBX_opt_sync_period, (uint64_t)5 * 65536);
-    }
+    /* The shared StampCache schedules steady syncs under index-writer.lock.
+     * MDBX_opt_sync_{bytes,period} require an active environment and would
+     * introduce a second sync schedule if set after open. */
     if (rc == MDBX_SUCCESS) {
         MDBX_env_flags_t flags =
             MDBX_NOSUBDIR |

@@ -1530,7 +1530,19 @@ fn report(stats: &cas::Stats) -> String {
             count("index_long_holds"),
         );
     }
+    if count("index_syncs") > 0 {
+        let _ = writeln!(
+            out,
+            "Sync       {} attempts, {} forced, {} failed",
+            count("index_syncs"),
+            count("index_forced_syncs"),
+            count("index_sync_failures"),
+        );
+    }
     const SHOWN: &[&str] = &[
+        "index_syncs",
+        "index_forced_syncs",
+        "index_sync_failures",
         "index_writes",
         "index_wait_us",
         "index_held_us",

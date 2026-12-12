@@ -468,24 +468,6 @@ fn extract_dynamic_linker_paths(args: &[OsString], cwd: &Path) -> Vec<PathBuf> {
 
 // ---- recording BuildPlan from observed linked unit compilation -------------
 
-/// Record a linked `BuildPlan` into `index-v3.mdbx` when a workspace `rustc`
-/// compilation with `--emit=...link...` succeeds.
-pub fn record_from_unit(
-    job: &Job,
-    store: &Store,
-    manifest: &Manifest,
-    report: Option<&Report>,
-    recipe: &Digest,
-) {
-    record_from_unit_inner(job, store, manifest, report, recipe, false);
-}
-
-/// On a `Scope::Unit` cache hit for a linked workspace crate, refresh its
-/// workspace `BuildPlan` only if missing or stale.
-pub fn refresh_from_hit(job: &Job, store: &Store, manifest: &Manifest, recipe: &Digest) {
-    record_from_unit_inner(job, store, manifest, None, recipe, true);
-}
-
 fn enrich_plan_from_existing(plan: &mut BuildPlan, existing: &BuildPlan) {
     if existing.produced_stem != plan.produced_stem
         || existing.primary_artifact_digest != plan.primary_artifact_digest
@@ -511,7 +493,12 @@ fn enrich_plan_from_existing(plan: &mut BuildPlan, existing: &BuildPlan) {
     }
 }
 
-fn store_build_plan(store: &Store, canon_work: &Path, plan: &BuildPlan) {
+fn prepare_build_plan(
+    store: &Store,
+    canon_work: &Path,
+    plan: &BuildPlan,
+    write: &mut crate::cas::PlanWrite,
+) {
     let mut plan = plan.clone();
     let pkey = plan.plan_key_hash();
     let ws_key = build_ws_key(canon_work, &pkey);
@@ -541,22 +528,26 @@ fn store_build_plan(store: &Store, canon_work: &Path, plan: &BuildPlan) {
                 deletes.push(old_k);
             }
         }
-        let del_refs: Vec<&[u8]> = deletes.iter().map(Vec::as_slice).collect();
-        let puts: Vec<(&[u8], &[u8])> = vec![(&ws_key, &encoded), (&repo_key, &encoded)];
-        store.put_check_plans_with_deletes(&puts, &del_refs);
+        write.keys = vec![ws_key.to_vec(), repo_key.to_vec()];
+        write.deletes = deletes;
+        write.encoded = encoded;
     } else if let Some(encoded) = plan.encode() {
-        store.put_check_plans(&[(&ws_key, &encoded)]);
+        write.keys.push(ws_key.to_vec());
+        write.encoded = encoded;
     }
 }
 
-fn record_from_unit_inner(
+/// Prepare this unit's plan without taking the writer. A hit has no
+/// observation report and refreshes only missing or stale plans.
+pub fn prepare_unit_plan(
     job: &Job,
     store: &Store,
     manifest: &Manifest,
     report: Option<&Report>,
     recipe: &Digest,
-    only_if_missing_or_stale: bool,
+    write: &mut crate::cas::PlanWrite,
 ) {
+    let only_if_missing_or_stale = report.is_none();
     if job.scope != Scope::Unit
         || job.tool
         || !job.facts.compiles()
@@ -1172,7 +1163,7 @@ fn record_from_unit_inner(
             }
         }
     }
-    store_build_plan(store, &canon_work, &plan);
+    prepare_build_plan(store, &canon_work, &plan, write);
 }
 
 // ---- CLI parsing & DirectTestBinding ---------------------------------------

@@ -369,27 +369,24 @@ impl Drop for CommitGuard {
     }
 }
 
-/// Minimum free space to preserve on the cache's filesystem before trimming
-/// large caches below their configured budget (`JATO_MIN_FREE`, `0` disables).
-fn min_free_bytes(dir: &Path) -> u64 {
-    if let Ok(raw) = env::var("JATO_MIN_FREE") {
-        let trimmed = raw.trim();
-        if trimmed == "0" {
-            return 0;
-        }
-        if let Ok(n) = parse_size(trimmed) {
-            return n;
-        }
-    }
+/// One filesystem snapshot under the index writer supplies both the
+/// default reserve and available space. A zero reserve needs no syscall.
+fn headroom_deficit(configured: Option<u64>, space: impl FnOnce() -> Option<(u64, u64)>) -> u64 {
     const GIB: u64 = 1 << 30;
-    #[allow(clippy::unnecessary_cast)]
-    let total = filesystem(dir).map_or(0, |info| {
-        (info.f_blocks as u64).saturating_mul(info.f_bsize as u64)
-    });
-    if total < 40 * GIB {
+    if configured == Some(0) {
         return 0;
     }
-    (total / 20).clamp(2 * GIB, 50 * GIB)
+    let Some((total, available)) = space() else {
+        return 0;
+    };
+    let reserve = configured.unwrap_or_else(|| {
+        if total < 40 * GIB {
+            0
+        } else {
+            (total / 20).clamp(2 * GIB, 50 * GIB)
+        }
+    });
+    reserve.saturating_sub(available)
 }
 
 fn stray_grace_secs() -> u64 {
@@ -561,6 +558,16 @@ impl Restored {
             self.files, outputs, self.bytes
         )
     }
+}
+
+/// One encoded plan can serve the workspace, repository and rmeta keys.
+/// Compute it before taking the index writer. A linked unit produces at
+/// most two families of plans, with disjoint key prefixes.
+#[derive(Default)]
+pub struct PlanWrite {
+    pub keys: Vec<Vec<u8>>,
+    pub encoded: Vec<u8>,
+    pub deletes: Vec<Vec<u8>>,
 }
 
 pub struct Store {
@@ -1507,10 +1514,37 @@ impl Store {
         })();
     }
 
-    /// Store one or more serialized `CheckPlan` entries into `check_plans` in a
-    /// single transaction (e.g., workspace key + git repo key).
     pub fn supports_clones(&self) -> bool {
         self.clone
+    }
+
+    fn write_unit_plans(&self, tx: &mut crate::mdbx::RwTxn<'_>, plans: &[PlanWrite]) -> Result<()> {
+        for plan in plans {
+            for key in &plan.deletes {
+                tx.del(self.tables.check_plans, key)?;
+            }
+            for key in &plan.keys {
+                tx.put(self.tables.check_plans, key, &plan.encoded)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn put_unit_plans(&self, plans: &[PlanWrite]) {
+        if plans
+            .iter()
+            .all(|p| p.keys.is_empty() && p.deletes.is_empty())
+        {
+            return;
+        }
+        if let Err(err) = (|| -> Result<()> {
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
+            self.write_unit_plans(&mut wg.tx, plans)?;
+            wg.commit_synced(&self.env, &self.stamps)
+        })() {
+            crate::command::log("diag-rec", format_args!("put_unit_plans failed: {err:#}"));
+        }
     }
 
     pub fn put_check_plans(&self, items: &[(&[u8], &[u8])]) {
@@ -2025,7 +2059,7 @@ impl Store {
             record,
             inserted,
         )?;
-        index::trim_recipe_variants(
+        let trimmed = index::trim_recipe_variants(
             &mut wg.tx,
             &self.tables,
             &dir,
@@ -2041,8 +2075,12 @@ impl Store {
             true,
             time,
         )?;
-        let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted > 0);
-        wg.finish(&self.env, &self.stamps, evicted > 0, move || guard.commit())?;
+        let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0);
+        // Keep steady sync on its normal schedule between batches and
+        // force it once when the capacity trim finishes.
+        let force = evicted.entries > 0 && !evicted.pending;
+        wg.record_removals(trimmed, evicted);
+        wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
         self.run_inline_sweep(sweep);
         Ok(true)
     }
@@ -3983,7 +4021,7 @@ impl Store {
         cost_ms: u64,
         staged: &mut [Staged],
     ) -> Result<Option<Digest>> {
-        match self.commit_with_missing(producer, recipe, record, detail, cost_ms, staged)? {
+        match self.commit_with_missing(producer, recipe, record, detail, cost_ms, staged, &[])? {
             CommitOutcome::Stored(key) => Ok(Some(key)),
             CommitOutcome::TooLarge => Ok(None),
             CommitOutcome::Missing(_) => {
@@ -3997,6 +4035,9 @@ impl Store {
     /// began, aborts cleanly while retaining all temporary files and returns
     /// `CommitOutcome::Missing(digests)` so the caller can re-stage them from
     /// disk and retry.
+    /// Prepared diagnostic and test plans share the successful publication,
+    /// including when a peer already stored the same key.
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_with_missing(
         &mut self,
         producer: &str,
@@ -4005,6 +4046,7 @@ impl Store {
         detail: &[u8],
         cost_ms: u64,
         staged: &mut [Staged],
+        plans: &[PlanWrite],
     ) -> Result<CommitOutcome> {
         let (key, manifest) = record.encode_with_key(recipe)?;
         let limit = self.budget()?;
@@ -4063,6 +4105,7 @@ impl Store {
                 &self.noted,
                 time,
             )?;
+            self.write_unit_plans(&mut wg.tx, plans)?;
             wg.commit_synced(&self.env, &self.stamps)?;
             self.counts.clear();
             self.used.clear();
@@ -4169,7 +4212,8 @@ impl Store {
         } else {
             variants
         };
-        index::trim_recipe_variants(&mut wg.tx, &self.tables, &dir, recipe, variants)?;
+        let trimmed =
+            index::trim_recipe_variants(&mut wg.tx, &self.tables, &dir, recipe, variants)?;
         let reasked_1h =
             index::take_evicted_key_within(&mut wg.tx, &self.tables, &key, time, 3_600_000_000)?;
         let evicted = evict_with_headroom(
@@ -4182,7 +4226,11 @@ impl Store {
             time,
         )?;
         index::expire_old_ran(&mut wg.tx, &self.tables, time - index::RAN_MAX_AGE_US, 64)?;
-        let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted > 0);
+        let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0);
+        // Keep steady sync on its normal schedule between batches and
+        // force it once when the capacity trim finishes.
+        let force = evicted.entries > 0 && !evicted.pending;
+        wg.record_removals(trimmed, evicted);
         index::write_bookkeeping(
             &mut wg.tx,
             &self.tables,
@@ -4191,7 +4239,8 @@ impl Store {
             &self.noted,
             time,
         )?;
-        wg.finish(&self.env, &self.stamps, evicted > 0, move || guard.commit())?;
+        self.write_unit_plans(&mut wg.tx, plans)?;
+        wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
         self.counts.clear();
         self.used.clear();
         self.noted.clear();
@@ -4277,7 +4326,7 @@ impl Store {
             )?;
             sweep_strays(&wg.tx, &self.tables, &dir)?;
             wg.commit_and_sync_now(&self.env, &self.stamps)?;
-            evicted
+            evicted.entries
         };
         let ra_sweep = crate::sweep::sweep_ra_targets(&dir, &HashSet::new());
         #[cfg(target_os = "linux")]
@@ -4475,6 +4524,18 @@ impl Store {
 
     /// Note `why` under `name` with the time, or forget what was noted.
     fn note(&mut self, name: &[u8], why: Option<&str>) {
+        // A successful build usually has nothing to clear. The read
+        // snapshot gives that no-op a serialization point without taking
+        // the writer or advancing its periodic sync counter.
+        if why.is_none()
+            && self
+                .env
+                .begin_ro()
+                .and_then(|ro| ro.exists(self.tables.settings, name))
+                .is_ok_and(|exists| !exists)
+        {
+            return;
+        }
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "build_note")?;
             match why {
@@ -4604,25 +4665,29 @@ fn evict_with_headroom(
     target: u64,
     enforce_headroom: bool,
     now_us: i64,
-) -> Result<u64> {
+) -> Result<index::Removals> {
     let used = index::usage_rw(rw, tables)?;
     let mut effective_limit = limit;
     let mut effective_target = target;
     if enforce_headroom && used > HEADROOM_MIN_KEEP {
-        let min_free = min_free_bytes(dir);
+        let configured = env::var("JATO_MIN_FREE")
+            .ok()
+            .and_then(|raw| parse_size(&raw).ok());
         #[allow(clippy::unnecessary_cast)]
-        if min_free > 0
-            && let Some(info) = filesystem(dir)
-        {
-            let avail = (info.f_bavail as u64).saturating_mul(info.f_bsize as u64);
-            if avail < min_free {
-                let deficit = min_free - avail;
-                let headroom_limit = used.saturating_sub(deficit).max(HEADROOM_MIN_KEEP);
-                if headroom_limit < effective_limit {
-                    effective_limit = headroom_limit;
-                    effective_target =
-                        effective_target.min(effective_limit.saturating_sub(effective_limit / 10));
-                }
+        let deficit = headroom_deficit(configured, || {
+            let info = filesystem(dir)?;
+            let block = info.f_bsize as u64;
+            Some((
+                (info.f_blocks as u64).saturating_mul(block),
+                (info.f_bavail as u64).saturating_mul(block),
+            ))
+        });
+        if deficit > 0 {
+            let headroom_limit = used.saturating_sub(deficit).max(HEADROOM_MIN_KEEP);
+            if headroom_limit < effective_limit {
+                effective_limit = headroom_limit;
+                effective_target =
+                    effective_target.min(effective_limit.saturating_sub(effective_limit / 10));
             }
         }
     }
@@ -5482,6 +5547,77 @@ mod tests {
     }
 
     #[test]
+    fn headroom_uses_one_snapshot_or_skips_it_when_disabled() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(headroom_deficit(Some(0), || panic!("disabled")), 0);
+        assert_eq!(headroom_deficit(None, || None), 0);
+        assert_eq!(headroom_deficit(None, || Some((39 * GIB, 0))), 0);
+        assert_eq!(headroom_deficit(None, || Some((40 * GIB, GIB))), GIB);
+        assert_eq!(
+            headroom_deficit(None, || Some((200 * GIB, 8 * GIB))),
+            2 * GIB
+        );
+        assert_eq!(
+            headroom_deficit(None, || Some((2000 * GIB, 40 * GIB))),
+            10 * GIB
+        );
+        assert_eq!(headroom_deficit(Some(1024), || Some((4096, 256))), 768);
+        assert_eq!(headroom_deficit(Some(1024), || Some((4096, 2048))), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn both_plan_families_commit_once_and_empty_updates_skip_the_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::at(root.path().join("cache")).unwrap();
+        let stamps = store.stamps.clone();
+        let writes = || {
+            stamps
+                .read_counters()
+                .into_iter()
+                .find_map(|(name, count)| (name == "index_writes").then_some(count))
+                .unwrap_or(0)
+        };
+        store.put_check_plans(&[(b"old-check", b"a"), (b"old-build", b"b")]);
+        let initial = writes();
+        let check = PlanWrite {
+            keys: vec![
+                b"workspace-check".to_vec(),
+                b"repo-check".to_vec(),
+                b"by-rmeta".to_vec(),
+            ],
+            encoded: b"check".to_vec(),
+            deletes: vec![b"old-check".to_vec()],
+        };
+        let build = PlanWrite {
+            keys: vec![b"workspace-build".to_vec(), b"repo-build".to_vec()],
+            encoded: b"build".to_vec(),
+            deletes: vec![b"old-build".to_vec()],
+        };
+        store.put_unit_plans(&[check, build]);
+        assert_eq!(writes(), initial + 1);
+        for key in ["workspace-check", "repo-check", "by-rmeta"] {
+            assert_eq!(store.get_check_plan(key.as_bytes()).unwrap(), b"check");
+        }
+        for key in ["workspace-build", "repo-build"] {
+            assert_eq!(store.get_check_plan(key.as_bytes()).unwrap(), b"build");
+        }
+        assert!(store.get_check_plan(b"old-check").is_none());
+        assert!(store.get_check_plan(b"old-build").is_none());
+        store.put_unit_plans(&[PlanWrite::default(), PlanWrite::default()]);
+        assert_eq!(writes(), initial + 1);
+        let before = store.data_version();
+        store.note_only_there(None);
+        store.note_unrecorded(None);
+        assert_eq!(store.data_version(), before);
+        assert_eq!(writes(), initial + 1);
+        store.note_unrecorded(Some("test reason"));
+        assert!(store.stats(false).unwrap().unrecorded.is_some());
+        store.note_unrecorded(None);
+        assert!(store.stats(false).unwrap().unrecorded.is_none());
+    }
+
+    #[test]
     fn prepared_links_survive_racing_adoption_and_check_inode_before_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
@@ -5845,6 +5981,83 @@ mod tests {
     }
 
     #[test]
+    fn capacity_trimming_shares_the_cushion_across_publishers() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let store = Store::at(cache.clone()).unwrap();
+        let tables = &store.tables;
+        const N: u64 = 2049;
+        const COST: u64 = ENTRY_OVERHEAD + 8;
+        let key = |n: u64| *blake3::hash(&n.to_le_bytes()).as_bytes();
+        let mut seed = WriteGuard::begin(&store.env, &cache, "test").unwrap();
+        for n in 0..N {
+            let digest = key(n);
+            // Only the two entries on the cutoff need actual object files.
+            // Give every other entry the same cost in inline detail bytes.
+            let tx = &mut seed.tx;
+            if !matches!(n, 205 | 206) {
+                index::insert_entry(
+                    tx,
+                    tables,
+                    &digest,
+                    &digest,
+                    n as i64,
+                    1,
+                    &[],
+                    &n.to_le_bytes(),
+                )
+                .unwrap();
+                continue;
+            }
+            let path = object_path(&cache, &digest, false);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, n.to_le_bytes()).unwrap();
+            let id =
+                index::insert_entry(tx, tables, &digest, &digest, n as i64, 1, &[], &[]).unwrap();
+            index::insert_object(tx, tables, &digest, 8, 8, false).unwrap();
+            assert_eq!(
+                index::link_entry_outputs(tx, tables, id, &[digest]).unwrap(),
+                Some(8)
+            );
+        }
+        index::add_counter(&mut seed.tx, tables, b"bytes", (N * COST) as i64).unwrap();
+        seed.commit_and_sync_now(&store.env, &store.stamps).unwrap();
+
+        let trim = |limit: u64| {
+            let peer = Store::at(cache.clone()).unwrap();
+            let mut wg = WriteGuard::begin(&peer.env, &cache, "test-trim").unwrap();
+            let n = evict_with_headroom(
+                &mut wg.tx,
+                tables,
+                &cache,
+                limit,
+                limit - limit / 10,
+                true,
+                now(),
+            )
+            .unwrap();
+            assert_eq!(
+                n.pending,
+                index::usage_rw(&wg.tx, tables).unwrap() > limit - limit / 10 && n.entries != 0
+            );
+            let n = n.entries;
+            assert!(index::usage_rw(&wg.tx, tables).unwrap() <= limit);
+            wg.commit_synced(&peer.env, &peer.stamps).unwrap();
+            n
+        };
+        let limit = 2048 * COST;
+        assert_eq!(trim(limit), 64);
+        assert_eq!(trim(limit), 64);
+        assert_eq!(trim(limit), 64);
+        assert_eq!(trim(limit), 14);
+        assert_eq!(trim(limit), 0);
+        assert!(!object_path(&cache, &key(205), false).exists());
+        assert!(object_path(&cache, &key(206), false).exists());
+        assert_eq!(trim(1600 * COST), 243);
+        assert_eq!(trim(limit), 0, "a larger budget must cancel the old trim");
+    }
+
+    #[test]
     fn cost_density_eviction_variants_and_concurrent_eviction_not_damaged() {
         // Small cache (10 GiB): preserves the conservative per-size floors.
         let small_cache = 10u64 << 30;
@@ -5950,7 +6163,7 @@ mod tests {
                 now(),
             )
             .unwrap();
-            assert!(evicted >= 1);
+            assert!(evicted.entries >= 1);
             wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
         }
         assert!(
@@ -6192,7 +6405,7 @@ mod tests {
                 now(),
             )
             .unwrap();
-            assert!(ev >= 1);
+            assert!(ev.entries >= 1);
             wg.commit_and_sync_now(&store.env, &store.stamps).unwrap();
         }
         assert!(
@@ -6251,6 +6464,11 @@ mod tests {
 
         // Commit referencing `digest` with empty `staged` reports `Missing` cleanly.
         let mut staged2: Vec<Staged> = Vec::new();
+        let plans = [PlanWrite {
+            keys: vec![b"test-plan".to_vec()],
+            encoded: b"verified".to_vec(),
+            deletes: Vec::new(),
+        }];
         match store
             .commit_with_missing(
                 "whole build",
@@ -6259,6 +6477,7 @@ mod tests {
                 &detail,
                 20,
                 &mut staged2,
+                &plans,
             )
             .unwrap()
         {
@@ -6266,6 +6485,7 @@ mod tests {
             other => panic!("expected Missing, got {:?}", std::mem::discriminant(&other)),
         }
 
+        assert!(store.get_check_plan(b"test-plan").is_none());
         // Re-stage from disk unconditionally and retry commit -> succeeds!
         let restaged = store.restage_many(&[out_file.as_path()], &roots);
         assert_eq!(restaged.len(), 1);
@@ -6281,6 +6501,7 @@ mod tests {
                 &detail,
                 20,
                 &mut staged2,
+                &plans,
             )
             .unwrap()
         {
@@ -6290,6 +6511,7 @@ mod tests {
                 std::mem::discriminant(&other)
             ),
         }
+        assert_eq!(store.get_check_plan(b"test-plan").unwrap(), b"verified");
         assert!(store.has_object(&digest));
     }
 }

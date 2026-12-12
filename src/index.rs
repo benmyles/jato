@@ -147,8 +147,10 @@ struct WriterTiming {
     acquired: Instant,
     committed: bool,
     sync: Duration,
+    sync_error: Option<anyhow::Error>,
     commit: Duration,
     released: Option<Instant>,
+    removals: Option<(Removals, Removals)>,
 }
 
 impl Drop for WriterTiming {
@@ -157,7 +159,7 @@ impl Drop for WriterTiming {
         let wait = self.acquired.duration_since(self.requested);
         let held = released.duration_since(self.acquired);
         let slow = wait.max(held) >= Duration::from_secs(1);
-        if !slow && std::env::var_os("JATO_LOG").is_none() {
+        if !slow && self.sync_error.is_none() && std::env::var_os("JATO_LOG").is_none() {
             return;
         }
         // A compiler stand-in probing options inside a watched script must
@@ -178,8 +180,31 @@ impl Drop for WriterTiming {
             self.committed
         );
         crate::command::log("index-writer", &detail);
-        if slow {
+        if slow || self.sync_error.is_some() {
             crate::why::event("index-writer", &detail);
+        }
+        if let Some((variants, capacity)) = &self.removals {
+            let detail = format!(
+                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} unlinks={} unlink_us={}",
+                self.operation,
+                variants.elapsed.as_micros(),
+                variants.entries,
+                capacity.elapsed.as_micros(),
+                capacity.entries,
+                capacity.pending,
+                variants.unlinks + capacity.unlinks,
+                (variants.unlink_time + capacity.unlink_time).as_micros(),
+            );
+            crate::command::log("index-trim", &detail);
+            if slow {
+                crate::why::event("index-trim", &detail);
+            }
+        }
+        if let Some(err) = &self.sync_error {
+            let message =
+                format!("index sync failed after commit, next writer will retry ({err:#})");
+            crate::command::log("index-sync", &message);
+            crate::why::event("index-sync", &message);
         }
     }
 }
@@ -213,10 +238,16 @@ impl<'env> WriteGuard<'env> {
             acquired,
             committed: false,
             sync: Duration::ZERO,
+            sync_error: None,
             commit: Duration::ZERO,
             released: None,
+            removals: None,
         };
         Ok(Self { tx, ofd, timing })
+    }
+
+    pub fn record_removals(&mut self, variants: Removals, capacity: Removals) {
+        self.timing.removals = Some((variants, capacity));
     }
 
     pub fn commit_synced(self, env: &Env, stamps: &crate::stamps::StampCache) -> Result<()> {
@@ -246,14 +277,18 @@ impl<'env> WriteGuard<'env> {
         timing.commit = committing.elapsed();
         // A publisher passes its rollback guard by value. On failure it must
         // clean up before a new writer can adopt any of the same files.
+        let mut attempted_sync = false;
         if committed.is_ok() {
             on_commit();
             timing.committed = true;
             stamps.sync_if_due(force, || {
+                attempted_sync = true;
                 let sync = Instant::now();
                 let _ = env.reader_check();
-                let _ = env.sync();
+                // The transaction has committed. Only retry the sync.
+                timing.sync_error = env.sync().err();
                 timing.sync = sync.elapsed();
+                timing.sync_error.is_none()
             });
         } else {
             drop(on_commit);
@@ -273,7 +308,15 @@ impl<'env> WriteGuard<'env> {
             count("index_wait_us", wait.as_micros() as u64);
             count("index_held_us", held.as_micros() as u64);
             count("index_commit_us", timing.commit.as_micros() as u64);
-            count("index_sync_us", timing.sync.as_micros() as u64);
+            if attempted_sync {
+                count("index_sync_us", timing.sync.as_micros() as u64);
+                count("index_syncs", 1);
+                count("index_forced_syncs", u64::from(force));
+                count(
+                    "index_sync_failures",
+                    u64::from(timing.sync_error.is_some()),
+                );
+            }
             count("index_long_waits", u64::from(wait.as_secs() > 0));
             count("index_long_holds", u64::from(held.as_secs() > 0));
             if matches!(timing.operation, "publish" | "remote_publish") {
@@ -924,6 +967,35 @@ pub(crate) fn remove_entry_with(
     Ok(true)
 }
 
+#[derive(Default)]
+pub struct Removals {
+    pub entries: u64,
+    pub pending: bool,
+    elapsed: Duration,
+    unlinks: u64,
+    unlink_time: Duration,
+}
+
+impl Removals {
+    fn remove(
+        &mut self,
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        dir: &Path,
+        key: &Digest,
+    ) -> Result<bool> {
+        let removed = remove_entry_with(rw, tables, key, |digest, obj| {
+            let path = object_path(dir, digest, obj.packed);
+            let started = Instant::now();
+            let _ = fs::remove_file(path);
+            self.unlink_time += started.elapsed();
+            self.unlinks += 1;
+        })?;
+        self.entries += u64::from(removed);
+        Ok(removed)
+    }
+}
+
 /// Enforce the per-recipe `VARIANTS` cap by dropping oldest entries beyond `keep`.
 pub fn trim_recipe_variants(
     rw: &mut RwTxn<'_>,
@@ -931,7 +1003,9 @@ pub fn trim_recipe_variants(
     dir: &Path,
     recipe: &Digest,
     keep: usize,
-) -> Result<()> {
+) -> Result<Removals> {
+    let started = Instant::now();
+    let mut result = Removals::default();
     let mut surplus = Vec::new();
     {
         let mut seek = [0u8; 48];
@@ -952,13 +1026,15 @@ pub fn trim_recipe_variants(
         }
     }
     for key in surplus {
-        remove_entry(rw, tables, dir, &key)?;
+        result.remove(rw, tables, dir, &key)?;
     }
-    Ok(())
+    result.elapsed = started.elapsed();
+    Ok(result)
 }
 
-/// Evict least-valuable older entries from the front of `entries_by_lru` until
-/// `bytes <= effective_target`. Returns number of entries evicted.
+/// Keep the hard ceiling in every publication. Once under it, share
+/// further trimming to the lower target across subsequent publications.
+/// Explicit GC passes the same limit and target and always finishes here.
 pub fn evict_entries(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
@@ -966,13 +1042,21 @@ pub fn evict_entries(
     effective_limit: u64,
     effective_target: u64,
     now_us: i64,
-) -> Result<u64> {
+) -> Result<Removals> {
+    const PENDING: &[u8] = b"capacity_trim_limit";
+    let started = Instant::now();
+    let mut result = Removals::default();
     let mut used = usage_rw(rw, tables)?;
-    if used <= effective_limit {
-        return Ok(0);
+    let pending = get_u64_setting_rw(rw, tables, PENDING)?;
+    let continuing = pending == Some(effective_limit) && effective_target < effective_limit;
+    if used <= effective_limit && (!continuing || used <= effective_target) {
+        if pending.is_some() {
+            rw.del(tables.settings, PENDING)?;
+        }
+        result.elapsed = started.elapsed();
+        return Ok(result);
     }
     let before = used;
-    let mut evicted = 0u64;
     const EVICT_WINDOW: usize = 2048;
     const EVICT_BATCH: usize = 64;
     // Maximum cost-density protection bonus (+24 hours) for compact, high-value
@@ -1047,9 +1131,13 @@ pub fn evict_entries(
             };
             window.push((score, id, key, recipe));
         }
+        if window.len() > EVICT_BATCH {
+            window.select_nth_unstable_by_key(EVICT_BATCH, |&(score, id, _, _)| (score, id));
+            window.truncate(EVICT_BATCH);
+        }
         window.sort_unstable_by_key(|&(score, id, _, _)| (score, id));
         let mut removed_any = false;
-        for (_, _, key, recipe) in window.into_iter().take(EVICT_BATCH) {
+        for (_, _, key, recipe) in window {
             put_reason(
                 rw,
                 tables,
@@ -1057,22 +1145,31 @@ pub fn evict_entries(
                 now_us,
                 "a prior result was evicted for cache capacity",
             )?;
-            if remove_entry(rw, tables, dir, &key)? {
+            if result.remove(rw, tables, dir, &key)? {
                 put_evicted_key(rw, tables, &key, now_us)?;
-                evicted += 1;
                 removed_any = true;
             }
             used = usage_rw(rw, tables)?;
-            if used <= effective_target {
+            if used <= effective_target
+                || (used <= effective_limit && result.entries >= EVICT_BATCH as u64)
+            {
                 break;
             }
         }
-        if !removed_any {
+        if !removed_any || used <= effective_limit {
             break;
         }
     }
-    if evicted > 0 {
-        add_counter(rw, tables, b"evicted", evicted as i64)?;
+    result.pending = used > effective_target && used <= effective_limit;
+    if result.pending {
+        if !continuing {
+            set_u64_setting(rw, tables, PENDING, effective_limit)?;
+        }
+    } else if pending.is_some() {
+        rw.del(tables.settings, PENDING)?;
+    }
+    if result.entries > 0 {
+        add_counter(rw, tables, b"evicted", result.entries as i64)?;
         add_counter(
             rw,
             tables,
@@ -1080,7 +1177,8 @@ pub fn evict_entries(
             before.saturating_sub(used) as i64,
         )?;
     }
-    Ok(evicted)
+    result.elapsed = started.elapsed();
+    Ok(result)
 }
 
 // ---- targets & aux helpers -------------------------------------------------

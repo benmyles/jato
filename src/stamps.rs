@@ -152,6 +152,9 @@ pub const COUNTER_NAMES: &[&str] = &[
     "index_long_waits",
     "index_long_holds",
     "index_publish_us",
+    "index_syncs",
+    "index_forced_syncs",
+    "index_sync_failures",
 ];
 
 // The entire 4096-byte header is reserved in every existing v3 store.
@@ -609,22 +612,31 @@ impl StampCache {
     /// other publisher can increment the shared counter during this call.
     /// Measure the interval from completion so a slow sync cannot leave
     /// another one immediately due for the first writer in the queue.
-    pub fn sync_if_due(&self, force: bool, sync: impl FnOnce()) {
+    pub fn sync_if_due(&self, force: bool, sync: impl FnOnce() -> bool) {
         self.sync_at(force, || u64::from(now_secs_u32()), sync);
     }
 
-    fn sync_at(&self, force: bool, clock: impl Fn() -> u64, sync: impl FnOnce()) {
+    fn sync_at(&self, force: bool, clock: impl Fn() -> u64, sync: impl FnOnce() -> bool) {
         let hdr = self.header();
-        let count = hdr.txns_since_sync.fetch_add(1, Ordering::Relaxed) + 1;
+        const INTERVAL: u64 = 128;
+        let count = hdr
+            .txns_since_sync
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
         if !force
-            && count < 128
+            && count < INTERVAL
             && clock().saturating_sub(hdr.last_sync_secs.load(Ordering::Relaxed)) < 5
         {
+            hdr.txns_since_sync.store(count, Ordering::Relaxed);
             return;
         }
-        sync();
-        hdr.txns_since_sync.store(0, Ordering::Relaxed);
-        hdr.last_sync_secs.store(clock(), Ordering::Relaxed);
+        // Even a forced sync can fail or lose its process. Keep it due
+        // for the next writer until the environment confirms success.
+        hdr.txns_since_sync.store(INTERVAL, Ordering::Relaxed);
+        if sync() {
+            hdr.last_sync_secs.store(clock(), Ordering::Relaxed);
+            hdr.txns_since_sync.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn disk_bytes(&self, dir: &Path) -> u64 {
@@ -734,17 +746,62 @@ mod tests {
         let cache = StampCache::open(dir.path()).unwrap();
         let peer = StampCache::open(dir.path()).unwrap();
         let clock = std::cell::Cell::new(100);
-        cache.sync_at(true, || clock.get(), || {});
+        cache.sync_at(true, || clock.get(), || true);
         clock.set(105);
-        peer.sync_at(false, || clock.get(), || clock.set(113));
+        peer.sync_at(
+            false,
+            || clock.get(),
+            || {
+                clock.set(113);
+                true
+            },
+        );
         assert_eq!(clock.get(), 113);
         for _ in 0..127 {
             cache.sync_at(false, || 117, || panic!("a second sync was too early"));
         }
-        peer.sync_at(false, || 117, || clock.set(118));
+        peer.sync_at(
+            false,
+            || 117,
+            || {
+                clock.set(118);
+                true
+            },
+        );
         assert_eq!(clock.get(), 118);
-        cache.sync_at(false, || 122, || clock.set(123));
+        cache.sync_at(
+            false,
+            || 122,
+            || {
+                clock.set(123);
+                true
+            },
+        );
         assert_eq!(clock.get(), 123);
+    }
+
+    #[test]
+    fn failed_sync_stays_due_for_the_next_writer_even_when_forced_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StampCache::open(dir.path()).unwrap();
+        let peer = StampCache::open(dir.path()).unwrap();
+        cache.sync_at(true, || 100, || true);
+        peer.sync_at(true, || 101, || false);
+        assert_eq!(cache.header().last_sync_secs.load(Ordering::Relaxed), 100);
+        let retries = std::cell::Cell::new(0);
+        for ok in [false, true] {
+            cache.sync_at(
+                false,
+                || 102,
+                || {
+                    retries.set(retries.get() + 1);
+                    ok
+                },
+            );
+        }
+        assert_eq!(retries.get(), 2);
+        assert_eq!(peer.header().last_sync_secs.load(Ordering::Relaxed), 102);
+        peer.sync_at(false, || 106, || panic!("already synced"));
     }
 
     #[test]
@@ -781,6 +838,9 @@ mod tests {
         assert_eq!(counter_slot("index_long_waits"), Some(103));
         assert_eq!(counter_slot("index_long_holds"), Some(104));
         assert_eq!(counter_slot("index_publish_us"), Some(105));
+        assert_eq!(counter_slot("index_syncs"), Some(106));
+        assert_eq!(counter_slot("index_forced_syncs"), Some(107));
+        assert_eq!(counter_slot("index_sync_failures"), Some(108));
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());
     }

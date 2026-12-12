@@ -3,11 +3,13 @@
 ## Unreleased
 
 - [x] Measure index writer wait and hold time per operation and keep ordinary directory scans and local object placement out of the writer. Exercise a concurrent adopter, a replaced file, rollback, zero grace, a live writer during cleanup and native compiler probes with logging enabled.
-- [ ] Measure the remaining shared writer delays under sustained capacity eviction and at steady sync. Distinguish variant trimming, index updates and object unlinks within slow publications. Compare post-Cargo waits as the number of simultaneous builds grows.
+- [x] Publish verified diagnostic and linked test plans in the same transaction as the compiled unit. Exercise a missing object, retry, stale hit, direct test and Cargo build.
+- [x] Split automatic capacity trimming across writers after meeting the hard limit. Report variant, capacity and unlink times. Preserve the steady sync deadline on failure and measure forced syncs separately.
+- [ ] Compare post-Cargo waits across simultaneous builds under steady sync and sustained eviction. Measure large entries that require more than one batch to meet the hard limit. Separate object placement and index mutation time in the remaining slow publications.
 - [x] Keep the MDBX lock region initialized across automatic checks on save. Verify that the watcher does not hold the installation lock between checks.
 - [ ] Profile remaining slow saves in `bench/feedback.py` across both package and workspace checks, including the time from a fixed source to a successful check on a busy machine.
 
-- [ ] Take the clock out of `jobs::tests::fast_metadata_lane_bypasses_saturated_normal_pool_and_shares_fairly` (`src/jobs.rs`): it asserts its work ends within ten seconds, and failed once on a 64-processor host at load 60 and more while every other test passed. Judge it by what was granted and in what order.
+- [x] Check metadata permit grants by order, notify tests once the queue ticket is locked, and exercise the 200 ms starvation threshold with a controlled clock.
 - [ ] Measure how often mixed selections or changed fingerprints still cause a second Cargo pass on a large workspace. Investigate whether prior unit records can verify the remaining skipped units and supply all their observed dependencies to the whole-build record.
 - [x] Say on stderr why Cargo runs twice when a test build's units are rechecked (`src/command.rs` `tell`, `recheck_target_units`; `tests/cargo.rs`): the explanation went only to `JATO_LOG`, so a warm `jato test --no-run` printed several hundred `Compiling` lines after Cargo's own `Finished` with no word of Jato's.
 - [x] Add root `justfile` with `install` (building/installing `jato` and syncing agent skills), `install-bin`, and `install-agent-skills`.

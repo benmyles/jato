@@ -933,7 +933,7 @@ pub(crate) fn artifact_crate_name(rel_path: &Path) -> Option<(&str, &str)> {
 }
 
 /// Merge observed transitive `target_deps` and `captured_inc_mark` from a
-/// fuller matching `CheckPlan` so `refresh_from_hit` (`report = None`, where
+/// fuller matching `CheckPlan` so a hit (`report = None`, where
 /// `manifest.inputs` omits non-`--extern` `-L dependency=` files) never
 /// truncates a crate's transitive dependency set or drops its incremental
 /// option mark.
@@ -968,6 +968,17 @@ fn enrich_plan_from_existing(plan: &mut CheckPlan, existing: &CheckPlan, store: 
 /// `REPO_GUARD_VARIANTS` distinct guard/rmeta variants per
 /// `(repo, is_clippy, lock_hash, plan_key_hash)`.
 fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
+    let mut write = crate::cas::PlanWrite::default();
+    prepare_check_plan(store, canon_work, plan, &mut write);
+    store.put_unit_plans(&[write]);
+}
+
+fn prepare_check_plan(
+    store: &Store,
+    canon_work: &Path,
+    plan: &CheckPlan,
+    write: &mut crate::cas::PlanWrite,
+) {
     let mut plan = plan.clone();
     let pkey = plan.plan_key_hash();
     let ws_key = plan_ws_key_v2(canon_work, plan.is_clippy, &pkey);
@@ -1016,7 +1027,7 @@ fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
         crate::command::log(
             "diag-rec",
             format_args!(
-                "recorded CheckPlan pkg={} crate={} clippy={} ws={} bytes={}",
+                "prepared CheckPlan pkg={} crate={} clippy={} ws={} bytes={}",
                 plan.package_name,
                 plan.crate_name,
                 plan.is_clippy,
@@ -1030,12 +1041,12 @@ fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
                 deletes.push(old_k);
             }
         }
-        let del_refs: Vec<&[u8]> = deletes.iter().map(Vec::as_slice).collect();
-        let mut puts: Vec<(&[u8], &[u8])> = vec![(&ws_key, &encoded), (&repo_key, &encoded)];
-        if write_rmeta && let Some(ref rk) = rmeta_key {
-            puts.push((rk, &encoded));
+        write.keys = vec![ws_key.to_vec(), repo_key.to_vec()];
+        if write_rmeta && let Some(rk) = rmeta_key {
+            write.keys.push(rk.to_vec());
         }
-        store.put_check_plans_with_deletes(&puts, &del_refs);
+        write.deletes = deletes;
+        write.encoded = encoded;
     } else {
         let encoded = match plan.encode() {
             Ok(b) => b,
@@ -1047,7 +1058,7 @@ fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
         crate::command::log(
             "diag-rec",
             format_args!(
-                "recorded CheckPlan pkg={} crate={} clippy={} ws={} bytes={}",
+                "prepared CheckPlan pkg={} crate={} clippy={} ws={} bytes={}",
                 plan.package_name,
                 plan.crate_name,
                 plan.is_clippy,
@@ -1055,7 +1066,8 @@ fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
                 encoded.len()
             ),
         );
-        store.put_check_plans(&[(&ws_key, &encoded)]);
+        write.keys.push(ws_key.to_vec());
+        write.encoded = encoded;
     }
 }
 
@@ -1316,28 +1328,6 @@ fn is_inside_cargo_target_dir(
 
 // ---- recording CheckPlan from observed workspace unit compilation ----------
 
-/// Record/update a `CheckPlan` in `index-v3.mdbx` when a workspace `rustc` or
-/// `clippy-driver` compilation succeeds. Negligible overhead (~200 µs, ~1-2 KiB)
-/// and skipped automatically for third-party registry/git dependencies and build
-/// scripts.
-pub fn record_from_unit(
-    job: &Job,
-    store: &Store,
-    manifest: &Manifest,
-    report: Option<&Report>,
-    recipe: &Digest,
-) {
-    record_from_unit_inner(job, store, manifest, report, recipe, false);
-}
-
-/// On a `Scope::Unit` cache hit for a workspace crate, refresh its workspace
-/// `CheckPlan` ONLY if missing or its structural guards no longer match (e.g.
-/// after merging `Cargo.lock`/`Cargo.toml` when Cargo gets a 100% cache hit),
-/// keeping steady-state hits 100% read-only.
-pub fn refresh_from_hit(job: &Job, store: &Store, manifest: &Manifest, recipe: &Digest) {
-    record_from_unit_inner(job, store, manifest, None, recipe, true);
-}
-
 /// After a `Scope::Build` whole-build restore (full `build_hit`, `build_near`,
 /// `continue_from_cached`, or `seed_from`) places or keeps `.rmeta` files in
 /// `TARGET` without running `rustc`, adopt the matching `SCOPE_REPO`
@@ -1453,14 +1443,17 @@ pub fn adopt_plans_after_whole_build_restore(
     }
 }
 
-fn record_from_unit_inner(
+/// Prepare this unit's plan without taking the writer. A hit has no
+/// observation report and refreshes only missing or stale plans.
+pub fn prepare_unit_plan(
     job: &Job,
     store: &Store,
     manifest: &Manifest,
     report: Option<&Report>,
     recipe: &Digest,
-    only_if_missing_or_stale: bool,
+    write: &mut crate::cas::PlanWrite,
 ) {
+    let only_if_missing_or_stale = report.is_none();
     if job.scope != Scope::Unit
         || job.tool
         || !job.facts.compiles()
@@ -2119,7 +2112,7 @@ fn record_from_unit_inner(
         }
     }
 
-    store_check_plan(store, &canon_work, &plan);
+    prepare_check_plan(store, &canon_work, &plan, write);
 }
 
 /// Read the exact 8-byte `tracked_options_hash` written into `dep-graph.bin` by

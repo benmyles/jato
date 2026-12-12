@@ -1194,6 +1194,21 @@ fn restore_time(roots: &Roots, cache: Option<&LookupCache>) -> Option<libc::time
     cache.map_or_else(|| time_before(roots), |c| c.before)
 }
 
+#[cfg(target_os = "linux")]
+fn prepare_unit_plans(
+    job: &Job,
+    store: &Store,
+    manifest: &Manifest,
+    report: Option<&Report>,
+    recipe: &Digest,
+) -> [crate::cas::PlanWrite; 2] {
+    let mut check = crate::cas::PlanWrite::default();
+    let mut build = crate::cas::PlanWrite::default();
+    crate::diag::prepare_unit_plan(job, store, manifest, report, recipe, &mut check);
+    crate::direct_test::prepare_unit_plan(job, store, manifest, report, recipe, &mut build);
+    [check, build]
+}
+
 /// Look for a recorded result that holds here and put its files in place.
 /// For a whole build, `tree` leaves files that already hold the right bytes
 /// and writes the others on several threads.
@@ -1467,8 +1482,8 @@ fn search(
         if job.scope == Scope::Unit && !job.tool {
             #[cfg(target_os = "linux")]
             {
-                crate::diag::refresh_from_hit(job, store, &manifest, recipe);
-                crate::direct_test::refresh_from_hit(job, store, &manifest, recipe);
+                let plans = prepare_unit_plans(job, store, &manifest, None, recipe);
+                store.put_unit_plans(&plans);
             }
         }
         if tree {
@@ -6965,9 +6980,29 @@ pub fn record(
         (_, _, true) => "Rust compiler",
         _ => "compiler probe",
     };
+    // Prepare outside the writer, after observing the complete unit. The
+    // same plans can accompany a retry because re-staging verifies each
+    // output against this manifest before publishing anything.
+    #[cfg(target_os = "linux")]
+    let unit_plans = (job.scope == Scope::Unit && !job.tool)
+        .then(|| prepare_unit_plans(job, store, &manifest, Some(report), recipe));
+    #[cfg(target_os = "linux")]
+    let plans = unit_plans
+        .as_ref()
+        .map_or(&[][..], |plans| plans.as_slice());
+    #[cfg(not(target_os = "linux"))]
+    let plans = &[];
     let mut stored = Err("an output was evicted while it was being recorded".into());
     for attempt in 0..3 {
-        match store.commit_with_missing(producer, recipe, &manifest, &detail, cost, &mut staged) {
+        match store.commit_with_missing(
+            producer,
+            recipe,
+            &manifest,
+            &detail,
+            cost,
+            &mut staged,
+            plans,
+        ) {
             Ok(crate::cas::CommitOutcome::Stored(key)) => {
                 stored = Ok(Some(key));
                 break;
@@ -8376,19 +8411,6 @@ pub fn finish(
                     }
                 ),
             );
-            if job.scope == Scope::Unit && !job.tool {
-                #[cfg(target_os = "linux")]
-                {
-                    crate::diag::record_from_unit(job, store, manifest, Some(report), recipe);
-                    crate::direct_test::record_from_unit(
-                        job,
-                        store,
-                        manifest,
-                        Some(report),
-                        recipe,
-                    );
-                }
-            }
             if job.scope == Scope::Build {
                 // What a later build could start from this one by.
                 let of_scripts = |pick: fn(&Script) -> usize| -> usize {

@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · share capacity trimming and publish unit plans together
+
+On 0.22.40 a shared host saw 31-second waits. In one 151-second sample with no capacity eviction, sync accounted for 50.5 of 122.2 seconds holding the writer. The following sample included 7,613 evictions. A slow publication alone does not identify the cause. Publication logs now time variant trimming, capacity eviction and file removal separately. A failed sync stays due for the next writer. Two ineffective libmdbx settings required an already open environment and were removed.
+
+Automatic eviction meets the budget immediately and shares the remaining work down to 90% across publications. A test one result over a 2,048-entry budget previously removed 206 equal-sized entries in one transaction. It now removes 64, 64, 64 and 14 across four. A reduced budget still reclaimed all 243 entries needed to fit at once. Metadata permit tests now get a signal after ticket locking. Reading the queue outside the admission lock could remove a ticket still being created.
+
+Two paired cold debug builds on a 64-processor x86_64 Linux 7.3.4 Btrfs host with Rust 1.100.1, load 133–184, used 40 path dependencies and one executable, eight jobs, separate caches, whole builds and busy backoff disabled. Publishing the diagnostic and linked test plans with the unit eliminated all 82 separate plan writes per build. Wall times for 0.22.40 and this change were 11.25 and 8.37 seconds, then 36.72 and 27.81 seconds. Three fresh-target repeats per build each had 44 hits and no writer operations. Every program ran and checked its answer. Waits varied in both directions under load.
+
 ## 2026-12-11 · checks between saves
 
 One warm check spent 1.84 seconds synchronizing the MDBX lock file on open. Automatic watchers now keep the cache open between checks. In `bench/feedback.py` on the same host as below, a three-cycle trace counted two synchronous lock-file flushes instead of 14. In a separate paired run of 20 cycles at load 130–143, the two-crate debug workspace’s median save-to-diagnostic time was 487 ms with the open handle and 566 ms without. Idle proportional memory rose by 732 KiB. The watcher test checks that the idle process holds no install lock.

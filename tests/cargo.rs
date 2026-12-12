@@ -11310,6 +11310,30 @@ fn diag_explicit_files_scope_targets_and_chain_workspace_crates() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn cold_linked_units_publish_their_plans_without_another_writer() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let trace = p.temp.path().join("writer.log");
+    success(p.command().env("JATO_LOG", &trace).args(["build", "-q"]));
+    let log = fs::read_to_string(trace).unwrap();
+    assert!(log.contains("prepared CheckPlan pkg=leaf "), "{log}");
+    assert!(log.contains("[index-trim] operation=publish "), "{log}");
+    assert!(
+        !log.contains("[index-writer] operation=check_plans "),
+        "{log}"
+    );
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n");
+    let forced = p.count("index_forced_syncs");
+    p.run(&["gc"]);
+    assert_eq!(p.count("index_forced_syncs"), forced + 1);
+    assert!(p.count("index_syncs") > forced);
+    assert_eq!(p.count("index_sync_failures"), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
     if !observes() {
         return;
