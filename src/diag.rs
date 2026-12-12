@@ -43,7 +43,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CHECK_PLAN_VERSION: u32 = 2;
+// Version 2 did not bind direct checks to the flags supplied to Cargo.
+// Only diagnostic plans change. Cargo and individual unit recipes still hold.
+const CHECK_PLAN_VERSION: u32 = 3;
+
+fn cargo_build_env() -> Digest {
+    let mut h = blake3::Hasher::new_derive_key("jato diagnostic Cargo environment v1");
+    crate::command::hash_cargo_build_env(&mut h);
+    *h.finalize().as_bytes()
+}
 const DIAG_RMETA_VERSION: u32 = 2;
 const DIAG_VERDICT_VERSION: u32 = 2;
 const DIAG_SLOW_GOAL_SECS: u64 = 600;
@@ -189,6 +197,7 @@ struct CheckPlan {
     externs: Vec<PlanExtern>,
     target_deps: Vec<TargetDep>,
     guard_files: Vec<GuardFile>,
+    cargo_env: Digest,
     watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     captured_target_dir: PathBuf,
     /// `command::state_recipe` key for Jato's CAS-stored `rustc` incremental
@@ -262,6 +271,7 @@ impl CheckPlan {
                 }
             }
         }
+        h.update(&self.cargo_env);
         h.update(&(self.watched_env.len() as u64).to_le_bytes());
         for (k, v) in &self.watched_env {
             h.update(&(k.len() as u64).to_le_bytes());
@@ -409,6 +419,7 @@ impl CheckPlan {
                 None => buf.push(0),
             }
         }
+        buf.extend_from_slice(&self.cargo_env);
         buf.extend_from_slice(&(self.watched_env.len() as u32).to_le_bytes());
         for (k, v) in &self.watched_env {
             push_bytes(&mut buf, k);
@@ -569,6 +580,7 @@ impl CheckPlan {
                 digest,
             });
         }
+        let cargo_env = digest_v(&mut cur)?;
         let n_watched = u32_v(&mut cur)? as usize;
         let mut watched_env = Vec::with_capacity(n_watched.min(1024));
         for _ in 0..n_watched {
@@ -616,6 +628,7 @@ impl CheckPlan {
             externs,
             target_deps,
             guard_files,
+            cargo_env,
             watched_env,
             captured_target_dir,
             state_recipe,
@@ -938,7 +951,8 @@ pub(crate) fn artifact_crate_name(rel_path: &Path) -> Option<(&str, &str)> {
 /// truncates a crate's transitive dependency set or drops its incremental
 /// option mark.
 fn enrich_plan_from_existing(plan: &mut CheckPlan, existing: &CheckPlan, store: &Store) {
-    if existing.produced_stem != plan.produced_stem
+    if existing.cargo_env != plan.cargo_env
+        || existing.produced_stem != plan.produced_stem
         || existing.produced_rmeta_digest != plan.produced_rmeta_digest
         || existing.is_metadata_only != plan.is_metadata_only
     {
@@ -2052,6 +2066,7 @@ pub fn prepare_unit_plan(
         externs,
         target_deps: target_deps_map.into_values().collect(),
         guard_files,
+        cargo_env: cargo_build_env(),
         watched_env,
         captured_target_dir: canon_target.clone(),
         state_recipe: (is_metadata_only && job.state_travels())
@@ -4596,6 +4611,7 @@ fn live_dependency_matches(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GuardFailure {
     Compiler,
+    CargoEnvironment,
     Input(usize),
     Environment,
 }
@@ -4804,6 +4820,7 @@ fn plan_guards_valid(
 /// Keep links, directory checks and observed script inputs independent.
 #[derive(Default)]
 struct SharedGuards {
+    cargo_env: Option<Digest>,
     compiler: Option<(OsString, Option<[u64; 4]>)>,
     contents: HashMap<OsString, Option<Digest>>,
 }
@@ -4857,6 +4874,13 @@ fn plan_guard_failure(
     };
     if stamp != Some(plan.rustc_stamp) {
         return Some(GuardFailure::Compiler);
+    }
+    let current = match &mut shared {
+        Some(cache) => *cache.cargo_env.get_or_insert_with(cargo_build_env),
+        None => cargo_build_env(),
+    };
+    if plan.cargo_env != current {
+        return Some(GuardFailure::CargoEnvironment);
     }
     // 2. Verify structural workspace/package files unchanged via lock-free stamps.
     for (index, guard) in plan.guard_files.iter().enumerate() {
@@ -5076,7 +5100,7 @@ fn refresh_fresh_plans(
         if program_stamp(&plan.program) != Some(plan.rustc_stamp) {
             continue;
         }
-        if !watched_env_valid(&plan.watched_env) {
+        if plan.cargo_env != cargo_build_env() || !watched_env_valid(&plan.watched_env) {
             continue;
         }
         if plan_sources_changed(plan, workspace_root, stamps, &empty_bufs) {
@@ -5246,6 +5270,7 @@ fn parse_rustc_json_diagnostics(
                     || text.starts_with("couldn't find file") && text.contains("/build/"))
                     && text.contains("/out/")
                     || text.starts_with("extern location for ") && text.contains("does not exist")
+                    || crate::command::crate_id_collision(text)
                     || text.contains("can't find crate"))
             {
                 // Keep only the first relevant compiler message, without
@@ -6119,6 +6144,9 @@ fn try_direct_diag(
         if let Some(failure) = loaded[idx].guard_failure {
             return Ok(match failure {
                 GuardFailure::Compiler => DirectOutcome::fallback("compiler stamp changed"),
+                GuardFailure::CargoEnvironment => {
+                    DirectOutcome::fallback("Cargo build environment changed")
+                }
                 GuardFailure::Environment => DirectOutcome::fallback("watched environment changed"),
                 GuardFailure::Input(index) => {
                     let path = &plans[idx].guard_files[index].rel_path;
@@ -7088,6 +7116,11 @@ fn try_direct_diag(
                     ));
                 }
                 RustcFallback::Extern { code, message } => {
+                    let reason = if crate::command::crate_id_collision(&message) {
+                        "direct rustc reported colliding crate identities"
+                    } else {
+                        "direct rustc reported missing extern/metadata"
+                    };
                     let compiler = CompilerFailure {
                         target: plan_target_label(plans[item.idx]),
                         code,
@@ -7096,7 +7129,7 @@ fn try_direct_diag(
                     crate::command::log("diag", &compiler);
                     return Ok(DirectOutcome::Fallback(DiagFallback {
                         compiler: Some(Box::new(compiler)),
-                        ..DiagFallback::new("direct rustc reported missing extern/metadata")
+                        ..DiagFallback::new(reason)
                     }));
                 }
                 RustcFallback::None => {}
@@ -7953,12 +7986,14 @@ fn fallback_counter(reason: &str) -> &'static str {
         "missing upstream workspace CheckPlan" => "diag_fb_upstream_plan",
         "proc-macro crate requires Cargo" => "diag_fb_proc_macro",
         "structural guard file changed"
+        | "Cargo build environment changed"
         | "compiler stamp changed"
         | "watched environment changed" => "diag_fb_guard",
         "missing dependency object in CAS" | "could not verify a generated file in OUT_DIR" => {
             "diag_fb_missing_cas"
         }
-        "direct rustc reported missing extern/metadata" => "diag_fb_rustc_extern",
+        "direct rustc reported missing extern/metadata"
+        | "direct rustc reported colliding crate identities" => "diag_fb_rustc_extern",
         "direct rustc reported incremental/MIR cache mismatch" => "diag_fb_rustc_inc",
         "requested file not covered by CheckPlan depfile" => "diag_fb_uncovered",
         _ => "diag_fb_rustc_failed",
@@ -8715,6 +8750,7 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
+            cargo_env: cargo_build_env(),
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "demo".into(),
@@ -9068,6 +9104,7 @@ mod tests {
         fs::write(&fake_bin, b"bin").unwrap();
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
+            cargo_env: cargo_build_env(),
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "demo".into(),
@@ -9282,6 +9319,7 @@ mod tests {
         let exe_stamp = program_stamp(&exe).unwrap();
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
+            cargo_env: cargo_build_env(),
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "demo".into(),
@@ -9459,6 +9497,7 @@ exclude = ["crates/skipped"]
 
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
+            cargo_env: cargo_build_env(),
             recorded_at_secs: 0,
             is_clippy: true,
             package_name: "app".into(),
@@ -9606,6 +9645,7 @@ exclude = ["crates/skipped"]
         // Clean `vdep` plan under stem `libvdep-bbbb2222bbbb2222`.
         let vdep_plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
+            cargo_env: cargo_build_env(),
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "vdep".into(),
@@ -9645,6 +9685,7 @@ exclude = ["crates/skipped"]
         // `unverified_ws_dep_fallback`.
         let app_plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
+            cargo_env: cargo_build_env(),
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "app".into(),

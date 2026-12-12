@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.48
+
+Two libraries built with the same crate identity reproduced a direct diagnostic that survived a fix to `CARGO_ENCODED_RUSTFLAGS`. Cargo passed with the corrected flags. Record a digest of the caller's build environment in version 3 diagnostic plans. Check it before reuse, enrichment or refreshing fresh artifacts. Let Cargo confirm a collision from the direct compiler. The original SQLx report did not identify which metadata conflicted.
+
+Exercised an upgrade from .47. An unchanged Cargo check passed while the old direct plan remained unavailable. Editing and compiling the crate restored the direct check. Plain, encoded, build and target-specific Rust flags each activated a real compile error that a previously clean check could have missed. Removing each override restored the clean direct result.
+
+Formatting and Clippy passed. The default, kernel-only and packed locked runs each passed 194 unit tests, 212 Cargo integration tests and the mount check in 40 fresh processes with mold 3.0.0 and nightly-2026-11-14 available. Repeated the upgrade, two-test rotation and nested cross-build with the optimized .48 binary. All executables and embedded bytes checked out. Each selection in the rotation needed at most one Cargo pass.
+
+Additional .47 qualification used 96 packages and nightly-2026-11-14. A build script ran nested Cargo with rust-lld for x86_64 and AArch64 musl, copied both programs to `OUT_DIR` and exported their paths. Tested a .43 upgrade, backdated edits, a partial restore into an empty target and an edit to the nested program. The copies and embedded bytes matched the nested outputs throughout all eight builds in each of the default, kernel-only and packed runs. The native copy also ran. A separate server and two-test rotation checked 97 fingerprints before Cargo after eviction and needed one pass.
+
 ## 2026-12-12 · Jato 0.22.47
 
 A real build script wrote two files and the library included both. Removing one file before a library edit made both direct diagnostics and direct tests report the other file missing. Redirecting `OUT_DIR` had hidden its live sibling. A second case passed the missing filename through `cargo:rustc-env` and still tried to read the original path. Complete the private directory with verified copies of observed siblings and redirect exact recorded paths in compiler launches and probes. Only direct results with a redirected `OUT_DIR` get a new fingerprint.

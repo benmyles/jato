@@ -12744,6 +12744,103 @@ fn diag_recovers_a_missing_cached_dependency_only_from_verified_live_bytes() {
 }
 
 #[test]
+fn diag_rejects_stale_cargo_flags_and_confirms_crate_collisions_with_cargo() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let main = p.root.join("src/main.rs");
+    write(&main, "fn main() {}");
+    let build = |alias: &str, value: u32, metadata: &str| {
+        let src = p.temp.path().join(format!("{alias}.rs"));
+        let lib = p.temp.path().join(format!("lib{alias}.rlib"));
+        write(&src, &format!("pub fn read() -> u32 {{ {value} }}"));
+        success(
+            Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .current_dir(&p.root)
+                .args(["--crate-type=rlib", "--crate-name=common"])
+                .arg(format!("-Cmetadata={metadata}"))
+                .arg(src)
+                .arg("-o")
+                .arg(&lib),
+        );
+        lib
+    };
+    let one = build("one", 1, "same");
+    let two = build("two", 2, "same");
+    let fixed = build("fixed", 2, "different");
+    let command = |second: &Path| {
+        let mut cmd = p.command();
+        cmd.env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            format!(
+                "--extern\x1fone={}\x1f--extern\x1ftwo={}",
+                one.display(),
+                second.display()
+            ),
+        );
+        cmd
+    };
+    // Both libraries are unused during the original check. The edit asks
+    // rustc to load both for the first time.
+    success(command(&two).arg("check"));
+    write(
+        &main,
+        "extern crate one; extern crate two; fn main(){ let _ = one::read() + two::read(); }",
+    );
+    let direct = |second: &Path| -> Value {
+        let out = output_retry_etxtbsy(command(second).args([
+            "diag",
+            "--json",
+            "--no-fallback",
+            "src/main.rs",
+        ]));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let ambiguous = direct(&two);
+    assert_eq!(ambiguous["compiler_check"], "incomplete");
+    assert!(
+        ambiguous["direct_compiler_error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("colliding StableCrateId")
+    );
+    let changed = direct(&fixed);
+    assert_eq!(
+        changed["fallback_reason"],
+        "Cargo build environment changed"
+    );
+    assert!(changed.get("direct_compiler_error").is_none());
+    assert_eq!(p.count("diag_cargo"), 0);
+    // A genuine collision must still be visible in Cargo's verdict.
+    let args = ["diag", "--json", "src/main.rs"];
+    let real = output_retry_etxtbsy(command(&two).args(args));
+    assert_eq!(real.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&real.stdout).unwrap();
+    assert_eq!(report["compiler_check"], "failed");
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("colliding StableCrateId")
+    );
+    let repaired = success(command(&fixed).args(args));
+    let report: Value = serde_json::from_slice(&repaired.stdout).unwrap();
+    assert_eq!(report["compiler_check"], "passed");
+    assert!(report["diagnostics"].as_array().unwrap().is_empty());
+    success(command(&fixed).args(["diag", "--no-fallback", "src/main.rs"]));
+}
+
+#[test]
 fn diag_names_the_direct_compiler_error_without_starting_cargo() {
     if !observes() {
         return;

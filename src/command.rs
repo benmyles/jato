@@ -153,6 +153,40 @@ pub fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
     hash.update(bytes);
 }
 
+/// Hash Cargo's caller-side overrides before Cargo consumes them. A compiler
+/// may never see the original environment, even when it changes the arguments.
+/// Keep this order and encoding identical for existing direct-test bindings.
+pub(crate) fn hash_cargo_build_env(h: &mut blake3::Hasher) {
+    let mut env_affecting: Vec<(Vec<u8>, Vec<u8>)> = env::vars_os()
+        .filter_map(|(k, v)| {
+            let kb = k.as_bytes();
+            let relevant = matches!(
+                kb,
+                b"RUSTFLAGS"
+                    | b"CARGO_ENCODED_RUSTFLAGS"
+                    | b"CARGO_BUILD_RUSTFLAGS"
+                    | b"CARGO_BUILD_TARGET"
+                    | b"RUSTUP_TOOLCHAIN"
+                    | b"RUSTC"
+            ) || kb.starts_with(b"CARGO_PROFILE_")
+                || (kb.starts_with(b"CARGO_TARGET_") && kb.ends_with(b"_RUSTFLAGS"));
+            relevant.then(|| (kb.to_vec(), v.as_bytes().to_vec()))
+        })
+        .collect();
+    env_affecting.sort();
+    h.update(&(env_affecting.len() as u64).to_le_bytes());
+    for (k, v) in env_affecting {
+        field(h, &k);
+        field(h, &v);
+    }
+}
+
+pub(crate) fn crate_id_collision(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.contains("found crates (") && line.contains(") with colliding StableCrateId values")
+    })
+}
+
 /// A command as it was asked for.
 pub struct Request {
     pub program: OsString,

@@ -1238,28 +1238,7 @@ impl DirectTestArgs {
         );
         // Hash build-affecting environment overrides so RUSTFLAGS /
         // CARGO_PROFILE_* / CARGO_BUILD_TARGET changes never reuse a binding.
-        let mut env_affecting: Vec<(Vec<u8>, Vec<u8>)> = env::vars_os()
-            .filter_map(|(k, v)| {
-                let kb = k.as_bytes();
-                let relevant = matches!(
-                    kb,
-                    b"RUSTFLAGS"
-                        | b"CARGO_ENCODED_RUSTFLAGS"
-                        | b"CARGO_BUILD_RUSTFLAGS"
-                        | b"CARGO_BUILD_TARGET"
-                        | b"RUSTUP_TOOLCHAIN"
-                        | b"RUSTC"
-                ) || kb.starts_with(b"CARGO_PROFILE_")
-                    || (kb.starts_with(b"CARGO_TARGET_") && kb.ends_with(b"_RUSTFLAGS"));
-                relevant.then(|| (kb.to_vec(), v.as_bytes().to_vec()))
-            })
-            .collect();
-        env_affecting.sort();
-        h.update(&(env_affecting.len() as u64).to_le_bytes());
-        for (k, v) in env_affecting {
-            feed(&mut h, &k);
-            feed(&mut h, &v);
-        }
+        crate::command::hash_cargo_build_env(&mut h);
         h.finalize().as_bytes()[..16].try_into().unwrap()
     }
 }
@@ -2962,11 +2941,14 @@ fn classify_rustc_failure(stderr: &[u8]) -> BuildRustcFallback {
         || text.contains("error[E0460]")
         || text.contains("error[E0462]")
         || text.contains("error[E0464]")
+        || text.contains("error[E0786]")
+        || crate::command::crate_id_collision(&text)
         || text.contains("error[E0523]")
         || text.contains("can't find crate")
         || text.contains("required to be available in rlib format")
         || text.contains("found possibly newer version")
         || text.contains("cannot find -l")
+        || (text.contains("extern location for ") && text.contains("does not exist"))
         || (text.contains("couldn't read") && text.contains("/out/"))
     {
         BuildRustcFallback::ExternOrLinker
@@ -5252,6 +5234,12 @@ mod tests {
         assert_eq!(
             classify_rustc_failure(
                 b"error[E0460]: found possibly newer version of crate `pdf_inspector` which `shiftup_pdf` depends on"
+            ),
+            BuildRustcFallback::ExternOrLinker
+        );
+        assert_eq!(
+            classify_rustc_failure(
+                b"error: found crates (`x` and `x`) with colliding StableCrateId values"
             ),
             BuildRustcFallback::ExternOrLinker
         );

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [ ] Measure direct plan recovery after upgrading a populated workspace. Investigate whether verified unit records can supply the missing environment guard when Cargo leaves an unchanged dependency fresh.
+- [ ] Compare a real worktree's colliding crate identities with Cargo's dependency selection. Check transitive metadata in the direct compiler's search paths.
 - [ ] Measure whole-build misses when a release build restores into an empty target and a subsequent test expects the empty `release/examples` directory. Preserve checks on every directory a script or compiler listed.
 - [ ] Check the next slow missing-metadata diagnostic against the new phase timings and compiler detail. The original report did not identify the unavailable artifact.
 - [ ] Compare shared-cache writer holds and end-of-build flush times across deployed Olo and ShiftUp gates. Break down the remaining time inside publication by object adoption, trim, commit and sync.
@@ -16,9 +18,14 @@
 - [ ] Compare recorder waits on concurrent large builds with the new staging directories. Check whether state cleanup still dominates after the index writer is released.
 - [ ] Compare post-Cargo waits on large, unrelated crates and shared recipes in real gates. Check link preparation, work products, cleanup and writer waits separately.
 - [ ] Measure guard validation, compiler and Cargo time separately on a large worktree when a structural input changes.
-- [ ] Verify a nested cross-build that copies two executables into `OUT_DIR` after a partial restore on a large workspace.
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
 - [ ] Measure second-pass frequency with overlapping BDD selections. Compare remaining rejected markers with verified compiler inputs and outputs.
+
+## 0.22.48
+
+- [x] Reject direct plans recorded with different Cargo flags. Verify that correcting an external library flag clears a false crate identity collision.
+- [x] Have Cargo confirm crate identity collisions from direct checks and tests. Exercise a real collision and retain Cargo's error.
+- [x] Exercise nested Cargo cross-compilation for two musl targets with partial restores in a populated and an empty target.
 
 ## 0.22.47
 
