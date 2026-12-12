@@ -77,7 +77,9 @@ fn main() {
 (root / "next.rs").write_text("""
 fn main() {
     if let Some(gate) = std::env::var_os("NEXT_GATE") {
-        while !std::path::Path::new(&gate).exists() { std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let gate = std::path::Path::new(&gate);
+        std::fs::write(gate.with_extension("waiting"), "").unwrap();
+        while !gate.exists() { std::thread::sleep(std::time::Duration::from_millis(5)); }
     }
     println!("next test binary ran");
 }
@@ -205,12 +207,15 @@ gate = base / "finish-next"
 with run_test("helper-pid", NEXT_GATE=str(gate)) as (proc, holder, marker):
     helper = wait_for("no surviving-task helper", lambda: helper_pid(proc))
     parent = marker.with_suffix(".parent").read_text()
-    assert not Path(f"/proc/{parent}").exists(), "direct child was not reaped"
+    wait_for("direct child was not reaped", lambda: not Path(f"/proc/{parent}").exists())
+    wait_for("second test never reached its gate", gate.with_suffix(".waiting").is_file, 30)
     os.kill(holder, signal.SIGKILL)
     wait_for("observer helper still exists", lambda: not Path(f"/proc/{helper}").exists())
     assert proc.poll() is None
     gate.touch()
-    out, err = proc.communicate(timeout=2)
+    # The helper is already gone. Allow the same time for suite shutdown
+    # as the other cases, including Cargo and cache bookkeeping.
+    out, err = proc.communicate(timeout=8)
     assert proc.returncode != 0 and b"next test binary ran" in out, (out, err)
 
 for case in ("tail", "steady"):

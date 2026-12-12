@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-12 · synchronize the test runner cleanup fixture
+
+A busy local run timed out two seconds after releasing the second test binary, after the observer helper had already exited. The fixture now waits for the second binary to reach its gate and for the direct child to be reaped, then requires the helper to exit while the second binary stays blocked. The separate shutdown deadline matches the eight seconds used for the other cases. The fixture and the cross-checkout settings test both passed in the default, kernel observation and packed modes with a fixed Jato executable.
+
 ## 2026-12-12 · exercise a staging lock inherited across fork
 
 The stable CI run at 090f177 found a simulated abandoned stage still present just after the test closed its owner. Another test forking before close can retain the same open file description until exec. A duplicate descriptor reproduced the failure deterministically. The test now checks that the retry and sweep preserve the files until an explicit unlock, then requires immediate reclamation. The test passed 100 repetitions and the full unit suite. Production cleanup is unchanged.
