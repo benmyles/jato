@@ -4595,6 +4595,7 @@ enum DirectOutcome {
 struct DiagFallback {
     reason: &'static str,
     upstream_crate: Option<String>,
+    missing_dependency: Option<PathBuf>,
 }
 
 impl DiagFallback {
@@ -4602,6 +4603,9 @@ impl DiagFallback {
         payload["fallback_reason"] = json!(self.reason);
         if let Some(name) = &self.upstream_crate {
             payload["upstream_crate"] = json!(name);
+        }
+        if let Some(path) = &self.missing_dependency {
+            payload["missing_dependency"] = json!(path.to_string_lossy());
         }
     }
 }
@@ -4611,6 +4615,7 @@ impl DirectOutcome {
         Self::Fallback(DiagFallback {
             reason,
             upstream_crate: None,
+            missing_dependency: None,
         })
     }
 
@@ -4618,8 +4623,41 @@ impl DirectOutcome {
         Self::Fallback(DiagFallback {
             reason: "missing upstream workspace CheckPlan",
             upstream_crate: name.map(str::to_owned),
+            missing_dependency: None,
         })
     }
+}
+
+/// Stamps expire independently of the files they describe. A missing
+/// stamp can be recovered from the live bytes. Never infer an archive's
+/// contents from its size or the checkout where it was compiled.
+fn live_dependency_matches(
+    path: &Path,
+    size: u64,
+    digest: Digest,
+    stamps: &crate::stamps::StampCache,
+    allow_read: bool,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != size {
+        return false;
+    }
+    let before = Stamp::of(&meta);
+    if let Some(known) = stamps.get(&before) {
+        return known == digest;
+    }
+    if allow_read
+        && let Ok((actual, read, _)) = scan::digest_file(path, &[])
+        && actual == digest
+        && read == before
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && Stamp::of(&m) == read)
+    {
+        stamps.put(&read, actual);
+        return true;
+    }
+    false
 }
 
 struct LoadedPlan {
@@ -6186,27 +6224,15 @@ fn try_direct_diag(
                 }
                 continue;
             }
-            // Check whether the checkout's own `effective_target` already has
-            // this exact artifact on disk (30 ns stamp check).
-            let live_path = effective_target.join(&mat_rel);
-            let live_matches = if force_materialize {
-                false
-            } else if let Ok(meta) = fs::symlink_metadata(&live_path)
-                && meta.is_file()
-                && meta.len() == want_size
+            if !force_materialize
+                && live_dependency_matches(
+                    &effective_target.join(&mat_rel),
+                    want_size,
+                    want_digest,
+                    stamps,
+                    !unverified_ws_dep,
+                )
             {
-                let s = Stamp::of(&meta);
-                stamps.get(&s) == Some(want_digest)
-                    || (effective_target == plan.captured_target_dir
-                        && mat_rel.extension() == Some(OsStr::new("rlib"))
-                        && mat_rel
-                            .file_stem()
-                            .and_then(OsStr::to_str)
-                            .is_none_or(|st| !by_stem.contains_key(st)))
-            } else {
-                false
-            };
-            if live_matches {
                 continue;
             }
             if unverified_ws_dep {
@@ -6218,7 +6244,19 @@ fn try_direct_diag(
             // Cold worktree or missing dep: materialize directly from CAS via reflink!
             let dest = overlay_target.join(&mat_rel);
             if !store.materialize_raw_object(&want_digest, want_size, want_mode, &dest)? {
-                return Ok(DirectOutcome::fallback("missing dependency object in CAS"));
+                crate::command::log(
+                    "diag",
+                    format_args!(
+                        "missing dependency for {}: {}",
+                        plan.crate_name,
+                        mat_rel.display()
+                    ),
+                );
+                return Ok(DirectOutcome::Fallback(DiagFallback {
+                    reason: "missing dependency object in CAS",
+                    upstream_crate: None,
+                    missing_dependency: Some(mat_rel),
+                }));
             }
             if let Some(parent) = mat_rel.parent() {
                 materialized_dirs.insert(parent.to_path_buf());
@@ -8265,6 +8303,12 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 eprintln!(
                     "Diagnostics incomplete: {reason}. Cargo fallback disabled by --no-fallback."
                 );
+                if let Some(path) = &fallback.missing_dependency {
+                    eprintln!(
+                        "Missing dependency in the target and cache: {}",
+                        path.display()
+                    );
+                }
                 if let Some(name) = &fallback.upstream_crate {
                     eprintln!(
                         "No verified plan for upstream crate {name:?}. When Cargo may run, retry without --no-fallback."
@@ -9187,6 +9231,30 @@ exclude = ["crates/skipped"]
         );
         assert!(started.elapsed() < Duration::from_secs(6));
         assert!(!budget.was_slow_reported());
+    }
+
+    #[test]
+    fn live_archive_requires_exact_content_after_stamp_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("cache")).unwrap();
+        let path = dir.path().join("libdep.rlib");
+        let expected = *blake3::hash(b"good").as_bytes();
+        let matches = |read| live_dependency_matches(&path, 4, expected, store.stamps(), read);
+        fs::write(&path, b"fake").unwrap();
+        assert!(!matches(true));
+        fs::write(&path, b"good").unwrap();
+        assert!(!matches(false));
+        assert!(matches(true));
+        assert!(matches(false));
+        let link = dir.path().join("symlink.rlib");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(!live_dependency_matches(
+            &link,
+            4,
+            expected,
+            store.stamps(),
+            true
+        ));
     }
 
     #[test]

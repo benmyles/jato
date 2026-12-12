@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.41
+
+This release reduces shared index writes, stages fewer duplicate outputs and reuses the build index when running tests. Existing cache records remain usable. If a Cargo target runner was configured with dotted keys, quoted target names or the legacy configuration filename, Jato now leaves execution to that runner. A rejection from the runner can surface even when a previous Jato version replayed a pass.
+
 ## Upgrading to 0.22.34
 
 When `jato test --no-run` rebuilds a recorded test, Jato keeps the previous executable at the path Cargo reported and invalidates the test’s Cargo fingerprint. A compile error before linking leaves the previous executable runnable. A cache hit replaces an executable by atomic rename. On a fresh compilation, Cargo and the configured linker control the final replacement. To run one specific revision throughout a scenario, keep a per-run copy.
@@ -221,6 +225,8 @@ Use `--no-fallback` when a between-edits check must leave Cargo builds to your g
 
 `missing upstream workspace CheckPlan` means Jato could not verify a workspace dependency for this check. An existing metadata file may describe an older revision. When Jato can identify the crate, the incomplete text report names it and JSON includes `upstream_crate` alongside the same `fallback_reason`, including when a Cargo fallback runs. To obtain a verdict and let Jato record the required compilation, repeat the same diagnostic command without `--no-fallback` when Cargo and its build scripts may run. A compatible verified plan from another worktree can also supply the dependency.
 
+For `missing dependency object in CAS`, the JSON field `missing_dependency` names the file relative to the target directory. Jato can verify a live dependency against its recorded digest when the cached file stamp has expired. A changed file of the same size cannot substitute for it. If neither the target nor the cache has a verified copy, run the corresponding `jato check` or `jato clippy` with your project's usual flags to rebuild it.
+
 ---
 
 ## How It Works
@@ -331,7 +337,7 @@ When `publish_build_ms` is large, look for `whole-build recording record_ms=` in
 | `publish_ms` | Encode and publish the record, including writer waits and any retries after eviction. |
 | `cleanup_ms` | Save local build hints and release staging files. |
 
-`outputs` counts output paths under consideration. Of those, `read` needed a file read and `temps` needed a private staging file on the first attempt. An existing raw or compressed object can satisfy a read without creating a temporary file. A retry after eviction still takes a new copy and verifies it against the recorded digest.
+`outputs` counts output paths under consideration. Of those, `read` needed a file read and `temps` needed a private staging file on the first attempt. An existing raw or compressed object can satisfy a read without creating a temporary file. When several outputs have identical bytes, workers can share a staging file once they know the digest. The cache limit charges each new object once, even if another command staged the same bytes. Each output retains its own path, encoding and permissions. A retry after eviction still takes a new copy and verifies it against the recorded digest.
 
 Local publishers can hard-link complete staging files into vacant object paths before requesting the writer. Under the lock, Jato checks whether another writer adopted the object and verifies the file identity before indexing it. A missing link or a filesystem without hard links falls back to a locked rename. Normal publication reserves a rotating cleanup scan at most once per second per cache by default. The scan runs outside the writer lock. Cleanup rechecks at most 64 deletion candidates under the lock and defers if another writer is busy.
 

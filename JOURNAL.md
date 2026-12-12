@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.41
+
+Local qualification passed formatting, Clippy with warnings denied, skill installation and both benchmark checks. Default, kernel-only observation and packed storage each passed 175 unit tests, 202 Cargo integration tests and the mount check in 40 fresh processes with upstream mold and the pinned nightly enabled.
+
+Two identical 10 KiB outputs made a 32 KiB cache reject a record that needed only one object. Admission now checks unique digests and counts bytes already published by another writer only if the object is gone at commit. Workers share one private copy when they know the digest before staging. Forced eviction retries still create independent copies.
+
+In a git checkout, a Cargo build script wrote 512 identical 4 KiB files and the program checked the last file's bytes. Four cold builds apiece, alternating order in pairs, compared optimized binaries from 43c83db and the staging change with two Cargo jobs, the dev profile, isolated caches and script caching disabled. Every repeat hit the whole build. Of 532 files read, temporary copies fell from 531 to 17. Median staging fell from 2,396 to 83.5 ms, cleanup from 1,046 to 9.5 ms and whole-build recording from 3,502 to 216 ms. Individual recording times varied from 168 to 8,327 ms on the baseline. Linux 7.3.4, Btrfs, 64 x86_64 CPUs, Rust 1.100.1, one-minute load 106–129. The integration test also restores 64 generated files with alternating permissions after a clean.
+
+Direct diagnostics returned exit 2 for a generated source replaced with an identical copy after its cache object disappeared. Jato now checks live bytes against the plan when the stamp is missing. An archive in its original checkout also needs proof of its contents. Changing a generated file without changing its length still refuses the direct check and reports the target-relative missing path. The unverified workspace guard remains in place.
+
 ## 2026-12-12 · let Cargo run configured test and program runners
 
 A two-binary test project ran a custom wrapper twice with Cargo. Jato skipped it twice when it was configured in `.cargo/config`, in a quoted target table or by a dotted key. A regression test warmed two passing tests and a program, configured a runner that rejects execution and saw Jato return success. The dispatcher now checks Cargo's preferred file in each directory and reads TOML before either injecting a runner or executing directly. It defers to Cargo for includes, external configuration files and configured build targets. The same parser replaces the handwritten test concurrency parser, which also mistook a literal dotted key for a nested setting.

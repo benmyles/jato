@@ -865,15 +865,28 @@ impl RestoreScratch {
 }
 
 /// Reusable per-worker buffers and zstd encoder for `stage_file` / `stage_many`.
-struct StageScratch {
+struct StageScratch<'a> {
+    batch: Option<&'a Mutex<HashSet<Digest>>>,
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
     enc: zstd::stream::raw::Encoder<'static>,
 }
 
-impl StageScratch {
+impl StageScratch<'_> {
+    // All workers publish together. Only one needs a private copy of a
+    // digest, even for different modes or encodings. Each worker still
+    // verifies its source and any failure invalidates the whole batch.
+    fn claim(&self, digest: Digest) -> bool {
+        self.batch.is_none_or(|seen| {
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(digest)
+        })
+    }
+
     fn new() -> io::Result<Self> {
         Ok(Self {
+            batch: None,
             in_buf: vec![0u8; 256 * 1024],
             out_buf: vec![0u8; 256 * 1024],
             enc: zstd::stream::raw::Encoder::new(PACK_LEVEL)?,
@@ -1157,7 +1170,7 @@ fn compress_single_pass(
     source: &mut File,
     out: &mut File,
     needles: &[&[u8]],
-    scratch: &mut StageScratch,
+    scratch: &mut StageScratch<'_>,
 ) -> io::Result<(Digest, u64, Vec<bool>)> {
     use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
     scratch.enc.reinit()?;
@@ -1223,7 +1236,7 @@ fn stage_file(
     force_temp: bool,
     file: &Path,
     roots: &Roots,
-    scratch: &mut StageScratch,
+    scratch: &mut StageScratch<'_>,
 ) -> Result<(Staged, Option<(Stamp, Digest)>)> {
     use std::os::unix::fs::MetadataExt;
     let spellings = roots.spellings();
@@ -1277,7 +1290,7 @@ fn stage_file(
             let existing = object_path(dir, &staged.digest, false);
             if !force_temp && existing.is_file() {
                 touch_path_now(&existing);
-            } else {
+            } else if scratch.claim(staged.digest) {
                 let mut out = staged.create_temp(dir)?;
                 out.write_all(&stored)?;
                 out.set_permissions(fs::Permissions::from_mode(0o444))?;
@@ -1340,22 +1353,25 @@ fn stage_file(
                 Some((packed, meta.len()))
             })
     };
-    if let Some((digest, names)) = checked.as_mut()
-        && let Some((packed, stored)) = existing(digest)
-    {
-        let final_stamp = verify_unchanged(
-            &mut source,
-            file,
-            before,
-            before_nlink,
-            digest,
-            &mut scratch.in_buf,
-        )?;
-        staged.digest = *digest;
-        staged.names = std::mem::take(names);
-        staged.packed = packed;
-        staged.stored = stored;
-        return Ok((staged, Some((final_stamp, *digest))));
+    if let Some((digest, names)) = checked.as_mut() {
+        let ready = existing(digest);
+        if ready.is_some() || !scratch.claim(*digest) {
+            let final_stamp = verify_unchanged(
+                &mut source,
+                file,
+                before,
+                before_nlink,
+                digest,
+                &mut scratch.in_buf,
+            )?;
+            staged.digest = *digest;
+            staged.names = std::mem::take(names);
+            if let Some((packed, stored)) = ready {
+                staged.packed = packed;
+                staged.stored = stored;
+            }
+            return Ok((staged, Some((final_stamp, *digest))));
+        }
     }
     if before.size <= TEXT_LIMIT || precheck {
         use std::io::Seek;
@@ -3976,6 +3992,10 @@ impl Store {
             .min(files.len() / 4 + 1)
             .min(fd_thread_cap());
         let dir = self.dir.clone();
+        // Recovery requests need an independent private copy at every
+        // requested position. Regular staging prefers any private copy
+        // of a digest at commit, regardless of completion order.
+        let batch = (!force_temp && files.len() > 1).then(|| Mutex::new(HashSet::new()));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let work = || -> Vec<(usize, Done)> {
             let mut done = Vec::new();
@@ -3989,6 +4009,7 @@ impl Store {
                     return done;
                 }
             };
+            scratch.batch = batch.as_ref();
             loop {
                 let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(file) = files.get(at) else {
@@ -4100,15 +4121,8 @@ impl Store {
     ) -> Result<CommitOutcome> {
         let (key, manifest) = record.encode_with_key(recipe)?;
         let limit = self.budget()?;
-        // Count only bytes not already kept in `objects/`: a whole build
-        // whose compilers already stored their outputs adds only its
-        // manifest and Cargo's small bookkeeping files.
-        let new_bytes: u64 = staged
-            .iter()
-            .filter(|s| s.temp.is_some())
-            .map(|s| s.stored)
-            .sum();
-        if new_bytes + (manifest.len() + detail.len()) as u64 > limit / 2 {
+        let metadata_bytes = (manifest.len() + detail.len()) as u64;
+        if metadata_bytes > limit / 2 {
             return Ok(CommitOutcome::TooLarge);
         }
         let dir = self.dir.clone();
@@ -4123,6 +4137,27 @@ impl Store {
             .chain(staged.iter().enumerate().filter(|(_, s)| !s.has_temp()))
             .filter_map(|(i, s)| unique.insert(s.digest).then_some(i))
             .collect();
+        // Reject oversized entries before linking any files. A private
+        // copy can already have been published by another command. Check
+        // the index only if those copies could change the decision.
+        let object_limit = limit / 2 - metadata_bytes;
+        let staged_bytes = outputs
+            .iter()
+            .take_while(|&&i| staged[i].has_temp())
+            .fold(0u64, |sum, &i| sum.saturating_add(staged[i].stored));
+        if staged_bytes > object_limit {
+            let ro = self.env.begin_ro()?;
+            let mut bytes = 0u64;
+            for &i in &outputs {
+                let output = &staged[i];
+                if output.has_temp() && !ro.exists(self.tables.objects, &output.digest)? {
+                    bytes = bytes.saturating_add(output.stored);
+                    if bytes > object_limit {
+                        return Ok(CommitOutcome::TooLarge);
+                    }
+                }
+            }
+        }
         let prepared: Vec<_> = outputs
             .iter()
             .filter_map(|&i| PreparedObject::link(&dir, &staged[i]))
@@ -4249,6 +4284,7 @@ impl Store {
         // retain the temporary names for the retry.
         let mut insert = Vec::new();
         let mut missing = Vec::new();
+        let mut new_bytes = 0u64;
         for i in outputs {
             let output = &staged[i];
             if wg.tx.exists(self.tables.objects, &output.digest)? {
@@ -4257,6 +4293,8 @@ impl Store {
             if !output.has_temp() && !object_path(&dir, &output.digest, output.packed).is_file() {
                 missing.push(output.digest);
             } else {
+                // Eviction since the read snapshot can change the charge.
+                new_bytes = new_bytes.saturating_add(output.stored);
                 insert.push(i);
             }
         }
@@ -4268,6 +4306,9 @@ impl Store {
         if !missing.is_empty() {
             return Ok(CommitOutcome::Missing(missing));
         }
+        if new_bytes > object_limit {
+            return Ok(CommitOutcome::TooLarge);
+        }
         let entry_id = index::insert_entry(
             &mut wg.tx,
             &self.tables,
@@ -4278,7 +4319,7 @@ impl Store {
             &manifest,
             detail,
         )?;
-        let metadata = ENTRY_OVERHEAD + (manifest.len() + detail.len()) as u64;
+        let metadata = ENTRY_OVERHEAD + metadata_bytes;
         let mut charge = metadata;
         let mut inserted = HashMap::new();
         for i in insert {
@@ -6977,6 +7018,114 @@ mod tests {
                 assert!(retry.has_temp());
                 fs::remove_file(path).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn admission_counts_each_new_object_once_even_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        store.set_budget(Some(32 * 1024)).unwrap();
+        let roots = Roots::default();
+        let src = dir.path().join("output");
+        fs::write(&src, [42; 10 * 1024]).unwrap();
+        let mut copies = vec![
+            store.stage(&src, &roots).unwrap(),
+            store.stage(&src, &roots).unwrap(),
+        ];
+        let mut second = vec![store.stage(&src, &roots).unwrap()];
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let mut manifest = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let output = |name: &str, file: &Staged| crate::manifest::Output {
+            root: crate::roots::TARGET,
+            path: name.into(),
+            digest: file.digest,
+            size: file.size,
+            mode: file.mode,
+            encoding: file.encoding,
+        };
+        manifest.outputs.push(output("a", &copies[0]));
+        manifest.outputs.push(output("b", &copies[1]));
+        assert!(
+            store
+                .commit("compiler", &[1; 32], &manifest, &detail, 1, &mut copies)
+                .unwrap()
+                .is_some()
+        );
+
+        // A concurrent build staged its own copy before the first commit.
+        fs::write(&src, [43; 10 * 1024]).unwrap();
+        second.push(store.stage(&src, &roots).unwrap());
+        manifest.outputs[1] = output("b", &second[1]);
+        assert!(
+            store
+                .commit("compiler", &[2; 32], &manifest, &detail, 1, &mut second)
+                .unwrap()
+                .is_some()
+        );
+
+        // Two genuinely new objects still exceed the half-cache limit.
+        let mut distinct = Vec::new();
+        for byte in [44, 45] {
+            fs::write(&src, [byte; 10 * 1024]).unwrap();
+            distinct.push(store.stage(&src, &roots).unwrap());
+        }
+        manifest.outputs = vec![output("a", &distinct[0]), output("b", &distinct[1])];
+        assert!(
+            store
+                .commit("compiler", &[3; 32], &manifest, &detail, 1, &mut distinct)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.candidates(&[3; 32]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parallel_staging_writes_one_copy_but_keeps_each_files_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let paths: Vec<_> = (0..64)
+            .map(|i| {
+                let path = dir.path().join(i.to_string());
+                fs::write(&path, [42; 4096]).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600 | (i & 1))).unwrap();
+                path
+            })
+            .collect();
+        let files: Vec<_> = paths.iter().map(|p| p.as_path()).collect();
+        for one_pass in [true, false] {
+            let outputs = store
+                .stage_many_with(&files, &Roots::default(), one_pass)
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(outputs.iter().filter(|s| s.has_temp()).count(), 1);
+            for (i, s) in outputs.iter().enumerate() {
+                assert_eq!(s.digest, *blake3::hash(&[42; 4096]).as_bytes());
+                assert_eq!(s.mode, 0o600 | (i as u32 & 1));
+            }
+        }
+        let retry = store.restage_many(&files[..2], &Roots::default());
+        assert!(retry.iter().all(|s| s.as_ref().unwrap().has_temp()));
+
+        let bytes = vec![0; TEXT_LIMIT as usize + 1];
+        for file in &files[..8] {
+            fs::write(file, &bytes).unwrap();
+        }
+        for packed in [false, true] {
+            store.clone = !packed;
+            store.force_packed = packed;
+            let large = store
+                .stage_many_with(&files[..8], &Roots::default(), false)
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let expected = *blake3::hash(&bytes).as_bytes();
+            assert!(large.iter().all(|s| s.digest == expected));
+            assert_eq!(large.iter().filter(|s| s.has_temp()).count(), 1);
         }
     }
 

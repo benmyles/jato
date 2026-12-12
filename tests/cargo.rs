@@ -2556,6 +2556,49 @@ fn an_edit_right_after_a_build_is_put_back_is_compiled() {
 }
 
 #[test]
+fn generated_copies_replay_with_their_own_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf, os::unix::fs::PermissionsExt};
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for i in 0..64 {
+        let path = out.join(format!("part-{i}"));
+        fs::write(&path, [42; 4096]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600 | (i & 1))).unwrap();
+    }
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}", env!("OUT_DIR")); }"#,
+    );
+    let build = || {
+        success(p.command().env("JATO_CACHE_SCRIPTS", "0").arg("build"));
+        let app = p.root.join("target/debug/app");
+        let out = PathBuf::from(String::from_utf8(success(&mut Command::new(app)).stdout).unwrap());
+        for i in 0..64 {
+            let path = out.join(format!("part-{i}"));
+            assert_eq!(fs::read(&path).unwrap(), [42; 4096]);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600 | (i & 1)
+            );
+        }
+    };
+    build();
+    p.clean();
+    build();
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+}
+
+#[test]
 fn a_build_recorded_once_is_filled_in_without_running_cargo() {
     if !observes() {
         return;
@@ -12101,6 +12144,77 @@ fn diag_no_fallback_leaves_cargo_build_scripts_for_an_explicit_check() {
     assert_eq!(report["fallback_reason"], "no recorded CheckPlan");
     assert!(marker.exists());
     assert!(p.count("diag_cargo") > 0);
+}
+
+#[test]
+fn diag_recovers_a_missing_cached_dependency_only_from_verified_live_bytes() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        println!("cargo:rerun-if-changed=build.rs");
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        std::fs::write(out.join("generated.rs"), "const VALUE:u32=123;").unwrap();
+    }"#,
+    );
+    let edit = |delta: u32| {
+        write(
+            p.root.join("src/main.rs"),
+            &format!(
+                r#"
+            include!(concat!(env!("OUT_DIR"),"/generated.rs"));
+            fn main() {{ println!("{{}}", VALUE + {delta}); }}
+        "#
+            ),
+        );
+    };
+    edit(0);
+    p.run(&["check"]);
+    let diag = ["diag", "--no-fallback", "--json", "src/main.rs"];
+    let first: Value = serde_json::from_slice(&p.run(&diag).stdout).unwrap();
+    assert_eq!(first["mode"], "rustc-direct");
+    let target = p.root.join("target");
+    let generated = ignore::WalkBuilder::new(&target)
+        .standard_filters(false)
+        .build()
+        .flatten()
+        .find(|entry| entry.file_name() == "generated.rs")
+        .unwrap()
+        .into_path();
+    let copy = generated.with_extension("copy");
+    fs::copy(&generated, &copy).unwrap();
+    fs::rename(copy, &generated).unwrap();
+    fs::rename(
+        p.temp.path().join("cache/objects"),
+        p.temp.path().join("old-objects"),
+    )
+    .unwrap();
+    edit(1);
+    let replay: Value = serde_json::from_slice(&p.run(&diag).stdout).unwrap();
+    assert_eq!(replay["compiler_check"], "passed");
+    assert_eq!(replay["mode"], "rustc-direct");
+
+    edit(2);
+    write(&generated, "const VALUE:u32=456;");
+    let refused = p.command().args(diag).output().unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(
+        report["fallback_reason"],
+        "missing dependency object in CAS"
+    );
+    assert_eq!(
+        report["missing_dependency"],
+        generated.strip_prefix(target).unwrap().to_str().unwrap()
+    );
+    assert_eq!(p.count("diag_cargo"), 0);
 }
 
 #[test]

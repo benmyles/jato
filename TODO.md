@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
+- [ ] Reproduce the second Cargo pass with overlapping BDD selections and compare the rejected fingerprints against each unit's verified inputs and outputs.
+
+## 0.22.41
+
+- [x] Stage identical buffered outputs once per batch and count only distinct new objects against the entry size limit. Check concurrent publication, independent restaging, packed storage and replay of different file modes.
+- [x] Verify live diagnostic dependencies after stamp loss and name a missing object in the incomplete report. Reject changed same-size files and preserve workspace plan checks.
+
 - [x] Respect custom Cargo runners in extensionless configuration, quoted target tables, dotted keys and arrays. Test runner rejection after a passing test and a successful run.
 - [x] Parse test concurrency settings as TOML so dots inside a quoted key stay literal.
 - [ ] Measure how often configured build targets and external configuration files require native Cargo execution. Preserve Cargo's runner choice in any direct path.
