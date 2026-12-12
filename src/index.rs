@@ -971,6 +971,7 @@ pub(crate) fn remove_entry_with(
 pub struct Removals {
     pub entries: u64,
     pub pending: bool,
+    pub force_sync: bool,
     elapsed: Duration,
     unlinks: u64,
     unlink_time: Duration,
@@ -1161,6 +1162,14 @@ pub fn evict_entries(
         }
     }
     result.pending = used > effective_target && used <= effective_limit;
+    // Small, frequent trims share the steady sync deadline with other
+    // publications. Finish a full batch or a multi-batch trim with a sync
+    // so the pages retired by a large cleanup can be reused promptly.
+    result.force_sync = !result.pending
+        && result.entries > 0
+        && (continuing
+            || result.entries >= EVICT_BATCH as u64
+            || result.unlinks >= EVICT_BATCH as u64);
     if result.pending {
         if !continuing {
             set_u64_setting(rw, tables, PENDING, effective_limit)?;

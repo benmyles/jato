@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import shlex
 import shutil
@@ -70,6 +71,36 @@ def daemon_pids(private):
     return found
 
 
+def collect(running, start, tool):
+    """Drain every pipe immediately. A late build can finish before an early one."""
+    results = [None] * len(running)
+
+    def drain(i, proc):
+        tail = b""
+        with proc.stderr as errors:
+            while block := errors.read(65536):
+                tail = (tail + block)[-4000:]
+        status = proc.wait()
+        results[i] = (time.perf_counter() - start, status, tail)
+
+    readers = [threading.Thread(target=drain, args=(i, proc)) for i, proc in enumerate(running)]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join()
+    for i, (_, status, errors) in enumerate(results):
+        if status:
+            sys.stderr.buffer.write(errors)
+            raise SystemExit(f"{tool} build {i} failed with status {status}")
+    return [elapsed for elapsed, _, _ in results]
+
+
+def after_cargo(report):
+    # Use only the timing lines, never workspace paths or recorded inputs.
+    return [dict((key, int(value)) for key, value in re.findall(r"\b(\w+_ms)=(\d+)\b", line))
+            for line in report.splitlines() if line.startswith("[cargo] after Cargo post_cargo_ms=")]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--project", type=Path, required=True, help="a Cargo project with a Cargo.lock; it is copied, never changed")
@@ -80,11 +111,17 @@ def main():
     parser.add_argument("--builds", type=int, default=4)
     parser.add_argument("--tools", nargs="+", choices=TOOLS, default=["cargo", "jato", "jato-unlimited"])
     parser.add_argument("--jato", default="jato")
+    parser.add_argument("--post-cargo", action="store_true",
+                        help="include supervised pass timings from each Jato target report after timing the builds")
+    parser.add_argument("--jato-max-size", help="set JATO_MAX_SIZE on each private Jato cache to exercise eviction")
     parser.add_argument("--kache", default="kache")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--scratch", default=os.environ.get("TMPDIR") or "/var/tmp")
     options = parser.parse_args()
+
+    if options.builds <= 0:
+        parser.error("--builds must be positive")
 
     def program(name):
         return Path(shutil.which(name) or name).resolve(strict=True)
@@ -132,6 +169,8 @@ def main():
                 front = [str(cargo)]
                 if tool.startswith("jato"):
                     front = [str(jato)]
+                    if options.jato_max_size:
+                        env["JATO_MAX_SIZE"] = options.jato_max_size
                     if tool == "jato-unlimited":
                         env["JATO_JOBS"] = "0"
                 elif tool == "kache":
@@ -171,16 +210,12 @@ def main():
 
                     watcher = threading.Thread(target=watch, daemon=True)
                     watcher.start()
-                    finished = []
-                    for proc in running:
-                        errors = proc.stderr.read()
-                        if proc.wait():
-                            sys.stderr.buffer.write(errors[-4000:])
-                            raise SystemExit(f"a {tool} build failed")
-                        finished.append(time.perf_counter() - start)
-                    elapsed = time.perf_counter() - start
-                    done.set()
-                    watcher.join()
+                    try:
+                        finished = collect(running, start, tool)
+                        elapsed = max(finished)
+                    finally:
+                        done.set()
+                        watcher.join()
                     after = resource.getrusage(resource.RUSAGE_CHILDREN)
                     cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
                     cpu += sum(processes([pid]).get(pid, {}).get("cpu", 0) for pid in watched) - served
@@ -192,9 +227,19 @@ def main():
                                   peak_compilers=peak["compilers"], peak_runnable=peak["runnable"],
                                   peak_rss_mib=round(peak["rss"] / 2**20), load_before=round(load, 1))
                     if tool.startswith("jato"):
+                        if options.post_cargo:
+                            sample["targets"] = []
+                            for (project, _), seconds in zip(builds, finished):
+                                report = subprocess.check_output(
+                                    [jato, "why", "--target-dir", project / "target"], env=env, cwd=project,
+                                    text=True, errors="replace")
+                                sample["targets"].append(dict(seconds=round(seconds, 3), passes=after_cargo(report)))
                         stats = json.loads(subprocess.check_output([jato, "stats", "--json"], env=env, cwd=source))
                         sample.update((key, value) for key, value in stats["counters"].items()
                                       if key.startswith("index_"))
+                        if options.jato_max_size:
+                            sample["jato_max_size"] = options.jato_max_size
+                            sample["evicted"] = stats["counters"].get("evicted", 0)
                         sample["queued"] = stats["counters"].get("queued", 0)
                         sample["queued_seconds"] = round(stats["counters"].get("queued_ms", 0) / 1000, 1)
                     samples[tool].append(sample)

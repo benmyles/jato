@@ -4,7 +4,7 @@
 //! command wrote and what it printed, and it may stand in for a later run of
 //! the same command line when everything the earlier run looked at is as it
 //! was. What it looked at is observed, not inferred from its arguments.
-use crate::cas::{Staged, Store};
+use crate::cas::{RecordIndex, Staged, Store};
 use crate::facts::{Facts, keyed};
 use crate::manifest::{
     Difference, Encoding, Env, Here, Input, Manifest, Output, Part, Place, Script, Stale, State,
@@ -6992,6 +6992,12 @@ pub fn record(
         .map_or(&[][..], |plans| plans.as_slice());
     #[cfg(not(target_os = "linux"))]
     let plans = &[];
+    let secondary = if job.scope == Scope::Build {
+        let (env_tag, kind) = build_profile_tag(job);
+        RecordIndex::Build { env_tag, kind }
+    } else {
+        RecordIndex::Plans(plans)
+    };
     let mut stored = Err("an output was evicted while it was being recorded".into());
     for attempt in 0..3 {
         match store.commit_with_missing(
@@ -7001,7 +7007,7 @@ pub fn record(
             &detail,
             cost,
             &mut staged,
-            plans,
+            secondary,
         ) {
             Ok(crate::cas::CommitOutcome::Stored(key)) => {
                 stored = Ok(Some(key));
@@ -7095,8 +7101,6 @@ pub fn record(
                 {
                     note_selected_markers(store, &key, &manifest, target, report);
                 }
-                let (env_tag, kind) = build_profile_tag(job);
-                store.note_whole_build(recipe, &key, manifest.outputs.len(), &env_tag, kind);
             }
             Ok(manifest)
         }

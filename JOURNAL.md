@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · small capacity trims and concurrent builds
+
+An isolated 32 KiB cache forced nine extra syncs in 24 publications. Small automatic trims now share the usual 128-commit or five-second deadline. The same test evicts old results with zero forced syncs. Large completed trims and explicit GC still force a sync. A whole build now publishes its cross-command seed in its own transaction along with its record, removing one writer request and closing a race with retirement.
+
+The concurrency benchmark drained stderr and measured completion in launch order. A test with a later build writing 2 MiB blocked its sibling. Independent readers now drain all pipes, retaining just the last 4,000 bytes per build. Optional `--post-cargo` and `--jato-max-size` exposed delays under eviction.
+
+On the 64-processor x86_64 Btrfs host below, Linux 7.3.4 and Rust 1.100.1, ran four cold debug builds of a nine-crate project together, twice with default scheduling and twice with unlimited compiler jobs. All 16 binaries per configuration checked their answers. At the default cache budget on 6045b5b (load 113–122), median time after Cargo was 1.26 s. A 16 MiB cache saw no evictions. With 256 KiB (load 125–151), 106 evictions led to 27 forced syncs, 20.11 s in sync and 25.96 s holding the writer across four groups. With this change (load 164–233), 134 evictions, seven regular syncs, none forced, 8.72 s in sync and 14.65 s holding the writer. Median time after Cargo rose from 5.17 to 5.87 s, mostly waiting for compiler requests. These runs show fewer syncs. The different loads prevent a wall-time conclusion.
+
 ## 2026-12-12 · measure the work after Cargo exits
 
 A user reported a 129-second gap after Cargo printed `Finished`. Individual writer waits cannot explain how much work overlapped. Each supervised pass now reports consecutive phases from exit collection. Checked cold, restored, edited, failing and repaired builds in a nine-crate project. The original gap remains unattributed.

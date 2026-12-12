@@ -1,5 +1,11 @@
 # Jato benchmarks
 
+## Concurrent builds
+
+Run `python3 bench/concurrent.py --project /path/to/project --verify program --tools jato jato-unlimited --builds 4 --runs 2 --post-cargo`. Each group starts with a private empty cache shared by all four builds. Each checkout gets a distinct compiler setting. The two modes use Jato's default compiler limit and `JATO_JOBS=0`, respectively. Add `--jato-max-size 16MiB` to limit each private cache. Check `evicted` to see whether it actually filled. A budget smaller than twice the size of an entry can cause Jato to skip storing it.
+
+The benchmark drains stderr independently and reports completion times in ascending order in `each`. With `--post-cargo`, `targets` gives each checkout's elapsed seconds in launch order and the consecutive phases from its `jato why --target-dir` report in milliseconds. Reports are read outside the timed interval. An empty `passes` array means the report contained no phase timings. A retry can have more than one pass. Index counters cover the entire shared cache, so waits from different processes can overlap.
+
 ## Diverging worktrees
 
 Jato 0.22.25 can retain more than one incremental snapshot of a compiler command. The comparison builds the real `regex-syntax` crate at two revisions across its Unicode table update. It revisits each revision in a fresh worktree with a one-function edit. Each executable checks every Unicode scalar and prints the number of word characters and the edit marker. All three contenders produced 144,667 on the earlier tables and 162,226 on the later ones, with the correct marker at every step. [Earlier revision](https://github.com/rust-lang/regex/commit/4226f214c56e584304520adb9080bcc4c792390e) · [Unicode update](https://github.com/rust-lang/regex/commit/fde4946d4a3cb367338a21493ec91ec7106a12b4)

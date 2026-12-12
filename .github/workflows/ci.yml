@@ -16,9 +16,11 @@ jobs:
         run: python3 tests/install_skill.py
       - name: Install toolchain
         run: rustup toolchain install ${{ matrix.rust }} --profile minimal
-      - name: Check benchmark edits against a strict Cargo project
+      - name: Check concurrent builds and benchmark edits
         if: matrix.rust == 'stable'
-        run: python3 tests/benchmark_edits.py
+        run: |
+          python3 tests/benchmark_edits.py
+          python3 tests/benchmark_concurrent.py
       - name: Check formatting and lints
         if: matrix.rust == 'stable'
         run: |

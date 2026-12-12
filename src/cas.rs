@@ -584,6 +584,14 @@ pub struct PlanWrite {
     pub deletes: Vec<Vec<u8>>,
 }
 
+/// Secondary lookups published atomically with a record. A build can
+/// seed other commands, while an individual unit can supply compiler plans.
+#[derive(Clone, Copy)]
+pub enum RecordIndex<'a> {
+    Plans(&'a [PlanWrite]),
+    Build { env_tag: Digest, kind: u8 },
+}
+
 /// A single run or test can open several short-lived stores. Keep only
 /// the shared environment alive between them. Every Store still flushes
 /// its own bookkeeping and releases all transactions and target locks.
@@ -2071,9 +2079,7 @@ impl Store {
             time,
         )?;
         let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0);
-        // Keep steady sync on its normal schedule between batches and
-        // force it once when the capacity trim finishes.
-        let force = evicted.entries > 0 && !evicted.pending;
+        let force = evicted.force_sync;
         wg.record_removals(trimmed, evicted);
         wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
         self.run_inline_sweep(sweep);
@@ -3622,32 +3628,6 @@ impl Store {
         ok.then_some(cloned_bytes)
     }
 
-    /// Record a whole build in the cross-command index so other commands
-    /// sharing this toolchain/profile can seed an empty target directory.
-    pub fn note_whole_build(
-        &mut self,
-        recipe: &Digest,
-        key: &Digest,
-        outputs: usize,
-        env_tag: &Digest,
-        kind: u8,
-    ) {
-        let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir, "whole_build_index")?;
-            index::note_build(
-                &mut wg.tx,
-                &self.tables,
-                recipe,
-                key,
-                outputs,
-                env_tag,
-                kind,
-                now(),
-            )?;
-            wg.commit_synced(&self.env, &self.stamps)
-        })();
-    }
-
     /// Recent whole builds recorded under the same toolchain/profile bucket
     /// as `env_tag`, excluding `exclude_recipe`.
     pub fn whole_builds(
@@ -4016,7 +3996,15 @@ impl Store {
         cost_ms: u64,
         staged: &mut [Staged],
     ) -> Result<Option<Digest>> {
-        match self.commit_with_missing(producer, recipe, record, detail, cost_ms, staged, &[])? {
+        match self.commit_with_missing(
+            producer,
+            recipe,
+            record,
+            detail,
+            cost_ms,
+            staged,
+            RecordIndex::Plans(&[]),
+        )? {
             CommitOutcome::Stored(key) => Ok(Some(key)),
             CommitOutcome::TooLarge => Ok(None),
             CommitOutcome::Missing(_) => {
@@ -4030,7 +4018,7 @@ impl Store {
     /// began, aborts cleanly while retaining all temporary files and returns
     /// `CommitOutcome::Missing(digests)` so the caller can re-stage them from
     /// disk and retry.
-    /// Prepared diagnostic and test plans share the successful publication,
+    /// Secondary indexes share the successful publication,
     /// including when a peer already stored the same key.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_with_missing(
@@ -4041,7 +4029,7 @@ impl Store {
         detail: &[u8],
         cost_ms: u64,
         staged: &mut [Staged],
-        plans: &[PlanWrite],
+        secondary: RecordIndex<'_>,
     ) -> Result<CommitOutcome> {
         let (key, manifest) = record.encode_with_key(recipe)?;
         let limit = self.budget()?;
@@ -4079,6 +4067,26 @@ impl Store {
             .chain(&record.saved)
             .filter_map(|o| linked_set.insert(o.digest).then_some(o.digest))
             .collect();
+        let write_secondary = |tx: &mut crate::mdbx::RwTxn<'_>| match secondary {
+            RecordIndex::Plans(plans) => self.write_unit_plans(tx, plans),
+            RecordIndex::Build { env_tag, kind } => {
+                // Capacity eviction can retire this very entry. Never
+                // replace a usable seed with a reference to a missing key.
+                if tx.exists(self.tables.entries, &key)? {
+                    index::note_build(
+                        tx,
+                        &self.tables,
+                        recipe,
+                        &key,
+                        record.outputs.len(),
+                        &env_tag,
+                        kind,
+                        now(),
+                    )?;
+                }
+                Ok(())
+            }
+        };
         let time = now();
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "publish")?;
         let mut guard = CommitGuard::new();
@@ -4100,7 +4108,7 @@ impl Store {
                 &self.noted,
                 time,
             )?;
-            self.write_unit_plans(&mut wg.tx, plans)?;
+            write_secondary(&mut wg.tx)?;
             wg.commit_synced(&self.env, &self.stamps)?;
             self.counts.clear();
             self.used.clear();
@@ -4222,9 +4230,7 @@ impl Store {
         )?;
         index::expire_old_ran(&mut wg.tx, &self.tables, time - index::RAN_MAX_AGE_US, 64)?;
         let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0);
-        // Keep steady sync on its normal schedule between batches and
-        // force it once when the capacity trim finishes.
-        let force = evicted.entries > 0 && !evicted.pending;
+        let force = evicted.force_sync;
         wg.record_removals(trimmed, evicted);
         index::write_bookkeeping(
             &mut wg.tx,
@@ -4234,7 +4240,7 @@ impl Store {
             &self.noted,
             time,
         )?;
-        self.write_unit_plans(&mut wg.tx, plans)?;
+        write_secondary(&mut wg.tx)?;
         wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
         self.counts.clear();
         self.used.clear();
@@ -5511,11 +5517,44 @@ mod tests {
         manifest.detail = *blake3::hash(&detail).as_bytes();
         let recipe = [3u8; 32];
         let env_tag = [4u8; 32];
-        let key = store
-            .commit("whole build", &recipe, &manifest, &detail, 10, &mut staged)
-            .unwrap()
-            .unwrap();
-        store.note_whole_build(&recipe, &key, 1, &env_tag, 1);
+        let stamps = store.stamps.clone();
+        let writes = || {
+            stamps
+                .read_counters()
+                .into_iter()
+                .find_map(|(name, count)| (name == "index_writes").then_some(count))
+                .unwrap_or(0)
+        };
+        let publish = |store: &mut Store, staged: &mut [Staged], env_tag| {
+            let CommitOutcome::Stored(key) = store
+                .commit_with_missing(
+                    "whole build",
+                    &recipe,
+                    &manifest,
+                    &detail,
+                    10,
+                    staged,
+                    RecordIndex::Build { env_tag, kind: 1 },
+                )
+                .unwrap()
+            else {
+                panic!("expected a published build")
+            };
+            key
+        };
+        let key = publish(&mut store, &mut staged, [5u8; 32]);
+        assert_eq!(store.whole_builds(&[5u8; 32], &[9u8; 32]).unwrap().len(), 1);
+        // Repeat publication takes the existing-key path. The initial
+        // publication may also have completed legacy file cleanup.
+        let before = writes();
+        assert_eq!(publish(&mut store, &mut [], env_tag), key);
+        assert_eq!(writes() - before, 1, "build and seed must commit together");
+        assert!(
+            store
+                .whole_builds(&[5u8; 32], &[9u8; 32])
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(store.whole_builds(&env_tag, &[9u8; 32]).unwrap().len(), 1);
 
         // Retiring the entry must also remove its `builds` row and object.
@@ -6020,6 +6059,38 @@ mod tests {
     }
 
     #[test]
+    fn small_capacity_trims_keep_the_regular_sync_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        store.env_limit = Some(32 * 1024);
+        let detail = crate::command::encode_detail(0, &[42; 4096], &[]);
+        let manifest = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        let mut keys = Vec::new();
+        for n in 0..24 {
+            let recipe = [n; 32];
+            let key = store
+                .commit("compiler", &recipe, &manifest, &detail, 1, &mut [])
+                .unwrap()
+                .unwrap();
+            keys.push(key);
+        }
+        assert!(store.entry(&keys[0]).unwrap().is_none());
+        assert!(store.entry(keys.last().unwrap()).unwrap().is_some());
+        let forced = || {
+            store
+                .stamps
+                .read_counters()
+                .into_iter()
+                .find_map(|(name, count)| (name == "index_forced_syncs").then_some(count))
+                .unwrap_or(0)
+        };
+        assert_eq!(forced(), 0, "small trims should not each force a sync");
+    }
+
+    #[test]
     fn capacity_trimming_shares_the_cushion_across_publishers() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache");
@@ -6079,21 +6150,26 @@ mod tests {
                 n.pending,
                 index::usage_rw(&wg.tx, tables).unwrap() > limit - limit / 10 && n.entries != 0
             );
-            let n = n.entries;
+            let n = (n.entries, n.force_sync);
             assert!(index::usage_rw(&wg.tx, tables).unwrap() <= limit);
             wg.commit_synced(&peer.env, &peer.stamps).unwrap();
             n
         };
         let limit = 2048 * COST;
-        assert_eq!(trim(limit), 64);
-        assert_eq!(trim(limit), 64);
-        assert_eq!(trim(limit), 64);
-        assert_eq!(trim(limit), 14);
-        assert_eq!(trim(limit), 0);
+        assert_eq!(trim(limit), (64, false));
+        assert_eq!(trim(limit), (64, false));
+        assert_eq!(trim(limit), (64, false));
+        assert_eq!(trim(limit), (14, true));
+        assert_eq!(trim(limit), (0, false));
         assert!(!object_path(&cache, &key(205), false).exists());
         assert!(object_path(&cache, &key(206), false).exists());
-        assert_eq!(trim(1600 * COST), 243);
-        assert_eq!(trim(limit), 0, "a larger budget must cancel the old trim");
+        // The hard ceiling is met, but the trim to 90% is still pending.
+        assert_eq!(trim(1600 * COST), (243, false));
+        assert_eq!(
+            trim(limit),
+            (0, false),
+            "a larger budget must cancel the old trim"
+        );
     }
 
     #[test]
@@ -6516,7 +6592,7 @@ mod tests {
                 &detail,
                 20,
                 &mut staged2,
-                &plans,
+                RecordIndex::Plans(&plans),
             )
             .unwrap()
         {
@@ -6540,7 +6616,7 @@ mod tests {
                 &detail,
                 20,
                 &mut staged2,
-                &plans,
+                RecordIndex::Plans(&plans),
             )
             .unwrap()
         {

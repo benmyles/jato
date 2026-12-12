@@ -8,7 +8,9 @@
 - [x] Measure wall time by phase after each supervised Cargo exit in the target report and private log. Exercise successful builds, failures and exact restores.
 - [x] Keep one cache environment open across run and test lookups and fallback. Release it before execution. Verify that idle expiry still detects an active command.
 - [x] Protect existing siblings and concurrent publishers from temporary file collisions. Exercise filesystem probes, local staging, an existing target and a corrupt remote download.
-- [ ] Compare post-Cargo waits across simultaneous builds under steady sync and sustained eviction. Measure large entries that require more than one batch to meet the hard limit. Separate object placement and index mutation time in the remaining slow publications.
+- [x] Compare post-Cargo waits across simultaneous builds under steady sync and sustained eviction. Drain benchmark pipes independently, report each pass, and keep small capacity trims on the steady sync schedule.
+- [x] Publish a whole build and its cross-command seed in one transaction. Cover first insertion, replacement of an existing seed, retirement and rollback.
+- [ ] Measure large entries that require more than one batch to meet the hard limit. Separate object placement and index mutation time in the remaining slow publications.
 - [x] Keep the MDBX lock region initialized across automatic checks on save. Verify that the watcher does not hold the installation lock between checks.
 - [ ] Profile remaining slow saves in `bench/feedback.py` across both package and workspace checks, including the time from a fixed source to a successful check on a busy machine.
 
