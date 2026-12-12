@@ -1710,6 +1710,7 @@ fn prepare_session(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
 /// Keep the locked location for target accounting independently of replay.
 struct LockedTarget {
     _guard: crate::ofd_lock::OfdLock,
+    _writers: crate::index::TargetWriters,
     canonical: PathBuf,
     needs_tag: bool,
 }
@@ -1783,6 +1784,7 @@ fn lock_target(prepared: &mut Prepared, name: &str, begun: Instant) -> Option<Lo
     );
     lease.map(|(lock, _)| LockedTarget {
         _guard: lock,
+        _writers: crate::index::TargetWriters::begin(),
         canonical,
         needs_tag: job.roots.path(crate::roots::TARGET).is_none(),
     })
@@ -1812,20 +1814,26 @@ fn finish_hit(
 
 /// Run a Cargo command that only builds, or fill in what it would build.
 pub fn build(cmd: Command, name: &str) -> Result<i32> {
+    let begun = Instant::now();
     // Collect script and nested compiler observations for diagnostic plans
     // even when whole-build reuse is disabled.
     if std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0")
         && crate::subcommand(&cmd.get_args().map(OsStr::to_owned).collect::<Vec<_>>())
             .is_some_and(|(_, sub)| matches!(sub, "check" | "c" | "clippy"))
-        && let Some(prepared) = prepare_session(&cmd, name)?
+        && let Some(mut prepared) = prepare_session(&cmd, name)?
     {
-        return match supervise(cmd, prepared, name, Instant::now(), true, None, None)? {
+        // These checks still use the same target as restores. Publish
+        // their own report even when there is no whole build to store.
+        let target_lock = lock_target(&mut prepared, name, begun);
+        return match supervise(cmd, prepared, name, begun, true, None, target_lock.as_ref())? {
             Supervised::Ran(code, _) => Ok(code),
-            Supervised::Unwatched(cmd) => command::passthrough(cmd),
+            Supervised::Unwatched(cmd) => {
+                drop(target_lock);
+                command::passthrough(cmd)
+            }
             Supervised::Doubted => bail!("unexpected verification retry for compiler-only check"),
         };
     }
-    let begun = Instant::now();
     let Some(mut prepared) = prepare(&cmd, name)? else {
         return command::passthrough(cmd);
     };

@@ -49,7 +49,7 @@ pub struct SharedStamps {
     map: RwLock<HashMap<(u64, u64), (Stamp, Digest)>>,
     inflight: Mutex<HashMap<(u64, u64), InflightGate>>,
     #[cfg(target_os = "linux")]
-    waiting_plans: Mutex<Option<PlanBatch>>,
+    waiting_plans: Mutex<Vec<Option<PlanBatch>>>,
 }
 
 impl SharedStamps {
@@ -699,16 +699,21 @@ impl PlanBatch {
 
 /// Disconnect subscribers on unwind, including while acquiring the lock.
 #[cfg(target_os = "linux")]
-struct WaitingPlans<'a>(Option<&'a Mutex<Option<PlanBatch>>>);
+struct WaitingPlans<'a> {
+    queue: &'a Mutex<Vec<Option<PlanBatch>>>,
+    slot: Option<usize>,
+}
 
 #[cfg(target_os = "linux")]
 impl WaitingPlans<'_> {
     fn take(&mut self) -> Option<PlanBatch> {
-        self.0
-            .take()?
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        let slot = self.slot.take()?;
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = queue[slot].take();
+        while matches!(queue.last(), Some(None)) {
+            queue.pop();
+        }
+        batch
     }
 }
 
@@ -1681,30 +1686,42 @@ impl Store {
             return self.put_unit_plans(&plans);
         };
         let queue = &shared.waiting_plans;
-        let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(batch) = slot.as_mut() {
-            if !batch.accepts(&self.env, bytes) {
-                drop(slot);
-                return self.put_unit_plans(&plans);
-            }
+        let mut batches = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(batch) = batches
+            .iter_mut()
+            .flatten()
+            .find(|batch| batch.accepts(&self.env, bytes))
+        {
             let (done, completion) = std::sync::mpsc::channel();
             let request = Arc::new(plans);
             batch.bytes += bytes;
             batch.joined.push((request.clone(), done));
-            drop(slot);
+            drop(batches);
             if completion.recv().is_err() {
                 self.put_unit_plans(&*request);
             }
             return;
         }
-        *slot = Some(PlanBatch {
+        // Overflow starts another bounded batch. Each slot belongs to
+        // one blocked worker and stays put even if a later waiter wins
+        // the writer first. Reuse holes to bound space by peak concurrency.
+        let batch = Some(PlanBatch {
             env: self.env.clone(),
             bytes,
             joined: Vec::new(),
         });
-        drop(slot);
-
-        let mut waiting = WaitingPlans(Some(queue));
+        let slot = if let Some(i) = batches.iter().position(Option::is_none) {
+            batches[i] = batch;
+            i
+        } else {
+            batches.push(batch);
+            batches.len() - 1
+        };
+        let mut waiting = WaitingPlans {
+            queue,
+            slot: Some(slot),
+        };
+        drop(batches);
         let writer = WriteGuard::begin(&self.env, &self.dir, "check_plans");
         // Close admission before the first mutation. No queue mutex is
         // held while waiting for the writer, publishing or notifying peers.
@@ -4395,6 +4412,7 @@ impl Store {
                 placed.insert(digest);
             }
         }
+        wg.mark(|p| &mut p.claim);
         if wg.tx.exists(self.tables.entries, &key)? {
             drop(guard);
             index::touch_entry(&mut wg.tx, &self.tables, &key, time)?;
@@ -4448,6 +4466,7 @@ impl Store {
         if new_bytes > object_limit {
             return Ok(CommitOutcome::TooLarge);
         }
+        wg.mark(|p| &mut p.check);
         let entry_id = index::insert_entry(
             &mut wg.tx,
             &self.tables,
@@ -4486,11 +4505,13 @@ impl Store {
             charge += output.stored;
             inserted.insert(output.digest, output.stored);
         }
+        wg.mark(|p| &mut p.insert);
         let Some(entry_stored_bytes) =
             index::link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
         else {
             anyhow::bail!("an output was evicted while it was being recorded");
         };
+        wg.mark(|p| &mut p.link);
         let lru_bytes = if record.is_build_manifest() {
             metadata
         } else {
@@ -4517,6 +4538,7 @@ impl Store {
             record,
             inserted,
         )?;
+        wg.mark(|p| &mut p.storage);
         // Keep a size-aware bounded history for each command line.
         let variants = variants_for_record(record, entry_stored_bytes, charge, limit);
         let variants = if producer == crate::incremental::PRODUCER {
@@ -6181,12 +6203,19 @@ mod tests {
     #[test]
     fn concurrent_plan_refreshes_commit_together_and_retry_individually() {
         use crate::ofd_lock::OfdLock;
-        for fail in [false, true] {
+        // Hold the writer while peers arrive. Exercise both caps, including
+        // requests that arrive after the first batch has filled.
+        for (count, bytes, fail, commits) in [
+            (4, 5, false, 1),
+            (4, 5, true, 3),
+            (36, 5, false, 3),
+            (6, 400 * 1024, false, 3),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let dir = root.path().join("cache");
             let store = Store::at(dir.clone()).unwrap();
             let shared = Arc::new(SharedStamps::new());
-            let peers: Vec<_> = (0..4)
+            let peers: Vec<_> = (0..count)
                 .map(|_| {
                     let mut peer = Store::at(dir.clone()).unwrap();
                     peer.set_shared_stamps(shared.clone());
@@ -6210,7 +6239,7 @@ mod tests {
                         let key = vec![id as u8];
                         let check = PlanWrite {
                             keys: vec![key.clone()],
-                            encoded: b"check".to_vec(),
+                            encoded: vec![id as u8; bytes],
                             ..Default::default()
                         };
                         let build = PlanWrite {
@@ -6223,7 +6252,7 @@ mod tests {
                         peer.refresh_unit_plans([check, build]);
                         assert_eq!(
                             peer.get_check_plan(&key),
-                            (!invalid).then(|| b"check".to_vec())
+                            (!invalid).then(|| vec![id as u8; bytes])
                         );
                         assert_eq!(
                             peer.get_check_plan(&[id as u8; 2]),
@@ -6231,12 +6260,15 @@ mod tests {
                         );
                     });
                     let start = std::time::Instant::now();
-                    while !shared
+                    while shared
                         .waiting_plans
                         .lock()
                         .unwrap()
-                        .as_ref()
-                        .is_some_and(|batch| batch.joined.len() == id)
+                        .iter()
+                        .flatten()
+                        .map(|batch| 1 + batch.joined.len())
+                        .sum::<usize>()
+                        != id + 1
                     {
                         assert!(
                             start.elapsed() < Duration::from_secs(20),
@@ -6249,8 +6281,8 @@ mod tests {
                 assert_eq!(writes(), initial);
                 drop(gate);
             });
-            assert!(shared.waiting_plans.lock().unwrap().is_none());
-            assert_eq!(writes() - initial, if fail { 3 } else { 1 });
+            assert!(shared.waiting_plans.lock().unwrap().is_empty());
+            assert_eq!(writes() - initial, commits);
         }
     }
 

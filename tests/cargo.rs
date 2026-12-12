@@ -368,6 +368,40 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     success(p.command().env("JATO_LOG", &trace).args(["build", "-q"]));
     let cold_report = why(&cold);
     assert!(cold_report.contains("Cargo ran cargo_ms="), "{cold_report}");
+    let peak = cold_report
+        .lines()
+        .find(|line| line.contains("[cargo] index leases="))
+        .unwrap_or_else(|| panic!("{cold_report}"));
+    assert!(recording_field(peak, "leases=") > 0, "{peak}");
+    let log = fs::read_to_string(&trace).unwrap();
+    let writers: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("[index-writer] "))
+        .collect();
+    for (field, maximum) in [("wait_us=", "max_wait_us="), ("held_us=", "max_held_us=")] {
+        let longest = writers
+            .iter()
+            .map(|line| recording_field(line, field))
+            .max()
+            .unwrap();
+        assert_eq!(recording_field(peak, maximum), longest, "{peak}\n{log}");
+    }
+    let parts: u64 = [
+        "begin_us=",
+        "claim_us=",
+        "check_us=",
+        "insert_us=",
+        "link_us=",
+        "storage_us=",
+        "commit_us=",
+        "sync_us=",
+        "unlink_us=",
+    ]
+    .into_iter()
+    .map(|name| recording_field(peak, name))
+    .sum();
+    assert!(parts <= recording_field(peak, "max_held_us="), "{peak}");
+
     let timing = cold_report
         .lines()
         .find(|line| line.contains("after Cargo post_cargo_ms="))
@@ -547,6 +581,28 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     );
     assert!(String::from_utf8_lossy(&missing.stdout).contains("No retained Jato build report"));
     assert!(!absent_cache.exists() && !absent_target.exists());
+}
+
+#[test]
+fn compiler_only_checks_replace_the_previous_target_report_without_tracing() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    success(p.command().env_remove("JATO_LOG").args(["build", "-q"]));
+    success(
+        p.command()
+            .env_remove("JATO_LOG")
+            .env("JATO_WHOLE_BUILDS", "0")
+            .args(["check", "-q"]),
+    );
+    let report =
+        String::from_utf8(success(p.command().args(["why", "--target-dir", "target"])).stdout)
+            .unwrap();
+    assert!(report.contains("Cargo check\n"), "{report}");
+    assert!(!report.contains("Cargo build\n"), "{report}");
+    assert!(report.contains("target_lock=uncontended"), "{report}");
+    assert!(report.contains("[cargo] index leases="), "{report}");
 }
 
 #[test]

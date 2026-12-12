@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.52
+
+A Clippy report had 34 slow diagnostic plan writes among 38 slow writer operations. Reproduced a burst in which the seventeenth request and every request after it queued separately. Overflow now forms additional batches with the same limit of 16 units and 1 MiB per transaction. Checked both limits and independent retries after a failed combined write.
+
+On a 64-thread x86_64 Linux host with Btrfs, Rust 1.100.1 and load 118–119, ran four dev builds at 36 jobs in a Git workspace with 36 libraries and one executable. Primed each private cache with compiler results and held its writer until all 36 library plans were ready in a fresh target. The two 0.22.51 runs made 22 plan writes each. The two intervening candidate runs made four each. All programs computed the right sum. The imposed wait precludes a speed comparison.
+
+On systems with room for at least 1,024 descriptors, keep up to 64 unlinked files open until after releasing the writer. Checked the 32, 256 and 1,024 descriptor cases and verified that a replacement at the same name survives. Four private cache trims each evicted 40 entries and unlinked 191 objects. The candidate deferred 64 closes per trim. Ran the existing programs, rebuilt in empty targets and verified each program again.
+
+The target report records the longest writer wait and hold separately. Compared both with a private trace. A check with whole builds disabled left the previous build’s report in place. Supervised checks now take the target lock and produce their own report.
+
+Each local mode passed 199 unit tests, 226 Cargo integration tests and the mount test in 40 fresh processes. Formatting, Clippy, the installer and the benchmark checks passed.
+
 ## 2026-12-12 · Jato 0.22.51
 
 On Btrfs, even a sequence of read-only hits could repeatedly flush the 20 KiB lock header. A normal last close with pending database pages leaves the lock file intact. After both mutexes have been destroyed under exclusive locks, mark that file with the current boot ID in spare alignment bytes. The next exclusive opener clears the hint before initializing the mutexes. Database recovery and page syncs are unchanged.

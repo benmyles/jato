@@ -146,7 +146,116 @@ pub struct WriteGuard<'env> {
     timing: WriterTiming,
 }
 
+/// Wall time between consecutive points inside one writer lease.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WritePhases {
+    begin: Duration,
+    pub claim: Duration,
+    pub check: Duration,
+    pub insert: Duration,
+    pub link: Duration,
+    pub storage: Duration,
+}
+
+impl std::fmt::Display for WritePhases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "begin_us={} claim_us={} check_us={} insert_us={} link_us={} storage_us={}",
+            self.begin.as_micros(),
+            self.claim.as_micros(),
+            self.check.as_micros(),
+            self.insert.as_micros(),
+            self.link.as_micros(),
+            self.storage.as_micros(),
+        )
+    }
+}
+
+/// A top-level supervisor owns one target at a time. Collect only two
+/// maxima across its recorder threads. Neither the collector nor the
+/// target report is touched until after releasing the writer lease.
+#[derive(Default)]
+struct WriterPeaks {
+    leases: u64,
+    wait: Duration,
+    waiter: &'static str,
+    held: Duration,
+    holder: &'static str,
+    phases: WritePhases,
+    commit: Duration,
+    sync: Duration,
+    unlink: Duration,
+}
+
+impl WriterPeaks {
+    fn observe(&mut self, sample: &WriterTiming, wait: Duration, held: Duration) {
+        self.leases += 1;
+        if self.leases == 1 || wait > self.wait {
+            self.wait = wait;
+            self.waiter = sample.operation;
+        }
+        if self.leases == 1 || held > self.held {
+            self.held = held;
+            self.holder = sample.operation;
+            self.phases = sample.phases;
+            self.commit = sample.commit;
+            self.sync = sample.sync;
+            self.unlink = sample
+                .removals
+                .as_ref()
+                .map(|(variants, capacity)| variants.unlink_time + capacity.unlink_time)
+                .unwrap_or_default();
+        }
+    }
+}
+
+static PEAKS: std::sync::OnceLock<std::sync::Mutex<Option<WriterPeaks>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) struct TargetWriters;
+
+impl TargetWriters {
+    pub(crate) fn begin() -> Self {
+        *PEAKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(WriterPeaks::default());
+        Self
+    }
+}
+
+impl Drop for TargetWriters {
+    fn drop(&mut self) {
+        let Some(peaks) = PEAKS
+            .get()
+            .and_then(|p| p.lock().unwrap_or_else(|e| e.into_inner()).take())
+        else {
+            return;
+        };
+        if peaks.leases != 0 {
+            crate::why::build_event(
+                "cargo",
+                &format!(
+                    "index leases={} max_wait_us={} waiter={} max_held_us={} holder={} {} commit_us={} sync_us={} unlink_us={}",
+                    peaks.leases,
+                    peaks.wait.as_micros(),
+                    peaks.waiter,
+                    peaks.held.as_micros(),
+                    peaks.holder,
+                    peaks.phases,
+                    peaks.commit.as_micros(),
+                    peaks.sync.as_micros(),
+                    peaks.unlink.as_micros()
+                ),
+            );
+        }
+    }
+}
+
 struct WriterTiming {
+    phases: WritePhases,
+    last: Instant,
     operation: &'static str,
     requested: Instant,
     acquired: Instant,
@@ -168,6 +277,11 @@ impl Drop for WriterTiming {
         let released = self.released.unwrap_or_else(Instant::now);
         let wait = self.acquired.duration_since(self.requested);
         let held = released.duration_since(self.acquired);
+        if let Some(peaks) = PEAKS.get()
+            && let Some(active) = peaks.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            active.observe(self, wait, held);
+        }
         let slow = wait.max(held).max(self.close_time) >= Duration::from_secs(1);
         if !slow && self.sync_error.is_none() && std::env::var_os("JATO_LOG").is_none() {
             return;
@@ -181,12 +295,13 @@ impl Drop for WriterTiming {
             return;
         }
         let detail = format!(
-            "operation={} wait_us={} held_us={} commit_us={} sync_us={} committed={}",
+            "operation={} wait_us={} held_us={} commit_us={} sync_us={} {} committed={}",
             self.operation,
             wait.as_micros(),
             held.as_micros(),
             self.commit.as_micros(),
             self.sync.as_micros(),
+            self.phases,
             self.committed
         );
         crate::command::log("index-writer", &detail);
@@ -263,7 +378,13 @@ impl<'env> WriteGuard<'env> {
     ) -> Result<Self> {
         let acquired = Instant::now();
         let tx = env.begin_rw()?;
+        let last = Instant::now();
         let timing = WriterTiming {
+            last,
+            phases: WritePhases {
+                begin: last.duration_since(acquired),
+                ..Default::default()
+            },
             operation,
             requested,
             acquired,
@@ -280,6 +401,12 @@ impl<'env> WriteGuard<'env> {
             removals: None,
         };
         Ok(Self { tx, ofd, timing })
+    }
+
+    pub(crate) fn mark(&mut self, phase: fn(&mut WritePhases) -> &mut Duration) {
+        let now = Instant::now();
+        *phase(&mut self.timing.phases) = now.duration_since(self.timing.last);
+        self.timing.last = now;
     }
 
     pub fn record_removals(&mut self, variants: Removals, capacity: Removals) {
@@ -1016,7 +1143,7 @@ pub(crate) fn remove_entry_with(
 struct DeferredClose {
     files: Vec<fs::File>,
     #[cfg(target_os = "linux")]
-    disabled: bool,
+    pin_limits: Option<(usize, i32)>,
 }
 
 impl DeferredClose {
@@ -1025,27 +1152,30 @@ impl DeferredClose {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
 
-        // A single trim can drop millions of objects. Keep only a small
-        // prefix and fall back to ordinary unlink under descriptor pressure.
-        if self.disabled || self.files.len() >= 16 {
-            return;
-        }
-        if self.files.is_empty() {
+        // One capacity batch can evict 64 entries, and even one entry
+        // can drop millions of objects. Cap pins per writer and stop at
+        // half the descriptor budget across all its concurrent workers.
+        let (max_pins, ceiling) = *self.pin_limits.get_or_insert_with(|| {
             let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0
-                || limit.rlim_cur < 256
-            {
-                self.disabled = true;
-                return;
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+                return (0, 0);
             }
+            match limit.rlim_cur {
+                0..=255 => (0, 0),
+                256..=1023 => (16, 128),
+                _ => (64, 512),
+            }
+        });
+        if self.files.len() >= max_pins {
+            return;
         }
         match fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
             .open(path)
         {
-            Ok(file) if file.as_raw_fd() < 128 => self.files.push(file),
-            _ => self.disabled = true,
+            Ok(file) if file.as_raw_fd() < ceiling => self.files.push(file),
+            _ => self.pin_limits = Some((0, 0)),
         }
     }
 
@@ -1594,7 +1724,7 @@ mod tests {
             0
         );
         let Ok(requested) = std::env::var(CHILD) else {
-            for count in [32, 256] {
+            for count in [32, 256, 1024] {
                 if count <= limit.rlim_cur {
                     let out = Command::new(std::env::current_exe().unwrap())
                         .args([
@@ -1618,14 +1748,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("object");
         let mut deferred = DeferredClose::default();
-        for _ in 0..40 {
+        for _ in 0..80 {
             fs::write(&path, b"old").unwrap();
             deferred.unlink(&path);
             assert!(!path.exists());
         }
         assert_eq!(
             deferred.files.len(),
-            if limit.rlim_cur == 32 { 0 } else { 16 }
+            match limit.rlim_cur {
+                32 => 0,
+                256 => 16,
+                _ => 64,
+            }
         );
         fs::write(&path, b"new").unwrap();
         for file in &deferred.files {
