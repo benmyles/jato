@@ -4188,6 +4188,39 @@ fn edit_leaf(root: &Path, text: &str) {
 }
 
 #[test]
+fn concurrent_edits_share_one_saved_session_but_run_their_own_programs() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let checkouts: Vec<_> = (1..=3)
+        .map(|branch| {
+            let root = p.temp.path().join(format!("checkout-{branch}"));
+            write(
+                root.join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            write(
+                root.join("src/main.rs"),
+                &format!("fn main() {{ println!(\"{branch}\"); }}"),
+            );
+            root
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for (i, root) in checkouts.iter().enumerate() {
+            let mut cmd = p.command_in(root);
+            scope.spawn(move || {
+                success(cmd.env("JATO_KEEP_FOR", "600").arg("build"));
+                let out = success(&mut Command::new(root.join("target/debug/app")));
+                assert_eq!(out.stdout, format!("{}\n", i + 1).as_bytes());
+            });
+        }
+    });
+    assert_eq!(p.count("state_saved"), 1, "{}", p.stats());
+}
+
+#[test]
 fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
     if !observes() {
         return;
@@ -4261,6 +4294,22 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
         .filter(|line| line.contains("state recording record_ms="))
         .collect();
     assert_eq!(states.len(), 2, "{log}");
+    let links: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("[state-links]"))
+        .collect();
+    assert_eq!(links.len(), 2, "{log}");
+    for line in links {
+        assert!(
+            recording_field(line, "linked=") <= recording_field(line, "temps="),
+            "{line}"
+        );
+        assert!(
+            (1..=4).contains(&recording_field(line, "workers=")),
+            "{line}"
+        );
+        assert!(line.contains("link_us="), "{line}");
+    }
     for line in states {
         let phases: u64 = [
             "lookup_ms=",

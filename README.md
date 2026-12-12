@@ -344,6 +344,10 @@ The phase times in milliseconds are consecutive. `join_recorders_ms` includes wa
 
 When `join_recorders_ms` is large, look in `JATO_LOG` for the last `unit recording` and `state recording` lines. A compiler can finish recording its outputs and still be saving incremental state for another checkout. Recorders overlap, so adding their times can overstate the wait.
 
+One checkout at a time saves incremental state for a given compiler recipe by default. Other checkouts finish without waiting for it. Each still records its own compilation result. With accelerated variants, distinct observations can be saved independently. A failed save leaves a later compilation free to try again.
+
+For saved state, `[state-links]` counts distinct temporary objects, successful links and workers. Its `link_us` is the time in microseconds spent preparing links before requesting the writer, included in `publish_ms` on the `state recording` line. Jato uses up to four workers for large batches. It removes the private names during `cleanup_ms`, after releasing the writer.
+
 For a saved session, `lookup_ms` covers checking earlier records and `scan_ms` covers finding the session and its files. `tables_ms` measures staging compressed compiler tables and `work_products_ms` measures staging the other files. `files` and `bytes` describe the whole session before compression, `read` counts files sent to staging and `temps` counts private files retained for publication. The remaining phases cover preparing the manifest, publishing it and releasing staging files.
 
 When `publish_build_ms` is large, look for `whole-build recording record_ms=` in the target report or `JATO_LOG`. The log also gives `unit recording` times for individual compiler jobs. The fields run in order and stop at the last phase reached.
@@ -386,6 +390,7 @@ Run `jato sweep --dry-run --json` from your usual cache to see candidate paths a
 | `JATO_STAMPS_MB` | Auto (`128`–`512`) | Size in MiB of fixed lock-free `stamps-v3.cache` (auto-scaled from host RAM) |
 | `JATO_ACCELERATE` | Off | Set `1` for observed incremental variants, cross-command seed selection and additional native tools |
 | `JATO_STATE_MIN_MS` | `500` | Min compile time (ms) to save incremental state (external `CARGO_HOME` crates always skip) |
+| `JATO_KEEP_FOR` | `600` | Seconds to keep the default incremental session before renewing it. Set `0` to save every eligible compilation, including concurrent ones |
 | `JATO_RA_MAX_WORKTREES` | `6` | Max worktrees per shared `rust-analyzer` backend before sharding (`0` = unlimited) |
 | `JATO_MEMORY` | `0` | Uncompressed hot-object RAM budget on non-cloning filesystems |
 | `JATO_JOBS` | CPU count | Machine-wide concurrent compiler slot cap (`0` = unlimited) |

@@ -268,6 +268,49 @@ pub enum CommitOutcome {
     Missing(Vec<Digest>),
 }
 
+// Large incremental sessions have hundreds of independent private files.
+// Allow only one recorder per process to recruit helpers at a time. Other
+// recorders and small batches do the work inline without waiting. The
+// caller drains the same queue, including if no thread could be started.
+fn state_files<T: Send>(count: usize, op: impl Fn(usize) -> T + Sync) -> (usize, Vec<T>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static HELPERS: Mutex<()> = Mutex::new(());
+    let inline = || (1, (0..count).map(&op).collect());
+    if count < 32 {
+        return inline();
+    }
+    let Ok(_permit) = HELPERS.try_lock() else {
+        return inline();
+    };
+    let limit = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count {
+                return done;
+            }
+            done.push(op(i));
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut helpers = Vec::new();
+        for _ in 1..limit {
+            let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, work) else {
+                break;
+            };
+            helpers.push(handle);
+        }
+        let workers = 1 + helpers.len();
+        let mut done = work();
+        for helper in helpers {
+            done.extend(helper.join().unwrap());
+        }
+        (workers, done)
+    })
+}
+
 /// An immutable staging file may be linked into a vacant digest path
 /// without blocking other writers. Keep its private name until the caller
 /// drops Staged, so a sweep or eviction cannot take away the only copy.
@@ -538,6 +581,18 @@ impl Staged {
         if let Some(path) = self.temp.take() {
             let _ = fs::remove_file(path);
         }
+    }
+
+    /// After the last commit attempt and outside the writer. Only private
+    /// names still owned by this session can be removed here.
+    pub fn discard_state_temps(files: &mut [Self]) {
+        let names: Vec<_> = files
+            .iter_mut()
+            .filter_map(|file| file.temp.take())
+            .collect();
+        state_files(names.len(), |i| {
+            let _ = fs::remove_file(&names[i]);
+        });
     }
 
     pub fn has_temp(&self) -> bool {
@@ -4189,9 +4244,9 @@ impl Store {
         // copy can already have been published by another command. Check
         // the index only if those copies could change the decision.
         let object_limit = limit / 2 - metadata_bytes;
-        let staged_bytes = outputs
+        let private = &outputs[..outputs.partition_point(|&i| staged[i].has_temp())];
+        let staged_bytes = private
             .iter()
-            .take_while(|&&i| staged[i].has_temp())
             .fold(0u64, |sum, &i| sum.saturating_add(staged[i].stored));
         if staged_bytes > object_limit {
             let ro = self.env.begin_ro()?;
@@ -4206,10 +4261,26 @@ impl Store {
                 }
             }
         }
-        let prepared: Vec<_> = outputs
-            .iter()
-            .filter_map(|&i| PreparedObject::link(&dir, &staged[i]))
-            .collect();
+        let link = |&i: &usize| PreparedObject::link(&dir, &staged[i]);
+        let prepared: Vec<_> = if matches!(secondary, RecordIndex::State { .. }) {
+            let started = std::time::Instant::now();
+            let (workers, links) = state_files(private.len(), |i| link(&private[i]));
+            let prepared: Vec<_> = links.into_iter().flatten().collect();
+            if env::var_os("JATO_LOG").is_some() {
+                crate::command::log(
+                    "state-links",
+                    format_args!(
+                        "temps={} linked={} workers={workers} link_us={}",
+                        private.len(),
+                        prepared.len(),
+                        started.elapsed().as_micros()
+                    ),
+                );
+            }
+            prepared
+        } else {
+            private.iter().filter_map(link).collect()
+        };
         let mut linked_set = HashSet::with_capacity(record.outputs.len() + record.saved.len());
         let linked_vec: Vec<_> = record
             .outputs
@@ -6480,6 +6551,84 @@ mod tests {
             hashed, 0,
             "second worktree rlib must hit rlib_by_raw_key with 0 disk I/O"
         );
+    }
+
+    #[test]
+    fn many_state_links_roll_back_and_retry_before_private_names_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let files: Vec<_> = (0..81)
+            .map(|n| {
+                let path = dir.path().join(format!("{n}.o"));
+                // Two private names for the first digest.
+                fs::write(&path, [n % 80; 256]).unwrap();
+                path
+            })
+            .collect();
+        let paths: Vec<_> = files.iter().map(PathBuf::as_path).collect();
+        let mut staged: Vec<_> = store
+            .restage_many(&paths, &Roots::default())
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let names: Vec<_> = staged
+            .iter()
+            .map(|file| {
+                let temp = file.temp.clone().unwrap();
+                let path = object_path(&store.dir, &file.digest, file.packed);
+                let bytes = fs::read(&temp).unwrap();
+                (temp, path, bytes)
+            })
+            .collect();
+        let detail = crate::command::encode_detail(0, &[], &[]);
+        let record = Manifest {
+            saved_at: 1,
+            saved: staged
+                .iter()
+                .zip(files)
+                .map(|(file, path)| crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path,
+                    digest: file.digest,
+                    size: file.size,
+                    mode: file.mode,
+                    encoding: file.encoding,
+                })
+                .collect(),
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let mut publish = |batch: &mut [Staged]| {
+            store
+                .commit_with_missing(
+                    "saved state",
+                    &[7; 32],
+                    &record,
+                    &detail,
+                    0,
+                    batch,
+                    RecordIndex::State {
+                        replace: &[],
+                        origin: None,
+                    },
+                )
+                .unwrap()
+        };
+        // A dependency evicted before publication leaves no new object
+        // names. Every temporary copy remains available for a retry.
+        let missing = staged[79].digest;
+        assert!(matches!(publish(&mut staged[..79]), CommitOutcome::Missing(d) if d == [missing]));
+        for (temp, path, _) in &names {
+            assert!(temp.is_file());
+            assert!(!path.exists());
+        }
+        assert!(matches!(publish(&mut staged), CommitOutcome::Stored(_)));
+        Staged::discard_state_temps(&mut staged);
+        assert!(staged.iter().all(|file| !file.has_temp()));
+        for (temp, path, bytes) in names {
+            assert!(!temp.exists());
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
     }
 
     #[test]

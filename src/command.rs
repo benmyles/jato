@@ -7327,6 +7327,25 @@ pub(crate) fn state_recipe(job: &Job, recipe: &Digest) -> Digest {
 /// How long kept state stays before a newer lot may take its place.
 const KEEP_FOR: u64 = 600;
 
+// Claim a session before looking for an earlier one. The default policy
+// retains one session per recipe for the whole interval. Accelerated builds
+// retain separate observations. Explicit immediate renewal still saves each
+// unranked compilation, even when another checkout is recording one.
+fn state_publisher(
+    dir: &Path,
+    recipe: &Digest,
+    record: &Manifest,
+    lasts: u64,
+) -> anyhow::Result<Option<crate::ofd_lock::OfdLock>> {
+    if lasts == 0 && record.inputs.is_empty() {
+        return Ok(None);
+    }
+    let offset = crate::ofd_lock::key_offset("jato state publisher v1", &record.key(recipe));
+    let lock = crate::ofd_lock::OfdLock::try_lock(dir, "recipes", offset)?
+        .ok_or_else(|| anyhow::anyhow!("another publisher is saving this session"))?;
+    Ok(Some(lock))
+}
+
 /// Says which of rustc's sessions a compilation that just ended left.
 pub enum Left<'a> {
     /// The compilation was watched: these are the names it used directly
@@ -7461,24 +7480,19 @@ pub fn keep_state(
         inputs: evidence,
         ..Manifest::default()
     };
-    // Claim this observed variant before checking and staging. Other branches
-    // proceed independently; an identical concurrent publisher does the work.
-    let _publisher = if ranked {
-        let offset = crate::ofd_lock::key_offset("jato state publisher v1", &record.key(&kept));
-        let Ok(Some(lock)) = crate::ofd_lock::OfdLock::try_lock(&store.dir, "recipes", offset)
-        else {
-            return;
-        };
-        Some(lock)
-    } else {
-        None
-    };
     // State is of most use next to the sources it was saved for, and those
     // move on. What is kept is replaced once it has been there a while.
     let lasts = env::var("JATO_KEEP_FOR")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(KEEP_FOR);
+    let _publisher = match state_publisher(&store.dir, &kept, &record, lasts) {
+        Ok(lock) => lock,
+        Err(e) => {
+            log(job.name(), format_args!("skipping saved state: {e:#}"));
+            return;
+        }
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -7675,6 +7689,7 @@ pub fn keep_state(
             )
             .map_err(|e| format!("commit: {e:#}"));
         timing.next("cleanup");
+        Staged::discard_state_temps(&mut staged);
         match outcome? {
             crate::cas::CommitOutcome::Stored(_) => {}
             crate::cas::CommitOutcome::TooLarge => {
@@ -8994,6 +9009,20 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_checkout_prepares_the_same_retained_session() {
+        let root = tempfile::tempdir().unwrap();
+        let record = Manifest::default();
+        let claim = |key, lasts| state_publisher(root.path(), &[key; 32], &record, lasts);
+        let publisher = claim(1, KEEP_FOR).unwrap().unwrap();
+        let busy = claim(1, KEEP_FOR).err().unwrap();
+        assert!(busy.to_string().contains("another publisher"));
+        assert!(claim(2, KEEP_FOR).unwrap().is_some());
+        assert!(claim(1, 0).unwrap().is_none());
+        drop(publisher);
+        assert!(claim(1, KEEP_FOR).unwrap().is_some());
+    }
 
     #[test]
     fn a_selection_hint_requires_its_own_recipe_and_build_key() {

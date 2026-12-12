@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-12 · Share incremental session recording across checkouts
+
+Six concurrent edits could all start saving the same recipe before one session was visible. Claim it without waiting before checking the earlier record. Preserve immediate renewal and independent observed variants. Link and clean up large sessions with at most three helpers per process. Tests exercise different program outputs, rollback with a missing object, retry and cleanup.
+
+Six paired starts on the shared 64-CPU x86_64 Btrfs host, Linux 7.3.4, rustc 1.100.1, one-minute load 132–149. Each side built six copies of a 96-module dev binary with distinct edits, separate targets and one empty cache per side. Used debug Jato, standard variants, no busy threshold and no minimum compile time. All 72 binaries ran their assertions. Relative to d5f9671, saves per batch went from six to one and staged files from 636 to 106. Median of the six within-batch median recorder waits went from 3.67 s to 1.00 s. In a separate six-pair filesystem test with six publishers of 128 files each, one-minute load 103–207, median combined link and unlink time went from 1.35 s to 0.52 s with four workers per publisher. Large workspace gates remain to be measured.
+
 ## 2026-12-12 · Refresh the diagnostic lockfile after a verified test build
 
 Updating an unrelated member’s version left the library’s diagnostic plan on the previous lockfile. Cargo replanned and kept the library, so no rustc invocation refreshed it. Reproduced in a seven-package Git workspace and a smaller integration test. After a successful same-selection recording, update only the lockfile guard of matching local plans for retained units. Check the previous and current observations, live metadata digest, sources and other guards. The diagnostic still refuses before the build, for an unrelated package and after the next change.
