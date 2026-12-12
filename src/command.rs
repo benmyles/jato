@@ -28,26 +28,26 @@ use std::time::{Duration, Instant};
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
 const EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole build v22 arm64 open flags"
+    "jato whole build v23 arm64 open flags"
 } else {
-    "jato whole build v22"
+    "jato whole build v23"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v23 arm64 open flags"
+    "jato whole test build v24 arm64 open flags"
 } else {
-    "jato whole test build v23"
+    "jato whole test build v24"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
 pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state variants v1";
-/// Earlier direct checks and tests could see only part of a redirected
+/// Earlier direct checks and tests could expose the private path of a restored
 /// OUT_DIR. Keep native OUT_DIR fingerprints and Cargo recipes unchanged.
-pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 2;
-/// Older compiler records could miss adjacent binary strings after a root.
+pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 3;
+/// Older records could relocate a compiler environment value folded into code.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato command v14 arm64 open flags"
+    "jato command v15 arm64 open flags"
 } else {
-    "jato command v14"
+    "jato command v15"
 };
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
@@ -1409,6 +1409,13 @@ fn search(
         None
     };
     for (idx, candidate) in candidates.iter().enumerate() {
+        // Keep the first few records available even across checkouts:
+        // a partial restore can still use their unpinned parts. Beyond
+        // that window, avoid decompressing large, location-bound builds
+        // that cannot produce an exact hit here.
+        if tree && idx >= NEAR && store.built_elsewhere(&candidate.key, &job.roots) {
+            continue;
+        }
         let (mut manifest, tail) = if let Some(cached) = cache
             .as_deref_mut()
             .and_then(|c| c.manifests.remove(&candidate.key))
@@ -1967,13 +1974,6 @@ fn cargo_depfile_names(depfile: &Path, artifacts: &[PathBuf]) -> bool {
     })
 }
 
-/// A literal manifest location in the observed dep-info output prevents
-/// relocation. The compiler may have folded it into a number or a branch,
-/// leaving no spelling to find in the object file.
-pub(crate) fn manifest_location(name: &[u8]) -> bool {
-    matches!(name, b"CARGO_MANIFEST_DIR" | b"CARGO_MANIFEST_PATH")
-}
-
 /// Environment variables the compiler says the crate reads.
 fn env_deps(dep_info: &[u8]) -> Vec<Vec<u8>> {
     dep_info
@@ -2362,6 +2362,108 @@ fn script_outputs(manifest: &Manifest) -> HashSet<u32> {
         .iter()
         .flat_map(|script| script.outputs.iter().copied())
         .collect()
+}
+
+/// Match a generated file to Cargo's script run in either top-level
+/// layout. A nested Cargo inside OUT_DIR has no lock of its own here.
+fn script_run_marker(rel: &Path) -> Option<PathBuf> {
+    use std::path::Component::Normal;
+    const MARKER: &str = "run-build-script-build-script-build";
+    let profile = crate::target_lock::profile(rel)?;
+    let mut tail = rel
+        .strip_prefix(profile)
+        .ok()?
+        .strip_prefix("build")
+        .ok()?
+        .components();
+    let (Normal(pkg), Some(Normal(next))) = (tail.next()?, tail.next()) else {
+        return None;
+    };
+    let hash = |h: &[u8]| h.len() == 16 && h.iter().all(u8::is_ascii_hexdigit);
+    let dir = if next == "out" {
+        let (name, id) = pkg
+            .as_bytes()
+            .split_at_checked(pkg.len().checked_sub(16)?)?;
+        if name.len() < 2 || !name.ends_with(b"-") || !hash(id) {
+            return None;
+        }
+        profile.join(".fingerprint").join(pkg)
+    } else {
+        if !hash(next.as_bytes()) || tail.next()? != Normal(OsStr::new("out")) {
+            return None;
+        }
+        profile
+            .join("build")
+            .join(pkg)
+            .join(next)
+            .join("fingerprint")
+    };
+    if tail.as_path().as_os_str().is_empty() || !rel.components().all(|c| matches!(c, Normal(_))) {
+        return None;
+    }
+    Some(dir.join(MARKER))
+}
+
+/// Cargo can reuse the script's stdout even after a file it generated
+/// was removed. Under the profile locks, invalidate only the exact run
+/// marker observed in this target. Cargo decides whether to run the
+/// script. Do not transplant any file from another selection.
+fn recheck_incomplete_scripts(
+    job: &Job,
+    store: &mut Store,
+    manifest: &Manifest,
+    target: &Path,
+    placed: Option<&[bool]>,
+) -> bool {
+    if manifest.scripts.is_empty() {
+        return false;
+    }
+    let Ok(root) = target.canonicalize() else {
+        return false;
+    };
+    let mut missing = BTreeSet::new();
+    for script in &manifest.scripts {
+        for &idx in &script.outputs {
+            if placed.is_some_and(|files| files[idx as usize]) {
+                continue;
+            }
+            let output = &manifest.outputs[idx as usize];
+            if output.root == roots::TARGET
+                && let Some(marker) = script_run_marker(&output.path)
+                && !missing.contains(&marker)
+                && matches!(root.join(&output.path).symlink_metadata(), Err(e) if e.kind()==io::ErrorKind::NotFound)
+            {
+                missing.insert(marker);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return false;
+    }
+    let mut removed = false;
+    for output in &manifest.outputs {
+        if output.root != roots::TARGET
+            || !missing.contains(&output.path)
+            || output.mode & 0o111 != 0
+        {
+            continue;
+        }
+        let marker = root.join(&output.path);
+        if let Some(parent) = marker.parent()
+            && parent.canonicalize().is_ok_and(|real| real == parent)
+            && store.holds(output, &marker, &job.roots)
+            && fs::remove_file(&marker).is_ok()
+        {
+            removed = true;
+            let reason = format!(
+                "rechecking {} because a recorded build script output is missing",
+                output.path.display()
+            );
+            job.explain(&reason);
+            log(job.name(), reason);
+        }
+    }
+    removed
 }
 
 /// A build made before that another starts from. Its files are put in the
@@ -3689,6 +3791,9 @@ fn continue_in_target(
     if !manifest.target_holds(&job.roots, store, None)
         || !store.holds_all_parallel(&manifest.outputs, &leave, &job.roots)
     {
+        if elsewhere.is_none() {
+            recheck_incomplete_scripts(job, store, &manifest, target, None);
+        }
         if other {
             log(
                 job.name(),
@@ -3820,9 +3925,9 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
 const BUILDS: &str = if cfg!(target_arch = "aarch64") {
-    ".jato-builds-v22-arm64"
+    ".jato-builds-v23-arm64"
 } else {
-    ".jato-builds-v22"
+    ".jato-builds-v23"
 };
 
 const RECENT_BUILDS: usize = 16;
@@ -4235,6 +4340,17 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         }
     }
     if let Some((there, manifest, placed)) = best {
+        if there != placed.len()
+            && manifest
+                .scripts
+                .iter()
+                .any(|s| s.outputs.iter().any(|&i| !placed[i as usize]))
+            && let Some(target) = job.roots.path(roots::TARGET)
+            && let Ok(_locks) = crate::target_lock::Profiles::manifest(&manifest).lock(target)
+            && recheck_incomplete_scripts(job, store, &manifest, target, Some(&placed))
+        {
+            return None;
+        }
         log(
             job.name(),
             format_args!(
@@ -6066,26 +6182,33 @@ fn record(
                 && let Ok(text) = fs::read(path)
             {
                 for name in env_deps(&text) {
-                    let value = job.request.env.get(OsStr::from_bytes(&name));
-                    if manifest_location(&name)
-                        && let Some(dir) = value
-                    {
-                        let (id, _) = roots.split(Path::new(dir));
-                        if let Some(root) = roots.path(id)
-                            && !manifest.pins.iter().any(|(p, _)| *p == id)
-                        {
-                            log(
-                                job.name(),
-                                format_args!(
-                                    "its dep-info records {} under {}, so this result is only reused there",
-                                    String::from_utf8_lossy(&name),
-                                    root.display()
-                                ),
-                            );
-                            manifest.pins.push((id, root.to_owned()));
+                    let value = job
+                        .request
+                        .env
+                        .get(OsStr::from_bytes(&name))
+                        .map(|v| roots.mark_os(v).into_owned());
+                    // Marking an observed compiler variable makes its path
+                    // look portable, even if rustc folded the value into a
+                    // number. A list can contain both the checkout and the
+                    // target, and either can change independently.
+                    if let Some(marked) = &value {
+                        for id in [roots::WORK, roots::TARGET] {
+                            if roots::marks_root(marked, id)
+                                && let Some(root) = roots.path(id)
+                                && !manifest.pins.iter().any(|(p, _)| *p == id)
+                            {
+                                log(
+                                    job.name(),
+                                    format_args!(
+                                        "its dep-info records {} under {}, so this result is only reused there",
+                                        String::from_utf8_lossy(&name),
+                                        root.display()
+                                    ),
+                                );
+                                manifest.pins.push((id, root.to_owned()));
+                            }
                         }
                     }
-                    let value = value.map(|v| roots.mark_os(v).into_owned());
                     manifest.env.push((name, value));
                 }
             }
@@ -8928,6 +9051,9 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
             return passthrough(original(program, args));
         }
     };
+    if !job.tool && matches!(args, [version] if version == "-vV") {
+        store.standalone_version_probe();
+    }
     job.enable_mount(&store.dir);
     let recipe = job.recipe();
     let print = |outcome: Outcome| -> Result<i32> {
@@ -8939,6 +9065,16 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         Ok(Some((outcome, _))) => return print(outcome),
         Ok(None) => (),
         Err(e) => log(job.name(), format_args!("lookup failed: {e:#}")),
+    }
+    if store.skip_probe_recording() {
+        log(
+            job.name(),
+            "index writer busy during compiler version query, running rustc directly",
+        );
+        store.count(job.counter("miss"), 1);
+        store.count(job.counter("uncacheable"), 1);
+        drop(store);
+        return passthrough(original(program, args));
     }
     if !observe::available() {
         // Nothing can be recorded, but the command must still run as given.
@@ -9215,6 +9351,110 @@ mod tests {
         assert!(claim(1, 0).unwrap().is_none());
         drop(publisher);
         assert!(claim(1, KEEP_FOR).unwrap().is_some());
+    }
+
+    #[test]
+    fn generated_file_recheck_is_scoped_to_the_observed_profile_and_unit() {
+        let id = "0123456789abcdef";
+        let run = "run-build-script-build-script-build";
+        for profile in ["debug", "aarch64-unknown-linux-gnu/release"] {
+            for (unit, fingerprint) in [
+                (
+                    format!("foo-bar-{id}"),
+                    format!(".fingerprint/foo-bar-{id}"),
+                ),
+                (
+                    format!("foo-bar/{id}"),
+                    format!("build/foo-bar/{id}/fingerprint"),
+                ),
+            ] {
+                let rel = format!("{profile}/build/{unit}/out/sub/file");
+                assert_eq!(
+                    script_run_marker(Path::new(&rel)),
+                    Some(PathBuf::from(format!("{profile}/{fingerprint}/{run}")))
+                );
+            }
+        }
+        for rel in [
+            "",
+            "debug/build/pkg/out/file",
+            "debug/build/pkg/0123456789abcdef/out",
+            "/debug/build/pkg-0123456789abcdef/out/file",
+            "debug/build/pkg-0123456789abcdef/out/../file",
+            "debug/inner/target/debug/build/pkg-0123456789abcdef/out/file",
+        ] {
+            assert_eq!(script_run_marker(Path::new(rel)), None, "{rel}");
+        }
+    }
+
+    #[test]
+    fn generated_file_recheck_leaves_changed_and_symlinked_markers_intact() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        let job = Job::build(
+            Request::current(OsStr::new("cargo"), &[]).unwrap(),
+            "cargo",
+            Roots {
+                work: None,
+                target: crate::roots::Root::new(&target),
+            },
+            vec![],
+        );
+        let rel = Path::new("debug/build/pkg/0123456789abcdef/out/a.rs");
+        let marker = script_run_marker(rel).unwrap();
+        let path = target.join(&marker);
+        let dir = path.parent().unwrap();
+        let name = path.file_name().unwrap();
+        let file = |path: &Path| Output {
+            path: path.to_owned(),
+            mode: 0o644,
+            size: 4,
+            root: roots::TARGET,
+            encoding: Encoding::Raw,
+            digest: *blake3::hash(b"same").as_bytes(),
+        };
+        let manifest = Manifest {
+            scripts: vec![Script {
+                program: 2,
+                inputs: vec![],
+                outputs: vec![0],
+            }],
+            outputs: vec![
+                file(rel),
+                file(&marker),
+                file(Path::new("debug/build/script")),
+            ],
+            ..Manifest::default()
+        };
+        let other = temp.path().join("other");
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join(name), "same").unwrap();
+        symlink(&other, dir).unwrap();
+        let _locks = crate::target_lock::Profiles::manifest(&manifest)
+            .lock(&target)
+            .unwrap();
+        let check =
+            |store: &mut Store| recheck_incomplete_scripts(&job, store, &manifest, &target, None);
+        assert!(!check(&mut store));
+        assert!(other.join(name).exists());
+        fs::remove_file(dir).unwrap();
+        fs::create_dir(dir).unwrap();
+        symlink(other.join(name), &path).unwrap();
+        assert!(!check(&mut store));
+        assert!(path.is_symlink());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "else").unwrap();
+        assert!(!check(&mut store));
+        assert_eq!(fs::read(&path).unwrap(), b"else");
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&path, "same").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check(&mut store));
+        assert!(!path.exists());
     }
 
     #[test]

@@ -97,6 +97,11 @@ pub const TARGET: u8 = 2;
 /// Stands for a root in stored text. Text never contains a NUL.
 const MARKS: [&[u8]; 3] = [b"", b"\0jato:work\0", b"\0jato:target\0"];
 
+/// Stored text never contains a NUL except as part of a root marker.
+pub(crate) fn marks_root(bytes: &[u8], id: u8) -> bool {
+    matches!(id, WORK | TARGET) && memchr::memmem::find(bytes, MARKS[id as usize]).is_some()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Root {
     /// As Cargo spells it.

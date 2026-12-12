@@ -192,7 +192,7 @@ fn variants_for_bytes(stored_bytes: u64, cache_limit: u64) -> usize {
 /// work on a cold lookup even for tiny differences. Capacity eviction
 /// still accounts for every byte and every reference.
 fn variants_for_record(record: &Manifest, linked: u64, charge: u64, limit: u64) -> usize {
-    const PINNED_HISTORY: usize = 8;
+    const PINNED_HISTORY: usize = 16;
     let ordinary = variants_for_bytes(linked, limit);
     if ordinary >= PINNED_HISTORY || record.pins.is_empty() || !record.is_build_manifest() {
         return ordinary;
@@ -786,6 +786,8 @@ pub struct Store {
     clone: bool,
     /// Whether `JATO_STORAGE=packed` explicitly disables uncompressed objects.
     force_packed: bool,
+    /// Only a standalone compiler version query can opt out of queueing.
+    standalone_probe: bool,
     shared: Option<Arc<SharedStamps>>,
     counts: BTreeMap<String, i64>,
     used: Vec<Digest>,
@@ -1636,6 +1638,7 @@ impl Store {
             verify,
             clone: true,
             force_packed: false,
+            standalone_probe: false,
             shared: None,
             counts: BTreeMap::new(),
             used: Vec::new(),
@@ -1644,6 +1647,23 @@ impl Store {
             #[cfg(target_os = "linux")]
             scratch_lease,
         })
+    }
+
+    /// This store belongs to a single wrapper process. A supervised
+    /// build needs all of its observations and never sets this flag.
+    pub fn standalone_version_probe(&mut self) {
+        self.standalone_probe = true;
+    }
+
+    /// Check after lookup so that a hit stays read-only. This is a hint
+    /// for avoiding observation work. A writer can still arrive while
+    /// rustc runs, so publication itself must also try the lock.
+    pub fn skip_probe_recording(&self) -> bool {
+        self.standalone_probe
+            && matches!(
+                crate::ofd_lock::OfdLock::try_lock(&self.dir, "index-writer", 0),
+                Ok(None)
+            )
     }
 
     pub fn stamps(&self) -> &StampCache {
@@ -1817,6 +1837,18 @@ impl Store {
             .ok()
             .flatten()
             .map(<[u8]>::to_vec)
+    }
+
+    /// A prefix probe needs only the first key, even if there are
+    /// thousands of plans for the next workspace in the index.
+    pub fn has_check_plan_prefix(&self, prefix: &[u8]) -> bool {
+        let Ok(ro) = self.env.begin_ro() else {
+            return false;
+        };
+        let Ok(mut cursor) = ro.cursor(self.tables.check_plans) else {
+            return false;
+        };
+        matches!(cursor.set_range(prefix), Ok(Some((key, _))) if key.starts_with(prefix))
     }
 
     /// Read all serialized `CheckPlan` entries whose key starts with `prefix`.
@@ -2312,6 +2344,7 @@ impl Store {
         let force = evicted.force_sync;
         wg.record_removals(trimmed, evicted);
         wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
+        self.remember_build_location(key, record);
         self.run_inline_sweep(sweep);
         Ok(true)
     }
@@ -2791,6 +2824,28 @@ impl Store {
         f(self)
     }
 
+    /// A hint can rule out a complete restore. It cannot authorize one.
+    /// The exact entry key identifies the verified manifest, and losing
+    /// the stamp just means reading that manifest in the normal way.
+    fn remember_build_location(&self, key: &Digest, record: &Manifest) {
+        if !record.pins.is_empty() && record.is_build_manifest() {
+            let (root, path) = &record.pins[0];
+            let mut hint = *blake3::hash(path.as_os_str().as_bytes()).as_bytes();
+            hint[0] = *root;
+            self.stamps
+                .put(&crate::stamps::build_location_key(key), hint);
+        }
+    }
+
+    pub fn built_elsewhere(&self, key: &Digest, roots: &Roots) -> bool {
+        let Some(hint) = self.stamps.get(&crate::stamps::build_location_key(key)) else {
+            return false;
+        };
+        roots.path(hint[0]).is_some_and(|path| {
+            blake3::hash(path.as_os_str().as_bytes()).as_bytes()[1..] != hint[1..]
+        })
+    }
+
     /// Earlier results for a command line, most recently used first.
     pub fn candidates(&self, recipe: &Digest) -> Result<Vec<Candidate>> {
         let ro = self.env.begin_ro()?;
@@ -2869,7 +2924,16 @@ impl Store {
     /// the same order even when other builds are committing concurrently.
     pub fn remember_reason_with_note(&self, recipe: &Digest, why: &str, unrecorded: Option<&str>) {
         let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir, "reason")?;
+            // A version probe that declined to queue for publication
+            // must not queue again just to explain the miss.
+            let mut wg = if self.standalone_probe {
+                let Some(writer) = WriteGuard::try_begin(&self.env, &self.dir, "reason")? else {
+                    return Ok(());
+                };
+                writer
+            } else {
+                WriteGuard::begin(&self.env, &self.dir, "reason")?
+            };
             index::put_reason(&mut wg.tx, &self.tables, recipe, now(), why)?;
             if let Some(reason) = unrecorded {
                 self.write_note(&mut wg.tx, b"unrecorded", Some(reason))?;
@@ -4428,7 +4492,12 @@ impl Store {
                 Ok(())
             };
         let time = now();
-        let mut wg = WriteGuard::begin(&self.env, &self.dir, "publish")?;
+        let mut wg = if self.standalone_probe {
+            WriteGuard::try_begin(&self.env, &self.dir, "publish")?
+                .context("index writer busy during compiler version query")?
+        } else {
+            WriteGuard::begin(&self.env, &self.dir, "publish")?
+        };
         let mut guard = CommitGuard::new();
         let mut placed = HashSet::with_capacity(prepared.len());
         for object in prepared {
@@ -4586,7 +4655,12 @@ impl Store {
             time,
         )?;
         index::expire_old_ran(&mut wg.tx, &self.tables, time - index::RAN_MAX_AGE_US, 64)?;
-        let sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0);
+        let sweep = if self.standalone_probe && evicted.entries == 0 {
+            // Leave the periodic stray scan due for a storing build.
+            None
+        } else {
+            InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0)
+        };
         let force = evicted.force_sync;
         wg.record_removals(trimmed, evicted);
         index::write_bookkeeping(
@@ -4599,6 +4673,7 @@ impl Store {
         )?;
         write_secondary(&mut wg.tx)?;
         wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
+        self.remember_build_location(&key, record);
         self.counts.clear();
         self.used.clear();
         self.noted.clear();
@@ -5033,7 +5108,11 @@ fn noted_in(ro: &crate::mdbx::RoTxn<'_>, tables: &Tables, name: &[u8]) -> Option
 
 impl Drop for Store {
     fn drop(&mut self) {
-        self.flush();
+        if self.standalone_probe {
+            self.settle_hit(None);
+        } else {
+            self.flush();
+        }
         #[cfg(target_os = "linux")]
         if let Some(lease) = &self.scratch_lease {
             lease.remember(&self.env, &self.tables);
@@ -6198,6 +6277,41 @@ mod tests {
     }
 
     #[test]
+    fn version_probe_declines_a_writer_that_arrives_during_rustc() {
+        use crate::ofd_lock::OfdLock;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let mut store = Store::at(dir.clone()).unwrap();
+        store.standalone_version_probe();
+        assert!(!store.skip_probe_recording());
+
+        let recipe = [9; 32];
+        let detail = crate::command::encode_detail(0, b"rustc", b"");
+        let manifest = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        let gate = OfdLock::lock(&dir, "index-writer", 0).unwrap();
+        // Release even if a regression makes publish or reason block.
+        let (done, wait) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let result = wait.recv_timeout(Duration::from_secs(60));
+            drop(gate);
+            result
+        });
+        let publish =
+            |store: &mut Store| store.commit("rustc", &recipe, &manifest, &detail, 10, &mut []);
+        let failure = publish(&mut store).unwrap_err();
+        store.remember_reason(&recipe, "busy");
+        done.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        assert!(failure.to_string().contains("index writer busy"));
+        assert!(store.last_reason(&recipe).is_none());
+        assert!(store.candidates(&recipe).unwrap().is_empty());
+        assert!(publish(&mut store).unwrap().is_some());
+    }
+
+    #[test]
     fn whole_hit_can_skip_busy_usage_and_retries_after_contention() {
         use crate::ofd_lock::OfdLock;
         let root = tempfile::tempdir().unwrap();
@@ -7124,6 +7238,39 @@ mod tests {
     }
 
     #[test]
+    fn build_location_stamps_are_optional_and_separate_from_archive_stamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let here = Roots {
+            work: crate::roots::Root::new(Path::new("/here")),
+            target: crate::roots::Root::new(Path::new("/here/target")),
+        };
+        let mut record = Manifest::default();
+        let key = [42; 32];
+        let archive = crate::stamps::rlib_by_raw_key(&key);
+        store.stamps.put(&archive, [1; 32]);
+        assert!(!store.built_elsewhere(&key, &here));
+        record.pins.push((crate::roots::WORK, "/there".into()));
+        store.remember_build_location(&key, &record);
+        assert!(!store.built_elsewhere(&key, &here));
+
+        record.own.push(0);
+        store.remember_build_location(&key, &record);
+        assert!(store.built_elsewhere(&key, &here));
+        assert!(!store.built_elsewhere(&key, &Roots::default()));
+        assert!(!store.built_elsewhere(&[41; 32], &here));
+        assert_eq!(store.stamps.get(&archive), Some([1; 32]));
+
+        let local = [43; 32];
+        record.pins[0] = (crate::roots::TARGET, "/here/target".into());
+        store.remember_build_location(&local, &record);
+        assert!(!store.built_elsewhere(&local, &here));
+        // Even a stale hint that appears to match cannot establish a hit.
+        record.pins[0] = (crate::roots::TARGET, "/there/target".into());
+        assert!(record.placed(&here).is_err());
+    }
+
+    #[test]
     fn checkout_specific_builds_share_the_cost_of_existing_objects() {
         let limit = 8 << 30;
         let linked = 1 << 30;
@@ -7143,7 +7290,8 @@ mod tests {
         record.own.push(0);
         assert_eq!(variants_for_record(&record, linked, linked, limit), 2);
         assert_eq!(variants_for_record(&record, linked, 20 << 20, limit), 4);
-        assert_eq!(variants_for_record(&record, linked, charged, limit), 8);
+        assert_eq!(variants_for_record(&record, linked, charged, limit), 16);
+        assert_eq!(variants_for_record(&record, linked, 8 << 20, limit), 10);
         assert_eq!(variants_for_record(&record, charged, charged, limit), 24);
         record.pins.clear();
         assert_eq!(variants_for_record(&record, linked, charged, limit), 2);

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- [ ] Measure missing script output checks on large diverged targets. Include nested builds, multiple profiles and a target whose previous records were evicted.
+
+- [ ] Measure how often missing generated inputs require a Cargo run because the live directory has extra files. Compare the cost of preserving a complete directory on large native builds with the cost of rebuilding.
+
+- [ ] Measure the writer time spent adopting real diagnostic plans on the first restore in a new worktree. Keep the restored plans available after a sibling branch changes.
+
+- [ ] Measure the effect of absolute `OUT_DIR` includes on cross-checkout builds. Only share a consumer when there is evidence that moving the path cannot change the result. Include a mixed constant and include in the same crate.
+- [ ] Measure whole-build misses on relative paths that reach generated files through a parent directory. Preserve the observed traversal when a symlink changes where it leads.
+
+- [ ] Measure the effect of location hints on manifest decoding across mixed worktrees. Compare repeated edits within one checkout and changes across many. Keep checking capacity eviction separately from per-command trimming.
+
+- [ ] Measure allocated and exclusive bytes reclaimed by idle overlay cleanup on a shared Btrfs host. Track the cost on the triggering command.
+
+- [ ] Measure startup time before lookup on a busy cache for standalone compiler probes. Compare the first and subsequent probes under concurrent Cargo workloads.
+
 - [ ] Measure how often indirect include paths prevent storing direct compilations. Preserve the exact route and its resolution before sharing those entries.
 
 - [ ] Measure how often whole hits skip usage updates under concurrent publishing. Check repeat sweep costs, recency and eviction of hot large builds. Use the new phase timings to separate cleanup from index waits.

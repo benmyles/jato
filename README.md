@@ -6,7 +6,17 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.53
+## Upgrading to 0.22.54
+
+If a check fails because a generated file disappeared, retry the check. When Jato finds a missing script output in a previous build in that target, it can ask Cargo to recheck the script. Look for `a recorded build script output is missing` in `jato why`. This needs a matching record and an unchanged Cargo run marker. Without them, a fresh target may still be necessary.
+
+Recheck direct diagnostics and tests that depended on the spelling of `OUT_DIR` or a generated path when an input was missing from the target. Earlier versions could pass a temporary directory to rustc. A new include could also fail because the temporary directory hid a sibling file.
+
+Through 0.22.53, a program that computed a value from a compile-time environment path could retain the value from an earlier checkout or target. This includes `env!("OUT_DIR").len()` and paths supplied by the caller. Recheck affected builds after upgrading. Jato now keeps the compilation local to the roots that the variable names. This can also recompile a crate that uses an absolute `OUT_DIR` solely to include generated code. Dependencies with no such inputs remain eligible for reuse.
+
+Keep the cache. Compiler results, whole builds and direct plans will warm up again. The first Git restore skips writes for empty plan migrations. Adopting a matching diagnostic plan from another checkout can still require a write. For a critical build where earlier versions may have left stale files, start with a fresh target.
+
+### Changes in 0.22.53
 
 Earlier versions could reuse an executable containing another checkout’s path or replay a pass when a test inspected its working directory or an environment string without opening a file. Builds and diagnostics could also miss a path dependency if rustc turned a manifest location into a constant, such as its length. Rerun affected checks before relying on those results. For a critical build whose target might already contain files from another checkout, use a fresh target directory.
 
@@ -22,7 +32,7 @@ Jato leaves direct compilation to Cargo when the workspace or target name requir
 
 Keep your target and cache. Jato records build scripts, whole builds and target histories anew because earlier records could omit a script’s check for an empty directory inside the target, including a subdirectory of `OUT_DIR`. Individual compiler records remain eligible. The first test selection in a populated target may ask Cargo to recheck many units.
 
-When a build embeds its checkout path, other checkouts can share the libraries and generated files but need their own build records. Jato tries the latest matching record from the current target first. For large checkout-specific builds, Jato can raise the number of records kept for one command to eight when the additional storage fits its budget. The overall cache limit still applies.
+When a build embeds its checkout path, other checkouts can share the libraries and generated files but need their own build records. Jato tries the latest matching record from the current target first. For large checkout-specific builds, Jato can raise the number of records kept for one command to 16 when the additional storage fits its budget. A location hint lets Jato skip older builds that belong to another checkout while leaving the first four available for partial reuse. Every hit still requires verification. The overall cache limit still applies.
 
 ## Upgrading to 0.22.41
 
@@ -199,6 +209,8 @@ If you configure a target runner, Cargo runs it even when Jato has a cached pass
 
 ### 2. Compiler-wrapper mode (for tools that invoke Cargo directly)
 
+A standalone `jato rustc -vV` can answer from the cache. On a miss with a busy index writer, Jato runs the compiler directly and leaves the result for a later call to cache. A supervised Cargo build keeps recording compiler queries with the rest of the build.
+
 If another tool launches `cargo` for you, set `RUSTC_WRAPPER`:
 
 ```bash
@@ -213,6 +225,8 @@ rustc-wrapper = "jato"
 ```
 
 Wrapper mode caches individual `rustc` invocations; running `jato <cmd>` directly unlocks whole-build restores, near-build starts, build-script caching, test caching, and shared CPU slots.
+
+From 0.22.54, diagnostic and direct-test workspaces can release temporary search directories after `JATO_INCREMENTAL_GRACE` (one hour by default). Periodic cleanup does this for at most one additional idle workspace per pass and skips locked workspaces. The cached outputs and compiler state have separate retention limits.
 
 ### 3. Shared `rust-analyzer` & instant CLI semantic queries
 
@@ -261,7 +275,7 @@ From 0.22.47, if direct rustc reports missing or incompatible metadata, `direct_
 
 For a slow direct check, set `JATO_LOG` to a private absolute filename. The `[diag]` lines time plan loading, target selection and verification, dependency preparation and the compiler waves. Each compiler that runs reports its permit wait and execution time. Parallel compilations overlap. A direct check does not run Cargo in its private directory, so `jato why --target-dir` there may have no build to report.
 
-If a direct check or test restores a missing generated file, it also brings the other recorded inputs from that `OUT_DIR` into the private directory. Jato verifies the copies and redirects exact `cargo:rustc-env` paths to those inputs. The original target stays untouched. An incomplete or conflicting set of files requires Cargo.
+When a direct check or test restores a missing generated file, Jato verifies the recorded inputs from that `OUT_DIR` in a private directory. A private mount shows rustc those files at Cargo’s original path. Both `OUT_DIR` and `cargo:rustc-env` keep their original values. This leaves the live target untouched. If the private view would hide a live file, the original directory does not exist yet, or mounts are unavailable (including with `JATO_MOUNT=0`), Jato asks Cargo to build. In a fresh worktree, tests that need generated files can therefore require Cargo on their first run. With `diag --no-fallback`, it reports why and exits 2.
 
 `missing upstream workspace CheckPlan` means Jato could not verify a workspace dependency for this check. An existing metadata file may describe an older revision. When Jato can identify the crate, the incomplete text report names it and JSON includes `upstream_crate` alongside the same `fallback_reason`, including when a Cargo fallback runs. To obtain a verdict and let Jato record the required compilation, repeat the same diagnostic command without `--no-fallback` when Cargo and its build scripts may run. A compatible verified plan from another worktree can also supply the dependency.
 

@@ -163,7 +163,7 @@ mod imp {
         Ok(())
     }
 
-    /// Show the compiler private copies of existing editor-open files.
+    /// Show the compiler private copies of editor files or generated directories.
     pub fn attach_files(cmd: &mut Command, files: &[(PathBuf, PathBuf)]) -> io::Result<()> {
         let plan = Plan::bindings(files.iter().map(|(a, b)| (a.as_path(), b.as_path())))?;
         unsafe {

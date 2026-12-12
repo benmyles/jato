@@ -1,5 +1,41 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.54
+
+After an edit, a diagnostic handed back to Cargo still failed on a missing include. Plain Cargo failed on that target too and passed on a clean one. The build script’s output path was still in its stdout. Moving aside just the script run marker made Cargo regenerate the file.
+
+The other reproduction was a check followed by a check of the binaries. Jato accepted 30 of 31 outputs from the first command and Cargo reused the script run despite the missing file. Both cases failed before the change and passed afterward. Also exercised a test build after the checks.
+
+When an earlier command in this target has lost an observed script output, recheck the script under the profile lock. Require an exact match for its recorded run marker, scoped to the same Cargo profile and unit. Leave changed markers, links and unrelated files alone. Cargo owns the rerun.
+
+A library included two generated files and checked the lengths of `OUT_DIR` and a build script’s exported path. After one generated file disappeared, the direct compiler received a temporary directory. Its diagnostic failed with E0080 and its test exited 101. Clean Cargo passed both. Present the verified inputs in a private mount at the original directory. Both commands then passed without writing the missing file into the live target. With mounts disabled the test used Cargo and the diagnostic with fallback disabled exited 2.
+
+An edit that added an include of a third generated file exposed a second problem. The private directory hid that file. The test failed and the diagnostic reported missing metadata, although clean Cargo passed. Check the names once per directory after every compilation that uses it has supplied its inputs. Leave the build to Cargo if any entry would be hidden.
+
+A cold worktree has no directory on which to mount those files. Exercise the same failing test with an edit to an upstream crate in two ways. A checked-in input keeps the direct path. An absolute generated path needs Cargo. Both must run the edited binary and report its actual output.
+
+On the first Git restore in a workspace, Jato queued twice for the index writer to record that it found no legacy plans. Check the repository prefix before taking the migration lock. Leave an empty lookup read-only for both the workspace and the repository. A legacy plan arriving later can still migrate. A restore that actually adopts another checkout’s plans still writes them.
+
+On a 64-thread x86_64 Linux 7.3.4 Btrfs host with Rust 1.100.1, ran a dev package with a binary and library through build, check, Clippy and a library test in two Git worktrees. Used a fresh private cache per command and debug wrapper, one cold build and four repeats. Held the writer for up to seven seconds on the first three repeats. The first same-checkout build, check and Clippy hits on the earlier prototype returned in 10.701, 9.591 and 11.487 seconds at load 183–207. The candidate returned while the lock was held in 0.056, 0.075 and 0.070 seconds at load 171–191. The library test used the direct path in both runs. All four first restores in the second worktree still waited for actual plan or test publication.
+
+In two Git worktrees, 0.22.53 printed the first checkout’s path lengths in the second. A program using the length of `OUT_DIR` printed 132 where clean Cargo printed 137. A caller’s variable gave 86 instead of 91. The regression failed six comparisons across checkout and target changes. Keep each observed compiler environment value tied to any root replaced when storing it. The new results matched Cargo. An assertion introduced by an edit passed twice locally and correctly failed with E0080 in the other checkout for each variable.
+
+A crate including generated code through an absolute `OUT_DIR` and one that also folds the directory’s length can leave identical dep-info. Recompile the consumer when that location changes. Exercise a fresh restore at the same location and keep the cross-checkout cases for relative includes. Bind local direct diagnostics, metadata and compiled tests to the workspace and target when the depfile contains an environment path. Retire earlier unit, whole-build and direct records.
+
+A whole build could disappear from its own checkout even with ample cache space. Raise the allowance for large builds pinned to their checkout from eight to sixteen when their extra bytes fit the existing per-command budget. Record a location hint in the stamp cache under a separate device tag. Skip older incompatible manifests during exact lookup. Keep the first four available for partial restores and verify every candidate for a hit.
+
+On x86_64 Linux 7.3.4 with 64 logical CPUs, Btrfs and Rust 1.100.1, built a dev binary that prints its checkout and a shared 514 MiB sparse file. Rotated twice through twelve Git worktrees with one private 8 GiB cache per debug wrapper. The control at load 156–175 trimmed four records and restored eight complete builds on return. At load 209–235 the candidate trimmed none and restored all twelve. No capacity evictions. Final artifact totals were 598,137,413 and 598,138,695 bytes. All 48 binaries printed the correct checkout. A separate control rotation in paths with spaces left the twelve repeat builds to Cargo. A follow-up rotation at load 192–202 restored all twelve on return. Each program printed its own checkout.
+
+A standalone `jato rustc -vV` missed in a private cache and queued behind another publisher. On a 64-thread x86_64 Linux 7.3.4 host with Btrfs and Rust 1.100.1, I ran the debug wrapper once cold and three times again, holding the writer on the first and last call. With a four-second release deadline the original cold query waited 3.13 seconds for publication and returned after 6.45 seconds. The new cold query returned in 0.83 seconds while the writer was still held, stored on the next call and hit twice. Load averages at the two trials were 227 and 188. Each answer matched rustc. The imposed lock tests progress under contention.
+
+Try the writer after a standalone version miss and again when publishing. If it is busy, give the caller rustc's answer and skip the store. Leave the periodic stray scan for a later build. A second test brings in a writer between the lookup and publication, checks that no partial result or reason was saved and retries after release.
+
+Two hours after a simulated last use, explicit gc in a one-package checkout kept 7,260,424 bytes of direct-test staging files and 2,869 bytes of diagnostic staging files. The next acquisition discards both. Reclaim those paths under the overlay lock after the idle grace period. Automatic pruning takes at most one extra overlay per pass, oldest first. The same exercise then cleared both staging areas, kept the incremental and cached files and passed diagnostics and tests on reuse and after another edit. The counts are file lengths. Links and clones can share storage.
+
+The watch test read a partial log line under load. Wait for the terminating newline before checking the process ID and argument. Exercise a partial second line explicitly.
+
+Formatting, Clippy, installer and benchmark checks passed. The focused cases passed on Rust 1.89. With the pinned nightly and upstream mold, the default, kernel-only and packed suites each passed 209 unit tests, 238 Cargo tests and the mount check in 40 fresh processes.
+
 ## 2026-12-12 · Jato 0.22.53
 
 In a pair of Git worktrees a Rust test compared `env!("CARGO_MANIFEST_DIR")` with its working directory. In the executable the name ran straight into the word `called`. Both 0.22.48 and 0.22.52 reported a pass in the second worktree, where the same executable exited 101 when run directly. Match literal root bytes in binary output, keeping directory boundaries for text. The candidate repaired both populated test targets.

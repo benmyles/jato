@@ -353,6 +353,33 @@ fn recording_field(line: &str, name: &str) -> u64 {
 }
 
 #[test]
+fn first_git_restore_with_current_plans_needs_no_migration_writer() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    success(p.command().args(["cargo", "generate-lockfile"]));
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "initial"]);
+    p.run(&["check", "--locked"]);
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+
+    // A current-format checkout used to queue twice on its first
+    // restore just to record two empty legacy migrations.
+    let log = p.temp.path().join("first-restore.log");
+    success(
+        p.command()
+            .env("JATO_LOG", &log)
+            .args(["check", "--locked"]),
+    );
+    let text = fs::read_to_string(log).unwrap();
+    assert_eq!(p.count("build_hit"), 1, "{text}");
+    assert!(!text.contains("operation=check_plans "), "{text}");
+    success(p.command().args(["diag", "--no-fallback", "src/main.rs"]));
+}
+
+#[test]
 fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     if !observes() {
         return;
@@ -772,6 +799,70 @@ fn another_target_directory_and_another_checkout_share_results() {
 }
 
 #[test]
+fn folded_compiler_environment_paths_follow_both_roots() {
+    if !observes() {
+        return;
+    }
+    let mut results = Vec::new();
+    for name in ["OUT_DIR", "PROBE_PATH"] {
+        let p = Project::whole();
+        let first = p.temp.path().join("one");
+        let other = p.temp.path().join("another-longer-checkout");
+        let manifest = "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n";
+        for root in [&first, &other] {
+            write(root.join("Cargo.toml"), manifest);
+            write(
+                root.join("src/main.rs"),
+                &format!(
+                    r#"const N:usize=env!("{name}").len();
+                fn main() {{ println!("{{}}", N); }}"#
+                ),
+            );
+            if name == "OUT_DIR" {
+                write(
+                    root.join("build.rs"),
+                    r#"fn main() { println!("cargo:rerun-if-changed=build.rs"); }"#,
+                );
+            }
+        }
+        success(p.command_in(&first).args(["cargo", "generate-lockfile"]));
+        fs::copy(first.join("Cargo.lock"), other.join("Cargo.lock")).unwrap();
+        let run = |root: &Path, target: &Path| {
+            let out = success(
+                p.command_in(root)
+                    .env("CARGO_PROFILE_DEV_DEBUG", "0")
+                    .env("CARGO_TARGET_DIR", target)
+                    .env("PROBE_PATH", root)
+                    .args(["run"]),
+            );
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap()
+        };
+        let initial = run(&first, &first.join("target"));
+        let second = other.join("target");
+        let expected = initial + other.as_os_str().len() - first.as_os_str().len();
+        results.push((name, run(&other, &second), expected));
+        let third = other.join("longer-target");
+        let delta = if name == "OUT_DIR" {
+            third.as_os_str().len() - second.as_os_str().len()
+        } else {
+            0
+        };
+        results.push((name, run(&other, &third), expected + delta));
+        results.push((name, run(&other, &third), expected + delta));
+    }
+    assert!(
+        results
+            .iter()
+            .all(|(_, actual, expected)| actual == expected),
+        "{results:?}"
+    );
+}
+
+#[test]
 fn a_folded_manifest_directory_is_specific_to_the_checkout() {
     if !observes() {
         return;
@@ -801,6 +892,15 @@ fn a_folded_manifest_directory_is_specific_to_the_checkout() {
 
 #[test]
 fn diag_does_not_share_a_verdict_when_an_edit_folds_a_manifest_path() {
+    check_folded_verdict("CARGO_MANIFEST_PATH");
+}
+
+#[test]
+fn diag_does_not_share_a_verdict_when_an_edit_folds_a_generated_path() {
+    check_folded_verdict("OUT_DIR");
+}
+
+fn check_folded_verdict(variable: &str) {
     if !observes() || !has_git() {
         return;
     }
@@ -811,6 +911,16 @@ fn diag_does_not_share_a_verdict_when_an_edit_folds_a_manifest_path() {
         "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
     );
     write(p.root.join("src/main.rs"), "fn main() {}");
+    if variable == "OUT_DIR" {
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{dir}/probe-length"), dir.len().to_string()).unwrap();
+}"#,
+        );
+    }
     success(p.command().args(["cargo", "generate-lockfile"]));
     git(&p.root, &["init", "-q"]);
     git(&p.root, &["add", "."]);
@@ -822,10 +932,21 @@ fn diag_does_not_share_a_verdict_when_an_edit_folds_a_manifest_path() {
     success(p.command().args(["check", "--locked"]));
     // The plan predates this edit. Only the new compilation observes
     // the location, and rustc can fold the value away completely.
-    let source = format!(
-        "const _: () = assert!(env!(\"CARGO_MANIFEST_PATH\").len() == {});\nfn main() {{}}",
+    let length = if variable == "OUT_DIR" {
+        let target = p.root.join("target");
+        let probe = files_of(&target)
+            .into_iter()
+            .find(|path| path.ends_with("probe-length"))
+            .unwrap();
+        fs::read_to_string(target.join(probe))
+            .unwrap()
+            .parse()
+            .unwrap()
+    } else {
         p.root.join("Cargo.toml").as_os_str().len()
-    );
+    };
+    let source =
+        format!("const _: () = assert!(env!(\"{variable}\").len() == {length});\nfn main() {{}}");
     for root in [&p.root, &copy] {
         write(root.join("src/main.rs"), &source);
     }
@@ -1066,6 +1187,18 @@ fn a_build_whose_program_names_its_checkout_is_started_from_in_another() {
     success(p.command_in(&third).args(["build"]));
     assert_eq!(p.count("build_near"), 2, "{}", p.stats());
     assert_eq!(program(&third), format!("{} two:none\n", third.display()));
+    // Go past the four candidates considered for a partial restore.
+    // Without local target history the older exact record must still win.
+    for name in ["fourth", "fifth", "sixth"] {
+        let other = checkout(name);
+        success(p.command_in(&other).args(["build"]));
+        assert_eq!(program(&other), says(&other));
+    }
+    fs::remove_dir_all(p.root.join("target")).unwrap();
+    let hits = p.count("build_hit");
+    p.run(&["build"]);
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    assert_eq!(program(&p.root), says(&p.root));
     // A check first, and the build after it in the same target directory:
     // recorded as resting on the check, with the check's files in it.
     // Most of them are the check's, as they are in a workspace whose
@@ -1786,6 +1919,17 @@ fn a_script_that_rewrites_an_input_explains_the_skipped_build_in_one_transaction
     );
 }
 
+/// Put the binary beside the target directory so generated includes
+/// can use a relative name without traversing a parent directory.
+fn main_beside_target(root: &Path, source: &str) {
+    let manifest = root.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[[bin]]\nname='app'\npath='main.rs'\n");
+    write(manifest, &text);
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    write(root.join("main.rs"), source);
+}
+
 #[test]
 fn a_build_in_a_target_another_command_used_is_put_back_where_that_command_s_is() {
     if !observes() {
@@ -1801,14 +1945,19 @@ fn a_build_in_a_target_another_command_used_is_put_back_where_that_command_s_is(
             root.join("build.rs"),
             r#"fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
+    // Give the consuming crate a portable path. Reading OUT_DIR directly
+    // would let it fold the absolute path into the compiled result.
+    let root = std::env::current_dir().unwrap();
+    let rel = std::path::Path::new(&out).strip_prefix(root).unwrap();
+    println!("cargo:rustc-env=GENERATED={}/made.rs", rel.display());
     std::fs::write(format!("{out}/made.rs"), "const MADE: u32 = 7;").unwrap();
     println!("cargo:rerun-if-changed=build.rs");
 }
 "#,
         );
-        write(
-            root.join("src/main.rs"),
-            "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\nfn main() { println!(\"{MADE} {}\", leaf::value()); }",
+        main_beside_target(
+            root,
+            "include!(env!(\"GENERATED\"));\nfn main() { println!(\"{MADE} {}\", leaf::value()); }",
         );
     };
     ready(&p.root);
@@ -1865,15 +2014,20 @@ fn a_file_a_build_script_writes_that_names_its_checkout_is_the_same_file_in_anot
             r#"fn main() {
     let here = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let out = std::env::var("OUT_DIR").unwrap();
+    // Give the consuming crate a portable path. Reading OUT_DIR directly
+    // would let it fold the absolute path into the compiled result.
+    let root = std::env::current_dir().unwrap();
+    let rel = std::path::Path::new(&out).strip_prefix(root).unwrap();
+    println!("cargo:rustc-env=GENERATED={}/made.rs", rel.display());
     let code = format!("const TEXT: &str = include_str!({:?});", format!("{here}/leaf/src/text file"));
     std::fs::write(format!("{out}/made.rs"), code).unwrap();
     println!("cargo:rerun-if-changed=build.rs");
 }
 "#,
         );
-        write(
-            root.join("src/main.rs"),
-            "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\nfn main() { println!(\"{TEXT} {}\", leaf::value()); }",
+        main_beside_target(
+            root,
+            "include!(env!(\"GENERATED\"));\nfn main() { println!(\"{TEXT} {}\", leaf::value()); }",
         );
     };
     ready(&p.root);
@@ -2277,13 +2431,18 @@ fn what_a_build_script_reads_has_it_run_again_and_settings_leave_nothing_to_star
             r#"fn main() {
     let number = std::fs::read_to_string("number.txt").unwrap();
     let out = std::env::var("OUT_DIR").unwrap();
+    // Give the consuming crate a portable path. Reading OUT_DIR directly
+    // would let it fold the absolute path into the compiled result.
+    let root = std::env::current_dir().unwrap();
+    let rel = std::path::Path::new(&out).strip_prefix(root).unwrap();
+    println!("cargo:rustc-env=GENERATED={}/number.rs", rel.display());
     std::fs::write(format!("{out}/number.rs"), format!("const NUMBER: u32 = {};", number.trim())).unwrap();
 }
 "#,
         );
-        write(
-            root.join("src/main.rs"),
-            "include!(concat!(env!(\"OUT_DIR\"), \"/number.rs\"));\nfn main() { println!(\"{NUMBER} {} {}\", leaf::value(), side::side()); }",
+        main_beside_target(
+            root,
+            "include!(env!(\"GENERATED\"));\nfn main() { println!(\"{NUMBER} {} {}\", leaf::value(), side::side()); }",
         );
     };
     ready(&p.root, "1");
@@ -5333,17 +5492,22 @@ fn generated_sources_follow_their_build_script() {
         "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\")); pub fn value() -> String { SEED.to_owned() }",
     );
     assert_eq!(p.run(&["run", "-q"]).stdout, b"alpha\n");
-    // The generated file lives in the target directory, at a path that
-    // differs in every one, and the library still moves between them.
+    // Only the consumer of the absolute OUT_DIR has to compile in t2.
+    // A fresh restore at the same location can reuse that compilation.
     let other = p.temp.path().join("t2");
-    let (hits, misses) = p.during(|| {
+    let run_other = || {
         let out = success(
             p.command()
                 .env("CARGO_TARGET_DIR", &other)
                 .args(["run", "-q"]),
         );
         assert_eq!(out.stdout, b"alpha\n");
-    });
+    };
+    let (hits, misses) = p.during(run_other);
+    assert_eq!(misses, 1, "{}", p.stats());
+    assert!(hits >= 2, "{}", p.stats());
+    fs::remove_dir_all(&other).unwrap();
+    let (hits, misses) = p.during(run_other);
     assert_eq!(misses, 0, "{}", p.stats());
     assert!(hits >= 3, "{}", p.stats());
     write(p.root.join("leaf/seed.txt"), "beta");
@@ -5795,6 +5959,50 @@ fn compiler_queries_are_answered_as_the_compiler_answers_them() {
         std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into())
     };
     let direct = success(Command::new(&rustc).arg("-vV"));
+    if observes() {
+        use std::os::fd::AsRawFd;
+        // Hold the index as another build would. Wait for the actual
+        // answer, with a deadline just to release the lock on regression.
+        let _ = p.stats();
+        let gate = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(p.temp.path().join("cache/locks/index-writer.lock"))
+            .unwrap();
+        // SAFETY: gate is open for writing at offset zero.
+        assert_eq!(
+            unsafe { libc::lockf(gate.as_raw_fd(), libc::F_TLOCK, 1) },
+            0
+        );
+        let log = p.temp.path().join("version.log");
+        let mut probe = p
+            .command()
+            .env("JATO_LOG", &log)
+            .args([&rustc, "-vV"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while probe.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let done = probe.try_wait().unwrap().is_some();
+        drop(gate);
+        let answer = probe.wait_with_output().unwrap();
+        let trace = fs::read_to_string(log).unwrap();
+        assert!(done && answer.status.success(), "{trace}");
+        assert_eq!(answer.stdout, direct.stdout);
+        assert_eq!(answer.stderr, direct.stderr);
+        assert!(
+            trace.contains(
+                "index writer busy during compiler version query, running rustc directly"
+            ),
+            "{trace}"
+        );
+        assert_eq!(p.count("query_stored"), 0);
+    }
     for _ in 0..2 {
         let wrapped = success(p.command().args([&rustc, "-vV"]));
         assert_eq!(wrapped.stdout, direct.stdout);
@@ -6262,11 +6470,15 @@ fn watcher_restarts_a_running_program_and_preserves_custom_arguments() {
         }
     }
     let mut guard = StopOnDrop(child.id());
+    // writeln! may expose just the PID before it writes the argument.
+    // A trailing fragment counts as a line to str::lines().
+    let ready = |runs: &str, count: usize| runs.ends_with('\n') && runs.lines().count() >= count;
+    assert!(!ready("123 two words\n456", 2));
     let wait_for_runs = |count| {
         let end = Instant::now() + Duration::from_secs(60);
         loop {
             let runs = fs::read_to_string(&log).unwrap_or_default();
-            if runs.lines().count() >= count {
+            if ready(&runs, count) {
                 return runs;
             }
             assert!(Instant::now() < end, "watch did not start run {count}");
@@ -6689,19 +6901,22 @@ fn an_empty_target_is_seeded_from_another_command_s_build_and_unused_parts_are_p
     }
     let p = Project::whole();
     add_side(&p.root);
-    // Give `leaf` a build script and add a doctest + unit test to `leaf`.
+    // Check both forms of build-script output. Pass the number directly
+    // so the library stays portable across target paths, then check the
+    // generated file separately on a whole-build hit.
     let setup = |root: &Path| {
         write(
             root.join("leaf/build.rs"),
             r#"fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
-    std::fs::write(format!("{out}/gen.rs"), "pub fn extra() -> u32 { 7 }\n").unwrap();
+    std::fs::write(format!("{out}/number"), "7").unwrap();
+    println!("cargo:rustc-env=NUMBER=7");
 }
 "#,
         );
         write(
             root.join("leaf/src/lib.rs"),
-            r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+            r#"pub fn extra() -> u32 { env!("NUMBER").parse().unwrap() }
 /// ```
 /// assert_eq!(leaf::extra(), 7);
 /// ```
@@ -6763,6 +6978,13 @@ fn unit_ok() { assert_eq!(extra(), 7); }
             .args(["test", "-p", "leaf", "--no-run", "-q"]),
     );
     assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+
+    let target = c3.join("target");
+    let number = files_of(&target)
+        .into_iter()
+        .find(|path| path.ends_with("out/number"))
+        .unwrap();
+    assert_eq!(fs::read(target.join(number)).unwrap(), b"7");
 
     // 4. In a fourth checkout `c4` (empty target), `jato test --doc -p leaf`
     // warms/seeds the library ahead of Cargo and passes without rerunning build.rs!
@@ -13816,6 +14038,65 @@ fn diag_names_the_direct_compiler_error_without_starting_cargo() {
 }
 
 #[test]
+fn another_check_selection_rechecks_a_missing_generated_input() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        println!("cargo:rerun-if-changed=build.rs");
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        std::fs::write(out.join("number.rs"), "const X: u8 = 42;").unwrap();
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/number.rs"));
+        fn main() { assert_eq!(X, 42); }"#,
+    );
+    p.run(&["check"]);
+    let number = ignore::WalkBuilder::new(p.root.join("target"))
+        .standard_filters(false)
+        .build()
+        .flatten()
+        .find(|e| e.file_name() == "number.rs")
+        .unwrap()
+        .into_path();
+    let sibling = number.with_file_name("unrelated");
+    write(&sibling, "untouched");
+    fs::remove_file(&number).unwrap();
+    let log = p.temp.path().join("another-check.log");
+    let run = p
+        .command()
+        .env("JATO_LOG", &log)
+        .args(["check", "--bins"])
+        .output()
+        .unwrap();
+    let log = fs::read_to_string(log).unwrap();
+    assert!(run.status.success(), "{run:?} {log}");
+    assert!(
+        log.contains("a recorded build script output is missing"),
+        "{log}"
+    );
+    assert_eq!(fs::read_to_string(&number).unwrap(), "const X: u8 = 42;");
+    assert_eq!(fs::read_to_string(&sibling).unwrap(), "untouched");
+    fs::remove_file(&number).unwrap();
+    let log = p.temp.path().join("test-after-check.log");
+    let run = p
+        .command()
+        .env("JATO_LOG", &log)
+        .args(["test", "--no-run"])
+        .output()
+        .unwrap();
+    let log = fs::read_to_string(log).unwrap();
+    assert!(run.status.success(), "{run:?} {log}");
+    assert_eq!(fs::read_to_string(number).unwrap(), "const X: u8 = 42;");
+    assert_eq!(fs::read_to_string(sibling).unwrap(), "untouched");
+}
+
+#[test]
 fn direct_compilers_see_both_live_and_restored_out_dir_files() {
     if !observes() {
         return;
@@ -13834,7 +14115,9 @@ fn direct_compilers_see_both_live_and_restored_out_dir_files() {
                 let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
                 std::fs::create_dir_all(out.join("sub")).unwrap();
                 std::fs::write(out.join("sub/left.rs"), "const LEFT:u32=19;").unwrap();
-                std::fs::write(out.join("right.rs"), "const RIGHT:u32=23;").unwrap();
+                std::fs::write(out.join("sub/extra.rs"), "const EXTRA:u32=123;").unwrap();
+                let size = out.as_os_str().len();
+                std::fs::write(out.join("right.rs"), format!("const RIGHT:u32=23; const SIZE:usize={size};")).unwrap();
                 println!("cargo:rustc-env=RIGHT_FILE={}", out.join("right.rs").display());
             }"#,
         );
@@ -13845,6 +14128,8 @@ fn direct_compilers_see_both_live_and_restored_out_dir_files() {
                     r#"include!(concat!(env!("OUT_DIR"), "/sub/left.rs"));
                     include!(env!("RIGHT_FILE"));
                     pub fn value() -> u32 {{ LEFT + RIGHT + {n} }}
+                    const _: () = assert!(env!("OUT_DIR").len() == SIZE);
+                    const _: () = assert!(env!("RIGHT_FILE").len() == SIZE + "/right.rs".len());
                     const _: [(); 42 + {n}] = [(); (LEFT + RIGHT + {n}) as usize];"#
                 ),
             );
@@ -13871,20 +14156,88 @@ fn direct_compilers_see_both_live_and_restored_out_dir_files() {
             .unwrap()
             .into_path();
         let live = missing.with_file_name("sub").join("left.rs");
+        let extra = live.with_file_name("extra.rs");
+        let bytes = fs::read(&extra).unwrap();
+        fs::remove_file(&extra).unwrap();
         fs::remove_file(&missing).unwrap();
         edit(1);
+        let reason = "could not preserve the original OUT_DIR";
+        let diag = ["diag", "--no-fallback", "--json", "src/lib.rs"];
         if test {
-            let ran = p.run(&selection);
+            let trace = p.temp.path().join("restore.log");
+            let ran = success(p.command().env("JATO_LOG", &trace).args(selection));
             assert!(String::from_utf8_lossy(&ran.stdout).contains("arithmetic ... ok"));
+            if p.count("direct_test_direct") == 0 {
+                let log = fs::read_to_string(trace).unwrap();
+                assert!(log.contains(reason), "{log}");
+                assert!(log.contains("[cargo]"), "{log}");
+                continue;
+            }
             assert_eq!(p.count("direct_test_direct"), 1);
         } else {
-            let out = p.run(&["diag", "--no-fallback", "--json", "src/lib.rs"]);
+            // Even without mount support we must never substitute a new
+            // environment string and report a spurious compilation error.
+            let refused = p
+                .command()
+                .env("JATO_MOUNT", "0")
+                .args(diag)
+                .output()
+                .unwrap();
+            assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+            let msg: Value = serde_json::from_slice(&refused.stdout).unwrap();
+            assert_eq!(msg["fallback_reason"], reason, "{msg}");
+            assert!(!missing.exists());
+            let out = p.command().args(diag).output().unwrap();
             let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(report["mode"], "rustc-direct");
-            assert_eq!(report["compiler_check"], "passed");
+            if out.status.code() == Some(2) {
+                assert_eq!(report["fallback_reason"], reason, "{report}");
+            } else {
+                assert!(out.status.success(), "{report}");
+                assert_eq!(report["mode"], "rustc-direct");
+                assert_eq!(report["compiler_check"], "passed");
+            }
         }
         assert!(!missing.exists());
         assert_eq!(fs::read_to_string(live).unwrap(), "const LEFT:u32=19;");
+
+        // Restore a sibling the old compilation never opened. The next
+        // edit needs it. An incomplete private view gave a false error.
+        fs::write(extra, bytes).unwrap();
+        let src = p.root.join("src/lib.rs");
+        let mut text = fs::read_to_string(&src).unwrap();
+        text.push_str(
+            r#"include!(concat!(env!("OUT_DIR"), "/sub/extra.rs"));
+            const _: () = assert!(EXTRA == 123);"#,
+        );
+        write(src, &text);
+        let hidden = "private OUT_DIR would hide an existing entry";
+        if test {
+            let trace = p.temp.path().join("sibling.log");
+            let ran = success(p.command().env("JATO_LOG", &trace).args(selection));
+            let log = fs::read_to_string(trace).unwrap();
+            assert!(log.contains(hidden) && log.contains("[cargo]"), "{log}");
+            assert!(String::from_utf8_lossy(&ran.stdout).contains("arithmetic ... ok"));
+        } else {
+            let out = p.command().args(diag).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["fallback_reason"], hidden, "{report}");
+            assert!(!missing.exists());
+            let log = p.temp.path().join("normal-diag.log");
+            let run = p
+                .command()
+                .env("JATO_LOG", &log)
+                .args(["diag", "--json", "src/lib.rs"])
+                .output()
+                .unwrap();
+            let log = fs::read_to_string(log).unwrap();
+            assert!(run.status.success(), "{run:?} {log}");
+            assert!(
+                log.contains("a recorded build script output is missing"),
+                "{log}"
+            );
+            assert!(missing.is_file());
+        }
     }
 }
 
@@ -18033,6 +18386,17 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         ),
     );
 
+    // Keep the same test, binary and build script. One test reads a
+    // checked-in file and the other needs an absolute generated path.
+    let bdd = fs::read_to_string(repo.join("crates/app/tests/bdd.rs")).unwrap();
+    write(
+        repo.join("crates/app/tests/portable.rs"),
+        &bdd.replace(
+            r#"include_str!(concat!(env!("OUT_DIR"), "/seed.txt"))"#,
+            r#"include_str!("../input.txt")"#,
+        ),
+    );
+
     // Initialize git repo so sibling worktree tests repo-scoped BuildPlan & DirectTestBinding.
     let git = |cwd: &Path, args: &[&str]| {
         success(
@@ -18237,6 +18601,16 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         "fn main() { println!(\"bin-v1:{}\", mid_pkg::summary()); }\n",
     );
 
+    let portable = [
+        "test",
+        "-p",
+        "app_pkg",
+        "--test",
+        "portable",
+        "scenario_one",
+    ];
+    success(cmd_in(&repo).args(portable));
+
     // 8. Cold sibling git worktree inherits repo BuildPlan + DirectTestBinding directly!
     git(
         &repo,
@@ -18254,7 +18628,22 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         "pub fn answer() -> &'static str { \"wt2-edit\" }\n",
     );
     let dt_before_wt2 = count("direct_test_direct");
+    let cargo_before_wt2 = count("direct_test_cargo");
+    let edited = cmd_in(&wt2).args(portable).output().unwrap();
+    assert!(!edited.status.success());
+    assert!(
+        String::from_utf8_lossy(&edited.stdout).contains("bin-v1:mid:wt2-edit"),
+        "{edited:?}"
+    );
+    assert_eq!(count("direct_test_direct"), dt_before_wt2 + 1);
+    assert_eq!(count("direct_test_cargo"), cargo_before_wt2);
+    assert!(!wt2.join("target/debug/build").exists());
+
+    // A generated path has no mountpoint in this cold target. A private
+    // directory substituted for OUT_DIR would change env!("OUT_DIR").
+    let trace = dir.path().join("cold-out-dir.log");
     let wt2_out = cmd_in(&wt2)
+        .env("JATO_LOG", &trace)
         .args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"])
         .output()
         .unwrap();
@@ -18264,8 +18653,13 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         "cold sibling worktree output: {}",
         String::from_utf8_lossy(&wt2_out.stdout)
     );
+    let log = fs::read_to_string(trace).unwrap();
+    assert!(
+        log.contains("could not preserve the original OUT_DIR"),
+        "{log}"
+    );
     assert_eq!(count("direct_test_direct"), dt_before_wt2 + 1);
-    assert_eq!(count("direct_test_cargo"), 0);
+    assert_eq!(count("direct_test_cargo"), cargo_before_wt2 + 1);
 
     // 9. Soundness fallback: editing `build.rs` rerun-if-changed file (`input.txt`)
     //    must invalidate guards and fall back to Cargo!

@@ -36,6 +36,8 @@ const MAX_STAMPS_MB: usize = 2048;
 /// inside the same lock-free `StampCache` (bits 32..63 are unused by kernel `dev_t`;
 /// strictly disjoint from `cas::RLIB_STAMP_BIT = 1 << 62`).
 const RLIB_RAW_MAP_DEV: u64 = 1u64 << 61;
+/// A whole-build key maps to a checkout or target location hint.
+const BUILD_LOCATION_DEV: u64 = 1u64 << 60;
 
 /// Fixed table of hot monotonic telemetry counters kept in the lock-free mmap
 /// header page of `stamps-v3.cache`. Incrementing any counter here takes ~5 ns
@@ -171,8 +173,16 @@ pub fn counter_slot(name: &str) -> Option<usize> {
 /// digest for caching `raw_digest -> session-independent rlib_digest`.
 #[inline]
 pub fn rlib_by_raw_key(raw: &Digest) -> Stamp {
+    digest_stamp(RLIB_RAW_MAP_DEV, raw)
+}
+
+pub fn build_location_key(key: &Digest) -> Stamp {
+    digest_stamp(BUILD_LOCATION_DEV, key)
+}
+
+fn digest_stamp(dev: u64, raw: &Digest) -> Stamp {
     Stamp {
-        dev: RLIB_RAW_MAP_DEV,
+        dev,
         ino: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
         size: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
         mtime: i64::from_le_bytes(raw[16..24].try_into().unwrap()),

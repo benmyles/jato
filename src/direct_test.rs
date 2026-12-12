@@ -71,9 +71,9 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 // A plan must use literal root checks for opaque compiler outputs.
-const BUILD_PLAN_VERSION: u32 = 5;
+const BUILD_PLAN_VERSION: u32 = 6;
 const BINDING_VERSION: u32 = 2;
-const UNIT_CACHE_VERSION: u32 = 4;
+const UNIT_CACHE_VERSION: u32 = 5;
 const BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
 const BINDING_MAGIC: &[u8; 4] = b"JTB1";
 
@@ -281,6 +281,7 @@ impl DirectTestBinding {
 struct CachedBuildUnitMeta {
     version: u32,
     fingerprint: Digest,
+    location: Option<Digest>,
     primary_filename: String,
     primary_digest: Digest,
     #[serde(default)]
@@ -2153,7 +2154,7 @@ fn direct_inc_identity(
     store: &Store,
     plan: &BuildPlan,
     reloc_roots: &Roots,
-    overlay_roots: &Roots,
+
     workspace_root: &Path,
     effective_target: &Path,
     overlay_target: &Path,
@@ -2224,17 +2225,7 @@ fn direct_inc_identity(
         fs::create_dir_all(&state).ok()?;
         let mut cmd = Command::new(&plan.program);
         cmd.env_clear();
-        crate::overlay::compiler_env(
-            &mut cmd,
-            &plan.env,
-            &plan.env_defaults,
-            reloc_roots,
-            overlay_roots,
-            plan.out_dir_rel
-                .as_deref()
-                .filter(|_| has_out_dir_materialized),
-            |rel| plan.target_deps.iter().any(|d| d.rel_path == rel),
-        );
+        crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, reloc_roots);
         cmd.args(&base_argv);
         if other {
             cmd.arg("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
@@ -2481,7 +2472,7 @@ fn seed_inc_for_crate(
     overlay_target: &Path,
     workspace_root: &Path,
     reloc_roots: &Roots,
-    overlay_roots: &Roots,
+
     plan: &BuildPlan,
     has_out_dir_materialized: bool,
     clones: bool,
@@ -2491,7 +2482,6 @@ fn seed_inc_for_crate(
         store,
         plan,
         reloc_roots,
-        overlay_roots,
         workspace_root,
         effective_target,
         overlay_target,
@@ -2747,11 +2737,17 @@ fn try_reuse_cached_unit(
     expected_fp: Digest,
     dest_dir: &Path,
     workspace_root: &Path,
+    effective_target: &Path,
     stamps: &crate::stamps::StampCache,
 ) -> Option<ReusedUnit> {
     let meta_bytes = fs::read(unit_dir.join("unit.meta")).ok()?;
     let meta: CachedBuildUnitMeta = serde_json::from_slice(&meta_bytes).ok()?;
-    if meta.version != UNIT_CACHE_VERSION || meta.fingerprint != expected_fp {
+    if meta.version != UNIT_CACHE_VERSION
+        || meta.fingerprint != expected_fp
+        || meta
+            .location
+            .is_some_and(|loc| loc != crate::overlay::location(workspace_root, effective_target))
+    {
         return None;
     }
     // Verify every `.d` depfile workspace input (including newly added modules!).
@@ -2816,6 +2812,7 @@ fn save_cached_unit(
     depfile: &Path,
     stderr: &[u8],
     workspace_root: &Path,
+    effective_target: &Path,
     stamps: &crate::stamps::StampCache,
 ) -> Option<Digest> {
     let primary_name = primary_path.file_name()?.to_str()?.to_owned();
@@ -2866,6 +2863,9 @@ fn save_cached_unit(
     let meta = CachedBuildUnitMeta {
         version: UNIT_CACHE_VERSION,
         fingerprint: fp,
+        location: deps
+            .location_dependent
+            .then(|| crate::overlay::location(workspace_root, effective_target)),
         primary_filename: primary_name,
         primary_digest,
         primary_rlib_digest,
@@ -3093,7 +3093,9 @@ fn capture_rustc(mut cmd: Command, cwd: &Path) -> Result<(i32, bool, Vec<u8>)> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr.try_clone()?);
-    let status = cmd.status().context("starting direct rustc")?;
+    let status = cmd
+        .status()
+        .context(crate::overlay::CompilerStart("starting direct rustc"))?;
     stderr.rewind()?;
     let mut err_bytes = Vec::new();
     stderr.read_to_end(&mut err_bytes)?;
@@ -3113,7 +3115,9 @@ fn capture_rustc_pipelined(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("starting pipelined direct rustc")?;
+    let mut child = cmd.spawn().context(crate::overlay::CompilerStart(
+        "starting pipelined direct rustc",
+    ))?;
     let mut err_bytes = Vec::new();
     let mut notified = false;
     if let Some(stderr) = child.stderr.take() {
@@ -4127,9 +4131,12 @@ pub fn try_run_direct_test(
         }
     }
 
-    let mut redirected = HashSet::new();
+    let mut generated = HashMap::<&Path, Vec<usize>>::new();
     for &idx in &dirty {
         let plan = &plans[idx];
+        let Some(out) = plan.out_dir_rel.as_deref() else {
+            continue;
+        };
         let inputs = plan
             .target_deps
             .iter()
@@ -4141,15 +4148,13 @@ pub fn try_run_direct_test(
                 mode: d.mode,
             });
         match crate::overlay::complete_out_dir(
-            plan.out_dir_rel.as_deref(),
+            out,
             inputs,
             &effective_target,
             &overlay_target,
             &mut materialized_digests,
         ) {
-            Ok(true) => {
-                redirected.insert(idx);
-            }
+            Ok(true) => generated.entry(out).or_default().push(idx),
             Ok(false) => (),
             Err(path) => {
                 fallback_log(
@@ -4161,6 +4166,19 @@ pub fn try_run_direct_test(
             }
         }
     }
+
+    let redirected = match crate::overlay::out_dir_bindings(
+        &store.dir,
+        generated,
+        &effective_target,
+        &overlay_target,
+    ) {
+        Ok(bindings) => bindings,
+        Err(reason) => {
+            fallback_log(&mut store, "dt_fb_missing_cas", reason);
+            return Ok(None);
+        }
+    };
 
     // 6. Partition `dirty` into topological waves.
     let mut in_degree: HashMap<usize, usize> = HashMap::new();
@@ -4204,10 +4222,6 @@ pub fn try_run_direct_test(
         in_degree.insert(idx, deg);
     }
 
-    let overlay_roots = Roots {
-        work: Root::new(&workspace_root),
-        target: Root::target(&overlay_target),
-    };
     let mut plan_up_stems: HashMap<usize, BTreeSet<String>> = HashMap::new();
     let mut plan_up_indices: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     let mut plan_mat_dirs: HashMap<usize, BTreeSet<PathBuf>> = HashMap::new();
@@ -4367,7 +4381,7 @@ pub fn try_run_direct_test(
         unit_hits: u64,
         pipelined_starts: u64,
         stop_launching: bool,
-        fatal_error: Option<String>,
+        fatal_error: Option<(bool, anyhow::Error)>,
     }
 
     let mut initial_ready: Vec<usize> = sched_unmet_deps
@@ -4459,7 +4473,7 @@ pub fn try_run_direct_test(
             };
 
             let plan = &plans[idx];
-            let has_out_dir_mat = redirected.contains(&idx);
+            let has_out_dir_mat = redirected.contains_key(&idx);
             let bin_ov = bin_overrides_for(idx, &snap_artifacts, &snap_digests);
 
             // Synchronous unit-cache lookup whenever all direct upstreams have finished.
@@ -4485,19 +4499,26 @@ pub fn try_run_direct_test(
                 let local_unit = overlay_cache.join(&plan.produced_stem);
                 let hex = fp_hex(&fp);
                 let shared_unit = shared_root.join(&hex[..2]).join(&hex);
-                let reused =
-                    try_reuse_cached_unit(&local_unit, fp, &stem_out, &workspace_root, &stamps)
-                        .or_else(|| {
-                            (!plan.pinned).then(|| {
-                                try_reuse_cached_unit(
-                                    &shared_unit,
-                                    fp,
-                                    &stem_out,
-                                    &workspace_root,
-                                    &stamps,
-                                )
-                            })?
-                        });
+                let reused = try_reuse_cached_unit(
+                    &local_unit,
+                    fp,
+                    &stem_out,
+                    &workspace_root,
+                    &effective_target,
+                    &stamps,
+                )
+                .or_else(|| {
+                    (!plan.pinned).then(|| {
+                        try_reuse_cached_unit(
+                            &shared_unit,
+                            fp,
+                            &stem_out,
+                            &workspace_root,
+                            &effective_target,
+                            &stamps,
+                        )
+                    })?
+                });
                 if let Some(hit) = reused {
                     if !parsed.quiet && !hit.stderr.is_empty() {
                         let _ = io::stderr().write_all(&hit.stderr);
@@ -4586,7 +4607,6 @@ pub fn try_run_direct_test(
                         &overlay_target,
                         &workspace_root,
                         &reloc_roots,
-                        &overlay_roots,
                         plan,
                         has_out_dir_mat,
                         store_clones,
@@ -4612,7 +4632,7 @@ pub fn try_run_direct_test(
                     }
                 }
 
-                let build_cmd = |use_inc: bool, use_json_artifacts: bool| -> Command {
+                let build_cmd = |use_inc: bool, use_json_artifacts: bool| -> Result<Command> {
                     let mut cmd = Command::new(&plan.program);
                     cmd.env_clear();
                     crate::overlay::compiler_env(
@@ -4620,9 +4640,6 @@ pub fn try_run_direct_test(
                         &plan.env,
                         &plan.env_defaults,
                         &reloc_roots,
-                        &overlay_roots,
-                        plan.out_dir_rel.as_deref().filter(|_| has_out_dir_mat),
-                        |rel| plan.target_deps.iter().any(|d| d.rel_path == rel),
                     );
                     for (k, p, _) in &bin_ov {
                         cmd.env(OsStr::from_bytes(k), p);
@@ -4732,8 +4749,11 @@ pub fn try_run_direct_test(
                         cmd.arg("-C")
                             .arg(format!("incremental={}", overlay_inc.display()));
                     }
+                    if let Some(binding) = redirected.get(&idx) {
+                        crate::mount::attach_files(&mut cmd, std::slice::from_ref(binding))?;
+                    }
                     crate::jobs::Place::attach(permit.as_ref(), &mut cmd);
-                    cmd
+                    Ok(cmd)
                 };
 
                 let signaled_rmeta = AtomicBool::new(false);
@@ -4764,9 +4784,9 @@ pub fn try_run_direct_test(
                 };
 
                 let (mut code, mut success, mut stderr) = if want_pipe_json {
-                    capture_rustc_pipelined(build_cmd(true, true), &run_cwd, notify_metadata)?
+                    capture_rustc_pipelined(build_cmd(true, true)?, &run_cwd, notify_metadata)?
                 } else {
-                    capture_rustc(build_cmd(true, false), &run_cwd)?
+                    capture_rustc(build_cmd(true, false)?, &run_cwd)?
                 };
                 let mut fb = if success {
                     BuildRustcFallback::None
@@ -4779,9 +4799,9 @@ pub fn try_run_direct_test(
                         let _ = fs::remove_dir_all(overlay_inc.join(dname));
                     }
                     let retry = if want_pipe_json {
-                        capture_rustc_pipelined(build_cmd(false, true), &run_cwd, notify_metadata)?
+                        capture_rustc_pipelined(build_cmd(false, true)?, &run_cwd, notify_metadata)?
                     } else {
-                        capture_rustc(build_cmd(false, false), &run_cwd)?
+                        capture_rustc(build_cmd(false, false)?, &run_cwd)?
                     };
                     code = retry.0;
                     success = retry.1;
@@ -4892,7 +4912,7 @@ pub fn try_run_direct_test(
                     st.in_flight -= 1;
                     st.stop_launching = true;
                     if st.fatal_error.is_none() {
-                        st.fatal_error = Some(e.to_string());
+                        st.fatal_error = Some((has_out_dir_mat, e));
                     }
                     sched_cv.notify_all();
                 }
@@ -4912,8 +4932,16 @@ pub fn try_run_direct_test(
     }
 
     let mut st = sched.into_inner().unwrap_or_else(|e| e.into_inner());
-    if let Some(err) = st.fatal_error {
-        anyhow::bail!("{err}");
+    if let Some((bound, err)) = st.fatal_error {
+        if bound && err.is::<crate::overlay::CompilerStart>() {
+            fallback_log(
+                &mut store,
+                "dt_fb_missing_cas",
+                &format!("could not preserve the original OUT_DIR: {err:#}"),
+            );
+            return Ok(None);
+        }
+        return Err(err);
     }
     let produced_artifacts = st.produced_artifacts;
     let produced_digests = st.produced_digests;
@@ -4999,7 +5027,7 @@ pub fn try_run_direct_test(
             let _ = io::stderr().write_all(&item.stderr);
         }
         let plan = &plans[idx];
-        let has_out_dir_mat = redirected.contains(&idx);
+        let has_out_dir_mat = redirected.contains_key(&idx);
         let fp = item.pre_fp.or_else(|| {
             let bin_ov = bin_overrides_for(idx, &produced_artifacts, &produced_digests);
             build_unit_fingerprint(
@@ -5027,6 +5055,7 @@ pub fn try_run_direct_test(
                 &item.depfile,
                 &item.stderr,
                 &workspace_root,
+                &effective_target,
                 &stamps,
             );
             // Only publish portable (non-pinned) units to the cross-worktree
@@ -5057,6 +5086,7 @@ pub fn try_run_direct_test(
                     &item.depfile,
                     &item.stderr,
                     &workspace_root,
+                    &effective_target,
                     &stamps,
                 );
             }

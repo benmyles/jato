@@ -2,7 +2,7 @@
 //! byte throughout use and cleanup, including for concurrent temporary runs.
 //! A process ID cannot identify an owner in another PID namespace.
 use crate::ofd_lock::{OfdLock, key_offset};
-use crate::roots::{Roots, TARGET};
+use crate::roots::Roots;
 use crate::scan::Digest;
 use crate::sweep;
 use anyhow::{Result, bail, ensure};
@@ -159,6 +159,15 @@ pub(crate) fn hash_compiler_env(h: &mut blake3::Hasher, defaults: &[Vec<u8>]) {
     }
 }
 
+/// Bind a direct compilation that used a path in its environment to
+/// the two locations whose spellings the compiler plan can replace.
+pub(crate) fn location(workspace: &Path, target: &Path) -> Digest {
+    let mut h = blake3::Hasher::new_derive_key("jato direct output location v1");
+    crate::command::field(&mut h, workspace.as_os_str().as_bytes());
+    crate::command::field(&mut h, target.as_os_str().as_bytes());
+    *h.finalize().as_bytes()
+}
+
 pub(crate) struct Setting<'a> {
     pub key: Vec<u8>,
     pub value: &'a OsStr,
@@ -283,16 +292,13 @@ pub(crate) fn supplied_env(
     Some(defaults)
 }
 
-/// Build scripts may export an observed file as an absolute rustc-env
-/// value. Keep unrelated paths, path lists and other text unchanged.
+/// Give rustc exactly the values it would see under Cargo. A crate
+/// may use a generated path both for an include and as ordinary data.
 pub(crate) fn compiler_env(
     cmd: &mut Command,
     env: &[(Vec<u8>, Vec<u8>)],
     defaults: &[Vec<u8>],
     live: &Roots,
-    overlay: &Roots,
-    redirected: Option<&Path>,
-    observed: impl Fn(&Path) -> bool,
 ) {
     let (caller, _) = inherited();
     cmd.envs(caller);
@@ -301,34 +307,101 @@ pub(crate) fn compiler_env(
             continue;
         }
         let original = live.unmark(marked);
-        let value = original.as_deref().unwrap_or(marked);
-        let redirect = redirected.is_some_and(|out| {
-            if key == b"OUT_DIR" {
-                return true;
-            }
-            let (root, rel) = live.split(Path::new(OsStr::from_bytes(value)));
-            root == TARGET && rel.starts_with(out) && observed(rel)
-        });
-        let replacement = redirect.then(|| overlay.unmark(marked)).flatten();
         cmd.env(
             OsStr::from_bytes(key),
-            OsStr::from_bytes(replacement.as_deref().unwrap_or(value)),
+            OsStr::from_bytes(original.as_deref().unwrap_or(marked)),
         );
     }
 }
 
-/// Redirecting OUT_DIR to a restored file hides even the siblings that
+/// A bind can fail in pre_exec even after the initial mount probe
+/// succeeded. Distinguish that failure from timeouts and compiler exits.
+#[derive(Debug)]
+pub(crate) struct CompilerStart(pub &'static str);
+
+impl std::fmt::Display for CompilerStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// An edit may start using a generated sibling absent from the old plan.
+/// Stop at the first entry the staged tree would hide. This visits at
+/// most the staged names plus one and never reads an untracked file.
+fn covers_live_entries(live: &Path, staged: &Path) -> io::Result<bool> {
+    let mut dirs = vec![(live.to_owned(), staged.to_owned())];
+    while let Some((src, dst)) = dirs.pop() {
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let copy = dst.join(entry.file_name());
+            let copied = copy.symlink_metadata()?;
+            if kind.is_dir() && copied.is_dir() {
+                dirs.push((entry.path(), copy));
+            } else if !kind.is_file() || !copied.is_file() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) const OUT_DIR_UNAVAILABLE: &str = "could not preserve the original OUT_DIR";
+
+/// Several plans can use the same directory, each reading a different
+/// subset. Check coverage only after all of them have staged their files.
+pub(crate) fn out_dir_bindings(
+    cache: &Path,
+    generated: HashMap<&Path, Vec<usize>>,
+    live: &Path,
+    overlay: &Path,
+) -> Result<HashMap<usize, (PathBuf, PathBuf)>, &'static str> {
+    let mut bindings = HashMap::new();
+    for (out, plans) in generated {
+        let pair = out_dir_binding(cache, out, live, overlay)?;
+        for idx in plans {
+            bindings.insert(idx, pair.clone());
+        }
+    }
+    Ok(bindings)
+}
+
+/// Present verified private files at Cargo's actual OUT_DIR in the
+/// compiler's mount namespace. Never create a missing mount point in
+/// the live target, follow a symlink beneath it or cover the target root.
+fn out_dir_binding(
+    cache: &Path,
+    rel: &Path,
+    live: &Path,
+    overlay: &Path,
+) -> Result<(PathBuf, PathBuf), &'static str> {
+    if !rel.ends_with("out") || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(OUT_DIR_UNAVAILABLE);
+    }
+    let directory = |base: &Path| {
+        let path = base.canonicalize().ok()?.join(rel);
+        (path.is_dir() && path.canonicalize().ok()? == path).then_some(path)
+    };
+    let staged = directory(overlay).ok_or(OUT_DIR_UNAVAILABLE)?;
+    let original = directory(live).ok_or(OUT_DIR_UNAVAILABLE)?;
+    if !covers_live_entries(&original, &staged).unwrap_or(false) {
+        return Err("private OUT_DIR would hide an existing entry");
+    }
+    crate::mount::available(cache).ok_or(OUT_DIR_UNAVAILABLE)?;
+    Ok((staged, original))
+}
+
+/// Covering OUT_DIR with a private copy hides even the siblings that
 /// passed verification in the real target. Complete the directory after
 /// all plans have staged their missing files, regardless of visit order.
 /// Copy only observed inputs. Never link the live target into the overlay.
 pub(crate) fn complete_out_dir<'a>(
-    out: Option<&Path>,
+    out: &Path,
     inputs: impl Iterator<Item = GeneratedFile<'a>>,
     live: &Path,
     overlay: &Path,
     restored: &mut HashMap<PathBuf, Digest>,
 ) -> Result<bool, PathBuf> {
-    let Some(out) = out else { return Ok(false) };
     if !restored.keys().any(|p| p.starts_with(out)) {
         return Ok(false);
     }
@@ -492,6 +565,27 @@ impl Pool {
         let _ = mark(&dir.join(".last-swept"));
     }
 
+    /// The next user resets these search paths before running rustc.
+    /// Reclaim them early only under the same lock as that user. Keep
+    /// empty directories, reusable outputs and incremental state.
+    fn release_search_dirs(&self, dir: &Path) -> bool {
+        let mut reclaimed = false;
+        for name in ["deps", "target", "meta"] {
+            if name == "meta" && self.folder != "direct-test" {
+                continue;
+            }
+            let path = dir.join(name);
+            if sweep::is_real_dir(&path)
+                && fs::read_dir(&path)
+                    .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+                && fs::remove_dir_all(path).is_ok()
+            {
+                reclaimed = true;
+            }
+        }
+        reclaimed
+    }
+
     /// Explicit maintenance passes None and can run before the next interval.
     /// Automatic callers skip scanning the shared shards on every request.
     pub fn prune(&self, cache: &Path, current: Option<&str>) {
@@ -539,7 +633,11 @@ impl Pool {
         }
         persistent.sort_by_key(|row| std::cmp::Reverse(row.0));
         let budget = self.max_dirs.saturating_sub(usize::from(current.is_some()));
-        for (idx, (used, name, dir)) in persistent.into_iter().enumerate() {
+        // Start with the oldest eligible overlay. An automatic pass
+        // only takes on one additional tree of scratch files.
+        let mut reclaimed = false;
+        let grace = sweep::incremental_grace();
+        for (idx, (used, name, dir)) in persistent.into_iter().enumerate().rev() {
             let expired =
                 idx >= budget || now.duration_since(used).unwrap_or_default() >= self.max_age;
             if !expired && !sweep::overlay_sweep_due(&dir, sweep::sweep_interval(), now) {
@@ -555,6 +653,11 @@ impl Pool {
             if expired {
                 let _ = fs::remove_dir_all(&dir);
             } else {
+                if (current.is_none() || !reclaimed)
+                    && now.duration_since(used).unwrap_or_default() >= grace
+                {
+                    reclaimed |= self.release_search_dirs(&dir);
+                }
                 self.sweep_one(&dir, now);
             }
         }
@@ -591,10 +694,9 @@ mod tests {
     }
 
     #[test]
-    fn only_redirect_exact_observed_generated_paths_in_the_compiler_environment() {
+    fn compiler_environment_keeps_the_live_spelling_of_generated_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("target");
-        let private = tmp.path().join("private");
         let roots = |dir| Roots {
             work: None,
             target: crate::roots::Root::target(dir),
@@ -618,28 +720,48 @@ mod tests {
                 live.mark_os(value.as_os_str()).into_owned(),
             )
         });
-        for redirect in [false, true] {
-            let mut cmd = Command::new("rustc");
-            compiler_env(
-                &mut cmd,
-                &env,
-                &[],
-                &live,
-                &roots(&private),
-                redirect.then_some(out),
-                |p| p == rel || p == prefix.strip_prefix(&target).unwrap(),
-            );
-            let vars: HashMap<_, _> = cmd.get_envs().map(|(k, v)| (k, v.unwrap())).collect();
-            let base = if redirect { &private } else { &target };
-            assert_eq!(vars[OsStr::new("OUT_DIR")], base.join(out).as_os_str());
-            assert_eq!(vars[OsStr::new("FILE")], base.join(&rel).as_os_str());
-            assert_eq!(
-                vars[OsStr::new("SIBLING")],
-                target.join(out).join("unread").as_os_str()
-            );
-            assert_eq!(vars[OsStr::new("OTHER")], prefix.as_os_str());
-            assert_eq!(vars[OsStr::new("LIST")], OsStr::new(&list));
+        let mut cmd = Command::new("rustc");
+        compiler_env(&mut cmd, &env, &[], &live);
+        let vars: HashMap<_, _> = cmd.get_envs().map(|(k, v)| (k, v.unwrap())).collect();
+        assert_eq!(vars[OsStr::new("OUT_DIR")], target.join(out).as_os_str());
+        assert_eq!(vars[OsStr::new("FILE")], target.join(&rel).as_os_str());
+        assert_eq!(
+            vars[OsStr::new("SIBLING")],
+            target.join(out).join("unread").as_os_str()
+        );
+        assert_eq!(vars[OsStr::new("OTHER")], prefix.as_os_str());
+        assert_eq!(vars[OsStr::new("LIST")], OsStr::new(&list));
+    }
+
+    #[test]
+    fn binding_never_hides_extra_siblings_or_follows_target_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("live");
+        let overlay = temp.path().join("overlay");
+        let out = Path::new("pkg/out");
+        let bind = |rel| out_dir_binding(temp.path(), rel, &live, &overlay);
+        for root in [&live, &overlay] {
+            fs::create_dir_all(root.join(out).join("sub")).unwrap();
+            fs::write(root.join(out).join("sub/known"), "known").unwrap();
         }
+        fs::write(overlay.join(out).join("missing"), "restored").unwrap();
+        assert!(covers_live_entries(&live.join(out), &overlay.join(out)).unwrap());
+        let extra = live.join(out).join("sub/new");
+        fs::write(&extra, "new").unwrap();
+        assert_eq!(
+            bind(out).unwrap_err(),
+            "private OUT_DIR would hide an existing entry"
+        );
+        fs::remove_file(&extra).unwrap();
+        symlink("known", &extra).unwrap();
+        fs::write(overlay.join(out).join("sub/new"), "file").unwrap();
+        assert!(!covers_live_entries(&live.join(out), &overlay.join(out)).unwrap());
+        symlink("pkg", live.join("alias")).unwrap();
+        symlink("pkg", overlay.join("alias")).unwrap();
+        for path in ["", "pkg", "pkg/../pkg/out", "alias/out", "absent/out"] {
+            assert_eq!(bind(Path::new(path)).unwrap_err(), OUT_DIR_UNAVAILABLE);
+        }
+        assert!(!live.join("absent").exists());
     }
 
     #[test]
@@ -664,7 +786,7 @@ mod tests {
                 size: 4,
                 mode: 0o640,
             };
-            complete_out_dir(Some(out), std::iter::once(file), &live, &overlay, restored)
+            complete_out_dir(out, std::iter::once(file), &live, &overlay, restored)
         };
         assert!(!fill(&mut restored, &rel, b"good").unwrap());
         assert!(!overlay.exists());
@@ -771,6 +893,88 @@ mod tests {
             assert!(!owned.exists());
             assert!(legacy.is_dir() && unmarked.is_dir() && foreign.is_dir());
         }
+    }
+
+    #[test]
+    fn idle_search_dirs_are_reclaimed_only_under_their_overlay_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let outside = cache.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"outside").unwrap();
+        for mut pool in [crate::diag::OVERLAYS, crate::direct_test::overlays()] {
+            pool.max_age = Duration::MAX;
+            let owner = pool.acquire(cache, NAME).unwrap();
+            let dir = owner.dir.clone();
+            let deps = dir.join("deps/dep.rmeta");
+            let state = dir.join("inc/keep");
+            let saved = dir.join("cache/keep");
+            for file in [&deps, &state, &saved] {
+                fs::write(file, b"data").unwrap();
+            }
+            symlink(&outside, dir.join("target")).unwrap();
+            fs::create_dir(dir.join("meta")).unwrap();
+            fs::write(dir.join("meta/temp"), b"scratch").unwrap();
+            for stamp in [".last-used", ".last-swept"] {
+                fs::File::create(dir.join(stamp))
+                    .unwrap()
+                    .set_modified(SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+
+            pool.prune(cache, None);
+            assert!(deps.is_file());
+            drop(owner);
+            pool.prune(cache, None);
+            assert!(!deps.exists());
+            assert!(dir.join("target").is_symlink());
+            assert!(outside.join("keep").is_file());
+            assert_eq!(dir.join("meta/temp").exists(), pool.folder == "diag");
+            assert!(state.is_file() && saved.is_file());
+
+            fs::remove_file(dir.join("target")).unwrap();
+            let owner = pool.acquire(cache, NAME).unwrap();
+            let target = dir.join("target");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("temp"), b"scratch").unwrap();
+            drop(owner);
+            pool.prune(cache, None);
+            if !sweep::incremental_grace().is_zero() {
+                assert!(target.join("temp").is_file());
+            }
+            fs::File::create(dir.join(".last-used"))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            fs::File::create(dir.join(".last-swept"))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            pool.prune(cache, None);
+            assert!(!target.exists());
+        }
+    }
+
+    #[test]
+    fn automatic_search_dir_cleanup_takes_one_idle_overlay_oldest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let mut pool = crate::diag::OVERLAYS;
+        pool.max_age = Duration::MAX;
+        let root = cache.join(pool.folder);
+        let names = [NAME, "1111111111111111", "2222222222222222"];
+        for (i, name) in names.iter().enumerate() {
+            let dir = root.join(name);
+            fs::create_dir_all(dir.join("deps")).unwrap();
+            fs::write(dir.join("deps/stale.rmeta"), b"old").unwrap();
+            fs::File::create(dir.join(".last-used"))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64))
+                .unwrap();
+        }
+        pool.prune(cache, Some(NAME));
+        let stale = |n: usize| root.join(names[n]).join("deps/stale.rmeta").exists();
+        assert!(stale(0) && !stale(1) && stale(2));
     }
 
     #[test]

@@ -45,15 +45,15 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Older plans could label an artifact containing its checkout as portable.
-const CHECK_PLAN_VERSION: u32 = 5;
+const CHECK_PLAN_VERSION: u32 = 6;
 
 fn cargo_build_env() -> Digest {
     let mut h = blake3::Hasher::new_derive_key("jato diagnostic Cargo environment v1");
     crate::command::hash_cargo_build_env(&mut h);
     *h.finalize().as_bytes()
 }
-const DIAG_RMETA_VERSION: u32 = 3;
-const DIAG_VERDICT_VERSION: u32 = 3;
+const DIAG_RMETA_VERSION: u32 = 4;
+const DIAG_VERDICT_VERSION: u32 = 4;
 const DIAG_SLOW_GOAL_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
@@ -803,9 +803,9 @@ fn ensure_plans_migrated(store: &Store, workspace_root: &Path, git_dir: Option<&
     let ws_sentinel = migrated_sentinel_key(false, workspace_root);
     if store.get_check_plan(&ws_sentinel).is_none() {
         let legacy = store.list_check_plan_entries(&scope_prefix(SCOPE_WORKSPACE, workspace_root));
-        if legacy.is_empty() {
-            store.put_check_plans(&[(&ws_sentinel, &[1])]);
-        } else {
+        // On a new workspace there is nothing to migrate. Writing a
+        // sentinel alone would queue the first hit behind every publisher.
+        if !legacy.is_empty() {
             let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(legacy.len() + 1);
             let mut deletes: Vec<Vec<u8>> = Vec::with_capacity(legacy.len());
             for (k, v) in legacy {
@@ -836,7 +836,8 @@ fn ensure_plans_migrated(store: &Store, workspace_root: &Path, git_dir: Option<&
         return;
     };
     let repo_sentinel = migrated_sentinel_key(true, git_dir);
-    if store.get_check_plan(&repo_sentinel).is_some() {
+    let prefix = scope_prefix(SCOPE_REPO, git_dir);
+    if store.get_check_plan(&repo_sentinel).is_some() || !store.has_check_plan_prefix(&prefix) {
         return;
     }
     let _guard = OfdLock::lock(
@@ -848,9 +849,8 @@ fn ensure_plans_migrated(store: &Store, workspace_root: &Path, git_dir: Option<&
     if store.get_check_plan(&repo_sentinel).is_some() {
         return;
     }
-    let legacy = store.list_check_plan_entries(&scope_prefix(SCOPE_REPO, git_dir));
+    let legacy = store.list_check_plan_entries(&prefix);
     if legacy.is_empty() {
-        store.put_check_plans(&[(&repo_sentinel, &[1])]);
         return;
     }
     let started = Instant::now();
@@ -2480,11 +2480,6 @@ impl EditorOverlay {
         Ok(Some(Self { temp, files, paths }))
     }
 
-    fn apply_direct(&self, cmd: &mut Command) -> Result<()> {
-        crate::mount::attach_files(cmd, &self.files)?;
-        Ok(())
-    }
-
     fn apply_cargo(&self, cmd: &mut Command) -> Result<()> {
         let dir = self.temp.path();
         cmd.env("CARGO_TARGET_DIR", dir.join("target"))
@@ -2930,7 +2925,7 @@ fn diag_inc_identity(
     store: &Store,
     plan: &CheckPlan,
     reloc_roots: &Roots,
-    overlay_roots: &Roots,
+
     workspace_root: &Path,
     effective_target: &Path,
     overlay_target: &Path,
@@ -2992,17 +2987,7 @@ fn diag_inc_identity(
         fs::create_dir_all(&state).ok()?;
         let mut cmd = Command::new(&plan.program);
         cmd.env_clear();
-        crate::overlay::compiler_env(
-            &mut cmd,
-            &plan.env,
-            &plan.env_defaults,
-            reloc_roots,
-            overlay_roots,
-            plan.out_dir_rel
-                .as_deref()
-                .filter(|_| has_out_dir_materialized),
-            |rel| plan.target_deps.iter().any(|d| d.rel_path == rel),
-        );
+        crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, reloc_roots);
         cmd.args(&base_argv);
         if other {
             cmd.arg("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
@@ -3421,7 +3406,7 @@ fn seed_overlay_inc_for_crate(
     overlay_target: &Path,
     workspace_root: &Path,
     reloc_roots: &Roots,
-    overlay_roots: &Roots,
+
     plan: &CheckPlan,
     has_out_dir_materialized: bool,
     clones: bool,
@@ -3431,7 +3416,6 @@ fn seed_overlay_inc_for_crate(
         store,
         plan,
         reloc_roots,
-        overlay_roots,
         workspace_root,
         effective_target,
         overlay_target,
@@ -3621,6 +3605,7 @@ fn seed_overlay_inc_for_crate(
 struct DiagRmetaMeta {
     version: u32,
     fingerprint: Digest,
+    location: Option<Digest>,
     rmeta_digest: Digest,
     rmeta_size: u64,
     /// Workspace-relative files read by `rustc` (from `.d` depfile) that were
@@ -3794,13 +3779,19 @@ fn try_reuse_cached_rmeta(
     rmeta_src: &Path,
     expected_fp: Digest,
     rmeta_dest: &Path,
-    workspace_root: &Path,
+    roots: (&Path, &Path),
     stamps: &crate::stamps::StampCache,
     editor_buffers: &BTreeMap<PathBuf, String>,
 ) -> Option<Digest> {
+    let (workspace_root, effective_target) = roots;
     let raw = fs::read(meta_path).ok()?;
     let meta: DiagRmetaMeta = serde_json::from_slice(&raw).ok()?;
-    if meta.version != DIAG_RMETA_VERSION || meta.fingerprint != expected_fp {
+    if meta.version != DIAG_RMETA_VERSION
+        || meta.fingerprint != expected_fp
+        || meta
+            .location
+            .is_some_and(|loc| loc != crate::overlay::location(workspace_root, effective_target))
+    {
         return None;
     }
     for (rel, expected_d) in &meta.extra_sources {
@@ -3886,11 +3877,14 @@ fn save_cached_rmeta(
     extra_sources.sort_by(|a, b| a.0.cmp(&b.0));
 
     let rmeta_size = rmeta_stamp.size;
-    let portable = allow_shared && !deps.manifest_location && !names[0] && !names[1];
+    let portable = allow_shared && !deps.location_dependent && !names[0] && !names[1];
 
     let meta = DiagRmetaMeta {
         version: DIAG_RMETA_VERSION,
         fingerprint: fp,
+        location: deps
+            .location_dependent
+            .then(|| crate::overlay::location(workspace_root, effective_target)),
         rmeta_digest,
         rmeta_size,
         extra_sources,
@@ -3930,6 +3924,7 @@ fn save_cached_rmeta(
 struct DiagVerdict {
     version: u32,
     fingerprint: Digest,
+    location: Option<Digest>,
     success: bool,
     /// Raw `rustc --error-format=json` stderr bytes; re-parsed against each
     /// caller's live `filter_set`, `max_sev`, and `canon_cwd`.
@@ -3945,6 +3940,7 @@ fn try_reuse_cached_verdict(
     verdict_path: &Path,
     expected_fp: Digest,
     workspace_root: &Path,
+    effective_target: &Path,
     canon_cwd: &Path,
     filter_set: &HashSet<PathBuf>,
     max_sev: u8,
@@ -3957,6 +3953,9 @@ fn try_reuse_cached_verdict(
     let verdict: DiagVerdict = serde_json::from_slice(&json).ok()?;
     if verdict.version != DIAG_VERDICT_VERSION
         || verdict.fingerprint != expected_fp
+        || verdict
+            .location
+            .is_some_and(|loc| loc != crate::overlay::location(workspace_root, effective_target))
         || verdict.dep_sources.is_empty()
     {
         return None;
@@ -4036,6 +4035,9 @@ fn save_cached_verdict(
     let verdict = DiagVerdict {
         version: DIAG_VERDICT_VERSION,
         fingerprint: fp,
+        location: deps
+            .location_dependent
+            .then(|| crate::overlay::location(workspace_root, effective_target)),
         success,
         stderr: raw_stderr.to_vec(),
         dep_sources,
@@ -4057,7 +4059,7 @@ fn save_cached_verdict(
     let work_bytes = workspace_root.as_os_str().as_bytes();
     let target_bytes = effective_target.as_os_str().as_bytes();
     let portable = allow_shared
-        && !deps.manifest_location
+        && !deps.location_dependent
         && !scan::names_path(raw_stderr, work_bytes)
         && !scan::names_path(raw_stderr, target_bytes);
     if portable {
@@ -5463,7 +5465,7 @@ fn parse_rustc_json_diagnostics(
 #[derive(Default)]
 pub(crate) struct Depfile {
     pub(crate) files: HashSet<PathBuf>,
-    manifest_location: bool,
+    pub(crate) location_dependent: bool,
     // Coverage uses canonical paths. A cache entry must also guard how
     // the compiler reached them. Decline paths we cannot represent.
     pub(crate) indirect: bool,
@@ -5477,8 +5479,10 @@ pub(crate) fn parse_depfile_sources(depfile: &Path, workspace_root: &Path) -> io
             // An edit can introduce a checkout dependency after the
             // original Cargo plan was captured. A successful check can
             // have no diagnostics and an empty metadata file.
-            let name = &env[..memchr::memchr(b'=', env).unwrap_or(env.len())];
-            deps.manifest_location |= crate::command::manifest_location(name);
+            // Include caller-defined variables, path lists and generated
+            // paths outside the workspace. A slash is enough to decline
+            // sharing, even when a compiler escaped the path in this file.
+            deps.location_dependent |= env.contains(&b'/');
             continue;
         }
         let Some(raw) = line.strip_suffix(b":") else {
@@ -5621,7 +5625,9 @@ fn capture_command_with_budget(
         .process_group(0)
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
-    let mut child = cmd.spawn().context("starting compiler for diagnostics")?;
+    let mut child = cmd.spawn().context(crate::overlay::CompilerStart(
+        "starting compiler for diagnostics",
+    ))?;
     let status = if budget.hard_deadline.is_none() && budget.was_slow_reported() {
         child.wait()?
     } else {
@@ -6577,9 +6583,12 @@ fn try_direct_diag(
         }
     }
 
-    let mut redirected = HashSet::new();
+    let mut generated = HashMap::<&Path, Vec<usize>>::new();
     for &idx in &to_run {
         let plan = plans[idx];
+        let Some(out) = plan.out_dir_rel.as_deref() else {
+            continue;
+        };
         let inputs = plan
             .target_deps
             .iter()
@@ -6591,15 +6600,13 @@ fn try_direct_diag(
                 mode: d.mode,
             });
         match crate::overlay::complete_out_dir(
-            plan.out_dir_rel.as_deref(),
+            out,
             inputs,
             &effective_target,
             &overlay_target,
             &mut materialized_digests,
         ) {
-            Ok(true) => {
-                redirected.insert(idx);
-            }
+            Ok(true) => generated.entry(out).or_default().push(idx),
             Ok(false) => (),
             Err(path) => {
                 return Ok(DirectOutcome::Fallback(DiagFallback {
@@ -6609,6 +6616,16 @@ fn try_direct_diag(
             }
         }
     }
+
+    let redirected = match crate::overlay::out_dir_bindings(
+        &store.dir,
+        generated,
+        &effective_target,
+        &overlay_target,
+    ) {
+        Ok(bindings) => bindings,
+        Err(reason) => return Ok(DirectOutcome::fallback(reason)),
+    };
 
     trace.next("waves");
     // 5. Partition `to_run` into topological waves (honoring both `--extern`
@@ -6646,10 +6663,6 @@ fn try_direct_diag(
         }
         in_degree.insert(idx, deg);
     }
-    let overlay_roots = Roots {
-        work: Root::new(workspace_root),
-        target: Root::target(&overlay_target),
-    };
     let mut plan_up_stems: HashMap<usize, BTreeSet<String>> = HashMap::new();
     let mut plan_mat_dirs: HashMap<usize, BTreeSet<PathBuf>> = HashMap::new();
     for &idx in &to_run {
@@ -6767,7 +6780,7 @@ fn try_direct_diag(
         let mut verdict_hits = 0u64;
         for idx in wave {
             let plan = plans[idx];
-            let has_out_dir_mat = redirected.contains(&idx);
+            let has_out_dir_mat = redirected.contains_key(&idx);
             let plan_extra: &[OsString] = if selected.contains(&idx) {
                 effective_extra_args(plan, extra_args)
             } else {
@@ -6802,7 +6815,7 @@ fn try_direct_diag(
                         &local_rmeta,
                         fp,
                         &rmeta_dest,
-                        workspace_root,
+                        (workspace_root, &effective_target),
                         stamps,
                         editor_buffers,
                     )
@@ -6817,7 +6830,7 @@ fn try_direct_diag(
                             &shard.join(format!("{hex}.rmeta")),
                             fp,
                             &rmeta_dest,
-                            workspace_root,
+                            (workspace_root, &effective_target),
                             stamps,
                             editor_buffers,
                         )
@@ -6836,6 +6849,7 @@ fn try_direct_diag(
                         &local_verdict,
                         fp,
                         workspace_root,
+                        &effective_target,
                         canon_cwd,
                         &filter_set,
                         max_sev,
@@ -6853,6 +6867,7 @@ fn try_direct_diag(
                             &shard.join(format!("{hex}.verdict")),
                             fp,
                             workspace_root,
+                            &effective_target,
                             canon_cwd,
                             &filter_set,
                             max_sev,
@@ -6880,7 +6895,7 @@ fn try_direct_diag(
                                 &local_rmeta,
                                 fp,
                                 &rmeta_dest,
-                                workspace_root,
+                                (workspace_root, &effective_target),
                                 stamps,
                                 editor_buffers,
                             )
@@ -6895,7 +6910,7 @@ fn try_direct_diag(
                                     &shard.join(format!("{hex}.rmeta")),
                                     fp,
                                     &rmeta_dest,
-                                    workspace_root,
+                                    (workspace_root, &effective_target),
                                     stamps,
                                     editor_buffers,
                                 )
@@ -6953,7 +6968,7 @@ fn try_direct_diag(
         for &idx in &to_compile {
             let plan = plans[idx];
             if seeded_stems.insert(plan.produced_stem.as_str()) {
-                let has_out_dir_mat = redirected.contains(&idx);
+                let has_out_dir_mat = redirected.contains_key(&idx);
                 let plan_extra: &[OsString] = if selected.contains(&idx) {
                     effective_extra_args(plan, extra_args)
                 } else {
@@ -6966,7 +6981,6 @@ fn try_direct_diag(
                     &overlay_target,
                     workspace_root,
                     &reloc_roots,
-                    &overlay_roots,
                     plan,
                     has_out_dir_mat,
                     store_clones,
@@ -7003,18 +7017,8 @@ fn try_direct_diag(
 
             let mut cmd = Command::new(&plan.program);
             cmd.env_clear();
-            let has_out_dir_materialized = redirected.contains(&idx);
-            crate::overlay::compiler_env(
-                &mut cmd,
-                &plan.env,
-                &plan.env_defaults,
-                &reloc_roots,
-                &overlay_roots,
-                plan.out_dir_rel
-                    .as_deref()
-                    .filter(|_| has_out_dir_materialized),
-                |rel| plan.target_deps.iter().any(|d| d.rel_path == rel),
-            );
+            let has_out_dir_materialized = redirected.contains_key(&idx);
+            crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, &reloc_roots);
 
             // For `clippy-driver` (`RUSTC_WORKSPACE_WRAPPER`), `plan.args[0]` is
             // the wrapped `rustc` binary path and MUST stay at argv[1] ahead of
@@ -7138,8 +7142,20 @@ fn try_direct_diag(
                 .arg(format!("incremental={}", incremental.display()))
                 .arg("--error-format=json");
 
-            if let Some(ed) = editor_overlay {
-                ed.apply_direct(&mut cmd)?;
+            // Enter a single namespace, including for an unsaved edit
+            // in a crate that uses restored build-script output.
+            let files = editor_overlay.map_or(&[][..], |ed| ed.files.as_slice());
+            match redirected.get(&idx) {
+                Some(binding) if files.is_empty() => {
+                    crate::mount::attach_files(&mut cmd, std::slice::from_ref(binding))?;
+                }
+                Some(binding) => {
+                    let mut combined = files.to_vec();
+                    combined.push(binding.clone());
+                    crate::mount::attach_files(&mut cmd, &combined)?;
+                }
+                None if !files.is_empty() => crate::mount::attach_files(&mut cmd, files)?,
+                None => {}
             }
 
             let run_cwd = if plan.cwd.as_os_str().is_empty() {
@@ -7226,8 +7242,9 @@ fn try_direct_diag(
             compile(idx, Some(fresh))
         };
 
-        let wave_results: Vec<Result<WaveItemResult>> = if to_compile.len() <= 1 {
-            to_compile.into_iter().map(run_one).collect()
+        let run_indexed = |idx| (idx, run_one(idx));
+        let wave_results: Vec<_> = if to_compile.len() <= 1 {
+            to_compile.into_iter().map(run_indexed).collect()
         } else {
             let workers = to_compile.len().min(max_threads);
             let queue = std::sync::Mutex::new(to_compile.into_iter());
@@ -7239,7 +7256,7 @@ fn try_direct_diag(
                             loop {
                                 let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
                                 let Some(idx) = next else { break };
-                                lane.push(run_one(idx));
+                                lane.push(run_indexed(idx));
                             }
                             lane
                         })
@@ -7250,8 +7267,17 @@ fn try_direct_diag(
             .context("a diagnostic worker failed")?
         };
 
-        for res in wave_results {
-            let item = res?;
+        for (idx, res) in wave_results {
+            let item = match res {
+                Err(err)
+                    if redirected.contains_key(&idx)
+                        && err.is::<crate::overlay::CompilerStart>() =>
+                {
+                    crate::command::log("diag", format_args!("compiler overlay failed: {err:#}"));
+                    return Ok(DirectOutcome::fallback(crate::overlay::OUT_DIR_UNAVAILABLE));
+                }
+                other => other?,
+            };
             executed.insert(item.idx);
             let stem = &plans[item.idx].produced_stem;
             if (item.retry.is_some() || item.fallback == RustcFallback::Incremental)
@@ -9639,6 +9665,23 @@ mod tests {
         comp.include_checksum(true).unwrap();
         let legacy_json = comp.compress(&json_raw).unwrap();
         let git_dir = crate::ra::git_common_dir(&ws).unwrap();
+        // An empty lookup must leave no migration marker. A legacy
+        // record received afterwards still needs conversion.
+        let unrelated = scope_prefix(SCOPE_REPO, &tmp.path().join("other"));
+        store.put_check_plans(&[(&unrelated, b"other")]);
+        assert!(store.has_check_plan_prefix(&unrelated));
+        assert!(!store.has_check_plan_prefix(&scope_prefix(SCOPE_REPO, &git_dir)));
+        ensure_plans_migrated(&store, &ws, Some(&git_dir));
+        assert!(
+            store
+                .get_check_plan(&migrated_sentinel_key(false, &ws))
+                .is_none()
+        );
+        assert!(
+            store
+                .get_check_plan(&migrated_sentinel_key(true, &git_dir))
+                .is_none()
+        );
         let legacy_key = plan_db_key(SCOPE_REPO, &git_dir, &plan.plan_key_hash());
         store.put_check_plans(&[(&legacy_key, &legacy_json)]);
 
