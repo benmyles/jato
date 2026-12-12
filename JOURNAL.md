@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · release the writer before closing old objects
+
+Three Git worktrees per version shared a cache, with one private cache per version. Paired release binaries built the nine-crate dev workload below at the same time, two Cargo jobs per build and distinct compiler flags per worktree. With one cold build and four edits per worktree, combining state renewal and retirement cut writer requests across the edits from 324 to 216. Aggregate waits barely changed (27.98 to 27.60 s). Deleting 312 files took 7.34 s of the 17.49 s under the writer. One-minute load was 284–342.
+
+Linux can reclaim an unlinked file on its last close. Jato now holds up to 16 O_PATH handles through writer release. Only the old inode is reachable through each handle. Fresh processes exercised immediate name reuse at descriptor limits of 32 and 256.
+
+Two more paired trials on the same machine (load 192–253) compared combined renewal with and without deferred closes. Each trial started cold, followed by four edits in the first and six in the second, with launch order reversed between trials. All 72 executables printed the expected sum. Across 30 edits per version, each removed 780 files. Under the lock, deletion took 16.12 s before and 12.02 s after. Closing handles outside the lock took 3.28 s. Aggregate writer waits fell from 93.87 to 66.54 s, but they overlap and sync time also varied. Median elapsed time per edit was similar (15.35 and 15.13 s).
+
 ## 2026-12-12 · rollback and compiler state renewal
 
 Aborting a trim left the cache entry intact but its object file missing. Both variant and capacity trims now defer deletion until the index commits, while the writer still excludes competing publishers. Large trims spill batches of 8,192 names to an anonymous file. A damaged batch is left for the stray sweep. The rollback test now reads the original bytes and checks that successful retirement removes the file.

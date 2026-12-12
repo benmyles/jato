@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Release the cache writer before closing a bounded set of unlinked files on Linux. Exercise replacement under the same name, low descriptor limits and concurrent edits.
+- [ ] Investigate long gaps between compiler completion and publication on large workspaces. Compare recorder join, verification, staging, temporary file cleanup and incremental sweep timings with local and shared lock waits.
+
 - [x] Preserve referenced objects across aborted capacity and variant trims. Bound deferred deletion memory and skip damaged batches. Report time spent on retirement and deletion.
 - [x] Renew saved compiler state in one transaction. Account for the replaced session before capacity eviction. Exercise tight budgets, an unrelated recipe and real builds in another checkout.
 - [ ] Measure writer queues under sustained shared storage pressure after the publication changes. Check whether syncing, removing files or updating the index dominates long holds, and compare against time waiting for compiler recordings after Cargo exits.

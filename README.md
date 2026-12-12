@@ -298,7 +298,9 @@ For publication, retirement and explicit garbage collection, `[index-trim]` brea
 
 When Jato replaces a saved compiler session, it publishes the new session and retires the old one in one write. It checks the cache budget after accounting for files the two share and bytes the replacement frees. Ranked sessions keep their history and publish their source directory hint with the session.
 
-Jato waits for the index transaction to commit before deleting files whose last reference went away. A rollback preserves the previous files. The writer keeps its lock through deletion so another build cannot claim the same file in the meantime.
+Jato waits for the index transaction to commit before deleting files whose last reference went away. A rollback preserves the previous files. The writer keeps its lock until the names are gone so another build cannot claim the same file in the meantime.
+
+On Linux, Jato can keep up to 16 old files open per write until it releases the writer lock. Other builds can publish while the kernel reclaims the old files. This step is skipped if the process has a soft limit below 256 descriptors. It stops at the first open error or descriptor numbered 128 or higher. In `[index-trim]`, `deferred_closes` counts the handles and `close_us` measures their closing time after the lock was released. That time is separate from `held_us` and `unlink_us`.
 
 A whole build and the lookup that lets a different Cargo command start from it are published in the same transaction. Retiring the build also removes its lookup. This saves a second wait for the writer and closes a race in which a concurrent eviction could leave a lookup for a missing build.
 

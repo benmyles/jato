@@ -151,6 +151,8 @@ struct WriterTiming {
     sync_error: Option<anyhow::Error>,
     commit: Duration,
     released: Option<Instant>,
+    deferred_closes: usize,
+    close_time: Duration,
     removals: Option<(Removals, Removals)>,
 }
 
@@ -159,7 +161,7 @@ impl Drop for WriterTiming {
         let released = self.released.unwrap_or_else(Instant::now);
         let wait = self.acquired.duration_since(self.requested);
         let held = released.duration_since(self.acquired);
-        let slow = wait.max(held) >= Duration::from_secs(1);
+        let slow = wait.max(held).max(self.close_time) >= Duration::from_secs(1);
         if !slow && self.sync_error.is_none() && std::env::var_os("JATO_LOG").is_none() {
             return;
         }
@@ -186,7 +188,7 @@ impl Drop for WriterTiming {
         }
         if let Some((variants, capacity)) = &self.removals {
             let detail = format!(
-                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} unlinks={} unlink_us={}",
+                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} unlinks={} unlink_us={} deferred_closes={} close_us={}",
                 self.operation,
                 variants.elapsed.as_micros(),
                 variants.entries,
@@ -199,6 +201,8 @@ impl Drop for WriterTiming {
                     0
                 },
                 (variants.unlink_time + capacity.unlink_time).as_micros(),
+                self.deferred_closes,
+                self.close_time.as_micros(),
             );
             crate::command::log("index-trim", &detail);
             if slow {
@@ -246,6 +250,8 @@ impl<'env> WriteGuard<'env> {
             sync_error: None,
             commit: Duration::ZERO,
             released: None,
+            deferred_closes: 0,
+            close_time: Duration::ZERO,
             removals: None,
         };
         Ok(Self { tx, ofd, timing })
@@ -282,14 +288,15 @@ impl<'env> WriteGuard<'env> {
         timing.commit = committing.elapsed();
         // A publisher passes its rollback guard by value. On failure it must
         // clean up before a new writer can adopt any of the same files.
+        let mut deferred = DeferredClose::default();
         let mut attempted_sync = false;
         if committed.is_ok() {
             on_commit();
             // No new writer can adopt these names until the OFD lease
             // drops. An abort leaves all previously published files intact.
             if let Some((variants, capacity)) = &mut timing.removals {
-                variants.unlink_committed();
-                capacity.unlink_committed();
+                variants.unlink_committed(&mut deferred);
+                capacity.unlink_committed(&mut deferred);
             }
             timing.committed = true;
             stamps.sync_if_due(force, || {
@@ -307,6 +314,11 @@ impl<'env> WriteGuard<'env> {
         drop(ofd);
         let released = Instant::now();
         timing.released = Some(released);
+        timing.deferred_closes = deferred.files.len();
+        if timing.deferred_closes != 0 {
+            drop(deferred);
+            timing.close_time = released.elapsed();
+        }
         if timing.committed {
             let wait = timing.acquired.duration_since(timing.requested);
             let held = released.duration_since(timing.acquired);
@@ -972,6 +984,53 @@ pub(crate) fn remove_entry_with(
     Ok(true)
 }
 
+/// Unlink under the writer, but let Linux reclaim the last reference
+/// after releasing it. Closing an O_PATH handle cannot affect a new file
+/// another writer has since published at the same name.
+#[derive(Default)]
+struct DeferredClose {
+    files: Vec<fs::File>,
+    #[cfg(target_os = "linux")]
+    disabled: bool,
+}
+
+impl DeferredClose {
+    #[cfg(target_os = "linux")]
+    fn pin(&mut self, path: &Path) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // A single trim can drop millions of objects. Keep only a small
+        // prefix and fall back to ordinary unlink under descriptor pressure.
+        if self.disabled || self.files.len() >= 16 {
+            return;
+        }
+        if self.files.is_empty() {
+            let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0
+                || limit.rlim_cur < 256
+            {
+                self.disabled = true;
+                return;
+            }
+        }
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) if file.as_raw_fd() < 128 => self.files.push(file),
+            _ => self.disabled = true,
+        }
+    }
+
+    fn unlink(&mut self, path: &Path) {
+        #[cfg(target_os = "linux")]
+        self.pin(path);
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Keep small trims in memory. Explicit GC can drop millions of objects,
 /// so spill complete batches to an anonymous file in the cache. Only a
 /// verified batch may supply names for deletion. Any unreadable remainder
@@ -1004,11 +1063,11 @@ impl PendingUnlinks {
         Ok(())
     }
 
-    fn unlink(mut self) -> u64 {
-        let unlink = |records: &[[u8; 33]]| {
+    fn unlink(mut self, deferred: &mut DeferredClose) -> u64 {
+        let mut unlink = |records: &[[u8; 33]]| {
             for record in records {
                 let (digest, packed) = record.split_first_chunk::<32>().unwrap();
-                let _ = fs::remove_file(object_path(&self.dir, digest, packed[0] != 0));
+                deferred.unlink(&object_path(&self.dir, digest, packed[0] != 0));
             }
         };
         unlink(&self.records);
@@ -1098,10 +1157,10 @@ impl Removals {
         Ok(())
     }
 
-    fn unlink_committed(&mut self) {
+    fn unlink_committed(&mut self, deferred: &mut DeferredClose) {
         if let Some(files) = self.files.take() {
             let started = Instant::now();
-            self.unlinks = files.unlink();
+            self.unlinks = files.unlink(deferred);
             self.unlink_time = started.elapsed();
             self.elapsed += self.unlink_time;
         }
@@ -1448,6 +1507,61 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn closing_unlinked_objects_cannot_remove_a_replacement() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+        // Exercise the real descriptor limit in a fresh process, isolated
+        // from other tests opening files or starting compilers.
+        const CHILD: &str = "JATO_TEST_CLOSE_LIMIT";
+        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) },
+            0
+        );
+        let Ok(requested) = std::env::var(CHILD) else {
+            for count in [32, 256] {
+                if count <= limit.rlim_cur {
+                    let out = Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "index::tests::closing_unlinked_objects_cannot_remove_a_replacement",
+                        ])
+                        .env(CHILD, count.to_string())
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "{out:?}");
+                    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+                }
+            }
+            return;
+        };
+        limit.rlim_cur = requested.parse().unwrap();
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) },
+            0
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("object");
+        let mut deferred = DeferredClose::default();
+        for _ in 0..40 {
+            fs::write(&path, b"old").unwrap();
+            deferred.unlink(&path);
+            assert!(!path.exists());
+        }
+        assert_eq!(
+            deferred.files.len(),
+            if limit.rlim_cur == 32 { 0 } else { 16 }
+        );
+        fs::write(&path, b"new").unwrap();
+        for file in &deferred.files {
+            assert_eq!(file.metadata().unwrap().nlink(), 0);
+        }
+        drop(deferred);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
     fn large_removals_spill_in_checked_batches() {
         let dir = tempfile::tempdir().unwrap();
         let first = object_path(dir.path(), &[1; 32], true);
@@ -1478,7 +1592,7 @@ mod tests {
             }
             assert!(first.exists() && last.exists());
             assert_eq!(
-                files.unlink(),
+                files.unlink(&mut DeferredClose::default()),
                 if corrupt { 1 } else { UNLINK_BATCH as u64 + 1 }
             );
             assert_eq!(first.exists(), corrupt);
