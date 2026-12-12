@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-12 · identify the missing upstream check
+
+Two builders saw `missing upstream workspace CheckPlan` in new worktrees. Direct diagnostics now name the unverified dependency when known. JSON keeps the reason and adds `upstream_crate`. A test builds the dependency outside Jato and edits it. The restricted command exits 2 and names the crate. Allowing Cargo verifies the edit and the next restricted call succeeds directly.
+
+Long scratch paths exceeded Linux’s Unix socket address limit in the hermetic test fixture. The package now uses relative addresses and the harness binds the external socket via its directory descriptor. The previously failing test passed under the same long path with default, packed and kernel-only observation, including rejection of external connections and leaked sockets.
+
 ## 2026-12-12 · small capacity trims and concurrent builds
 
 An isolated 32 KiB cache forced nine extra syncs in 24 publications. Small automatic trims now share the usual 128-commit or five-second deadline. The same test evicts old results with zero forced syncs. Large completed trims and explicit GC still force a sync. A whole build now publishes its cross-command seed in its own transaction along with its record, removing one writer request and closing a race with retirement.

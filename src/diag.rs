@@ -4189,7 +4189,7 @@ struct DiagRunResult {
     unverified_files: Vec<String>,
     source_tag: &'static str,
     mode_tag: &'static str,
-    fallback_reason: Option<&'static str>,
+    fallback: Option<DiagFallback>,
 }
 
 fn is_default_check_target(plan: &CheckPlan) -> bool {
@@ -4589,7 +4589,37 @@ fn summarize_target_list(items: &[String]) -> String {
 
 enum DirectOutcome {
     Complete(Box<DiagRunResult>),
-    Fallback(&'static str),
+    Fallback(DiagFallback),
+}
+
+struct DiagFallback {
+    reason: &'static str,
+    upstream_crate: Option<String>,
+}
+
+impl DiagFallback {
+    fn add_to(&self, payload: &mut serde_json::Value) {
+        payload["fallback_reason"] = json!(self.reason);
+        if let Some(name) = &self.upstream_crate {
+            payload["upstream_crate"] = json!(name);
+        }
+    }
+}
+
+impl DirectOutcome {
+    fn fallback(reason: &'static str) -> Self {
+        Self::Fallback(DiagFallback {
+            reason,
+            upstream_crate: None,
+        })
+    }
+
+    fn unverified_upstream(name: Option<&str>) -> Self {
+        Self::Fallback(DiagFallback {
+            reason: "missing upstream workspace CheckPlan",
+            upstream_crate: name.map(str::to_owned),
+        })
+    }
 }
 
 struct LoadedPlan {
@@ -5379,7 +5409,7 @@ fn try_direct_diag(
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<DirectOutcome> {
     if !extra_args.is_empty() && !extra_args_are_lint_only(extra_args) {
-        return Ok(DirectOutcome::Fallback(
+        return Ok(DirectOutcome::fallback(
             "extra compiler flags require Cargo",
         ));
     }
@@ -5392,7 +5422,7 @@ fn try_direct_diag(
         editor_buffers,
     );
     if loaded.is_empty() {
-        return Ok(DirectOutcome::Fallback("no recorded CheckPlan"));
+        return Ok(DirectOutcome::fallback("no recorded CheckPlan"));
     }
     let plans: Vec<CheckPlan> = loaded.iter().map(|l| l.plan.clone()).collect();
     let guards_ok: Vec<bool> = loaded.iter().map(|l| l.guards_valid).collect();
@@ -5611,7 +5641,7 @@ fn try_direct_diag(
                     false,
                 );
                 if needed.iter().any(|lbl| !selected_labels.contains(lbl)) {
-                    return Ok(DirectOutcome::Fallback("missing test-harness CheckPlan"));
+                    return Ok(DirectOutcome::fallback("missing test-harness CheckPlan"));
                 }
             }
         } else {
@@ -5652,7 +5682,7 @@ fn try_direct_diag(
             }
         }
         if found_pkgs.len() < want_pkgs.len() {
-            return Ok(DirectOutcome::Fallback(
+            return Ok(DirectOutcome::fallback(
                 "missing CheckPlan for requested package",
             ));
         }
@@ -5671,7 +5701,7 @@ fn try_direct_diag(
                     false,
                 );
                 if needed.iter().any(|lbl| !selected_labels.contains(lbl)) {
-                    return Ok(DirectOutcome::Fallback("missing test-harness CheckPlan"));
+                    return Ok(DirectOutcome::fallback("missing test-harness CheckPlan"));
                 }
             }
         } else {
@@ -5689,7 +5719,7 @@ fn try_direct_diag(
     } else {
         for file in target_files {
             let Ok(rel) = file.strip_prefix(workspace_root) else {
-                return Ok(DirectOutcome::Fallback("file outside workspace"));
+                return Ok(DirectOutcome::fallback("file outside workspace"));
             };
             let has_inline_tests = all_targets || file_has_inline_tests(file, editor_buffers);
             let mut matched: Vec<usize> = primary_indices
@@ -5715,7 +5745,7 @@ fn try_direct_diag(
                     })
                     .collect();
                 if owner_pkg_plans.is_empty() {
-                    return Ok(DirectOutcome::Fallback("unmapped file or new target"));
+                    return Ok(DirectOutcome::fallback("unmapped file or new target"));
                 }
                 matched = owner_pkg_plans;
             }
@@ -5746,7 +5776,7 @@ fn try_direct_diag(
                     }
                 }
                 if need_test_harness {
-                    return Ok(DirectOutcome::Fallback("missing test-harness CheckPlan"));
+                    return Ok(DirectOutcome::fallback("missing test-harness CheckPlan"));
                 }
                 matched.extend(extra_tests);
             }
@@ -5757,7 +5787,7 @@ fn try_direct_diag(
     }
 
     if selected.is_empty() {
-        return Ok(DirectOutcome::Fallback("no plans matched"));
+        return Ok(DirectOutcome::fallback("no plans matched"));
     }
 
     // Refine cold upstream stems in `by_stem` (where the default stem plan's
@@ -5852,9 +5882,7 @@ fn try_direct_diag(
                     walk.push(up_idx);
                 }
             } else if is_workspace_crate(&ext.name) {
-                return Ok(DirectOutcome::Fallback(
-                    "missing upstream workspace CheckPlan",
-                ));
+                return Ok(DirectOutcome::unverified_upstream(Some(&ext.name)));
             }
         }
         for dep in &plans[idx].target_deps {
@@ -5884,9 +5912,7 @@ fn try_direct_diag(
                                 && plan_sources_changed(p, workspace_root, stamps, editor_buffers)
                         });
                     if cname_dirty {
-                        return Ok(DirectOutcome::Fallback(
-                            "missing upstream workspace CheckPlan",
-                        ));
+                        return Ok(DirectOutcome::unverified_upstream(Some(cname)));
                     }
                 }
             }
@@ -5897,7 +5923,7 @@ fn try_direct_diag(
     // clean upstream crates whose `Cargo.toml`/`build.rs` may have changed).
     for &idx in &closure {
         if !guards_ok[idx] {
-            return Ok(DirectOutcome::Fallback("structural guard file changed"));
+            return Ok(DirectOutcome::fallback("structural guard file changed"));
         }
     }
 
@@ -6054,7 +6080,7 @@ fn try_direct_diag(
     //    outside `to_run` and keep using their existing compiled `.so`).
     for &idx in &to_run {
         if plans[idx].target_kind == "proc-macro" {
-            return Ok(DirectOutcome::Fallback("proc-macro crate requires Cargo"));
+            return Ok(DirectOutcome::fallback("proc-macro crate requires Cargo"));
         }
     }
 
@@ -6133,8 +6159,8 @@ fn try_direct_diag(
                     // `expected_ws_rmeta` must NEVER be materialized from a
                     // downstream plan's `dep.digest`.
                     store.count("unverified_ws_dep_fallback", 1);
-                    return Ok(DirectOutcome::Fallback(
-                        "missing upstream workspace CheckPlan",
+                    return Ok(DirectOutcome::unverified_upstream(
+                        artifact_crate_name(&dep.rel_path).map(|(_, name)| name),
                     ));
                 } else {
                     let is_ws = artifact_crate_name(&dep.rel_path)
@@ -6154,8 +6180,8 @@ fn try_direct_diag(
                     .is_some_and(|&prev| prev != want_digest)
                 {
                     store.count("unverified_ws_dep_fallback", 1);
-                    return Ok(DirectOutcome::Fallback(
-                        "missing upstream workspace CheckPlan",
+                    return Ok(DirectOutcome::unverified_upstream(
+                        artifact_crate_name(&mat_rel).map(|(_, name)| name),
                     ));
                 }
                 continue;
@@ -6185,14 +6211,14 @@ fn try_direct_diag(
             }
             if unverified_ws_dep {
                 store.count("unverified_ws_dep_fallback", 1);
-                return Ok(DirectOutcome::Fallback(
-                    "missing upstream workspace CheckPlan",
+                return Ok(DirectOutcome::unverified_upstream(
+                    artifact_crate_name(&dep.rel_path).map(|(_, name)| name),
                 ));
             }
             // Cold worktree or missing dep: materialize directly from CAS via reflink!
             let dest = overlay_target.join(&mat_rel);
             if !store.materialize_raw_object(&want_digest, want_size, want_mode, &dest)? {
-                return Ok(DirectOutcome::Fallback("missing dependency object in CAS"));
+                return Ok(DirectOutcome::fallback("missing dependency object in CAS"));
             }
             if let Some(parent) = mat_rel.parent() {
                 materialized_dirs.insert(parent.to_path_buf());
@@ -6306,7 +6332,7 @@ fn try_direct_diag(
             .filter_map(|(&idx, &deg)| (deg == 0).then_some(idx))
             .collect();
         if wave.is_empty() {
-            return Ok(DirectOutcome::Fallback("cycle in CheckPlan graph"));
+            return Ok(DirectOutcome::fallback("cycle in CheckPlan graph"));
         }
         wave.sort_unstable();
         for &idx in &wave {
@@ -6817,12 +6843,12 @@ fn try_direct_diag(
                     if let Some(dir_name) = inc_dir_by_stem.get(&plans[item.idx].produced_stem) {
                         let _ = fs::remove_dir_all(overlay_inc.join(dir_name));
                     }
-                    return Ok(DirectOutcome::Fallback(
+                    return Ok(DirectOutcome::fallback(
                         "direct rustc reported incremental/MIR cache mismatch",
                     ));
                 }
                 RustcFallback::Extern => {
-                    return Ok(DirectOutcome::Fallback(
+                    return Ok(DirectOutcome::fallback(
                         "direct rustc reported missing extern/metadata",
                     ));
                 }
@@ -6831,7 +6857,7 @@ fn try_direct_diag(
             if !item.success && !item.saw_filtered_error && !item.saw_other_error {
                 // Unexpected failure with no parsed compiler error (e.g. missing
                 // tool/flag or linker/plugin issue): fall back cleanly to Cargo.
-                return Ok(DirectOutcome::Fallback(
+                return Ok(DirectOutcome::fallback(
                     "direct rustc failed without diagnostic JSON",
                 ));
             }
@@ -6983,7 +7009,7 @@ fn try_direct_diag(
     if !any_failed {
         for f in &filter_set {
             if !covered_files.contains(f) && !errors_here.contains(f) {
-                return Ok(DirectOutcome::Fallback(
+                return Ok(DirectOutcome::fallback(
                     "requested file not covered by CheckPlan depfile",
                 ));
             }
@@ -7032,7 +7058,7 @@ fn try_direct_diag(
         } else {
             "rustc-direct"
         },
-        fallback_reason: None,
+        fallback: None,
     })))
 }
 
@@ -7989,7 +8015,7 @@ fn run_cargo_diag(
             "cargo-check"
         },
         mode_tag: if want_clippy { "clippy" } else { "check" },
-        fallback_reason: None,
+        fallback: None,
     })
 }
 
@@ -8162,7 +8188,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         .collect();
 
     let run_res: Result<DirectOutcome> = (|| {
-        let fallback_reason = if force_check {
+        let fallback = if force_check {
             store.count("diag_fb_forced", 1);
             None
         } else {
@@ -8183,15 +8209,18 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             )? {
                 complete @ DirectOutcome::Complete(_) => return Ok(complete),
                 skipped @ DirectOutcome::Fallback(_) if no_fallback => return Ok(skipped),
-                DirectOutcome::Fallback(reason) => {
-                    store.count(fallback_counter(reason), 1);
-                    crate::command::log("diag", format_args!("Cargo fallback: {reason}"));
-                    Some(reason)
+                DirectOutcome::Fallback(fallback) => {
+                    store.count(fallback_counter(fallback.reason), 1);
+                    crate::command::log(
+                        "diag",
+                        format_args!("Cargo fallback: {}", fallback.reason),
+                    );
+                    Some(fallback)
                 }
             }
         };
         let force_all_targets = matches!(
-            fallback_reason,
+            fallback.as_ref().map(|f| f.reason),
             Some("missing upstream workspace CheckPlan" | "missing test-harness CheckPlan")
         ) && (all_targets || (packages.is_empty() && !workspace_all));
         let mut res = run_cargo_diag(
@@ -8212,7 +8241,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             &editor_buffers,
             editor_overlay.as_ref(),
         )?;
-        res.fallback_reason = fallback_reason;
+        res.fallback = fallback;
         Ok(DirectOutcome::Complete(Box::new(res)))
     })();
     if budget.was_slow_reported() {
@@ -8220,23 +8249,29 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     }
     let run = match run_res? {
         DirectOutcome::Complete(run) => run,
-        DirectOutcome::Fallback(reason) => {
+        DirectOutcome::Fallback(fallback) => {
             if json_out {
-                let payload = json!({
+                let mut payload = json!({
                     "workspace": workspace_root,
                     "mode": "direct-unavailable",
                     "compiler_check": "incomplete",
-                    "fallback_reason": reason,
                     "files_checked": 0,
                     "unverified_files": target_files.iter().map(|p| display_path(p, &canon_cwd)).collect::<Vec<_>>(),
                     "diagnostics": [],
                     "elapsed_ms": started.elapsed().as_millis() as u64,
                 });
+                fallback.add_to(&mut payload);
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
+                let reason = fallback.reason;
                 eprintln!(
                     "Diagnostics incomplete: {reason}. Cargo fallback disabled by --no-fallback."
                 );
+                if let Some(name) = &fallback.upstream_crate {
+                    eprintln!(
+                        "No verified plan for upstream crate {name:?}. When Cargo may run, retry without --no-fallback."
+                    );
+                }
             }
             return Ok(2);
         }
@@ -8297,8 +8332,8 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         if !run.targets_skipped.is_empty() {
             payload["targets_skipped"] = json!(run.targets_skipped);
         }
-        if let Some(reason) = run.fallback_reason {
-            payload["fallback_reason"] = json!(reason);
+        if let Some(fallback) = &run.fallback {
+            fallback.add_to(&mut payload);
         }
         if budget.was_slow_reported() {
             payload["slow_goal_exceeded"] = json!(true);
@@ -9290,8 +9325,9 @@ exclude = ["crates/skipped"]
         )
         .unwrap();
         match outcome {
-            DirectOutcome::Fallback(reason) => {
-                assert_eq!(reason, "missing upstream workspace CheckPlan");
+            DirectOutcome::Fallback(fallback) => {
+                assert_eq!(fallback.reason, "missing upstream workspace CheckPlan");
+                assert_eq!(fallback.upstream_crate.as_deref(), Some("vdep"));
             }
             _ => {
                 panic!("expected Fallback refusing unverified ws dep");

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Identify an unverified upstream crate in direct diagnostics, preserve the fallback reason and prove an explicit Cargo check can supply the next direct check.
+- [x] Exercise the self-bound socket test with a long temporary directory while retaining external and leaked socket rejection.
+
 - [x] Measure index writer wait and hold time per operation and keep ordinary directory scans and local object placement out of the writer. Exercise a concurrent adopter, a replaced file, rollback, zero grace, a live writer during cleanup and native compiler probes with logging enabled.
 - [x] Publish verified diagnostic and linked test plans in the same transaction as the compiled unit. Exercise a missing object, retry, stale hit, direct test and Cargo build.
 - [x] Split automatic capacity trimming across writers after meeting the hard limit. Report variant, capacity and unlink times. Preserve the steady sync deadline on failure and measure forced syncs separately.

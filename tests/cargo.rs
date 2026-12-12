@@ -15311,6 +15311,27 @@ fn diag_falls_back_when_upstream_workspace_crate_lacks_lib_check_plan() {
         "pub fn wrap(x: i32) -> i32 { core_lib::added(x) }\n",
     )
     .unwrap();
+    let skipped = jato_cmd(&["diag", "--no-fallback", "--json", "mid_lib/src/lib.rs"])
+        .output()
+        .unwrap();
+    assert_eq!(skipped.status.code(), Some(2));
+    let incomplete: serde_json::Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    assert_eq!(incomplete["compiler_check"], "incomplete");
+    assert_eq!(
+        incomplete["fallback_reason"],
+        "missing upstream workspace CheckPlan"
+    );
+    assert_eq!(incomplete["upstream_crate"], "core_lib");
+    let text = jato_cmd(&["diag", "--no-fallback", "mid_lib/src/lib.rs"])
+        .output()
+        .unwrap();
+    assert_eq!(text.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&text.stderr);
+    assert!(
+        message.contains("core_lib") && message.contains("without --no-fallback"),
+        "{message}"
+    );
+
     let out = success(&mut jato_cmd(&["diag", "--json", "mid_lib/src/lib.rs"]));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["compiler_check"], "passed", "{v}");
@@ -15320,8 +15341,14 @@ fn diag_falls_back_when_upstream_workspace_crate_lacks_lib_check_plan() {
         v["fallback_reason"], "missing upstream workspace CheckPlan",
         "{v}"
     );
+    assert_eq!(v["upstream_crate"], "core_lib");
     // The fallback populated `core_lib (lib)`'s CheckPlan, so the next diag runs direct.
-    let out2 = success(&mut jato_cmd(&["diag", "--json", "mid_lib/src/lib.rs"]));
+    let out2 = success(&mut jato_cmd(&[
+        "diag",
+        "--no-fallback",
+        "--json",
+        "mid_lib/src/lib.rs",
+    ]));
     let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(v2["compiler_check"], "passed", "{v2}");
     assert_eq!(v2["mode"], "rustc-direct", "{v2}");
@@ -15375,9 +15402,10 @@ extern "C" {
 
 #[test]
 fn self_bound_fs_unix_socket() {
-    let dir = std::env::temp_dir().join(format!("jato-self-fs-sock-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    // Cargo runs this test in the fixture's private package directory.
+    // Keep the socket address short even under a long TMPDIR.
+    let dir = PathBuf::from("self-socket");
+    fs::create_dir(&dir).unwrap();
     let sock = dir.join("s.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let client_sock = sock.clone();
@@ -15511,8 +15539,15 @@ fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
     assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
 
     // 4. Negative soundness: external Unix socket MUST still be rejected (`test_socket`).
-    let ext_sock = p.temp.path().join("external.sock");
-    let ext_listener = std::os::unix::net::UnixListener::bind(&ext_sock).unwrap();
+    // The parent cannot change cwd while other tests run. Bind via its
+    // directory descriptor and let the child connect from the package.
+    use std::os::fd::AsRawFd;
+    let parent = fs::File::open(p.temp.path()).unwrap();
+    let ext_listener = std::os::unix::net::UnixListener::bind(format!(
+        "/proc/self/fd/{}/external.sock",
+        parent.as_raw_fd()
+    ))
+    .unwrap();
     let srv = std::thread::spawn(move || {
         if let Ok((mut conn, _)) = ext_listener.accept() {
             let mut buf = [0u8; 3];
@@ -15520,28 +15555,36 @@ fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
         }
     });
     let sock_before = p.count("test_socket");
-    success(p.command().env("JATO_TEST_EXT_SOCK", &ext_sock).args([
-        "test",
-        "--test",
-        "hermetic_ipc",
-        "external_unix_socket_must_not_cache",
-        "--",
-        "--exact",
-    ]));
+    success(
+        p.command()
+            .env("JATO_TEST_EXT_SOCK", "../external.sock")
+            .args([
+                "test",
+                "--test",
+                "hermetic_ipc",
+                "external_unix_socket_must_not_cache",
+                "--",
+                "--exact",
+            ]),
+    );
     srv.join().unwrap();
     assert_eq!(p.count("test_socket"), sock_before + 1, "{}", p.stats());
 
     // 5. Negative soundness: self-bound filesystem socket left on disk MUST be rejected (`test_side_effect`).
     let leak_sock = p.temp.path().join("leaked.sock");
     let se_before = p.count("test_side_effect");
-    success(p.command().env("JATO_TEST_LEAK_SOCK", &leak_sock).args([
-        "test",
-        "--test",
-        "hermetic_ipc",
-        "leaked_fs_unix_socket_must_not_cache",
-        "--",
-        "--exact",
-    ]));
+    success(
+        p.command()
+            .env("JATO_TEST_LEAK_SOCK", "../leaked.sock")
+            .args([
+                "test",
+                "--test",
+                "hermetic_ipc",
+                "leaked_fs_unix_socket_must_not_cache",
+                "--",
+                "--exact",
+            ]),
+    );
     assert!(leak_sock.exists());
     assert_eq!(p.count("test_side_effect"), se_before + 1, "{}", p.stats());
 
