@@ -16,6 +16,58 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+/// Both direct paths cache the name rustc chose for one subdirectory of
+/// incremental/. Check it before using it for staging or cleanup.
+pub(crate) struct IncIdentity {
+    pub dir_name: String,
+    pub header: Vec<u8>,
+    pub mark: [u8; 8],
+}
+
+impl IncIdentity {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 4 {
+            return None;
+        }
+        let dlen = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        let rest = bytes.get(2..)?;
+        let dir_name = std::str::from_utf8(rest.get(..dlen)?).ok()?.to_owned();
+        if dir_name.as_bytes().contains(&0)
+            || Path::new(&dir_name).file_name() != Some(OsStr::new(&dir_name))
+        {
+            return None;
+        }
+        let rest = rest.get(dlen..)?;
+        if rest.len() < 2 {
+            return None;
+        }
+        let hlen = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+        let rest = rest.get(2..)?;
+        if rest.len() != hlen + 8 || hlen < 7 || rest.get(..4) != Some(b"RSIC") {
+            return None;
+        }
+        Some(Self {
+            dir_name,
+            header: rest[..hlen].to_vec(),
+            mark: rest[hlen..].try_into().ok()?,
+        })
+    }
+
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let dbytes = self.dir_name.as_bytes();
+        if dbytes.len() > u16::MAX as usize || self.header.len() > u16::MAX as usize {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(4 + dbytes.len() + self.header.len() + 8);
+        buf.extend_from_slice(&(dbytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(dbytes);
+        buf.extend_from_slice(&(self.header.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&self.header);
+        buf.extend_from_slice(&self.mark);
+        Some(buf)
+    }
+}
+
 pub(crate) struct Pool {
     pub folder: &'static str,
     pub locks: &'static str,
@@ -351,6 +403,23 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     const NAME: &str = "0123456789abcdef";
+
+    #[test]
+    fn cached_incremental_name_must_be_a_single_directory_entry() {
+        for name in [
+            "", ".", "..", "/tmpname", "path/", "a/b", "../other", "a\0b",
+        ] {
+            let bad = IncIdentity {
+                dir_name: name.to_owned(),
+                header: b"RSIC123".to_vec(),
+                mark: [0; 8],
+            };
+            assert!(
+                IncIdentity::decode(&bad.encode().unwrap()).is_none(),
+                "{name:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_redirect_exact_observed_generated_paths_in_the_compiler_environment() {

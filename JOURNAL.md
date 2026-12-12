@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.49
+
+A diagnostic reported an incremental compiler crash alongside E0425. A wrapper around real rustc reproduced this pair by injecting the crash diagnostic. Retry once with fresh state and retain E0425. A persistent crash stays visible in Cargo diagnostics even with a file filter. Exercise Clippy’s extra Cargo process and reject lookalikes from `compile_error!`. An edit introducing `env!("CARGO_INCREMENTAL")` exposed an omitted variable. Save and check it for direct diagnostics and tests.
+
+A test build reported an unavailable previous selection. Reproduced two Cargo passes with two caches sharing one target. An older selection from that target let Cargo recheck the same command in one pass. Ran the resulting test against a backdated edit. In a separate index test, 5,000 state records displaced all 300 selection lists. Protecting 256 recent lists kept those 256 through two trims within the same 4,096-entry cap. Copy only the eight timestamp bytes per value during the scan.
+
+Four successive direct checks imported the same Cargo session and each needed a retry when a wrapper rejected that session by name. Keep the successful compiler's new state in the private overlay. After a retry that reports a source error, keep imports off until a local check succeeds. Leave the original Cargo session intact.
+
+On x86_64 Linux with 64 logical CPUs, Btrfs, rustc 1.100.1 and load 129–187, alternated two private caches on one dev target in a 96-package Git workspace. Returning to the first cache took two Cargo passes on 0.22.48, one on 0.22.49 twice and two again on 0.22.48. Each single pass rechecked 97 fingerprints. Verified the binaries after backdated edits and in a separate 14-step upgrade, build-script edit and eviction sequence.
+
+Stable and nightly with incremental verification took two compiler attempts on the first injected rejection and one on each of three more edits. Direct and Cargo retries shared the original 15-second deadline. Six nightly Clippy runs per version across two checkouts did not trigger the reported native compiler crash.
+
+Formatting, Clippy, skill installation and benchmark checks passed. With the pinned nightly and upstream mold available, the default, kernel-only and packed suites each passed 196 unit tests, 217 Cargo tests and the mount check in 40 new processes.
+
 ## 2026-12-12 · Jato 0.22.48
 
 Two libraries built with the same crate identity reproduced a direct diagnostic that survived a fix to `CARGO_ENCODED_RUSTFLAGS`. Cargo passed with the corrected flags. Record a digest of the caller's build environment in version 3 diagnostic plans. Check it before reuse, enrichment or refreshing fresh artifacts. Let Cargo confirm a collision from the direct compiler. The original SQLx report did not identify which metadata conflicted.

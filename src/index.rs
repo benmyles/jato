@@ -26,6 +26,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const ENTRY_OVERHEAD: u64 = 512;
 pub const RAN_MAX_AGE_US: i64 = 14 * 86_400_000_000;
 const AUX_MAX_ENTRIES: u64 = 4096;
+// A single large build can write thousands of state origins. Reserve at
+// most 1/16 of the existing budget for recent self-contained selections.
+const KEEP_TEST_SELECTIONS: usize = AUX_MAX_ENTRIES as usize / 16;
 
 pub const AUX_KIND_MARK: u8 = 1;
 pub const AUX_KIND_PROBE: u8 = 2;
@@ -1498,11 +1501,14 @@ pub fn aux_put(
     val.extend_from_slice(&at_secs.to_le_bytes());
     val.extend_from_slice(payload);
     rw.put(tables.aux, &full, &val)?;
-    // Keep `aux` strictly bounded inline (evict oldest entries if > 4096).
-    if rw.entries(tables.aux)? > AUX_MAX_ENTRIES {
-        let mut entries: Vec<(i64, Vec<u8>)> = Vec::new();
+    let count = rw.entries(tables.aux)?;
+    if count > AUX_MAX_ENTRIES {
+        let mut entries = Vec::with_capacity(count as usize);
+        let mut selections = Vec::new();
         {
-            let mut cur = rw.cursor(tables.aux)?;
+            // Only the timestamp is needed under the shared writer. A
+            // selection can have another 128 KiB after that timestamp.
+            let mut cur = rw.cursor(tables.aux)?.limit_values(8);
             let mut item = cur.first()?;
             while let Some((k, v)) = item {
                 let at = if v.len() >= 8 {
@@ -1510,15 +1516,21 @@ pub fn aux_put(
                 } else {
                     0
                 };
-                entries.push((at, k));
+                if k.first() == Some(&AUX_KIND_TEST_FILES) {
+                    selections.push((at, k));
+                } else {
+                    entries.push((at, k));
+                }
                 item = cur.next()?;
             }
         }
+        if selections.len() > KEEP_TEST_SELECTIONS {
+            selections.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
+            entries.extend(selections.into_iter().skip(KEEP_TEST_SELECTIONS));
+        }
         entries.sort_unstable_by_key(|(at, _)| *at);
-        let drop_n = entries
-            .len()
-            .saturating_sub((AUX_MAX_ENTRIES * 3 / 4) as usize);
-        for (_, k) in entries.into_iter().take(drop_n) {
+        let drop_n = count - AUX_MAX_ENTRIES * 3 / 4;
+        for (_, k) in entries.into_iter().take(drop_n as usize) {
             let _ = rw.del(tables.aux, &k)?;
         }
     }
@@ -1529,6 +1541,44 @@ pub fn aux_put(
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn auxiliary_churn_keeps_a_bounded_set_of_recent_test_selections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (env, tables) = open_index(tmp.path()).unwrap();
+        let mut rw = env.begin_rw().unwrap();
+        // Keep the newest 256 compact selections through two consecutive
+        // trims during a burst of compiler state publication.
+        for i in 0..300u64 {
+            aux_put(
+                &mut rw,
+                &tables,
+                AUX_KIND_TEST_FILES,
+                &i.to_le_bytes(),
+                i as i64,
+                b"selection",
+            )
+            .unwrap();
+        }
+        for i in 0..5000u64 {
+            aux_put(
+                &mut rw,
+                &tables,
+                AUX_KIND_STATE_ORIGIN,
+                &i.to_le_bytes(),
+                300,
+                b"origin",
+            )
+            .unwrap();
+        }
+        assert!(rw.entries(tables.aux).unwrap() <= AUX_MAX_ENTRIES);
+        rw.commit().unwrap();
+        let ro = env.begin_ro().unwrap();
+        for i in 0..300u64 {
+            let record = aux_get(&ro, &tables, AUX_KIND_TEST_FILES, &i.to_le_bytes());
+            assert_eq!(record.is_some(), i >= 44, "selection {i}");
+        }
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

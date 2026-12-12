@@ -1742,6 +1742,19 @@ fn run() -> Result<i32> {
         Some("check" | "build" | "test" | "bench" | "run" | "clippy") => {
             return cargo(args, options);
         }
+        #[cfg(target_os = "linux")]
+        Some("__diag-retry")
+            if matches!(
+                args.get(2).and_then(|s| s.to_str()),
+                Some("check" | "clippy")
+            ) =>
+        {
+            install_lock::enter()?;
+            return session::retry_diagnostic(
+                cargo_command(&args[2..], options)?,
+                std::path::Path::new(&args[1]),
+            );
+        }
         Some("watch") => return watch::run(&args[1..], options),
         Some("rust-analyzer") => return ra::main(&args[1..]),
         Some("diag") => {

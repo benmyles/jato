@@ -2530,14 +2530,26 @@ pub(crate) fn recheck_previous_selection(
     let Some(target) = job.roots.path(roots::TARGET) else {
         return;
     };
-    let Some((_, key)) = builds_here(&job.roots)
+    let mut keys = builds_here(&job.roots)
         .into_iter()
         .rev()
-        .find(|(r, _)| r == recipe)
-    else {
+        .take(RECENT_BUILDS)
+        .filter_map(|(r, key)| (&r == recipe).then_some(key));
+    let Some(key) = keys.next() else {
         return;
     };
-    let Some(previous) = previous_markers(store, recipe, &key) else {
+    let previous = if let Some(files) = previous_markers(store, recipe, &key) {
+        files
+    } else if let Some(files) = keys.find_map(|older| {
+        // The newest build may have been evicted or made with a private
+        // cache. Only consult compact hints for the same command in this
+        // target. Never load a succession of whole build manifests.
+        let (_, payload) = store.get_aux(crate::index::AUX_KIND_TEST_FILES, &older)?;
+        selection_files(&payload, recipe, &older)
+    }) {
+        job.explain("using an older selection in this target for fingerprint recheck");
+        files
+    } else {
         job.explain("previous test selection unavailable for fingerprint recheck");
         return;
     };
@@ -3757,6 +3769,8 @@ const BUILDS: &str = if cfg!(target_arch = "aarch64") {
     ".jato-builds-v20"
 };
 
+const RECENT_BUILDS: usize = 16;
+
 /// The builds noted in this target directory.
 fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
     let Some(target) = roots.path(roots::TARGET) else {
@@ -3784,7 +3798,7 @@ pub fn note_build(roots: &Roots, recipe: &Digest, key: &Digest) {
     let mut builds = builds_here(roots);
     builds.retain(|known| known != &(*recipe, *key));
     builds.push((*recipe, *key));
-    let from = builds.len().saturating_sub(16);
+    let from = builds.len().saturating_sub(RECENT_BUILDS);
     let hex = |digest: &Digest| blake3::Hash::from(*digest).to_hex();
     let text: String = builds[from..]
         .iter()

@@ -223,6 +223,12 @@ jato symbols --query ParseError          # Workspace symbol search
 
 Use `--no-fallback` when a between-edits check must leave Cargo builds to your gate. It works with both rustc and `--clippy`. If a direct check cannot give a verdict, Jato skips the Cargo fallback and exits 2. Text output gives the reason. With `--json`, look for `"compiler_check": "incomplete"` and `fallback_reason`. A direct check that finds a compiler error exits 1, and a complete clean check exits 0.
 
+In 0.22.49, if rustc reports an internal incremental compilation error during `jato diag`, Jato retries the affected direct compilation once with an empty incremental directory. A successful retry leaves fresh state for the next edit. If source errors remain, Jato checks the next edit without importing the rejected session. Cargo's original session stays intact.
+
+If the error comes from Cargo, Jato retries that check or Clippy selection once with fresh private directories for incremental compilations. Both paths keep the original time limit and the caller’s `CARGO_INCREMENTAL` setting. A direct retry works with `--no-fallback`. JSON includes `incremental_retries` when Jato retried.
+
+Direct checks and direct tests also compare `CARGO_INCREMENTAL` with the recorded compiler environment. A changed setting or an older plan missing an explicit setting may require Cargo to compile the crate again.
+
 Starting with 0.22.48, a direct check requires the same Cargo build environment as the recorded compilation. Jato compares the caller's Rust flags (including encoded, build and target-specific flags), profile overrides, build target, `RUSTC` and `RUSTUP_TOOLCHAIN`. A change can affect the compiler command even if the crate's own files are unchanged. If direct rustc reports colliding crate identities, Jato asks Cargo to confirm the result. With `--no-fallback` it reports an incomplete check and includes the compiler message.
 
 Older diagnostic plans lack this information. You can keep your Cargo target and cache. Until Jato records a compatible compilation, `diag --no-fallback` can report `no recorded CheckPlan`. Run `diag` without that option when you need a Cargo verdict. Cargo can verify an unchanged crate without invoking rustc, so the direct check may become available only after the next edit and compilation.
@@ -328,6 +334,8 @@ When a test build misses in a populated target, Cargo can call an existing libra
 Starting with 0.22.37, this also works when the test starts from another command’s verified build. For example, a server build can supply shared libraries while Cargo rechecks libraries used only by the integration test. When a recorded build includes borrowed units, Jato saves which fingerprints that Cargo invocation examined. Older mixed records and records whose selection information has expired can still require a second pass. A changed selection may also require Cargo to refresh a fingerprint on its next use.
 
 Jato 0.22.44 keeps a compressed list of the fingerprint files Cargo examined, bound to the command and build key. The list can survive eviction of the whole build. It has a 128 KiB payload limit and shares the 4,096-entry auxiliary table. Larger selections still need their original build record. Before removing a fingerprint Jato checks the file’s location, bytes and permissions under Cargo’s profile lock. Fingerprints protected by the starting build stay in place. If the hint is missing or damaged, the usual checks after Cargo still apply.
+
+In 0.22.49, trimming that table preserves up to 256 recent compressed test selections. If the newest selection is unavailable, Jato checks for an older list for the same command among the target’s last 16 builds. The list can only ask Cargo to recheck matching files. The checks after Cargo still catch unverified units, including new dependencies.
 
 Starting with 0.22.38, a build script that probes and replaces an ordinary file in its `OUT_DIR` can leave a partial test-build record. Cargo reruns each script and compilation whose result depended on the previous file. The first invocation of a selection after upgrading creates a new test-build record.
 

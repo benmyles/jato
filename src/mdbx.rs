@@ -642,6 +642,7 @@ impl RwTxn<'_> {
         check(rc, "opening libmdbx write cursor")?;
         Ok(RwCursor {
             raw,
+            value_limit: usize::MAX,
             _marker: PhantomData,
         })
     }
@@ -731,6 +732,7 @@ impl<'txn> RoCursor<'txn> {
 
 pub struct RwCursor<'txn> {
     raw: *mut RawCursor,
+    value_limit: usize,
     _marker: PhantomData<&'txn mut ()>,
 }
 
@@ -744,6 +746,12 @@ impl Drop for RwCursor<'_> {
 }
 
 impl RwCursor<'_> {
+    /// Limit copies to a fixed-size header when scanning only metadata.
+    pub fn limit_values(mut self, bytes: usize) -> Self {
+        self.value_limit = bytes;
+        self
+    }
+
     fn step(&mut self, op: c_int, seek: Option<&[u8]>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let mut key_ptr: *const c_void = seek.map_or(ptr::null(), |k| k.as_ptr().cast());
         let mut key_len: usize = seek.map_or(0, <[u8]>::len);
@@ -765,6 +773,7 @@ impl RwCursor<'_> {
             } else {
                 unsafe { slice::from_raw_parts(key_ptr.cast::<u8>(), key_len) }.to_vec()
             };
+            let val_len = val_len.min(self.value_limit);
             let v = if val_len == 0 {
                 Vec::new()
             } else {

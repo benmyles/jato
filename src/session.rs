@@ -330,6 +330,20 @@ fn slot_kind(job: &command::Job) -> u8 {
     }
 }
 
+fn continue_compiler(mut stream: &UnixStream, job: &Job, argv: &[OsString]) -> io::Result<()> {
+    let mut w = Writer(vec![CONTINUE]);
+    w.number(argv.len() as u64);
+    for arg in argv {
+        w.bytes(arg.as_bytes());
+    }
+    w.0.push(slot_kind(job));
+    w.optional(job.held().map(|dir| dir.as_os_str().as_bytes()));
+    let mounted = job.mounted();
+    w.optional(mounted.map(|(real, _)| real.as_os_str().as_bytes()));
+    w.optional(mounted.map(|(_, mp)| mp.as_os_str().as_bytes()));
+    wire::send(&mut stream, &w.0)
+}
+
 // ---- the supervisor's side ------------------------------------------------
 
 enum Mode {
@@ -340,6 +354,7 @@ enum Mode {
     },
     Unwatched {
         cargo_exe: Option<(u64, u64)>,
+        fresh_incremental: Option<tempfile::TempDir>,
     },
 }
 
@@ -475,7 +490,7 @@ impl Server {
             .and_then(|(_, rest)| rest.split(' ').nth(1)?.parse::<u32>().ok());
         parent.is_some_and(|parent| match &self.mode {
             Mode::Watched { scopes, .. } => parent == self.cargo || scopes.own_program(parent),
-            Mode::Unwatched { cargo_exe } => {
+            Mode::Unwatched { cargo_exe, .. } => {
                 parent == self.cargo
                     || cargo_exe.is_some_and(|exe| observe::running(parent) == Some(exe))
             }
@@ -761,6 +776,32 @@ impl Server {
         if !tool && observe::runs_this_jato(pid) {
             job.enable_mount(&store.dir);
         }
+        // Cargo decides what to recompile. Give each incremental compilation
+        // in the retry an empty directory, even when an earlier result or
+        // saved session could be restored. The supervisor owns it until Cargo
+        // exits. Leave the compiler's original state and the profile alone.
+        // cargo-clippy may launch a different Cargo executable, so the
+        // original Cargo PID and executable cannot identify these calls.
+        if !tool
+            && job.facts.compiles()
+            && let Mode::Unwatched {
+                fresh_incremental: Some(root),
+                ..
+            } = &self.mode
+            && let Some(at) = job.facts.incremental_at
+        {
+            let path = tempfile::tempdir_in(root.path())?.keep();
+            let arg = &mut job.request.args[at];
+            let bytes = arg.as_bytes();
+            let prefix =
+                memchr::memmem::find(bytes, b"incremental=").context("incremental option")?;
+            let mut fresh = OsString::from_vec(bytes[..prefix + b"incremental=".len()].to_vec());
+            fresh.push(path);
+            *arg = fresh;
+            log(job.name(), "retrying with fresh incremental state");
+            self.return_store(store);
+            return continue_compiler(stream, &job, &job.argv()).map_err(Into::into);
+        }
         let recipe = job.recipe();
         let reply = |mut stream: &UnixStream, outcome: &Outcome| {
             let mut w = Writer(vec![HIT]);
@@ -967,16 +1008,7 @@ impl Server {
                         log(job.name(), "left to rustc, unwatched and unrecorded");
                         store.count("continued", 1);
                         drop(lock);
-                        let mut w = Writer(vec![CONTINUE]);
-                        w.number(argv.len() as u64);
-                        for arg in &argv {
-                            w.bytes(arg.as_bytes());
-                        }
-                        w.0.push(compiles);
-                        w.optional(held);
-                        w.optional(mount_real);
-                        w.optional(mount_mp);
-                        let _ = wire::send(&mut stream, &w.0);
+                        let _ = continue_compiler(stream, &job, &argv);
                     }
                     Run::Seeding => {
                         log(
@@ -1902,6 +1934,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                     prepared.job,
                     prepared.store,
                     target_lock.as_ref(),
+                    None,
                 );
             }
         }
@@ -1997,6 +2030,23 @@ fn note_cargo_exit(
     }
 }
 
+/// Re-run a failed diagnostic selection under Cargo's normal locks, with
+/// a private incremental directory for the compilers Cargo starts again.
+pub fn retry_diagnostic(cmd: Command, parent: &std::path::Path) -> Result<i32> {
+    let begun = Instant::now();
+    let mut prepared =
+        prepare_session(&cmd, "cargo")?.context("cannot isolate incremental state")?;
+    let target_lock = lock_target(&mut prepared, "cargo", begun);
+    let scratch = tempfile::tempdir_in(parent)?;
+    supervise_unwatched(
+        cmd,
+        prepared.job,
+        prepared.store,
+        target_lock.as_ref(),
+        Some(scratch),
+    )
+}
+
 /// Run Cargo completely unwatched (for a target that is already mostly built)
 /// while serving compiler wrappers through a lightweight in-process supervisor
 /// that pools stores, deduplicates large-file hashing across concurrent crates,
@@ -2006,6 +2056,7 @@ fn supervise_unwatched(
     job: Job,
     mut store: Store,
     target_lock: Option<&LockedTarget>,
+    fresh_incremental: Option<tempfile::TempDir>,
 ) -> Result<i32> {
     let socket = format!(
         "jato-{}-{:x}",
@@ -2046,7 +2097,10 @@ fn supervise_unwatched(
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let server = Arc::new(Server {
-        mode: Mode::Unwatched { cargo_exe },
+        mode: Mode::Unwatched {
+            cargo_exe,
+            fresh_incremental,
+        },
         roots: job.roots.clone(),
         cargo: pid,
         stores: Mutex::new(Vec::new()),

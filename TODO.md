@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [ ] Exercise edits that introduce compile-time environment reads in direct diagnostics and tests. Retain Cargo’s defaults, build-script values and caller overrides.
+- [ ] Measure misses when GCC probes a temporary directory that disappears between runs. Preserve checks on files, directory listings and paths embedded in generated output.
+- [ ] Measure how often repeated selections on loaded hosts use an older list, exceed the compressed size limit or have no history. Compare second passes for each case.
+- [ ] Compare repeated incremental crashes in Cargo diagnostics with direct retries. Check for repeated queries after a native session is rejected.
 - [ ] Measure direct plan recovery after upgrading a populated workspace. Investigate whether verified unit records can supply the missing environment guard when Cargo leaves an unchanged dependency fresh.
 - [ ] Compare a real worktree's colliding crate identities with Cargo's dependency selection. Check transitive metadata in the direct compiler's search paths.
 - [ ] Measure whole-build misses when a release build restores into an empty target and a subsequent test expects the empty `release/examples` directory. Preserve checks on every directory a script or compiler listed.
@@ -20,6 +24,13 @@
 - [ ] Measure guard validation, compiler and Cargo time separately on a large worktree when a structural input changes.
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
 - [ ] Measure second-pass frequency with overlapping BDD selections. Compare remaining rejected markers with verified compiler inputs and outputs.
+
+## 0.22.49
+
+- [x] Keep a successful direct retry for subsequent edits. After a source error, start the next direct compilation without importing the rejected session again.
+- [x] Retry an internal incremental compiler error with isolated state during direct and Cargo diagnostics. Preserve real source errors, surface repeat failures and keep ordinary errors on a single pass.
+- [x] Preserve and check `CARGO_INCREMENTAL` for edits that introduce an environment read in direct checks or tests. Reject invalid cached incremental directory names.
+- [x] Keep recent compact test selections through bursts of compiler state publication. Read only timestamp headers when trimming and try older hints for the same command and target.
 
 ## 0.22.48
 

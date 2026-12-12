@@ -6962,6 +6962,49 @@ fn previous_test_selection_rechecks_a_populated_target_in_one_cargo_pass() {
 }
 
 #[test]
+fn recheck_uses_an_older_local_selection_if_the_last_build_is_unavailable() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let config = p.root.join(".cargo/config.toml");
+    write(&config, "# original\n");
+    write(
+        p.root.join("tests/content.rs"),
+        r#"#[test] fn content() { assert_eq!(leaf::value(), "new:none"); }"#,
+    );
+    let args = [
+        "test",
+        "--test",
+        "content",
+        "--no-run",
+        "--message-format=json",
+    ];
+    p.run(&args);
+    assert!(p.count("build_stored") > 0);
+    // Leave a more recent build from a different cache in this same target.
+    // Only the older selection can be read when we switch back.
+    write(&config, "# second\n");
+    let second = p.temp.path().join("second");
+    success(p.command().env("JATO_CACHE_DIR", &second).args(args));
+    let fixture = p.root.join("leaf/src/text file");
+    write(&fixture, "new");
+    make_old(&fixture);
+    write(&config, "# third\n");
+    let out = p.run(&args);
+    let exe = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .find(|v| v["target"]["name"] == "content")
+        .unwrap();
+    success(&mut Command::new(exe["executable"].as_str().unwrap()));
+    let report = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    assert_eq!(report.matches("Cargo ran cargo_ms=").count(), 1, "{report}");
+    assert!(report.contains("older selection"), "{report}");
+}
+
+#[test]
 fn test_only_dependencies_are_rechecked_alongside_verified_server_outputs() {
     if !observes() {
         return;
@@ -12841,6 +12884,266 @@ fn diag_rejects_stale_cargo_flags_and_confirms_crate_collisions_with_cargo() {
 }
 
 #[test]
+fn diag_retries_an_incremental_ice_once_without_losing_a_source_error() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let main = p.root.join("src/main.rs");
+    write(&main, "fn main() {}");
+    // Let rustc produce a real diagnostic. Simulate the additional ICE
+    // reported with E0425, only when using the original incremental path.
+    let wrapper = p.temp.path().join("trace-rustc");
+    let attempts = p.temp.path().join("attempts");
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let script = r#"#!/bin/sh
+'@rustc@' "$@"
+status=$?
+[ "$status" != 0 ] || exit 0
+for a do
+    case "$a" in
+        *incremental=*) dir=${a#*incremental=} ;;
+    esac
+done
+printf '%s\n' "$dir" >>'@attempts@'
+case "$dir" in
+    */incremental|*/inc) ;;
+    *) [ -f '@persistent@' ] || exit "$status" ;;
+esac
+echo '{"$message_type":"diagnostic","message":"internal compiler error: encountered incremental compilation error with evaluate_obligation(fixture)","level":"error","code":null,"spans":[],"children":[],"rendered":"error: internal compiler error: encountered incremental compilation error with evaluate_obligation(fixture)"}' >&2
+exit 101
+"#;
+    let persistent = p.temp.path().join("persistent");
+    write(
+        &wrapper,
+        &script
+            .replace("@rustc@", compiler.to_str().unwrap())
+            .replace("@attempts@", attempts.to_str().unwrap())
+            .replace("@persistent@", persistent.to_str().unwrap()),
+    );
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env("RUSTC", &wrapper)
+            .env("CARGO_INCREMENTAL", "1")
+            .env("JATO_DIAG_VERDICT_CACHE", "0")
+            .env("JATO_LOG", p.temp.path().join("diag.log"));
+        cmd
+    };
+    success(command().arg("check"));
+    write(
+        &main,
+        r#"fn main(){ let _ = days; const _: &str = env!("CARGO_INCREMENTAL"); }"#,
+    );
+    let run = |mode: &str| {
+        write(&attempts, "");
+        let out = output_retry_etxtbsy(command().args(["diag", mode, "--json", "src/main.rs"]));
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+        let paths = fs::read_to_string(&attempts).unwrap();
+        assert_eq!(paths.lines().count(), 2, "{paths:?}: {report}");
+        let mut paths = paths.lines();
+        let first = paths.next().unwrap();
+        let fresh = paths.next().unwrap();
+        assert!(!fresh.is_empty() && first != fresh, "{first:?} {fresh:?}");
+        assert!(!Path::new(fresh).exists(), "leaked {fresh}");
+        assert_eq!(out.status.code(), Some(1), "{report}");
+        assert_eq!(report["compiler_check"], "failed");
+        assert_eq!(report["incremental_retries"], 1, "{report}");
+        assert!(
+            report["diagnostics"].to_string().contains("E0425"),
+            "{report}"
+        );
+        report
+    };
+    let recovered = run("--check");
+    assert_eq!(recovered["errors"], 1, "{recovered}");
+    let direct = run("--no-fallback");
+    assert_eq!(direct["mode"], "rustc-direct");
+    assert_eq!(direct["errors"], 1, "{direct}");
+    write(&persistent, "");
+    let repeated = run("--check");
+    assert!(
+        repeated["diagnostics"]
+            .to_string()
+            .contains("evaluate_obligation"),
+        "{repeated}"
+    );
+}
+
+#[test]
+fn diag_does_not_import_a_rejected_incremental_session_on_the_next_edit() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let main = p.root.join("src/main.rs");
+    let wrapper = p.temp.path().join("trace-rustc");
+    let seen = p.temp.path().join("seen");
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let script = r#"#!/bin/sh
+for a do
+    case "$a" in
+        *incremental=*/inc) dir=${a#*incremental=} ;;
+        *main.rs) src=$a ;;
+    esac
+done
+if [ -n "$dir" ] && [ -n "$src" ]; then
+    for graph in "$dir"/app-*/s-*/dep-graph.bin; do
+        [ -f "$graph" ] || continue
+        echo "$graph" >>'@seen@'
+        if grep -q reject "$src"; then
+            echo '{"$message_type":"diagnostic","message":"encountered incremental compilation error with fixture","level":"error: internal compiler error","code":null,"spans":[],"children":[],"rendered":"ICE"}' >&2
+            exit 101
+        fi
+    done
+fi
+exec '@rustc@' "$@"
+"#;
+    write(
+        &wrapper,
+        &script
+            .replace("@rustc@", compiler.to_str().unwrap())
+            .replace("@seen@", seen.to_str().unwrap()),
+    );
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env("RUSTC", &wrapper)
+            .env("CARGO_INCREMENTAL", "1")
+            .env("JATO_DIAG_VERDICT_CACHE", "0");
+        cmd
+    };
+    write(&main, "fn main() {}");
+    success(command().arg("check"));
+    let edit = |body: &str, status: i32, retries: u64| {
+        write(&seen, "");
+        write(&main, body);
+        let out = output_retry_etxtbsy(command().args([
+            "diag",
+            "--no-fallback",
+            "--json",
+            "src/main.rs",
+        ]));
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+        assert_eq!(out.status.code(), Some(status), "{report}");
+        assert_eq!(
+            report["incremental_retries"].as_u64().unwrap_or(0),
+            retries,
+            "{report}"
+        );
+        fs::read_to_string(&seen).unwrap()
+    };
+    let first = edit("fn main() { let _ = 1; } // reject", 0, 1);
+    assert!(!first.is_empty());
+    let recovered = edit("fn main() { let _ = 2; }", 0, 0);
+    assert!(!recovered.is_empty());
+    assert_ne!(
+        first, recovered,
+        "imported the rejected Cargo session again"
+    );
+    edit("fn main() { let _ = unknown; } // reject", 1, 1);
+    assert!(edit("fn main() { let _ = 3; }", 0, 0).is_empty());
+    assert!(!edit("fn main() { let _ = 4; }", 0, 0).is_empty());
+}
+
+#[test]
+fn diag_clippy_retry_leaves_the_cargo_incremental_directory_alone() {
+    if !observes()
+        || !Path::new(env!("CARGO"))
+            .with_file_name("clippy-driver")
+            .exists()
+    {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    let log = p.temp.path().join("clippy.log");
+    success(
+        p.command()
+            .env("JATO_LOG", &log)
+            .env("CARGO_INCREMENTAL", "1")
+            .arg("__diag-retry")
+            .arg(p.temp.path())
+            .args(["clippy", "--no-deps", "--", "-D", "warnings"]),
+    );
+    let lines = fs::read_to_string(log).unwrap();
+    assert!(
+        lines.contains("[app] retrying with fresh incremental state"),
+        "{lines}"
+    );
+    let inc = p.root.join("target/debug/incremental");
+    if inc.exists() {
+        assert!(fs::read_dir(inc).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn diag_checks_new_incremental_setting_reads_and_ignores_ice_lookalikes() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let main = p.root.join("src/main.rs");
+    write(&main, "fn main() {}");
+    success(p.command().env("CARGO_INCREMENTAL", "1").arg("check"));
+    write(
+        &main,
+        r#"fn main(){ const _: &str = env!("CARGO_INCREMENTAL"); }"#,
+    );
+    let args = ["diag", "--no-fallback", "--json", "src/main.rs"];
+    success(p.command().env("CARGO_INCREMENTAL", "1").args(args));
+    for setting in [None, Some("0")] {
+        let mut cmd = p.command();
+        if let Some(value) = setting {
+            cmd.env("CARGO_INCREMENTAL", value);
+        }
+        let out = output_retry_etxtbsy(cmd.args(args));
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+    write(
+        &main,
+        r#"fn main(){ compile_error!("internal compiler error: encountered incremental compilation error with evaluate_obligation(fake)"); }"#,
+    );
+    for mode in ["--no-fallback", "--check"] {
+        let out = output_retry_etxtbsy(p.command().env("CARGO_INCREMENTAL", "1").args([
+            "diag",
+            mode,
+            "--json",
+            "src/main.rs",
+        ]));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert!(v.get("incremental_retries").is_none(), "{v}");
+        assert!(
+            v["diagnostics"]
+                .to_string()
+                .contains("evaluate_obligation(fake)"),
+            "{v}"
+        );
+    }
+}
+
+#[test]
 fn diag_names_the_direct_compiler_error_without_starting_cargo() {
     if !observes() {
         return;
@@ -17016,6 +17319,7 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
             .env("CARGO_TARGET_DIR", root.join("target"))
             .env("JATO_CACHE_DIR", &cache)
             .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_INCREMENTAL", "1")
             .env("CARGO", env!("CARGO"))
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_BUSY", "0")
@@ -17130,7 +17434,7 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     // 6. Adding a new module file + editing it must invalidate the cached unit via `.d` depfile!
     write(
         repo.join("crates/core/src/extra.rs"),
-        "pub fn tag() -> &'static str { \"e1\" }\n",
+        "pub fn tag() -> &'static str { const _: &str = env!(\"CARGO_INCREMENTAL\"); \"e1\" }\n",
     );
     write(
         repo.join("crates/core/src/lib.rs"),

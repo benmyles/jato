@@ -24,6 +24,7 @@ use crate::command::{Job, Scope};
 use crate::manifest::{Manifest, State};
 use crate::observe::{Report, Stamp};
 use crate::ofd_lock::{OfdLock, key_offset};
+use crate::overlay::IncIdentity;
 use crate::roots::{self, Root, Roots};
 use crate::scan::{self, Digest};
 use anyhow::{Context, Result, bail};
@@ -39,7 +40,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -68,6 +69,9 @@ const DIAG_SHARED_MAX_VERDICT_BYTES: u64 = 64 << 20;
 const DIAG_INC_COPY_CAP_BYTES: u64 = 64 << 20;
 const DIAG_INC_VERSION_MARKER: &str = ".jato-inc-v2";
 const DIAG_INC_OPTS_FILE: &str = ".jato-opts";
+// Cannot match a 32-byte options digest. Until a local compilation
+// succeeds, leave this overlay cold instead of importing the same donor.
+const REJECTED_SESSION: &[u8] = b"rejected";
 const CHECK_PLAN_BIN_MAGIC: &[u8; 4] = b"JCP2";
 const REPO_GUARD_VARIANTS: usize = 48;
 
@@ -1790,6 +1794,7 @@ pub fn prepare_unit_plan(
             }
         }
         let keep = kb == b"PATH"
+            || kb == b"CARGO_INCREMENTAL"
             || kb == b"LD_LIBRARY_PATH"
             || kb == b"HOME"
             || crate::facts::keyed(kb)
@@ -2626,12 +2631,6 @@ fn session_bin_bytes(sess_dir: &Path) -> u64 {
     total
 }
 
-struct DiagIncIdentity {
-    dir_name: String,
-    header: Vec<u8>,
-    mark: [u8; 8],
-}
-
 /// Minimal warning-free Rust probe source that compiles under strict lints
 /// (`-D warnings`, `-D missing_docs`, `-D unreachable_pub`, `-D clippy::all`)
 /// for every crate type (`lib`, `rlib`, `proc-macro`, `--test`, and `bin`).
@@ -2891,45 +2890,6 @@ fn diag_inc_mark_key(plan: &CheckPlan, probe_argv: &[OsString], workspace_root: 
     format!("diag-{}", &h.finalize().to_hex().as_str()[..24])
 }
 
-fn decode_diag_inc_identity(bytes: &[u8]) -> Option<DiagIncIdentity> {
-    if bytes.len() < 4 {
-        return None;
-    }
-    let dlen = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-    let rest = bytes.get(2..)?;
-    let dir_name = std::str::from_utf8(rest.get(..dlen)?).ok()?.to_owned();
-    let rest = rest.get(dlen..)?;
-    if rest.len() < 2 {
-        return None;
-    }
-    let hlen = u16::from_le_bytes([rest[0], rest[1]]) as usize;
-    let rest = rest.get(2..)?;
-    if rest.len() != hlen + 8 || hlen < 7 || rest.get(..4) != Some(b"RSIC") {
-        return None;
-    }
-    let header = rest[..hlen].to_vec();
-    let mark: [u8; 8] = rest[hlen..].try_into().ok()?;
-    Some(DiagIncIdentity {
-        dir_name,
-        header,
-        mark,
-    })
-}
-
-fn encode_diag_inc_identity(id: &DiagIncIdentity) -> Option<Vec<u8>> {
-    let dbytes = id.dir_name.as_bytes();
-    if dbytes.len() > u16::MAX as usize || id.header.len() > u16::MAX as usize {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(4 + dbytes.len() + id.header.len() + 8);
-    buf.extend_from_slice(&(dbytes.len() as u16).to_le_bytes());
-    buf.extend_from_slice(dbytes);
-    buf.extend_from_slice(&(id.header.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&id.header);
-    buf.extend_from_slice(&id.mark);
-    Some(buf)
-}
-
 /// Learn (and cache in `AUX_KIND_MARK`) the exact `<crate>-<base36>` incremental
 /// directory name, `RSIC` compiler header prefix, and 8-byte `tracked_options_hash`
 /// for `plan` by running two 1-line `rustc` probes (`same` vs `other` with one
@@ -2946,7 +2906,7 @@ fn diag_inc_identity(
     overlay_target: &Path,
     has_out_dir_materialized: bool,
     extra_args: &[OsString],
-) -> Option<DiagIncIdentity> {
+) -> Option<IncIdentity> {
     let dummy_src = Path::new("/jato/diag-probe.rs");
     let key_argv = build_diag_probe_args(
         plan,
@@ -2960,7 +2920,7 @@ fn diag_inc_identity(
     )?;
     let cache_key = diag_inc_mark_key(plan, &key_argv, workspace_root);
     if let Some((_, bytes)) = store.get_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes())
-        && let Some(id) = decode_diag_inc_identity(&bytes)
+        && let Some(id) = IncIdentity::decode(&bytes)
     {
         return Some(id);
     }
@@ -3073,12 +3033,12 @@ fn diag_inc_identity(
     if header != other_header || mark == other_mark {
         return None;
     }
-    let id = DiagIncIdentity {
+    let id = IncIdentity {
         dir_name: dir_same.clone(),
         header: header.to_vec(),
         mark: mark.try_into().ok()?,
     };
-    if let Some(encoded) = encode_diag_inc_identity(&id) {
+    if let Some(encoded) = id.encode() {
         store.put_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes(), &encoded);
     }
     Some(id)
@@ -3157,7 +3117,7 @@ enum MarkAdoption {
 /// adopt `id.mark` at offset `id.header.len()` ONLY when permitted by `mode`
 /// (never mutating a hardlinked file). Returns `false` if the header or mark
 /// check fails.
-fn adopt_dep_graph_mark(dg_path: &Path, id: &DiagIncIdentity, mode: MarkAdoption) -> bool {
+fn adopt_dep_graph_mark(dg_path: &Path, id: &IncIdentity, mode: MarkAdoption) -> bool {
     use std::os::unix::fs::{FileExt, PermissionsExt};
     let Ok(meta) = fs::symlink_metadata(dg_path) else {
         return false;
@@ -3249,7 +3209,7 @@ fn stage_inc_session_from_dir(
     src_sess: &Path,
     sname: &OsStr,
     dst_crate_dir: &Path,
-    id: &DiagIncIdentity,
+    id: &IncIdentity,
     mode: MarkAdoption,
     clones: bool,
 ) -> bool {
@@ -3304,7 +3264,7 @@ fn stage_inc_session_from_cas_manifests(
     store: &Store,
     lots: &[Manifest],
     dst_crate_dir: &Path,
-    id: &DiagIncIdentity,
+    id: &IncIdentity,
     clones: bool,
 ) -> bool {
     for manifest in lots {
@@ -3450,12 +3410,12 @@ fn seed_overlay_inc_for_crate(
 
     let opts_hash = diag_inc_opts_hash(plan, extra_args);
     let dst_crate_dir = overlay_inc.join(&id.dir_name);
+    let previous = fs::read(dst_crate_dir.join(DIAG_INC_OPTS_FILE)).ok();
+    if previous.as_deref() == Some(REJECTED_SESSION) {
+        return Some((id.dir_name, false));
+    }
     let existing_mtime = newest_completed_session(&dst_crate_dir).and_then(|(mt, _, _)| {
-        if fs::read(dst_crate_dir.join(DIAG_INC_OPTS_FILE))
-            .ok()
-            .as_deref()
-            == Some(opts_hash.as_slice())
-        {
+        if previous.as_deref() == Some(opts_hash.as_slice()) {
             Some(mt)
         } else {
             let _ = fs::remove_dir_all(&dst_crate_dir);
@@ -4796,7 +4756,18 @@ fn load_workspace_plans(
     best.into_values().collect()
 }
 
-pub(crate) fn watched_env_valid(watched: &WatchedEnv) -> bool {
+pub(crate) fn watched_env_valid(watched: &WatchedEnv, compiler_env: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    // A newly edited file can start using env!("CARGO_INCREMENTAL") even
+    // when the original compilation never used it. Older plans omitted it.
+    // A different compiler-side override needs Cargo to resolve it again.
+    let incremental = compiler_env.iter().find(|(k, _)| k == b"CARGO_INCREMENTAL");
+    if incremental.map(|(_, v)| v.as_slice())
+        != env::var_os("CARGO_INCREMENTAL")
+            .as_deref()
+            .map(OsStrExt::as_bytes)
+    {
+        return false;
+    }
     watched.iter().all(|(name, value)| {
         env::var_os(OsStr::from_bytes(name))
             .as_deref()
@@ -4906,7 +4877,7 @@ fn plan_guard_failure(
             return Some(GuardFailure::Input(index));
         }
     }
-    (!watched_env_valid(&plan.watched_env)).then_some(GuardFailure::Environment)
+    (!watched_env_valid(&plan.watched_env, &plan.env)).then_some(GuardFailure::Environment)
 }
 
 /// Cargo can replan a test after an unrelated package changed without
@@ -5100,7 +5071,7 @@ fn refresh_fresh_plans(
         if program_stamp(&plan.program) != Some(plan.rustc_stamp) {
             continue;
         }
-        if plan.cargo_env != cargo_build_env() || !watched_env_valid(&plan.watched_env) {
+        if plan.cargo_env != cargo_build_env() || !watched_env_valid(&plan.watched_env, &plan.env) {
             continue;
         }
         if plan_sources_changed(plan, workspace_root, stamps, &empty_bufs) {
@@ -5218,6 +5189,49 @@ struct ParsedRustcDiags {
     fallback: RustcFallback,
 }
 
+const INCREMENTAL_ICE: &str = "encountered incremental compilation error with ";
+
+/// Some diagnostics put the ICE label in the message itself. Accept this
+/// form only for a compiler-wide diagnostic. A source-level compile_error!
+/// with the exact same wording has a span.
+fn is_incremental_ice(msg: &Value) -> bool {
+    let Some(text) = msg["message"].as_str() else {
+        return false;
+    };
+    let labeled = text.strip_prefix("internal compiler error: ");
+    match msg["level"].as_str() {
+        Some("error: internal compiler error") => {
+            labeled.unwrap_or(text).starts_with(INCREMENTAL_ICE)
+        }
+        Some("error") => {
+            labeled.is_some_and(|s| s.starts_with(INCREMENTAL_ICE))
+                && msg["code"].is_null()
+                && msg["spans"].as_array().is_some_and(Vec::is_empty)
+        }
+        _ => false,
+    }
+}
+
+fn incremental_ice(output: &[u8], cargo: bool) -> bool {
+    output.split(|&b| b == b'\n').any(|line| {
+        if memchr::memmem::find(line, INCREMENTAL_ICE.as_bytes()).is_none() {
+            return false;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            return false;
+        };
+        let msg = if cargo {
+            if value["reason"] != "compiler-message" || is_custom_build_target(&value) {
+                return false;
+            }
+            &value["message"]
+        } else {
+            &value
+        };
+        is_incremental_ice(msg)
+    })
+}
+
 fn parse_rustc_json_diagnostics(
     stderr_bytes: &[u8],
     workspace_root: &Path,
@@ -5258,9 +5272,7 @@ fn parse_rustc_json_diagnostics(
             .and_then(Value::as_str)
             .map(str::to_owned);
         if sev_num == 1 {
-            if text.contains("missing optimized MIR")
-                || text.contains("incremental compilation error")
-            {
+            if text.contains("missing optimized MIR") || is_incremental_ice(&msg) {
                 fallback = RustcFallback::Incremental;
             } else if fallback == RustcFallback::None
                 && (matches!(
@@ -5301,8 +5313,13 @@ fn parse_rustc_json_diagnostics(
             {
                 continue;
             }
+            // An ICE is a failure of the compiler itself. Keep it visible
+            // even alongside a source error in a selected file.
+            let selected = filter_set.is_empty()
+                || level == "error: internal compiler error"
+                || is_incremental_ice(&msg);
             if sev_num == 1 {
-                if filter_set.is_empty() {
+                if selected {
                     saw_filtered_error = true;
                 } else {
                     saw_other_error = true;
@@ -5319,7 +5336,7 @@ fn parse_rustc_json_diagnostics(
                     });
                 }
             }
-            if filter_set.is_empty() && sev_num <= max_sev {
+            if selected && sev_num <= max_sev {
                 diags.push(DiagItem {
                     file: String::new(),
                     line: 0,
@@ -5442,6 +5459,7 @@ struct DiagBudget {
     slow_goal: Duration,
     tool_label: &'static str,
     slow_reported: AtomicBool,
+    incremental_retries: AtomicUsize,
 }
 
 impl DiagBudget {
@@ -5464,6 +5482,7 @@ impl DiagBudget {
             slow_goal,
             tool_label,
             slow_reported: AtomicBool::new(false),
+            incremental_retries: AtomicUsize::new(0),
         }
     }
 
@@ -6870,6 +6889,7 @@ fn try_direct_diag(
             idx: usize,
             success: bool,
             raw_stderr: Vec<u8>,
+            retry: Option<tempfile::TempDir>,
             diags: Vec<DiagItem>,
             other_errors: Vec<DiagItem>,
             saw_filtered_error: bool,
@@ -6879,7 +6899,8 @@ fn try_direct_diag(
             rmeta_path: PathBuf,
         }
 
-        let run_one = |idx: usize| -> Result<WaveItemResult> {
+        let compile = |idx: usize, retry: Option<tempfile::TempDir>| -> Result<WaveItemResult> {
+            let incremental = retry.as_ref().map_or(overlay_inc.as_path(), |d| d.path());
             let plan = plans[idx];
             let requested = Instant::now();
             let permit = crate::jobs::take_metadata(cache_dir_ref).ok();
@@ -7018,7 +7039,7 @@ fn try_direct_diag(
                 .arg("--out-dir")
                 .arg(&stem_out_dir)
                 .arg("-C")
-                .arg(format!("incremental={}", overlay_inc.display()))
+                .arg(format!("incremental={}", incremental.display()))
                 .arg("--error-format=json");
 
             if let Some(ed) = editor_overlay {
@@ -7056,9 +7077,11 @@ fn try_direct_diag(
             let mut fallback = parsed.fallback;
             if !status.success() && fallback == RustcFallback::None {
                 let raw = String::from_utf8_lossy(&stderr);
-                if raw.contains("missing optimized MIR")
-                    || raw.contains("incremental compilation error")
-                {
+                if raw.lines().any(|line| {
+                    line.starts_with("error: internal compiler error: ")
+                        && (line.contains("missing optimized MIR")
+                            || line.contains("incremental compilation error"))
+                }) {
                     fallback = RustcFallback::Incremental;
                 }
             }
@@ -7069,6 +7092,7 @@ fn try_direct_diag(
                 idx,
                 success: status.success(),
                 raw_stderr: stderr,
+                retry,
                 diags: parsed.diags,
                 other_errors: parsed.other_errors,
                 saw_filtered_error: parsed.saw_filtered_error,
@@ -7077,6 +7101,33 @@ fn try_direct_diag(
                 depfile,
                 rmeta_path,
             })
+        };
+
+        let run_one = |idx: usize| -> Result<WaveItemResult> {
+            let first = compile(idx, None)?;
+            if first.success || !incremental_ice(&first.raw_stderr, false) {
+                return Ok(first);
+            }
+            budget.check_before_step()?;
+            // Same filesystem as inc/. Interrupted retries are reclaimed
+            // with the rest of this overlay's private compiler outputs.
+            let fresh = tempfile::tempdir_in(&overlay_deps)?;
+            for file in [&first.depfile, &first.rmeta_path] {
+                if let Err(e) = fs::remove_file(file)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+            }
+            crate::command::log(
+                "diag",
+                format_args!(
+                    "{} hit an incremental compiler error, retrying with fresh state",
+                    plan_target_label(plans[idx])
+                ),
+            );
+            budget.incremental_retries.fetch_add(1, Ordering::Relaxed);
+            compile(idx, Some(fresh))
         };
 
         let wave_results: Vec<Result<WaveItemResult>> = if to_compile.len() <= 1 {
@@ -7106,11 +7157,27 @@ fn try_direct_diag(
         for res in wave_results {
             let item = res?;
             executed.insert(item.idx);
+            let stem = &plans[item.idx].produced_stem;
+            if (item.retry.is_some() || item.fallback == RustcFallback::Incremental)
+                && let Some(dir_name) = inc_dir_by_stem.get(stem)
+            {
+                // Replace only this direct compiler's directory, never a
+                // Cargo session. Keep the successful retry for the next edit
+                // with its normal options digest and rustc's own checks.
+                let dest = overlay_inc.join(dir_name);
+                let _ = fs::remove_dir_all(&dest);
+                let replaced = item.success
+                    && item.retry.as_ref().is_some_and(|fresh| {
+                        let src = fresh.path().join(dir_name);
+                        newest_completed_session(&src).is_some() && fs::rename(src, &dest).is_ok()
+                    });
+                if !replaced {
+                    inc_dir_by_stem.remove(stem);
+                    let _ = write_atomic_bytes(&dest.join(DIAG_INC_OPTS_FILE), REJECTED_SESSION);
+                }
+            }
             match item.fallback {
                 RustcFallback::Incremental => {
-                    if let Some(dir_name) = inc_dir_by_stem.get(&plans[item.idx].produced_stem) {
-                        let _ = fs::remove_dir_all(overlay_inc.join(dir_name));
-                    }
                     return Ok(DirectOutcome::fallback(
                         "direct rustc reported incremental/MIR cache mismatch",
                     ));
@@ -7835,26 +7902,56 @@ fn run_cargo_once(
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<CargoOnceResult> {
     let exe = crate::ra::own_jato_exe().context("locating current jato binary")?;
-    let mut cmd = Command::new(exe);
-    cmd.arg(if want_clippy { "clippy" } else { "check" });
-    if want_clippy && want_no_deps {
-        cmd.arg("--no-deps");
+    let run = |scratch: Option<&Path>| {
+        budget.check_before_step()?;
+        let mut cmd = Command::new(&exe);
+        if let Some(parent) = scratch {
+            cmd.arg("__diag-retry").arg(parent);
+        }
+        cmd.arg(if want_clippy { "clippy" } else { "check" });
+        if want_clippy && want_no_deps {
+            cmd.arg("--no-deps");
+        }
+        cmd.args(selection);
+        if let Some(mp) = manifest_path {
+            cmd.arg("--manifest-path").arg(mp);
+        }
+        if all_targets {
+            cmd.arg("--all-targets");
+        }
+        cmd.arg("--message-format=json");
+        if !extra_args.is_empty() {
+            cmd.arg("--").args(extra_args);
+        }
+        if let Some(ed) = editor_overlay {
+            ed.apply_cargo(&mut cmd)?;
+        }
+        capture_command_with_budget(cmd, workspace_root, budget)
+    };
+    let mut captured = run(None)?;
+    if !captured.0.success() && incremental_ice(&captured.1, true) {
+        crate::command::log(
+            "diag",
+            "Cargo reported an incremental compiler error, retrying with fresh state",
+        );
+        budget.incremental_retries.fetch_add(1, Ordering::Relaxed);
+        // The deadline can kill the entire Cargo process group. Keep
+        // ownership of the scratch tree in this surviving parent.
+        let scratch = tempfile::tempdir()?;
+        let retry = run(Some(scratch.path()))?;
+        // Do not discard real compiler diagnostics if the supervisor could
+        // not start the isolated retry.
+        if retry.0.success()
+            || retry.1.split(|&b| b == b'\n').rev().any(|line| {
+                memchr::memmem::find(line, b"build-finished").is_some()
+                    && serde_json::from_slice::<Value>(line)
+                        .is_ok_and(|event| event["reason"] == "build-finished")
+            })
+        {
+            captured = retry;
+        }
     }
-    cmd.args(selection);
-    if let Some(mp) = manifest_path {
-        cmd.arg("--manifest-path").arg(mp);
-    }
-    if all_targets {
-        cmd.arg("--all-targets");
-    }
-    cmd.arg("--message-format=json");
-    if !extra_args.is_empty() {
-        cmd.arg("--").args(extra_args);
-    }
-    if let Some(ed) = editor_overlay {
-        ed.apply_cargo(&mut cmd)?;
-    }
-    let (status, stdout, stderr) = capture_command_with_budget(cmd, workspace_root, budget)?;
+    let (status, stdout, stderr) = captured;
 
     let filter_set: HashSet<PathBuf> = filter_files
         .iter()
@@ -8534,6 +8631,10 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     if budget.was_slow_reported() {
         store.count("diag_slow_goal", 1);
     }
+    let retries = budget.incremental_retries.load(Ordering::Relaxed);
+    if retries != 0 && !json_out {
+        eprintln!("Jato retried with fresh incremental state after a compiler crash.");
+    }
     let run = match run_res? {
         DirectOutcome::Complete(run) => run,
         DirectOutcome::Fallback(fallback) => {
@@ -8547,6 +8648,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     "diagnostics": [],
                     "elapsed_ms": started.elapsed().as_millis() as u64,
                 });
+                if retries != 0 {
+                    payload["incremental_retries"] = json!(retries);
+                }
                 fallback.add_to(&mut payload);
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
@@ -8643,6 +8747,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         }
         if let Some(fallback) = &run.fallback {
             fallback.add_to(&mut payload);
+        }
+        if retries != 0 {
+            payload["incremental_retries"] = json!(retries);
         }
         if budget.was_slow_reported() {
             payload["slow_goal_exceeded"] = json!(true);
@@ -8926,6 +9033,30 @@ mod tests {
             "rustc",
         );
         assert_eq!(ice.fallback, RustcFallback::Incremental);
+        assert!(incremental_ice(ice_line.to_string().as_bytes(), false));
+        let mut cargo = json!({
+            "reason": "compiler-message",
+            "target": {"kind": ["lib"]},
+            "message": ice_line,
+        });
+        assert!(incremental_ice(cargo.to_string().as_bytes(), true));
+        cargo["target"]["kind"] = json!(["custom-build"]);
+        assert!(!incremental_ice(cargo.to_string().as_bytes(), true));
+        let mut ordinary = ice_line;
+        ordinary["level"] = json!("error");
+        let output = ordinary.to_string();
+        assert!(!incremental_ice(output.as_bytes(), false));
+        ordinary["message"] = json!(
+            "internal compiler error: encountered incremental compilation error with evaluate_obligation(foo)"
+        );
+        assert!(is_incremental_ice(&ordinary));
+        ordinary["spans"] = json!([{"file_name":"src/lib.rs","is_primary":true}]);
+        assert!(!is_incremental_ice(&ordinary));
+        assert_eq!(
+            parse_rustc_json_diagnostics(output.as_bytes(), ws, ws, &HashSet::new(), 2, "rustc")
+                .fallback,
+            RustcFallback::None
+        );
     }
 
     #[test]
@@ -9178,13 +9309,13 @@ mod tests {
         let header = b"RSIC\x00\x00\x051.999".to_vec();
         let old_mark = *b"OLDMARK!";
         let new_mark = *b"NEWMARK!";
-        let id = DiagIncIdentity {
+        let id = IncIdentity {
             dir_name: "demo-1234567890abc".to_owned(),
             header: header.clone(),
             mark: new_mark,
         };
-        let encoded = encode_diag_inc_identity(&id).unwrap();
-        let decoded = decode_diag_inc_identity(&encoded).unwrap();
+        let encoded = id.encode().unwrap();
+        let decoded = IncIdentity::decode(&encoded).unwrap();
         assert_eq!(decoded.dir_name, id.dir_name);
         assert_eq!(decoded.header, id.header);
         assert_eq!(decoded.mark, id.mark);

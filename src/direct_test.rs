@@ -51,6 +51,7 @@ use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
 use crate::facts::{Facts, ParallelLinker};
 use crate::manifest::{Manifest, State};
 use crate::observe::{Report, Stamp};
+use crate::overlay::IncIdentity;
 use crate::roots::{self, Root, Roots};
 use crate::scan::{self, Digest};
 use anyhow::{Context, Result};
@@ -858,6 +859,7 @@ pub fn prepare_unit_plan(
             }
         }
         let keep = kb == b"PATH"
+            || kb == b"CARGO_INCREMENTAL"
             || kb == b"LD_LIBRARY_PATH"
             || kb == b"HOME"
             || kb.starts_with(b"CARGO_BIN_EXE_")
@@ -1797,7 +1799,7 @@ fn plan_guards_valid(
             return false;
         }
     }
-    crate::diag::watched_env_valid(&plan.watched_env)
+    crate::diag::watched_env_valid(&plan.watched_env, &plan.env)
 }
 
 fn plan_sources_changed_cached(
@@ -2009,49 +2011,6 @@ fn prune_shared_units(shared_root: &Path, now: SystemTime, max_age: Duration) {
 
 // ---- linked incremental state seeding --------------------------------------
 
-struct BuildIncIdentity {
-    dir_name: String,
-    header: Vec<u8>,
-    mark: [u8; 8],
-}
-
-fn decode_inc_identity(bytes: &[u8]) -> Option<BuildIncIdentity> {
-    if bytes.len() < 4 {
-        return None;
-    }
-    let dlen = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-    let rest = bytes.get(2..)?;
-    let dir_name = std::str::from_utf8(rest.get(..dlen)?).ok()?.to_owned();
-    let rest = rest.get(dlen..)?;
-    if rest.len() < 2 {
-        return None;
-    }
-    let hlen = u16::from_le_bytes([rest[0], rest[1]]) as usize;
-    let rest = rest.get(2..)?;
-    if rest.len() != hlen + 8 || hlen < 7 || rest.get(..4) != Some(b"RSIC") {
-        return None;
-    }
-    Some(BuildIncIdentity {
-        dir_name,
-        header: rest[..hlen].to_vec(),
-        mark: rest[hlen..].try_into().ok()?,
-    })
-}
-
-fn encode_inc_identity(id: &BuildIncIdentity) -> Option<Vec<u8>> {
-    let dbytes = id.dir_name.as_bytes();
-    if dbytes.len() > u16::MAX as usize || id.header.len() > u16::MAX as usize {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(4 + dbytes.len() + id.header.len() + 8);
-    buf.extend_from_slice(&(dbytes.len() as u16).to_le_bytes());
-    buf.extend_from_slice(dbytes);
-    buf.extend_from_slice(&(id.header.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&id.header);
-    buf.extend_from_slice(&id.mark);
-    Some(buf)
-}
-
 fn probe_source(plan: &BuildPlan) -> &'static str {
     if !plan.test_harness && plan.target_kind == "bin" {
         "fn main() {}\n"
@@ -2185,7 +2144,7 @@ fn direct_inc_identity(
     overlay_target: &Path,
     has_out_dir_materialized: bool,
     extra_link_args: Option<&[OsString; 2]>,
-) -> Option<BuildIncIdentity> {
+) -> Option<IncIdentity> {
     let dummy_src = Path::new("/jato/direct-test-probe.rs");
     let key_argv = build_probe_args(
         plan,
@@ -2213,7 +2172,7 @@ fn direct_inc_identity(
     }
     let cache_key = format!("dtest-{}", &h.finalize().to_hex().as_str()[..24]);
     if let Some((_, bytes)) = store.get_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes())
-        && let Some(id) = decode_inc_identity(&bytes)
+        && let Some(id) = IncIdentity::decode(&bytes)
     {
         return Some(id);
     }
@@ -2307,12 +2266,12 @@ fn direct_inc_identity(
     if header != other_header || mark == other_mark {
         return None;
     }
-    let id = BuildIncIdentity {
+    let id = IncIdentity {
         dir_name: parsed[0].0.clone(),
         header: header.to_vec(),
         mark: mark.try_into().ok()?,
     };
-    if let Some(encoded) = encode_inc_identity(&id) {
+    if let Some(encoded) = id.encode() {
         store.put_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes(), &encoded);
     }
     Some(id)
@@ -2320,7 +2279,7 @@ fn direct_inc_identity(
 
 fn adopt_dep_graph_mark(
     dg_path: &Path,
-    id: &BuildIncIdentity,
+    id: &IncIdentity,
     captured_mark: Option<[u8; 8]>,
     allow_any_same_header: bool,
 ) -> bool {
@@ -2370,7 +2329,7 @@ fn stage_full_inc_session_from_dir(
     src_sess: &Path,
     sname: &OsStr,
     dst_crate_dir: &Path,
-    id: &BuildIncIdentity,
+    id: &IncIdentity,
     captured_mark: Option<[u8; 8]>,
     clones: bool,
 ) -> bool {
@@ -2420,7 +2379,7 @@ fn stage_full_inc_session_from_cas(
     state_recipe: &Digest,
     roots: &Roots,
     dst_crate_dir: &Path,
-    id: &BuildIncIdentity,
+    id: &IncIdentity,
     clones: bool,
 ) -> bool {
     for (_, manifest) in crate::incremental::candidates(store, state_recipe, roots, None).records {
