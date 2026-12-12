@@ -171,6 +171,8 @@ For automatic checks, `jato watch` keeps the cache open between saves so the nex
 
 When `jato test` builds tests before running them, the observed test runner reuses the open cache index, even across multiple test binaries. The handoff retains no transaction or target lock. Jato releases the handle before handing execution to a custom Cargo runner.
 
+If you configure a target runner, Cargo runs it even when Jato has a cached pass or a ready executable. Jato checks both `.cargo/config` and `.cargo/config.toml`, including quoted target names, dotted keys and argument arrays. The extensionless file takes precedence in the same directory. Jato leaves runner selection to Cargo for configuration includes, external `--config` files and configured build targets. Recognized cache launchers can still be bypassed.
+
 > **Tip:** To record a reusable whole build for the first time, start from a clean target directory (or a new worktree). If Cargo already populated `target/`, Jato will still cache newly compiled crates and warn in `jato stats` if the build is pinned to that directory.
 
 ### 2. Compiler-wrapper mode (for tools that invoke Cargo directly)

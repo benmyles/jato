@@ -125,65 +125,93 @@ fn runner_env_name(triple: &str) -> String {
     format!("CARGO_TARGET_{norm}_RUNNER")
 }
 
-/// Whether `value` starts with a known cache launcher (e.g. `kache test-runner`)
-/// that Jato should step around.
-fn is_launcher_runner(value: &str) -> bool {
-    let first = value
-        .trim()
-        .trim_start_matches('[')
-        .split(|c: char| c.is_whitespace() || c == ',' || c == '"')
-        .find(|s| !s.is_empty());
-    let Some(first) = first else {
-        return false;
-    };
-    let name = Path::new(first)
+/// Only step around a known cache launcher. An array already separates
+/// arguments, so its first element may be a path containing spaces.
+fn is_launcher_runner(program: &str) -> bool {
+    Path::new(program)
         .file_name()
         .and_then(OsStr::to_str)
-        .unwrap_or(first);
-    crate::LAUNCHERS.contains(&name)
+        .is_some_and(|name| crate::LAUNCHERS.contains(&name))
 }
 
-/// Whether the user has configured a real (non-cache-launcher) test runner
-/// for `triple` in the environment or in Cargo's configuration files.
-fn has_custom_runner(triple: &str, runner_var: &str, cwd: &Path) -> bool {
-    if let Ok(val) = env::var(runner_var) {
-        return !val.trim().is_empty() && !is_launcher_runner(&val);
+fn config_needs_cargo_runner(text: &str, triple: &str) -> bool {
+    // TOML keys can be quoted, dotted, or escaped. Let Cargo resolve
+    // includes and ambiguous configurations before attempting any replay.
+    if !text.contains("target") && !text.contains("include") && !text.contains('\\') {
+        return false;
     }
-    let mut files: Vec<PathBuf> = cwd
-        .ancestors()
-        .map(|dir| dir.join(".cargo/config.toml"))
-        .collect();
-    let home = env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".cargo")));
-    files.extend(home.map(|h| h.join("config.toml")));
-    let target_table = format!("target.{triple}");
-    for file in files {
-        let Ok(text) = fs::read_to_string(&file) else {
-            continue;
+    let Ok(config) = text.parse::<toml::Table>() else {
+        return true;
+    };
+    // A configured build target can override the inferred host triple.
+    if config.contains_key("include") || config.get("build").and_then(|v| v.get("target")).is_some()
+    {
+        return true;
+    }
+    let Some(targets) = config.get("target").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    targets.iter().any(|(name, settings)| {
+        if name != triple && !name.starts_with("cfg(") {
+            return false;
+        }
+        let Some(runner) = settings.get("runner") else {
+            return false;
         };
-        let mut in_matching = false;
-        for line in text.lines().map(str::trim) {
-            if let Some(header) = line.strip_prefix('[') {
-                let table = header.split(']').next().unwrap_or_default().trim();
-                in_matching = table == target_table || table.starts_with("target.'cfg(");
-                continue;
-            }
-            if !in_matching {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=')
-                && k.trim() == "runner"
-            {
-                let v = v.split_once(" #").map_or(v.trim(), |(v, _)| v.trim());
-                let unquoted = v.trim_matches('"');
-                if !unquoted.is_empty() && !is_launcher_runner(unquoted) {
-                    return true;
-                }
-            }
+        let program = match runner {
+            toml::Value::String(s) => s.split_whitespace().next(),
+            toml::Value::Array(args) => args.first().and_then(toml::Value::as_str),
+            _ => None,
+        };
+        !program.is_some_and(is_launcher_runner)
+    })
+}
+
+fn custom_runner_in_dir(dir: &Path, triple: &str) -> bool {
+    // Cargo prefers the extensionless file when both names exist.
+    for name in ["config", "config.toml"] {
+        match fs::read_to_string(dir.join(name)) {
+            Ok(text) => return config_needs_cargo_runner(&text, triple),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
         }
     }
     false
+}
+
+fn has_custom_runner(args: &[OsString], triple: &str, runner_var: &str, cwd: &Path) -> bool {
+    let mut args = args.iter().take_while(|a| *a != "--");
+    while let Some(arg) = args.next() {
+        let value = if arg == "--config" {
+            args.next().and_then(|a| a.to_str())
+        } else if let Some(rest) = arg.as_bytes().strip_prefix(b"--config=") {
+            std::str::from_utf8(rest).ok()
+        } else {
+            continue;
+        };
+        let Some(value) = value else { return true };
+        // Keep external configuration files with Cargo. Reading a named
+        // pipe here could consume the only copy of its configuration.
+        if !value.contains('=')
+            || cwd.join(value).is_file()
+            || config_needs_cargo_runner(value, triple)
+        {
+            return true;
+        }
+    }
+    if let Some(val) = env::var_os(runner_var) {
+        return !val
+            .to_str()
+            .and_then(|s| s.split_whitespace().next())
+            .is_some_and(is_launcher_runner);
+    }
+    let home = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".cargo")));
+    cwd.ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(home)
+        .any(|dir| custom_runner_in_dir(&dir, triple))
 }
 
 /// True if test arguments after `--` include `--list` (enumeration only).
@@ -268,279 +296,48 @@ fn manifest_location(args: &[OsString], cwd: &Path) -> (Option<PathBuf>, PathBuf
     (manifest, start_dir)
 }
 
-/// Strip a `#` comment outside quotes while tracking multi-line TOML strings
-/// (`"""` and `'''`) across lines.
-fn strip_toml_line(line: &str, multiline: &mut Option<u8>) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        if let Some(m) = *multiline {
-            if m == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if i + 2 < bytes.len() && bytes[i] == m && bytes[i + 1] == m && bytes[i + 2] == m {
-                *multiline = None;
-                i += 3;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(q) = quote {
-            let ch = line[i..].chars().next().unwrap();
-            out.push(ch);
-            if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-                let next = line[i + 1..].chars().next().unwrap();
-                out.push(next);
-                i += 1 + next.len_utf8();
-                continue;
-            }
-            if bytes[i] == q {
-                quote = None;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        match bytes[i] {
-            b'#' => break,
-            b'"' | b'\''
-                if i + 2 < bytes.len() && bytes[i + 1] == bytes[i] && bytes[i + 2] == bytes[i] =>
-            {
-                *multiline = Some(bytes[i]);
-                i += 3;
-            }
-            b'"' | b'\'' => {
-                quote = Some(bytes[i]);
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-            _ => {
-                let ch = line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
-
-/// Normalize a dotted TOML key path (`a . "b" . 'c'` -> `a.b.c`).
-fn normalize_toml_path(raw: &str) -> String {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in raw.chars() {
-        if let Some(q) = quote {
-            if escaped {
-                cur.push(ch);
-                escaped = false;
-            } else if q == '"' && ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            } else {
-                cur.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '.' => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    parts.push(t.to_owned());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let t = cur.trim();
-    if !t.is_empty() {
-        parts.push(t.to_owned());
-    }
-    parts.join(".")
-}
-
-/// Split `s` at the first `=` outside quotes and braces.
-fn split_key_value(s: &str) -> Option<(&str, &str)> {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if q == '"' && ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '=' => return Some((s[..idx].trim(), s[idx + 1..].trim())),
-            _ => (),
-        }
-    }
-    None
-}
-
-/// Split top-level comma-separated entries inside an inline TOML table `{ ... }`.
-fn split_inline_entries(body: &str) -> Vec<&str> {
-    let mut entries = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in body.char_indices() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if q == '"' && ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                let item = body[start..idx].trim();
-                if !item.is_empty() {
-                    entries.push(item);
-                }
-                start = idx + 1;
-            }
-            _ => (),
-        }
-    }
-    let last = body[start..].trim();
-    if !last.is_empty() {
-        entries.push(last);
-    }
-    entries
-}
-
-/// Parse a non-negative TOML integer (accepting optional `_` separators and,
-/// when `allow_false` is true, `false` as `0`).
-fn parse_toml_usize(raw: &str, allow_false: bool) -> Option<usize> {
-    let v = raw.trim();
-    if allow_false && v == "false" {
-        return Some(0);
-    }
-    if v.is_empty() || v.starts_with('-') {
-        return None;
-    }
-    let digits = v.strip_prefix('+').unwrap_or(v);
-    if digits.is_empty()
-        || digits.starts_with('_')
-        || digits.ends_with('_')
-        || digits.contains("__")
-        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'_')
-    {
-        return None;
-    }
-    let cleaned: String = digits.chars().filter(|&c| c != '_').collect();
-    cleaned.parse().ok()
-}
-
-fn apply_toml_entry(
-    full_key: &str,
-    value: &str,
-    workspace: &mut ProjectTestConfig,
-    package: &mut ProjectTestConfig,
-) {
-    let val = value.trim();
-    if let Some(inner) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        for item in split_inline_entries(inner) {
-            if let Some((k, v)) = split_key_value(item) {
-                let sub = normalize_toml_path(k);
-                if !sub.is_empty() {
-                    let nested = format!("{full_key}.{sub}");
-                    apply_toml_entry(&nested, v, workspace, package);
-                }
-            }
-        }
-        return;
-    }
-    let (target, field) = if let Some(rest) = full_key.strip_prefix("workspace.metadata.jato.") {
-        (workspace, rest)
-    } else if let Some(rest) = full_key.strip_prefix("package.metadata.jato.") {
-        (package, rest)
-    } else {
-        return;
-    };
-    match field {
-        "parallel-tests" | "parallel_tests" => {
-            if let Some(n) = parse_toml_usize(val, true) {
-                target.parallel_tests = Some(n);
-            } else {
-                eprintln!(
-                    "jato: ignoring invalid {full_key} = {val} (expected a non-negative integer)"
-                );
-            }
-        }
-        "test-threads" | "test_threads" => {
-            if let Some(n) = parse_toml_usize(val, false) {
-                target.test_threads = Some(n);
-            } else {
-                eprintln!(
-                    "jato: ignoring invalid {full_key} = {val} (expected a non-negative integer)"
-                );
-            }
-        }
-        _ => (),
-    }
-}
-
-/// Extract `(workspace, package)` Jato test concurrency settings from a
-/// `Cargo.toml` file's text.
+/// Read the same TOML key forms as Cargo, including quoted keys that
+/// contain literal dots. Those must never turn into nested settings.
 fn parse_manifest_test_config(text: &str) -> (ProjectTestConfig, ProjectTestConfig) {
-    let mut workspace = ProjectTestConfig::default();
-    let mut package = ProjectTestConfig::default();
-    let mut section = String::new();
-    let mut multiline = None;
-    for raw_line in text.lines() {
-        let stripped = strip_toml_line(raw_line, &mut multiline);
-        let line = stripped.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("[[") {
-            let header = rest.split("]]").next().unwrap_or_default();
-            section = format!("[[{}]]", normalize_toml_path(header));
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('[') {
-            let header = rest.split(']').next().unwrap_or_default();
-            section = normalize_toml_path(header);
-            continue;
-        }
-        if section.starts_with("[[") {
-            continue;
-        }
-        if let Some((k, v)) = split_key_value(line) {
-            let key = normalize_toml_path(k);
-            if key.is_empty() {
-                continue;
-            }
-            let full_key = if section.is_empty() {
-                key
-            } else {
-                format!("{section}.{key}")
-            };
-            apply_toml_entry(&full_key, v, &mut workspace, &mut package);
-        }
+    if !text.contains("jato") && !text.contains('\\') {
+        return Default::default();
     }
-    (workspace, package)
+    let Ok(manifest) = text.parse::<toml::Table>() else {
+        return Default::default();
+    };
+    let read = |section: &str| {
+        let mut config = ProjectTestConfig::default();
+        let Some(settings) = manifest
+            .get(section)
+            .and_then(|v| v.get("metadata"))
+            .and_then(|v| v.get("jato"))
+            .and_then(toml::Value::as_table)
+        else {
+            return config;
+        };
+        for (key, value) in settings {
+            let slot = match key.as_str() {
+                "parallel-tests" | "parallel_tests" => {
+                    if value.as_bool() == Some(false) {
+                        config.parallel_tests = Some(0);
+                        continue;
+                    }
+                    &mut config.parallel_tests
+                }
+                "test-threads" | "test_threads" => &mut config.test_threads,
+                _ => continue,
+            };
+            if let Some(n) = value.as_integer().and_then(|n| usize::try_from(n).ok()) {
+                *slot = Some(n);
+            } else {
+                eprintln!(
+                    "jato: ignoring invalid {section}.metadata.jato.{key} (expected a non-negative integer)"
+                );
+            }
+        }
+        config
+    };
+    (read("workspace"), read("package"))
 }
 
 /// Load project test concurrency configuration from the targeted package and
@@ -1715,10 +1512,10 @@ fn plain_trimmed(line: &[u8]) -> String {
 
 pub(crate) fn has_custom_runner_for_args(args: &[OsString], cwd: &Path) -> bool {
     let Some(triple) = target_triple(args) else {
-        return false;
+        return true;
     };
     let runner_var = runner_env_name(&triple);
-    has_custom_runner(&triple, &runner_var, cwd)
+    has_custom_runner(args, &triple, &runner_var, cwd)
 }
 
 /// Execute a single verified test binary directly through the observed test
@@ -1745,7 +1542,7 @@ pub(crate) fn run_single_direct(
         return Ok(None);
     };
     let runner_var = runner_env_name(&triple);
-    if has_custom_runner(&triple, &runner_var, &caller_cwd) {
+    if has_custom_runner(cargo_args, &triple, &runner_var, &caller_cwd) {
         return Ok(None);
     }
     let project_cfg = load_project_test_config(cargo_args, &caller_cwd);
@@ -1833,7 +1630,7 @@ pub fn run(
         return native(cmd);
     };
     let runner_var = runner_env_name(&triple);
-    if has_custom_runner(&triple, &runner_var, &cwd) {
+    if has_custom_runner(args, &triple, &runner_var, &cwd) {
         return native(cmd);
     }
 
@@ -2155,6 +1952,45 @@ mod tests {
 
     fn words(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn cargo_owns_configured_runners_except_recognized_cache_launchers() {
+        let needs_cargo = |text| config_needs_cargo_runner(text, "host");
+        for setting in [
+            r#"target."host".runner = "custom --check""#,
+            r#"target."cfg(target_os = 'linux')".runner = ["custom", "run"]"#,
+            r#"target.host = { runner = ["a path with spaces/kache helper"] }"#,
+            r#"target.host."r\u0075nner" = "custom""#,
+            "include = ['more.toml']",
+            "build.target = 'other'",
+            "target.host.runner = [",
+        ] {
+            assert!(needs_cargo(setting), "{setting}");
+        }
+        for setting in [
+            "target.other.runner = 'custom'",
+            "target.host.runner = 'kache test-runner'",
+            "target.host.runner = ['/opt/cache tools/kache', 'test-runner']",
+            "target.host.linker = 'custom'",
+            "# target.host.runner = 'ignored'",
+        ] {
+            assert!(!needs_cargo(setting), "{setting}");
+        }
+    }
+
+    #[test]
+    fn quoted_dots_do_not_set_project_concurrency() {
+        let (ws, pkg) = parse_manifest_test_config(
+            r#"
+            ["workspace.metadata.jato"]
+            parallel-tests = 99
+            [package.metadata]
+            "jato.test-threads" = 99
+            "#,
+        );
+        assert_eq!(ws, ProjectTestConfig::default());
+        assert_eq!(pkg, ProjectTestConfig::default());
     }
 
     #[test]

@@ -8276,6 +8276,55 @@ fn remote_cache_shares_whole_builds_over_file_and_http_and_rejects_corruption() 
 }
 
 #[test]
+fn a_custom_cargo_runner_can_reject_warm_tests_and_programs() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    for name in ["one", "two"] {
+        write(
+            p.root.join(format!("tests/{name}.rs")),
+            "#[test] fn passed() {}",
+        );
+    }
+    let tests = ["test", "--test", "one", "--test", "two"];
+    success(p.command().args(tests));
+    success(p.command().args(tests));
+    success(p.command().arg("run"));
+    let hits = p.count("test_hit");
+    let runner = r#"["sh", "-c", "echo rejected-by-runner >&2; exit 42"]"#;
+    for (path, key, args) in [
+        (".cargo/config", "[target.'cfg(unix)']\nrunner", &tests[..]),
+        (
+            ".cargo/config.toml",
+            "[target.\"cfg(unix)\"]\nrunner",
+            &tests[..],
+        ),
+        (
+            ".cargo/config.toml",
+            "target.'cfg(unix)'.runner",
+            &["test", "--test", "one"][..],
+        ),
+        (
+            ".cargo/config.toml",
+            "target.'cfg(unix)'.runner",
+            &["run"][..],
+        ),
+    ] {
+        let config = p.root.join(path);
+        write(&config, &format!("{key} = {runner}\n"));
+        let out = p.command().args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.lines().any(|line| line == "rejected-by-runner"),
+            "{path} {key} {args:?}: {stderr}"
+        );
+        fs::remove_file(config).unwrap();
+    }
+    assert_eq!(p.count("test_hit"), hits);
+}
+
+#[test]
 fn parallel_test_binaries_share_cpus_unless_cargo_sets_threads() {
     if !observes() {
         return;

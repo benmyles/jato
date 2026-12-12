@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Respect custom Cargo runners in extensionless configuration, quoted target tables, dotted keys and arrays. Test runner rejection after a passing test and a successful run.
+- [x] Parse test concurrency settings as TOML so dots inside a quoted key stay literal.
+- [ ] Measure how often configured build targets and external configuration files require native Cargo execution. Preserve Cargo's runner choice in any direct path.
 - [x] Reuse the prebuild index for observed test binaries. Count lock-file opens and cache hits on a warm two-binary run.
 - [x] Reserve each index until native close completes. Exercise cleanup during close, independent cache opens, and concurrent retries after a failed open.
 - [x] Avoid quadratic name comparisons on wide output directories. Check nested listings, non-UTF-8 names, target exclusions, sibling additions and agreement between serial and parallel verification.

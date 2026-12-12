@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-12 · let Cargo run configured test and program runners
+
+A two-binary test project ran a custom wrapper twice with Cargo. Jato skipped it twice when it was configured in `.cargo/config`, in a quoted target table or by a dotted key. A regression test warmed two passing tests and a program, configured a runner that rejects execution and saw Jato return success. The dispatcher now checks Cargo's preferred file in each directory and reads TOML before either injecting a runner or executing directly. It defers to Cargo for includes, external configuration files and configured build targets. The same parser replaces the handwritten test concurrency parser, which also mistook a literal dotted key for a nested setting.
+
+After the fix, Cargo and the optimized Jato binary each invoked the runner twice and printed both test results in six cases. These covered the target environment variable, legacy file, quoted table, dotted key, inline command-line setting and external configuration file.
+
+## 2026-12-12 · concurrent cold builds after the index changes
+
+Compared 85d4107 and 163dbbd with `bench/concurrent.py` on the nine-crate debug project. Each binary built two checkouts concurrently with its own private cache. The two versions ran alongside each other. Two repetitions with default compiler scheduling and two with unlimited jobs per budget gave eight checked programs per version per budget. The 64-processor x86_64 Btrfs host ran Linux 7.3.4 and Rust 1.100.1 with one-minute load 150–203.
+
+At the default budget the eight builds made 302 and 142 index writes respectively. At 256 KiB each version evicted 17 entries, with 258 and 131 writes and 4.68 and 0.11 seconds of cumulative writer wait. The earlier version spent 1.51 seconds in sync. The newer version reached no sync deadline in this short eviction run. The small sample cannot predict sustained wait times. With the default budget the newer version spent a median 1.43 seconds after Cargo, including a median 730 ms waiting for recorders.
+
 ## 2026-12-12 · share the test index and finish closing before reuse
 
 Tracing eight warm standalone builds with the wide-directory change below showed one synchronous flush of the 20 KiB MDBX lock mapping and one lock-file sync per invocation. The mapping flush took 38–1,421 ms. Eight more builds with a watcher keeping the index open did neither. Same git checkout, release binary, two Cargo jobs, dev profile, 2,620 inputs, 6,024 outputs, 64 x86_64 CPUs, Linux 7.3.4, Btrfs, rustc 1.100.1, one-minute load 206–214. Tracing identifies the calls but adds overhead.
