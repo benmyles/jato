@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.43
+
+Formatting, Clippy with warnings denied, the installer check and the benchmark checks passed. Each local suite (default, kernel-only and packed) passed 177 unit tests, 204 Cargo tests and the mount check in 40 fresh processes with upstream mold and the pinned nightly.
+
+## 2026-12-12 · Share structural input checks in one plan lookup
+
+Compared optimized builds before and after sharing file observations, starting at 5304086. A generated git workspace had 96 packages with 32 modules each. After a debug workspace check, a comment changed in the root manifest. We asked for `diag --no-fallback --json` on one library and verified the path on every run. The workspace and cache were private. Linux 7.3.4 on x86-64, Btrfs, 64 logical CPUs, rustc 1.100.1, median one-minute load 137. After two warm-up pairs, 28 pairs alternating order gave median wall times of 20.6 and 18.2 ms and median CPU times of 17.2 and 13.9 ms. In separate traces, file-related calls fell from 2,477 to 951. This measures a refusal, excluding the cost of any subsequent Cargo build.
+
+Each plan still checks its expected digest and relocation rules. Keep up to 256 structural content observations for this one workspace lookup. Links, directory probes and observed script reads stay independent. Use the metadata already obtained by the guard to consult the digest cache.
+
 ## 2026-12-12 · Identify the input that prevented a direct diagnostic
 
 An incomplete diagnostic said a structural file had changed even when it was the compiler stamp or a watched environment variable. Keep the first mismatch when ranking each plan, borrow its arguments and dependencies during target selection, and report the recorded path for a file mismatch. Validation and the fallback counter stay the same. The worktree regression previously returned no path after a build script edit. It now identifies the script in JSON and text. A manifest edit names the workspace manifest.

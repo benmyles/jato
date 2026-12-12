@@ -1192,7 +1192,7 @@ impl GuardFile {
         }
         match fs::metadata(path) {
             Ok(meta) if meta.is_dir() => crate::manifest::list(path, &[]).map(Some),
-            Ok(meta) if meta.is_file() => digest_file_fast(path, stamps)
+            Ok(meta) if meta.is_file() => digest_stamped_file(path, Stamp::of(&meta), stamps)
                 .map(Some)
                 .ok_or_else(|| io::Error::other("cannot hash guard")),
             Err(err)
@@ -2158,7 +2158,14 @@ pub(crate) fn digest_file_fast(path: &Path, stamps: &crate::stamps::StampCache) 
     if !meta.is_file() {
         return None;
     }
-    let stamp = Stamp::of(&meta);
+    digest_stamped_file(path, Stamp::of(&meta), stamps)
+}
+
+fn digest_stamped_file(
+    path: &Path,
+    stamp: Stamp,
+    stamps: &crate::stamps::StampCache,
+) -> Option<Digest> {
     if let Some(d) = stamps.get(&stamp) {
         return Some(d);
     }
@@ -4768,8 +4775,10 @@ fn load_workspace_plans(
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut has_obj_cache: HashMap<Digest, bool> = HashMap::new();
     let mut best: HashMap<([u8; 16], String, Option<Digest>), LoadedPlan> = HashMap::new();
+    let mut shared = SharedGuards::default();
     for (relocated, plan) in candidates {
-        let guard_failure = plan_guard_failure(&plan, workspace_root, stamps, relocated);
+        let guard_failure =
+            plan_guard_failure(&plan, workspace_root, stamps, relocated, Some(&mut shared));
         let guards_valid = guard_failure.is_none();
         let live_rmeta_matches = guards_valid
             && plan.produced_rmeta_digest.is_some_and(|expected| {
@@ -4867,7 +4876,50 @@ fn plan_guards_valid(
     stamps: &crate::stamps::StampCache,
     relocated: bool,
 ) -> bool {
-    plan_guard_failure(plan, workspace_root, stamps, relocated).is_none()
+    plan_guard_failure(plan, workspace_root, stamps, relocated, None).is_none()
+}
+
+/// A single load can rank hundreds of local and sibling plans for one
+/// workspace. Share current observations, never the verdict for a plan.
+/// Keep links, directory checks and observed script inputs independent.
+#[derive(Default)]
+struct SharedGuards {
+    compiler: Option<(OsString, Option<[u64; 4]>)>,
+    contents: HashMap<OsString, Option<Digest>>,
+}
+
+impl SharedGuards {
+    fn compiler_stamp(&mut self, path: &Path) -> Option<[u64; 4]> {
+        if let Some((name, stamp)) = &self.compiler
+            && name == path.as_os_str()
+        {
+            return *stamp;
+        }
+        let stamp = program_stamp(path);
+        self.compiler = Some((path.as_os_str().to_owned(), stamp));
+        stamp
+    }
+
+    fn current(
+        &mut self,
+        guard: &GuardFile,
+        root: &Path,
+        stamps: &crate::stamps::StampCache,
+    ) -> io::Result<Option<Digest>> {
+        let name = guard.rel_path.as_os_str();
+        if guard.check == GuardCheck::Contents {
+            if let Some(&actual) = self.contents.get(name) {
+                return Ok(actual);
+            }
+            // Bound the lookup even in a workspace with many unique packages.
+            if self.contents.len() < 256 {
+                let actual = guard.current(&root.join(name), stamps)?;
+                self.contents.insert(name.to_owned(), actual);
+                return Ok(actual);
+            }
+        }
+        guard.current(&root.join(name), stamps)
+    }
 }
 
 // Keep the first failure from the same validation used to rank the plan.
@@ -4877,14 +4929,22 @@ fn plan_guard_failure(
     workspace_root: &Path,
     stamps: &crate::stamps::StampCache,
     relocated: bool,
+    mut shared: Option<&mut SharedGuards>,
 ) -> Option<GuardFailure> {
-    if program_stamp(&plan.program) != Some(plan.rustc_stamp) {
+    let stamp = match &mut shared {
+        Some(cache) => cache.compiler_stamp(&plan.program),
+        None => program_stamp(&plan.program),
+    };
+    if stamp != Some(plan.rustc_stamp) {
         return Some(GuardFailure::Compiler);
     }
     // 2. Verify structural workspace/package files unchanged via lock-free stamps.
     for (index, guard) in plan.guard_files.iter().enumerate() {
-        let full = workspace_root.join(&guard.rel_path);
-        let Ok(cur) = guard.current(&full, stamps) else {
+        let current = match &mut shared {
+            Some(cache) => cache.current(guard, workspace_root, stamps),
+            None => guard.current(&workspace_root.join(&guard.rel_path), stamps),
+        };
+        let Ok(cur) = current else {
             return Some(GuardFailure::Input(index));
         };
         if cur != guard.digest {
@@ -8780,6 +8840,44 @@ mod tests {
     }
 
     #[test]
+    fn shared_guard_observations_are_scoped_to_one_load_and_check_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let store = Store::at(root.join("cache")).unwrap();
+        let stamps = store.stamps();
+        let mut cache = SharedGuards::default();
+        let mut guard = GuardFile {
+            rel_path: "Cargo.toml".into(),
+            check: GuardCheck::Contents,
+            digest: None,
+        };
+        let manifest = root.join("Cargo.toml");
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), None);
+        assert_eq!(cache.contents.len(), 1);
+        // The next load must see a newly created file. Within that load an
+        // older variant must compare its own expected digest to the same bytes.
+        fs::write(&manifest, b"[workspace]").unwrap();
+        let mut cache = SharedGuards::default();
+        let digest = cache.current(&guard, root, stamps).unwrap();
+        assert!(digest.is_some());
+        guard.digest = Some([5; 32]);
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), digest);
+        assert_ne!(digest, guard.digest);
+        guard.check = GuardCheck::Directory;
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), None);
+        guard.check = GuardCheck::Link;
+        assert!(cache.current(&guard, root, stamps).is_err());
+        guard.check = GuardCheck::Contents;
+        guard.rel_path = "Cargo.toml/".into();
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), None);
+        assert_eq!(cache.contents.len(), 2);
+
+        assert_eq!(cache.compiler_stamp(&manifest), program_stamp(&manifest));
+        assert_eq!(cache.compiler_stamp(&root.join("missing")), None);
+        assert_eq!(cache.compiler_stamp(&manifest), program_stamp(&manifest));
+    }
+
+    #[test]
     fn build_script_output_does_not_override_an_observed_shell_input() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = fs::canonicalize(tmp.path()).unwrap();
@@ -8837,12 +8935,12 @@ mod tests {
         };
         let store = Store::at(ws.join("cache")).unwrap();
         assert_eq!(
-            plan_guard_failure(&plan, &ws, store.stamps(), false),
+            plan_guard_failure(&plan, &ws, store.stamps(), false, None),
             Some(GuardFailure::Environment)
         );
         fs::remove_file(&fake_bin).unwrap();
         assert_eq!(
-            plan_guard_failure(&plan, &ws, store.stamps(), false),
+            plan_guard_failure(&plan, &ws, store.stamps(), false, None),
             Some(GuardFailure::Compiler)
         );
     }
