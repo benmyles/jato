@@ -3413,7 +3413,12 @@ fn fallback_log(store: &mut Store, counter: &str, reason: &str) {
 /// instant run, an incremental direct build + run, or a direct compiler error).
 /// Returns `Ok(None)` on any structural change, ambiguity, missing plan/CAS
 /// object, or unsupported flag so the caller falls back transparently to Cargo.
-pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Option<i32>> {
+pub fn try_run_direct_test(
+    args: &[OsString],
+    at: usize,
+    dev: bool,
+    index: &mut crate::cas::CommandIndex,
+) -> Result<Option<i32>> {
     if !direct_test_enabled() || !crate::observe::available() {
         return Ok(None);
     }
@@ -3448,6 +3453,7 @@ pub fn try_run_direct_test(args: &[OsString], at: usize, dev: bool) -> Result<Op
     let Ok(mut store) = Store::open() else {
         return Ok(None);
     };
+    index.retain(&store);
     let loaded = load_workspace_build_plans(&store, &workspace_root, &effective_target);
     if loaded.is_empty() {
         return Ok(None);

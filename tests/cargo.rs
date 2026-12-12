@@ -358,6 +358,33 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     p.run(&["build", "-q"]);
     let cold_report = why(&cold);
     assert!(cold_report.contains("Cargo ran cargo_ms="), "{cold_report}");
+    let timing = cold_report
+        .lines()
+        .find(|line| line.contains("after Cargo post_cargo_ms="))
+        .unwrap();
+    let millis = |name: &str| -> u64 {
+        timing
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+            .unwrap_or_else(|| panic!("{name} missing in {timing}"))
+            .parse()
+            .unwrap()
+    };
+    let phases: u64 = [
+        "join_recorders_ms=",
+        "observer_ms=",
+        "profile_lock_ms=",
+        "verify_ms=",
+        "flush_stores_ms=",
+        "prepare_exec_ms=",
+        "publish_build_ms=",
+        "sweep_ms=",
+        "settle_ms=",
+    ]
+    .into_iter()
+    .map(millis)
+    .sum();
+    assert!(phases <= millis("post_cargo_ms="), "{timing}");
     assert!(
         cold_report.contains("whole-build recording record_ms="),
         "{cold_report}"
@@ -393,6 +420,7 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
         assert!(report.contains(field), "{field}: {report}");
     }
     assert!(!report.contains("Cargo ran cargo_ms="), "{report}");
+    assert!(!report.contains("post_cargo_ms="), "{report}");
     assert_eq!(why(&cold), cold_report);
     let alias = p.temp.path().join("target alias");
     std::os::unix::fs::symlink(&restored, &alias).unwrap();
@@ -2656,10 +2684,17 @@ fn cargo_is_given_its_tokens_by_name_unless_something_says_how_many() {
         let out = Command::new(target.join("debug/app")).output().unwrap();
         String::from_utf8(out.stdout).unwrap()
     };
-    let build = |target: &Path, more: &[&str]| {
+    let build = |target: &Path, more: &[&str], jobs: Option<&str>| {
+        let mut cmd = p.command();
+        // An outer cargo test or make may already have set parallelism.
+        for var in ["CARGO_BUILD_JOBS", "CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
+            cmd.env_remove(var);
+        }
+        if let Some(jobs) = jobs {
+            cmd.env("CARGO_BUILD_JOBS", jobs);
+        }
         success(
-            p.command()
-                .env("JATO_JOBSERVER", "1")
+            cmd.env("JATO_JOBSERVER", "1")
                 // The test script inspects CARGO_MAKEFLAGS itself, which build-script
                 // caching intentionally excludes so jobserver pipes never bust the cache.
                 .env("JATO_CACHE_SCRIPTS", "0")
@@ -2669,7 +2704,7 @@ fn cargo_is_given_its_tokens_by_name_unless_something_says_how_many() {
         )
     };
     let first = p.root.join("target");
-    build(&first, &[]);
+    build(&first, &[], None);
     assert_eq!(program(&first), "one:by name\n");
     assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
     // The pipe went with the build.
@@ -2680,13 +2715,16 @@ fn cargo_is_given_its_tokens_by_name_unless_something_says_how_many() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     // A build told how many is Cargo's to arrange, on the command line
-    // or in its settings.
+    // or in its environment or settings.
     let second = p.temp.path().join("second");
-    build(&second, &["-j2"]);
+    build(&second, &["-j2"], None);
     assert_eq!(program(&second), "one:handed down\n");
+    let from_env = p.temp.path().join("from-env");
+    build(&from_env, &[], Some("2"));
+    assert_eq!(program(&from_env), "one:handed down\n");
     write(p.root.join(".cargo/config.toml"), "[build]\njobs = 2\n");
     let third = p.temp.path().join("third");
-    build(&third, &[]);
+    build(&third, &[], None);
     assert_eq!(program(&third), "one:handed down\n");
 }
 

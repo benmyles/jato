@@ -175,26 +175,25 @@ impl Remote {
     }
 
     /// Fetch a remote object (stored zstd-compressed at `v1/objects/<aa>/<hex>.zst`),
-    /// stream-decompress into `dest`, verify its decompressed BLAKE3 digest equals
+    /// stream-decompress into a private file in `dir`, verify its decompressed BLAKE3 digest equals
     /// `digest`, and optionally keep it compressed if `keep_packed` is true.
-    /// Returns `(size, stored_bytes, packed)` on success.
+    /// Returns `(path, size, stored_bytes, packed)` on success.
     pub fn fetch_object_to(
         &self,
         digest: &Digest,
-        dest: &Path,
+        dir: &Path,
         expected_size: u64,
         keep_packed: bool,
-    ) -> Result<Option<(u64, u64, bool)>> {
+    ) -> Result<Option<(PathBuf, u64, u64, bool)>> {
         let hex = hex_of(digest);
         let rel = format!("v1/objects/{}/{hex}.zst", &hex[..2]);
         let Some(mut reader) = self.open_stream(&rel)? else {
             return Ok(None);
         };
-        let mut dest_file = File::options()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(dest)?;
+        let mut dest_file = tempfile::Builder::new()
+            .prefix("remote-unit-")
+            .rand_bytes(12)
+            .tempfile_in(dir)?;
         // Raw objects verify as they are written. For packed objects, spool
         // to the staging file and verify from it using constant memory.
         let packed_size = if keep_packed {
@@ -212,7 +211,7 @@ impl Remote {
             None
         };
         let source: Box<dyn Read> = match packed_size {
-            Some(_) => Box::new(dest_file.try_clone()?),
+            Some(_) => Box::new(dest_file.as_file().try_clone()?),
             None => reader,
         };
         let mut decoder = zstd::stream::read::Decoder::new(source)?;
@@ -235,7 +234,8 @@ impl Remote {
             size == expected_size && hasher.finalize().as_bytes() == digest,
             "remote object {hex} failed size or BLAKE3 verification"
         );
-        Ok(Some((size, packed_size.unwrap_or(size), keep_packed)))
+        let path = dest_file.into_temp_path().keep()?;
+        Ok(Some((path, size, packed_size.unwrap_or(size), keep_packed)))
     }
 
     /// Push an entry and its missing objects to the remote cache.
@@ -795,16 +795,17 @@ mod tests {
         let compressed = zstd::encode_all(bytes.as_slice(), 1).unwrap();
         remote.put_bytes(&rel, &compressed).unwrap();
         for packed in [false, true] {
-            let dest = tmp.path().join("staging");
+            let dir = tmp.path().join("staging");
+            fs::create_dir_all(&dir).unwrap();
             let length = bytes.len() as u64;
             assert!(
                 remote
-                    .fetch_object_to(&digest, &dest, length - 1, packed)
+                    .fetch_object_to(&digest, &dir, length - 1, packed)
                     .is_err()
             );
-            fs::remove_file(&dest).unwrap();
-            let (size, stored, mode) = remote
-                .fetch_object_to(&digest, &dest, length, packed)
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            let (dest, size, stored, mode) = remote
+                .fetch_object_to(&digest, &dir, length, packed)
                 .unwrap()
                 .unwrap();
             assert_eq!((size, mode), (length, packed));

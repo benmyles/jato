@@ -1129,7 +1129,12 @@ pub(crate) fn exec_resolved_binary(
 /// Attempt direct execution of `jato run` / `jato r` without launching Cargo
 /// a second time. Returns `Ok(None)` whenever anything is ambiguous or
 /// unsupported so the caller falls back cleanly to `cargo run`.
-pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<Option<i32>> {
+pub fn try_run_binary(
+    args: &[OsString],
+    at: usize,
+    ready: &ReadyExec,
+    index: &mut crate::cas::CommandIndex,
+) -> Result<Option<i32>> {
     let Some(resolved) = resolve_binary(args, at, ready)? else {
         return Ok(None);
     };
@@ -1144,6 +1149,7 @@ pub fn try_run_binary(args: &[OsString], at: usize, ready: &ReadyExec) -> Result
             resolved.exe_path.display()
         ),
     );
+    index.release();
     exec_resolved_binary(&resolved, false)
 }
 

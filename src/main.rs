@@ -12,7 +12,12 @@ mod direct_test {
     use anyhow::Result;
     use std::ffi::OsString;
     use std::path::Path;
-    pub fn try_run_direct_test(_: &[OsString], _: usize, _: bool) -> Result<Option<i32>> {
+    pub fn try_run_direct_test(
+        _: &[OsString],
+        _: usize,
+        _: bool,
+        _: &mut crate::cas::CommandIndex,
+    ) -> Result<Option<i32>> {
         Ok(None)
     }
     pub fn record_binding_from_ready(_: &[OsString], _: usize, _: bool, _: &ReadyExec) {}
@@ -943,12 +948,14 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
         Some((_, "build" | "b" | "check" | "c" | "clippy")) => session::build(cmd, "cargo"),
         Some((_, "test" | "t" | "bench")) if flag("--no-run") => session::build(cmd, "cargo"),
         Some((at, "test" | "t")) => {
-            if let Some(code) = direct_test::try_run_direct_test(args, at, options.dev)? {
+            let mut index = cas::CommandIndex::default();
+            if let Some(code) = direct_test::try_run_direct_test(args, at, options.dev, &mut index)?
+            {
                 return Ok(code);
             }
             let mut ready_exec = None;
             if let Some(build) = build_only(args, at) {
-                match session::ready(cargo_command(&build, options)?, "cargo")? {
+                match session::ready(cargo_command(&build, options)?, "cargo", &mut index)? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
                 }
@@ -959,37 +966,43 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
                     return Ok(code);
                 }
             }
+            drop(index);
             tests_cache::run(cmd, args, at, options.dev)
         }
         Some((at, "run" | "r")) => {
+            let mut index = cas::CommandIndex::default();
             let variants = build_only_run_variants(args, at);
             if !variants.is_empty() {
                 let mut build_cmds = Vec::with_capacity(variants.len());
                 for v in &variants {
                     build_cmds.push(cargo_command(v, options)?);
                 }
-                if let Some(code) = session::try_run_fresh(args, at, &build_cmds)? {
+                if let Some(code) = session::try_run_fresh(args, at, &build_cmds, &mut index)? {
                     return Ok(code);
                 }
             }
             let mut ready_exec = None;
             if let Some(build) = variants.into_iter().next() {
-                match session::ready(cargo_command(&build, options)?, "cargo")? {
+                match session::ready(cargo_command(&build, options)?, "cargo", &mut index)? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
                 }
             }
             if let Some(exec) = ready_exec
-                && let Some(code) = direct_exec::try_run_binary(args, at, &exec)?
+                && let Some(code) = direct_exec::try_run_binary(args, at, &exec, &mut index)?
             {
                 return Ok(code);
             }
+            drop(index);
             command::passthrough(cmd)
         }
         Some((at, "bench")) => {
             if let Some(build) = build_only(args, at)
-                && let session::ReadyOutcome::Exit(code) =
-                    session::ready(cargo_command(&build, options)?, "cargo")?
+                && let session::ReadyOutcome::Exit(code) = session::ready(
+                    cargo_command(&build, options)?,
+                    "cargo",
+                    &mut cas::CommandIndex::default(),
+                )?
             {
                 return Ok(code);
             }

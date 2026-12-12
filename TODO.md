@@ -5,6 +5,9 @@
 - [x] Measure index writer wait and hold time per operation and keep ordinary directory scans and local object placement out of the writer. Exercise a concurrent adopter, a replaced file, rollback, zero grace, a live writer during cleanup and native compiler probes with logging enabled.
 - [x] Publish verified diagnostic and linked test plans in the same transaction as the compiled unit. Exercise a missing object, retry, stale hit, direct test and Cargo build.
 - [x] Split automatic capacity trimming across writers after meeting the hard limit. Report variant, capacity and unlink times. Preserve the steady sync deadline on failure and measure forced syncs separately.
+- [x] Measure wall time by phase after each supervised Cargo exit in the target report and private log. Exercise successful builds, failures and exact restores.
+- [x] Keep one cache environment open across run and test lookups and fallback. Release it before execution. Verify that idle expiry still detects an active command.
+- [x] Protect existing siblings and concurrent publishers from temporary file collisions. Exercise filesystem probes, local staging, an existing target and a corrupt remote download.
 - [ ] Compare post-Cargo waits across simultaneous builds under steady sync and sustained eviction. Measure large entries that require more than one batch to meet the hard limit. Separate object placement and index mutation time in the remaining slow publications.
 - [x] Keep the MDBX lock region initialized across automatic checks on save. Verify that the watcher does not hold the installation lock between checks.
 - [ ] Profile remaining slow saves in `bench/feedback.py` across both package and workspace checks, including the time from a fixed source to a successful check on a busy machine.

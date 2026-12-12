@@ -244,14 +244,10 @@ fn now() -> i64 {
 /// take them for up to date.
 pub fn just_before_now(beside: &Path) -> Option<libc::timespec> {
     use std::os::unix::fs::MetadataExt;
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let probe = beside
-        .parent()?
-        .join(format!(".jato-time-{}-{serial}", std::process::id()));
-    let written = File::create(&probe).and_then(|file| file.metadata());
-    let _ = fs::remove_file(&probe);
-    let written = written.ok()?;
+    let written = tempfile::tempfile_in(beside.parent()?)
+        .ok()?
+        .metadata()
+        .ok()?;
     // One edited within the same tick gets this very time, so step back.
     let (mut sec, mut nsec) = (written.mtime(), written.mtime_nsec() - 1);
     if nsec < 0 {
@@ -488,14 +484,11 @@ pub struct Stats {
 
 /// Whether one file in `dir` can be made a clone of another.
 fn clones(dir: &Path) -> bool {
-    let name = |which: &str| dir.join(format!("tmp-clone-{}-{which}", std::process::id()));
-    let (from, to) = (name("a"), name("b"));
     let made = (|| -> io::Result<()> {
-        fs::write(&from, [0u8; 4096])?;
-        clone_file(&File::open(&from)?, &File::create(&to)?)
+        let mut from = tempfile::tempfile_in(dir)?;
+        from.write_all(&[0u8; 4096])?;
+        clone_file(&from, &tempfile::tempfile_in(dir)?)
     })();
-    let _ = fs::remove_file(&from);
-    let _ = fs::remove_file(&to);
     made.is_ok()
 }
 
@@ -521,7 +514,30 @@ pub struct Staged {
     stored: u64,
 }
 
+/// Claim the name before giving a caller responsibility for cleanup.
+/// PID/serial pairs collide between containers sharing one cache.
+fn staging_file(dir: &Path, prefix: &str) -> io::Result<(File, PathBuf)> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .rand_bytes(12)
+        .tempfile_in(dir)?
+        .keep()
+        .map_err(|e| e.error)
+}
+
 impl Staged {
+    fn create_temp(&mut self, dir: &Path) -> io::Result<File> {
+        let (file, path) = staging_file(&dir.join("objects"), "tmp-unit-")?;
+        self.temp = Some(path);
+        Ok(file)
+    }
+
+    fn discard_temp(&mut self) {
+        if let Some(path) = self.temp.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     pub fn has_temp(&self) -> bool {
         self.temp.is_some()
     }
@@ -529,9 +545,7 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Some(temp) = &self.temp {
-            let _ = fs::remove_file(temp);
-        }
+        self.discard_temp();
     }
 }
 
@@ -568,6 +582,22 @@ pub struct PlanWrite {
     pub keys: Vec<Vec<u8>>,
     pub encoded: Vec<u8>,
     pub deletes: Vec<Vec<u8>>,
+}
+
+/// A single run or test can open several short-lived stores. Keep only
+/// the shared environment alive between them. Every Store still flushes
+/// its own bookkeeping and releases all transactions and target locks.
+#[derive(Default)]
+pub struct CommandIndex(Option<Env>);
+
+impl CommandIndex {
+    pub fn retain(&mut self, store: &Store) {
+        self.0 = Some(store.env.clone());
+    }
+
+    pub fn release(&mut self) {
+        self.0 = None;
+    }
 }
 
 pub struct Store {
@@ -806,53 +836,44 @@ fn place(
         packed,
         ..
     } = work;
-    let Some(file_name) = dest.file_name() else {
+    if dest.file_name().is_none() {
         return (
             None,
             None,
             Err(anyhow::anyhow!("output without a file name")),
         );
-    };
+    }
     let mut source = match File::open(&source) {
         Ok(source) => source,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return (None, None, Ok(Some(false))),
         Err(e) => return (None, None, Err(e.into())),
     };
     let is_direct = direct.is_some();
-    let target_path = match direct {
-        Some(path) => path,
-        None => {
-            let mut name = file_name.to_owned();
-            name.push(format!(".jato-{}", std::process::id()));
-            dest.with_file_name(name)
-        }
-    };
     let want_mode = output.mode & 0o777;
-    // Only cloning + verify needs read access back on `out`.
-    let need_read = !output.encoding.is_marked() && !packed && how.clone && how.verify;
-    let open = |path: &Path| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).mode(want_mode);
-        if need_read {
-            opts.read(true);
-        }
-        if is_direct {
-            opts.create_new(true);
+    let parent = direct.as_deref().unwrap_or(dest).parent().unwrap();
+    // Never open an existing sibling for writing. It can be a project file
+    // or a different publisher's staging file, even for the same PID.
+    let open = || -> io::Result<(File, PathBuf)> {
+        if let Some(path) = &direct {
+            let file = OpenOptions::new()
+                .read(!output.encoding.is_marked() && !packed && how.clone && how.verify)
+                .write(true)
+                .create_new(true)
+                .mode(want_mode)
+                .open(path)?;
+            Ok((file, path.clone()))
         } else {
-            opts.create(true).truncate(true);
+            staging_file(parent, ".jato-out-")
         }
-        opts.open(path)
     };
-    let mut out = match open(&target_path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let made =
-                fs::create_dir_all(target_path.parent().unwrap()).and_then(|()| open(&target_path));
-            match made {
-                Ok(f) => f,
-                Err(e) => return (None, None, Err(e.into())),
-            }
+    let (mut out, target_path) = match open().or_else(|e| {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
         }
+        fs::create_dir_all(parent)?;
+        open()
+    }) {
+        Ok(f) => f,
         Err(e) => return (None, None, Err(e.into())),
     };
     let written = (|| -> Result<Option<Option<Stamp>>> {
@@ -985,8 +1006,8 @@ fn place(
                 ensure!(copied == output.size, "short copy of a cached object");
             }
         }
-        // The umask applied at creation. Only call `fchmod` when the umask
-        // masked off a bit we need or when overwriting an existing file.
+        // Private staging files start at mode 0600. A direct file was
+        // created with the desired mode subject to umask.
         if !is_direct || (want_mode & how.umask) != 0 {
             out.set_permissions(fs::Permissions::from_mode(want_mode))?;
         }
@@ -1177,29 +1198,15 @@ fn stage_file(
     let before = Stamp::of(&meta);
     let before_nlink = meta.nlink();
     let mode = meta.permissions().mode() & 0o777;
-    // One process can hold several stores, each staging at once.
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = dir
-        .join("objects")
-        .join(format!("tmp-{}-{serial}", std::process::id()));
     let mut staged = Staged {
         digest: [0; 32],
         size: before.size,
         mode,
         encoding: Encoding::Raw,
         names: vec![false; needles.len()],
-        temp: Some(temp.clone()),
+        temp: None,
         packed: false,
         stored: before.size,
-    };
-    let create = || {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
     };
     if before.size <= TEXT_LIMIT {
         let mut bytes = Vec::with_capacity(before.size as usize);
@@ -1232,9 +1239,8 @@ fn stage_file(
             let existing = object_path(dir, &staged.digest, false);
             if !force_temp && existing.is_file() {
                 touch_path_now(&existing);
-                staged.temp = None;
             } else {
-                let mut out = create()?;
+                let mut out = staged.create_temp(dir)?;
                 out.write_all(&stored)?;
                 out.set_permissions(fs::Permissions::from_mode(0o444))?;
             }
@@ -1269,7 +1275,7 @@ fn stage_file(
         use std::io::Seek;
         source.rewind()?;
     }
-    let mut out = create()?;
+    let mut out = staged.create_temp(dir)?;
     if clone && clone_file(&source, &out).is_ok() {
         let (digest, length, names) =
             scan::digest_open_with(&mut out, &needles, &mut scratch.in_buf)?;
@@ -1319,8 +1325,7 @@ fn stage_file(
                 {
                     touch_path_now(&existing);
                     drop(out);
-                    let _ = fs::remove_file(&temp);
-                    staged.temp = None;
+                    staged.discard_temp();
                     staged.packed = packed;
                     staged.stored = meta.len();
                     return Ok((staged, Some((final_stamp, digest))));
@@ -1352,8 +1357,7 @@ fn stage_file(
                 {
                     touch_path_now(&existing);
                     drop(out);
-                    let _ = fs::remove_file(&temp);
-                    staged.temp = None;
+                    staged.discard_temp();
                     staged.packed = packed;
                     staged.stored = meta.len();
                     return Ok((staged, Some((final_stamp, digest))));
@@ -1384,10 +1388,9 @@ fn stage_file(
                 )?;
                 touch_path_now(&existing);
                 drop(out);
-                let _ = fs::remove_file(&temp);
+                staged.discard_temp();
                 staged.digest = digest;
                 staged.names = names;
-                staged.temp = None;
                 staged.packed = packed;
                 staged.stored = meta.len();
                 return Ok((staged, Some((final_stamp, digest))));
@@ -1874,7 +1877,6 @@ impl Store {
                     .min(unique.len());
                 let each = unique.len().div_ceil(threads);
                 let failed = std::sync::atomic::AtomicBool::new(false);
-                static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let lanes: Vec<Vec<FetchedObj>> = std::thread::scope(|scope| {
                     let handles: Vec<_> = unique
                         .chunks(each)
@@ -1888,28 +1890,21 @@ impl Store {
                                     if failed.load(std::sync::atomic::Ordering::Relaxed) {
                                         return got;
                                     }
-                                    let id =
-                                        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    let tmp = dir
-                                        .join("objects")
-                                        .join(format!("remote-{}-{id}", std::process::id()));
                                     match remote.fetch_object_to(
                                         &digest,
-                                        &tmp,
+                                        &dir.join("objects"),
                                         expected_size,
                                         keep_packed,
                                     ) {
-                                        Ok(Some((size, stored, packed))) => {
+                                        Ok(Some((tmp, size, stored, packed))) => {
                                             got.push((digest, tmp, size, stored, packed));
                                         }
                                         Ok(None) => {
-                                            let _ = fs::remove_file(&tmp);
                                             failed
                                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                                             return got;
                                         }
                                         Err(e) => {
-                                            let _ = fs::remove_file(&tmp);
                                             crate::command::log(
                                                 "remote",
                                                 format_args!("object fetch failed: {e:#}"),
@@ -5150,6 +5145,17 @@ mod tests {
     }
 
     #[test]
+    fn clone_probes_leave_preexisting_names_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir
+            .path()
+            .join(format!("tmp-clone-{}-a", std::process::id()));
+        fs::write(&sentinel, b"other probe").unwrap();
+        let _ = clones(dir.path());
+        assert_eq!(fs::read(sentinel).unwrap(), b"other probe");
+    }
+
+    #[test]
     fn renaming_a_populated_directory_keeps_file_stamps_intact() {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join("target.jato-test");
@@ -5412,6 +5418,15 @@ mod tests {
         assert_eq!(fresh.files, 0);
         drop(fresh);
 
+        // Other PID namespaces can have the same PID. Names beside the
+        // destinations can also belong to the project itself.
+        let siblings = [&a, &b].map(|path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".jato-{}", std::process::id()));
+            let sibling = PathBuf::from(name);
+            fs::write(&sibling, b"unrelated").unwrap();
+            sibling
+        });
         // 3. Overwriting both files in an existing target (`undo` path).
         fs::write(&a, vec![0u8; payload.len()]).unwrap();
         fs::write(&b, vec![1u8; payload.len()]).unwrap();
@@ -5449,6 +5464,9 @@ mod tests {
             .unwrap();
         assert!(!damaged);
         assert_eq!(undone.files, 2);
+        for sibling in siblings {
+            assert_eq!(fs::read(sibling).unwrap(), b"unrelated");
+        }
         assert_eq!(fs::read(&a).unwrap(), payload);
         assert_eq!(fs::read(&b).unwrap(), payload);
         let ma2 = fs::metadata(&a).unwrap();
@@ -5544,6 +5562,27 @@ mod tests {
             !object_path(&cache, &digest2, packed2).exists(),
             "failed commit must not leave moved object file orphaned"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_index_keeps_only_the_environment_between_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let path = dir.join("index-v3.mdbx");
+        let mut index = CommandIndex::default();
+        let store = Store::at(dir.clone()).unwrap();
+        index.retain(&store);
+        drop(store);
+        assert!(Env::open_idle(&path).is_err());
+        let peer = Store::at(dir.clone()).unwrap();
+        let writer = WriteGuard::try_begin(&peer.env, &dir, "test")
+            .unwrap()
+            .unwrap();
+        writer.commit_synced(&peer.env, &peer.stamps).unwrap();
+        drop(peer);
+        index.release();
+        drop(Env::open_idle(&path).unwrap());
     }
 
     #[test]

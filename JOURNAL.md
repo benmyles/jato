@@ -1,12 +1,20 @@
 # Work journal
 
+## 2026-12-12 · measure the work after Cargo exits
+
+A user reported a 129-second gap after Cargo printed `Finished`. Individual writer waits cannot explain how much work overlapped. Each supervised pass now reports consecutive phases from exit collection. Checked cold, restored, edited, failing and repaired builds in a nine-crate project. The original gap remains unattributed.
+
+A run or test now retains the index environment across lookups without keeping a transaction open. On the same host as the paired builds below, load around 170–201, syscall traces of one cold debug run and one single-target test in a nine-crate project showed four synchronous lock-region initializations per command before the change and one each after. Warm repeats had one each in both versions.
+
+Two regression tests reproduced file loss when a filesystem probe or an existing-target restore reused a PID-derived sibling name. Probes now use anonymous files and publishers claim unique names before assuming cleanup responsibility. A rejected remote download leaves no staging file. Running the integration suite with CARGO_BUILD_JOBS=4 exposed an inherited job count in the jobserver test. It now controls all four jobserver variables and exercises the environment override explicitly.
+
 ## 2026-12-12 · share capacity trimming and publish unit plans together
 
 On 0.22.40 a shared host saw 31-second waits. In one 151-second sample with no capacity eviction, sync accounted for 50.5 of 122.2 seconds holding the writer. The following sample included 7,613 evictions. A slow publication alone does not identify the cause. Publication logs now time variant trimming, capacity eviction and file removal separately. A failed sync stays due for the next writer. Two ineffective libmdbx settings required an already open environment and were removed.
 
 Automatic eviction meets the budget immediately and shares the remaining work down to 90% across publications. A test one result over a 2,048-entry budget previously removed 206 equal-sized entries in one transaction. It now removes 64, 64, 64 and 14 across four. A reduced budget still reclaimed all 243 entries needed to fit at once. Metadata permit tests now get a signal after ticket locking. Reading the queue outside the admission lock could remove a ticket still being created.
 
-Two paired cold debug builds on a 64-processor x86_64 Linux 7.3.4 Btrfs host with Rust 1.100.1, load 133–184, used 40 path dependencies and one executable, eight jobs, separate caches, whole builds and busy backoff disabled. Publishing the diagnostic and linked test plans with the unit eliminated all 82 separate plan writes per build. Wall times for 0.22.40 and this change were 11.25 and 8.37 seconds, then 36.72 and 27.81 seconds. Three fresh-target repeats per build each had 44 hits and no writer operations. Every program ran and checked its answer. Waits varied in both directions under load.
+Five paired cold debug builds on a 64-processor x86_64 Linux 7.3.4 Btrfs host with Rust 1.100.1, load 133–235, used 40 path dependencies and one executable, eight jobs, separate caches, whole builds and busy backoff disabled. Publishing both plan families with the unit eliminated all 82 separate plan writes per build. Median cold times were 19.683 s on 0.22.40 and 19.455 s with the change. Three fresh-target repeats per build each had 44 hits and no writer operations, with median times of 5.790 s and 7.154 s respectively. Every program ran and checked its answer. Times varied widely in both directions.
 
 ## 2026-12-11 · checks between saves
 

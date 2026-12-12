@@ -1893,15 +1893,60 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     }
 }
 
-fn note_cargo_exit(name: &str, cargo_started: Instant, status: std::process::ExitStatus) {
+/// Consecutive wall-clock phases, rather than the sum of overlapping
+/// compiler workers. A failed or doubted pass gets its own line too.
+struct AfterCargo<'a> {
+    name: &'a str,
+    start: Instant,
+    last: Instant,
+    phases: String,
+}
+
+impl AfterCargo<'_> {
+    fn mark(&mut self, phase: &str) {
+        use std::fmt::Write;
+        let now = Instant::now();
+        let _ = write!(
+            self.phases,
+            " {phase}_ms={}",
+            now.duration_since(self.last).as_millis()
+        );
+        self.last = now;
+    }
+}
+
+impl Drop for AfterCargo<'_> {
+    fn drop(&mut self) {
+        let message = format!(
+            "after Cargo post_cargo_ms={}{}",
+            self.start.elapsed().as_millis(),
+            self.phases
+        );
+        crate::why::build_event(self.name, &message);
+        log(self.name, message);
+    }
+}
+
+fn note_cargo_exit(
+    name: &str,
+    cargo_started: Instant,
+    status: std::process::ExitStatus,
+) -> AfterCargo<'_> {
+    let start = Instant::now();
     crate::why::build_event(
         name,
         &format!(
             "Cargo ran cargo_ms={} exit={}",
-            cargo_started.elapsed().as_millis(),
+            start.duration_since(cargo_started).as_millis(),
             command::exit_code(status)
         ),
     );
+    AfterCargo {
+        name,
+        start,
+        last: start,
+        phases: String::new(),
+    }
 }
 
 /// Run Cargo completely unwatched (for a target that is already mostly built)
@@ -1966,7 +2011,7 @@ fn supervise_unwatched(
     let accept = server.accept(listener);
     let stops = pass_stops_to(pid);
     let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
-    note_cargo_exit(job.name(), cargo_started, status);
+    let mut after = note_cargo_exit(job.name(), cargo_started, status);
     drop(tokens);
     server.stop.store(true, Ordering::Release);
     server.boost_recorders();
@@ -1976,15 +2021,19 @@ fn supervise_unwatched(
     accept
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
+    after.mark("join_recorders");
     server
         .stores
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    after.mark("flush_stores");
     if let Some(target) = job.roots.path(crate::roots::TARGET) {
         crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
     }
+    after.mark("sweep");
     store.settle();
+    after.mark("settle");
     Ok(command::exit_code(status))
 }
 
@@ -2059,7 +2108,12 @@ pub enum ReadyOutcome {
 /// or touching `target/`. Any miss, edit, missing/stale binary, or transient
 /// `ETXTBSY`/`ENOENT` on `exec` returns `Ok(None)` so the caller falls back
 /// cleanly to the normal locked `session::ready()` path.
-pub fn try_run_fresh(args: &[OsString], at: usize, build_cmds: &[Command]) -> Result<Option<i32>> {
+pub fn try_run_fresh(
+    args: &[OsString],
+    at: usize,
+    build_cmds: &[Command],
+    index: &mut crate::cas::CommandIndex,
+) -> Result<Option<i32>> {
     if std::env::var_os("JATO_RECIPES").is_some() || !crate::direct_exec::can_run_binary(args, at)?
     {
         return Ok(None);
@@ -2100,6 +2154,7 @@ pub fn try_run_fresh(args: &[OsString], at: usize, build_cmds: &[Command]) -> Re
             store.count("saved_ms", cost_ms);
             store.count("direct_exec", 1);
             drop(store);
+            index.release();
             if let Some(code) = crate::direct_exec::exec_resolved_binary(&resolved, true)? {
                 return Ok(Some(code));
             }
@@ -2107,6 +2162,7 @@ pub fn try_run_fresh(args: &[OsString], at: usize, build_cmds: &[Command]) -> Re
             // back to the locked `session::ready()` path.
             return Ok(None);
         }
+        index.retain(&store);
     }
     Ok(None)
 }
@@ -2117,11 +2173,16 @@ pub fn try_run_fresh(args: &[OsString], at: usize, build_cmds: &[Command]) -> Re
 /// recorded as a whole, showing only what is being compiled; the command
 /// itself then runs the verified executable directly when unambiguous, or
 /// falls back to Cargo.
-pub fn ready(cmd: Command, name: &str) -> Result<ReadyOutcome> {
+pub fn ready(
+    cmd: Command,
+    name: &str,
+    index: &mut crate::cas::CommandIndex,
+) -> Result<ReadyOutcome> {
     let begun = Instant::now();
     let Some(mut prepared) = prepare(&cmd, name)? else {
         return Ok(ReadyOutcome::Ready(None));
     };
+    index.retain(&prepared.store);
     let target_lock = lock_target(&mut prepared, name, begun);
     let Prepared {
         job, store, recipe, ..
@@ -2491,7 +2552,7 @@ fn supervise(
         let _ = child.kill();
     }
     let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
-    note_cargo_exit(name, cargo_started, status);
+    let mut after = note_cargo_exit(name, cargo_started, status);
     drop(tokens);
     server.stop.store(true, Ordering::Release);
     server.boost_recorders();
@@ -2499,7 +2560,9 @@ fn supervise(
     accept
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
+    after.mark("join_recorders");
     let report = session.finish();
+    after.mark("observer");
     let ran = Ran {
         code: command::exit_code(status),
         success: status.success(),
@@ -2556,6 +2619,7 @@ fn supervise(
     } else {
         crate::target_lock::CargoLocks::default()
     };
+    after.mark("profile_lock");
     // Cargo runs a compiler again when what it wrote is missing. Nothing
     // else stands between a changed source and what was built from the
     // unchanged one, so it is checked that Cargo did.
@@ -2582,12 +2646,14 @@ fn supervise(
         if let Some(start) = &parts.start {
             start.undo(&job.roots, &report, &parts);
         }
+        after.mark("verify");
         drop(parts);
         server
             .stores
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        after.mark("flush_stores");
         store.count("build_doubted", 1);
         store.settle();
         return Ok(Supervised::Doubted);
@@ -2606,6 +2672,7 @@ fn supervise(
             parts.start.as_ref().filter(|_| !overlapped),
         )?
     {
+        after.mark("verify");
         store.count(
             if job.test_build() {
                 "test_build_rechecked"
@@ -2628,6 +2695,7 @@ fn supervise(
         file.rewind()?;
         io::copy(file, &mut io::stdout())?;
     }
+    after.mark("verify");
     // Flush all pooled compiler stores before recording the whole build so
     // their learned stamps and counters are committed and visible.
     server
@@ -2635,6 +2703,7 @@ fn supervise(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    after.mark("flush_stores");
     let ready_exec = if ran.success {
         crate::direct_exec::finalize(
             &job.roots,
@@ -2646,6 +2715,7 @@ fn supervise(
     } else {
         None
     };
+    after.mark("prepare_exec");
     if overlapped {
         let reason = "another Cargo acquired the target before this build could be recorded";
         store.note_unrecorded(Some(reason));
@@ -2658,11 +2728,14 @@ fn supervise(
     {
         crate::direct_exec::save(&store, &manifest, exec);
     }
+    after.mark("publish_build");
     drop(parts);
     if let Some(target) = job.roots.path(crate::roots::TARGET) {
         crate::sweep::maybe_sweep_target(target, target_lock.is_some(), &mut store);
     }
+    after.mark("sweep");
     store.settle();
+    after.mark("settle");
     Ok(Supervised::Ran(ran.code, ready_exec))
 }
 
