@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-12 · Distinguish script data from Cargo freshness decisions
+
+A real build script read a different project’s dep-info in a shared target. After a source edit the same test selection took two Cargo passes. It now takes one. Require the same test recipe, no borrowed units, a regular unlinked input attributed to a script, and no Cargo read or unattributed use. Deleting the file still fails the script. An unverified dependency still forces a retry. The target report explains which evidence was missing. A similar retry in a large workspace remains unconfirmed.
+
+A clean lockfile failed diagnostic verification after a successful test build. Name the package and target of the plan that could not be verified, in text and JSON. The reason for the mismatch remains open.
+
+## 2026-12-12 · Explain the selected partial restore
+
+A target report showed the first rejected candidate and 13 seconds publishing eight files in a build of 13,635 outputs. It left out why the chosen build needed more work. Include the selection summary already available in the private log. Count timestamp updates and time that pass inside publication. Keep the ordering and timestamp rules unchanged. Exercise a repair in a populated target, a partial restore of a test build and a seed from another command.
+
+## 2026-12-12 · Concurrent staging follow-up
+
+Compared optimized 037c068 and e8ffbaa with `bench/concurrent.py` on x86-64 Linux 7.3.4, 64 logical CPUs, Btrfs and Rust 1.100.1. In each of six rounds both versions ran together, each with four cold debug builds of a generated 96-module binary, separate targets, one private cache per version and the default compiler limit. All 48 executables passed. One-minute load ranged from 117 to 134. Median time to the last build was 9.45 s before and 8.24 s after. Across the 24 targets per version median recorder wait rose from 1.31 s to 2.15 s. The longest wait stayed near 12.1 s. This does not establish an improvement in recorder waits.
+
 ## 2026-12-12 · Spread concurrent staging across directories
 
 Two builds spent 128 and 188 seconds joining recorders after Cargo. Their last messages came from saving incremental compiler state. Every worker created and removed private files in the same directory. A worker now picks one of 256 staging directories when it first needs a temporary file. Each sweep checks the corresponding staging directory for abandoned files with the existing two-hour grace. Disk samples skip these directories. Opaque compiler files also skip the preliminary text read when they can be cloned or packed.

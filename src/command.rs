@@ -2596,10 +2596,38 @@ pub(crate) fn keep_live_tests(
 /// freshness decision. The normal manifest checks still verify the absence.
 /// Keep rejecting records that relied on a pre-existing marker or a link.
 fn inherited_fingerprints(manifest: &Manifest) -> bool {
-    manifest.inputs.iter().any(|i| {
-        i.root == roots::TARGET
-            && (i.state != State::Absent || i.link.is_some())
-            && cargo_dep_marker(&i.path)
+    inherited_marker(manifest, false).is_some()
+}
+
+/// A verified test selection can have read another unit's dep-info as
+/// ordinary script data. The manifest still checks those bytes. They are
+/// never evidence for a compiler, and do not discredit other *outputs*
+/// when we can show that Cargo itself did not read them.
+fn inherited_marker(manifest: &Manifest, same_test: bool) -> Option<&Path> {
+    manifest.inputs.iter().enumerate().find_map(|(at, i)| {
+        if i.root != roots::TARGET
+            || (i.state == State::Absent && i.link.is_none())
+            || !cargo_dep_marker(&i.path)
+        {
+            return None;
+        }
+        let at = at as u32;
+        if same_test
+            && manifest.theirs.is_empty()
+            && i.link.is_none()
+            && matches!(i.state, State::File(_))
+            && manifest.own.binary_search(&at).is_ok()
+            && manifest.cargos.binary_search(&at).is_err()
+            && manifest.read.binary_search(&at).is_err()
+            && manifest.strays.binary_search(&at).is_err()
+            && manifest
+                .scripts
+                .iter()
+                .any(|s| s.inputs.binary_search(&at).is_ok())
+        {
+            return None;
+        }
+        Some(i.path.as_path())
     })
 }
 
@@ -2614,8 +2642,9 @@ pub fn recheck_target_units(job: &Job, report: &Report, start: Option<&Start>) -
     };
     // A build from a populated target can have inherited some of Cargo's
     // freshness decisions without observing the corresponding compilers.
+    let inherited = start.and_then(|s| inherited_marker(&s.manifest, job.test_build() && !s.other));
     let trusted: HashSet<_> = start
-        .filter(|s| !inherited_fingerprints(&s.manifest))
+        .filter(|_| inherited.is_none())
         .into_iter()
         .flat_map(|s| {
             s.manifest
@@ -2648,13 +2677,32 @@ pub fn recheck_target_units(job: &Job, report: &Report, start: Option<&Start>) -
             && !access.own_wrote
             && !trusted.contains(rel)
         {
-            unknown.get_or_insert(path);
+            unknown.get_or_insert((path, rel));
         }
         markers.push(path);
     }
-    let Some(unknown) = unknown else {
+    let Some((unknown, rel)) = unknown else {
         return Ok(false);
     };
+    let explanation = match (start, inherited) {
+        (None, _) => "no verified starting build".to_owned(),
+        (_, Some(path)) => format!(
+            "starting build depends on an existing fingerprint at {}",
+            path.display()
+        ),
+        (Some(s), None)
+            if s.manifest
+                .outputs
+                .iter()
+                .any(|o| o.root == roots::TARGET && o.path == rel) =>
+        {
+            "the selected fingerprint was left out of the restore".to_owned()
+        }
+        _ => "the selected fingerprint was absent from the starting build's outputs".to_owned(),
+    };
+    let detail = format!("rechecking Cargo freshness because {explanation}");
+    job.explain(&detail);
+    log(job.name(), detail);
     // Cargo is about to run a second time and name every selected unit as
     // "Compiling": the person is told why, whatever JATO_LOG says.
     let reason = format!(
@@ -3147,14 +3195,13 @@ pub fn start_from_cached(
     if !replanned.is_empty() {
         store.count("build_replanned", 1);
     }
-    log(
-        job.name(),
-        format_args!(
-            "starting from an earlier build in {} ms: {count} of its {} compilations to make again{differs}{named}{planned}{scripted}",
-            begun.elapsed().as_millis(),
-            manifest.parts.len(),
-        ),
+    let reason = format!(
+        "starting from an earlier build in {} ms: {count} of its {} compilations to make again{differs}{named}{planned}{scripted}",
+        begun.elapsed().as_millis(),
+        manifest.parts.len(),
     );
+    job.explain(&reason);
+    log(job.name(), reason);
     Some(Start {
         preserved_programs: restored.preserved_programs,
         placed: leave.iter().map(|left| !left).collect(),
@@ -4488,17 +4535,16 @@ fn seed_from_in_read(
     ));
     #[cfg(target_os = "linux")]
     crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, Some(&leave));
-    log(
-        job.name(),
-        format_args!(
-            "seeding empty target from another command's build in {} ms: {} of {} files placed, {} of {} compilations left out",
-            begun.elapsed().as_millis(),
-            restored.files,
-            manifest.outputs.len(),
-            count,
-            manifest.parts.len(),
-        ),
+    let reason = format!(
+        "seeding empty target from another command's build in {} ms: {} of {} files placed, {} of {} compilations left out",
+        begun.elapsed().as_millis(),
+        restored.files,
+        manifest.outputs.len(),
+        count,
+        manifest.parts.len(),
     );
+    job.explain(&reason);
+    log(job.name(), reason);
     let placed: Vec<bool> = leave.iter().map(|left| !left).collect();
     let owed = vec![false; manifest.outputs.len()];
     Some(Start {
@@ -8893,7 +8939,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_plain_absent_marker_is_safe_to_ignore() {
+    fn marker_inputs_need_proof_that_cargo_did_not_use_them() {
         for path in [
             "debug/.fingerprint/foo-0123456789abcdef/dep-lib-foo",
             "debug/build/foo/0123456789abcdef/fingerprint/dep-lib-foo",
@@ -8911,6 +8957,23 @@ mod tests {
             manifest.inputs[0].link = None;
             manifest.inputs[0].state = State::File([0; 32]);
             assert!(inherited_fingerprints(&manifest));
+            assert!(inherited_marker(&manifest, true).is_some());
+            manifest.own.push(0);
+            manifest.scripts.push(Script {
+                program: 0,
+                inputs: vec![0],
+                outputs: vec![],
+            });
+            assert!(inherited_marker(&manifest, true).is_none());
+            assert!(inherited_fingerprints(&manifest));
+            manifest.read.push(0);
+            assert!(inherited_marker(&manifest, true).is_some());
+            manifest.read.clear();
+            manifest.theirs.push(0);
+            assert!(inherited_marker(&manifest, true).is_some());
+            manifest.theirs.clear();
+            manifest.inputs[0].link = Some(b"elsewhere".to_vec());
+            assert!(inherited_marker(&manifest, true).is_some());
         }
     }
 

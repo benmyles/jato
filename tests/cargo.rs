@@ -453,6 +453,8 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     }
     assert!(!report.contains("Cargo ran cargo_ms="), "{report}");
     assert!(!report.contains("post_cargo_ms="), "{report}");
+    assert_eq!(recording_field(&report, "retouch_files="), 0, "{report}");
+    assert_eq!(recording_field(&report, "retouch_ms="), 0, "{report}");
     assert_eq!(why(&cold), cold_report);
     let alias = p.temp.path().join("target alias");
     std::os::unix::fs::symlink(&restored, &alias).unwrap();
@@ -466,6 +468,9 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
 
     // The older command finishes last. Its target keeps its result and
     // the newer command still owns the workspace report.
+    // Repair one file in a populated target. Publication must also
+    // give the unchanged target files the same time as the repair.
+    fs::remove_file(restored.join("debug/app")).unwrap();
     let hold = p.temp.path().join("resume");
     let mut replay = p
         .command()
@@ -492,6 +497,11 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     assert!(replay.wait().unwrap().success());
     let report = why(&restored);
     assert!(report.contains("whole-build completion"), "{report}");
+    assert!(recording_field(&report, "retouch_files=") > 0, "{report}");
+    assert!(
+        recording_field(&report, "retouch_ms=") <= recording_field(&report, "publish_ms="),
+        "{report}"
+    );
     let escaped_report = why(&escaped);
     assert!(
         escaped_report.contains("Cargo ran cargo_ms="),
@@ -6354,6 +6364,14 @@ fn unit_ok() { assert_eq!(extra(), 7); }
     );
     let log2_text = fs::read_to_string(&log2).unwrap();
     assert_eq!(p.count("build_seeded"), 1, "{log2_text}\n{}", p.stats());
+    let report = String::from_utf8(
+        success(p.command_in(&c2).args(["why", "--target-dir", "target"])).stdout,
+    )
+    .unwrap();
+    assert!(
+        report.contains("seeding empty target from another command's build"),
+        "{report}"
+    );
     assert_eq!(p.count("build_stored"), 2, "{log2_text}\n{}", p.stats());
     assert!(
         !log2_text.contains("[build_script_build]"),
@@ -6642,6 +6660,71 @@ fn an_absent_fingerprint_does_not_discredit_verified_test_dependencies() {
 }
 
 #[test]
+fn a_fingerprint_read_by_a_script_does_not_discredit_verified_test_units() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    // A different Cargo project has left a real dep-info file in this
+    // target. Only the script looks at it during the test selection.
+    let other = p.temp.path().join("other");
+    write(
+        other.join("Cargo.toml"),
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(other.join("src/lib.rs"), "pub fn other() {}");
+    let target = p.root.join("target");
+    success(
+        p.command_in(&other)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("JATO_DISABLE", "1")
+            .arg("build"),
+    );
+    let marker = files_of(&target)
+        .into_iter()
+        .find(|p| p.ends_with("dep-lib-other"))
+        .unwrap();
+    let marker = target.join(marker);
+    write(
+        p.root.join("leaf/build.rs"),
+        &format!(
+            r#"
+        fn main() {{
+            println!("cargo:rerun-if-changed=build.rs");
+            assert!(!std::fs::read({marker:?}).unwrap().is_empty());
+        }}
+    "#
+        ),
+    );
+    write(
+        p.root.join("src/lib.rs"),
+        "pub fn a() -> String { leaf::value() }",
+    );
+    let args = ["test", "--lib", "--no-run", "-q"];
+    p.run(&args);
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    write(
+        p.root.join("src/lib.rs"),
+        "pub fn b() -> String { leaf::value() }",
+    );
+    p.run(&args);
+    let report = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    assert!(
+        report.contains("partial restore from this recipe"),
+        "{report}"
+    );
+    assert_eq!(report.matches("Cargo ran cargo_ms=").count(), 1, "{report}");
+    assert_eq!(p.count("test_build_rechecked"), 0, "{report}");
+    assert!(marker.is_file());
+    // The script still depends on the bytes it read. Removing the file
+    // must run the script and surface the failed read.
+    fs::remove_file(&marker).unwrap();
+    let failed = p.command().args(args).output().unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("build.rs"));
+}
+
+#[test]
 fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_rebuild() {
     if !observes() {
         return;
@@ -6676,6 +6759,8 @@ fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_reb
     let built = success(p.command().args(args));
     // Cargo ran twice and named every selected unit as "Compiling" the
     // second time: the person is told why, once, with no JATO_LOG set.
+    let report = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    assert!(report.contains("no verified starting build"), "{report}");
     let told = |stderr: &[u8]| {
         String::from_utf8_lossy(stderr)
             .lines()
@@ -7017,6 +7102,11 @@ fn main() {
         report.contains("partial restore from this recipe"),
         "{report}"
     );
+    assert!(
+        report.contains("starting from an earlier build"),
+        "{report}"
+    );
+    assert!(report.contains("compilations to make again"), "{report}");
     assert_eq!(p.count("test_build_rechecked"), rechecked, "{report}");
 
     let target = p.root.join("target");
@@ -12216,6 +12306,9 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
     assert_eq!(skipped["compiler_check"], "incomplete");
     assert_eq!(skipped["fallback_reason"], "structural guard file changed");
     assert_eq!(skipped["guard_path"], "crates/db/build.rs", "{skipped}");
+    assert_eq!(skipped["guard_package"], "db", "{skipped}");
+    assert_eq!(skipped["guard_crate"], "db", "{skipped}");
+    assert_eq!(skipped["guard_target_kind"], "lib", "{skipped}");
     let text = cmd_in(&repo)
         .args([
             "diag",
@@ -12227,7 +12320,8 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
         .unwrap();
     assert_eq!(text.status.code(), Some(2), "{text:?}");
     assert!(
-        String::from_utf8_lossy(&text.stderr).contains("crates/db/build.rs"),
+        String::from_utf8_lossy(&text.stderr)
+            .contains("crates/db/build.rs for package db (lib db)"),
         "{text:?}"
     );
     let out = cmd_in(&repo)

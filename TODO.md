@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- [x] Keep verified test units when a build script reads an unrelated fingerprint. Explain the reason for a second Cargo pass in the target report.
+- [x] Identify the package, crate and target kind for a failed diagnostic guard.
+- [ ] Trace a lockfile mismatch on a clean worktree immediately after a successful test build. Check which dependency plans were refreshed and whether another valid plan was available.
+- [ ] Trace fingerprint coverage when alternating server, BDD and eval builds in the same target after an edit. Include eviction of a previous selection by a sibling worktree.
+
+- [x] Report the selected partial restore and how much of publication went to timestamp updates in `jato why`.
+- [ ] Measure timestamp updates in populated targets on a loaded build server before changing the order or concurrency of those writes.
 - [x] Spread temporary object files across staging directories. Time incremental state recording separately from unit publication and test cleanup during publication.
 - [ ] Compare recorder waits on concurrent large builds with the new staging directories. Check whether state cleanup still dominates after the index writer is released.
 - [ ] Measure time spent linking staged objects before requesting the index writer. Compare bounded parallel linking and cleanup on large compiler sessions, including a crowded filesystem.

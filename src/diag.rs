@@ -4599,11 +4599,18 @@ enum DirectOutcome {
     Fallback(DiagFallback),
 }
 
+struct GuardMismatch {
+    path: PathBuf,
+    package: String,
+    crate_name: String,
+    kind: String,
+}
+
 struct DiagFallback {
     reason: &'static str,
     upstream_crate: Option<String>,
     missing_dependency: Option<PathBuf>,
-    guard_path: Option<PathBuf>,
+    guard: Option<Box<GuardMismatch>>,
 }
 
 impl DiagFallback {
@@ -4612,8 +4619,11 @@ impl DiagFallback {
         if let Some(name) = &self.upstream_crate {
             payload["upstream_crate"] = json!(name);
         }
-        if let Some(path) = &self.guard_path {
-            payload["guard_path"] = json!(path.to_string_lossy());
+        if let Some(guard) = &self.guard {
+            payload["guard_path"] = json!(guard.path.to_string_lossy());
+            payload["guard_package"] = json!(guard.package);
+            payload["guard_crate"] = json!(guard.crate_name);
+            payload["guard_target_kind"] = json!(guard.kind);
         }
         if let Some(path) = &self.missing_dependency {
             payload["missing_dependency"] = json!(path.to_string_lossy());
@@ -4627,7 +4637,7 @@ impl DirectOutcome {
             reason,
             upstream_crate: None,
             missing_dependency: None,
-            guard_path: None,
+            guard: None,
         })
     }
 
@@ -4636,7 +4646,7 @@ impl DirectOutcome {
             reason: "missing upstream workspace CheckPlan",
             upstream_crate: name.map(str::to_owned),
             missing_dependency: None,
-            guard_path: None,
+            guard: None,
         })
     }
 }
@@ -6058,7 +6068,12 @@ fn try_direct_diag(
                     );
                     DirectOutcome::Fallback(DiagFallback {
                         reason: "structural guard file changed",
-                        guard_path: Some(path.clone()),
+                        guard: Some(Box::new(GuardMismatch {
+                            path: path.clone(),
+                            package: plans[idx].package_name.clone(),
+                            crate_name: plans[idx].crate_name.clone(),
+                            kind: plans[idx].target_kind.clone(),
+                        })),
                         upstream_crate: None,
                         missing_dependency: None,
                     })
@@ -6358,7 +6373,7 @@ fn try_direct_diag(
                     reason: "missing dependency object in CAS",
                     upstream_crate: None,
                     missing_dependency: Some(mat_rel),
-                    guard_path: None,
+                    guard: None,
                 }));
             }
             if let Some(parent) = mat_rel.parent() {
@@ -8408,8 +8423,14 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 eprintln!(
                     "Diagnostics incomplete: {reason}. Cargo fallback disabled by --no-fallback."
                 );
-                if let Some(path) = &fallback.guard_path {
-                    eprintln!("Could not verify the recorded input at {}", path.display());
+                if let Some(guard) = &fallback.guard {
+                    eprintln!(
+                        "Could not verify the recorded input at {} for package {} ({} {}).",
+                        guard.path.display(),
+                        guard.package,
+                        guard.kind,
+                        guard.crate_name
+                    );
                 }
                 if let Some(path) = &fallback.missing_dependency {
                     eprintln!(

@@ -564,14 +564,22 @@ pub struct Restored {
     /// there and give them their time.
     pub files: usize,
     pub took: [std::time::Duration; 3],
+    /// Time inside publication spent resetting file times, including
+    /// recording fresh stamps for files that already had the right bytes.
+    retouch: Duration,
+    retouch_files: usize,
 }
 
 impl Restored {
     pub fn phases(&self, outputs: usize) -> String {
         let [prepare, write, publish] = self.took.map(|phase| phase.as_millis());
         format!(
-            "files={}/{} logical_bytes={} prepare_ms={prepare} write_ms={write} publish_ms={publish}",
-            self.files, outputs, self.bytes
+            "files={}/{} logical_bytes={} prepare_ms={prepare} write_ms={write} publish_ms={publish} retouch_files={} retouch_ms={}",
+            self.files,
+            outputs,
+            self.bytes,
+            self.retouch_files,
+            self.retouch.as_millis()
         )
     }
 }
@@ -3555,7 +3563,10 @@ impl Store {
                 }
             }
         }
+        let mut retouch = Duration::ZERO;
+        let mut retouch_files = 0;
         if tree && !todo.is_empty() && (!target_missing || time.is_none()) {
+            let started = std::time::Instant::now();
             // Without a time taken before the sources were looked at, the
             // files get the one the filesystem has now.
             let late = match time {
@@ -3586,12 +3597,14 @@ impl Store {
                         },
                         stamp,
                     ];
+                    retouch_files += 1;
                     unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), times.as_ptr(), 0) };
                     if let Ok(meta) = fs::metadata(dest) {
                         self.remember_output(Stamp::of(&meta), &manifest.outputs[i]);
                     }
                 }
             }
+            retouch = started.elapsed();
         }
         for (at, stamp) in known {
             if let Some(stamp) = stamp {
@@ -3612,6 +3625,8 @@ impl Store {
             bytes,
             files: todo.len(),
             took: [looked, written - looked, begun.elapsed() - written],
+            retouch,
+            retouch_files,
         }))
     }
 
