@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · Shared diagnostic and test directories
+
+Use the same OFD lock for acquisition and cleanup of each temporary directory. Leave unknown names and symbolic links alone. Rate-limit shared cleanup separately for diagnostics and direct tests. Cover overlapping callers, a crash, an early explicit sweep and links to unrelated files.
+
+On a shared 64-thread x86_64 host (Linux 7.3.4, Btrfs, Rust 1.100.1, one-minute load 193 to 187), a private Git library used a warm diagnostic plan and 48 sibling directories. Its shared cache held 1,000 synthetic verdicts and 250 metadata pairs. In 16 alternating pairs of debug Jato invocations, median `diag --no-fallback --json src/lib.rs` time was 1,239 ms before and 76 ms after. Separate strace runs counted 1,750 and zero lines naming the shared diagnostic directory. This measures the repeated scan on this fixture. A request due for cleanup still pays for the scan.
+
+On the same host (load 221 to 193), eight dev-profile test builds with Jato 0.22.44, unpacked debug info and repeated edits to one module left 16 library companion names on 9 inodes. An empty-target hit restored three names, including one from the first session. The test program ran and readelf confirmed the referenced DWARF IDs after every build.
+
 ## 2026-12-12 · Target disk accounting
 
 A Btrfs scan returned partial output and failed after one input disappeared. Count exclusive and shared bytes only after a complete scan. On a private Btrfs target, the single-directory report and `btrfs fi du` both measured 10 MiB total, 2 MiB exclusive and 8 MiB shared. Release the index snapshot before inspecting files. The two-target test exposed a missing tracking record for a Cargo directory with a space. Use its locked location and require a Cargo tag for targets that cannot be relocated. Bound checkout labels at UTF-8 character boundaries.

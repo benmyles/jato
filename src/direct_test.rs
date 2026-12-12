@@ -51,7 +51,6 @@ use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
 use crate::facts::{Facts, ParallelLinker};
 use crate::manifest::{Manifest, State};
 use crate::observe::{Report, Stamp};
-use crate::ofd_lock::{OfdLock, key_offset};
 use crate::roots::{self, Root, Roots};
 use crate::scan::{self, Digest};
 use anyhow::{Context, Result};
@@ -65,7 +64,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -1942,12 +1941,6 @@ fn load_workspace_build_plans(
 
 // ---- isolated per-worktree overlay & shared unit cache ---------------------
 
-struct DirectTestOverlay {
-    dir: PathBuf,
-    _lock: Option<OfdLock>,
-    ephemeral: bool,
-}
-
 fn overlay_dir_name(workspace: &Path) -> String {
     let mut h = blake3::Hasher::new_derive_key("jato direct_test overlay v1");
     h.update(workspace.as_os_str().as_bytes());
@@ -1964,135 +1957,17 @@ fn overlay_max_age_secs() -> u64 {
 const DIRECT_TEST_OVERLAY_INC_MAX_BYTES: u64 = 4 << 30;
 const DIRECT_TEST_OVERLAY_CACHE_MAX_BYTES: u64 = 512 << 20;
 
-impl DirectTestOverlay {
-    fn acquire(cache_dir: &Path, workspace: &Path) -> Result<Self> {
-        let root = cache_dir.join("direct-test");
-        fs::create_dir_all(&root)?;
-        let name = overlay_dir_name(workspace);
-        let offset = key_offset("jato direct_test overlay lock v1", name.as_bytes());
-        if let Ok(Some(lock)) = OfdLock::try_lock(cache_dir, "direct-test-overlay", offset) {
-            let dir = root.join(&name);
-            fs::create_dir_all(dir.join("deps"))?;
-            fs::create_dir_all(dir.join("inc"))?;
-            fs::create_dir_all(dir.join("cache"))?;
-            let _ = fs::write(dir.join(".last-used"), b"");
-            sweep_direct_test_overlay(&dir, SystemTime::now());
-            prune_direct_test_overlays(cache_dir, &root, Some(&name));
-            return Ok(Self {
-                dir,
-                _lock: Some(lock),
-                ephemeral: false,
-            });
-        }
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let dir = root.join(format!("tmp-{}-{id}", std::process::id()));
-        fs::create_dir_all(dir.join("deps"))?;
-        fs::create_dir_all(dir.join("inc"))?;
-        fs::create_dir_all(dir.join("cache"))?;
-        Ok(Self {
-            dir,
-            _lock: None,
-            ephemeral: true,
-        })
+pub(crate) fn overlays() -> crate::overlay::Pool {
+    crate::overlay::Pool {
+        folder: "direct-test",
+        locks: "direct-test-overlay",
+        domain: "jato direct_test overlay lock v1",
+        max_dirs: OVERLAY_MAX_DIRS,
+        max_age: Duration::from_secs(overlay_max_age_secs()),
+        inc_bytes: DIRECT_TEST_OVERLAY_INC_MAX_BYTES,
+        cache_bytes: DIRECT_TEST_OVERLAY_CACHE_MAX_BYTES,
+        prune_shared: prune_shared_units,
     }
-}
-
-impl Drop for DirectTestOverlay {
-    fn drop(&mut self) {
-        if self.ephemeral {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-}
-
-/// Auto-prune `<cache>/direct-test/*` overlays and `<cache>/direct-test/shared/`
-/// LRU unit artifacts, never touching locked overlays.
-pub fn prune_direct_test_overlays(cache_dir: &Path, root: &Path, skip_name: Option<&str>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    let now = SystemTime::now();
-    let max_age = Duration::from_secs(overlay_max_age_secs());
-    let mut persistent: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if skip_name == Some(name_str) || name_str == "shared" {
-            continue;
-        }
-        if let Some(rest) = name_str.strip_prefix("tmp-") {
-            let dead = rest
-                .split('-')
-                .next()
-                .and_then(|p| p.parse::<u32>().ok())
-                .is_some_and(|pid| !crate::sweep::pid_alive(pid));
-            if dead {
-                let _ = fs::remove_dir_all(&path);
-            }
-            continue;
-        }
-        let mtime = fs::metadata(path.join(".last-used"))
-            .or_else(|_| fs::metadata(&path))
-            .and_then(|m| m.modified())
-            .unwrap_or(now);
-        persistent.push((mtime, name_str.to_owned(), path));
-    }
-    persistent.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (idx, (mtime, name, path)) in persistent.into_iter().enumerate() {
-        let over_cap = idx >= OVERLAY_MAX_DIRS;
-        let aged_out = now.duration_since(mtime).unwrap_or_default() >= max_age;
-        if !over_cap && !aged_out {
-            if crate::sweep::overlay_sweep_due(&path, crate::sweep::sweep_interval(), now) {
-                let offset = key_offset("jato direct_test overlay lock v1", name.as_bytes());
-                if let Ok(Some(_lock)) = OfdLock::try_lock(cache_dir, "direct-test-overlay", offset)
-                {
-                    sweep_direct_test_overlay(&path, now);
-                }
-            }
-            continue;
-        }
-        let offset = key_offset("jato direct_test overlay lock v1", name.as_bytes());
-        if let Ok(Some(_lock)) = OfdLock::try_lock(cache_dir, "direct-test-overlay", offset) {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
-    prune_shared_units(&root.join("shared"), now, max_age);
-}
-
-fn sweep_direct_test_overlay(dir: &Path, now: SystemTime) {
-    let interval = crate::sweep::sweep_interval();
-    if !crate::sweep::overlay_sweep_due(dir, interval, now) {
-        return;
-    }
-    let grace = crate::sweep::incremental_grace();
-    let max_age = crate::sweep::incremental_max_age();
-    let keep = usize::from(crate::sweep::keep_incremental() > 0);
-    if keep > 0 || max_age.is_some() {
-        let _ = crate::sweep::sweep_incremental_dir_at(
-            &dir.join("inc"),
-            keep,
-            grace,
-            max_age,
-            Some(DIRECT_TEST_OVERLAY_INC_MAX_BYTES),
-            now,
-        );
-        let _ = crate::sweep::sweep_overlay_cache_at(
-            &dir.join("cache"),
-            keep.max(1),
-            grace,
-            max_age,
-            DIRECT_TEST_OVERLAY_CACHE_MAX_BYTES,
-            now,
-        );
-    }
-    crate::sweep::mark_overlay_swept(dir);
 }
 
 fn prune_shared_units(shared_root: &Path, now: SystemTime, max_age: Duration) {
@@ -2102,7 +1977,12 @@ fn prune_shared_units(shared_root: &Path, now: SystemTime, max_age: Duration) {
     let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for shard in shards.flatten() {
         let sp = shard.path();
-        if !sp.is_dir() {
+        if !crate::sweep::is_real_dir(&sp)
+            || !shard
+                .file_name()
+                .to_str()
+                .is_some_and(|s| crate::overlay::hex_name(s, 2))
+        {
             continue;
         }
         let Ok(dirs) = fs::read_dir(&sp) else {
@@ -2110,7 +1990,11 @@ fn prune_shared_units(shared_root: &Path, now: SystemTime, max_age: Duration) {
         };
         for d in dirs.flatten() {
             let dp = d.path();
-            if !dp.is_dir() {
+            if !crate::sweep::is_real_dir(&dp)
+                || !d.file_name().to_str().is_some_and(|s| {
+                    crate::overlay::hex_name(s, 64) && OsStr::new(&s[..2]) == shard.file_name()
+                })
+            {
                 continue;
             }
             let meta_path = dp.join("unit.meta");
@@ -4087,7 +3971,7 @@ pub fn try_run_direct_test(
 
     // 5. Prepare isolated overlay & materialize any missing clean target_deps
     //    (plus clean CAS-backed target binary if needed in a cold worktree).
-    let overlay = DirectTestOverlay::acquire(&store.dir, &workspace_root)?;
+    let overlay = overlays().acquire(&store.dir, &overlay_dir_name(&workspace_root))?;
     let overlay_deps = overlay.dir.join("deps");
     let overlay_meta = overlay.dir.join("meta");
     let overlay_inc = overlay.dir.join("inc");

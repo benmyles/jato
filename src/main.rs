@@ -33,7 +33,6 @@ mod direct_test {
         _: bool,
     ) {
     }
-    pub fn prune_direct_test_overlays(_: &Path, _: &Path, _: Option<&str>) {}
 }
 #[cfg(not(target_os = "linux"))]
 mod diag {
@@ -158,6 +157,8 @@ mod incremental;
 mod index;
 mod mdbx;
 mod ofd_lock;
+#[cfg(target_os = "linux")]
+mod overlay;
 mod split_debug;
 mod stamps;
 mod storage;

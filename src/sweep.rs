@@ -353,7 +353,7 @@ fn dir_latest_mtime(dir: &Path) -> Option<SystemTime> {
     Some(latest)
 }
 
-fn is_real_dir(path: &Path) -> bool {
+pub(crate) fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
@@ -910,10 +910,6 @@ pub(crate) fn overlay_sweep_due(overlay_dir: &Path, interval: Duration, now: Sys
         Ok(last) => now.duration_since(last).unwrap_or_default() >= interval,
         Err(_) => true,
     }
-}
-
-pub(crate) fn mark_overlay_swept(overlay_dir: &Path) {
-    let _ = fs::write(overlay_dir.join(".last-swept"), b"");
 }
 
 /// Opportunistically sweep `target` after a build finishes, throttled per
@@ -1602,14 +1598,10 @@ pub(crate) fn sweep_tracked_targets_at(
         });
     }
 
+    #[cfg(target_os = "linux")]
     if !dry_run {
-        #[cfg(target_os = "linux")]
-        crate::diag::prune_diag_overlays(&cache_dir, &cache_dir.join("diag"), None);
-        crate::direct_test::prune_direct_test_overlays(
-            &cache_dir,
-            &cache_dir.join("direct-test"),
-            None,
-        );
+        crate::diag::OVERLAYS.prune(&cache_dir, None);
+        crate::direct_test::overlays().prune(&cache_dir, None);
     }
 
     entries.sort_by(|a, b| {

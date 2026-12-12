@@ -39,7 +39,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2450,12 +2450,6 @@ impl EditorOverlay {
 
 // ---- isolated per-worktree overlay management ------------------------------
 
-struct DiagOverlay {
-    dir: PathBuf,
-    _lock: Option<OfdLock>,
-    ephemeral: bool,
-}
-
 fn overlay_dir_name(workspace: &Path, is_clippy: bool) -> String {
     let mut h = blake3::Hasher::new_derive_key("jato diag overlay v1");
     h.update(&[u8::from(is_clippy)]);
@@ -2463,135 +2457,16 @@ fn overlay_dir_name(workspace: &Path, is_clippy: bool) -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
-impl DiagOverlay {
-    fn acquire(cache_dir: &Path, workspace: &Path, is_clippy: bool) -> Result<Self> {
-        let root = cache_dir.join("diag");
-        fs::create_dir_all(&root)?;
-        let name = overlay_dir_name(workspace, is_clippy);
-        let offset = key_offset("jato diag overlay lock v1", name.as_bytes());
-        if let Ok(Some(lock)) = OfdLock::try_lock(cache_dir, "diag-overlay", offset) {
-            let dir = root.join(&name);
-            fs::create_dir_all(dir.join("deps"))?;
-            fs::create_dir_all(dir.join("inc"))?;
-            let _ = fs::write(dir.join(".last-used"), b"");
-            sweep_diag_overlay(&dir, SystemTime::now());
-            prune_diag_overlays(cache_dir, &root, Some(&name));
-            return Ok(Self {
-                dir,
-                _lock: Some(lock),
-                ephemeral: false,
-            });
-        }
-        // Concurrent `jato diag` in the exact same worktree: use a private
-        // ephemeral directory so two callers never block or clobber each other.
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let dir = root.join(format!("tmp-{}-{id}", std::process::id()));
-        fs::create_dir_all(dir.join("deps"))?;
-        fs::create_dir_all(dir.join("inc"))?;
-        Ok(Self {
-            dir,
-            _lock: None,
-            ephemeral: true,
-        })
-    }
-}
-
-impl Drop for DiagOverlay {
-    fn drop(&mut self) {
-        if self.ephemeral {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-}
-
-/// Auto-prune `<cache>/diag/*` overlays beyond 64 worktrees or > 7 days idle,
-/// plus dead-PID ephemeral `tmp-*` directories, never touching locked overlays.
-pub fn prune_diag_overlays(cache_dir: &Path, diag_root: &Path, skip_name: Option<&str>) {
-    let Ok(entries) = fs::read_dir(diag_root) else {
-        return;
-    };
-    let now = SystemTime::now();
-    let max_age = Duration::from_secs(DIAG_OVERLAY_MAX_AGE_SECS);
-    let mut persistent: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if skip_name == Some(name_str) || name_str == "shared" {
-            continue;
-        }
-        if let Some(rest) = name_str.strip_prefix("tmp-") {
-            let dead = rest
-                .split('-')
-                .next()
-                .and_then(|p| p.parse::<u32>().ok())
-                .is_some_and(|pid| !crate::sweep::pid_alive(pid));
-            if dead {
-                let _ = fs::remove_dir_all(&path);
-            }
-            continue;
-        }
-        let mtime = fs::metadata(path.join(".last-used"))
-            .or_else(|_| fs::metadata(&path))
-            .and_then(|m| m.modified())
-            .unwrap_or(now);
-        persistent.push((mtime, name_str.to_owned(), path));
-    }
-    persistent.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (idx, (mtime, name, path)) in persistent.into_iter().enumerate() {
-        let over_cap = idx >= DIAG_OVERLAY_MAX_DIRS;
-        let aged_out = now.duration_since(mtime).unwrap_or_default() >= max_age;
-        if !over_cap && !aged_out {
-            if crate::sweep::overlay_sweep_due(&path, crate::sweep::sweep_interval(), now) {
-                let offset = key_offset("jato diag overlay lock v1", name.as_bytes());
-                if let Ok(Some(_lock)) = OfdLock::try_lock(cache_dir, "diag-overlay", offset) {
-                    sweep_diag_overlay(&path, now);
-                }
-            }
-            continue;
-        }
-        let offset = key_offset("jato diag overlay lock v1", name.as_bytes());
-        if let Ok(Some(_lock)) = OfdLock::try_lock(cache_dir, "diag-overlay", offset) {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
-    prune_diag_shared(&diag_root.join("shared"), now, max_age);
-}
-
-fn sweep_diag_overlay(dir: &Path, now: SystemTime) {
-    let interval = crate::sweep::sweep_interval();
-    if !crate::sweep::overlay_sweep_due(dir, interval, now) {
-        return;
-    }
-    let grace = crate::sweep::incremental_grace();
-    let max_age = crate::sweep::incremental_max_age();
-    let keep = usize::from(crate::sweep::keep_incremental() > 0);
-    if keep > 0 || max_age.is_some() {
-        let _ = crate::sweep::sweep_incremental_dir_at(
-            &dir.join("inc"),
-            keep,
-            grace,
-            max_age,
-            Some(DIAG_OVERLAY_INC_MAX_BYTES),
-            now,
-        );
-        let _ = crate::sweep::sweep_overlay_cache_at(
-            &dir.join("cache"),
-            keep.max(1),
-            grace,
-            max_age,
-            DIAG_OVERLAY_CACHE_MAX_BYTES,
-            now,
-        );
-    }
-    crate::sweep::mark_overlay_swept(dir);
-}
+pub(crate) const OVERLAYS: crate::overlay::Pool = crate::overlay::Pool {
+    folder: "diag",
+    locks: "diag-overlay",
+    domain: "jato diag overlay lock v1",
+    max_dirs: DIAG_OVERLAY_MAX_DIRS,
+    max_age: Duration::from_secs(DIAG_OVERLAY_MAX_AGE_SECS),
+    inc_bytes: DIAG_OVERLAY_INC_MAX_BYTES,
+    cache_bytes: DIAG_OVERLAY_CACHE_MAX_BYTES,
+    prune_shared: prune_diag_shared,
+};
 
 /// Auto-prune `<cache>/diag/shared/` portable upstream `.rmeta` cache by LRU
 /// `mtime`, entry count (`DIAG_SHARED_MAX_ENTRIES`), total byte budget
@@ -2604,7 +2479,12 @@ fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
     let mut verdicts: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for shard in shards.flatten() {
         let shard_path = shard.path();
-        if !shard_path.is_dir() {
+        if !crate::sweep::is_real_dir(&shard_path)
+            || !shard
+                .file_name()
+                .to_str()
+                .is_some_and(|s| crate::overlay::hex_name(s, 2))
+        {
             continue;
         }
         let Ok(files) = fs::read_dir(&shard_path) else {
@@ -2613,7 +2493,11 @@ fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
         for f in files.flatten() {
             let path = f.path();
             let ext = path.extension().and_then(OsStr::to_str);
-            if !matches!(ext, Some("rmeta" | "verdict")) {
+            if !matches!(ext, Some("rmeta" | "verdict"))
+                || !path.file_stem().and_then(OsStr::to_str).is_some_and(|s| {
+                    crate::overlay::hex_name(s, 64) && OsStr::new(&s[..2]) == shard.file_name()
+                })
+            {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -6338,7 +6222,7 @@ fn try_direct_diag(
 
     // 4. Prepare isolated per-worktree overlay and materialize any missing
     //    upstream target dependencies (`.rmeta`/`.rlib`/`.so`/`OUT_DIR`) from CAS.
-    let overlay = DiagOverlay::acquire(&store.dir, workspace_root, want_clippy)?;
+    let overlay = OVERLAYS.acquire(&store.dir, &overlay_dir_name(workspace_root, want_clippy))?;
     let overlay_deps = overlay.dir.join("deps");
     let overlay_inc = overlay.dir.join("inc");
     let overlay_target = overlay.dir.join("target");

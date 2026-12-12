@@ -289,6 +289,10 @@ Use `jato stats --target-dir target --json` for one checkout. This implies `--st
 
 On Btrfs, `targets_storage[].exclusive_bytes` is the exclusive column of `btrfs fi du -s --raw`. It estimates file data unique to that target. Compression, snapshots, hard links and concurrent writes affect how much space removal would free. If the measurement is unavailable or incomplete, Jato reports allocated file blocks in `total_bytes`, counting hard links once per target. In 0.22.45 and later, `exclusive_bytes` and `shared_bytes` are then JSON `null` and the text report says `unknown`.
 
+Jato checks for idle diagnostic and direct-test work directories and shared artifacts at most once per pool per `JATO_SWEEP_INTERVAL` (default 300 seconds, capped by that pool's maximum age). Set the interval to zero to check on every request. Explicit `jato sweep` and `jato gc` can check sooner. Concurrent requests for the same worktree use temporary directories protected by file locks, even across PID namespaces. Older temporary directories identified only by PID have no verifiable lock, so automatic cleanup leaves them alone.
+
+Incremental Rust builds with unpacked split debug info can accumulate many `.dwo` filenames. A linked program can still refer to a previous session's filename for unchanged code. Avoid deleting companions by timestamp or session suffix. If you can discard a target, first arrange exclusive access across all its users. A Cargo profile lock alone cannot protect removal of the entire target.
+
 ### Reading a build report
 
 Quiet builds keep this report too. Give `--target-dir` the Cargo target root, such as `target` or `.ci/gate/target`. The command reads the report from the same Jato cache as the build. A later build using another target in the same workspace has its own report. The header gives the workspace, target, command and lookup time. Reports start with 0.22.31 and have bounded retention. A running or interrupted build shows the last phase it reached.
