@@ -25992,7 +25992,19 @@ __cold static int lck_setup_locked(MDBX_env *env) {
   if (unlikely(err != MDBX_SUCCESS))
     return err;
 
+  enum osal_syncmode_bits lck_sync_mode = MDBX_SYNC_DATA | MDBX_SYNC_SIZE;
   if (lck_seize_rc == MDBX_RESULT_TRUE) {
+#if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
+    /* lck_destroy truncates this disposable IPC region after a steady
+     * close. Only an exclusive opener can rebuild it. Local Btrfs maps
+     * are coherent before writeback, including the mutexes initialized
+     * after this flush. Keep the full flush on creation and recovery. */
+    struct statfs fs;
+    uint64_t data_bytes;
+    if (!size && osal_filesize(env->lazy_fd, &data_bytes) == MDBX_SUCCESS && data_bytes &&
+        fstatfs(env->lck_mmap.fd, &fs) == 0 && (uint32_t)fs.f_type == 0x9123683eU /* Btrfs */)
+      lck_sync_mode = MDBX_SYNC_KICK;
+#endif
     size = ceil_powerof2(env->max_readers * sizeof(reader_slot_t) + sizeof(lck_t), globals.sys_pagesize);
     jitter4testing(false);
   } else {
@@ -26044,7 +26056,7 @@ __cold static int lck_setup_locked(MDBX_env *env) {
 #if MDBX_ENABLE_PGOP_STAT
     lck->pgops.wops.weak = 1;
 #endif /* MDBX_ENABLE_PGOP_STAT */
-    err = osal_msync(&env->lck_mmap, 0, (size_t)size, MDBX_SYNC_DATA | MDBX_SYNC_SIZE);
+    err = osal_msync(&env->lck_mmap, 0, (size_t)size, lck_sync_mode);
     if (unlikely(err != MDBX_SUCCESS)) {
       ERROR("initial-%s for lck-file failed, err %d", "msync/fsync", err);
       eASSERT(env, MDBX_IS_ERROR(err));

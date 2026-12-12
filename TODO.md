@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- [ ] Measure the cost of reopening an idle index on Btrfs. Test interrupted writers and check database flushes independently of temporary lock metadata.
+- [ ] Trace the direct diagnostic that reported missing extern or metadata after several minutes. Separate dependency preparation from rustc and identify the unavailable artifact.
+- [ ] Compare shared-cache writer holds and end-of-build flush times across deployed Olo and ShiftUp gates. Break down the remaining time inside publication by object adoption, trim, commit and sync.
+- [ ] Measure the remaining long calls that truncate the lock file on final close. Preserve the final synchronized close protocol.
+- [ ] Investigate the nightly Clippy crash in `shallow_lint_levels_on` if it recurs. Compare native incremental state, a verified restored session and a fresh target with saved state disabled.
 - [ ] Measure unique extents across large split-debug builds and active debug consumers before considering automatic reclamation.
 - [ ] Measure diagnostic and direct-test response times across concurrent large workspaces with warm and expired cleanup intervals.
 - [ ] Check diagnostic coverage of units borrowed from another selection and of sibling plans without a local match.
@@ -14,6 +17,12 @@
 - [ ] Verify a nested cross-build that copies two executables into `OUT_DIR` after a partial restore on a large workspace.
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
 - [ ] Measure second-pass frequency with overlapping BDD selections. Compare remaining rejected markers with verified compiler inputs and outputs.
+
+## 0.22.46
+
+- [x] Measure the cost of reopening an idle index on Btrfs, test interrupted writers and check database flushes independently of temporary lock metadata.
+- [x] Reuse empty compiler search directories and stop on incomplete cleanup before diagnostics and direct tests.
+- [x] Batch pooled compiler store bookkeeping by index, cap each group and report writer wait separately. Exercise rollback and retry.
 
 ## 0.22.45
 

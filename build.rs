@@ -28,6 +28,8 @@ fn main() {
         // One index is shared by processes in different PID namespaces: the
         // mutexes in its lock file must not go by thread ids (jato_mdbx.c).
         .define("JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES", "1")
+        // Reopen an idle index without flushing the temporary IPC header on Btrfs.
+        .define("JATO_MDBX_TRANSIENT_LCK", "1")
         .opt_level(2)
         .warnings(false)
         .compile("jato_mdbx");

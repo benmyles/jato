@@ -6232,23 +6232,9 @@ fn try_direct_diag(
     // `--emit=link` dep-graph edges (which cause `missing optimized MIR`), then
     // stamp `.jato-inc-v2` so clean sessions persist across subsequent calls.
     let inc_v2_marker = overlay_inc.join(DIAG_INC_VERSION_MARKER);
-    if !inc_v2_marker.is_file() {
-        if overlay_inc.exists() {
-            let _ = fs::remove_dir_all(&overlay_inc);
-        }
-        fs::create_dir_all(&overlay_inc)?;
-        let _ = fs::write(&inc_v2_marker, b"v2\n");
-    }
-    // Remove stale `.rmeta`/`.d` files (and per-stem subdirs) from
-    // `overlay/deps` AND stale CAS-materialized files from `overlay/target`
-    // (preserving `inc/` and `cache/`!) so older overlay artifacts can never
-    // shadow `target/` on `-L dependency=`.
-    if overlay_deps.exists() {
-        let _ = fs::remove_dir_all(&overlay_deps);
-    }
-    fs::create_dir_all(&overlay_deps)?;
-    if overlay_target.exists() {
-        let _ = fs::remove_dir_all(&overlay_target);
+    if !fs::symlink_metadata(&inc_v2_marker).is_ok_and(|m| m.is_file()) {
+        crate::overlay::reset_dir(&overlay_inc)?;
+        fs::write(&inc_v2_marker, b"v2\n")?;
     }
 
     let rebuilt_stems: HashSet<&str> = to_run

@@ -291,6 +291,10 @@ On Btrfs, `targets_storage[].exclusive_bytes` is the exclusive column of `btrfs 
 
 Jato checks for idle diagnostic and direct-test work directories and shared artifacts at most once per pool per `JATO_SWEEP_INTERVAL` (default 300 seconds, capped by that pool's maximum age). Set the interval to zero to check on every request. Explicit `jato sweep` and `jato gc` can check sooner. Concurrent requests for the same worktree use temporary directories protected by file locks, even across PID namespaces. Older temporary directories identified only by PID have no verifiable lock, so automatic cleanup leaves them alone.
 
+Direct diagnostics and tests keep empty dependency directories. They clear old dependency files and materialized targets under the overlay lock before using the compiler. Failure to clear a search path stops that fast path.
+
+On Linux Btrfs, the first user reopening an existing idle index with an empty lock file initializes its transient lock header with asynchronous writeback. Creating the database or reopening with a nonempty lock file still uses the full lock-header flush. Database commits and steady syncs follow the same rules in all cases.
+
 Incremental Rust builds with unpacked split debug info can accumulate many `.dwo` filenames. A linked program can still refer to a previous session's filename for unchanged code. Avoid deleting companions by timestamp or session suffix. If you can discard a target, first arrange exclusive access across all its users. A Cargo profile lock alone cannot protect removal of the entire target.
 
 ### Reading a build report
@@ -354,6 +358,8 @@ A whole build and the lookup that lets a different Cargo command start from it a
 If a build takes a long time to return after Cargo prints `Finished`, save `jato why --target-dir DIR` immediately. Each supervised Cargo pass has an `after Cargo` line in the report and in `JATO_LOG`. The interval `post_cargo_ms` starts when Jato collects Cargo’s exit status. It excludes any time between the printed message and that point. An exact restore skips Cargo and has no such line.
 
 The phase times in milliseconds are consecutive. `join_recorders_ms` includes waiting for unfinished compiler requests, `observer_ms` closes observation and `profile_lock_ms` covers acquiring Cargo’s profile locks. `verify_ms` covers checking the result and releasing buffered output. `flush_stores_ms` closes the compiler stores. `prepare_exec_ms` prepares direct execution and `publish_build_ms` includes recording the whole build. `sweep_ms` and `settle_ms` cover target cleanup and final cache bookkeeping. A pass can end early or skip phases. Writer timings can overlap these intervals and one another.
+
+Starting with 0.22.46, compiler stores with pending bookkeeping for the same index share a writer transaction when a Cargo pass ends. A batch holds up to 64 stores and 1,024 queued updates. A larger individual store flushes alone. The target report gives the number of stores with pending work (`flush_pending`), batches attempted (`flush_batches`), time acquiring their writers (`flush_wait_ms`) and failed batches (`flush_failed_batches`). Failed batches keep their updates for individual retries. Writer acquisition time is included in `flush_stores_ms`, which also covers commits, retries and closing the stores.
 
 When `join_recorders_ms` is large, look in `JATO_LOG` for the last `unit recording` and `state recording` lines. A compiler can finish recording its outputs and still be saving incremental state for another checkout. Recorders overlap, so adding their times can overstate the wait.
 

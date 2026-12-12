@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.46
+
+Group pending compiler bookkeeping by index when Cargo finishes. Retry failed batches individually. Keep empty compiler search directories and stop on incomplete cleanup. On Linux Btrfs, reopen a clean idle index without a synchronous flush of the transient lock header. Traces confirmed full lock flushes at creation and after a writer died, and unchanged database syncs.
+
+Formatting and Clippy passed. The default, kernel-only and packed locked suites each passed 191 unit tests, 209 Cargo integration tests and the mount check in 40 fresh processes with mold 3.0.0 and nightly-2026-11-14 available. Two rounds of three concurrent dev builds with and without the compiler limit produced 12 programs that each verified 15 dependencies.
+
+Alternated optimized builds in a private 96-package Git workspace on a shared 64-thread x86_64 host with Btrfs, Linux 7.3.4 and Rust 1.100.1. Over 48 pairs per file, warm `diag --no-fallback --json` went from 311 to 115 ms median for a leaf and 233 to 104 ms for a library with 94 dependencies. The 95th percentiles went from 2,479 to 222 ms and 2,729 to 175 ms. Compared 0.22.45 with the lock and directory changes alone at one-minute loads of 214 to 312.
+
+On the same host, alternated the candidate before and after batching for ten pairs of dev-profile `check -j8` runs per condition. Each restored 95 crates from an aged private cache into an empty target with whole builds disabled. Without competitors in that cache, eight bookkeeping transactions became one. Median flush time rose from 501 to 817 ms at loads of 162 to 268. With three synthetic competitors each holding the writer for 25 ms at a time, median aggregate writer wait fell from 316 to 63 ms at loads of 133 to 171. Median sync time rose from 286 to 710 ms and total flush time went from 801 to 826 ms. Check the full flush in shared builds before drawing conclusions about end-to-end latency.
+
+Nightly Clippy with incremental verification, eight compiler threads and mold passed six runs per version on 0.22.43 and the candidate, including three restores each across two checkouts. The reported unstable lint fingerprint did not recur in this fixture.
+
 ## 2026-12-12 · Jato 0.22.45
 
 Measure one target with `jato stats --target-dir DIR`, keep disk walks outside the index snapshot and report when extent sharing is unknown. Protect temporary diagnostic and direct-test directories with locks and avoid scanning the shared cache on every invocation.

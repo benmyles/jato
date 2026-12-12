@@ -744,6 +744,14 @@ impl CommandIndex {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct FlushStats {
+    pub pending: usize,
+    pub batches: usize,
+    pub wait: Duration,
+    pub failed: usize,
+}
+
 pub struct Store {
     env: Env,
     tables: Tables,
@@ -4562,33 +4570,73 @@ impl Store {
         self.flush();
     }
 
+    fn pending_updates(&self) -> usize {
+        self.counts.len() + self.used.len() + self.noted.len()
+    }
+
     pub fn flush(&mut self) {
-        if self.counts.is_empty() && self.used.is_empty() && self.noted.is_empty() {
-            return;
+        Self::flush_pool(std::slice::from_mut(self));
+    }
+
+    /// Compiler stores used by one Cargo command share the same index. At
+    /// shutdown, avoid a separate trip through the global writer queue for
+    /// each one. Never combine different environments or grow a transaction
+    /// without bound. An oversized store still flushes on its own as before.
+    pub(crate) fn flush_pool(mut stores: &mut [Self]) -> FlushStats {
+        const MAX_UPDATES: usize = 1024;
+        const MAX_STORES: usize = 64;
+        let mut stats = FlushStats::default();
+        while let Some(start) = stores.iter().position(|s| s.pending_updates() != 0) {
+            let remaining = &mut stores[start..];
+            let first = &remaining[0];
+            let mut updates = first.pending_updates();
+            let mut len = 1;
+            stats.pending += 1;
+            for next in remaining.iter().take(MAX_STORES).skip(1) {
+                let n = next.pending_updates();
+                if updates + n > MAX_UPDATES || !first.env.same_index(&next.env) {
+                    break;
+                }
+                stats.pending += usize::from(n != 0);
+                updates += n;
+                len += 1;
+            }
+            let (batch, rest) = remaining.split_at_mut(len);
+            stats.batches += 1;
+            if let Err(e) = Self::flush_batch(batch, &mut stats.wait) {
+                // No store has been cleared. Drop will retry each one alone.
+                stats.failed += 1;
+                crate::command::log("cache", format_args!("could not flush bookkeeping: {e:#}"));
+            }
+            stores = rest;
         }
+        stats
+    }
+
+    fn flush_batch(stores: &mut [Self], wait: &mut Duration) -> Result<()> {
+        let first = &stores[0];
+        let requested = std::time::Instant::now();
+        let writer = WriteGuard::begin(&first.env, &first.dir, "bookkeeping");
+        *wait += requested.elapsed();
+        let mut wg = writer?;
         let time = now();
-        let result = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir, "bookkeeping")?;
+        for store in stores.iter() {
             index::write_bookkeeping(
                 &mut wg.tx,
-                &self.tables,
-                &self.counts,
-                &self.used,
-                &self.noted,
+                &first.tables,
+                &store.counts,
+                &store.used,
+                &store.noted,
                 time,
             )?;
-            wg.commit_synced(&self.env, &self.stamps)
-        })();
-        match result {
-            Ok(()) => {
-                self.counts.clear();
-                self.used.clear();
-                self.noted.clear();
-            }
-            Err(e) => {
-                crate::command::log("cache", format_args!("could not flush bookkeeping: {e:#}"))
-            }
         }
+        wg.commit_synced(&first.env, &first.stamps)?;
+        for store in stores {
+            store.counts.clear();
+            store.used.clear();
+            store.noted.clear();
+        }
+        Ok(())
     }
 
     /// Evict down to `requested` bytes (or to the budget) and sweep any strays,
@@ -6018,6 +6066,67 @@ mod tests {
         );
         assert_eq!(headroom_deficit(Some(1024), || Some((4096, 256))), 768);
         assert_eq!(headroom_deficit(Some(1024), || Some((4096, 2048))), 0);
+    }
+
+    #[test]
+    fn compiler_stores_share_a_bounded_flush_only_with_the_same_index() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || Store::at(root.path().join("cache")).unwrap();
+        let reader = open();
+        let other = Store::at(root.path().join("other")).unwrap();
+        let mut pool = [open(), open(), open(), other];
+        let before = reader.data_version();
+        pool[0].count("test_counter", 2);
+        pool[0].note_now(&[1; 32]);
+        // The idle store between two pending stores needs no transaction.
+        pool[2].count("test_counter", 3);
+        pool[2].note_now(&[2; 32]);
+        pool[3].count("test_counter", 7);
+        pool[3].note_now(&[3; 32]);
+        let stats = Store::flush_pool(&mut pool);
+        assert_eq!((stats.pending, stats.batches, stats.failed), (3, 2, 0));
+        assert_eq!(reader.data_version(), before + 1);
+        let count = |s: &Store| {
+            index::get_counter_ro(&s.env.begin_ro().unwrap(), &s.tables, b"test_counter").unwrap()
+        };
+        assert_eq!(count(&reader), 5);
+        assert_eq!(count(&pool[3]), 7);
+        assert!(reader.seconds_since_note(&[1; 32]).is_some());
+        assert!(reader.seconds_since_note(&[2; 32]).is_some());
+        assert!(reader.seconds_since_note(&[3; 32]).is_none());
+        assert!(pool[3].seconds_since_note(&[3; 32]).is_some());
+        assert_eq!(Store::flush_pool(&mut pool).batches, 0);
+
+        // An oversized store occupies a transaction by itself.
+        pool[0].used.resize(1025, [0; 32]);
+        pool[1].count("test_counter", 8);
+        pool[2].count("test_counter", 9);
+        let stats = Store::flush_pool(&mut pool);
+        assert_eq!((stats.pending, stats.batches, stats.failed), (3, 2, 0));
+        drop(pool);
+        assert_eq!(count(&reader), 22);
+    }
+
+    #[test]
+    fn failed_compiler_flush_rolls_back_and_preserves_each_stores_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || Store::at(root.path().join("cache")).unwrap();
+        let reader = open();
+        let mut pool = [open(), open()];
+        pool[0].note_now(&[1; 32]);
+        pool[1].note_now(&[2; 32]);
+        // Reject the final write after both notes have been staged.
+        pool[1].count(&"x".repeat(65536), 1);
+        let stats = Store::flush_pool(&mut pool);
+        assert_eq!((stats.pending, stats.batches, stats.failed), (2, 1, 1));
+        for id in [1, 2] {
+            assert!(reader.seconds_since_note(&[id; 32]).is_none());
+        }
+        pool[1].counts.clear();
+        drop(pool);
+        for id in [1, 2] {
+            assert!(reader.seconds_since_note(&[id; 32]).is_some());
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -371,6 +371,11 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
         .lines()
         .find(|line| line.contains("after Cargo post_cargo_ms="))
         .unwrap();
+    assert_eq!(recording_field(timing, "flush_failed_batches="), 0);
+    assert!(recording_field(timing, "flush_batches=") <= recording_field(timing, "flush_pending="));
+    assert!(
+        recording_field(timing, "flush_wait_ms=") <= recording_field(timing, "flush_stores_ms=")
+    );
     let phases: u64 = [
         "join_recorders_ms=",
         "observer_ms=",

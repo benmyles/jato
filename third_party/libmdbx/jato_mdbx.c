@@ -4,6 +4,12 @@
  *
  * Changes to mdbx.c (keep them when the amalgamation is replaced):
  *
+ * - JATO_MDBX_TRANSIENT_LCK uses asynchronous writeback of the lock
+ *   header in lck_setup_locked when an exclusive opener of an existing
+ *   database on Linux Btrfs finds an empty lock file. A clean final
+ *   close truncates this file to zero. No data or metadata page of
+ *   the database is covered by this change.
+ *
  * - JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES, which build.rs defines, leaves
  *   PTHREAD_PRIO_INHERIT and PTHREAD_MUTEX_ERRORCHECK off the two mutexes
  *   kept in the lock file (lck_init: the reader table's and the

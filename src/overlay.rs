@@ -42,6 +42,18 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Prepare a clean compiler search directory under the live overlay lock.
+/// A warm leaf verdict often leaves the directory completely empty. Keep
+/// that directory and propagate cleanup errors before rustc can use it.
+pub(crate) fn reset_dir(path: &Path) -> io::Result<()> {
+    ensure_dir(path)?;
+    if fs::read_dir(path)?.next().transpose()?.is_some() {
+        fs::remove_dir_all(path)?;
+        fs::create_dir(path)?;
+    }
+    Ok(())
+}
+
 fn mark(path: &Path) -> io::Result<()> {
     fs::OpenOptions::new()
         .write(true)
@@ -84,7 +96,17 @@ impl Pool {
             self.temporary(cache, &root)?
         };
         mark(&overlay.dir.join(".last-used"))?;
-        for subdir in ["deps", "inc", "cache"] {
+        // Stale dependency metadata or a previously materialized target
+        // can shadow the verified files in the user's real target.
+        reset_dir(&overlay.dir.join("deps"))?;
+        let target = overlay.dir.join("target");
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(target)?,
+            Ok(_) => bail!("invalid overlay target at {}", target.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        for subdir in ["inc", "cache"] {
             ensure_dir(&overlay.dir.join(subdir))?;
         }
         if !overlay.ephemeral {
@@ -230,6 +252,47 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     const NAME: &str = "0123456789abcdef";
+
+    #[test]
+    fn warm_overlay_reuses_empty_deps_and_clears_stale_search_paths() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        for pool in [crate::diag::OVERLAYS, crate::direct_test::overlays()] {
+            let acquire = || pool.acquire(tmp.path(), NAME);
+            let overlay = acquire().unwrap();
+            let deps = overlay.dir.join("deps");
+            let target = overlay.dir.join("target");
+            let inc = overlay.dir.join("inc/session");
+            let cache = overlay.dir.join("cache/kept");
+            fs::write(&inc, b"state").unwrap();
+            fs::write(&cache, b"kept").unwrap();
+            let original = fs::File::open(&deps).unwrap();
+            drop(overlay);
+
+            let overlay = acquire().unwrap();
+            assert_eq!(
+                original.metadata().unwrap().ino(),
+                deps.metadata().unwrap().ino()
+            );
+            fs::create_dir(deps.join("old")).unwrap();
+            fs::write(deps.join("old/stale.rmeta"), b"stale").unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("stale.rlib"), b"stale").unwrap();
+            drop(overlay);
+
+            let overlay = acquire().unwrap();
+            assert!(fs::read_dir(&deps).unwrap().next().is_none());
+            assert!(!target.exists());
+            assert!(inc.is_file() && cache.is_file());
+            // An obstruction must stop the fast path instead of silently
+            // keeping part of an old target in the compiler search path.
+            fs::write(&target, b"obstruction").unwrap();
+            drop(overlay);
+            assert!(acquire().is_err());
+            assert!(target.is_file());
+        }
+    }
 
     #[test]
     fn prune_obeys_overlay_locks_and_leaves_unowned_directories_alone() {

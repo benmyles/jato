@@ -1934,6 +1934,23 @@ struct AfterCargo<'a> {
 }
 
 impl AfterCargo<'_> {
+    fn flush_stores(&mut self, server: &Server) {
+        use std::fmt::Write;
+        let mut stores =
+            std::mem::take(&mut *server.stores.lock().unwrap_or_else(|e| e.into_inner()));
+        let stats = Store::flush_pool(&mut stores);
+        drop(stores);
+        self.mark("flush_stores");
+        let _ = write!(
+            self.phases,
+            " flush_pending={} flush_batches={} flush_wait_ms={} flush_failed_batches={}",
+            stats.pending,
+            stats.batches,
+            stats.wait.as_millis(),
+            stats.failed
+        );
+    }
+
     fn mark(&mut self, phase: &str) {
         use std::fmt::Write;
         let now = Instant::now();
@@ -2053,12 +2070,7 @@ fn supervise_unwatched(
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     after.mark("join_recorders");
-    server
-        .stores
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    after.mark("flush_stores");
+    after.flush_stores(&server);
     if let Some(target) = target_lock {
         target.sweep(&mut store);
     }
@@ -2679,12 +2691,7 @@ fn supervise(
         }
         after.mark("verify");
         drop(parts);
-        server
-            .stores
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        after.mark("flush_stores");
+        after.flush_stores(&server);
         store.count("build_doubted", 1);
         store.settle();
         return Ok(Supervised::Doubted);
@@ -2704,6 +2711,7 @@ fn supervise(
         )?
     {
         after.mark("verify");
+        after.flush_stores(&server);
         store.count(
             if job.test_build() {
                 "test_build_rechecked"
@@ -2729,12 +2737,7 @@ fn supervise(
     after.mark("verify");
     // Flush all pooled compiler stores before recording the whole build so
     // their learned stamps and counters are committed and visible.
-    server
-        .stores
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    after.mark("flush_stores");
+    after.flush_stores(&server);
     parts.ready_exec = if ran.success {
         crate::direct_exec::finalize(
             &job.roots,

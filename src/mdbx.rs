@@ -275,7 +275,6 @@ pub struct EnvInfo {
 }
 
 impl Env {
-    #[cfg(target_os = "linux")]
     pub(crate) fn same_index(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
@@ -1025,6 +1024,52 @@ mod tests {
         });
         let ro = env.begin_ro().unwrap();
         assert_eq!(ro.entries(dbi).unwrap(), 8 * 32);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_index_reopens_after_the_next_writer_dies() {
+        const CHILD: &str = "JATO_TEST_EXIT_DURING_WRITE";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let env = Env::open(Path::new(&path), Geometry::default()).unwrap();
+            let mut rw = env.begin_rw().unwrap();
+            let db = rw.open_or_create_db("kv").unwrap();
+            rw.put(db, b"key", b"uncommitted").unwrap();
+            // Leave both the transaction and the IPC region in use.
+            std::process::exit(77);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index-v3.mdbx");
+        let lock = tmp.path().join("index-v3.mdbx-lck");
+        let open = || Env::open(&path, Geometry::default()).unwrap();
+        {
+            let env = open();
+            let mut rw = env.begin_rw().unwrap();
+            let db = rw.open_or_create_db("kv").unwrap();
+            rw.put(db, b"key", b"committed").unwrap();
+            rw.commit().unwrap();
+            env.sync().unwrap();
+        }
+        assert_eq!(lock.metadata().unwrap().len(), 0);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mdbx::tests::an_idle_index_reopens_after_the_next_writer_dies",
+            ])
+            .env(CHILD, &path)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(77));
+        assert!(lock.metadata().unwrap().len() > 0);
+
+        // Exercise both the first open after a crash and a clean reopen.
+        for _ in 0..2 {
+            let env = open();
+            let ro = env.begin_ro().unwrap();
+            let db = ro.open_db("kv").unwrap();
+            assert_eq!(ro.get(db, b"key").unwrap(), Some(&b"committed"[..]));
+        }
     }
 
     #[cfg(target_os = "linux")]

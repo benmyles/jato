@@ -3979,17 +3979,7 @@ pub fn try_run_direct_test(
     let overlay_cache = overlay.dir.join("cache");
     let shared_root = store.dir.join("direct-test/shared");
 
-    if overlay_deps.exists() {
-        let _ = fs::remove_dir_all(&overlay_deps);
-    }
-    fs::create_dir_all(&overlay_deps)?;
-    if overlay_meta.exists() {
-        let _ = fs::remove_dir_all(&overlay_meta);
-    }
-    fs::create_dir_all(&overlay_meta)?;
-    if overlay_target.exists() {
-        let _ = fs::remove_dir_all(&overlay_target);
-    }
+    crate::overlay::reset_dir(&overlay_meta)?;
 
     let rebuilt_stems: HashSet<&str> = dirty
         .iter()
