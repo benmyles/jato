@@ -7111,6 +7111,63 @@ fn evicted_test_build_can_still_request_its_units_on_the_first_pass() {
 }
 
 #[test]
+fn diag_follows_a_replanned_lockfile_only_for_verified_test_units() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['other']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(p.root.join("other/src/lib.rs"), "pub fn other() {}");
+    let version = |v: &str| {
+        write(
+            p.root.join("other/Cargo.toml"),
+            &format!("[package]\nname='other'\nversion='{v}'\nedition='2021'\n"),
+        );
+        success(
+            Command::new(env!("CARGO"))
+                .current_dir(&p.root)
+                .args(["generate-lockfile", "--offline"]),
+        );
+    };
+    version("0.1.0");
+    write(
+        p.root.join("tests/content.rs"),
+        "#[test] fn content() {assert_eq!(leaf::value(), \"one:none\");}",
+    );
+    let bdd = ["test", "-p", "app", "--test", "content", "--no-run"];
+    let diag = |file: &str| {
+        let out = p
+            .command()
+            .args(["diag", "--json", "--no-fallback", file])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
+    };
+    p.run(&["build", "-p", "other"]);
+    p.run(&bdd);
+    let leaf = "leaf/src/lib.rs";
+    let initial = diag(leaf);
+    assert_eq!(initial["compiler_check"], "passed", "{initial}");
+    version("0.1.1");
+    let before = diag(leaf);
+    assert_eq!(before["guard_path"], "Cargo.lock", "{before}");
+    p.run(&bdd);
+    let why = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    assert!(why.contains("Cargo plans the build again"), "{why}");
+    let after = diag(leaf);
+    assert_eq!(after["compiler_check"], "passed", "{after}\n{why}");
+    assert_eq!(after["source"], "rustc-direct");
+    let other = diag("other/src/lib.rs");
+    assert_eq!(other["compiler_check"], "incomplete", "{other}");
+    version("0.1.2");
+    let changed = diag(leaf);
+    assert_eq!(changed["guard_path"], "Cargo.lock", "{changed}");
+}
+
+#[test]
 fn repeated_test_selection_keeps_real_compiler_probes_fresh() {
     if !observes() {
         return;

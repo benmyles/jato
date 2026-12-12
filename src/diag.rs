@@ -4975,6 +4975,103 @@ fn plan_guard_failure(
     (!watched_env_valid(&plan.watched_env)).then_some(GuardFailure::Environment)
 }
 
+/// Cargo can replan a test after an unrelated package changed without
+/// invoking any compilers. Only refresh local plans for retained units
+/// of that same selection, using the exact old and new observed locks.
+pub(crate) fn refresh_replanned_tests(
+    job: &Job,
+    store: &Store,
+    before: &Manifest,
+    after: &Manifest,
+    retained: impl Iterator<Item = u32>,
+) {
+    let (Some(work), Some(target)) = (job.roots.path(roots::WORK), job.roots.path(roots::TARGET))
+    else {
+        return;
+    };
+    let lock = Path::new("Cargo.lock");
+    let observed = |m: &Manifest| {
+        m.cargos.iter().find_map(|&i| {
+            let input = &m.inputs[i as usize];
+            if input.root == roots::WORK
+                && input.path == lock
+                && input.link.is_none()
+                && m.read.binary_search(&i).is_ok()
+                && let State::File(d) = input.state
+            {
+                Some(d)
+            } else {
+                None
+            }
+        })
+    };
+    let (Some(old), Some(new)) = (observed(before), observed(after)) else {
+        return;
+    };
+    if old == new {
+        return;
+    }
+    let metadata: HashMap<_, _> = retained
+        .map(|i| &before.outputs[i as usize])
+        .filter(|o| {
+            o.root == roots::TARGET
+                && o.encoding == crate::manifest::Encoding::Raw
+                && o.path.extension() == Some(OsStr::new("rmeta"))
+        })
+        .map(|o| (o.path.as_path(), o.digest))
+        .collect();
+    if metadata.is_empty() {
+        return;
+    }
+    let stamps = store.stamps();
+    let mut shared = SharedGuards::default();
+    let mut sources = HashMap::new();
+    let buffers = BTreeMap::new();
+    let mut writes = Vec::new();
+    let now = now_secs();
+    for blob in store.list_check_plans(&plan_ws_prefix_v2(work, false)) {
+        let Some(mut plan) = CheckPlan::decode(&blob) else {
+            continue;
+        };
+        if plan.is_clippy
+            || plan.captured_target_dir != target
+            || now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS
+        {
+            continue;
+        }
+        let rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
+        let Some(&digest) = metadata.get(rel.as_path()) else {
+            continue;
+        };
+        if plan.produced_rmeta_digest != Some(digest) {
+            continue;
+        }
+        let Some(guard) = plan.guard_files.iter_mut().find(|g| {
+            g.rel_path == lock && g.check == GuardCheck::Contents && g.digest == Some(old)
+        }) else {
+            continue;
+        };
+        guard.digest = Some(new);
+        // Validate even the replacement guard against disk. Keep all
+        // source, compiler, environment and build script checks intact.
+        if plan_guard_failure(&plan, work, stamps, false, Some(&mut shared)).is_some()
+            || plan_sources_changed_cached(&plan, work, stamps, &buffers, &mut sources)
+            || digest_file_fast(&target.join(&rel), stamps) != Some(digest)
+        {
+            continue;
+        }
+        plan.recorded_at_secs = now;
+        if let Ok(encoded) = plan.encode() {
+            writes.push((plan_ws_key_v2(work, false, &plan.plan_key_hash()), encoded));
+        }
+    }
+    let refs: Vec<_> = writes
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    store.put_check_plans(&refs);
+}
+
 /// After a successful Cargo fallback (`jato check` / `jato clippy`), Cargo emits
 /// `"compiler-artifact"` JSON with `"fresh": true` for clean upstream workspace
 /// crates it verified fresh without invoking `rustc`. Refresh those plans'

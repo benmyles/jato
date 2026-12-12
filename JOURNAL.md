@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-12 · Refresh the diagnostic lockfile after a verified test build
+
+Updating an unrelated member’s version left the library’s diagnostic plan on the previous lockfile. Cargo replanned and kept the library, so no rustc invocation refreshed it. Reproduced in a seven-package Git workspace and a smaller integration test. After a successful same-selection recording, update only the lockfile guard of matching local plans for retained units. Check the previous and current observations, live metadata digest, sources and other guards. The diagnostic still refuses before the build, for an unrelated package and after the next change.
+
 ## 2026-12-12 · Recheck a test selection after its build is evicted
 
 A server build, BDD build, eval build, server edit and repeat in one target used one pass for the warm BDD selection. Evicting the earlier builds from a private cache reproduced two passes. Keep a bounded compressed list of the fingerprint outputs Cargo examined, with the recipe and a checksum keyed by the build. It can only request work. Check the file under the profile lock as before. The regression takes one pass after eviction, executes the test against a backdated change and leaves the server dependency and eval fingerprints alone. A missing hint can still cost a retry.

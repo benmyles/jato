@@ -4,7 +4,8 @@
 
 - [x] Keep verified test units when a build script reads an unrelated fingerprint. Explain the reason for a second Cargo pass in the target report.
 - [x] Identify the package, crate and target kind for a failed diagnostic guard.
-- [ ] Trace a lockfile mismatch on a clean worktree immediately after a successful test build. Check which dependency plans were refreshed and whether another valid plan was available.
+- [x] Reproduce a stale lockfile guard after a successful test build. Refresh local plans for verified units retained when Cargo replans the same selection.
+- [ ] Measure plan refresh cost for a large workspace after a lockfile change. Check diagnostic coverage of units borrowed from another selection and of sibling plans without a local match.
 - [x] Reproduce a second Cargo pass after alternating server, BDD and eval builds in one target and evicting the previous selection. Keep bounded fingerprint hints after eviction.
 - [ ] Check hint coverage on large selections under concurrent worktree churn. Measure the size distribution and frequency of missing hints.
 

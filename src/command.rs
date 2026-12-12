@@ -7239,6 +7239,22 @@ fn record(
             if job.scope == Scope::Build {
                 note_build(roots, recipe, &key);
             }
+            #[cfg(target_os = "linux")]
+            if job.test_build()
+                && let Some(start) = start
+                && !start.other
+                && !start.replanned.is_empty()
+            {
+                crate::diag::refresh_replanned_tests(
+                    job,
+                    store,
+                    &start.manifest,
+                    &manifest,
+                    kept.iter()
+                        .filter(|(_, borrowed, _)| !borrowed)
+                        .flat_map(|(part, _, _)| part.outputs.iter().copied()),
+                );
+            }
             Ok(manifest)
         }
         Ok(None) => {
