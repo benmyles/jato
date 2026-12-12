@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.44
+
+Retain test selection hints after eviction, report the evidence behind a second pass and refresh local diagnostic lockfile guards for verified test units. Share incremental session recording, spread temporary files across directories and expose link preparation time.
+
+Formatting and Clippy passed. The locked suite passed with default settings, kernel-only observation and packed storage. Each run included 181 unit tests, 208 Cargo tests and the mount check in 40 fresh processes, with mold 3.0.0 and nightly-2026-11-14 available.
+
+The optimized binary built one integration test in a private 96-package Git workspace with 32 modules per package. Changed only an unrelated package’s version and regenerated the lockfile three times. Before each build, direct diagnostics rejected the changed lockfile. Each test build took one Cargo pass, with none of 97 compilations to redo. Direct diagnostics then passed for three retained libraries each time. The unrelated package still failed its guard. The phase containing plan refresh and cleanup took 392, 62 and 66 ms on the shared 64-CPU x86_64 Btrfs host with a one-minute load of 145–155, Linux 7.3.4, rustc 1.100.1, test profile and four Cargo jobs.
+
 ## 2026-12-12 · Share incremental session recording across checkouts
 
 Six concurrent edits could all start saving the same recipe before one session was visible. Claim it without waiting before checking the earlier record. Preserve immediate renewal and independent observed variants. Link and clean up large sessions with at most three helpers per process. Tests exercise different program outputs, rollback with a missing object, retry and cleanup.

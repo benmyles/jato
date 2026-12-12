@@ -2,23 +2,26 @@
 
 ## Unreleased
 
-- [x] Keep verified test units when a build script reads an unrelated fingerprint. Explain the reason for a second Cargo pass in the target report.
-- [x] Identify the package, crate and target kind for a failed diagnostic guard.
-- [x] Reproduce a stale lockfile guard after a successful test build. Refresh local plans for verified units retained when Cargo replans the same selection.
-- [ ] Measure plan refresh cost for a large workspace after a lockfile change. Check diagnostic coverage of units borrowed from another selection and of sibling plans without a local match.
-- [x] Reproduce a second Cargo pass after alternating server, BDD and eval builds in one target and evicting the previous selection. Keep bounded fingerprint hints after eviction.
+- [ ] Check diagnostic coverage of units borrowed from another selection and of sibling plans without a local match.
 - [ ] Check hint coverage on large selections under concurrent worktree churn. Measure the size distribution and frequency of missing hints.
-
-- [x] Report the selected partial restore and how much of publication went to timestamp updates in `jato why`.
 - [ ] Measure timestamp updates in populated targets on a loaded build server before changing the order or concurrency of those writes.
-- [x] Spread temporary object files across staging directories. Time incremental state recording separately from unit publication and test cleanup during publication.
 - [ ] Compare recorder waits on concurrent large builds with the new staging directories. Check whether state cleanup still dominates after the index writer is released.
-- [x] Measure preparation of state links and compare bounded parallel linking and cleanup on a crowded filesystem. Avoid duplicate session publication from concurrent checkouts.
 - [ ] Compare post-Cargo waits on large, unrelated crates and shared recipes in real gates. Check link preparation, work products, cleanup and writer waits separately.
 - [ ] Measure guard validation, compiler and Cargo time separately on a large worktree when a structural input changes.
 - [ ] Verify a nested cross-build that copies two executables into `OUT_DIR` after a partial restore on a large workspace.
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
 - [ ] Measure second-pass frequency with overlapping BDD selections. Compare remaining rejected markers with verified compiler inputs and outputs.
+
+## 0.22.44
+
+- [x] Keep verified test units when a build script reads an unrelated fingerprint. Explain the reason for a second Cargo pass in the target report.
+- [x] Identify the package, crate and target kind for a failed diagnostic guard.
+- [x] Reproduce a stale lockfile guard after a successful test build. Refresh local plans for verified units retained when Cargo replans the same selection.
+- [x] Exercise three lockfile changes in a 96-package Git workspace. Measure the phase containing plan refresh and verify unrelated plans still refuse.
+- [x] Reproduce a second Cargo pass after alternating server, BDD and eval builds in one target and evicting the previous selection. Keep bounded fingerprint hints after eviction.
+- [x] Report the selected partial restore and how much of publication went to timestamp updates in `jato why`.
+- [x] Spread temporary object files across staging directories. Time incremental state recording separately from unit publication and test cleanup during publication.
+- [x] Measure preparation of state links and compare bounded parallel linking and cleanup on a crowded filesystem. Avoid duplicate session publication from concurrent checkouts.
 
 ## 0.22.43
 
