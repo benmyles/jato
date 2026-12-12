@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.45
+
+Measure one target with `jato stats --target-dir DIR`, keep disk walks outside the index snapshot and report when extent sharing is unknown. Protect temporary diagnostic and direct-test directories with locks and avoid scanning the shared cache on every invocation.
+
+Formatting and Clippy passed. Each locked run passed 187 unit tests, 209 Cargo integration tests and the mount check in 40 fresh processes. Ran default, kernel-only and packed configurations with mold 3.0.0 and nightly-2026-11-14 available.
+
+In a private 96-package Git workspace, alternated the optimized 0.22.44 and 0.22.45 binaries for 12 pairs of warm `diag --no-fallback --json` calls per file. Median wall time fell from 312 to 201 ms for a leaf library and from 387 to 229 ms for the library with 94 dependencies. Both binaries rejected the unrelated package with a stale lockfile guard. Both had individual calls over four seconds. The shared x86_64 host ran Linux 7.3.4, Btrfs and Rust 1.100.1 on 64 logical CPUs with one-minute load between 191 and 216.
+
 ## 2026-12-12 · Shared diagnostic and test directories
 
 Use the same OFD lock for acquisition and cleanup of each temporary directory. Leave unknown names and symbolic links alone. Rate-limit shared cleanup separately for diagnostics and direct tests. Cover overlapping callers, a crash, an early explicit sweep and links to unrelated files.
