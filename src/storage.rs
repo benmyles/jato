@@ -217,6 +217,13 @@ pub struct DiskSample {
     pub referenced_bytes: u64,
 }
 
+fn digest_shard(entry: &fs::DirEntry) -> std::io::Result<bool> {
+    let name = entry.file_name();
+    Ok(name.as_encoded_bytes().len() == 2
+        && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+        && entry.file_type()?.is_dir())
+}
+
 fn btrfs_bytes(objects: &Path, helper: &[OsString]) -> Result<(u64, u64)> {
     // Scan digest shards only. Temporary staging files are still owned by a
     // writer and may vanish during the scan. compsize can deduplicate across
@@ -224,11 +231,7 @@ fn btrfs_bytes(objects: &Path, helper: &[OsString]) -> Result<(u64, u64)> {
     let mut shards = Vec::new();
     for entry in fs::read_dir(objects)? {
         let entry = entry?;
-        let name = entry.file_name();
-        if name.as_encoded_bytes().len() != 2
-            || !name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
-            || !entry.file_type()?.is_dir()
-        {
+        if !digest_shard(&entry)? {
             continue;
         }
         for file in fs::read_dir(entry.path())? {
@@ -291,7 +294,7 @@ fn inode_bytes(objects: &Path) -> Result<(u64, u64)> {
     let mut hardlinks = HashSet::new();
     for shard in fs::read_dir(objects)? {
         let shard = shard?;
-        if !shard.file_type()?.is_dir() {
+        if !digest_shard(&shard)? {
             continue;
         }
         for file in fs::read_dir(shard.path())? {
@@ -346,6 +349,9 @@ mod tests {
         fs::set_permissions(&reader, fs::Permissions::from_mode(0o700)).unwrap();
         let objects = dir.path().join("extent reader.objects");
         fs::create_dir_all(objects.join("aa")).unwrap();
+        fs::create_dir(objects.join("stage-aa")).unwrap();
+        fs::write(objects.join("stage-aa/tmp-unit-still-writing"), b"x").unwrap();
+        assert_eq!(inode_bytes(&objects).unwrap(), (0, 0));
         let cmd = [reader.clone().into_os_string()];
         assert_eq!(btrfs_bytes(&objects, &cmd).unwrap(), (0, 0));
         fs::write(objects.join("aa/file"), b"").unwrap();

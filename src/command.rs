@@ -7336,6 +7336,13 @@ pub fn keep_state(
     let Some(directory) = job.facts.incremental.as_ref() else {
         return;
     };
+    let begun = Instant::now();
+    let mut timing = RecordTiming {
+        phase: "lookup",
+        since: begun,
+        fields: String::new(),
+        enabled: env::var_os("JATO_LOG").is_some(),
+    };
     let base = state_recipe(job, recipe);
     let evidence = match &left {
         Left::Seen(_, unit) if crate::accelerated() => crate::incremental::inputs(unit),
@@ -7386,6 +7393,7 @@ pub fn keep_state(
     if fresh {
         return;
     }
+    timing.next("scan");
     let kept: Result<bool, String> = (|| {
         // The one crate directory of this name that fits.
         let prefix = format!("{}-", job.name());
@@ -7468,16 +7476,19 @@ pub fn keep_state(
         // As it is, whatever it holds: no root is looked for in it. Cap
         // threads so concurrent background `keep_state` workers never starve
         // active `rustc` compilations on the machine.
+        timing.next("tables");
         let bin_staged = if bin_refs.is_empty() {
             Vec::new()
         } else {
             store.stage_many_packed(&bin_refs, &Roots::default(), 4)
         };
+        timing.next("work_products");
         let other_staged = if other_refs.is_empty() {
             Vec::new()
         } else {
             store.stage_many_capped(&other_refs, &Roots::default(), true, 4)
         };
+        timing.next("prepare");
         let mut staged = Vec::with_capacity(bin_paths.len() + other_paths.len());
         for (path, digest, size) in adopted {
             let (root, rel) = job.roots.split(&path);
@@ -7534,7 +7545,18 @@ pub fn keep_state(
             replace: if ranked { &[] } else { &earlier },
             origin: (ranked && store.supports_clones()).then_some(session.as_path()),
         };
-        match store
+        if timing.enabled {
+            use std::fmt::Write;
+            let temps = staged.iter().filter(|s| s.has_temp()).count();
+            let _ = write!(
+                timing.fields,
+                " files={} bytes={bytes} read={} temps={temps}",
+                record.saved.len(),
+                staged.len()
+            );
+        }
+        timing.next("publish");
+        let outcome = store
             .commit_with_missing(
                 if ranked {
                     crate::incremental::PRODUCER
@@ -7548,8 +7570,9 @@ pub fn keep_state(
                 &mut staged,
                 secondary,
             )
-            .map_err(|e| format!("commit: {e:#}"))?
-        {
+            .map_err(|e| format!("commit: {e:#}"));
+        timing.next("cleanup");
+        match outcome? {
             crate::cas::CommitOutcome::Stored(_) => {}
             crate::cas::CommitOutcome::TooLarge => {
                 return Err("exceeded half the cache budget".into());
@@ -7560,6 +7583,17 @@ pub fn keep_state(
         }
         Ok(true)
     })();
+    if timing.enabled {
+        timing.next("done");
+        log(
+            job.name(),
+            format_args!(
+                "state recording record_ms={}{}",
+                begun.elapsed().as_millis(),
+                timing.fields
+            ),
+        );
+    }
     match kept {
         Ok(false) => (),
         Ok(true) => {

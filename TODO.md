@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Spread temporary object files across staging directories. Time incremental state recording separately from unit publication and test cleanup during publication.
+- [ ] Compare recorder waits on concurrent large builds with the new staging directories. Check whether state cleanup still dominates after the index writer is released.
+- [ ] Measure time spent linking staged objects before requesting the index writer. Compare bounded parallel linking and cleanup on large compiler sessions, including a crowded filesystem.
 - [ ] Measure guard validation, compiler and Cargo time separately on a large worktree when a structural input changes.
 - [ ] Verify a nested cross-build that copies two executables into `OUT_DIR` after a partial restore on a large workspace.
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.

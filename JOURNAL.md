@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · Spread concurrent staging across directories
+
+Two builds spent 128 and 188 seconds joining recorders after Cargo. Their last messages came from saving incremental compiler state. Every worker created and removed private files in the same directory. A worker now picks one of 256 staging directories when it first needs a temporary file. Each sweep checks the corresponding staging directory for abandoned files with the existing two-hour grace. Disk samples skip these directories. Opaque compiler files also skip the preliminary text read when they can be cloned or packed.
+
+On x86-64 Linux 7.3.4, Btrfs, 64 logical CPUs and one-minute load 145–187, twelve processes each created 80 private 4 KiB files, wrote them, made them read-only, linked them into 64 destination directories and removed the private names. Six alternating pairs gave medians of 1.98 s sharing a staging directory and 0.22 s with a separate directory per process. This isolates filesystem operations. The slowest runs took 12.54 and 1.49 s respectively.
+
+`JATO_LOG` now separates incremental session lookup, scanning, compressed tables, work products, manifest preparation, publication and cleanup. The Cargo checkout test checks the times and file counts alongside renewal and reuse. A private debug build with 96 modules showed time in both staging and publication, including an index sync. A large recorder wait alone does not establish which step was slow.
+
 ## 2026-12-12 · Refresh the locked Serde packages
 
 Cargo warned about yanked 1.0.229 versions during the locked installs. A targeted update moves only serde, serde_core and serde_derive to 1.0.230. Published archives and tags stay unchanged.

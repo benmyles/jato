@@ -343,6 +343,14 @@ fn a_cleared_target_is_restored_and_edits_are_compiled() {
     assert_eq!((hits, misses), (2, 0), "{}", p.stats());
 }
 
+fn recording_field(line: &str, name: &str) -> u64 {
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(name))
+        .unwrap_or_else(|| panic!("{name} missing in {line}"))
+        .parse()
+        .unwrap()
+}
+
 #[test]
 fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     if !observes() {
@@ -363,14 +371,6 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
         .lines()
         .find(|line| line.contains("after Cargo post_cargo_ms="))
         .unwrap();
-    let millis = |timing: &str, name: &str| -> u64 {
-        timing
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix(name))
-            .unwrap_or_else(|| panic!("{name} missing in {timing}"))
-            .parse()
-            .unwrap()
-    };
     let phases: u64 = [
         "join_recorders_ms=",
         "observer_ms=",
@@ -383,9 +383,12 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
         "settle_ms=",
     ]
     .into_iter()
-    .map(|name| millis(timing, name))
+    .map(|name| recording_field(timing, name))
     .sum();
-    assert!(phases <= millis(timing, "post_cargo_ms="), "{timing}");
+    assert!(
+        phases <= recording_field(timing, "post_cargo_ms="),
+        "{timing}"
+    );
     let recording = cold_report
         .lines()
         .find(|line| line.contains("whole-build recording record_ms="))
@@ -406,11 +409,17 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
             "cleanup_ms=",
         ]
         .into_iter()
-        .map(|name| millis(line, name))
+        .map(|name| recording_field(line, name))
         .sum();
-        assert!(phases <= millis(line, "record_ms="), "{line}");
-        assert!(millis(line, "temps=") <= millis(line, "read="), "{line}");
-        assert!(millis(line, "read=") <= millis(line, "outputs="), "{line}");
+        assert!(phases <= recording_field(line, "record_ms="), "{line}");
+        assert!(
+            recording_field(line, "temps=") <= recording_field(line, "read="),
+            "{line}"
+        );
+        assert!(
+            recording_field(line, "read=") <= recording_field(line, "outputs="),
+            "{line}"
+        );
     }
     assert!(
         !cold_report.contains("restored the complete build"),
@@ -4237,6 +4246,30 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
     assert_eq!(p.count("state_given"), 6, "{}", p.stats());
     assert_eq!(p.count("state_saved"), 4, "{}", p.stats());
     let log = fs::read_to_string(&trace).unwrap();
+    let states: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("state recording record_ms="))
+        .collect();
+    assert_eq!(states.len(), 2, "{log}");
+    for line in states {
+        let phases: u64 = [
+            "lookup_ms=",
+            "scan_ms=",
+            "tables_ms=",
+            "work_products_ms=",
+            "prepare_ms=",
+            "publish_ms=",
+            "cleanup_ms=",
+        ]
+        .into_iter()
+        .map(|name| recording_field(line, name))
+        .sum();
+        let field = |name| recording_field(line, name);
+        assert!(phases <= field("record_ms="), "{line}");
+        assert!(field("bytes=") > 0, "{line}");
+        assert!(field("temps=") <= field("read="), "{line}");
+        assert!(field("read=") <= field("files="), "{line}");
+    }
     assert!(log.contains("[index-writer] operation=publish "));
     assert!(
         !log.contains("[index-writer] operation=retire "),

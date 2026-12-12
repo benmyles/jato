@@ -332,6 +332,10 @@ If a build takes a long time to return after Cargo prints `Finished`, save `jato
 
 The phase times in milliseconds are consecutive. `join_recorders_ms` includes waiting for unfinished compiler requests, `observer_ms` closes observation and `profile_lock_ms` covers acquiring Cargo’s profile locks. `verify_ms` covers checking the result and releasing buffered output. `flush_stores_ms` closes the compiler stores. `prepare_exec_ms` prepares direct execution and `publish_build_ms` includes recording the whole build. `sweep_ms` and `settle_ms` cover target cleanup and final cache bookkeeping. A pass can end early or skip phases. Writer timings can overlap these intervals and one another.
 
+When `join_recorders_ms` is large, look in `JATO_LOG` for the last `unit recording` and `state recording` lines. A compiler can finish recording its outputs and still be saving incremental state for another checkout. Recorders overlap, so adding their times can overstate the wait.
+
+For a saved session, `lookup_ms` covers checking earlier records and `scan_ms` covers finding the session and its files. `tables_ms` measures staging compressed compiler tables and `work_products_ms` measures staging the other files. `files` and `bytes` describe the whole session before compression, `read` counts files sent to staging and `temps` counts private files retained for publication. The remaining phases cover preparing the manifest, publishing it and releasing staging files.
+
 When `publish_build_ms` is large, look for `whole-build recording record_ms=` in the target report or `JATO_LOG`. The log also gives `unit recording` times for individual compiler jobs. The fields run in order and stop at the last phase reached.
 
 | Field | Work measured |
@@ -344,6 +348,8 @@ When `publish_build_ms` is large, look for `whole-build recording record_ms=` in
 | `cleanup_ms` | Save local build hints and release staging files. |
 
 `outputs` counts output paths under consideration. Of those, `read` needed a file read and `temps` needed a private staging file on the first attempt. An existing raw or compressed object can satisfy a read without creating a temporary file. When several outputs have identical bytes, workers can share a staging file once they know the digest. The cache limit charges each new object once, even if another command staged the same bytes. Each output retains its own path, encoding and permissions. A retry after eviction still takes a new copy and verifies it against the recorded digest.
+
+Staging workers spread temporary files across up to 256 directories so concurrent builders can create and remove files independently. The rotating cache sweep checks these directories for temporary files left behind for two hours. Disk samples count published object directories only.
 
 Local publishers can hard-link complete staging files into vacant object paths before requesting the writer. Under the lock, Jato checks whether another writer adopted the object and verifies the file identity before indexing it. A missing link or a filesystem without hard links falls back to a locked rename. Normal publication reserves a rotating cleanup scan at most once per second per cache by default. The scan runs outside the writer lock. Cleanup rechecks at most 64 deletion candidates under the lock and defers if another writer is busy.
 

@@ -528,8 +528,8 @@ fn staging_file(dir: &Path, prefix: &str) -> io::Result<(File, PathBuf)> {
 }
 
 impl Staged {
-    fn create_temp(&mut self, dir: &Path) -> io::Result<File> {
-        let (file, path) = staging_file(&dir.join("objects"), "tmp-unit-")?;
+    fn create_temp(&mut self, dir: &Path, scratch: &mut StageScratch<'_>) -> io::Result<File> {
+        let (file, path) = staging_file(scratch.staging_dir(dir)?, "tmp-unit-")?;
         self.temp = Some(path);
         Ok(file)
     }
@@ -867,12 +867,33 @@ impl RestoreScratch {
 /// Reusable per-worker buffers and zstd encoder for `stage_file` / `stage_many`.
 struct StageScratch<'a> {
     batch: Option<&'a Mutex<HashSet<Digest>>>,
+    staging: Option<PathBuf>,
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
     enc: zstd::stream::raw::Encoder<'static>,
 }
 
 impl StageScratch<'_> {
+    // A single busy directory serializes creates and unlinks across all
+    // builders. Pick a bucket per worker, independent of PID namespaces.
+    // Keep private names out of the digest shards, even at zero GC grace.
+    fn staging_dir(&mut self, dir: &Path) -> io::Result<&Path> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        if self.staging.is_none() {
+            let shard = RandomState::new().hash_one(()) as u8;
+            let path = staging_shard(dir, shard);
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+                && let Err(e) = fs::create_dir(&path)
+                && !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+            {
+                return Err(e);
+            }
+            self.staging = Some(path);
+        }
+        Ok(self.staging.as_deref().unwrap())
+    }
+
     // All workers publish together. Only one needs a private copy of a
     // digest, even for different modes or encodings. Each worker still
     // verifies its source and any failure invalidates the whole batch.
@@ -887,6 +908,7 @@ impl StageScratch<'_> {
     fn new() -> io::Result<Self> {
         Ok(Self {
             batch: None,
+            staging: None,
             in_buf: vec![0u8; 256 * 1024],
             out_buf: vec![0u8; 256 * 1024],
             enc: zstd::stream::raw::Encoder::new(PACK_LEVEL)?,
@@ -1259,7 +1281,11 @@ fn stage_file(
     };
     let precheck = !one_pass && !force_temp;
     let mut checked = None;
-    if before.size <= TEXT_LIMIT {
+    // Opaque incremental work products have no roots to rewrite. Hash
+    // them while cloning or packing instead of also reading for text.
+    let inspect_text =
+        before.size < CLONE_FLOOR || (before.size <= TEXT_LIMIT && !needles.is_empty());
+    if inspect_text {
         let mut bytes = Vec::with_capacity(before.size as usize);
         source.read_to_end(&mut bytes)?;
         let names: Vec<bool> = needles
@@ -1291,7 +1317,7 @@ fn stage_file(
             if !force_temp && existing.is_file() {
                 touch_path_now(&existing);
             } else if scratch.claim(staged.digest) {
-                let mut out = staged.create_temp(dir)?;
+                let mut out = staged.create_temp(dir, scratch)?;
                 out.write_all(&stored)?;
                 out.set_permissions(fs::Permissions::from_mode(0o444))?;
             }
@@ -1373,11 +1399,11 @@ fn stage_file(
             return Ok((staged, Some((final_stamp, *digest))));
         }
     }
-    if before.size <= TEXT_LIMIT || precheck {
+    if inspect_text || precheck {
         use std::io::Seek;
         source.rewind()?;
     }
-    let mut out = staged.create_temp(dir)?;
+    let mut out = staged.create_temp(dir, scratch)?;
     let cloned = clone && clone_file(&source, &out).is_ok();
     let (digest, length, names) = if cloned {
         scan::digest_open_with(&mut out, &needles, &mut scratch.in_buf)?
@@ -4891,6 +4917,27 @@ fn temp_pid_dead(name: &str) -> bool {
         .is_some_and(|pid| !crate::sweep::pid_alive(pid))
 }
 
+fn staging_shard(dir: &Path, shard: u8) -> PathBuf {
+    dir.join("objects").join(format!("stage-{shard:02x}"))
+}
+
+// Private names have no PID. Keep the same two-hour crash grace as
+// unsharded staging, independent of the grace for unindexed objects.
+fn sweep_staging_shard(dir: &Path, shard: u8) {
+    let path = staging_shard(dir, shard);
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let now = SystemTime::now();
+    for file in fs::read_dir(path).into_iter().flatten().flatten() {
+        if file.file_name().as_bytes().starts_with(b"tmp-unit-")
+            && entry_older_than(&file, 7200, now)
+        {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
 /// Remove orphaned staging temp files (`tmp-*`, `remote-*`) directly under
 /// `objects/`.
 fn sweep_temp_objects(dir: &Path, grace_secs: Option<u64>) {
@@ -5087,6 +5134,9 @@ impl InlineSweep {
     }
 
     fn run(self, store: &Store) -> Result<()> {
+        for offset in 0..self.count {
+            sweep_staging_shard(&store.dir, (self.start + offset) as u8);
+        }
         let wrapped = self.start == 0 || self.start + self.count >= 256;
         if wrapped || self.grace == 0 {
             sweep_temp_objects(&store.dir, Some(self.grace));
@@ -5135,6 +5185,7 @@ fn sweep_strays(rw: &crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Path) -> Res
     let _ = sweep_legacy_locks(dir, Some(0), None);
     sweep_temp_objects(dir, Some(grace));
     for shard in 0..256 {
+        sweep_staging_shard(dir, shard as u8);
         let path = dir.join("objects").join(format!("{shard:02x}"));
         for file in fs::read_dir(path).into_iter().flatten().flatten() {
             let digest = shard_digest(shard, &file);
@@ -6117,6 +6168,41 @@ mod tests {
     }
 
     #[test]
+    fn private_staging_rotates_with_the_object_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let input = dir.path().join("unit");
+        fs::write(&input, b"output").unwrap();
+        let live = store.stage(&input, &Roots::default()).unwrap();
+        let path = live.temp.as_ref().unwrap();
+        let bucket = path.parent().unwrap();
+        let name = bucket.file_name().unwrap().to_str().unwrap();
+        let shard = u8::from_str_radix(name.strip_prefix("stage-").unwrap(), 16).unwrap();
+        assert_eq!(bucket, staging_shard(&store.dir, shard));
+        let stale = bucket.join("tmp-unit-abandoned");
+        let unrelated = bucket.join("unrelated");
+        for file in [&stale, &unrelated] {
+            File::create(file)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        let sweep = InlineSweep {
+            start: u32::from(shard),
+            count: 1,
+            grace: 0,
+            legacy_pending: false,
+        };
+        sweep.run(&store).unwrap();
+        assert!(!stale.exists());
+        assert!(unrelated.exists());
+        assert_eq!(fs::read(path).unwrap(), b"output");
+        let path = path.clone();
+        drop(live);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn zero_grace_does_not_unlink_live_staging_files() {
         let dir = tempfile::tempdir().unwrap();
         let objects = dir.path().join("objects");
@@ -6975,7 +7061,10 @@ mod tests {
         let mut watch = Inotify::init().unwrap();
         watch
             .watches()
-            .add(dir.join("objects"), WatchMask::CREATE | WatchMask::DELETE)
+            .add(
+                scratch.staging_dir(dir).unwrap(),
+                WatchMask::CREATE | WatchMask::DELETE,
+            )
             .unwrap();
         let mut buffer = [0; 4096];
         let mut events = || match watch.read_events(&mut buffer) {
