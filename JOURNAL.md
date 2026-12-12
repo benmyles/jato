@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-12 · Refresh the locked Serde packages
+
+Cargo warned about yanked 1.0.229 versions during the locked installs. A targeted update moves only serde, serde_core and serde_derive to 1.0.230. Published archives and tags stay unchanged.
+
 ## 2026-12-12 · Jato 0.22.43
 
 Formatting, Clippy with warnings denied, the installer check and the benchmark checks passed. Each local suite (default, kernel-only and packed) passed 177 unit tests, 204 Cargo tests and the mount check in 40 fresh processes with upstream mold and the pinned nightly.
