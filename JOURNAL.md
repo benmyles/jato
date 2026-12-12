@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-12 · exercise a staging lock inherited across fork
+
+The stable CI run at 090f177 found a simulated abandoned stage still present just after the test closed its owner. Another test forking before close can retain the same open file description until exec. A duplicate descriptor reproduced the failure deterministically. The test now checks that the retry and sweep preserve the files until an explicit unlock, then requires immediate reclamation. The test passed 100 repetitions and the full unit suite. Production cleanup is unchanged.
+
+The concurrent follow-up to the publication change ran three worktrees per release-mode binary (cc90e64 and the combined publication), with one private cache per binary. Each worktree built eight libraries and a program from cold, then changed all eight libraries four times. All 30 programs returned the expected sum. Writer requests fell from 310 to 295 over 15 builds per binary. Median wall times were close at 4.27 and 4.19 s. All four traced syncs on the changed binary were time-triggered. The longest spent 1.77 s in MDBX and under 1 µs checking readers. Dev profile, two Cargo jobs per build, six simultaneous builds on 64 x86_64 CPUs, Linux 7.3.4, Btrfs, rustc 1.100.1, one-minute load 127–134.
+
 ## 2026-12-12 · publish execution metadata and test selection with the build
 
 One app build followed by one integration-test build shared a target in a four-package workspace. We changed both the app library and a test-only dependency twice and ran both commands after each edit. Before this change the six builds each requested another writer for execution metadata, and all three test builds also requested one for their selection hints. All nine follow-up requests disappeared. All six executables per version returned the expected results. The hint keeps its manifest-keyed digest and remains advisory. The current command keeps its execution metadata even if recording fails.

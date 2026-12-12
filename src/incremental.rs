@@ -398,7 +398,15 @@ mod tests {
         assert_eq!(sweep().removed_dirs, 0);
         assert!(staging_directory(&inc).is_some());
         assert!(foreign.is_dir());
+        // A sibling test can fork while this file is open. Its descriptor
+        // shares the lock until exec, even after we close our own copy.
+        let inherited = owner.try_clone().unwrap();
         drop(owner);
+        assert!(staging_directory(&inc).is_some());
+        assert!(foreign.join("dep-graph.bin").is_file());
+        assert_eq!(sweep().removed_dirs, 0);
+        // Explicit unlock affects every copy of this open file description.
+        inherited.unlock().unwrap();
         let retry = staging_directory(&inc).unwrap();
         assert!(!foreign.exists());
         fs::create_dir(&foreign).unwrap();
