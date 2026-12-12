@@ -25,6 +25,10 @@
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
 - [ ] Measure second-pass frequency with overlapping BDD selections. Compare remaining rejected markers with verified compiler inputs and outputs.
 
+## 0.22.51
+
+- [x] Avoid repeatedly flushing the temporary lock header on Btrfs after an orderly last close with pending pages. Exercise writer exits before and after commit, mixed versions, a different boot hint and a steady close.
+
 ## 0.22.50
 
 - [x] Protect checks inside `OUT_DIR` when restoring a build script independently of the whole build.

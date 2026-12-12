@@ -319,7 +319,7 @@ Jato checks for idle diagnostic and direct-test work directories and shared arti
 
 Direct diagnostics and tests keep empty dependency directories. They clear old dependency files and materialized targets under the overlay lock before using the compiler. Failure to clear a search path stops that fast path.
 
-On Linux Btrfs, the first user reopening an existing idle index with an empty lock file initializes its transient lock header with asynchronous writeback. Creating the database or reopening with a nonempty lock file still uses the full lock-header flush. Database commits and steady syncs follow the same rules in all cases.
+On Linux Btrfs, Jato writes the temporary lock header back asynchronously when reopening an idle index. A steady close leaves an empty lock file. Starting in 0.22.51, a normal last close with pending database pages leaves a hint valid only for this boot. The next exclusive opener clears it before sharing the index. Creation and recovery without a valid hint still use the full lock-header flush. Database commits, recovery and steady syncs follow the same rules in all cases.
 
 Incremental Rust builds with unpacked split debug info can accumulate many `.dwo` filenames. A linked program can still refer to a previous session's filename for unchanged code. Avoid deleting companions by timestamp or session suffix. If you can discard a target, first arrange exclusive access across all its users. A Cargo profile lock alone cannot protect removal of the entire target.
 

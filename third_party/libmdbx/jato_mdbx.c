@@ -6,9 +6,12 @@
  *
  * - JATO_MDBX_TRANSIENT_LCK uses asynchronous writeback of the lock
  *   header in lck_setup_locked when an exclusive opener of an existing
- *   database on Linux Btrfs finds an empty lock file. A clean final
- *   close truncates this file to zero. No data or metadata page of
- *   the database is covered by this change.
+ *   database on Linux Btrfs finds an empty lock file after a steady
+ *   close or a same-boot hint left by an orderly last close with pending
+ *   pages. Only the last holder, after destroying both mutexes, writes
+ *   the hint into unused alignment padding. Every exclusive opener
+ *   clears it when resetting the header. An interrupted run leaves no
+ *   hint. Database pages, checkpointing and recovery are unchanged.
  *
  * - JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES, which build.rs defines, leaves
  *   PTHREAD_PRIO_INHERIT and PTHREAD_MUTEX_ERRORCHECK off the two mutexes

@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.51
+
+On Btrfs, even a sequence of read-only hits could repeatedly flush the 20 KiB lock header. A normal last close with pending database pages leaves the lock file intact. After both mutexes have been destroyed under exclusive locks, mark that file with the current boot ID in spare alignment bytes. The next exclusive opener clears the hint before initializing the mutexes. Database recovery and page syncs are unchanged.
+
+Traced full header flushes on creation, after a writer exited before or after commit, after a previous-version close and after changes to the hint, header or file size. The following orderly reopens used asynchronous writeback. Eight rounds of interrupted writers and four mixed-version runs of six writers and four readers with 100 transactions each preserved the committed values.
+
+On x86_64 Linux with 64 logical CPUs, Btrfs, rustc 1.100.1 and load 121–149, alternated 96 pairs of warm dev builds for the binary in the 96-package workspace using two private copies of its cache. All 192 restored and ran correctly. Median elapsed time was 225 ms on the .50 candidate and 167 ms with the lock change. Runs over one second fell from 13 to 3. These runs started with pending database pages and no other cache users.
+
+Each local test mode passed 199 unit tests, 225 Cargo tests and 40 fresh processes exercising mounts after worker threads joined. Also checked formatting, Clippy, the installer, the benchmarks and the focused MDBX tests on Rust 1.89.
+
 ## 2026-12-12 · Jato 0.22.50
 
 An edit that added `env!` or `option_env!` failed a direct check for each of three sources. Cargo passed all six cases. Forward ordinary caller variables, hash them for each direct result and record observed workspace settings and build-script exports. Keep an existing read on a dependency guarded when an unforced default changes.

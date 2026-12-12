@@ -24907,6 +24907,24 @@ int lck_upgrade(MDBX_env *env, bool dont_wait) {
   return rc;
 }
 
+#if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
+/* Only used while holding both exclusive locks. The padding following
+ * mlcnt is zeroed before mutex initialization, even by older versions.
+ * It can hold an idle hint after both mutexes have been destroyed, without
+ * changing the lock format. If there is no room, keep the original flush. */
+static inline void *jato_idle_hint(lck_t *lck) {
+  const size_t at = offsetof(lck_t, mlcnt) + sizeof(lck->mlcnt);
+  if (at + sizeof(globals.bootid) > offsetof(lck_t, pgops) || !(globals.bootid.x | globals.bootid.y))
+    return nullptr;
+  return (unsigned char *)lck + at;
+}
+
+static bool jato_btrfs_lck(MDBX_env *env) {
+  struct statfs fs;
+  return fstatfs(env->lck_mmap.fd, &fs) == 0 && (uint32_t)fs.f_type == 0x9123683eU;
+}
+#endif
+
 __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const uint32_t current_pid) {
   eASSERT(env, osal_getpid() == current_pid);
   int rc = MDBX_SUCCESS;
@@ -24933,6 +24951,15 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const uint32
     eASSERT(env, rc == 0);
     if (rc == 0) {
       const bool synced = lck->unsynced_pages.weak == 0;
+#if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
+      /* The ordinary close invalidates the handle's signature. A failed
+       * open or a dead owner must leave the unmarked recovery path. */
+      if (!synced && !env->signature.weak && env->pid == current_pid && env->dxb_mmap.base && jato_btrfs_lck(env)) {
+        void *const hint = jato_idle_hint(lck);
+        if (hint)
+          memcpy(hint, &globals.bootid, sizeof(globals.bootid));
+      }
+#endif
       osal_munmap(&env->lck_mmap);
       if (synced && env->lck_mmap.fd != INVALID_HANDLE_VALUE)
         rc = ftruncate(env->lck_mmap.fd, 0) ? errno : 0;
@@ -25993,18 +26020,10 @@ __cold static int lck_setup_locked(MDBX_env *env) {
     return err;
 
   enum osal_syncmode_bits lck_sync_mode = MDBX_SYNC_DATA | MDBX_SYNC_SIZE;
-  if (lck_seize_rc == MDBX_RESULT_TRUE) {
 #if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
-    /* lck_destroy truncates this disposable IPC region after a steady
-     * close. Only an exclusive opener can rebuild it. Local Btrfs maps
-     * are coherent before writeback, including the mutexes initialized
-     * after this flush. Keep the full flush on creation and recovery. */
-    struct statfs fs;
-    uint64_t data_bytes;
-    if (!size && osal_filesize(env->lazy_fd, &data_bytes) == MDBX_SUCCESS && data_bytes &&
-        fstatfs(env->lck_mmap.fd, &fs) == 0 && (uint32_t)fs.f_type == 0x9123683eU /* Btrfs */)
-      lck_sync_mode = MDBX_SYNC_KICK;
+  const uint64_t previous_size = size;
 #endif
+  if (lck_seize_rc == MDBX_RESULT_TRUE) {
     size = ceil_powerof2(env->max_readers * sizeof(reader_slot_t) + sizeof(lck_t), globals.sys_pagesize);
     jitter4testing(false);
   } else {
@@ -26049,6 +26068,18 @@ __cold static int lck_setup_locked(MDBX_env *env) {
   if (lck_seize_rc == MDBX_RESULT_TRUE) {
     /* If we succeed got exclusive lock, then nobody is using the lock region
      * and we should initialize it. */
+#if defined(JATO_MDBX_TRANSIENT_LCK) && defined(__linux__) && !MDBX_MMAP_NEEDS_JOLT
+    /* A steady close truncates the IPC file. A normal close with pending
+     * data pages instead leaves a same-boot hint. Only the disposable IPC
+     * header gets asynchronous writeback. Data recovery runs as usual. */
+    const void *const hint = jato_idle_hint(lck);
+    uint64_t data_bytes;
+    const bool idle = previous_size == size && hint && lck->magic_and_version == MDBX_LOCK_MAGIC &&
+                      lck->os_and_format == MDBX_LOCK_FORMAT && memcmp(hint, &globals.bootid, sizeof(globals.bootid)) == 0;
+    if ((!previous_size || idle) && osal_filesize(env->lazy_fd, &data_bytes) == MDBX_SUCCESS && data_bytes &&
+        jato_btrfs_lck(env))
+      lck_sync_mode = MDBX_SYNC_KICK;
+#endif
     memset(lck, 0, (size_t)size);
     jitter4testing(false);
     lck->magic_and_version = MDBX_LOCK_MAGIC;

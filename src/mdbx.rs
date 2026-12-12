@@ -1048,36 +1048,52 @@ mod tests {
             std::process::exit(77);
         }
 
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("index-v3.mdbx");
-        let lock = tmp.path().join("index-v3.mdbx-lck");
-        let open = || Env::open(&path, Geometry::default()).unwrap();
-        {
-            let env = open();
-            let mut rw = env.begin_rw().unwrap();
-            let db = rw.open_or_create_db("kv").unwrap();
-            rw.put(db, b"key", b"committed").unwrap();
-            rw.commit().unwrap();
-            env.sync().unwrap();
-        }
-        assert_eq!(lock.metadata().unwrap().len(), 0);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "mdbx::tests::an_idle_index_reopens_after_the_next_writer_dies",
-            ])
-            .env(CHILD, &path)
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(77));
-        assert!(lock.metadata().unwrap().len() > 0);
-
-        // Exercise both the first open after a crash and a clean reopen.
-        for _ in 0..2 {
-            let env = open();
-            let ro = env.begin_ro().unwrap();
-            let db = ro.open_db("kv").unwrap();
-            assert_eq!(ro.get(db, b"key").unwrap(), Some(&b"committed"[..]));
+        for pending in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("index-v3.mdbx");
+            let lock = tmp.path().join("index-v3.mdbx-lck");
+            let open = || Env::open(&path, Geometry::default()).unwrap();
+            let check = || {
+                let env = open();
+                let ro = env.begin_ro().unwrap();
+                let db = ro.open_db("kv").unwrap();
+                assert_eq!(ro.get(db, b"key").unwrap(), Some(&b"committed"[..]));
+            };
+            {
+                let env = open();
+                let mut rw = env.begin_rw().unwrap();
+                let db = rw.open_or_create_db("kv").unwrap();
+                rw.put(db, b"key", b"earlier").unwrap();
+                rw.commit().unwrap();
+                env.sync().unwrap();
+                let mut rw = env.begin_rw().unwrap();
+                rw.put(db, b"key", b"committed").unwrap();
+                rw.commit().unwrap();
+                if !pending {
+                    env.sync().unwrap();
+                }
+            }
+            // Steady closes truncate the lock file. Read-only hits on a
+            // pending commit must leave both the file and the commit intact.
+            for _ in 0..2 {
+                assert_eq!(lock.metadata().unwrap().len() > 0, pending);
+                check();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mdbx::tests::an_idle_index_reopens_after_the_next_writer_dies",
+                ])
+                .env(CHILD, &path)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(77));
+            assert!(lock.metadata().unwrap().len() > 0);
+            check();
+            check();
+            open().sync().unwrap();
+            assert_eq!(lock.metadata().unwrap().len(), 0);
+            check();
         }
     }
 
