@@ -28,14 +28,14 @@ use std::time::{Duration, Instant};
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
 const EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole build v21 arm64 open flags"
+    "jato whole build v22 arm64 open flags"
 } else {
-    "jato whole build v21"
+    "jato whole build v22"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v22 arm64 open flags"
+    "jato whole test build v23 arm64 open flags"
 } else {
-    "jato whole test build v22"
+    "jato whole test build v23"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -43,11 +43,11 @@ pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state var
 /// Earlier direct checks and tests could see only part of a redirected
 /// OUT_DIR. Keep native OUT_DIR fingerprints and Cargo recipes unchanged.
 pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 2;
-/// Single compiler results already record their own observed inputs.
+/// Older compiler records could miss adjacent binary strings after a root.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato command v13 arm64 open flags"
+    "jato command v14 arm64 open flags"
 } else {
-    "jato command v13"
+    "jato command v14"
 };
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
@@ -1967,6 +1967,13 @@ fn cargo_depfile_names(depfile: &Path, artifacts: &[PathBuf]) -> bool {
     })
 }
 
+/// A literal manifest location in the observed dep-info output prevents
+/// relocation. The compiler may have folded it into a number or a branch,
+/// leaving no spelling to find in the object file.
+pub(crate) fn manifest_location(name: &[u8]) -> bool {
+    matches!(name, b"CARGO_MANIFEST_DIR" | b"CARGO_MANIFEST_PATH")
+}
+
 /// Environment variables the compiler says the crate reads.
 fn env_deps(dep_info: &[u8]) -> Vec<Vec<u8>> {
     dep_info
@@ -3813,9 +3820,9 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
 const BUILDS: &str = if cfg!(target_arch = "aarch64") {
-    ".jato-builds-v21-arm64"
+    ".jato-builds-v22-arm64"
 } else {
-    ".jato-builds-v21"
+    ".jato-builds-v22"
 };
 
 const RECENT_BUILDS: usize = 16;
@@ -6060,6 +6067,24 @@ fn record(
             {
                 for name in env_deps(&text) {
                     let value = job.request.env.get(OsStr::from_bytes(&name));
+                    if manifest_location(&name)
+                        && let Some(dir) = value
+                    {
+                        let (id, _) = roots.split(Path::new(dir));
+                        if let Some(root) = roots.path(id)
+                            && !manifest.pins.iter().any(|(p, _)| *p == id)
+                        {
+                            log(
+                                job.name(),
+                                format_args!(
+                                    "its dep-info records {} under {}, so this result is only reused there",
+                                    String::from_utf8_lossy(&name),
+                                    root.display()
+                                ),
+                            );
+                            manifest.pins.push((id, root.to_owned()));
+                        }
+                    }
                     let value = value.map(|v| roots.mark_os(v).into_owned());
                     manifest.env.push((name, value));
                 }
@@ -7274,7 +7299,8 @@ fn record(
     #[cfg(not(target_os = "linux"))]
     let plans = &[];
     let (selected, exec);
-    let secondary = if job.scope == Scope::Build {
+    let requirements = (job.scope == Scope::Build).then(|| BuildRequirements::new(&manifest));
+    let secondary = if let Some(requirements) = &requirements {
         let (env_tag, kind) = build_profile_tag(job);
         selected = if job.verify_target_units() {
             roots
@@ -7291,6 +7317,7 @@ fn record(
             kind,
             selected: selected.as_ref(),
             exec: exec.as_ref(),
+            only_there: requirements.only_there.as_deref(),
         }
     } else {
         RecordIndex::Plans(plans)
@@ -7392,8 +7419,9 @@ fn record(
             if !manifest.pins.is_empty() {
                 store.count("pinned", 1);
             }
-            if job.scope == Scope::Build {
+            if let Some(requirements) = requirements {
                 note_build(roots, recipe, &key);
+                requirements.explain(job, &manifest);
             }
             #[cfg(target_os = "linux")]
             if job.test_build()
@@ -8816,14 +8844,12 @@ pub fn finish(
             store.count(job.counter("uncacheable"), 1);
             let reason = format!("not stored: {why}");
             job.explain(&reason);
-            store.remember_reason(recipe, &reason);
+            store.remember_reason_with_note(
+                recipe,
+                &reason,
+                (job.scope == Scope::Build).then_some(why.as_str()),
+            );
             log(job.name(), &reason);
-        }
-    }
-    if job.scope == Scope::Build {
-        store.note_unrecorded(recorded.as_ref().err().map(String::as_str));
-        if let Ok(manifest) = &recorded {
-            explain_build_requirements(job, store, manifest);
         }
     }
     recorded
@@ -8831,32 +8857,43 @@ pub fn finish(
 
 /// An exact replay must find any target files the build used but did not
 /// supply. Its output can independently require the original root locations.
-fn explain_build_requirements(job: &Job, store: &mut Store, manifest: &Manifest) {
-    let mut files = manifest
-        .inputs
-        .iter()
-        .filter(|input| input.root == roots::TARGET && matches!(input.state, State::File(_)));
-    let first = files.next();
-    let count = usize::from(first.is_some()) + files.count();
-    let example = first.map_or_else(String::new, |input| format!(" example={:?}", input.path));
-    job.explain(&format!(
-        "whole-build prerequisites target_files={count}{example}"
-    ));
-    for (root, label) in [(roots::WORK, "workspace"), (roots::TARGET, "target")] {
-        if let Some((_, path)) = manifest.pins.iter().find(|(id, _)| *id == root) {
-            job.explain(&format!("whole-build location requires {label}={path:?}"));
+struct BuildRequirements {
+    prerequisites: String,
+    only_there: Option<String>,
+}
+
+impl BuildRequirements {
+    fn new(manifest: &Manifest) -> Self {
+        let mut files = manifest
+            .inputs
+            .iter()
+            .filter(|input| input.root == roots::TARGET && matches!(input.state, State::File(_)));
+        let first = files.next();
+        let count = usize::from(first.is_some()) + files.count();
+        let example = first.map_or_else(String::new, |input| format!(" example={:?}", input.path));
+        let only_there = first.map(|input| {
+            format!(
+                "Cargo needed pre-existing target data (files={count}), including {}",
+                input.path.display()
+            )
+        });
+        Self {
+            prerequisites: format!("whole-build prerequisites target_files={count}{example}"),
+            only_there,
         }
     }
-    let why = first.map(|input| {
-        format!(
-            "Cargo needed pre-existing target data (files={count}), including {}",
-            input.path.display()
-        )
-    });
-    if let Some(why) = &why {
-        log(job.name(), why);
+
+    fn explain(self, job: &Job, manifest: &Manifest) {
+        job.explain(&self.prerequisites);
+        for (root, label) in [(roots::WORK, "workspace"), (roots::TARGET, "target")] {
+            if let Some((_, path)) = manifest.pins.iter().find(|(id, _)| *id == root) {
+                job.explain(&format!("whole-build location requires {label}={path:?}"));
+            }
+        }
+        if let Some(why) = &self.only_there {
+            log(job.name(), why);
+        }
     }
-    store.note_only_there(why.as_deref());
 }
 
 /// Note a wait for a place among the running compilers, if there was one

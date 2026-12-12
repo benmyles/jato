@@ -21,7 +21,7 @@ fn continues_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+' | b'@' | b'~')
 }
 
-/// Whether `needle`, a directory path, occurs in `haystack` as that
+/// In text, whether `needle`, a directory path, occurs in `haystack` as that
 /// directory or as the start of a path beneath it.
 pub fn names_path(haystack: &[u8], needle: &[u8]) -> bool {
     let finder = Finder::new(needle);
@@ -62,9 +62,15 @@ pub(crate) fn digest_and_copy(
     mut copy: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<(Digest, u64, Vec<bool>)> {
     let finders: Vec<_> = needles.iter().map(Finder::new).collect();
-    // Keep enough of the previous block to see a path that straddles two
-    // blocks, and the byte that follows it.
-    let keep = needles.iter().map(|n| n.len()).max().map_or(0, |n| n + 1);
+    // Opaque outputs can contain adjacent, length-delimited strings.
+    // The next byte can belong to another literal, even when it would
+    // continue a file name in text. Match every byte of each spelling.
+    let keep = needles
+        .iter()
+        .map(|n| n.len())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
     let mut found = vec![false; needles.len()];
     let want = keep + BLOCK;
     if buffer.len() < want {
@@ -91,22 +97,9 @@ pub(crate) fn digest_and_copy(
         }
         length += (filled - carried) as u64;
         let data = &buf[..filled];
-        for ((finder, needle), found) in finders.iter().zip(needles).zip(&mut found) {
-            let mut from = 0;
-            while !*found {
-                let Some(at) = finder.find(&data[from..]) else {
-                    break;
-                };
-                let after = from + at + needle.len();
-                match data.get(after) {
-                    Some(b) => *found = !continues_name(*b),
-                    // The next block shows what follows.
-                    None => *found = end,
-                }
-                if after >= data.len() {
-                    break;
-                }
-                from += at + 1;
+        for (finder, found) in finders.iter().zip(&mut found) {
+            if !*found {
+                *found = finder.find(data).is_some();
             }
         }
         if end {
@@ -514,18 +507,16 @@ mod tests {
     fn a_path_across_two_blocks_is_found() {
         let dir = tempfile::tempdir().unwrap();
         let needle = b"/some/checkout";
-        for (lead, tail, expect) in [
-            (BLOCK - 5, &b"/x"[..], true),
-            (BLOCK - 5, &b"-other"[..], false),
-            // With overlap the first read holds BLOCK + needle.len() + 1.
-            // Only the next read identifies the end of this spelling.
-            (BLOCK + 1, &b"-other"[..], false),
-            (BLOCK + 1, &b"/lib"[..], true),
-            (BLOCK + 1, &b""[..], true),
-            (BLOCK - needle.len(), &b""[..], true),
-            (BLOCK - needle.len(), &b"s"[..], false),
-            (3 * BLOCK + 17, &b"\0"[..], true),
-            (0, &b"/x"[..], true),
+        for (lead, tail) in [
+            (BLOCK - 5, &b"/x"[..]),
+            (BLOCK - 5, &b"-other"[..]),
+            (BLOCK + 1, &b"called"[..]),
+            (BLOCK + 1, &b"/lib"[..]),
+            (BLOCK + 1, &b""[..]),
+            (BLOCK - needle.len(), &b""[..]),
+            (BLOCK - needle.len(), &b"s"[..]),
+            (3 * BLOCK + 17, &b"\0"[..]),
+            (0, &b"/x"[..]),
         ] {
             let path = dir.path().join("f");
             let mut file = File::create(&path).unwrap();
@@ -541,7 +532,7 @@ mod tests {
             let (digest, stamp, found) = digest_file(&path, &[needle, b"/absent"]).unwrap();
             assert_eq!(digest, *blake3::hash(&all).as_bytes());
             assert_eq!(stamp.size, all.len() as u64);
-            assert_eq!(found, [expect, false], "lead {lead} tail {tail:?}");
+            assert_eq!(found, [true, false], "lead {lead} tail {tail:?}");
         }
     }
 

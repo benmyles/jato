@@ -741,6 +741,7 @@ pub enum RecordIndex<'a> {
         kind: u8,
         selected: Option<&'a TestSelection>,
         exec: Option<&'a PlanWrite>,
+        only_there: Option<&'a str>,
     },
     State {
         replace: &'a [Candidate],
@@ -1386,12 +1387,22 @@ fn stage_file(
     if inspect_text {
         let mut bytes = Vec::with_capacity(before.size as usize);
         source.read_to_end(&mut bytes)?;
+        // Opaque output can store the next string directly after a
+        // root. Match the streaming scanner. Keep path delimiters for
+        // text, where marking must leave sibling names alone.
+        let binary = !needles.is_empty() && memchr::memchr(0, &bytes).is_some();
         let names: Vec<bool> = needles
             .iter()
-            .map(|n| scan::names_path(&bytes, n))
+            .map(|n| {
+                if binary {
+                    memchr::memmem::find(&bytes, n).is_some()
+                } else {
+                    scan::names_path(&bytes, n)
+                }
+            })
             .collect();
         let has_root = names.contains(&true);
-        let text = has_root && memchr::memchr(0, &bytes).is_none();
+        let text = has_root && !binary;
         let cargo_dep = if !text
             && has_root
             && file
@@ -2851,9 +2862,18 @@ impl Store {
     }
 
     pub fn remember_reason(&self, recipe: &Digest, why: &str) {
+        self.remember_reason_with_note(recipe, why, None);
+    }
+
+    /// Keep the recipe's explanation and the last unrecorded build in
+    /// the same order even when other builds are committing concurrently.
+    pub fn remember_reason_with_note(&self, recipe: &Digest, why: &str, unrecorded: Option<&str>) {
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "reason")?;
             index::put_reason(&mut wg.tx, &self.tables, recipe, now(), why)?;
+            if let Some(reason) = unrecorded {
+                self.write_note(&mut wg.tx, b"unrecorded", Some(reason))?;
+            }
             wg.commit_synced(&self.env, &self.stamps)
         })();
     }
@@ -4365,8 +4385,13 @@ impl Store {
                 env_tag,
                 kind,
                 exec,
+                only_there,
                 ..
             } => {
+                // These describe the last publication, even when it was
+                // immediately evicted. A later writer must not race them.
+                self.write_note(tx, b"unrecorded", None)?;
+                self.write_note(tx, b"only_there", only_there)?;
                 // Capacity eviction can retire this very entry. Never
                 // replace a usable seed with a reference to a missing key.
                 if tx.exists(self.tables.entries, &key)? {
@@ -4605,6 +4630,52 @@ impl Store {
     /// automatically under `SAFE_NOSYNC` (zero WAL checkpoints needed).
     pub fn settle(&mut self) {
         self.flush();
+    }
+
+    /// A whole hit has already delivered its files. Recency and the
+    /// sweep timestamp can wait for the next hit if another process is
+    /// publishing. Never discard a counter or a marker for a real run.
+    /// Return whether the writer was busy.
+    pub fn settle_hit(&mut self, usage: Option<(&Path, u64, u64)>) -> bool {
+        if !self.counts.is_empty() || !self.noted.is_empty() {
+            if let Some((target, dirs, bytes)) = usage {
+                self.record_target_swept(target, dirs, bytes);
+            }
+            self.settle();
+            return false;
+        }
+        if usage.is_none() && self.used.is_empty() {
+            return false;
+        }
+        // Take the hints out before trying the lock. Drop must not
+        // silently queue for the same writer if this attempt loses.
+        let used = std::mem::take(&mut self.used);
+        let result = (|| -> Result<bool> {
+            let Some(mut wg) = WriteGuard::try_begin(&self.env, &self.dir, "hit_usage")? else {
+                return Ok(true);
+            };
+            let time = now();
+            if let Some((target, dirs, bytes)) = usage {
+                index::record_target(
+                    &mut wg.tx,
+                    &self.tables,
+                    target,
+                    dirs,
+                    bytes,
+                    time / 1_000_000,
+                    true,
+                )?;
+            }
+            for key in &used {
+                index::touch_entry(&mut wg.tx, &self.tables, key, time)?;
+            }
+            wg.commit_synced(&self.env, &self.stamps)?;
+            Ok(false)
+        })();
+        result.unwrap_or_else(|e| {
+            crate::command::log("cache", format_args!("could not record hit usage: {e:#}"));
+            false
+        })
     }
 
     fn pending_updates(&self) -> usize {
@@ -4926,45 +4997,29 @@ impl Store {
         })
     }
 
-    /// Note `why` under `name` with the time, or forget what was noted.
-    fn note(&mut self, name: &[u8], why: Option<&str>) {
-        // A successful build usually has nothing to clear. The read
-        // snapshot gives that no-op a serialization point without taking
-        // the writer or advancing its periodic sync counter.
-        if why.is_none()
-            && self
-                .env
-                .begin_ro()
-                .and_then(|ro| ro.exists(self.tables.settings, name))
-                .is_ok_and(|exists| !exists)
-        {
-            return;
+    fn write_note(
+        &self,
+        tx: &mut crate::mdbx::RwTxn<'_>,
+        name: &[u8],
+        why: Option<&str>,
+    ) -> Result<()> {
+        if let Some(why) = why {
+            let text = format!("{}\t{why}", now() / 1_000_000);
+            tx.put(self.tables.settings, name, text.as_bytes())?;
+        } else {
+            tx.del(self.tables.settings, name)?;
         }
+        Ok(())
+    }
+
+    /// An overlapping Cargo run can prevent recording before we have
+    /// a result or a recipe failure to publish alongside this note.
+    pub fn note_unrecorded(&self, why: &str) {
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "build_note")?;
-            match why {
-                Some(why) => {
-                    let text = format!("{}\t{why}", now() / 1_000_000);
-                    wg.tx.put(self.tables.settings, name, text.as_bytes())?;
-                }
-                None => {
-                    let _ = wg.tx.del(self.tables.settings, name)?;
-                }
-            }
+            self.write_note(&mut wg.tx, b"unrecorded", Some(why))?;
             wg.commit_synced(&self.env, &self.stamps)
         })();
-    }
-
-    /// Keep why a whole build that was recorded is only put back where it
-    /// was made, or forget the last such reason once one is not.
-    pub fn note_only_there(&mut self, why: Option<&str>) {
-        self.note(b"only_there", why);
-    }
-
-    /// Keep why a build could not be recorded as a whole, or forget the
-    /// last such reason once one has been.
-    pub fn note_unrecorded(&mut self, why: Option<&str>) {
-        self.note(b"unrecorded", why);
     }
 }
 
@@ -5953,7 +6008,11 @@ mod tests {
                 .find_map(|(name, count)| (name == "index_writes").then_some(count))
                 .unwrap_or(0)
         };
-        let publish = |store: &mut Store, staged: &mut [Staged], env_tag, bits: &[u8]| {
+        let publish = |store: &mut Store,
+                       staged: &mut [Staged],
+                       env_tag,
+                       bits: &[u8],
+                       only_there: Option<&str>| {
             let CommitOutcome::Stored(key) = store
                 .commit_with_missing(
                     "whole build",
@@ -5967,6 +6026,7 @@ mod tests {
                         kind: 1,
                         selected: Some(&TestSelection::Bits(bits.to_vec())),
                         exec: None,
+                        only_there,
                     },
                 )
                 .unwrap()
@@ -5979,13 +6039,45 @@ mod tests {
             assert_eq!(stamp, blake3::keyed_hash(&key, bits).as_bytes());
             key
         };
-        let key = publish(&mut store, &mut staged, [5u8; 32], &[1]);
+        store.note_unrecorded("overlap");
+        assert_eq!(store.stats(false).unwrap().unrecorded.unwrap().1, "overlap");
+        let key = publish(
+            &mut store,
+            &mut staged,
+            [5u8; 32],
+            &[1],
+            Some("prior target"),
+        );
+        let stats = store.stats(false).unwrap();
+        assert!(stats.unrecorded.is_none());
+        assert_eq!(stats.only_there.unwrap().1, "prior target");
         assert_eq!(store.whole_builds(&[5u8; 32], &[9u8; 32]).unwrap().len(), 1);
         // Repeat publication takes the existing-key path. The initial
         // publication may also have completed legacy file cleanup.
         let before = writes();
-        assert_eq!(publish(&mut store, &mut [], env_tag, &[0]), key);
-        assert_eq!(writes() - before, 1, "build and seed must commit together");
+        store.remember_reason_with_note(
+            &recipe,
+            "not stored: input changed",
+            Some("input changed"),
+        );
+        assert_eq!(writes() - before, 1);
+        assert_eq!(
+            store.last_reason(&recipe).unwrap().1,
+            "not stored: input changed"
+        );
+        let stats = store.stats(false).unwrap();
+        assert_eq!(stats.unrecorded.unwrap().1, "input changed");
+        assert_eq!(stats.only_there.unwrap().1, "prior target");
+
+        let before = writes();
+        assert_eq!(publish(&mut store, &mut [], env_tag, &[0], None), key);
+        assert_eq!(
+            writes() - before,
+            1,
+            "build, seed and notes must commit together"
+        );
+        let stats = store.stats(false).unwrap();
+        assert!(stats.unrecorded.is_none() && stats.only_there.is_none());
         assert!(
             store
                 .whole_builds(&[5u8; 32], &[9u8; 32])
@@ -6103,6 +6195,50 @@ mod tests {
         );
         assert_eq!(headroom_deficit(Some(1024), || Some((4096, 256))), 768);
         assert_eq!(headroom_deficit(Some(1024), || Some((4096, 2048))), 0);
+    }
+
+    #[test]
+    fn whole_hit_can_skip_busy_usage_and_retries_after_contention() {
+        use crate::ofd_lock::OfdLock;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let mut store = Store::at(dir.clone()).unwrap();
+        let target = root.path().join("target");
+        let interval = Duration::from_secs(300);
+        let usage = Some((target.as_path(), 12, 4096));
+        let gate = OfdLock::lock(&dir, "index-writer", 0).unwrap();
+        assert!(!store.settle_hit(None));
+        store.touch(&[7; 32]);
+        assert!(store.settle_hit(None));
+        store.touch(&[8; 32]);
+        store.count("build_hit", 1);
+        assert!(store.settle_hit(usage));
+        assert_eq!(store.pending_updates(), 0);
+        assert!(store.target_sweep_due(&target, interval));
+        drop(gate);
+        let before = store.data_version();
+        store.touch(&[8; 32]);
+        assert!(!store.settle_hit(usage));
+        assert_eq!(store.data_version(), before + 1);
+        assert!(!store.target_sweep_due(&target, interval));
+        assert!(
+            store
+                .stamps
+                .read_counters()
+                .iter()
+                .any(|(k, v)| *k == "build_hit" && *v == 1)
+        );
+
+        store.note_now(&[9; 32]);
+        store.count("test_unmapped", 3);
+        assert!(!store.settle_hit(None));
+        assert_eq!(store.pending_updates(), 0);
+        assert!(store.seconds_since_note(&[9; 32]).is_some());
+        let ro = store.env.begin_ro().unwrap();
+        assert_eq!(
+            index::get_counter_ro(&ro, &store.tables, b"test_unmapped").unwrap(),
+            3
+        );
     }
 
     #[test]
@@ -6290,7 +6426,7 @@ mod tests {
     #[test]
     fn both_plan_families_commit_once_and_empty_updates_skip_the_writer() {
         let root = tempfile::tempdir().unwrap();
-        let mut store = Store::at(root.path().join("cache")).unwrap();
+        let store = Store::at(root.path().join("cache")).unwrap();
         let stamps = store.stamps.clone();
         let writes = || {
             stamps
@@ -6327,15 +6463,6 @@ mod tests {
         assert!(store.get_check_plan(b"old-build").is_none());
         store.put_unit_plans(&[PlanWrite::default(), PlanWrite::default()]);
         assert_eq!(writes(), initial + 1);
-        let before = store.data_version();
-        store.note_only_there(None);
-        store.note_unrecorded(None);
-        assert_eq!(store.data_version(), before);
-        assert_eq!(writes(), initial + 1);
-        store.note_unrecorded(Some("test reason"));
-        assert!(store.stats(false).unwrap().unrecorded.is_some());
-        store.note_unrecorded(None);
-        assert!(store.stats(false).unwrap().unrecorded.is_none());
     }
 
     #[test]
@@ -7400,7 +7527,22 @@ mod tests {
             target: None,
         };
         let mut scratch = StageScratch::new().unwrap();
-        for (suffix, expected) in [("-old", false), ("/src", true), ("", true)] {
+        // The short path and the precheck must agree with streaming.
+        for size in [16, 32 * 1024, 2 * 1024 * 1024] {
+            let mut bytes = vec![0; size];
+            bytes.extend_from_slice(b"/workcalled");
+            fs::write(&src, &bytes).unwrap();
+            let (staged, _) =
+                stage_file(dir, false, false, false, false, &src, &roots, &mut scratch).unwrap();
+            assert_eq!(staged.names, [true], "size={size}");
+            assert_eq!(staged.digest, *blake3::hash(&bytes).as_bytes());
+        }
+        fs::write(&src, b"/work-old/file").unwrap();
+        let (sibling, _) =
+            stage_file(dir, false, false, true, false, &src, &roots, &mut scratch).unwrap();
+        assert_eq!(sibling.names, [false]);
+        assert_eq!(sibling.digest, *blake3::hash(b"/work-old/file").as_bytes());
+        for suffix in ["-old", "/src", "called", ""] {
             let mut bytes = vec![0; 5 * 256 * 1024 - 5];
             bytes.extend_from_slice(b"/work");
             bytes.extend_from_slice(suffix.as_bytes());
@@ -7408,7 +7550,7 @@ mod tests {
             for hot in [false, true] {
                 let (staged, _) =
                     stage_file(dir, false, hot, true, false, &src, &roots, &mut scratch).unwrap();
-                assert_eq!(staged.names, [expected], "hot={hot}, suffix={suffix:?}");
+                assert_eq!(staged.names, [true], "hot={hot}, suffix={suffix:?}");
                 assert_eq!(staged.digest, *blake3::hash(&bytes).as_bytes());
                 let stored = fs::read(staged.temp.as_ref().unwrap()).unwrap();
                 let raw = if hot {

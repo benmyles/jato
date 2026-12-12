@@ -1,5 +1,30 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.53
+
+In a pair of Git worktrees a Rust test compared `env!("CARGO_MANIFEST_DIR")` with its working directory. In the executable the name ran straight into the word `called`. Both 0.22.48 and 0.22.52 reported a pass in the second worktree, where the same executable exited 101 when run directly. Match literal root bytes in binary output, keeping directory boundaries for text. The candidate repaired both populated test targets.
+
+A portable executable can also inspect its directory without opening a file. Key passing runs on the actual process paths and strings. In five small Cargo projects checked four times each, the candidate and a direct invocation agreed on all 20 outcomes, including eight expected failures. Retire the earlier result and plan formats.
+
+Folding `env!("CARGO_MANIFEST_DIR").len()` left no literal path in the program. In the second checkout the program printed 94 where Cargo printed 99, and both a whole check and a shared diagnostic verdict missed E0080. Keep compilations that record a local manifest location in their dep-info in that checkout. Read each direct diagnostic depfile once, using it for coverage, metadata and verdicts. The repaired check, both diagnostics including a dependency introduced by an edit, the test and the program agreed with Cargo.
+
+A sibling plan for a worktree with spaces reached the direct compiler launcher with unexpanded path markers. Let Cargo handle a workspace or target that needs escaping.
+In a 96-package Git project, ran workspace checks, a build, Clippy and tests with backdated fixture edits in a clone and a linked worktree whose path contained a space. All nine comparisons with direct executions agreed, including the return to the clone.
+
+In a single-target Rust test with pass replay off, added an include in an edit. Redirecting a symlink or changing an external file left the old test executable in use on 0.22.48. Both runs returned 0 instead of 101. A direct diagnostic also missed E0080 after a symlink moved. Keep canonical names for coverage, decline indirect paths for direct caches and require the complete set of workspace inputs before saving a direct test compilation.
+
+A report showed 322 seconds after lookup with 0 of 9,938 files to replace. Separate replay or executable preparation, the incremental sweep and the index update in the target report. Combine target usage and eviction recency on a whole hit and skip that transaction if the index writer is busy. Preserve the counters and records of real runs.
+
+On x86_64 Linux 7.3.4 with 64 logical CPUs, Btrfs, Rust 1.100.1 and load 178–207, used debug builds on a one-package dev project with a private target and cache, forcing a sweep on every hit. Held byte zero of the index writer lock for up to three seconds. Both initial hits waited until release to record target usage. With the change both hits returned while the lock remained held. Each ran the right program. An uncontended follow-up recorded usage again. This reproduces a wait mechanism. The original report lacked the phase timings to assign its delay.
+
+A loaded build spent 9.75 seconds waiting to write a build note that took 105 microseconds. Record it alongside the result or the reason for skipping storage. On x86_64 Linux 7.3.4, 64 logical CPUs, Btrfs, Rust 1.100.1 and load 185–197, alternated debug builds of Jato before and after the change. Ran each twice on a dev target populated by Cargo and on a script rewriting an input it read. The separate note transaction disappeared in all four candidate runs and the explanations survived.
+
+A warm diagnostic on a 96-package workspace made 6,144 probes for alternate module paths. Each local plan had a second copy indexed by repository. Skip the duplicate when the complete encoded records match and the lockfile is readable. Exercise a missing lockfile where only the repository copy qualifies. Defer classification of unresolved dependencies until needed and rank output availability only for competing plans.
+
+On 64 logical CPUs, x86_64 Linux 7.3.4, Btrfs, rustc 1.100.1 and load 218–254, alternated 64 pairs of optimized `diag --no-fallback --json` runs per file after a workspace check in a private Git clone. For a leaf, separate traces counted 10,372 and 6,724 statx calls on 0.22.52 and the diagnostic change alone, before the plan version changed. Median times were 66.6 and 54.9 ms. For a library with 94 dependencies the counts were 13,568 and 9,920, and medians 85.4 and 68.6 ms. The leaf's 95th percentile rose from 82.6 to 89.4 ms. Both builds reported E0425 after an edit and passed after repair.
+
+Each local mode passed 202 unit tests, 234 Cargo integration tests and the mount test in 40 fresh processes. Formatting, Clippy, the installer and the benchmark checks passed.
+
 ## 2026-12-12 · Jato 0.22.52
 
 A Clippy report had 34 slow diagnostic plan writes among 38 slow writer operations. Reproduced a burst in which the seventeenth request and every request after it queued separately. Overflow now forms additional batches with the same limit of 16 units and 1 MiB per transaction. Checked both limits and independent retries after a failed combined write.

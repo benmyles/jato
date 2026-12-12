@@ -488,6 +488,10 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
         "target_lock_ms=",
         "total_ms=",
         "after_lookup_ms=",
+        "reply_ms=",
+        "sweep_ms=",
+        "settle_ms=",
+        "maintenance_busy=false",
     ] {
         assert!(report.contains(field), "{field}: {report}");
     }
@@ -555,6 +559,44 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     assert!(
         workspace.contains("Cargo check") && !workspace.contains("whole restore files="),
         "{workspace}"
+    );
+
+    // No files need replacing. Even when cleanup is due the reply
+    // must be delivered while a different publisher owns the writer.
+    use std::os::fd::AsRawFd;
+    let gate = fs::OpenOptions::new()
+        .write(true)
+        .open(p.temp.path().join("cache/locks/index-writer.lock"))
+        .unwrap();
+    // SAFETY: the descriptor is open for writing at offset zero.
+    assert_eq!(
+        unsafe { libc::lockf(gate.as_raw_fd(), libc::F_TLOCK, 1) },
+        0
+    );
+    let mut child = p
+        .command()
+        .env("CARGO_TARGET_DIR", &restored)
+        .env("JATO_SWEEP_INTERVAL", "0")
+        .args(["build", "-q"])
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let returned = child.try_wait().unwrap();
+    drop(gate);
+    assert!(child.wait().unwrap().success());
+    let report = why(&restored);
+    assert!(returned.is_some(), "{report}");
+    assert!(report.contains("whole restore files=0/"), "{report}");
+    assert!(report.contains("maintenance_busy=true"), "{report}");
+    assert!(
+        Command::new(restored.join("debug/app"))
+            .output()
+            .unwrap()
+            .status
+            .success()
     );
 
     write(p.root.join("src/main.rs"), "fn main() { invalid_rust }");
@@ -730,6 +772,173 @@ fn another_target_directory_and_another_checkout_share_results() {
 }
 
 #[test]
+fn a_folded_manifest_directory_is_specific_to_the_checkout() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let copy = p.temp.path().join("another-checkout");
+    let manifest = "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n";
+    write(p.root.join("Cargo.toml"), manifest);
+    let source = format!(
+        "const _: () = assert!(env!(\"CARGO_MANIFEST_DIR\").len() == {});\nfn main() {{}}",
+        p.root.as_os_str().len()
+    );
+    write(p.root.join("src/main.rs"), &source);
+    success(p.command().args(["cargo", "generate-lockfile"]));
+    write(copy.join("Cargo.toml"), manifest);
+    write(copy.join("src/main.rs"), &source);
+    fs::copy(p.root.join("Cargo.lock"), copy.join("Cargo.lock")).unwrap();
+    let args = ["check", "--locked"];
+    success(p.command().args(args));
+    p.clean();
+    success(p.command().args(args));
+    assert_eq!(p.count("build_hit"), 1);
+    let other = p.command_in(&copy).args(args).output().unwrap();
+    let err = String::from_utf8_lossy(&other.stderr);
+    assert!(!other.status.success() && err.contains("E0080"), "{err}");
+}
+
+#[test]
+fn diag_does_not_share_a_verdict_when_an_edit_folds_a_manifest_path() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::new();
+    let copy = p.temp.path().join("second");
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    success(p.command().args(["cargo", "generate-lockfile"]));
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "initial"]);
+    git(
+        &p.root,
+        &["worktree", "add", "-q", "--detach", copy.to_str().unwrap()],
+    );
+    success(p.command().args(["check", "--locked"]));
+    // The plan predates this edit. Only the new compilation observes
+    // the location, and rustc can fold the value away completely.
+    let source = format!(
+        "const _: () = assert!(env!(\"CARGO_MANIFEST_PATH\").len() == {});\nfn main() {{}}",
+        p.root.join("Cargo.toml").as_os_str().len()
+    );
+    for root in [&p.root, &copy] {
+        write(root.join("src/main.rs"), &source);
+    }
+    let args = ["diag", "--no-fallback", "src/main.rs"];
+    success(p.command().args(args));
+    let hits = p.count("diag_verdict_hit");
+    success(p.command().args(args));
+    assert!(p.count("diag_verdict_hit") > hits);
+    // A separate plan or a different environment could otherwise hide a
+    // published verdict by making the second checkout miss its key.
+    let shared = p.temp.path().join("cache/diag/shared");
+    if shared.exists() {
+        for shard in fs::read_dir(shared).unwrap() {
+            let path = shard.unwrap().path();
+            if path.is_dir() {
+                assert!(fs::read_dir(path).unwrap().all(|entry| {
+                    entry.unwrap().path().extension() != Some(OsStr::new("verdict"))
+                }));
+            }
+        }
+    }
+    let other = p.command_in(&copy).args(args).output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&other.stdout),
+        String::from_utf8_lossy(&other.stderr)
+    );
+    assert_eq!(other.status.code(), Some(1), "{text}");
+    assert!(text.contains("E0080"), "{text}");
+}
+
+#[test]
+fn direct_plans_in_a_checkout_with_spaces_leave_compilation_to_cargo() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    let second = p.temp.path().join("with a space");
+    write(
+        p.root.join("tests/location.rs"),
+        r#"
+        #[test] fn location() {
+            assert_eq!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), std::env::current_dir().unwrap());
+        }
+    "#,
+    );
+    success(p.command().args(["cargo", "generate-lockfile"]));
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "initial"]);
+    git(
+        &p.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            second.to_str().unwrap(),
+        ],
+    );
+    let args = ["test", "-p", "app", "--test", "location", "--locked"];
+    success(p.command().args(args));
+    success(p.command().args(["check", "--locked"]));
+    let direct = p.count("direct_test_direct");
+    let out = success(p.command_in(&second).args(args));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("location ... ok"));
+    assert_eq!(p.count("direct_test_direct"), direct);
+    let incomplete = p
+        .command_in(&second)
+        .args(["diag", "--no-fallback", "src/main.rs"])
+        .output()
+        .unwrap();
+    assert_eq!(incomplete.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("needs escaping"));
+    success(p.command_in(&second).args(["diag", "src/main.rs"]));
+}
+
+#[test]
+fn adjacent_binary_strings_do_not_hide_checkout_paths_from_test_builds() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    // Rust strings have explicit lengths. Simulate a linker placing another
+    // string immediately after the checkout name, without a NUL in between.
+    let test = r#"
+        #[test]
+        fn location() {
+            let data = std::hint::black_box(concat!(env!("CARGO_MANIFEST_DIR"), "called"));
+            let here = std::env::current_dir().unwrap();
+            assert_eq!(std::path::Path::new(data.strip_suffix("called").unwrap()), here);
+        }
+        fn main() {}
+    "#;
+    let args = ["test", "--bin", "app", "--locked"];
+    write(p.root.join("src/main.rs"), test);
+    success(p.command().args(["cargo", "generate-lockfile"]));
+    success(p.command().args(args));
+    let copy = p.temp.path().join("second-checkout");
+    populate(&copy);
+    write(copy.join("src/main.rs"), test);
+    fs::copy(p.root.join("Cargo.lock"), copy.join("Cargo.lock")).unwrap();
+    let hits = p.count("test_hit");
+    success(p.command_in(&copy).args(args));
+    // Run the executable too. A cache hit on an old pass can otherwise
+    // hide an executable that would fail in this directory.
+    success(p.command_in(&copy).env("JATO_CACHE_TESTS", "0").args(args));
+    assert_eq!(p.count("test_hit"), hits, "{}", p.stats());
+    success(p.command_in(&copy).args(args));
+    assert!(p.count("test_hit") > hits, "{}", p.stats());
+}
+
+#[test]
 fn output_that_names_its_checkout_is_not_used_in_another() {
     if !observes() {
         return;
@@ -872,7 +1081,11 @@ fn a_build_whose_program_names_its_checkout_is_started_from_in_another() {
 "#;
     write(q.root.join("build.rs"), script);
     write(q.root.join("src/main.rs"), main);
-    q.run(&["check"]);
+    // Keep the prerequisite check portable. Checking the binary would
+    // record its use of CARGO_MANIFEST_DIR even without emitting code.
+    let library = "pub fn portable() {}";
+    write(q.root.join("src/lib.rs"), library);
+    q.run(&["check", "--lib"]);
     q.run(&["build"]);
     assert_eq!(q.count("build_stored"), 2, "{}", q.stats());
     // Where only the check has been put back, the programs have not been
@@ -883,7 +1096,8 @@ fn a_build_whose_program_names_its_checkout_is_started_from_in_another() {
     write(fourth.join("build.rs"), script);
     write(fourth.join("src/main.rs"), main);
     fs::copy(q.root.join("Cargo.lock"), fourth.join("Cargo.lock")).unwrap();
-    success(q.command_in(&fourth).args(["check"]));
+    write(fourth.join("src/lib.rs"), library);
+    success(q.command_in(&fourth).args(["check", "--lib"]));
     assert_eq!(q.count("build_hit"), 1, "{}", q.stats());
     success(q.command_in(&fourth).args(["build"]));
     assert_eq!(q.count("build_left_to_cargo"), 0, "{}", q.stats());
@@ -1477,7 +1691,9 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
             .env("JATO_DISABLE", "1")
             .args(["cargo", "build"]),
     );
-    assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n");
+    let log = p.temp.path().join("note.log");
+    let run = |path: &Path| success(p.command_in(path).env("JATO_LOG", &log).args(["run", "-q"]));
+    assert_eq!(run(&p.root).stdout, b"one:none\n");
     assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
     let said = p.stats()["only_there"][1].as_str().map(str::to_owned);
     let said = said.unwrap_or_default();
@@ -1503,10 +1719,19 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
     let second = p.temp.path().join("second/checkout");
     populate(&second);
     fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
-    let out = success(p.command_in(&second).args(["run", "-q"]));
+    let out = run(&second);
     assert_eq!(out.stdout, b"one:none\n");
     assert_eq!(p.count("build_hit"), 0, "{}", p.stats());
     assert!(p.stats()["only_there"].is_null(), "{}", p.stats());
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(
+        trace.contains("[index-writer] operation=publish "),
+        "{trace}"
+    );
+    assert!(
+        !trace.contains("[index-writer] operation=build_note "),
+        "a successful build queued a second writer"
+    );
     assert_eq!(why_target(), original);
     let fresh = success(
         p.command_in(&second)
@@ -1523,6 +1748,42 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
     let out = success(p.command_in(&third).args(["run", "-q"]));
     assert_eq!(out.stdout, b"one:none\n");
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+}
+
+#[test]
+fn a_script_that_rewrites_an_input_explains_the_skipped_build_in_one_transaction() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(p.root.join("probe"), "initial");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let value = std::fs::read_to_string("probe").unwrap();
+            std::fs::write("probe", value + "!").unwrap();
+        }"#,
+    );
+    let log = p.temp.path().join("reason.log");
+    let out = success(p.command().env("JATO_LOG", &log).args(["run", "-q"]));
+    assert_eq!(out.stdout, b"one:none\n");
+    assert_eq!(
+        fs::read_to_string(p.root.join("probe")).unwrap(),
+        "initial!"
+    );
+    assert_eq!(p.count("build_stored"), 0);
+    let stats = p.stats();
+    let why = stats["unrecorded"][1].as_str().unwrap_or_default();
+    assert!(why.contains("probe"), "{stats}");
+    let trace = fs::read_to_string(log).unwrap();
+    assert!(
+        trace.contains("[index-writer] operation=reason "),
+        "{trace}"
+    );
+    assert!(
+        !trace.contains("[index-writer] operation=build_note "),
+        "a skipped build queued a second writer"
+    );
 }
 
 #[test]
@@ -7991,7 +8252,42 @@ fn changing_only_the_elf_loader_invalidates_scripts_builds_and_test_passes() {
 }
 
 #[test]
-fn tests_are_cached_across_checkouts_and_invalidated_by_fixtures_and_env() {
+fn a_test_can_use_its_location_without_opening_a_file() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let source = r#"
+        #[test]
+        fn runtime_directory() {
+            assert!(!std::env::current_dir().unwrap().ends_with("different"));
+        }
+        #[test]
+        fn cargo_environment() {
+            assert!(!std::env::var("CARGO_MANIFEST_DIR").unwrap().ends_with("different"));
+        }
+    "#;
+    write(p.root.join("src/main.rs"), source);
+    let args = ["test", "--bin", "app"];
+    success(p.command().args(args));
+    success(p.command().args(args));
+    let hits = p.count("test_hit");
+    assert!(hits > 0, "{}", p.stats());
+    let other = p.temp.path().join("different");
+    populate(&other);
+    fs::copy(p.root.join("Cargo.lock"), other.join("Cargo.lock")).unwrap();
+    write(other.join("src/main.rs"), source);
+    let result = output_retry_etxtbsy(p.command_in(&other).args(args));
+    let out = String::from_utf8_lossy(&result.stdout);
+    assert!(!result.status.success(), "{out}");
+    for name in ["runtime_directory", "cargo_environment"] {
+        assert!(out.contains(&format!("{name} ... FAILED")), "{out}");
+    }
+    assert_eq!(p.count("test_hit"), hits, "{}", p.stats());
+}
+
+#[test]
+fn test_runs_are_cached_per_checkout_and_invalidated_by_fixtures_and_env() {
     if !observes() {
         return;
     }
@@ -8073,7 +8369,7 @@ fn integration_runs_binary() {
     assert_eq!(p.count("test_miss"), misses1, "{}", p.stats());
     assert!(p.count("test_hit") >= 2, "{}", p.stats());
 
-    // Running in a brand-new checkout `c2` must ALSO hit test cache across checkouts!
+    // A new checkout can reuse the build but must run the tests once.
     let c2 = checkout(&p, "c2");
     setup(&c2);
     let hits_before_c2 = p.count("test_hit");
@@ -8084,7 +8380,11 @@ fn integration_runs_binary() {
         "{s3}"
     );
     assert!(s3.contains("integration_runs_binary ... ok"), "{s3}");
-    assert_eq!(p.count("test_miss"), misses1, "{}", p.stats());
+    let misses2 = p.count("test_miss");
+    assert!(misses2 >= misses1 + 2, "{}", p.stats());
+    assert_eq!(p.count("test_hit"), hits_before_c2, "{}", p.stats());
+    success(p.command_in(&c2).args(["test", "--workspace"]));
+    assert_eq!(p.count("test_miss"), misses2, "{}", p.stats());
     assert!(p.count("test_hit") >= hits_before_c2 + 2, "{}", p.stats());
 
     // Editing only `fixture.txt` (no .rs changes!) MUST invalidate `leaf`'s test!
@@ -8098,7 +8398,7 @@ fn integration_runs_binary() {
         !failed.status.success(),
         "edited fixture must cause test to rerun and fail"
     );
-    assert!(p.count("test_miss") > misses1, "{}", p.stats());
+    assert!(p.count("test_miss") > misses2, "{}", p.stats());
 
     // Setting `TEST_MODE=v2` makes it pass again AND caches the new env variant!
     let misses_before_env = p.count("test_miss");
@@ -21086,4 +21386,89 @@ fn direct_test_pipelines_transitive_libraries_and_renders_json_diagnostics() {
         count("direct_test_unit_hit") >= uh0 + 4,
         "returning to pipelined state v2 should reuse all 4 cached direct-test units"
     );
+}
+
+#[test]
+fn direct_test_rechecks_external_and_redirected_includes_added_by_edits() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let source = p.root.join("src/lib.rs");
+    write(&source, "#[test] fn probe() {}");
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_TESTS", "0")
+            .env("CARGO_INCREMENTAL", "1")
+            .args(["test", "-p", "probe", "--lib"]);
+        output_retry_etxtbsy(&mut cmd)
+    };
+    assert!(run().status.success());
+    let link = p.root.join("src/alias");
+    let external = p.temp.path().join("outside");
+    write(p.root.join("src/yes"), "A");
+    write(p.root.join("src/no"), "B");
+    std::os::unix::fs::symlink("yes", &link).unwrap();
+    write(&external, "A");
+    let mut results = Vec::new();
+    for path in ["alias", "../../outside"] {
+        write(
+            &source,
+            &format!(r#"#[test] fn probe() {{ assert_eq!(include_str!("{path}"),"A"); }}"#),
+        );
+        let good = run();
+        assert!(good.status.success(), "{good:?}");
+        if path == "alias" {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("no", &link).unwrap();
+        } else {
+            write(&external, "B");
+        }
+        let stale = run();
+        results.push(stale.status.code());
+        if !stale.status.success() {
+            assert!(
+                String::from_utf8_lossy(&stale.stdout).contains("probe ... FAILED"),
+                "{stale:?}"
+            );
+        }
+    }
+    assert_eq!(results, [Some(101), Some(101)]);
+    assert_eq!(p.count("test_hit"), 0);
+    assert_eq!(p.count("direct_test_direct"), 4, "{}", p.stats());
+}
+
+#[test]
+fn diag_rechecks_a_redirected_include_added_by_an_edit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let main = p.root.join("src/main.rs");
+    write(&main, "fn main() {}");
+    success(p.command().args(["check", "-q"]));
+    let link = p.root.join("src/path");
+    write(p.root.join("src/one"), "a");
+    write(p.root.join("src/two"), "bb");
+    std::os::unix::fs::symlink("one", &link).unwrap();
+    write(
+        &main,
+        r#"const _:()=assert!(include_bytes!("path").len()==1); fn main() {}"#,
+    );
+    let args = ["diag", "--no-fallback", "src/main.rs"];
+    success(p.command().args(args));
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("two", &link).unwrap();
+    let changed = output_retry_etxtbsy(p.command().args(args));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&changed.stdout),
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert_eq!(changed.status.code(), Some(1), "{text}");
+    assert!(text.contains("E0080"), "{text}");
 }

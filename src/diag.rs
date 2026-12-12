@@ -44,17 +44,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// Version 4 distinguishes Cargo defaults from forced compiler variables.
-// Only diagnostic plans change. Cargo and individual unit recipes still hold.
-const CHECK_PLAN_VERSION: u32 = 4;
+// Older plans could label an artifact containing its checkout as portable.
+const CHECK_PLAN_VERSION: u32 = 5;
 
 fn cargo_build_env() -> Digest {
     let mut h = blake3::Hasher::new_derive_key("jato diagnostic Cargo environment v1");
     crate::command::hash_cargo_build_env(&mut h);
     *h.finalize().as_bytes()
 }
-const DIAG_RMETA_VERSION: u32 = 2;
-const DIAG_VERDICT_VERSION: u32 = 2;
+const DIAG_RMETA_VERSION: u32 = 3;
+const DIAG_VERDICT_VERSION: u32 = 3;
 const DIAG_SLOW_GOAL_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
@@ -495,7 +494,7 @@ impl CheckPlan {
         }
 
         let version = u32_v(&mut cur)?;
-        if version != CHECK_PLAN_VERSION && version != 3 {
+        if version != CHECK_PLAN_VERSION {
             return None;
         }
         let recorded_at_secs = u64_v(&mut cur)?;
@@ -613,11 +612,7 @@ impl CheckPlan {
             1 => Some(take(&mut cur, 8)?.try_into().ok()?),
             _ => return None,
         };
-        let n_defaults = if version == 3 {
-            0
-        } else {
-            u32_v(&mut cur)? as usize
-        };
+        let n_defaults = u32_v(&mut cur)? as usize;
         let mut env_defaults = Vec::with_capacity(n_defaults.min(1024));
         for _ in 0..n_defaults {
             env_defaults.push(bytes_v(&mut cur)?);
@@ -663,17 +658,11 @@ impl CheckPlan {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let raw = zstd::bulk::decompress(bytes, 16 << 20).ok()?;
-        let mut plan: Self = if raw.starts_with(CHECK_PLAN_BIN_MAGIC) {
+        let plan: Self = if raw.starts_with(CHECK_PLAN_BIN_MAGIC) {
             Self::decode_bin(&raw)?
         } else {
             serde_json::from_slice(&raw).ok()?
         };
-        if plan.version == 3
-            && plan.env_defaults.is_empty()
-            && crate::overlay::plain_v3_env(&plan.guard_files, plan.out_dir_rel.as_deref())
-        {
-            plan.version = CHECK_PLAN_VERSION;
-        }
         (plan.version == CHECK_PLAN_VERSION).then_some(plan)
     }
 
@@ -1331,14 +1320,18 @@ pub(crate) fn observed_plan_guards(
 /// resolving `--remap-path-prefix=<WORK>=/proc/self/cwd` back to `workspace_root`
 /// instead of letting `/proc/self/cwd` follow `jato`'s own working directory.
 pub(crate) fn resolve_rustc_path(raw: &Path, workspace_root: &Path) -> PathBuf {
-    let joined = if let Ok(rel) = raw.strip_prefix("/proc/self/cwd") {
+    let joined = join_rustc_path(raw, workspace_root);
+    fs::canonicalize(&joined).unwrap_or(joined)
+}
+
+fn join_rustc_path(raw: &Path, workspace_root: &Path) -> PathBuf {
+    if let Ok(rel) = raw.strip_prefix("/proc/self/cwd") {
         workspace_root.join(rel)
     } else if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         workspace_root.join(raw)
-    };
-    fs::canonicalize(&joined).unwrap_or(joined)
+    }
 }
 
 /// True when `path` sits inside a Cargo target directory (`target/` or any
@@ -3846,7 +3839,7 @@ fn save_cached_rmeta(
     plan: &CheckPlan,
     fp: Digest,
     rmeta_path: &Path,
-    depfile: &Path,
+    deps: &Depfile,
     overlay_cache_dir: &Path,
     shared_root: &Path,
     workspace_root: &Path,
@@ -3862,15 +3855,13 @@ fn save_cached_rmeta(
         scan::digest_file(rmeta_path, &[work_bytes, target_bytes]).ok()?;
     stamps.put(&rmeta_stamp, rmeta_digest);
 
-    let mut dep_files: HashSet<PathBuf> = HashSet::new();
-    parse_depfile_sources(depfile, workspace_root, &mut dep_files);
-    if dep_files.is_empty() {
+    if deps.indirect || deps.files.is_empty() {
         return Some(rmeta_digest);
     }
     let known: HashSet<&Path> = plan.sources.iter().map(|s| s.rel_path.as_path()).collect();
     let mut target_dir_cache: HashMap<PathBuf, bool> = HashMap::new();
     let mut extra_sources: Vec<(PathBuf, Digest)> = Vec::new();
-    for f in dep_files {
+    for f in &deps.files {
         let Ok(rel) = f.strip_prefix(workspace_root) else {
             if f.starts_with(effective_target) || f.starts_with(overlay_target) {
                 continue;
@@ -3883,7 +3874,7 @@ fn save_cached_rmeta(
             || rel
                 .components()
                 .any(|c| c.as_os_str() == OsStr::new(".git"))
-            || is_inside_cargo_target_dir(&f, workspace_root, &mut target_dir_cache)
+            || is_inside_cargo_target_dir(f, workspace_root, &mut target_dir_cache)
         {
             continue;
         }
@@ -3895,7 +3886,7 @@ fn save_cached_rmeta(
     extra_sources.sort_by(|a, b| a.0.cmp(&b.0));
 
     let rmeta_size = rmeta_stamp.size;
-    let portable = allow_shared && !names[0] && !names[1];
+    let portable = allow_shared && !deps.manifest_location && !names[0] && !names[1];
 
     let meta = DiagRmetaMeta {
         version: DIAG_RMETA_VERSION,
@@ -4001,7 +3992,7 @@ fn save_cached_verdict(
     fp: Digest,
     success: bool,
     raw_stderr: &[u8],
-    depfile: &Path,
+    deps: &Depfile,
     overlay_cache_dir: &Path,
     shared_root: &Path,
     workspace_root: &Path,
@@ -4011,14 +4002,12 @@ fn save_cached_verdict(
     editor_buffers: &BTreeMap<PathBuf, String>,
     allow_shared: bool,
 ) {
-    let mut dep_files: HashSet<PathBuf> = HashSet::new();
-    parse_depfile_sources(depfile, workspace_root, &mut dep_files);
-    if dep_files.is_empty() {
+    if deps.indirect || deps.files.is_empty() {
         return;
     }
     let mut target_dir_cache: HashMap<PathBuf, bool> = HashMap::new();
     let mut dep_sources: Vec<(PathBuf, Digest)> = Vec::new();
-    for f in dep_files {
+    for f in &deps.files {
         let Ok(rel) = f.strip_prefix(workspace_root) else {
             if f.starts_with(effective_target) || f.starts_with(overlay_target) {
                 continue;
@@ -4030,7 +4019,7 @@ fn save_cached_verdict(
         if rel
             .components()
             .any(|c| c.as_os_str() == OsStr::new(".git"))
-            || is_inside_cargo_target_dir(&f, workspace_root, &mut target_dir_cache)
+            || is_inside_cargo_target_dir(f, workspace_root, &mut target_dir_cache)
         {
             continue;
         }
@@ -4068,6 +4057,7 @@ fn save_cached_verdict(
     let work_bytes = workspace_root.as_os_str().as_bytes();
     let target_bytes = effective_target.as_os_str().as_bytes();
     let portable = allow_shared
+        && !deps.manifest_location
         && !scan::names_path(raw_stderr, work_bytes)
         && !scan::names_path(raw_stderr, target_bytes);
     if portable {
@@ -4634,17 +4624,27 @@ fn load_workspace_plans(
     let stamps = store.stamps();
     let git_dir = crate::ra::git_common_dir(workspace_root);
     ensure_plans_migrated(store, workspace_root, git_dir.as_deref());
+    let lock_hash = git_dir
+        .as_ref()
+        .and_then(|_| workspace_lock_hash(workspace_root, stamps));
+    let mut local_records = HashSet::new();
     let mut candidates: Vec<(bool, CheckPlan)> = Vec::new();
     for blob in store.list_check_plans(&plan_ws_prefix_v2(workspace_root, want_clippy)) {
         if let Some(plan) = CheckPlan::decode(&blob)
             && plan.is_clippy == want_clippy
             && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
         {
+            // A compiler writes one encoded record under both keys. A
+            // local copy wins every tie, except that a relocated copy
+            // may pass the guard for a missing gitignored Cargo.lock.
+            if lock_hash.is_some() {
+                local_records.insert(blake3::hash(&blob));
+            }
             candidates.push((false, plan));
         }
     }
     if let Some(ref git_dir) = git_dir {
-        let blobs = if let Some(lock_hash) = workspace_lock_hash(workspace_root, stamps) {
+        let blobs = if let Some(lock_hash) = lock_hash {
             store.list_check_plans(&plan_repo_epoch_prefix_v2(git_dir, want_clippy, &lock_hash))
         } else {
             // In library repos where `Cargo.lock` is gitignored, a fresh sibling
@@ -4654,6 +4654,11 @@ fn load_workspace_plans(
             store.list_check_plans(&plan_repo_mode_prefix_v2(git_dir, want_clippy))
         };
         for blob in blobs {
+            // Compare the entire encoded plan. The same stem or metadata
+            // digest can still describe different sources and guard files.
+            if !local_records.is_empty() && local_records.contains(&blake3::hash(&blob)) {
+                continue;
+            }
             if let Some(plan) = CheckPlan::decode(&blob)
                 && plan.is_clippy == want_clippy
                 && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
@@ -5455,15 +5460,27 @@ fn parse_rustc_json_diagnostics(
     }
 }
 
-pub(crate) fn parse_depfile_sources(
-    depfile: &Path,
-    workspace_root: &Path,
-    covered: &mut HashSet<PathBuf>,
-) {
-    let Ok(file) = File::open(depfile) else {
-        return;
-    };
-    for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+#[derive(Default)]
+pub(crate) struct Depfile {
+    pub(crate) files: HashSet<PathBuf>,
+    manifest_location: bool,
+    // Coverage uses canonical paths. A cache entry must also guard how
+    // the compiler reached them. Decline paths we cannot represent.
+    pub(crate) indirect: bool,
+}
+
+pub(crate) fn parse_depfile_sources(depfile: &Path, workspace_root: &Path) -> io::Result<Depfile> {
+    let mut deps = Depfile::default();
+    for line in BufReader::new(File::open(depfile)?).split(b'\n') {
+        let line = line?;
+        if let Some(env) = line.strip_prefix(b"# env-dep:") {
+            // An edit can introduce a checkout dependency after the
+            // original Cargo plan was captured. A successful check can
+            // have no diagnostics and an empty metadata file.
+            let name = &env[..memchr::memchr(b'=', env).unwrap_or(env.len())];
+            deps.manifest_location |= crate::command::manifest_location(name);
+            continue;
+        }
         let Some(raw) = line.strip_suffix(b":") else {
             continue;
         };
@@ -5480,8 +5497,19 @@ pub(crate) fn parse_depfile_sources(
             }
         }
         let p = Path::new(OsStr::from_bytes(&unescaped));
-        covered.insert(resolve_rustc_path(p, workspace_root));
+        let named = join_rustc_path(p, workspace_root);
+        match fs::canonicalize(&named) {
+            Ok(resolved) => {
+                deps.indirect |= resolved != named;
+                deps.files.insert(resolved);
+            }
+            Err(_) => {
+                deps.indirect = true;
+                deps.files.insert(named);
+            }
+        }
     }
+    Ok(deps)
 }
 
 /// Wait policy for `jato diag` compiler subprocesses.
@@ -5667,6 +5695,30 @@ impl Drop for DirectTrace {
     }
 }
 
+/// Disk presence only separates competing plans for a logical target.
+/// Keep the first plan on ties and visit the winners in their original order.
+fn primary_targets<R: Ord>(
+    targets: impl Iterator<Item = [u8; 16]>,
+    mut rank: impl FnMut(usize) -> R,
+) -> Vec<usize> {
+    let mut best = HashMap::new();
+    for (index, target) in targets.enumerate() {
+        let (winner, score) = best.entry(target).or_insert((index, None));
+        if *winner == index {
+            continue;
+        }
+        let previous = score.get_or_insert_with(|| rank(*winner));
+        let candidate = rank(index);
+        if candidate > *previous {
+            *winner = index;
+            *previous = candidate;
+        }
+    }
+    let mut indices: Vec<_> = best.into_values().map(|(index, _)| index).collect();
+    indices.sort_unstable();
+    indices
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_direct_diag(
     store: &mut Store,
@@ -5690,6 +5742,15 @@ fn try_direct_diag(
     }
     let mut trace = DirectTrace::start("plans");
     let effective_target = resolve_target_dir(workspace_root);
+    let reloc_roots = Roots {
+        work: Root::new(workspace_root),
+        target: Root::target(&effective_target),
+    };
+    if reloc_roots.work.is_none() || reloc_roots.target.is_none() {
+        return Ok(DirectOutcome::fallback(
+            "workspace or target path needs escaping",
+        ));
+    }
     let loaded = load_workspace_plans(
         store,
         workspace_root,
@@ -5710,19 +5771,10 @@ fn try_direct_diag(
     // distinct feature-unified stems indexed in `by_stem` (plus clean CAS-backed
     // `(stem, digest)` variants in `by_stem_digest`) so both live-disk and
     // cold-worktree plans resolve their exact matching upstream metadata.
-    let mut primary_by_target: HashMap<[u8; 16], usize> = HashMap::new();
     let mut by_stem: HashMap<String, usize> = HashMap::new();
     let mut by_stem_digest: HashMap<(String, Digest), usize> = HashMap::new();
-    let mut workspace_crates: HashSet<String> = HashSet::new();
     for (idx, item) in loaded.iter().enumerate() {
         let plan = &item.plan;
-        if workspace_root.join(&plan.crate_root).is_file()
-            && workspace_root.join(&plan.package_manifest).is_file()
-        {
-            workspace_crates.insert(plan.crate_name.clone());
-            workspace_crates.insert(plan.package_name.replace('-', "_"));
-        }
-
         if !plan.test_harness {
             let is_lib = matches!(plan.target_kind.as_str(), "lib" | "proc-macro");
             let stem_rank = (
@@ -5829,10 +5881,9 @@ fn try_direct_diag(
         overlay_cached: bool,
         recorded_at_secs: u64,
     }
-    let mut primary_ranks: HashMap<[u8; 16], PrimaryPlanRank> = HashMap::new();
-    for (idx, item) in loaded.iter().enumerate() {
+    let primary_indices = primary_targets(plans.iter().map(|p| p.target_id_hash()), |idx| {
+        let item = &loaded[idx];
         let plan = &item.plan;
-        let tid = plan.target_id_hash();
         let dep_rels: HashSet<&Path> = plan
             .target_deps
             .iter()
@@ -5860,7 +5911,7 @@ fn try_direct_diag(
         let overlay_cached = overlay_cache_probe
             .join(format!("{}.meta", plan.produced_stem))
             .is_file();
-        let rank = PrimaryPlanRank {
+        PrimaryPlanRank {
             guards_valid: item.guard_failure.is_none(),
             live_rmeta_matches: item.live_rmeta_matches,
             all_externs_backed,
@@ -5873,14 +5924,8 @@ fn try_direct_diag(
             target_present,
             overlay_cached,
             recorded_at_secs: plan.recorded_at_secs,
-        };
-        if primary_ranks.get(&tid).is_none_or(|prev| rank > *prev) {
-            primary_ranks.insert(tid, rank);
-            primary_by_target.insert(tid, idx);
         }
-    }
-    let mut primary_indices: Vec<usize> = primary_by_target.into_values().collect();
-    primary_indices.sort_unstable();
+    });
 
     // 1. Select initially requested plans. `-p PKG` and `--workspace` match
     //    `jato check` (lib + bin targets only) unless `--all-targets` is set.
@@ -6135,9 +6180,24 @@ fn try_direct_diag(
     //    `.rlib`/`.so`), rejecting any unresolved workspace crate stem so direct
     //    diag NEVER compiles against stale metadata on disk or in CAS.
     let stamps = store.stamps();
+    let mut workspace_crates = None;
     let mut member_crates: Option<HashSet<String>> = None;
     let mut is_workspace_crate = |name: &str| -> bool {
-        if workspace_crates.contains(name) {
+        // Exact stems above need no name lookup. Check the live roots
+        // only if an unresolved dependency needs classification.
+        let known = workspace_crates.get_or_insert_with(|| {
+            let mut names = HashSet::new();
+            for plan in &plans {
+                if workspace_root.join(&plan.crate_root).is_file()
+                    && workspace_root.join(&plan.package_manifest).is_file()
+                {
+                    names.insert(plan.crate_name.clone());
+                    names.insert(plan.package_name.replace('-', "_"));
+                }
+            }
+            names
+        });
+        if known.contains(name) {
             return true;
         }
         member_crates
@@ -6248,7 +6308,7 @@ fn try_direct_diag(
             dirty.insert(idx);
             continue;
         }
-        if up.pinned && loaded[idx].relocated && effective_target != up.captured_target_dir {
+        if up.pinned && (loaded[idx].relocated || effective_target != up.captured_target_dir) {
             dirty.insert(idx);
             continue;
         }
@@ -6586,10 +6646,6 @@ fn try_direct_diag(
         }
         in_degree.insert(idx, deg);
     }
-    let reloc_roots = Roots {
-        work: Root::new(workspace_root),
-        target: Root::target(&effective_target),
-    };
     let overlay_roots = Roots {
         work: Root::new(workspace_root),
         target: Root::target(&overlay_target),
@@ -7248,6 +7304,9 @@ fn try_direct_diag(
                     "direct rustc failed without diagnostic JSON",
                 ));
             }
+            // Share the complete read between metadata, verdict and file
+            // coverage. A partial depfile cannot validate a cached answer.
+            let deps = parse_depfile_sources(&item.depfile, workspace_root).unwrap_or_default();
             if item.success {
                 let plan = plans[item.idx];
                 let plan_extra: &[OsString] = if selected.contains(&item.idx) {
@@ -7273,7 +7332,7 @@ fn try_direct_diag(
                             plan,
                             fp,
                             &item.rmeta_path,
-                            &item.depfile,
+                            &deps,
                             &overlay_cache,
                             &shared_rmeta_root,
                             workspace_root,
@@ -7296,7 +7355,7 @@ fn try_direct_diag(
                         fp,
                         true,
                         &item.raw_stderr,
-                        &item.depfile,
+                        &deps,
                         &overlay_cache,
                         &shared_rmeta_root,
                         workspace_root,
@@ -7307,7 +7366,7 @@ fn try_direct_diag(
                         editor_overlay.is_none(),
                     );
                 }
-                parse_depfile_sources(&item.depfile, workspace_root, &mut covered_files);
+                covered_files.extend(deps.files);
             } else {
                 let plan = plans[item.idx];
                 if verdict_cache_enabled && let Some(&fp) = wave_fps.get(&item.idx) {
@@ -7316,7 +7375,7 @@ fn try_direct_diag(
                         fp,
                         false,
                         &item.raw_stderr,
-                        &item.depfile,
+                        &deps,
                         &overlay_cache,
                         &shared_rmeta_root,
                         workspace_root,
@@ -8890,6 +8949,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_competing_plans_probe_target_files_and_keep_the_first_tie() {
+        let mut calls = [0; 7];
+        let targets = [1, 2, 3, 2, 1, 2, 4];
+        let ranks = [5, 2, 8, 4, 5, 3, 7];
+        let chosen = primary_targets(targets.into_iter().map(|id| [id; 16]), |i| {
+            calls[i] += 1;
+            ranks[i]
+        });
+        assert_eq!(chosen, [0, 2, 3, 6]);
+        assert_eq!(calls, [1, 1, 0, 1, 1, 1, 0]);
+    }
+
+    #[test]
     fn check_plan_round_trips_compressed_in_mdbx() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::at(tmp.path().join("cache")).unwrap();
@@ -9542,28 +9614,16 @@ mod tests {
         assert!(!dec.pinned);
         assert_eq!(CheckPlan::decode_recorded_at(&bin), plan.recorded_at_secs);
 
-        // Version 3 ended immediately before the defaults count.
-        let previous = |p: &CheckPlan| {
-            let mut raw = zstd::bulk::decompress(&p.encode().unwrap(), 16 << 20).unwrap();
-            raw[4..8].copy_from_slice(&3u32.to_le_bytes());
-            raw.truncate(raw.len() - 4);
-            CheckPlan::decode(&zstd::bulk::compress(&raw, 1).unwrap())
-        };
-        let mut plain = plan.clone();
-        assert!(previous(&plain).is_none());
-        for name in [".cargo/config", ".cargo/config.toml"] {
-            plain.guard_files.push(GuardFile {
-                check: GuardCheck::Contents,
-                rel_path: name.into(),
-                digest: None,
-            });
+        // Even without a Cargo configuration, earlier plans could
+        // treat a workspace-specific artifact as portable.
+        for version in [3u32, 4] {
+            let mut raw = zstd::bulk::decompress(&bin, 16 << 20).unwrap();
+            raw[4..8].copy_from_slice(&version.to_le_bytes());
+            if version == 3 {
+                raw.truncate(raw.len() - 4);
+            }
+            assert!(CheckPlan::decode(&zstd::bulk::compress(&raw, 1).unwrap()).is_none());
         }
-        assert_eq!(previous(&plain).unwrap().version, CHECK_PLAN_VERSION);
-        plain.out_dir_rel = Some("out".into());
-        assert!(previous(&plain).is_none());
-        plain.out_dir_rel = None;
-        plain.guard_files.last_mut().unwrap().digest = Some([0; 32]);
-        assert!(previous(&plain).is_none());
 
         // Verify the `pinned` flag bit round-trips cleanly in JCP2 binary format.
         let mut pinned_plan = plan.clone();
@@ -9619,6 +9679,20 @@ mod tests {
                 .iter()
                 .any(|p| p.live_rmeta_matches && p.plan.produced_rmeta_digest == Some(rmeta_digest)),
             "SCOPE_REPO_BY_RMETA must rescue evicted live `.rmeta` plan in O(1)"
+        );
+
+        // Identical repository and workspace records compete again when
+        // the lockfile goes missing. Only the repository copy may match.
+        store_check_plan(&store, &ws, &plan);
+        let local = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
+        assert_eq!(local.len(), 1);
+        assert!(!local[0].relocated && local[0].guard_failure.is_none());
+        fs::remove_file(ws.join("Cargo.lock")).unwrap();
+        let fallback = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
+        assert!(
+            fallback
+                .iter()
+                .any(|p| p.relocated && p.guard_failure.is_none())
         );
     }
 

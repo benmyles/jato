@@ -6,8 +6,8 @@
 //! looked up by the binary's content digest, arguments, and filtered
 //! environment, and verified against every file, directory, symlink, and
 //! subprocess observed during the earlier run. Passing, hermetic,
-//! side-effect-free test runs are cached and reused across re-runs and
-//! worktrees; cache misses across a workspace execute in parallel across
+//! side-effect-free test runs can be replayed at the same location.
+//! Cache misses across a workspace execute in parallel across
 //! available cores while presenting deterministic Cargo-formatted output.
 use crate::cas::Store;
 use crate::command::{
@@ -34,12 +34,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-// Earlier records could omit the test binary’s ELF interpreter or key on
-// ephemeral agent-session/Rex terminal harness IDs.
+// Earlier records could replay a pass in a different working directory.
 const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v8 arm64 open flags"
+    "jato test result v9 arm64 open flags"
 } else {
-    "jato test result v8"
+    "jato test result v9"
 };
 const TEST_STEM_BACKOFF_DEFAULT_SECS: u64 = 86_400;
 const DONE: u8 = 0;
@@ -553,19 +552,23 @@ fn test_roots(req: &TestRequest) -> Roots {
     )
 }
 
-fn test_recipe(req: &TestRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
+fn test_recipe(req: &TestRequest, binary_digest: &Digest) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key(TEST_EPOCH);
     hash.update(binary_digest);
-    field(&mut hash, &roots.mark_os(req.cwd.as_os_str()));
+    // A test can branch on its location or an environment string without
+    // making a file access. Share portable executables, but key their
+    // outcomes on the literal paths supplied to the process.
+    field(&mut hash, req.cwd.as_os_str().as_bytes());
+    field(&mut hash, req.binary.as_os_str().as_bytes());
     field(&mut hash, &(req.args.len() as u64).to_le_bytes());
     for arg in &req.args {
-        field(&mut hash, &roots.mark_os(arg));
+        field(&mut hash, arg.as_bytes());
     }
     field(&mut hash, b"environment");
     for (name, value) in &req.env {
         if !excluded_env(name.as_bytes()) {
             field(&mut hash, name.as_bytes());
-            field(&mut hash, &roots.mark_os(value));
+            field(&mut hash, value.as_bytes());
         }
     }
     field(&mut hash, &umask().to_le_bytes());
@@ -1099,7 +1102,7 @@ fn run_one(
     let meta = fs::metadata(&req.binary)
         .with_context(|| format!("examining test binary {}", req.binary.display()))?;
     let binary_digest = store.digest_known(&req.binary, Stamp::of(&meta))?;
-    let recipe = test_recipe(req, &roots, &binary_digest);
+    let recipe = test_recipe(req, &binary_digest);
     if replay && let Ok(Some(hit)) = lookup_test(req, &roots, &recipe, store) {
         if stream {
             let _ = io::stdout().write_all(&hit.stdout);
@@ -1727,7 +1730,7 @@ pub fn run(
                     if let Ok(meta) = fs::metadata(&req.binary)
                         && let Ok(digest) = store.digest_known(&req.binary, Stamp::of(&meta))
                     {
-                        let recipe = test_recipe(&req, &roots, &digest);
+                        let recipe = test_recipe(&req, &digest);
                         if let Ok(Some(hit)) = lookup_test(&req, &roots, &recipe, store) {
                             store.flush();
                             let mut w = Writer(vec![DONE]);
@@ -1952,6 +1955,24 @@ mod tests {
 
     fn words(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn test_pass_keys_distinguish_literal_process_paths() {
+        let recipe = |cwd: &str, exe: &str, arg: &str, setting: &str| {
+            let req = TestRequest {
+                cwd: cwd.into(),
+                binary: exe.into(),
+                args: vec![arg.into()],
+                env: [(OsString::from("DATA"), OsString::from(setting))].into(),
+            };
+            test_recipe(&req, &[1; 32])
+        };
+        let key = recipe("/w", "/w/test", "arg", "/w");
+        assert_ne!(key, recipe("/v", "/w/test", "arg", "/w"));
+        assert_ne!(key, recipe("/w", "/w/other", "arg", "/w"));
+        assert_ne!(key, recipe("/w", "/w/test", "/w", "/w"));
+        assert_ne!(key, recipe("/w", "/w/test", "arg", "/v"));
     }
 
     #[test]

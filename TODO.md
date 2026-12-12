@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [ ] Measure how often indirect include paths prevent storing direct compilations. Preserve the exact route and its resolution before sharing those entries.
+
+- [ ] Measure how often whole hits skip usage updates under concurrent publishing. Check repeat sweep costs, recency and eviction of hot large builds. Use the new phase timings to separate cleanup from index waits.
+
+- [ ] Measure the cost of validating source and guard paths outside the dependency closure of an explicit diagnostic request. Preserve selection for new modules and alternate features, and the fallback for unavailable workspace dependencies.
+
 - [ ] Measure direct compiler cache misses from unrelated environment changes and settings overridden during the original compilation. Exercise Cargo configuration inherited from a parent directory or Cargo home.
 - [ ] Measure misses when GCC probes a temporary directory that disappears between runs. Preserve checks on files, directory listings and paths embedded in generated output.
 - [ ] Measure how often repeated selections on loaded hosts use an older list, exceed the compressed size limit or have no history. Compare second passes for each case.
@@ -24,6 +30,20 @@
 - [ ] Measure guard validation, compiler and Cargo time separately on a large worktree when a structural input changes.
 - [ ] Measure how much time direct diagnostics spend verifying dependencies after stamp eviction. Compare cold and populated targets, and keep the exact digest check for archives.
 - [ ] Measure second-pass frequency with overlapping BDD selections. Compare remaining rejected markers with verified compiler inputs and outputs.
+
+- [ ] Check direct test unit sharing on a cold sibling after a body edit. Verify the scanner’s per-path flags, stderr, source guards and materialized dependencies before sharing a compiled unit.
+- [ ] Measure the cost of repeated test execution across locations. Keep the location and caller’s literal strings observable to tests.
+
+## 0.22.53
+
+- [x] Keep folded manifest locations local to their checkout. Exercise an edit that introduces the dependency after compilation of the original plan and a fresh target in the same checkout.
+- [x] Leave direct tests and diagnostics to Cargo when a sibling plan needs a root whose path requires escaping.
+- [x] Detect adjacent strings in small and streamed binary outputs. Verify that a moved test executable actually passes in the second checkout and that old plans are rejected.
+- [x] Key passes on the real executable path, working directory, arguments and filtered environment. Exercise directory-dependent tests with no file accesses and a changed fixture with no source edit.
+- [x] Publish the last whole-build note with its result or recipe failure. Verify both a newly inserted record and repeat publication.
+
+- [x] Rank competing diagnostic plans without probing the outputs of single candidates for ranking. Preserve ranking order and tie selection.
+- [x] Skip duplicate plan decoding and validation across workspace and repository keys. Test the exception for an absent lockfile.
 
 ## 0.22.52
 

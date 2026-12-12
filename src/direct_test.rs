@@ -70,9 +70,10 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-const BUILD_PLAN_VERSION: u32 = 4;
+// A plan must use literal root checks for opaque compiler outputs.
+const BUILD_PLAN_VERSION: u32 = 5;
 const BINDING_VERSION: u32 = 2;
-const UNIT_CACHE_VERSION: u32 = 3;
+const UNIT_CACHE_VERSION: u32 = 4;
 const BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
 const BINDING_MAGIC: &[u8; 4] = b"JTB1";
 
@@ -245,13 +246,7 @@ impl BuildPlan {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(BUILD_PLAN_MAGIC)?;
         let raw = zstd::bulk::decompress(rest, 16 << 20).ok()?;
-        let mut plan: Self = serde_json::from_slice(&raw).ok()?;
-        if plan.version == 3
-            && plan.env_defaults.is_empty()
-            && crate::overlay::plain_v3_env(&plan.guard_files, plan.out_dir_rel.as_deref())
-        {
-            plan.version = BUILD_PLAN_VERSION;
-        }
+        let plan: Self = serde_json::from_slice(&raw).ok()?;
         (plan.version == BUILD_PLAN_VERSION).then_some(plan)
     }
 }
@@ -2839,15 +2834,16 @@ fn save_cached_unit(
         (None, None)
     };
 
-    let mut covered = HashSet::new();
-    parse_depfile_sources(depfile, workspace_root, &mut covered);
-    let mut dep_inputs: Vec<(PathBuf, Digest)> = Vec::new();
-    for abs in covered {
-        if let Ok(rel) = abs.strip_prefix(workspace_root)
-            && let Some(d) = digest_file_fast(&abs, stamps)
-        {
-            dep_inputs.push((rel.to_path_buf(), d));
-        }
+    let deps = parse_depfile_sources(depfile, workspace_root).ok()?;
+    if deps.indirect || deps.files.is_empty() {
+        return None;
+    }
+    // The edit can add inputs missing from the original Cargo plan.
+    // A partial list lets an old executable stand in for a changed one.
+    let mut dep_inputs = Vec::new();
+    for abs in deps.files {
+        let rel = abs.strip_prefix(workspace_root).ok()?;
+        dep_inputs.push((rel.to_path_buf(), digest_file_fast(&abs, stamps)?));
     }
     dep_inputs.sort();
     dep_inputs.dedup();
@@ -3299,6 +3295,15 @@ pub fn try_run_direct_test(
     } else {
         resolve_target_dir(&workspace_root)
     };
+    // A sibling plan can contain NUL-delimited marks even when this
+    // checkout needs escaping and cannot supply the corresponding roots.
+    let reloc_roots = Roots {
+        work: Root::new(&workspace_root),
+        target: Root::target(&effective_target),
+    };
+    if reloc_roots.work.is_none() || reloc_roots.target.is_none() {
+        return Ok(None);
+    }
     let Ok(mut store) = Store::open() else {
         return Ok(None);
     };
@@ -3430,11 +3435,6 @@ pub fn try_run_direct_test(
     }
     let plans: Vec<BuildPlan> = loaded.iter().map(|l| l.plan.clone()).collect();
     let guards_ok: Vec<bool> = loaded.iter().map(|l| l.guards_valid).collect();
-    let reloc_roots = Roots {
-        work: Root::new(&workspace_root),
-        target: Root::target(&effective_target),
-    };
-
     // 2. Index library & proc-macro BuildPlans by `produced_stem`, and resolve
     //    any `CARGO_BIN_EXE_*` binary targets referenced by this test target!
     let mut by_stem: HashMap<String, usize> = HashMap::new();
@@ -5300,19 +5300,10 @@ mod tests {
         let legacy_enc = plan.encode().expect("encode v1 BuildPlan");
         assert!(BuildPlan::decode(&legacy_enc).is_none());
 
-        plan.version = 3;
-        assert!(BuildPlan::decode(&plan.encode().unwrap()).is_none());
-        for name in [".cargo/config", ".cargo/config.toml"] {
-            plan.guard_files.push(GuardFile {
-                check: GuardCheck::Contents,
-                rel_path: name.into(),
-                digest: None,
-            });
+        for version in [3, 4] {
+            plan.version = version;
+            assert!(BuildPlan::decode(&plan.encode().unwrap()).is_none());
         }
-        let upgraded = BuildPlan::decode(&plan.encode().unwrap()).unwrap();
-        assert_eq!(upgraded.version, BUILD_PLAN_VERSION);
-        plan.out_dir_rel = Some("out".into());
-        assert!(BuildPlan::decode(&plan.encode().unwrap()).is_none());
 
         let mut binding = DirectTestBinding {
             version: BINDING_VERSION,

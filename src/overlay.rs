@@ -159,19 +159,6 @@ pub(crate) fn hash_compiler_env(h: &mut blake3::Hasher, defaults: &[Vec<u8>]) {
     }
 }
 
-/// A version 3 plan lacks Cargo defaults and unread build-script exports.
-/// Its other guards suffice if neither source existed at compilation.
-pub(crate) fn plain_v3_env(guards: &[crate::diag::GuardFile], out_dir: Option<&Path>) -> bool {
-    out_dir.is_none()
-        && [".cargo/config", ".cargo/config.toml"].iter().all(|path| {
-            guards.iter().any(|g| {
-                g.check == crate::diag::GuardCheck::Contents
-                    && g.rel_path == Path::new(path)
-                    && g.digest.is_none()
-            })
-        })
-}
-
 pub(crate) struct Setting<'a> {
     pub key: Vec<u8>,
     pub value: &'a OsStr,

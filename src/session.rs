@@ -1717,18 +1717,22 @@ struct LockedTarget {
 
 impl LockedTarget {
     fn sweep(&self, store: &mut Store) {
-        if self.canonical.parent().is_none() {
-            return;
+        if let Some(usage) = self.sweep_usage(store) {
+            store.record_target_swept(&self.canonical, usage.remaining_dirs, usage.remaining_bytes);
         }
+    }
+
+    fn sweep_usage(&self, store: &mut Store) -> Option<crate::sweep::SweepSummary> {
+        self.canonical.parent()?;
         // Only extend automatic tracking to directories Cargo has marked.
         // A command may have failed before creating the requested target.
         if self.needs_tag
             && !std::fs::symlink_metadata(self.canonical.join("CACHEDIR.TAG"))
                 .is_ok_and(|meta| meta.is_file())
         {
-            return;
+            return None;
         }
-        crate::sweep::maybe_sweep_target(&self.canonical, store);
+        crate::sweep::maybe_sweep_target(&self.canonical, store)
     }
 }
 
@@ -1797,17 +1801,28 @@ fn finish_hit(
     begun: Instant,
     lookup_done: Instant,
 ) {
-    if let Some(target) = target_lock {
-        target.sweep(store);
-    }
-    store.settle();
+    let replied = Instant::now();
+    let usage = target_lock.and_then(|target| {
+        target.sweep_usage(store).map(|s| {
+            (
+                target.canonical.as_path(),
+                s.remaining_dirs,
+                s.remaining_bytes,
+            )
+        })
+    });
+    let swept = Instant::now();
+    let busy = store.settle_hit(usage);
     let finished = Instant::now();
     crate::why::build_event(
         job.name(),
         &format!(
-            "whole-build completion total_ms={} after_lookup_ms={}",
+            "whole-build completion total_ms={} after_lookup_ms={} reply_ms={} sweep_ms={} settle_ms={} maintenance_busy={busy}",
             finished.duration_since(begun).as_millis(),
-            finished.duration_since(lookup_done).as_millis()
+            finished.duration_since(lookup_done).as_millis(),
+            replied.duration_since(lookup_done).as_millis(),
+            swept.duration_since(replied).as_millis(),
+            finished.duration_since(swept).as_millis(),
         ),
     );
 }
@@ -2825,7 +2840,7 @@ fn supervise(
     after.mark("prepare_exec");
     if overlapped {
         let reason = "another Cargo acquired the target before this build could be recorded";
-        store.note_unrecorded(Some(reason));
+        store.note_unrecorded(reason);
         crate::why::build_event(name, reason);
         log(name, reason);
     } else if record_build {
