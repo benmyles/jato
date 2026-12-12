@@ -1483,7 +1483,7 @@ fn search(
             #[cfg(target_os = "linux")]
             {
                 let plans = prepare_unit_plans(job, store, &manifest, None, recipe);
-                store.put_unit_plans(&plans);
+                store.refresh_unit_plans(plans);
             }
         }
         if tree {

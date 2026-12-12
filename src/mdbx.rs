@@ -234,6 +234,11 @@ pub struct EnvInfo {
 }
 
 impl Env {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_index(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Open or reuse the process-wide `libmdbx` environment at `path` (single-file
     /// `MDBX_NOSUBDIR` layout, so `path` is e.g. `<cache>/index-v3.mdbx`).
     pub fn open(path: &Path, geo: Geometry) -> Result<Self> {

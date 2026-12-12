@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Let concurrent unit hits share a pending plan refresh. Bound the batch and test cache isolation, visibility before return, rejection of an invalid update and independent recovery.
+- [ ] Compare plan refresh counts and recorder waits in ordinary builds with many shared library hits after deployment.
+
 - [x] Avoid creating and deleting temporary files when a whole build finds its outputs in the cache. Check both storage formats, verify restaging after eviction and count creations in real builds.
 - [x] Use the same path boundary check while hashing, copying and compressing. Cover a directory prefix at the end of a block and a real path ending at EOF.
 - [x] Report input, output lookup, staging, preparation, publication and cleanup times for whole builds and traced units.

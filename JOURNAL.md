@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-12 · share a waiting writer for plan refreshes
+
+One Cargo supervisor restoring eight libraries requested eight separate writes for their diagnostic plans. Now a waiting worker accepts up to 15 peers on the same index, capped at 1 MiB including repeated values. It closes admission when it acquires the writer. Callers wait for commit. When a test supplied an invalid key, the transaction rolled back and three valid workers committed their own updates. Tests also cover independent caches and both caps.
+
+One dev build per release binary (63b3b59 and the batching change), eight Cargo jobs, eight libraries and one executable, private caches and fresh targets. A unit-only build primed each cache. The benchmark held that cache’s writer until all eight library plans were ready, then released it. The complete builds made ten and three plan writes respectively. Both programs verified the sum. The host had 64 x86_64 CPUs, Linux 7.3.4, Btrfs, rustc 1.100.1 and one-minute load 138–148. The hold tested grouping, so the run times are unsuitable for a speed comparison.
+
+A separate paired build at 63b3b59 and its parent’s storage implementation generated eight new 8 MiB files at every edit. All ten executables verified their input. The slowest edit spent 9.00 s waiting for unit recorders, including an 8.38 s sync, and 0.57 s recording the whole build. The new timing fields distinguished these two costs. The same host ran one cold dev build and four edits per binary at two Cargo jobs and load 134–145.
+
 ## 2026-12-12 · reuse staged outputs and check directory boundaries
 
 A cached 64 KiB binary still caused a staging file creation and deletion. Whole builds now check for either stored representation before staging a raw output. A miss verifies the new copy, and an eviction retry always makes a private copy. The scanner used by raw copies and compression also mistook `/work-old` for `/work` at a read boundary. Both now share the digest scanner, which waits for the following byte or EOF. The tests check exact bytes and path matches.

@@ -48,6 +48,8 @@ type InflightGate = Arc<(Mutex<bool>, Condvar)>;
 pub struct SharedStamps {
     map: RwLock<HashMap<(u64, u64), (Stamp, Digest)>>,
     inflight: Mutex<HashMap<(u64, u64), InflightGate>>,
+    #[cfg(target_os = "linux")]
+    waiting_plans: Mutex<Option<PlanBatch>>,
 }
 
 impl SharedStamps {
@@ -582,6 +584,61 @@ pub struct PlanWrite {
     pub keys: Vec<Vec<u8>>,
     pub encoded: Vec<u8>,
     pub deletes: Vec<Vec<u8>>,
+}
+
+/// A supervisor may restore many compilers while a different process
+/// owns the index writer. Let their plan updates join the first waiter,
+/// but never wait to fill a batch. Each caller retains its own request
+/// until commit so it can retry independently on failure.
+#[cfg(target_os = "linux")]
+struct PlanBatch {
+    env: Env,
+    bytes: usize,
+    joined: Vec<(Arc<[PlanWrite; 2]>, std::sync::mpsc::Sender<()>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl PlanBatch {
+    const MAX_BYTES: usize = 1024 * 1024;
+    const MAX_JOINED: usize = 15;
+
+    fn accepts(&self, env: &Env, bytes: usize) -> bool {
+        self.env.same_index(env)
+            && self.joined.len() < Self::MAX_JOINED
+            && bytes <= Self::MAX_BYTES - self.bytes
+    }
+
+    fn size(plans: &[PlanWrite]) -> usize {
+        plans
+            .iter()
+            .map(|plan| {
+                let keys: usize = plan.keys.iter().chain(&plan.deletes).map(Vec::len).sum();
+                keys.saturating_add(plan.encoded.len().saturating_mul(plan.keys.len()))
+            })
+            .fold(0, usize::saturating_add)
+    }
+}
+
+/// Disconnect subscribers on unwind, including while acquiring the lock.
+#[cfg(target_os = "linux")]
+struct WaitingPlans<'a>(Option<&'a Mutex<Option<PlanBatch>>>);
+
+#[cfg(target_os = "linux")]
+impl WaitingPlans<'_> {
+    fn take(&mut self) -> Option<PlanBatch> {
+        self.0
+            .take()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WaitingPlans<'_> {
+    fn drop(&mut self) {
+        self.take();
+    }
 }
 
 /// Secondary lookups published atomically with a record. A build can
@@ -1468,6 +1525,85 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn refresh_unit_plans(&self, plans: [PlanWrite; 2]) {
+        if plans
+            .iter()
+            .all(|p| p.keys.is_empty() && p.deletes.is_empty())
+        {
+            return;
+        }
+        let bytes = PlanBatch::size(&plans);
+        let Some(shared) = self
+            .shared
+            .as_ref()
+            .filter(|_| bytes <= PlanBatch::MAX_BYTES)
+        else {
+            return self.put_unit_plans(&plans);
+        };
+        let queue = &shared.waiting_plans;
+        let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(batch) = slot.as_mut() {
+            if !batch.accepts(&self.env, bytes) {
+                drop(slot);
+                return self.put_unit_plans(&plans);
+            }
+            let (done, completion) = std::sync::mpsc::channel();
+            let request = Arc::new(plans);
+            batch.bytes += bytes;
+            batch.joined.push((request.clone(), done));
+            drop(slot);
+            if completion.recv().is_err() {
+                self.put_unit_plans(&*request);
+            }
+            return;
+        }
+        *slot = Some(PlanBatch {
+            env: self.env.clone(),
+            bytes,
+            joined: Vec::new(),
+        });
+        drop(slot);
+
+        let mut waiting = WaitingPlans(Some(queue));
+        let writer = WriteGuard::begin(&self.env, &self.dir, "check_plans");
+        // Close admission before the first mutation. No queue mutex is
+        // held while waiting for the writer, publishing or notifying peers.
+        let batch = waiting.take().unwrap();
+        let result = writer.and_then(|mut wg| {
+            self.write_unit_plans(&mut wg.tx, &plans)?;
+            for (request, _) in &batch.joined {
+                self.write_unit_plans(&mut wg.tx, &**request)?;
+            }
+            wg.commit_synced(&self.env, &self.stamps)
+        });
+        match result {
+            Ok(()) => {
+                let count = batch.joined.len() + 1;
+                for (_, done) in batch.joined {
+                    let _ = done.send(());
+                }
+                if count > 1 {
+                    crate::command::log(
+                        "diag-rec",
+                        format_args!("refreshed plans for {count} units in one write"),
+                    );
+                }
+            }
+            Err(err) => {
+                let retry = !batch.joined.is_empty();
+                drop(batch);
+                crate::command::log(
+                    "diag-rec",
+                    format_args!("refresh_unit_plans failed: {err:#}"),
+                );
+                if retry {
+                    self.put_unit_plans(&plans);
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -5636,6 +5772,116 @@ mod tests {
         );
         assert_eq!(headroom_deficit(Some(1024), || Some((4096, 256))), 768);
         assert_eq!(headroom_deficit(Some(1024), || Some((4096, 2048))), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_batches_respect_cache_identity_and_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("cache")).unwrap();
+        let peer = Store::at(store.dir.clone()).unwrap();
+        let other = Store::at(root.path().join("other")).unwrap();
+        let plans = Arc::new([
+            PlanWrite {
+                keys: vec![vec![0; 8], vec![1; 8]],
+                deletes: vec![vec![2; 8]],
+                encoded: vec![7; 1024],
+            },
+            PlanWrite::default(),
+        ]);
+        let bytes = PlanBatch::size(&*plans);
+        assert_eq!(bytes, 2072);
+        let mut batch = PlanBatch {
+            env: store.env.clone(),
+            bytes: PlanBatch::MAX_BYTES - bytes,
+            joined: Vec::new(),
+        };
+        assert!(batch.accepts(&peer.env, bytes));
+        assert!(!batch.accepts(&other.env, bytes));
+        assert!(!batch.accepts(&peer.env, bytes + 1));
+        for _ in 0..PlanBatch::MAX_JOINED {
+            batch
+                .joined
+                .push((plans.clone(), std::sync::mpsc::channel().0));
+        }
+        assert!(!batch.accepts(&peer.env, bytes));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_plan_refreshes_commit_together_and_retry_individually() {
+        use crate::ofd_lock::OfdLock;
+        for fail in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("cache");
+            let store = Store::at(dir.clone()).unwrap();
+            let shared = Arc::new(SharedStamps::new());
+            let peers: Vec<_> = (0..4)
+                .map(|_| {
+                    let mut peer = Store::at(dir.clone()).unwrap();
+                    peer.set_shared_stamps(shared.clone());
+                    peer
+                })
+                .collect();
+            let writes = || {
+                store
+                    .stamps
+                    .read_counters()
+                    .into_iter()
+                    .find_map(|(name, count)| (name == "index_writes").then_some(count))
+                    .unwrap_or(0)
+            };
+            let initial = writes();
+            std::thread::scope(|scope| {
+                let gate = OfdLock::lock(&dir, "index-writer", 0).unwrap();
+                for (id, peer) in peers.into_iter().enumerate() {
+                    let worker = scope.spawn(move || {
+                        let invalid = fail && id == 2;
+                        let key = vec![id as u8];
+                        let check = PlanWrite {
+                            keys: vec![key.clone()],
+                            encoded: b"check".to_vec(),
+                            ..Default::default()
+                        };
+                        let build = PlanWrite {
+                            // MDBX rejects oversized keys. The earlier check
+                            // in this same request must roll back too.
+                            keys: vec![vec![id as u8; if invalid { 65536 } else { 2 }]],
+                            encoded: b"build".to_vec(),
+                            ..Default::default()
+                        };
+                        peer.refresh_unit_plans([check, build]);
+                        assert_eq!(
+                            peer.get_check_plan(&key),
+                            (!invalid).then(|| b"check".to_vec())
+                        );
+                        assert_eq!(
+                            peer.get_check_plan(&[id as u8; 2]),
+                            (!invalid).then(|| b"build".to_vec())
+                        );
+                    });
+                    let start = std::time::Instant::now();
+                    while !shared
+                        .waiting_plans
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|batch| batch.joined.len() == id)
+                    {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(20),
+                            "worker {id} did not join"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(!worker.is_finished());
+                }
+                assert_eq!(writes(), initial);
+                drop(gate);
+            });
+            assert!(shared.waiting_plans.lock().unwrap().is_none());
+            assert_eq!(writes() - initial, if fail { 3 } else { 1 });
+        }
     }
 
     #[cfg(target_os = "linux")]
