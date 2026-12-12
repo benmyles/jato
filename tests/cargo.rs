@@ -8311,7 +8311,34 @@ fn threads() {
     let shared = ((cpus / 2).max(1)).to_string();
     run("2", &shared);
     let hits = p.count("test_hit");
+    // Observe the warmed command only. Include closes so that two
+    // consecutive opens cannot coalesce into a single inotify event.
+    #[cfg(target_os = "linux")]
+    let mut watch = {
+        let watch = inotify::Inotify::init().unwrap();
+        watch
+            .watches()
+            .add(
+                p.temp.path().join("cache"),
+                inotify::WatchMask::OPEN | inotify::WatchMask::CLOSE,
+            )
+            .unwrap();
+        watch
+    };
     run("2", &shared);
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = [0; 16384];
+        let opens = watch
+            .read_events(&mut buf)
+            .unwrap()
+            .filter(|event| {
+                event.name == Some(OsStr::new("index-v3.mdbx-lck"))
+                    && event.mask.contains(inotify::EventMask::OPEN)
+            })
+            .count();
+        assert_eq!(opens, 1, "the test pool must reuse the prebuild index");
+    }
     assert_eq!(p.count("test_hit"), hits + 2);
     run("1", "unset");
     write(

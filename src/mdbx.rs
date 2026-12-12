@@ -18,7 +18,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr;
 use std::slice;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 #[repr(C)]
 struct RawEnv {
@@ -183,9 +183,56 @@ impl Default for Geometry {
 
 type EnvRegistryKey = (u64, u64, String);
 
-fn registry() -> &'static Mutex<HashMap<EnvRegistryKey, Weak<EnvInner>>> {
-    static REG: OnceLock<Mutex<HashMap<EnvRegistryKey, Weak<EnvInner>>>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct Registry {
+    // A key with no upgradeable handle is reserved while native open or
+    // close is in progress. In particular, the last Arc becomes impossible
+    // to upgrade *before* its destructor starts.
+    entries: Mutex<HashMap<EnvRegistryKey, Weak<EnvInner>>>,
+    changed: Condvar,
+}
+
+fn registry() -> &'static Registry {
+    static REG: OnceLock<Registry> = OnceLock::new();
+    REG.get_or_init(Registry::default)
+}
+
+impl Registry {
+    /// Return a live handle or reserve the key for the caller to open.
+    /// Scratch cleanup is opportunistic and never waits for a transition.
+    fn acquire(&self, key: &EnvRegistryKey, exclusive: bool) -> Result<Option<Arc<EnvInner>>> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some(entry) = entries.get(key) else {
+                entries.insert(key.clone(), Weak::new());
+                return Ok(None);
+            };
+            anyhow::ensure!(!exclusive, "cache is in use");
+            if let Some(existing) = entry.upgrade() {
+                // This could be the last strong reference if we decline
+                // a live exclusive handle. Drop the mutex before it.
+                drop(entries);
+                anyhow::ensure!(!existing.exclusive, "cache is in use");
+                return Ok(Some(existing));
+            }
+            entries = self
+                .changed
+                .wait(entries)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn publish(&self, inner: &Arc<EnvInner>) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.insert(inner.reg_key.clone(), Arc::downgrade(inner));
+        self.changed.notify_all();
+    }
+
+    fn release(&self, key: &EnvRegistryKey) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.remove(key);
+        self.changed.notify_all();
+    }
 }
 
 struct EnvInner {
@@ -202,16 +249,10 @@ unsafe impl Sync for EnvInner {}
 
 impl Drop for EnvInner {
     fn drop(&mut self) {
-        if let Ok(mut reg) = registry().lock()
-            && reg
-                .get(&self.reg_key)
-                .is_some_and(|w| w.strong_count() == 0)
-        {
-            reg.remove(&self.reg_key);
-        }
         unsafe {
             let _ = jato_mdbx_close(self.raw);
         }
+        registry().release(&self.reg_key);
     }
 }
 
@@ -263,15 +304,14 @@ impl Env {
             .to_owned();
         let reg_key = (pmeta.dev(), pmeta.ino(), fname);
 
-        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = reg.get(&reg_key).and_then(Weak::upgrade) {
-            drop(reg);
-            anyhow::ensure!(!exclusive && !existing.exclusive, "cache is in use");
-            return Ok(Self { inner: existing });
-        }
-
         let c_path = CString::new(path.as_os_str().as_bytes())
             .context("mdbx path contains interior NUL byte")?;
+        let registry = registry();
+        if let Some(inner) = registry.acquire(&reg_key, exclusive)? {
+            return Ok(Self { inner });
+        }
+        // Lock-file initialization can synchronously flush storage. Only
+        // callers opening this same key need to wait for it.
         let mut raw: *mut RawEnv = ptr::null_mut();
         let rc = unsafe {
             jato_mdbx_open(
@@ -287,14 +327,17 @@ impl Env {
                 &mut raw,
             )
         };
-        check(rc, "opening libmdbx environment")?;
+        if let Err(error) = check(rc, "opening libmdbx environment") {
+            registry.release(&reg_key);
+            return Err(error);
+        }
         let inner = Arc::new(EnvInner {
             raw,
-            reg_key: reg_key.clone(),
+            reg_key,
             exclusive,
             write_mu: Mutex::new(()),
         });
-        reg.insert(reg_key, Arc::downgrade(&inner));
+        registry.publish(&inner);
         Ok(Self { inner })
     }
 
@@ -757,6 +800,75 @@ impl RwCursor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_closing_index_is_still_in_use_until_native_close_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index-v3.mdbx");
+        let env = Env::open(&path, Geometry::default()).unwrap();
+        // Reproduce the exact gap between the last strong reference
+        // going away and EnvInner::drop closing the native environment.
+        let pending = match Arc::try_unwrap(env.inner) {
+            Ok(inner) => inner,
+            Err(_) => panic!("unexpected index user"),
+        };
+        let err = Env::open_idle(&path)
+            .err()
+            .expect("scratch cleanup raced a closing environment");
+        assert_eq!(err.to_string(), "cache is in use");
+        drop(pending);
+        drop(Env::open_idle(&path).unwrap());
+    }
+
+    #[test]
+    fn a_failed_open_releases_its_reservation_and_concurrent_callers_share_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index-v3.mdbx");
+        let obstruction = dir.path().join("index-v3.mdbx-lck");
+        fs::create_dir(&obstruction).unwrap();
+        assert!(Env::open(&path, Geometry::default()).is_err());
+        fs::remove_dir(obstruction).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let environments = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        Env::open(&path, Geometry::default()).unwrap()
+                    })
+                })
+                .collect();
+            crate::parallel::join_all(workers).unwrap()
+        });
+        assert!(
+            environments
+                .iter()
+                .all(|env| Arc::ptr_eq(&env.inner, &environments[0].inner))
+        );
+        drop(environments);
+        #[cfg(target_os = "linux")]
+        drop(Env::open_idle(&path).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_open_reserves_only_its_own_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opening.mdbx");
+        let meta = dir.path().metadata().unwrap();
+        let key = (meta.dev(), meta.ino(), "opening.mdbx".to_owned());
+        assert!(registry().acquire(&key, false).unwrap().is_none());
+        assert!(Env::open_idle(&path).is_err());
+        let other = Env::open(&dir.path().join("other.mdbx"), Geometry::default()).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| Env::open(&path, Geometry::default()).unwrap());
+            registry().release(&key);
+            let opened = waiter.join().unwrap();
+            assert!(!other.same_index(&opened));
+            assert!(opened.same_index(&Env::open(&path, Geometry::default()).unwrap()));
+        });
+    }
 
     #[test]
     fn env_deduplicates_per_process_supports_cursors_and_auto_shrinks() {

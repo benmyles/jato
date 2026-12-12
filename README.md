@@ -169,6 +169,8 @@ Use `jato` anywhere you would run `cargo`. Keep all your flags, features, packag
 
 For automatic checks, `jato watch` keeps the cache open between saves so the next check can reuse the initialized index. While idle it holds no database transaction, target lock or installation lock. The watcher closes the cache on exit. Custom commands after `--` and `JATO_DISABLE=1` skip this optimization.
 
+When `jato test` builds tests before running them, the observed test runner reuses the open cache index, even across multiple test binaries. The handoff retains no transaction or target lock. Jato releases the handle before handing execution to a custom Cargo runner.
+
 > **Tip:** To record a reusable whole build for the first time, start from a clean target directory (or a new worktree). If Cargo already populated `target/`, Jato will still cache newly compiled crates and warn in `jato stats` if the build is pinned to that directory.
 
 ### 2. Compiler-wrapper mode (for tools that invoke Cargo directly)

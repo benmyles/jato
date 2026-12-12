@@ -135,7 +135,14 @@ mod tests_cache;
 mod tests_cache {
     use anyhow::Result;
     use std::ffi::OsString;
-    pub fn run(cmd: std::process::Command, _: &[OsString]) -> Result<i32> {
+    pub fn run(
+        cmd: std::process::Command,
+        _: &[OsString],
+        _: usize,
+        _: bool,
+        index: &mut crate::cas::CommandIndex,
+    ) -> Result<i32> {
+        index.release();
         crate::command::passthrough(cmd)
     }
     pub fn runner(args: &[OsString]) -> Result<i32> {
@@ -967,8 +974,9 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
                     return Ok(code);
                 }
             }
-            drop(index);
-            tests_cache::run(cmd, args, at, options.dev)
+            // Keep the prebuild environment across Cargo dispatch, until
+            // the runner's stores have finished using the same index.
+            tests_cache::run(cmd, args, at, options.dev, &mut index)
         }
         Some((at, "run" | "r")) => {
             let mut index = cas::CommandIndex::default();

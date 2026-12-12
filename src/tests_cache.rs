@@ -1793,9 +1793,16 @@ pub(crate) fn run_single_direct(
 
 /// Run `cargo test` with observed test caching and (when appropriate)
 /// parallel workspace test binary execution.
-pub fn run(cmd: Command, args: &[OsString], at: usize, dev: bool) -> Result<i32> {
+pub fn run(
+    cmd: Command,
+    args: &[OsString],
+    at: usize,
+    dev: bool,
+    index: &mut crate::cas::CommandIndex,
+) -> Result<i32> {
     command::started();
     if env::var_os("JATO_DISABLE").is_some_and(|v| v == "1") || has_list_flag(args) {
+        index.release();
         return command::passthrough(cmd);
     }
     let cwd = env::current_dir()?;
@@ -1810,7 +1817,8 @@ pub fn run(cmd: Command, args: &[OsString], at: usize, dev: bool) -> Result<i32>
         default_test_workers(available_cpus),
         available_cpus,
     );
-    let native = |mut cmd: Command| {
+    let mut native = |mut cmd: Command| {
+        index.release();
         if let TestThreads::Set(threads) = concurrency.rust_test_threads {
             cmd.env("RUST_TEST_THREADS", threads.to_string());
         }

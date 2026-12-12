@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-12 · share the test index and finish closing before reuse
+
+Tracing eight warm standalone builds with the wide-directory change below showed one synchronous flush of the 20 KiB MDBX lock mapping and one lock-file sync per invocation. The mapping flush took 38–1,421 ms. Eight more builds with a watcher keeping the index open did neither. Same git checkout, release binary, two Cargo jobs, dev profile, 2,620 inputs, 6,024 outputs, 64 x86_64 CPUs, Linux 7.3.4, Btrfs, rustc 1.100.1, one-minute load 206–214. Tracing identifies the calls but adds overhead.
+
+The test supervisor closed the prebuild index before dispatching to the observed test pool. A warm Cargo test selecting two binaries opened the lock file twice. It now opens it once and replays both passing results. Native Cargo paths release the retained handle before dispatch.
+
+In a separate git checkout with two one-test binaries, the release builds before and after the handoff change alternated order for 12 warm pairs at the same executable path. Each `jato test -j2 --test one --test two -- --show-output` used two test workers, hit the whole build, replayed both results and printed both expected messages. Median wall time fell from 876 to 531 ms and median CPU from 80 to 77 ms. The new binary finished sooner in 11 pairs. Individual runs reached 5.74 and 2.42 seconds respectively. Same machine and filesystem, test profile, one-minute load 187–192. This small sample includes storage and scheduling delays.
+
+The last strong reference also expired before the native environment finished closing. A test holding the environment in that state saw scratch cleanup attempt a second native open. The registry now reserves that cache through close and releases failed reservations. Native opens run outside the registry mutex. Ten rounds of the three regression tests exercised an overlapping close, an independent cache and eight concurrent openers retrying after a failure.
+
 ## 2026-12-12 · check wide manifests without quadratic output scans
 
 Parallel verification built lists for every output directory and searched each list linearly before inserting each sibling. It now indexes borrowed names only for listed directories and starts at most one worker per 64-input chunk. A worker panic used to look like a successful check with no differences, or remove a slice from a positional result. The affected paths now join every worker and reject incomplete results. Tests cover two simultaneous failures, nested outputs, a target inside a listed directory and a new sibling that both serial and parallel verification must notice.

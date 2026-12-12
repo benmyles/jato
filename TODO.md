@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+- [x] Reuse the prebuild index for observed test binaries. Count lock-file opens and cache hits on a warm two-binary run.
+- [x] Reserve each index until native close completes. Exercise cleanup during close, independent cache opens, and concurrent retries after a failed open.
 - [x] Avoid quadratic name comparisons on wide output directories. Check nested listings, non-UTF-8 names, target exclusions, sibling additions and agreement between serial and parallel verification.
 - [x] Reject incomplete parallel checks, recording, output placement and diagnostics when a worker panics. Exercise multiple failed workers in one group.
-- [ ] Separate index startup, lock initialization, lookup and process shutdown in repeated standalone builds. Compare the same workload with an open watcher under storage pressure.
+- [x] Trace lock-file initialization on standalone builds and repeat with a watcher keeping the same cache open.
+- [ ] Separate index startup, registry waits, lookup and final close in ordinary build logs. Measure the remaining startup and shutdown cost under storage pressure.
 
 - [x] Publish executable metadata and test selection hints with whole builds. Exercise direct execution after restore, repeated selections, and a backdated test-only input.
 - [x] Split the stale-reader check from environment sync in writer traces and report the trigger, including retries.
