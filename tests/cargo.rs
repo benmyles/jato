@@ -806,6 +806,22 @@ fn a_recorded_cargo_build_reclaims_an_idle_crate_directory_and_its_lock() {
             .env("JATO_SWEEP_INTERVAL", "0")
             .args(["build", "-q"]),
     );
+    let why = p.run(&["why", "--target-dir", "target"]);
+    let report = String::from_utf8_lossy(&why.stdout);
+    let line = report
+        .lines()
+        .find(|line| line.contains("incremental sweep scan_ms="))
+        .unwrap_or_else(|| panic!("{report}"));
+    assert!(writer_field(line, "removed_dirs") > 0);
+    for field in [
+        "scan_ms",
+        "reclaim_ms",
+        "reclaimed_bytes",
+        "remaining_dirs",
+        "remaining_bytes",
+    ] {
+        writer_field(line, field);
+    }
     assert!(
         !dir.exists(),
         "Jato treated its own Cargo lock as a busy profile"
@@ -9576,6 +9592,26 @@ fn edits_in_a_built_target_record_a_whole_build_and_catch_hidden_inputs() {
     assert_eq!(p.run(&["run", "-q"]).stdout, b"edited-in-place:none\n");
     assert_eq!(p.count("build_continued"), 1, "{}", p.stats());
     assert_eq!(p.count("build_stored"), 2, "{}", p.stats());
+
+    let why = p.run(&["why", "--target-dir", "target"]);
+    let report = String::from_utf8_lossy(&why.stdout);
+    let line = report
+        .lines()
+        .find(|line| line.contains("continuing in-place from recorded build"))
+        .unwrap_or_else(|| panic!("{report}"));
+    for phase in [
+        "inputs",
+        "selection",
+        "profile_lock",
+        "target_inputs",
+        "check_outputs",
+        "cleanup",
+        "plans",
+    ] {
+        writer_field(line, &format!("{phase}_ms"));
+    }
+    writer_field(line, "output_hashed_bytes");
+    assert!(writer_field(line, "outputs") > 0);
 
     // A brand-new checkout with the edited sources gets an instant whole-build
     // hit for B1 with zero compilations!

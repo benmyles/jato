@@ -4321,77 +4321,72 @@ impl Store {
     /// Verify in parallel that every non-skipped output already holds its
     /// recorded bytes and permissions on disk. Short-circuits on the first
     /// mismatch and records any newly hashed stamps.
+    /// Returns the match and the number of bytes hashed for this check.
     pub fn holds_all_parallel(
         &mut self,
         outputs: &[crate::manifest::Output],
         skip: &[bool],
         roots: &Roots,
-    ) -> bool {
+    ) -> (bool, u64) {
         let mut checks: Vec<(usize, PathBuf)> = Vec::with_capacity(outputs.len());
         for (i, output) in outputs.iter().enumerate() {
             if skip.get(i).copied().unwrap_or(false) {
                 continue;
             }
             let Some(dest) = roots.join(output.root, &output.path) else {
-                return false;
+                return (false, 0);
             };
             checks.push((i, dest));
         }
-        if checks.is_empty() {
-            return true;
-        }
-        if checks.len() < 128 {
-            for (i, dest) in checks {
-                if !self.holds(&outputs[i], &dest, roots) {
-                    return false;
+        // A pre-Cargo validation usually has no compiler session yet.
+        // Share cold hashes of Cargo's large hard links within this check,
+        // as we do during restore. Still check each name, mode and digest.
+        let local = SharedStamps::new();
+        let shared = self.shared.as_deref().unwrap_or(&local);
+        let stamps = &self.stamps;
+        let mismatch = std::sync::atomic::AtomicBool::new(false);
+        let verify = |chunk: &[(usize, PathBuf)]| {
+            let mut hashed = 0;
+            for (i, dest) in chunk {
+                if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let (ok, _, h) =
+                    holds_readonly(&outputs[*i], dest, None, roots, stamps, Some(shared));
+                hashed += h;
+                if !ok {
+                    mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
                 }
             }
-            return true;
-        }
-        let most = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let threads = most.clamp(2, 16).min(checks.len() / 64 + 1);
-        let each = checks.len().div_ceil(threads);
-        let mismatch = std::sync::atomic::AtomicBool::new(false);
-        let stamps = &self.stamps;
-        let shared = self.shared.as_deref();
-        let lanes: Vec<(bool, u64)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = checks
-                .chunks(each)
-                .map(|chunk| {
-                    let mismatch = &mismatch;
-                    scope.spawn(move || {
-                        let mut hashed = 0u64;
-                        for (i, dest) in chunk {
-                            if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
-                                return (false, hashed);
-                            }
-                            let (ok, _, h) =
-                                holds_readonly(&outputs[*i], dest, None, roots, stamps, shared);
-                            hashed += h;
-                            if !ok {
-                                mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return (false, hashed);
-                            }
-                        }
-                        (true, hashed)
+            hashed
+        };
+        let total_hashed = if checks.len() < 128 {
+            verify(&checks)
+        } else {
+            let most = std::thread::available_parallelism().map_or(8, |n| n.get());
+            let threads = most.clamp(2, 16).min(checks.len() / 64 + 1);
+            let each = checks.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = checks
+                    .chunks(each)
+                    .map(|chunk| scope.spawn(|| verify(chunk)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
+                            0
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or((false, 0)))
-                .collect()
-        });
-        let mut all_ok = true;
-        let mut total_hashed = 0u64;
-        for (ok, h) in lanes {
-            all_ok &= ok;
-            total_hashed += h;
-        }
+                    .sum()
+            })
+        };
         if total_hashed > 0 {
             self.count("hashed_bytes", total_hashed);
         }
-        all_ok
+        (!mismatch.into_inner(), total_hashed)
     }
 
     /// Count a record as used now, when the index is next written.
@@ -7565,6 +7560,50 @@ mod tests {
     }
 
     #[test]
+    fn in_place_workers_hash_a_cold_large_inode_once_and_check_every_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let roots = Roots {
+            work: None,
+            target: crate::roots::Root::new(&target),
+        };
+        let bytes = vec![17u8; 1 << 20];
+        let source = target.join("exe");
+        fs::write(&source, &bytes).unwrap();
+        let stamp = fs::metadata(&source).unwrap();
+        let mut outputs = Vec::new();
+        let digest = *blake3::hash(&bytes).as_bytes();
+        for n in 0..128 {
+            let path = PathBuf::from(format!("bin{n}"));
+            fs::hard_link(&source, target.join(&path)).unwrap();
+            outputs.push(crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path,
+                digest,
+                size: stamp.len(),
+                mode: stamp.permissions().mode(),
+                encoding: crate::manifest::Encoding::Raw,
+            });
+        }
+        let mut leave = [false; 128];
+        assert_eq!(
+            store.holds_all_parallel(&outputs, &leave, &roots),
+            (true, stamp.len())
+        );
+        outputs[127].digest[0] ^= 1;
+        assert!(!store.holds_all_parallel(&outputs, &leave, &roots).0);
+        leave[127] = true;
+        assert!(store.holds_all_parallel(&outputs, &leave, &roots).0);
+        outputs[1].mode ^= 0o100;
+        assert!(!store.holds_all_parallel(&outputs, &leave, &roots).0);
+        outputs[1].mode ^= 0o100;
+        fs::remove_file(target.join(&outputs[100].path)).unwrap();
+        assert!(!store.holds_all_parallel(&outputs, &leave, &roots).0);
+    }
+
+    #[test]
     fn raw_and_placed_digests_stay_distinct_through_staging_and_restore() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
@@ -7636,7 +7675,7 @@ mod tests {
         assert!(store.holds(&output, &dest, &roots));
         fs::write(&dest, &marked).unwrap();
         assert!(!store.holds(&output, &dest, &roots));
-        assert!(!store.holds_all_parallel(&[output], &[false], &roots));
+        assert!(!store.holds_all_parallel(&[output], &[false], &roots).0);
     }
 
     fn linked_file_with_restored_mtime(dir: &Path) -> (PathBuf, File, Stamp, Digest) {

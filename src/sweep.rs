@@ -24,7 +24,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Default number of newest `<crate>-<hash>` incremental directories kept per
 /// crate in each Cargo profile directory. `0` disables automatic sweeping.
@@ -243,7 +243,7 @@ fn allocated_bytes(path: &Path, mut hardlinks: Option<&mut HashSet<(u64, u64)>>)
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(m) = fs::symlink_metadata(entry.path()) else {
+            let Ok(m) = entry.metadata() else {
                 continue;
             };
             if m.file_type().is_symlink() {
@@ -265,18 +265,21 @@ fn allocated_bytes(path: &Path, mut hardlinks: Option<&mut HashSet<(u64, u64)>>)
     total
 }
 
-/// Try to acquire a non-blocking exclusive POSIX (`fcntl` `F_SETLK`) record
-/// lock on `path`. Rustc uses POSIX record locks on `s-*.lock` files inside
-/// `incremental/<crate>-<hash>/`. Jato itself never holds those locks, so
-/// probing from Jato is process-safe and detects any active `rustc` reader or
-/// writer.
-fn try_posix_wrlck(path: &Path) -> Option<File> {
+/// Stable and nightly rustc take flock on session files. Linux record
+/// locks are independent of flock, so also cover older lockf users. Keep
+/// both locks on the same open file until reclamation finishes.
+fn try_session_lock(path: &Path) -> Option<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    file.try_lock().ok()?;
     let fl = libc::flock {
         l_type: libc::F_WRLCK as _,
         l_whence: libc::SEEK_SET as _,
@@ -284,8 +287,15 @@ fn try_posix_wrlck(path: &Path) -> Option<File> {
         l_len: 0,
         l_pid: 0,
     };
-    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) };
-    (rc == 0).then_some(file)
+    #[cfg(target_os = "linux")]
+    let op = libc::F_OFD_SETLK;
+    #[cfg(not(target_os = "linux"))]
+    let op = libc::F_SETLK;
+    if unsafe { libc::fcntl(file.as_raw_fd(), op, &fl) } != 0 {
+        return None;
+    }
+    let named = fs::symlink_metadata(path).ok()?;
+    (opened.dev() == named.dev() && opened.ino() == named.ino()).then_some(file)
 }
 
 /// Non-blockingly lock `<profile>/.cargo-lock` if it exists. Returns
@@ -312,11 +322,16 @@ fn try_cargo_profile_lock(profile: &Path) -> (Option<File>, bool) {
 /// deleting. An unlocked `*-working` directory whose own latest mtime is older
 /// than `stale_working_cutoff` (6h) is treated as an orphan left behind by a
 /// killed `rustc` and may be reclaimed once every `.lock` file in `crate_dir`
-/// succeeds a non-blocking POSIX write lock.
+/// can be locked without waiting.
 fn lock_finalized_crate_dir(
     crate_dir: &Path,
     stale_working_cutoff: Option<SystemTime>,
 ) -> Option<Vec<File>> {
+    // The byte-limit pass can be using a path collected under a
+    // previous profile lock. Reject a replacement before opening locks.
+    if !is_real_dir(crate_dir) {
+        return None;
+    }
     let entries = fs::read_dir(crate_dir).ok()?;
     let mut locks = Vec::new();
     for entry in entries {
@@ -331,7 +346,7 @@ fn lock_finalized_crate_dir(
             }
         }
         if bytes.ends_with(b".lock") {
-            let lock = try_posix_wrlck(&entry.path())?;
+            let lock = try_session_lock(&entry.path())?;
             locks.push(lock);
         }
     }
@@ -339,16 +354,13 @@ fn lock_finalized_crate_dir(
 }
 
 fn dir_latest_mtime(dir: &Path) -> Option<SystemTime> {
-    let mut latest = fs::symlink_metadata(dir).ok()?.modified().ok()?;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Ok(meta) = fs::symlink_metadata(entry.path())
-                && let Ok(t) = meta.modified()
-                && t > latest
-            {
-                latest = t;
-            }
-        }
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let mut latest = meta.modified().ok()?;
+    for entry in fs::read_dir(dir).ok()? {
+        latest = latest.max(entry.ok()?.metadata().ok()?.modified().ok()?);
     }
     Some(latest)
 }
@@ -527,10 +539,19 @@ fn reclaim_crate_dir(
     busy: bool,
     stale_working_cutoff: Option<SystemTime>,
     summary: &mut SweepSummary,
+    seen: SystemTime,
+    measured: Option<u64>,
 ) -> Option<u64> {
     let _session_locks = lock_finalized_crate_dir(path, stale_working_cutoff)?;
+    // A later pass can reacquire the Cargo profile lock after a different
+    // build has refreshed this crate. Never act on its previous age then.
+    if dir_latest_mtime(path)? != seen {
+        return None;
+    }
     if !busy {
-        let bytes = disk_bytes(path);
+        // The byte-limit pass just counted every file. Use that same
+        // snapshot for both sides of the accounting on a full removal.
+        let bytes = measured.unwrap_or_else(|| disk_bytes(path));
         if fs::remove_dir_all(path).is_ok() {
             summary.removed_dirs += 1;
             summary.reclaimed_bytes += bytes;
@@ -577,9 +598,27 @@ pub(crate) fn sweep_target_incremental_bounded_at(
     max_bytes: Option<u64>,
     now: SystemTime,
 ) -> SweepSummary {
+    measured_target_sweep(target, keep, grace, max_age, max_bytes, now).0
+}
+
+fn measured_target_sweep(
+    target: &Path,
+    keep: usize,
+    grace: Duration,
+    max_age: Option<Duration>,
+    max_bytes: Option<u64>,
+    now: SystemTime,
+) -> (SweepSummary, Duration) {
+    let mut reclaim_time = Duration::ZERO;
+    let mut reclaim = |path: &Path, busy, cutoff, summary: &mut SweepSummary, seen, bytes| {
+        let started = Instant::now();
+        let removed = reclaim_crate_dir(path, busy, cutoff, summary, seen, bytes);
+        reclaim_time += started.elapsed();
+        removed
+    };
     let mut summary = SweepSummary::default();
     if !is_real_dir(target) {
-        return summary;
+        return (summary, reclaim_time);
     }
     sweep_leaked_time_probes(target, now);
     let stale_working_cutoff = now.checked_sub(Duration::from_secs(ORPHAN_WORKING_GRACE_SECS));
@@ -627,7 +666,8 @@ pub(crate) fn sweep_target_incremental_bounded_at(
                 let excess = keep > 0 && idx >= keep;
                 let should_reclaim = !in_grace && (excess || aged_out);
                 if should_reclaim
-                    && reclaim_crate_dir(&path, busy, stale_working_cutoff, &mut summary).is_some()
+                    && reclaim(&path, busy, stale_working_cutoff, &mut summary, mtime, None)
+                        .is_some()
                 {
                     if busy && is_real_dir(&path) {
                         summary.remaining_dirs += 1;
@@ -652,7 +692,7 @@ pub(crate) fn sweep_target_incremental_bounded_at(
         // under its per-target byte budget.
         evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
         let mut profile_locks: HashMap<PathBuf, (Option<File>, bool)> = HashMap::new();
-        for (_, prev_bytes, path, profile) in evictable {
+        for (mtime, prev_bytes, path, profile) in evictable {
             if summary.remaining_bytes <= cap {
                 break;
             }
@@ -660,9 +700,14 @@ pub(crate) fn sweep_target_incremental_bounded_at(
                 .entry(profile.clone())
                 .or_insert_with(|| try_cargo_profile_lock(&profile))
                 .1;
-            if let Some(reclaimed) =
-                reclaim_crate_dir(&path, busy, stale_working_cutoff, &mut summary)
-            {
+            if let Some(reclaimed) = reclaim(
+                &path,
+                busy,
+                stale_working_cutoff,
+                &mut summary,
+                mtime,
+                Some(prev_bytes),
+            ) {
                 summary.remaining_bytes = summary.remaining_bytes.saturating_sub(reclaimed);
                 if !busy || !is_real_dir(&path) {
                     summary.remaining_dirs = summary.remaining_dirs.saturating_sub(1);
@@ -675,7 +720,7 @@ pub(crate) fn sweep_target_incremental_bounded_at(
             }
         }
     }
-    summary
+    (summary, reclaim_time)
 }
 
 /// Sweep a single `incremental` directory directly (used for isolated
@@ -727,7 +772,15 @@ pub(crate) fn sweep_incremental_dir_at(
             let excess = keep > 0 && idx >= keep;
             let should_reclaim = !in_grace && (excess || aged_out);
             if should_reclaim
-                && reclaim_crate_dir(&path, false, stale_working_cutoff, &mut summary).is_some()
+                && reclaim_crate_dir(
+                    &path,
+                    false,
+                    stale_working_cutoff,
+                    &mut summary,
+                    mtime,
+                    None,
+                )
+                .is_some()
             {
                 continue;
             }
@@ -744,13 +797,18 @@ pub(crate) fn sweep_incremental_dir_at(
         && !evictable.is_empty()
     {
         evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-        for (_, prev_bytes, path) in evictable {
+        for (mtime, prev_bytes, path) in evictable {
             if summary.remaining_bytes <= cap {
                 break;
             }
-            if let Some(reclaimed) =
-                reclaim_crate_dir(&path, false, stale_working_cutoff, &mut summary)
-            {
+            if let Some(reclaimed) = reclaim_crate_dir(
+                &path,
+                false,
+                stale_working_cutoff,
+                &mut summary,
+                mtime,
+                Some(prev_bytes),
+            ) {
                 summary.remaining_dirs = summary.remaining_dirs.saturating_sub(1);
                 summary.remaining_bytes = summary
                     .remaining_bytes
@@ -934,7 +992,8 @@ pub fn maybe_sweep_target<'a>(
             return Some(usage);
         }
     }
-    let summary = sweep_target_incremental_bounded_at(
+    let started = Instant::now();
+    let (summary, reclaim) = measured_target_sweep(
         target,
         keep,
         incremental_grace(),
@@ -942,6 +1001,17 @@ pub fn maybe_sweep_target<'a>(
         max_bytes,
         SystemTime::now(),
     );
+    let line = format!(
+        "incremental sweep scan_ms={} reclaim_ms={} removed_dirs={} reclaimed_bytes={} remaining_dirs={} remaining_bytes={}",
+        started.elapsed().saturating_sub(reclaim).as_millis(),
+        reclaim.as_millis(),
+        summary.removed_dirs,
+        summary.reclaimed_bytes,
+        summary.remaining_dirs,
+        summary.remaining_bytes,
+    );
+    crate::why::build_event("cargo", &line);
+    crate::command::log("cargo", line);
     if summary.removed_dirs > 0 {
         store.count("incremental_swept_dirs", summary.removed_dirs);
         store.count("incremental_swept_bytes", summary.reclaimed_bytes);
@@ -1777,6 +1847,43 @@ mod tests {
     }
 
     #[test]
+    fn sweep_respects_compiler_flocks_on_finalized_and_old_working_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path();
+        let inc = target.join("debug/incremental");
+        let now = SystemTime::now();
+        for (name, working) in [("alpha-00000001a", false), ("beta-00000002b", true)] {
+            let dir = make_inc_session(&inc, name, 8 * 3600, working, now);
+            let path = dir.join("s-aaa-bbb.lock");
+            let lock = File::open(&path).unwrap();
+            let sweep = || {
+                sweep_target_incremental_bounded_at(
+                    target,
+                    0,
+                    Duration::ZERO,
+                    Some(Duration::from_secs(3600)),
+                    Some(1),
+                    now,
+                )
+            };
+            for exclusive in [false, true] {
+                if exclusive {
+                    lock.lock().unwrap();
+                } else {
+                    lock.lock_shared().unwrap();
+                }
+                let protected = sweep();
+                lock.unlock().unwrap();
+                assert_eq!(protected.removed_dirs, 0);
+                assert_eq!(protected.remaining_dirs, 1);
+                assert!(path.exists());
+            }
+            assert_eq!(sweep().removed_dirs, 1);
+            assert!(!dir.exists());
+        }
+    }
+
+    #[test]
     fn busy_profile_reclaims_only_finalized_sessions_and_keeps_shell() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("target");
@@ -1933,6 +2040,43 @@ mod tests {
             fresh_gone.exists(),
             "recent deleted origin stays within 1h grace"
         );
+    }
+
+    #[test]
+    fn incremental_sweep_skips_linked_crates_and_working_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let crate_dir = dir.path().join("crate-00000001");
+        let other = dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let cutoff = Some(SystemTime::now() + Duration::from_secs(1));
+        std::os::unix::fs::symlink(&other, &crate_dir).unwrap();
+        assert!(lock_finalized_crate_dir(&crate_dir, cutoff).is_none());
+        fs::remove_file(&crate_dir).unwrap();
+        fs::create_dir(&crate_dir).unwrap();
+        std::os::unix::fs::symlink(&other, crate_dir.join("s-001-working")).unwrap();
+        assert!(lock_finalized_crate_dir(&crate_dir, cutoff).is_none());
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn byte_limit_rechecks_the_session_after_reacquiring_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crate-00000001");
+        fs::create_dir(&path).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let seen = dir_latest_mtime(&path).unwrap();
+        let measured = disk_bytes(&path);
+        fs::create_dir(path.join("s-refreshed")).unwrap();
+        let mut summary = SweepSummary::default();
+        assert_eq!(
+            reclaim_crate_dir(&path, false, None, &mut summary, seen, Some(measured)),
+            None
+        );
+        assert!(path.join("s-refreshed").exists());
+        assert_eq!(summary, SweepSummary::default());
     }
 
     #[test]

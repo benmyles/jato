@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.79
+
+A one-unit edit took 101 seconds before Cargo started. The target report now separates input, selection, lock, prerequisite, output, cleanup and plan work. Give in-place workers a shared digest table like restore workers. A cold 1 MiB file under 128 names hashes once. A single wrong digest, changed mode or missing name still fails verification.
+
+A procedural macro checked the session file during a live Cargo build on Linux with both stable Rust and nightly-2026-11-14. Both compilers held a flock and allowed an independent record lock. The sweeper used to check only the latter. Require both without waiting, reject replaced or non-regular files and keep both locks through removal. The regression holds shared and exclusive flocks over a finalized session and an old working session, then checks that release makes each reclaimable.
+
+A byte-cap sweep used to measure every file in a crate again at deletion. Use the size already measured for a full removal. Check activity again under the reacquired profile lock and skip linked or refreshed directories. Log scanning and reclamation separately. In a private Git binary crate with 48 idle session directories containing 96 synthetic 4 KiB files each, five alternating dev edits per version reclaimed 24 sessions apiece. On a shared 64-core x86_64 Btrfs host at load 123–124, median sweep times were 2,236 ms on 0.22.74 and 3,364 ms with the scan changes. The latter spent a median 66 ms scanning and 3,249 ms on reclamation. Deletion dominates and varied widely across runs.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 255 unit tests, 268 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.78
 
 The aggregate for entries republished within an hour of eviction mixed native tools, tests, saved state and Rust compilations. Comparing it with the compilation count gave an ambiguous rate. Record a producer byte after the local index’s list of complete digests, outside the entry key and remote payload. Count actual bytes freed when removing a reference. Publish counters in the reserved stamp header after commit and writer release. Preserve the aggregate keys.

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Honor the compiler’s shared and exclusive session flocks in incremental sweeps alongside record locks.
+- [x] Measure in-place verification and cleanup separately, avoid duplicate hashes of hard links and recheck idle sessions under the profile lock.
+- [ ] Compare output bytes hashed and plan adoption time on a large in-place selection during concurrent gate runs. Measure scan cost on cold directories.
+
 - [x] Count capacity evictions, bytes freed, new entries and one-hour repeat publications by producer without scanning manifests.
 - [ ] Compare per-producer recovery costs and bytes reclaimed under sustained storage pressure. Measure older unlabelled entries and marker collisions before changing the eviction policy.
 

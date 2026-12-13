@@ -3708,6 +3708,12 @@ fn continue_in_target(
         return Err("left_to_cargo_no_parts");
     }
     let begun = Instant::now();
+    let mut timing = RecordTiming {
+        phase: "inputs",
+        since: begun,
+        fields: String::new(),
+        enabled: true,
+    };
     store.begin_read();
     let elsewhere = manifest.placed(&job.roots).err();
     if elsewhere.is_some() && manifest.pinned.is_empty() {
@@ -3738,6 +3744,7 @@ fn continue_in_target(
             return Err("left_to_cargo_non_compiler");
         }
     };
+    timing.next("selection");
     let Stale {
         again,
         scripts,
@@ -3854,6 +3861,7 @@ fn continue_in_target(
         store.end_read();
         return Err("left_to_cargo_non_compiler");
     }
+    timing.next("profile_lock");
     let _cargo_locks = match crate::target_lock::Profiles::manifest(&manifest).lock(target) {
         Ok(locks) => locks,
         Err(e) => {
@@ -3862,12 +3870,25 @@ fn continue_in_target(
             return Err("left_to_cargo_locked");
         }
     };
+    timing.next("target_inputs");
     let live_tests = keep_live_tests(&manifest, target, &mut leave);
     // Every kept output must still match what the recorded build left on disk;
     // otherwise an earlier unwatched edit diverged the target and we fall back.
-    if !manifest.target_holds(&job.roots, store, Some(&leave))
-        || !store.holds_all_parallel(&manifest.outputs, &leave, &job.roots)
-    {
+    let inputs_hold = manifest.target_holds(&job.roots, store, Some(&leave));
+    timing.next("check_outputs");
+    let (kept, hashed) = if inputs_hold {
+        store.holds_all_parallel(&manifest.outputs, &leave, &job.roots)
+    } else {
+        (false, 0)
+    };
+    timing.next("cleanup");
+    if !kept {
+        let line = format!(
+            "in-place validation failed target_inputs_match={inputs_hold} output_hashed_bytes={hashed}{}",
+            timing.fields
+        );
+        job.explain(&line);
+        log(job.name(), line);
         if elsewhere.is_none() {
             recheck_incomplete_scripts(job, store, &manifest, target, None);
         }
@@ -3937,20 +3958,23 @@ fn continue_in_target(
             Some((difference.input, manifest.now(difference.input, &mut here)?))
         })
         .collect();
+    timing.next("plans");
     store.count("build_continued", 1);
     #[cfg(target_os = "linux")]
     crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, Some(&leave));
     if !replanned.is_empty() {
         store.count("build_replanned", 1);
     }
-    log(
-        job.name(),
-        format_args!(
-            "continuing in-place from recorded build in {} ms: {count} of its {} compilations to make again",
-            begun.elapsed().as_millis(),
-            manifest.parts.len(),
-        ),
+    timing.next("done");
+    let line = format!(
+        "continuing in-place from recorded build in {} ms: {count} of its {} compilations to make again, outputs={} output_hashed_bytes={hashed}{}",
+        begun.elapsed().as_millis(),
+        manifest.parts.len(),
+        manifest.outputs.len(),
+        timing.fields,
     );
+    job.explain(&line);
+    log(job.name(), line);
     if other {
         owed.fill(false);
     }
