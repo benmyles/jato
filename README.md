@@ -6,7 +6,13 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.66
+## Upgrading to 0.22.67
+
+If you previously used `jato diag -p PKG` or `jato diag --workspace` as your only check after a partial build, repeat it. A library plan alone could make Jato report success while missing a binary or another member. Package and workspace checks now ask `cargo metadata --no-deps` for the target list before running direct diagnostics. This includes `--all-targets`. If Jato cannot verify coverage it falls back to Cargo, or exits 2 with `--no-fallback`. Explicit file checks still take the shorter path.
+
+Keep existing caches and dedicated targets. If `jato diag --no-fallback` reports no recorded CheckPlan, a normal `jato diag` can now recover one even when Cargo finds the crate fresh after a lockfile change in another worktree. Jato checks the exact package, compiler, sources, configuration and metadata against an observed plan from the same repository. Without a verified match, a compilation is still needed. Binary and test targets that emit empty metadata now have separate index entries. Whole restores also share checks of common inputs across plans in that restore.
+
+### Changes in 0.22.66
 
 Keep existing caches and dedicated targets. When publishing many outputs, Jato writes each new object's first reference immediately and updates the cache totals once per entry. Only files the manifest references can enter the cache. This applies to local builds and verified remote downloads.
 

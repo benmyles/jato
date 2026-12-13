@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Verify package and workspace diagnostic coverage with Cargo, including new targets and previously unchecked members. Keep empty metadata lookups distinct by target path.
+- [ ] Measure the cost of listing targets in very large workspaces. Preserve correctness for custom targets, optional features and new package members.
+- [x] Recover the first plan after a lockfile change from verified fresh Cargo metadata. Reuse common file checks within one restore.
+- [ ] Measure how often missing plans on real edit loops can be recovered after Cargo reports fresh artifacts, including tests and Clippy.
+
 - [x] Account for new objects once per publication and ignore unrelated staging files. Exercise mixed raw and compressed objects, sharing, saved compiler files and retirement.
 - [ ] Measure publication phases for large entries in a populated shared cache. Separate insertion and linking from sync and unlink time.
 

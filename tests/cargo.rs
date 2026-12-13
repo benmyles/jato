@@ -13811,6 +13811,99 @@ fn main() {
 }
 
 #[test]
+fn diag_recovers_the_first_plan_from_a_fresh_artifact_after_an_unrelated_lock_change() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::new();
+    let a = p.temp.path().join("first");
+    let b = p.temp.path().join("second");
+    write(
+        a.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['tiny','other']\n",
+    );
+    for name in ["tiny", "other"] {
+        write(
+            a.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(
+            a.join(name).join("src/lib.rs"),
+            "pub fn answer() -> usize { 42 }\n",
+        );
+    }
+    // cargo check emits zero-length metadata for these binaries.
+    // Each target still needs its own plan after a fresh fallback.
+    for name in ["one", "two", "three"] {
+        write(a.join(format!("tiny/src/bin/{name}.rs")), "fn main() {}\n");
+    }
+    success(
+        Command::new(env!("CARGO"))
+            .current_dir(&a)
+            .arg("generate-lockfile"),
+    );
+    git(&a, &["init", "-q"]);
+    git(&a, &["add", "Cargo.toml", "Cargo.lock", "tiny", "other"]);
+    git(&a, &["commit", "-qm", "initial"]);
+    git(
+        &a,
+        &["worktree", "add", "-q", "--detach", b.to_str().unwrap()],
+    );
+    let check = ["check", "-p", "tiny", "--locked", "-q"];
+    success(p.command_in(&a).args(check));
+    // The second target already contains a fresh artifact, but this cache
+    // has no local plan for it and no variant under the new lockfile.
+    success(
+        p.command_in(&b)
+            .env("JATO_CACHE_DIR", p.temp.path().join("other-cache"))
+            .args(check),
+    );
+    write(
+        b.join("other/Cargo.toml"),
+        "[package]\nname='other'\nversion='0.1.1'\nedition='2021'\n",
+    );
+    success(
+        Command::new(env!("CARGO"))
+            .current_dir(&b)
+            .arg("generate-lockfile"),
+    );
+    let direct = ["diag", "--json", "--no-fallback", "-p", "tiny"];
+    let first = p.command_in(&b).args(direct).output().unwrap();
+    assert_eq!(first.status.code(), Some(2), "{first:?}");
+    let log = p.temp.path().join("refresh.log");
+    let fallback = success(
+        p.command_in(&b)
+            .env("JATO_LOG", &log)
+            .args(["diag", "--json", "-p", "tiny"]),
+    );
+    let report: Value = serde_json::from_slice(&fallback.stdout).unwrap();
+    assert_eq!(
+        report["fallback_reason"], "no recorded CheckPlan",
+        "{report}"
+    );
+    let trace = fs::read_to_string(log).unwrap();
+    assert!(!trace.contains("[tiny] stored:"), "{trace}");
+    let second = success(p.command_in(&b).args(direct));
+    let report: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(report["mode"], "rustc-direct", "{report}");
+    assert_eq!(
+        report["targets_checked"].as_array().unwrap().len(),
+        4,
+        "the direct run must cover the library and every binary: {report}"
+    );
+    for name in ["one", "two", "three"] {
+        let out = success(p.command_in(&b).args([
+            "diag",
+            "--json",
+            "--no-fallback",
+            &format!("tiny/src/bin/{name}.rs"),
+        ]));
+        let single: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(single["mode"], "rustc-direct", "{single}");
+    }
+}
+
+#[test]
 fn diag_refreshes_fresh_workspace_plans_in_bounded_batches() {
     if !observes() || !has_git() {
         return;
@@ -17424,6 +17517,87 @@ fn diag_near_build_adopts_workspace_plans_and_live_rmeta_beats_stale_workspace_p
         v3["packages"],
         serde_json::json!(["app_lib"]),
         "cold wt3 diag must materialize clean v2 upstream crates from CAS without rebuilding them: {v3}"
+    );
+}
+
+#[test]
+fn diag_rejects_partial_package_and_workspace_plans_before_reporting_success() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let ws = p.temp.path().join("workspace");
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers=['one','two']\nresolver='2'\n",
+    );
+    for pkg in ["one", "two"] {
+        write(
+            ws.join(pkg).join("Cargo.toml"),
+            &format!("[package]\nname='{pkg}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+    }
+    write(ws.join("one/src/lib.rs"), "pub fn value() -> u32 { 7 }\n");
+    write(
+        ws.join("one/src/main.rs"),
+        "fn main() { let _: u32 = \"unchecked_bin\"; }\n",
+    );
+    write(
+        ws.join("two/src/lib.rs"),
+        "pub fn value() -> u32 { \"unchecked_member\" }\n",
+    );
+    success(p.command_in(&ws).args(["check", "-p", "one", "--lib"]));
+    let refuse = |args: &[&str]| {
+        let out = p
+            .command_in(&ws)
+            .args(["diag", "--json", "--no-fallback"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "missing plan for {args:?}: {out:?}"
+        );
+    };
+    refuse(&["-p", "one"]);
+    refuse(&["--workspace"]);
+    let check = |args: &[&str]| {
+        let out = p
+            .command_in(&ws)
+            .args(["diag", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["mode"], "check", "{report}");
+        assert!(report.to_string().contains("E0308"), "{report}");
+    };
+    check(&["-p", "one"]);
+    write(ws.join("one/src/main.rs"), "fn main() {}\n");
+    success(p.command_in(&ws).args(["check", "-p", "one"]));
+    success(
+        p.command_in(&ws)
+            .args(["diag", "--json", "--no-fallback", "-p", "one"]),
+    );
+    refuse(&["--workspace"]);
+    check(&["--workspace"]);
+    write(ws.join("two/src/lib.rs"), "pub fn value() -> u32 { 1 }\n");
+    success(p.command_in(&ws).args(["check", "--workspace"]));
+    success(
+        p.command_in(&ws)
+            .args(["diag", "--json", "--no-fallback", "--workspace"]),
+    );
+    write(
+        ws.join("one/examples/broken.rs"),
+        "fn main() { let _: u32 = \"unchecked_example\"; }\n",
+    );
+    refuse(&["-p", "one", "--all-targets"]);
+    check(&["-p", "one", "--all-targets"]);
+    success(
+        p.command_in(&ws)
+            .args(["diag", "--json", "--no-fallback", "-p", "one"]),
     );
 }
 

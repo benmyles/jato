@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.67
+
+With only a library built, 0.22.55 reported success for a package and for the workspace despite a broken binary and a broken sibling member. Using `--all-targets` still missed both. Check the requested package and target set against Cargo's metadata, including the manifest and source path. Let Cargo decide unresolved feature requirements. Keep file-only diagnostics independent of this query.
+
+Three checked binaries each produced zero bytes of metadata. A digest-only index recovered one of the three. Qualify empty metadata keys by target-relative path, require the path to match on rescue and give distinct targets a shared write batch. Also test identical bytes from another profile.
+
+In two Git worktrees I changed only the other package's version and lockfile. A fresh Cargo fallback passed, but the next direct check still said no recorded CheckPlan. The refresh returned before looking up the metadata digest when the last ordinary variant was absent. Recover an unpinned, unexpired plan on an exact package and artifact match after verifying the compiler, environment, sources and guards. Only the workspace lockfile may differ on this path. A second direct check now succeeds. The field reports did not establish how often this case accounts for repeated fallback.
+
+In one restore, share repeated guard checks and verify existing local plans before skipping their refresh. Compared debug binaries on Btrfs, x86_64 Linux 7.3.4, EPYC 9354, 64 logical CPUs, median one-minute load 116. Each of 32 libraries in a Git workspace had a build script reading the same directory and 256 files. Rust 1.100.1 dev profile, four jobs, `check --workspace --locked`, zero files restored. In 12 pairs alternating order after two warm-up pairs, median wall time went from 295 to 134 ms and child CPU from 196 to 131 ms. A traced pair made 30,038 and 11,768 statx calls. Each binary rejected a changed file and a new directory entry in a subsequent direct diagnostic.
+
+On the same 32-library workspace with debug executables, listing targets for package coverage added time. Eight alternating pairs after two warm-up pairs at median load 79 took 41.4 and 81.4 ms median for `diag --json --no-fallback -p crate02`. With `crate02/src/lib.rs` they took 45.6 and 45.0 ms. All checks used the direct compiler path. Keep the verified coverage and measure how to reduce the extra cost.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 232 unit tests, 258 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.66
 
 A publication test passed four staged objects to a manifest referencing three. The unused object was charged without an entry that could retire it. Filter staging by the manifest before placement. In local and remote publications, insert new objects with their first reference, update the live totals once per entry, and write the unique digest slice directly. Exercise duplicate saved files, raw and packed objects and retirement of shared references. No evidence links the extra staging case to a particular user's disk usage.

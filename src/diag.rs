@@ -753,6 +753,14 @@ impl CheckPlan {
         matches.then_some(plan)
     }
 
+    fn artifact_path(&self) -> PathBuf {
+        self.profile_deps_rel.join(&self.produced_rmeta_name)
+    }
+
+    fn artifact_key(&self, git_dir: &Path, digest: &Digest) -> Vec<u8> {
+        artifact_key(git_dir, self.is_clippy, digest, &self.artifact_path())
+    }
+
     /// A metadata index lookup must agree with the record itself.
     /// A damaged secondary key must not supply a different command.
     fn decode_for_rmeta(bytes: &[u8], is_clippy: bool, digest: Digest) -> Option<Self> {
@@ -858,6 +866,25 @@ fn plan_rmeta_key(git_dir: &Path, is_clippy: bool, rmeta_digest: &Digest) -> [u8
     out
 }
 
+/// Cargo check can emit the same zero-byte metadata for every binary
+/// and test harness. Keep the repository/mode prefix, but give those
+/// targets distinct slots. Old digest-only rows remain harmless hints
+/// for nonempty metadata. Always compare the artifact path on a read.
+fn artifact_key(git_dir: &Path, is_clippy: bool, digest: &Digest, rel: &Path) -> Vec<u8> {
+    let base = plan_rmeta_key(git_dir, is_clippy, digest);
+    if empty_metadata(digest) {
+        let id = blake3::derive_key("jato empty metadata path v1", rel.as_os_str().as_bytes());
+        [base.as_slice(), id.as_slice()].concat()
+    } else {
+        base.to_vec()
+    }
+}
+
+fn empty_metadata(digest: &Digest) -> bool {
+    static EMPTY: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+    digest == EMPTY.get_or_init(|| *blake3::hash(b"").as_bytes())
+}
+
 fn migrated_sentinel_key(is_repo: bool, root: &Path) -> [u8; 34] {
     let ctx = if is_repo {
         "jato check_plan repo v1"
@@ -951,7 +978,7 @@ fn ensure_plans_migrated(store: &Store, workspace_root: &Path, git_dir: Option<&
     let total_legacy = legacy.len();
     type RepoBucketKey = (bool, [u8; 8], [u8; 16]);
     let mut by_bucket: HashMap<RepoBucketKey, HashMap<[u8; 4], CheckPlan>> = HashMap::new();
-    let mut by_rmeta: HashMap<(bool, Digest), CheckPlan> = HashMap::new();
+    let mut by_rmeta: HashMap<Vec<u8>, CheckPlan> = HashMap::new();
     let mut deletes: Vec<Vec<u8>> = Vec::with_capacity(total_legacy);
     for (k, v) in legacy {
         deletes.push(k);
@@ -979,7 +1006,7 @@ fn ensure_plans_migrated(store: &Store, workspace_root: &Path, git_dir: Option<&
             }
         }
         if let Some(d) = plan.produced_rmeta_digest {
-            let rkey = (plan.is_clippy, d);
+            let rkey = plan.artifact_key(git_dir, &d);
             match by_rmeta.get_mut(&rkey) {
                 Some(prev) => {
                     if plan.plan_rank() > prev.plan_rank() {
@@ -1009,8 +1036,7 @@ fn ensure_plans_migrated(store: &Store, workspace_root: &Path, git_dir: Option<&
             }
         }
     }
-    for ((is_clippy, d), plan) in by_rmeta {
-        let key = plan_rmeta_key(git_dir, is_clippy, &d);
+    for (key, plan) in by_rmeta {
         if store.get_check_plan(&key).is_none()
             && let Ok(enc) = plan.encode()
         {
@@ -1136,12 +1162,13 @@ fn prepare_check_plan(
         }
         let rmeta_key = plan
             .produced_rmeta_digest
-            .map(|d| plan_rmeta_key(&git_dir, plan.is_clippy, &d));
+            .map(|d| plan.artifact_key(&git_dir, &d));
         let mut write_rmeta = rmeta_key.is_some();
         if let (Some(rk), Some(digest)) = (&rmeta_key, plan.produced_rmeta_digest)
             && let Some(prev) = store
                 .get_check_plan(rk)
                 .and_then(|b| CheckPlan::decode_for_rmeta(&b, plan.is_clippy, digest))
+            && prev.artifact_path() == plan.artifact_path()
         {
             enrich_plan_from_existing(&mut plan, &prev, store);
             if prev.plan_rank() > plan.plan_rank() {
@@ -1174,7 +1201,7 @@ fn prepare_check_plan(
         }
         write.keys = vec![ws_key.to_vec(), repo_key.to_vec()];
         if write_rmeta && let Some(rk) = rmeta_key {
-            write.keys.push(rk.to_vec());
+            write.keys.push(rk);
         }
         write.deletes = deletes;
         write.encoded = encoded;
@@ -1470,12 +1497,10 @@ pub fn adopt_plans_after_whole_build_restore(
     manifest: &Manifest,
     leave: Option<&[bool]>,
 ) {
-    let (Some(work), Some(target)) = (job.roots.path(roots::WORK), job.roots.path(roots::TARGET))
-    else {
+    let (Some(work), Some(_)) = (job.roots.path(roots::WORK), job.roots.path(roots::TARGET)) else {
         return;
     };
     let canon_work = fs::canonicalize(work).unwrap_or_else(|_| work.to_path_buf());
-    let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     let Some(git_dir) = crate::ra::git_common_dir(&canon_work) else {
         return;
     };
@@ -1500,12 +1525,13 @@ pub fn adopt_plans_after_whole_build_restore(
     let empty_bufs = BTreeMap::new();
     let mut src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut best: HashMap<(bool, [u8; 16]), CheckPlan> = HashMap::new();
+    let mut shared = SharedGuards::default();
     // O(1) point lookup per restored `.rmeta` via `SCOPE_REPO_BY_RMETA` —
     // replaces the multi-second full `SCOPE_REPO` scan and never loses plans to
     // variant-cap eviction.
     for (rmeta_rel, expected_rmeta) in &restored_rmetas {
         for is_clippy in [false, true] {
-            let rk = plan_rmeta_key(&git_dir, is_clippy, expected_rmeta);
+            let rk = artifact_key(&git_dir, is_clippy, expected_rmeta, rmeta_rel);
             let Some(blob) = store.get_check_plan(&rk) else {
                 continue;
             };
@@ -1523,7 +1549,7 @@ pub fn adopt_plans_after_whole_build_restore(
             {
                 continue;
             }
-            if !plan_guards_valid(&plan, &canon_work, &canon_target, stamps, true) {
+            if plan_guard_failure(&plan, &canon_work, stamps, true, Some(&mut shared)).is_some() {
                 continue;
             }
             if plan_sources_changed_cached(&plan, &canon_work, stamps, &empty_bufs, &mut src_cache)
@@ -1553,7 +1579,18 @@ pub fn adopt_plans_after_whole_build_restore(
             && existing.is_metadata_only == plan.is_metadata_only
             && existing.target_deps.len() >= plan.target_deps.len()
             && (existing.captured_inc_mark.is_some() || plan.captured_inc_mark.is_none())
-            && plan_guards_valid(&existing, &canon_work, &canon_target, stamps, false)
+            && now.saturating_sub(existing.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+            && existing.marker == plan.marker
+            && existing.supports_primary() == plan.supports_primary()
+            && plan_guard_failure(&existing, &canon_work, stamps, false, Some(&mut shared))
+                .is_none()
+            && !plan_sources_changed_cached(
+                &existing,
+                &canon_work,
+                stamps,
+                &empty_bufs,
+                &mut src_cache,
+            )
         {
             continue;
         }
@@ -2221,7 +2258,7 @@ pub fn prepare_unit_plan(
         && existing.produced_rmeta_digest == plan.produced_rmeta_digest
         && existing.is_metadata_only == plan.is_metadata_only
         && existing.target_deps.len() >= plan.target_deps.len()
-        && plan_guards_valid(existing, &canon_work, &canon_target, stamps, false)
+        && plan_guard_failure(existing, &canon_work, stamps, false, None).is_none()
     {
         return;
     }
@@ -2232,8 +2269,9 @@ pub fn prepare_unit_plan(
         if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
             if let Some(d) = plan.produced_rmeta_digest
                 && let Some(by_rmeta) = store
-                    .get_check_plan(&plan_rmeta_key(&git_dir, plan.is_clippy, &d))
+                    .get_check_plan(&plan.artifact_key(&git_dir, &d))
                     .and_then(|b| CheckPlan::decode_for_rmeta(&b, plan.is_clippy, d))
+                && by_rmeta.artifact_path() == plan.artifact_path()
             {
                 enrich_plan_from_existing(&mut plan, &by_rmeta, store);
             }
@@ -4117,19 +4155,6 @@ struct DiagRunResult {
     fallback: Option<DiagFallback>,
 }
 
-fn is_default_check_target(plan: &CheckPlan) -> bool {
-    if plan.test_harness || matches!(plan.target_kind.as_str(), "test" | "example" | "bench") {
-        return false;
-    }
-    let first_comp = plan
-        .crate_root
-        .strip_prefix(plan.package_dir())
-        .ok()
-        .and_then(|r| r.components().next())
-        .and_then(|c| c.as_os_str().to_str());
-    !matches!(first_comp, Some("tests" | "examples" | "benches"))
-}
-
 fn format_cargo_target_label(pkg: &str, kind: &str, name: &str, is_test_profile: bool) -> String {
     let pkg_crate = pkg.replace('-', "_");
     let name_norm = name.replace('-', "_");
@@ -4198,73 +4223,6 @@ fn plan_target_label(plan: &CheckPlan) -> String {
             false,
         ),
     }
-}
-
-/// Fast (<0.1 ms) filesystem inspection of a package's non-default targets
-/// (`tests/*.rs`, `examples/*.rs`, `benches/*.rs`, and inline `#[cfg(test)]`)
-/// so `-p PKG` without `--all-targets` reports skipped targets accurately even
-/// before `--all-targets` has ever been recorded, and `-p PKG --all-targets`
-/// falls back to Cargo when any test target lacks a recorded `CheckPlan`.
-fn discover_pkg_non_default_targets(
-    workspace_root: &Path,
-    pkg_name: &str,
-    pkg_dir: &Path,
-    default_plans: &[&CheckPlan],
-    editor_buffers: &BTreeMap<PathBuf, String>,
-    include_examples_benches: bool,
-) -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    let pkg_abs = workspace_root.join(pkg_dir);
-    let manifest_text = fs::read_to_string(pkg_abs.join("Cargo.toml")).unwrap_or_default();
-    let scan_dir = |subdir: &str, kind: &str, out: &mut BTreeSet<String>| {
-        let dir = pkg_abs.join(subdir);
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(ft) = entry.file_type().ok() else {
-                continue;
-            };
-            if ft.is_file()
-                && path.extension() == Some(OsStr::new("rs"))
-                && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
-            {
-                out.insert(format_cargo_target_label(pkg_name, kind, stem, false));
-            } else if ft.is_dir()
-                && path.join("main.rs").is_file()
-                && let Some(name) = entry.file_name().to_str()
-            {
-                out.insert(format_cargo_target_label(pkg_name, kind, name, false));
-            }
-        }
-    };
-    if !manifest_text.contains("autotests = false") {
-        scan_dir("tests", "test", &mut found);
-    }
-    if include_examples_benches {
-        if !manifest_text.contains("autoexamples = false") {
-            scan_dir("examples", "example", &mut found);
-        }
-        if !manifest_text.contains("autobenches = false") {
-            scan_dir("benches", "bench", &mut found);
-        }
-    }
-    for plan in default_plans {
-        if plan
-            .sources
-            .iter()
-            .any(|s| file_has_inline_tests(&workspace_root.join(&s.rel_path), editor_buffers))
-        {
-            found.insert(format_cargo_target_label(
-                pkg_name,
-                &plan.target_kind,
-                &plan.crate_name,
-                true,
-            ));
-        }
-    }
-    found
 }
 
 /// Lazily discover local workspace crate names from `workspace_root/Cargo.toml`
@@ -4744,16 +4702,15 @@ fn load_workspace_plans(
                 matched_rels.insert(rel);
             }
         }
-        let mut rescued_digests: HashSet<Digest> = HashSet::new();
         for rel in all_rels {
             if matched_rels.contains(&rel) {
                 continue;
             }
             if let Some(Some(live_d)) = live_target_cache.get(&rel).copied()
-                && rescued_digests.insert(live_d)
                 && let Some(blob) =
-                    store.get_check_plan(&plan_rmeta_key(git_dir, want_clippy, &live_d))
+                    store.get_check_plan(&artifact_key(git_dir, want_clippy, &live_d, &rel))
                 && let Some(plan) = CheckPlan::decode_for_rmeta(&blob, want_clippy, live_d)
+                && plan.artifact_path() == rel
                 && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
                 && workspace_root.join(&plan.crate_root).is_file()
                 && workspace_root.join(&plan.package_manifest).is_file()
@@ -4868,16 +4825,6 @@ pub(crate) fn watched_env_valid(watched: &WatchedEnv, compiler_env: &[(Vec<u8>, 
             .map(OsStrExt::as_bytes)
             == value.as_deref()
     })
-}
-
-fn plan_guards_valid(
-    plan: &CheckPlan,
-    workspace_root: &Path,
-    _effective_target: &Path,
-    stamps: &crate::stamps::StampCache,
-    relocated: bool,
-) -> bool {
-    plan_guard_failure(plan, workspace_root, stamps, relocated, None).is_none()
 }
 
 /// A single load can rank hundreds of local and sibling plans for one
@@ -5145,6 +5092,11 @@ pub(crate) fn refresh_replanned_tests(
     store.put_check_plans(&refs);
 }
 
+struct FreshArtifact {
+    manifest: PathBuf,
+    path: PathBuf,
+}
+
 /// After a successful Cargo fallback (`jato check` / `jato clippy`), Cargo emits
 /// `"compiler-artifact"` JSON with `"fresh": true` for clean upstream workspace
 /// crates it verified fresh without invoking `rustc`. Refresh those plans'
@@ -5156,7 +5108,7 @@ fn refresh_fresh_plans(
     workspace_root: &Path,
     effective_target: &Path,
     want_clippy: bool,
-    fresh_artifacts: &[(String, PathBuf)],
+    fresh_artifacts: &[FreshArtifact],
 ) {
     if fresh_artifacts.is_empty() {
         return;
@@ -5169,7 +5121,16 @@ fn refresh_fresh_plans(
         want_clippy,
         &empty_bufs,
     );
-    if loaded.is_empty() {
+    // A new checkout can have no local plans and a different lockfile
+    // from every sibling. Cargo still knows the exact fresh metadata
+    // path, so it can identify an observed plan by digest alone.
+    let git_dir = crate::ra::git_common_dir(workspace_root);
+    if loaded.is_empty()
+        && !git_dir.as_ref().is_some_and(|gd| {
+            let key = plan_rmeta_key(gd, want_clippy, &[0; 32]);
+            store.has_check_plan_prefix(&key[..34])
+        })
+    {
         return;
     }
     let mut best_by_stem: HashMap<String, usize> = HashMap::new();
@@ -5198,12 +5159,20 @@ fn refresh_fresh_plans(
         }
     }
     let stamps = store.stamps();
-    let git_dir = crate::ra::git_common_dir(workspace_root);
+    let mut shared = SharedGuards::default();
+    let mut source_cache = HashMap::new();
     let mut pending = Vec::<crate::cas::PlanWrite>::new();
     let mut pending_rmetas = HashSet::new();
     let mut seen_stems: HashSet<&str> = HashSet::new();
-    for (stem, artifact_path) in fresh_artifacts {
-        if !seen_stems.insert(stem.as_str()) {
+    for FreshArtifact {
+        manifest,
+        path: artifact_path,
+    } in fresh_artifacts
+    {
+        let Some(stem) = artifact_path.file_stem().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !seen_stems.insert(stem) {
             continue;
         }
         let candidate = best_by_stem.get(stem).map(|&idx| &loaded[idx]);
@@ -5216,6 +5185,9 @@ fn refresh_fresh_plans(
             artifact_path.clone()
         } else {
             artifact_path.with_extension("rmeta")
+        };
+        let Ok(rel) = rmeta_path.strip_prefix(effective_target) else {
+            continue;
         };
         let live_digest = digest_file_fast(&rmeta_path, stamps);
         let rescued_plan: Option<CheckPlan>;
@@ -5230,10 +5202,12 @@ fn refresh_fresh_plans(
             &item.plan
         } else if let (Some(gd), Some(ld)) = (git_dir.as_deref(), live_digest) {
             rescued_plan = store
-                .get_check_plan(&plan_rmeta_key(gd, want_clippy, &ld))
+                .get_check_plan(&artifact_key(gd, want_clippy, &ld, rel))
                 .and_then(|b| CheckPlan::decode_for_rmeta(&b, want_clippy, ld))
                 .filter(|p| {
-                    p.produced_stem == *stem
+                    p.produced_stem == stem
+                        && !p.pinned
+                        && now_secs().saturating_sub(p.recorded_at_secs) <= PLAN_MAX_AGE_SECS
                         && workspace_root.join(&p.crate_root).is_file()
                         && workspace_root.join(&p.package_manifest).is_file()
                 });
@@ -5247,16 +5221,20 @@ fn refresh_fresh_plans(
         let Some(expected_digest) = plan.produced_rmeta_digest else {
             continue;
         };
-        if program_stamp(&plan.program) != Some(plan.rustc_stamp) {
-            continue;
-        }
-        if plan.cargo_env != cargo_build_env() || !watched_env_valid(&plan.watched_env, &plan.env) {
-            continue;
-        }
-        if plan_sources_changed(plan, workspace_root, stamps, &empty_bufs) {
-            continue;
-        }
-        if live_digest != Some(expected_digest) {
+        if live_digest != Some(expected_digest)
+            || &plan.package_manifest != manifest
+            || plan.artifact_path() != rel
+            || shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp)
+            || plan.cargo_env != *shared.cargo_env.get_or_insert_with(cargo_build_env)
+            || !watched_env_valid(&plan.watched_env, &plan.env)
+            || plan_sources_changed_cached(
+                plan,
+                workspace_root,
+                stamps,
+                &empty_bufs,
+                &mut source_cache,
+            )
+        {
             continue;
         }
         let mut updated = plan.clone();
@@ -5264,12 +5242,15 @@ fn refresh_fresh_plans(
         // cannot establish that a macro observed newly added inputs.
         let mut valid = true;
         for g in &mut updated.guard_files {
-            let Ok(digest) = g.current(&workspace_root.join(&g.rel_path), stamps) else {
+            let Ok(digest) = shared.current(g, workspace_root, stamps) else {
                 valid = false;
                 break;
             };
             if digest != g.digest
                 && (g.check != GuardCheck::Contents
+                    // A digest alone can bridge a different workspace
+                    // lockfile, never a different package manifest.
+                    || (candidate.is_none() && g.rel_path != Path::new("Cargo.lock"))
                     || !matches!(
                         g.rel_path.file_name().and_then(OsStr::to_str),
                         Some("Cargo.toml" | "Cargo.lock")
@@ -5297,7 +5278,10 @@ fn refresh_fresh_plans(
             store.flush_fresh_plans(&mut pending);
             pending_rmetas.clear();
         }
-        pending_rmetas.insert(expected_digest);
+        // Empty artifacts from distinct stems never share an index key.
+        if !empty_metadata(&expected_digest) {
+            pending_rmetas.insert(expected_digest);
+        }
         pending.push(write);
     }
     store.flush_fresh_plans(&mut pending);
@@ -5901,6 +5885,7 @@ fn try_direct_diag(
     store: &mut Store,
     workspace_root: &Path,
     canon_cwd: &Path,
+    manifest_path: Option<&Path>,
     target_files: &[PathBuf],
     packages: &[OsString],
     workspace_all: bool,
@@ -6116,112 +6101,71 @@ fn try_direct_diag(
     //    `jato check` (lib + bin targets only) unless `--all-targets` is set.
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     let mut skipped_targets: BTreeSet<String> = BTreeSet::new();
-    if workspace_all && target_files.is_empty() {
-        let mut pkg_dirs: BTreeMap<String, (PathBuf, Vec<&CheckPlan>)> = BTreeMap::new();
-        for &idx in &primary_indices {
-            let plan = plans[idx];
-            if all_targets || is_default_check_target(plan) {
-                selected.insert(idx);
-                if is_default_check_target(plan) {
-                    pkg_dirs
-                        .entry(plan.package_name.clone())
-                        .or_insert_with(|| (plan.package_dir().to_path_buf(), Vec::new()))
-                        .1
-                        .push(plan);
-                }
-            } else {
-                skipped_targets.insert(plan_target_label(plan));
-            }
-        }
-        if all_targets {
-            let selected_labels: HashSet<String> = selected
-                .iter()
-                .map(|&i| plan_target_label(plans[i]))
-                .collect();
-            for (pkg, (pdir, dplans)) in &pkg_dirs {
-                let needed = discover_pkg_non_default_targets(
-                    workspace_root,
-                    pkg,
-                    pdir,
-                    dplans,
-                    editor_buffers,
-                    false,
-                );
-                if needed.iter().any(|lbl| !selected_labels.contains(lbl)) {
-                    return Ok(DirectOutcome::fallback("missing test-harness CheckPlan"));
-                }
-            }
+    if (workspace_all && target_files.is_empty()) || !packages.is_empty() {
+        // Existing plans witness individual compilations. Even a
+        // complete set of matching inputs for one target cannot say
+        // whether Cargo would have selected a sibling or a new member.
+        let Ok(meta) = workspace_metadata(workspace_root, manifest_path, budget) else {
+            return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
+        };
+        let wanted: BTreeSet<_> = if workspace_all {
+            meta.all_pkgs.iter().map(String::as_str).collect()
         } else {
-            for (pkg, (pdir, dplans)) in &pkg_dirs {
-                skipped_targets.extend(discover_pkg_non_default_targets(
-                    workspace_root,
-                    pkg,
-                    pdir,
-                    dplans,
-                    editor_buffers,
-                    true,
-                ));
-            }
-        }
-    } else if !packages.is_empty() {
-        let want_pkgs: HashSet<String> = packages
-            .iter()
-            .filter_map(|p| p.to_str().map(str::to_owned))
-            .collect();
-        let mut found_pkgs: HashSet<String> = HashSet::new();
-        let mut pkg_dirs: BTreeMap<String, (PathBuf, Vec<&CheckPlan>)> = BTreeMap::new();
-        for &idx in &primary_indices {
-            let plan = plans[idx];
-            if want_pkgs.contains(&plan.package_name) {
-                if all_targets || is_default_check_target(plan) {
-                    found_pkgs.insert(plan.package_name.clone());
-                    selected.insert(idx);
-                    if is_default_check_target(plan) {
-                        pkg_dirs
-                            .entry(plan.package_name.clone())
-                            .or_insert_with(|| (plan.package_dir().to_path_buf(), Vec::new()))
-                            .1
-                            .push(plan);
-                    }
-                } else {
-                    skipped_targets.insert(plan_target_label(plan));
-                }
-            }
-        }
-        if found_pkgs.len() < want_pkgs.len() {
+            packages.iter().filter_map(|p| p.to_str()).collect()
+        };
+        if (!workspace_all && packages.iter().any(|p| p.to_str().is_none()))
+            || wanted.iter().any(|pkg| !meta.all_pkgs.contains(*pkg))
+        {
             return Ok(DirectOutcome::fallback(
                 "missing CheckPlan for requested package",
             ));
         }
-        if all_targets {
-            let selected_labels: HashSet<String> = selected
-                .iter()
-                .map(|&i| plan_target_label(plans[i]))
-                .collect();
-            for (pkg, (pdir, dplans)) in &pkg_dirs {
-                let needed = discover_pkg_non_default_targets(
-                    workspace_root,
-                    pkg,
-                    pdir,
-                    dplans,
-                    editor_buffers,
-                    false,
-                );
-                if needed.iter().any(|lbl| !selected_labels.contains(lbl)) {
-                    return Ok(DirectOutcome::fallback("missing test-harness CheckPlan"));
-                }
+        let mut needed: BTreeSet<&String> = BTreeSet::new();
+        for &pkg in &wanted {
+            needed.extend(&meta.pkg_default_targets[pkg]);
+            if all_targets {
+                needed.extend(&meta.pkg_non_default_targets[pkg]);
+            } else {
+                skipped_targets.extend(meta.pkg_non_default_targets[pkg].iter().cloned());
             }
-        } else {
-            for (pkg, (pdir, dplans)) in &pkg_dirs {
-                skipped_targets.extend(discover_pkg_non_default_targets(
-                    workspace_root,
-                    pkg,
-                    pdir,
-                    dplans,
-                    editor_buffers,
-                    true,
+        }
+        if needed
+            .iter()
+            .any(|label| !matches!(meta.roots.get(*label), Some(Some(_))))
+        {
+            return Ok(DirectOutcome::fallback(
+                "Cargo must resolve feature-gated or ambiguous targets",
+            ));
+        }
+        for &idx in &primary_indices {
+            let plan = plans[idx];
+            if !wanted.contains(plan.package_name.as_str()) {
+                continue;
+            }
+            let label = plan_target_label(plan);
+            if needed.contains(&label)
+                && meta
+                    .manifest_to_pkg
+                    .get(&workspace_root.join(&plan.package_manifest))
+                    == Some(&plan.package_name)
+                && meta.roots[&label].as_deref()
+                    == Some(workspace_root.join(&plan.crate_root).as_path())
+            {
+                selected.insert(idx);
+                needed.remove(&label);
+            }
+        }
+        if !needed.is_empty() {
+            if wanted.iter().any(|&pkg| {
+                meta.pkg_default_targets[pkg]
+                    .iter()
+                    .any(|label| needed.contains(label))
+            }) {
+                return Ok(DirectOutcome::fallback(
+                    "missing CheckPlan for requested package",
                 ));
             }
+            return Ok(DirectOutcome::fallback("missing test-harness CheckPlan"));
         }
     } else {
         for file in target_files {
@@ -7842,6 +7786,9 @@ struct WorkspaceMetadata {
     all_pkgs: BTreeSet<String>,
     pkg_default_targets: HashMap<String, BTreeSet<String>>,
     pkg_non_default_targets: HashMap<String, BTreeSet<String>>,
+    // None when one display label maps to multiple targets or the list
+    // alone cannot prove that Cargo would enable this target.
+    roots: HashMap<String, Option<PathBuf>>,
 }
 
 fn collect_pkg_metadata_targets(
@@ -7849,6 +7796,7 @@ fn collect_pkg_metadata_targets(
     name: &str,
     default_out: &mut BTreeSet<String>,
     non_default_out: &mut BTreeSet<String>,
+    roots: &mut HashMap<String, Option<PathBuf>>,
 ) {
     let Some(targets) = pkg["targets"].as_array() else {
         return;
@@ -7867,23 +7815,26 @@ fn collect_pkg_metadata_targets(
         if kind == "custom-build" {
             continue;
         }
-        let has_test_harness = t["test"].as_bool().unwrap_or(false);
+        let mut add = |targets: &mut BTreeSet<String>, harness| {
+            let label = format_cargo_target_label(name, kind, tname, harness);
+            let root = t["src_path"]
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|_| t["required-features"].as_array().is_none_or(Vec::is_empty));
+            roots
+                .entry(label.clone())
+                .and_modify(|entry| *entry = None)
+                .or_insert(root);
+            targets.insert(label);
+        };
         match kind {
-            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" => {
-                default_out.insert(format_cargo_target_label(name, kind, tname, false));
-                if has_test_harness {
-                    non_default_out.insert(format_cargo_target_label(name, kind, tname, true));
+            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" | "bin" => {
+                add(default_out, false);
+                if t["test"].as_bool().unwrap_or(false) {
+                    add(non_default_out, true);
                 }
             }
-            "bin" => {
-                default_out.insert(format_cargo_target_label(name, "bin", tname, false));
-                if has_test_harness {
-                    non_default_out.insert(format_cargo_target_label(name, "bin", tname, true));
-                }
-            }
-            "test" | "example" | "bench" => {
-                non_default_out.insert(format_cargo_target_label(name, kind, tname, false));
-            }
+            "test" | "example" | "bench" => add(non_default_out, false),
             _ => {}
         }
     }
@@ -7920,7 +7871,7 @@ fn workspace_metadata(
             ws.all_pkgs.insert(name.to_owned());
             let mut def = BTreeSet::new();
             let mut non_def = BTreeSet::new();
-            collect_pkg_metadata_targets(pkg, name, &mut def, &mut non_def);
+            collect_pkg_metadata_targets(pkg, name, &mut def, &mut non_def, &mut ws.roots);
             ws.pkg_default_targets.insert(name.to_owned(), def);
             ws.pkg_non_default_targets.insert(name.to_owned(), non_def);
         }
@@ -8315,7 +8266,7 @@ fn run_cargo_once(
     let mut finished = false;
     let mut saw_filtered_error = false;
     let mut saw_other_error = false;
-    let mut fresh_artifacts: Vec<(String, PathBuf)> = Vec::new();
+    let mut fresh_artifacts = Vec::new();
     let mut seen_events: BTreeSet<CargoTargetEvent> = BTreeSet::new();
     let mut error_events: BTreeSet<CargoTargetEvent> = BTreeSet::new();
 
@@ -8330,8 +8281,13 @@ fn run_cargo_once(
             finished = true;
         }
         if val["reason"] == "compiler-artifact" {
+            let mut local_manifest = None;
             if !is_custom_build_target(&val) {
                 let id = cargo_event_identity(&val);
+                local_manifest = id
+                    .manifest
+                    .as_ref()
+                    .and_then(|path| path.strip_prefix(workspace_root).ok().map(Path::to_owned));
                 if id.manifest.is_some() || id.pkg_id.is_some() {
                     seen_events.insert(id);
                 }
@@ -8340,6 +8296,7 @@ fn run_cargo_once(
                 scope.record_artifact(&val, workspace_root);
             }
             if editor_overlay.is_none()
+                && let Some(manifest) = local_manifest
                 && val["fresh"] == true
                 && let Some(outputs) = val["filenames"].as_array()
             {
@@ -8347,9 +8304,11 @@ fn run_cargo_once(
                     if matches!(
                         output.extension().and_then(OsStr::to_str),
                         Some("rmeta" | "rlib")
-                    ) && let Some(stem) = output.file_stem().and_then(OsStr::to_str)
-                    {
-                        fresh_artifacts.push((stem.to_owned(), output.to_path_buf()));
+                    ) {
+                        fresh_artifacts.push(FreshArtifact {
+                            manifest: manifest.clone(),
+                            path: output.to_path_buf(),
+                        });
                     }
                 }
             }
@@ -8935,6 +8894,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 &mut store,
                 &workspace_root,
                 &canon_cwd,
+                manifest_path.as_deref(),
                 &target_files,
                 &packages,
                 workspace_all,
@@ -10101,6 +10061,61 @@ mod tests {
         assert!(!repo_v2_entries.is_empty());
         let del: Vec<&[u8]> = repo_v2_entries.iter().map(|(k, _)| k.as_slice()).collect();
         store.put_check_plans_with_deletes(&[], &del);
+        // After the last ordinary variant disappears, the metadata
+        // index can be the only way back from a fresh Cargo artifact.
+        let ws_key = plan_ws_key_v2(&ws, false, &plan.plan_key_hash());
+        let rk = plan_rmeta_key(&git_dir, false, &rmeta_digest);
+        store.put_check_plans_with_deletes(&[], &[&ws_key]);
+        let fresh = [FreshArtifact {
+            manifest: plan.package_manifest.clone(),
+            path: rmeta_path.clone(),
+        }];
+        let refresh = || {
+            refresh_fresh_plans(&store, &ws, &target, false, &fresh);
+            store.get_check_plan(&ws_key).is_some()
+        };
+        assert!(load_workspace_plans(&store, &ws, &target, false, &empty_bufs).is_empty());
+        let mut expired = plan.clone();
+        expired.recorded_at_secs -= PLAN_MAX_AGE_SECS + 1;
+        store.put_check_plans(&[(&rk, &expired.encode().unwrap())]);
+        assert!(!refresh());
+        for case in 0..5 {
+            let mut wrong = plan.clone();
+            match case {
+                0 => wrong.pinned = true,
+                1 => wrong.package_manifest = "src/lib.rs".into(),
+                2 => wrong.profile_deps_rel = "debug/elsewhere".into(),
+                3 => {
+                    wrong.guard_files[0].rel_path = "Cargo.toml".into();
+                    wrong.guard_files[0].digest = Some([0xaa; 32]);
+                }
+                _ => {
+                    wrong.guard_files[0].check = GuardCheck::Observed;
+                    wrong.guard_files[0].digest = Some([0xaa; 32]);
+                }
+            }
+            store.put_check_plans(&[(&rk, &wrong.encode().unwrap())]);
+            assert!(!refresh());
+        }
+        store.put_check_plans(&[(&rk, &plan.encode().unwrap())]);
+        fs::write(&rmeta_path, b"wrong metadata").unwrap();
+        assert!(!refresh());
+        fs::write(&rmeta_path, rmeta_bytes).unwrap();
+        let unchanged = fs::read(ws.join("src/lib.rs")).unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn changed() {}").unwrap();
+        assert!(!refresh());
+        fs::write(ws.join("src/lib.rs"), unchanged).unwrap();
+        assert!(
+            refresh(),
+            "a fresh verified artifact must restore its plan even without a sibling plan"
+        );
+        let recovered = store.list_check_plan_entries(&plan_repo_epoch_prefix_v2(
+            &git_dir,
+            false,
+            &plan.lock_hash(),
+        ));
+        let del: Vec<&[u8]> = recovered.iter().map(|(k, _)| k.as_slice()).collect();
+        store.put_check_plans_with_deletes(&[], &del);
         // Put a stale variant in SCOPE_WORKSPACE_V2 with a different digest so
         // `all_rels` knows the rmeta path and rescues the live `.rmeta` in O(1).
         let mut stale = plan.clone();
@@ -10118,6 +10133,16 @@ mod tests {
         store.put_check_plans(&[(&key, &foreign.encode().unwrap())]);
         let seen = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
         assert!(!seen.iter().any(|p| p.plan.crate_name == "foreign"));
+        // A byte-identical file in another profile is not evidence
+        // that Cargo built that other profile in this target.
+        foreign.produced_rmeta_digest = Some(rmeta_digest);
+        foreign.profile_deps_rel = "release/deps".into();
+        store.put_check_plans(&[(&key, &foreign.encode().unwrap())]);
+        let seen = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
+        assert!(
+            !seen.iter().any(|p| p.plan.crate_name == "foreign"),
+            "metadata rescue must match the live artifact path"
+        );
         store.put_check_plans(&[(&key, &plan.encode().unwrap())]);
         let rescued = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
         assert!(
@@ -10476,6 +10501,7 @@ exclude = ["crates/skipped"]
             &mut store,
             &ws,
             &ws,
+            None,
             &[ws.join("app/src/lib.rs")],
             &[],
             false,
