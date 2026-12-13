@@ -652,7 +652,7 @@ pub fn record(
         }
     }
 
-    let mut listings: HashMap<Place, Vec<OsString>> = HashMap::new();
+    let mut listings: HashMap<Place, Vec<observe::ListedEntry>> = HashMap::new();
     let homes: Vec<PathBuf> = [roots::WORK, roots::TARGET]
         .iter()
         .filter_map(|root| roots.path(*root).map(Path::to_owned))
@@ -939,7 +939,9 @@ pub fn record(
         let place = (input.root, input.path.clone());
         if let (State::Dir(_), Some(mut entries)) = (&input.state, listings.remove(&place)) {
             let own_direct = dir_own.get(&(place.0, place.1.as_path()));
-            entries.retain(|name| !own_direct.is_some_and(|set| set.contains(name.as_os_str())));
+            entries.retain(|entry| {
+                !own_direct.is_some_and(|set| set.contains(entry.name.as_os_str()))
+            });
             if !input
                 .state
                 .merge(&State::Dir(Some(observe::listing_digest(entries))))

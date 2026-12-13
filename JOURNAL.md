@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.88
+
+In a two-package Git workspace, changed a directory entry without changing its name in six locations. Cargo found a new target with a deliberate compilation error in every case. Two repeats of a whole workspace check falsely passed in five cases on both 0.22.69 and 0.22.87. Two repeats of direct diagnostics on 0.22.87 falsely passed in four cases.
+
+Carry the type from the directory read through nested reports and hash it with each retained name. Use the same representation for discovery, build scripts and cached tests. The new digest rejects older names-only observations. Advance both whole-build epochs, including the starting-build list.
+
+The new target, build-script and cached pass regressions failed against the earlier candidate. With the fix, both a warm diagnostic and a warm workspace check rejected all six broken targets on both repeats. A script and a test using only the directory entry type also picked up the change.
+
+Compared optimized releases on x86_64 Linux, Btrfs, EPYC 9354 with 64 logical CPUs. Used one Git checkout, separate private stores and targets, dev profile, one job, incremental off. Edited a library with 32 modules and a test directory with 1,024 unrelated files. Rotated all six orders of plain Cargo, 0.22.87 and the candidate. Built the test and verified its result after each edit. Across 12 warm edits at load 140–163, respective medians were 500, 851 and 1,038 ms. A 24-edit repeat at load 109–121 gave 289, 429 and 422 ms. Median user and system CPU were 199 and 244 ms before the change, 191 and 234 ms after it in the repeat. No consistent change to elapsed time from recording the type.
+
+Retain the package and target identities from the observed Cargo metadata query in file fallbacks. Use the same verified list in direct checks and when deciding which files a full check covered. Explicit manifest paths still get a fresh query. Exercise a cold file fallback, a direct repeat, a forced check, an explicit manifest and a newly added failing test. After the addition, discovery runs before the fallback reuses the new list.
+
+Compared optimized 0.22.87 and the prototype in two 65-package Git workspaces, Linux x86_64, Btrfs, 64 logical EPYC 9354 CPUs, load 154–174. Used private caches and targets, the dev profile and 12 alternating pairs per workload per workspace. Median times across 24 pairs went from 151 to 96 ms for `diag --check -p app src/lib.rs`, 18 to 15 ms for a direct file check and 18 to 18 ms for a direct package check. Both trials went from 24 to 37 verified list reuses, including the first direct check. Both binaries caught an added failing target.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 264 unit tests, 293 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.87
 
 A file argument silently narrowed `diag --workspace` and `--all` to one package. Both warm direct checks and cold Cargo fallbacks missed a broken sibling. Separately, `--check` and `-p` returned success for a source no selected target compiled, while file-only checks exited 2 and still reported JSON success.

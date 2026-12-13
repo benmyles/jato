@@ -61,7 +61,7 @@ pub(crate) fn poll_until(
 /// in the target list. Retire that list whenever whole records change.
 macro_rules! whole_build_version {
     () => {
-        "v25"
+        "v26"
     };
 }
 
@@ -95,15 +95,15 @@ pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 9;
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
 /// Observed Cargo membership and targets for direct diagnostics.
-pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v1";
+pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v2";
 // Only records requiring current overrides use these formats.
 pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 9;
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v26 arm64 open flags"
+    "jato whole test build v27 arm64 open flags"
 } else {
-    "jato whole test build v26"
+    "jato whole test build v27"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -5456,7 +5456,7 @@ fn git_directories(report: &Report) -> Vec<PathBuf> {
 /// other directories too, to compare the times of a package's files with
 /// what it built, and takes nothing from their names. In those it asks of
 /// each directory whether a manifest is there, without reading it.
-fn goes_by_names(directory: &Path, names: &[OsString], report: &Report) -> bool {
+fn goes_by_names(directory: &Path, names: &[observe::ListedEntry], report: &Report) -> bool {
     fn name(path: &Path) -> Option<&str> {
         path.file_name().and_then(OsStr::to_str)
     }
@@ -5469,9 +5469,9 @@ fn goes_by_names(directory: &Path, names: &[OsString], report: &Report) -> bool 
         return true;
     }
     let mut packages = 0;
-    for name in names {
-        let inside = directory.join(name);
-        if inside.is_dir() {
+    for entry in names {
+        let inside = directory.join(&entry.name);
+        if entry.kind == libc::DT_DIR || (entry.kind == libc::DT_LNK && inside.is_dir()) {
             let manifest = report.paths.get(&inside.join("Cargo.toml"));
             if !manifest.is_some_and(|manifest| manifest.read && manifest.kind == Kind::File) {
                 return false;
@@ -5787,7 +5787,7 @@ fn record(
     let mut started: Vec<(Place, PathBuf)> = Vec::new();
     // The names found in each listed directory. Those that turn out to be
     // this command's own outputs are taken out before they are recorded.
-    let mut listings: HashMap<Place, Vec<OsString>> = HashMap::new();
+    let mut listings: HashMap<Place, Vec<observe::ListedEntry>> = HashMap::new();
     let mut watched: BTreeSet<Vec<u8>> = BTreeSet::new();
     let siblings = job.scope == Scope::Unit && job.facts.compiles() && !job.facts.links;
     let repositories = match job.scope {
@@ -7034,8 +7034,8 @@ fn record(
                     .and_then(|path| target_root?.strip_prefix(&path).ok())
                     .and_then(|rest| rest.components().next())
                     .map(|c| c.as_os_str());
-                names.retain(|name| {
-                    let s = name.as_os_str();
+                names.retain(|entry| {
+                    let s = entry.name.as_os_str();
                     !own_direct.is_some_and(|set| set.contains(s)) && own_target != Some(s)
                 });
                 let digest = observe::listing_digest(names);

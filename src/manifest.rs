@@ -5,7 +5,7 @@
 //! also lists the environment variables, program lookups and directories the
 //! result is tied to. A result is reused only when all of it holds again.
 use crate::cas::Store;
-use crate::observe::{Kind, Stamp, kind_of, listing_digest};
+use crate::observe::{Kind, ListedEntry, Stamp, kind_of, listing_digest};
 use crate::roots::{Roots, Surroundings, WORK};
 use crate::scan::Digest;
 use crate::wire::{Reader, Writer};
@@ -1062,9 +1062,10 @@ pub fn list(dir: &Path, own: &[OsString]) -> io::Result<Digest> {
 fn list_excluding(dir: &Path, own: impl Fn(&OsStr) -> bool) -> io::Result<Digest> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
+        let entry = entry?;
+        let name = entry.file_name();
         if !own(&name) {
-            names.push(name);
+            names.push(ListedEntry::read(&entry, name)?);
         }
     }
     Ok(listing_digest(names))
@@ -2314,7 +2315,13 @@ mod tests {
                 .push(output(TARGET, format!("debug/deps/{i}").into()));
         }
         for (path, names) in [
-            ("listed", vec!["source".into()]),
+            (
+                "listed",
+                vec![ListedEntry {
+                    name: "source".into(),
+                    kind: libc::DT_REG,
+                }],
+            ),
             ("listed/generated", vec![]),
         ] {
             manifest.inputs.push(Input {

@@ -2,11 +2,14 @@
 
 ## Unreleased
 
+- [x] Preserve directory entry types through the observer, script reports and listing checks. Exercise a new Cargo target, a build script and a cached test that read the type without a separate stat.
+- [ ] Measure observation on filesystems without native directory entry types. Compare large listings and link replacements during a build.
 - [x] Verify workspace discovery before repeating a focused test and return Cargo’s exit status on compilation errors.
 - [x] Verify workspace membership and targets in file-only diagnostics, including an unchanged verdict after a wildcard member breaks.
 - [ ] Reduce the file-check cost of validating Cargo metadata on large workspaces. Measure guard verification separately from compiler time and test changing the selected manifest path.
 - [x] Keep the full workspace selection with explicit files and verify coverage before reporting diagnostic success. Align JSON and exit status for unverified files.
-- [ ] Measure redundant Cargo metadata queries when a direct diagnostic falls back. Share verified inputs where the selections agree.
+- [x] Measure redundant Cargo metadata queries when a direct diagnostic falls back. Share verified inputs where the selections agree.
+- [ ] Measure the remaining first-diagnostic cost after a whole build in a large workspace. Separate plan loading, target discovery, dependency preparation and compiler time.
 - [x] Return a structured diagnostic error when a Cargo metadata failure prevents selection in JSON mode.
 - [ ] Measure discovery costs for large wildcard workspaces and track how often a new selection needs Cargo metadata.
 - [x] Guard the layout of the selected package before dispatch. Test new main, binary and library targets, including one created by a test.

@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.88
+
+**Repeat any check that relied on a directory entry changing type under the same name.** Through 0.22.87, replacing a file such as `src/bin/tool` with a directory containing `main.rs` could hide a new target in a warm build or diagnostic. A build script or test that uses `DirEntry::file_type` could also reuse the old result. Jato now verifies the types of listed entries. The first whole build after upgrading needs a new record.
+
+A Cargo fallback for a file can now supply the verified target list for the next diagnostic. Jato also reuses that list to identify the owners of files passed to `diag --check`. The requested Cargo check still runs. Jato rechecks the discovery inputs before each use and asks Cargo directly for an explicit `--manifest-path`. Keep the existing cache.
+
 ## Upgrading to 0.22.87
 
 **Repeat checks that relied on `jato diag --workspace FILE` or `--all FILE` through 0.22.86.** Those combinations could skip a failing sibling package. A file filter now keeps the requested workspace or package scope. File-specific checks with `-p` or `--check` could also return success for a file outside the selected targets. Repeat them if you relied on file coverage.

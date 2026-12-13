@@ -1828,6 +1828,70 @@ fn a_build_is_put_back_in_another_worktree_and_after_a_commit() {
 }
 
 #[test]
+fn cargo_discovers_a_directory_target_replacing_an_extensionless_file() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let entry = p.root.join("src/bin/extra");
+    write(&entry, "notes");
+    let check = ["check", "--workspace"];
+    let diag = ["diag", "--json", "--workspace"];
+    p.run(&check);
+    p.run(&check);
+    assert!(p.count("build_hit") > 0, "{}", p.stats());
+    p.run(&diag);
+    p.run(&diag);
+    // Cargo can learn that extra is a file from the parent directory
+    // without opening it. Keep the spelling of every name in src/bin.
+    fs::remove_file(&entry).unwrap();
+    write(
+        entry.join("main.rs"),
+        r#"fn main(){compile_error!("new binary");}"#,
+    );
+    let result = output_retry_etxtbsy(p.command().args(diag));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_ne!(report["compiler_check"], "passed", "{report}");
+    assert!(!result.status.success(), "{result:?}");
+    let result = output_retry_etxtbsy(p.command().args(check));
+    assert_eq!(result.status.code(), Some(101), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("new binary"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_build_script_can_branch_on_directory_entry_types_without_stat() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let entry = p.root.join("notes/item");
+    write(&entry, "");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        let entry=std::fs::read_dir("notes").unwrap().next().unwrap().unwrap();
+        let kind=if entry.file_type().unwrap().is_dir() {"dir"} else {"file"};
+        println!("cargo:rustc-env=ENTRY_KIND={kind}");
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",env!("ENTRY_KIND"));}"#,
+    );
+    let run = || p.run(&["run", "-q"]).stdout;
+    assert_eq!(run(), b"file\n");
+    p.clean();
+    assert_eq!(run(), b"file\n");
+    p.clean();
+    fs::remove_file(&entry).unwrap();
+    fs::create_dir(&entry).unwrap();
+    assert_eq!(run(), b"dir\n");
+}
+
+#[test]
 fn what_cargo_passes_over_in_a_directory_it_lists_keeps_no_build_away() {
     if !observes() || !has_git() {
         return;
@@ -8998,7 +9062,11 @@ fn only_reading_directory_entries_makes_their_names_test_inputs() {
         #[test] fn sync_or_list() {
             if std::env::var_os("READ_NAMES").is_some() {
                 let names: Vec<_> = std::fs::read_dir("fixtures").unwrap()
-                    .map(|entry| entry.unwrap().file_name()).collect();
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        assert!(entry.file_type().unwrap().is_file());
+                        entry.file_name()
+                    }).collect();
                 assert!(!names.iter().any(|name| name == "reject"));
             } else {
                 std::fs::File::open("fixtures").unwrap().sync_all().unwrap();
@@ -9021,6 +9089,11 @@ fn only_reading_directory_entries_makes_their_names_test_inputs() {
     assert!(run(true).status.success());
     assert!(run(true).status.success());
     assert_eq!(p.count("test_hit"), 2, "{}", p.stats());
+    fs::remove_file(dir.join("added")).unwrap();
+    fs::create_dir(dir.join("added")).unwrap();
+    assert!(!run(true).status.success());
+    fs::remove_dir(dir.join("added")).unwrap();
+    write(dir.join("added"), "");
     write(dir.join("reject"), "");
     assert!(!run(true).status.success());
 }
@@ -15487,6 +15560,74 @@ fn diag_reports_only_files_the_selected_targets_covered() {
     assert!(
         report["error"].as_str().unwrap().contains("Cargo.toml"),
         "{report}"
+    );
+}
+
+#[test]
+fn diag_reuses_the_workspace_discovered_for_a_file_fallback() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf']\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    let run = |name: &str, args: &[&str], expected: i32| {
+        let log = p.temp.path().join(name);
+        let mut cmd = p.command();
+        cmd.env("JATO_LOG", &log)
+            .args(["diag", "--json"])
+            .args(args);
+        let out = output_retry_etxtbsy(&mut cmd);
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+        let trace = fs::read_to_string(log).unwrap_or_default();
+        (report, trace.contains("reused verified Cargo target list"))
+    };
+    let (cold, reused) = run("cold", &["src/main.rs"], 0);
+    assert_eq!(cold["mode"], "check", "{cold}");
+    assert!(!reused);
+    let (warm, reused) = run("warm", &["--no-fallback", "src/main.rs"], 0);
+    assert_eq!(warm["mode"], "rustc-direct", "{warm}");
+    assert!(reused);
+    let (forced, reused) = run("forced", &["--check", "src/main.rs"], 0);
+    assert_eq!(forced["mode"], "check", "{forced}");
+    assert!(reused);
+    let (_, reused) = run(
+        "manifest",
+        &["--manifest-path", "Cargo.toml", "--check", "src/main.rs"],
+        0,
+    );
+    assert!(!reused);
+    write(
+        p.root.join("tests/later.rs"),
+        "compile_error!(\"new test\");",
+    );
+    let (added, _) = run("added", &["tests/later.rs"], 1);
+    // Discovery must run before the fallback can reuse the new list.
+    let trace = fs::read_to_string(p.temp.path().join("added")).unwrap();
+    let (before, after) = trace
+        .split_once("observing Cargo target list")
+        .unwrap_or_else(|| panic!("{trace}"));
+    assert!(
+        !before.contains("reused verified Cargo target list"),
+        "{trace}"
+    );
+    assert!(
+        after.contains("reused verified Cargo target list"),
+        "{trace}"
+    );
+    assert_eq!(added["compiler_check"], "failed", "{added}");
+    assert!(
+        added["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["message"] == "new test"),
+        "{added}"
     );
 }
 

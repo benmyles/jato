@@ -112,9 +112,8 @@ pub struct Access {
     pub read: bool,
     /// Examined with stat, access or readlink before the command wrote it.
     pub probed: bool,
-    /// Names in the directory when it was first enumerated, except those the
-    /// command had created itself.
-    pub listing: Option<Vec<OsString>>,
+    /// Names and entry types at the first enumeration, excluding own writes.
+    pub listing: Option<Vec<ListedEntry>>,
     pub executed: bool,
     /// Created, truncated, renamed into place or opened for writing.
     pub written: bool,
@@ -397,8 +396,9 @@ impl Report {
             w.optional(a.link.as_deref().map(|p| p.as_os_str().as_bytes()));
             if let Some(names) = &a.listing {
                 w.number(names.len() as u64);
-                for n in names {
-                    w.bytes(n.as_bytes());
+                for entry in names {
+                    w.bytes(entry.name.as_bytes());
+                    w.number(u64::from(entry.kind));
                 }
             }
             w.optional(a.origin.as_deref().map(|p| p.as_os_str().as_bytes()));
@@ -480,7 +480,10 @@ impl Report {
                 let n = r.count()?;
                 let mut names = Vec::with_capacity(n.min(100_000));
                 for _ in 0..n {
-                    names.push(OsString::from_vec(r.bytes()?.to_vec()));
+                    names.push(ListedEntry {
+                        name: OsString::from_vec(r.bytes()?.to_vec()),
+                        kind: u8::try_from(r.number()?)?,
+                    });
                 }
                 Some(names)
             } else {
@@ -630,16 +633,47 @@ pub fn fast_library(cache: &Path) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Digest of a set of directory entry names.
-pub fn listing_digest(mut names: Vec<OsString>) -> Digest {
-    // Include every name the recorder retained. User inputs can have the
-    // same spelling as Cargo locks or Jato staging files. The new digest
-    // domain also rejects old listing records whose filtered names are lost.
+/// A directory read exposes d_type even when the process never asks for
+/// metadata. In particular Cargo finds new targets via DirEntry::file_type.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ListedEntry {
+    pub name: OsString,
+    pub kind: u8,
+}
+
+impl ListedEntry {
+    pub fn read(entry: &fs::DirEntry, name: OsString) -> io::Result<Self> {
+        use std::os::unix::fs::FileTypeExt;
+        let ty = entry.file_type()?;
+        let kind = if ty.is_file() {
+            libc::DT_REG
+        } else if ty.is_dir() {
+            libc::DT_DIR
+        } else if ty.is_symlink() {
+            libc::DT_LNK
+        } else if ty.is_socket() {
+            libc::DT_SOCK
+        } else if ty.is_fifo() {
+            libc::DT_FIFO
+        } else if ty.is_char_device() {
+            libc::DT_CHR
+        } else if ty.is_block_device() {
+            libc::DT_BLK
+        } else {
+            return Err(io::Error::other("unknown directory entry type"));
+        };
+        Ok(Self { name, kind })
+    }
+}
+
+/// Digest of the observed names and types without following symlinks.
+pub fn listing_digest(mut names: Vec<ListedEntry>) -> Digest {
     names.sort_unstable();
-    let mut hash = blake3::Hasher::new_derive_key("jato directory listing v2");
-    for name in &names {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
+    let mut hash = blake3::Hasher::new_derive_key("jato directory listing v3");
+    for entry in &names {
+        hash.update(&[entry.kind]);
+        hash.update(&(entry.name.len() as u64).to_le_bytes());
+        hash.update(entry.name.as_bytes());
     }
     *hash.finalize().as_bytes()
 }
@@ -1614,7 +1648,7 @@ mod imp {
             access: &mut Access,
             path: &Path,
             how: Use,
-            listing: Option<Vec<OsString>>,
+            listing: Option<Vec<ListedEntry>>,
             caller: u32,
             now: u64,
             others: bool,
@@ -1689,18 +1723,19 @@ mod imp {
             }
         }
 
-        fn snapshot(&mut self, dir: &Path) -> Option<Vec<OsString>> {
-            let read = || -> io::Result<Vec<OsString>> {
+        fn snapshot(&mut self, dir: &Path) -> Option<Vec<ListedEntry>> {
+            let read = || -> io::Result<Vec<ListedEntry>> {
                 let mut names = Vec::new();
                 for entry in fs::read_dir(dir)? {
-                    let name = entry?.file_name();
+                    let entry = entry?;
+                    let name = entry.file_name();
                     if !self
                         .report
                         .paths
                         .get(&dir.join(&name))
                         .is_some_and(|a| a.written)
                     {
-                        names.push(name);
+                        names.push(ListedEntry::read(&entry, name)?);
                     }
                 }
                 Ok(names)
@@ -3346,7 +3381,16 @@ mod tests {
                 link: Some(PathBuf::from("real.rs")),
                 read: true,
                 probed: true,
-                listing: Some(vec![OsString::from("a"), OsString::from("b")]),
+                listing: Some(vec![
+                    ListedEntry {
+                        name: "a".into(),
+                        kind: libc::DT_REG,
+                    },
+                    ListedEntry {
+                        name: "b".into(),
+                        kind: libc::DT_DIR,
+                    },
+                ]),
                 executed: false,
                 written: true,
                 created: false,
