@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Cache storage in 0.22.90
+
+When a build script writes both literal bytes and text containing checkout paths, the two files may share one compressed cache object. Jato now decompresses and verifies that object before it restores each file with its own path rules. Existing caches work without a conversion.
+
+Jato also limits reads when a file grows during recording, stops unpacking damaged objects at the expected size and avoids staging duplicate compiler binaries already in memory. It keeps filesystem clones for new objects where available.
+
 ## Focused tests in 0.22.89
 
 When selecting a focused test, Jato keeps compact summaries for unrelated compiler plans. It reads the selected plans again by key and checks the full checksum. A change between selection and use sends the request back to Cargo. Existing plans still work.

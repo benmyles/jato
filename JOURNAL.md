@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.90
+
+A build script wrote a literal binary and a path list with the same bytes after marking. The cache stored the binary compressed. Both clean restores ran Cargo again because the reader tried to unmark compressed bytes. Decode and verify first, then apply each output’s encoding. Both repeats now hit and the program and files match.
+
+A damaged object declared as 17 bytes was read for 8 MiB. An oversized compressed stream wrote 5,242,881 bytes for an expected 4,194,305. Limit reads of changing outputs and marked objects, use the remote size allowance for packed input, and reject excess expansion before writing it.
+
+Reuse the bytes already inspected for opaque paths to check for an existing object or another copy in the batch. Feed those bytes directly to the packed encoder. Keep extent sharing and verify the cloned snapshot independently. Eight identical compiler outputs formerly staged eight copies. Now they stage one and retain independent modes and recovery after eviction.
+
+Compared optimized prototypes on a 64-thread EPYC 9354, x86_64 Linux, Btrfs, separate Git project targets and caches, dev test builds with 32 modules, one job, incremental off, running every binary. In eight alternating pairs per storage mode at load 110–204, a procedural macro reread changed whitespace and emitted identical code. The library’s median staging time fell from 14 to under 1 ms with cloning (16 temporary copies to zero) and from 3 to 1 ms packed. Median command time fell from 249 to 238 ms with cloning and rose from 307 to 416 ms packed. There was no consistent end-to-end gain. With changed macro output, both versions staged both artifacts. A separate comparison at load 140–220 alternated 12 pairs each of ordinary edits, comment edits and clean restores per mode. Even comment edits changed both files. Every restored test saw the expected value.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 270 unit tests, 294 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.89
 
 Keep just the key, checksum and selection summary for each current-format compiler plan when binding or selecting a test. Verify the whole stored record while reading, decode summaries outside the snapshot and fetch selected bodies by key. Check both checksum and decoded identity. Exercise corruption, legacy records and a writer replacing a plan under the same key with exactly the same summary.

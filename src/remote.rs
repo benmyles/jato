@@ -197,9 +197,7 @@ impl Remote {
         // Raw objects verify as they are written. For packed objects, spool
         // to the staging file and verify from it using constant memory.
         let packed_size = if keep_packed {
-            let max = expected_size
-                .saturating_add(expected_size / 128)
-                .saturating_add(1 << 20);
+            let max = crate::cas::packed_size_limit(expected_size);
             let stored = io::copy(
                 &mut reader.by_ref().take(max.saturating_add(1)),
                 &mut dest_file,

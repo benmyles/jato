@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Bound reads for changing files and damaged local objects. Stop streaming expansion before writing excess bytes. Restore literal bytes and relocated text from the same packed object.
+- [x] Reuse files after binary path inspection, including new compilations and parallel batches. Keep independent copies when recovering from concurrent eviction.
+- [ ] Count buffered binary reuse across ordinary edits on large workspaces. Compare time spent probing new objects, copying fresh output and rechecking a cloned snapshot on busy and idle disks.
+
 - [x] Preserve directory entry types through the observer, script reports and listing checks. Exercise a new Cargo target, a build script and a cached test that read the type without a separate stat.
 - [ ] Measure observation on filesystems without native directory entry types. Compare large listings and link replacements during a build.
 - [x] Verify workspace discovery before repeating a focused test and return Cargo’s exit status on compilation errors.

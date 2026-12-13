@@ -1206,6 +1206,19 @@ fn fd_thread_cap() -> usize {
     usize::MAX
 }
 
+/// Match the allowance for a remote object, including zstd framing.
+pub(crate) fn packed_size_limit(size: u64) -> u64 {
+    size.saturating_add(size / 128).saturating_add(1 << 20)
+}
+
+/// Keep at most the requested bytes and one extra to detect overflow.
+/// The size seen when the file was opened may already be out of date.
+fn read_bounded(source: impl Read, bytes: &mut Vec<u8>, limit: u64) -> io::Result<bool> {
+    bytes.clear();
+    source.take(limit.saturating_add(1)).read_to_end(bytes)?;
+    Ok(bytes.len() as u64 <= limit)
+}
+
 /// Write one output either to a staging file beside its destination or
 /// directly into a fresh staging target directory (`work.direct`). Returns
 /// `(optional_staging_path, optional_direct_stamp, verdict)`.
@@ -1264,43 +1277,51 @@ fn place(
         Err(e) => return (None, None, Err(e.into())),
     };
     let written = (|| -> Result<Option<Option<Stamp>>> {
-        if output.encoding.is_marked() {
-            ensure!(output.size <= TEXT_LIMIT * 4, "oversized marked object");
-            scratch.in_buf.clear();
-            source.read_to_end(&mut scratch.in_buf)?;
-            if blake3::hash(&scratch.in_buf).as_bytes() != &output.digest {
+        if output.encoding.is_marked() || (packed && output.size <= BULK_DECOMPRESS_LIMIT) {
+            // An object is addressed by its stored bytes. A packed raw
+            // file may contain exactly the marked bytes of another file.
+            // Decode the representation before applying the output's roots.
+            if output.encoding.is_marked() {
+                ensure!(output.size <= TEXT_LIMIT * 4, "oversized marked object");
+            }
+            let data = if packed {
+                if !read_bounded(&source, &mut scratch.in_buf, packed_size_limit(output.size))? {
+                    return Ok(None);
+                }
+                let want = output.size as usize;
+                if scratch.out_buf.len() < want {
+                    scratch.out_buf.resize(want, 0);
+                }
+                let buf = &mut scratch.out_buf[..want];
+                if !matches!(scratch.bulk.decompress_to_buffer(&scratch.in_buf, buf), Ok(n) if n == want)
+                {
+                    return Ok(None);
+                }
+                &buf[..]
+            } else {
+                if !read_bounded(&source, &mut scratch.in_buf, output.size)?
+                    || scratch.in_buf.len() as u64 != output.size
+                {
+                    return Ok(None);
+                }
+                &scratch.in_buf[..]
+            };
+            if blake3::hash(data).as_bytes() != &output.digest {
                 return Ok(None);
             }
             let restored = match output.encoding {
-                Encoding::Text => how.roots.unmark(&scratch.in_buf),
-                Encoding::CargoDep => crate::roots::unmark_cargo_dep(&scratch.in_buf, how.roots)
-                    .map(std::borrow::Cow::Owned),
-                Encoding::Raw => unreachable!(),
+                Encoding::Text => how.roots.unmark(data),
+                Encoding::CargoDep => {
+                    crate::roots::unmark_cargo_dep(data, how.roots).map(std::borrow::Cow::Owned)
+                }
+                Encoding::Raw => Some(std::borrow::Cow::Borrowed(data)),
             };
             let Some(restored) = restored else {
-                // Use Err sentinel? Handled cleanly below via Result<Option<bool>>.
                 return Err(anyhow::anyhow!("__jato_missing_root__"));
             };
             out.write_all(&restored)?;
-        } else if packed && output.size <= BULK_DECOMPRESS_LIMIT {
-            scratch.in_buf.clear();
-            source.read_to_end(&mut scratch.in_buf)?;
-            let want = output.size as usize;
-            if scratch.out_buf.len() < want {
-                scratch.out_buf.resize(want, 0);
-            }
-            let n = match scratch
-                .bulk
-                .decompress_to_buffer(&scratch.in_buf, &mut scratch.out_buf[..want])
-            {
-                Ok(n) => n,
-                Err(_) => return Ok(None),
-            };
-            if n != want || blake3::hash(&scratch.out_buf[..n]).as_bytes() != &output.digest {
-                return Ok(None);
-            }
-            out.write_all(&scratch.out_buf[..n])?;
         } else if packed {
+            let mut source = source.take(packed_size_limit(output.size).saturating_add(1));
             scratch.stream.reinit()?;
             if scratch.in_buf.len() < 256 * 1024 {
                 scratch.in_buf.resize(256 * 1024, 0);
@@ -1318,6 +1339,9 @@ fn place(
                 if in_pos == in_len && !eof {
                     in_pos = 0;
                     in_len = source.read(&mut scratch.in_buf[..256 * 1024])?;
+                    if source.limit() == 0 {
+                        return Ok(None);
+                    }
                     if in_len == 0 {
                         eof = true;
                     } else {
@@ -1336,6 +1360,9 @@ fn place(
                 in_pos += ib.pos();
                 let produced = ob.pos();
                 if produced > 0 {
+                    if produced as u64 > output.size - written {
+                        return Ok(None);
+                    }
                     let chunk = &scratch.out_buf[..produced];
                     hasher.update(chunk);
                     out.write_all(chunk)?;
@@ -1380,6 +1407,9 @@ fn place(
                     if n == 0 {
                         break;
                     }
+                    if n as u64 > output.size - written {
+                        return Ok(None);
+                    }
                     let chunk = &scratch.in_buf[..n];
                     hasher.update(chunk);
                     out.write_all(chunk)?;
@@ -1389,7 +1419,7 @@ fn place(
                     return Ok(None);
                 }
             } else {
-                let copied = io::copy(&mut source, &mut out)?;
+                let copied = io::copy(&mut source.take(output.size.saturating_add(1)), &mut out)?;
                 ensure!(copied == output.size, "short copy of a cached object");
             }
         }
@@ -1452,21 +1482,19 @@ fn verify_unchanged(
     bail!("{} changed while it was stored", file.display())
 }
 
-/// Compress `source` to `out` in a single read pass using reusable buffers and
-/// `StageScratch`, computing BLAKE3 digest and scanning for `needles`.
-fn compress_single_pass(
-    source: &mut File,
+/// Pack already inspected bytes or feed the streaming scanner directly
+/// into the same reusable encoder.
+fn pack_output<T>(
     out: &mut File,
-    needles: &[&[u8]],
     scratch: &mut StageScratch<'_>,
-) -> io::Result<(Digest, u64, Vec<bool>)> {
+    feed: impl FnOnce(&mut Vec<u8>, &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<T>,
+) -> io::Result<T> {
     use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
     scratch.enc.reinit()?;
-    let out_cap = scratch.out_buf.len();
-    let scanned = scan::digest_and_copy(source, needles, &mut scratch.in_buf, |chunk| {
+    let result = feed(&mut scratch.in_buf, &mut |chunk| {
         let mut ib = InBuffer::around(chunk);
         while ib.pos() < chunk.len() {
-            let mut ob = OutBuffer::around(&mut scratch.out_buf[..out_cap]);
+            let mut ob = OutBuffer::around(&mut scratch.out_buf[..]);
             scratch.enc.run(&mut ib, &mut ob)?;
             let produced = ob.pos();
             if produced > 0 {
@@ -1476,17 +1504,29 @@ fn compress_single_pass(
         Ok(())
     })?;
     loop {
-        let mut ob = OutBuffer::around(&mut scratch.out_buf[..out_cap]);
+        let mut ob = OutBuffer::around(&mut scratch.out_buf[..]);
         let rem = scratch.enc.finish(&mut ob, true)?;
         let produced = ob.pos();
         if produced > 0 {
             out.write_all(&scratch.out_buf[..produced])?;
         }
         if rem == 0 {
-            break;
+            return Ok(result);
         }
     }
-    Ok(scanned)
+}
+
+/// Read at most one extra byte. A concurrently growing output must
+/// never grow the text inspection buffer beyond its size limit.
+fn read_for_inspection(source: impl Read, size: u64, file: &Path) -> Result<Vec<u8>> {
+    debug_assert!(size <= TEXT_LIMIT);
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    ensure!(
+        read_bounded(source, &mut bytes, size)? && bytes.len() as u64 == size,
+        "{} changed size",
+        file.display()
+    );
+    Ok(bytes)
 }
 
 /// Update `path`'s mtime to `NOW` (leaving atime untouched) so an inline stray
@@ -1553,9 +1593,9 @@ fn stage_file(
     // them while cloning or packing instead of also reading for text.
     let inspect_text =
         before.size < CLONE_FLOOR || (before.size <= TEXT_LIMIT && !needles.is_empty());
+    let mut buffered = None;
     if inspect_text {
-        let mut bytes = Vec::with_capacity(before.size as usize);
-        source.read_to_end(&mut bytes)?;
+        let bytes = read_for_inspection(&mut source, before.size, file)?;
         // Opaque output can store the next string directly after a
         // root. Match the streaming scanner. Keep path delimiters for
         // text, where marking must leave sibling names alone.
@@ -1618,13 +1658,13 @@ fn stage_file(
                 verify_unchanged(&mut source, file, before, &digest, &mut scratch.in_buf)?;
             return Ok((staged, Some((final_stamp, digest))));
         }
-        if precheck {
-            ensure!(
-                bytes.len() as u64 == before.size,
-                "{} changed size",
-                file.display()
-            );
+        // A binary was already scanned exactly as it would be during
+        // streaming. Deduplicate it even for a freshly compiled unit.
+        if binary || precheck {
             checked = Some((*blake3::hash(&bytes).as_bytes(), names));
+            if binary {
+                buffered = Some(bytes);
+            }
         }
     } else if precheck {
         // Whole builds often adopt outputs already stored by their units.
@@ -1648,7 +1688,7 @@ fn stage_file(
                 Some((packed, meta.len()))
             })
     };
-    if let Some((digest, names)) = checked.as_mut() {
+    if !force_temp && let Some((digest, names)) = checked.as_mut() {
         let ready = existing(digest);
         if ready.is_some() || !scratch.claim(*digest) {
             let final_stamp =
@@ -1662,13 +1702,30 @@ fn stage_file(
             return Ok((staged, Some((final_stamp, *digest))));
         }
     }
-    if inspect_text || precheck {
+    if buffered.is_none() && (inspect_text || precheck) {
         use std::io::Seek;
         source.rewind()?;
     }
     let mut out = staged.create_temp(dir, scratch)?;
     let cloned = clone && clone_file(&source, &out).is_ok();
-    let (digest, length, names) = if cloned {
+    let (digest, length, names) = if let Some(bytes) = &buffered {
+        let (expected, names) = checked.take().expect("inspected binary");
+        if cloned {
+            // Verify the snapshot, which may differ from the first read.
+            let (actual, length, _) = scan::digest_open_with(&mut out, &[], &mut scratch.in_buf)?;
+            ensure!(
+                actual == expected && length == before.size,
+                "{} changed while it was stored",
+                file.display()
+            );
+        } else if hot {
+            out.write_all(bytes)?;
+        } else {
+            staged.packed = true;
+            pack_output(&mut out, scratch, |_, emit| emit(bytes))?;
+        }
+        (expected, bytes.len() as u64, names)
+    } else if cloned {
         scan::digest_open_with(&mut out, &needles, &mut scratch.in_buf)?
     } else if hot {
         scan::digest_and_copy(&mut source, &needles, &mut scratch.in_buf, |bytes| {
@@ -1676,10 +1733,13 @@ fn stage_file(
         })?
     } else {
         staged.packed = true;
-        let scanned = compress_single_pass(&mut source, &mut out, &needles, scratch)?;
-        staged.stored = out.metadata()?.len();
-        scanned
+        pack_output(&mut out, scratch, |buf, emit| {
+            scan::digest_and_copy(&mut source, &needles, buf, emit)
+        })?
     };
+    if staged.packed {
+        staged.stored = out.metadata()?.len();
+    }
     ensure!(length == before.size, "{} changed size", file.display());
     if let Some((expected, _)) = checked {
         ensure!(
@@ -1692,6 +1752,7 @@ fn stage_file(
     staged.names = names;
     let final_stamp = verify_unchanged(&mut source, file, before, &digest, &mut scratch.in_buf)?;
     if !cloned
+        && buffered.is_none()
         && one_pass
         && !force_temp
         && let Some((packed, stored)) = existing(&digest)
@@ -2932,9 +2993,11 @@ pub type CheckDigest = (Digest, Option<(Stamp, Digest)>, u64);
 /// Both callers limit the initial size. Do not follow a growing file
 /// beyond it, or assign the bytes of a replacement to the earlier inode.
 fn read_stamped_bytes(file: &File, stamp: Stamp) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(stamp.size as usize);
-    file.take(stamp.size + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != stamp.size || stamp != Stamp::of(&file.metadata()?) {
+    let mut bytes = Vec::with_capacity(stamp.size as usize + 1);
+    if !read_bounded(file, &mut bytes, stamp.size)?
+        || bytes.len() as u64 != stamp.size
+        || stamp != Stamp::of(&file.metadata()?)
+    {
         return Err(io::Error::other("file changed while it was read"));
     }
     Ok(bytes)
@@ -6147,6 +6210,129 @@ mod tests {
         assert_eq!(before, after);
     }
 
+    fn restore_damaged(encoding: Encoding, packed: bool, size: u64, data: &[u8]) -> (usize, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("object");
+        fs::write(&source, data).unwrap();
+        let output = crate::manifest::Output {
+            root: crate::roots::ABSOLUTE,
+            path: dir.path().join("output"),
+            digest: [7; 32],
+            size,
+            mode: 0o644,
+            encoding,
+        };
+        let work = Work {
+            at: 0,
+            output: &output,
+            dest: &output.path,
+            direct: None,
+            source,
+            packed,
+        };
+        let how = How {
+            verify: true,
+            clone: false,
+            roots: &Roots::default(),
+            time: None,
+            umask: 0,
+        };
+        let mut scratch = RestoreScratch::new().unwrap();
+        let (temp, _, verdict) = place(work, &how, &mut scratch);
+        assert_eq!(verdict.unwrap(), Some(false));
+        assert!(!output.path.exists());
+        (
+            scratch.in_buf.len(),
+            temp.unwrap().metadata().unwrap().len(),
+        )
+    }
+
+    #[test]
+    fn damaged_objects_cannot_grow_the_restore_buffer_without_limit() {
+        let data = vec![0; 8 << 20];
+        let (marked, _) = restore_damaged(Encoding::Text, false, 17, &data);
+        let (packed, _) = restore_damaged(Encoding::Raw, true, 64 << 10, &data);
+        assert!(
+            marked <= 18 && packed <= 2 << 20,
+            "read {marked} and {packed}"
+        );
+    }
+
+    #[test]
+    fn damaged_objects_cannot_expand_beyond_the_expected_output() {
+        let size = BULK_DECOMPRESS_LIMIT + 1;
+        let data = vec![55; size as usize + (1 << 20)];
+        let compressed = zstd::encode_all(&data[..], 1).unwrap();
+        let (_, written) = restore_damaged(Encoding::Raw, true, size, &compressed);
+        assert!(written <= size, "wrote {written} for {size}");
+    }
+
+    #[test]
+    fn a_packed_object_can_supply_both_literal_and_relocated_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        store.clone = false;
+        store.force_packed = true;
+        let roots = Roots {
+            work: Some(crate::roots::Root::at("/work".into())),
+            target: None,
+        };
+        let text = b"/work/generated/file\n".repeat(2048);
+        let raw = roots.mark(&text).into_owned();
+        let literal = dir.path().join("literal");
+        let paths = dir.path().join("paths");
+        fs::write(&literal, &raw).unwrap();
+        fs::write(&paths, text).unwrap();
+        let mut staged = store
+            .stage_many_with(&[&literal, &paths], &roots, true)
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(staged[0].encoding, Encoding::Raw);
+        assert_eq!(staged[1].encoding, Encoding::Text);
+        assert!(staged[0].packed);
+        assert_eq!(staged[0].digest, staged[1].digest);
+        let mut manifest = Manifest::default();
+        for (name, file) in ["raw", "placed"].into_iter().zip(&staged) {
+            manifest.outputs.push(crate::manifest::Output {
+                root: crate::roots::ABSOLUTE,
+                path: dir.path().join(name),
+                digest: file.digest,
+                size: file.size,
+                mode: file.mode,
+                encoding: file.encoding,
+            });
+        }
+        let detail = crate::command::encode_detail(0, b"", b"");
+        manifest.detail = *blake3::hash(&detail).as_bytes();
+        let recipe = [8; 32];
+        store
+            .commit("compiler", &recipe, &manifest, &detail, 1, &mut staged)
+            .unwrap()
+            .unwrap();
+        let candidate = store.candidates(&recipe).unwrap().pop().unwrap();
+        let relocated = Roots {
+            work: Some(crate::roots::Root::at("/different".into())),
+            target: None,
+        };
+        let mut damaged = false;
+        let restored = store
+            .restore(
+                &candidate,
+                &mut manifest,
+                &relocated,
+                Placing::default(),
+                &mut damaged,
+            )
+            .unwrap();
+        assert!(!damaged && restored.is_some());
+        assert!(fs::read(dir.path().join("raw")).unwrap() == raw);
+        assert!(
+            fs::read(dir.path().join("placed")).unwrap()
+                == b"/different/generated/file\n".repeat(2048)
+        );
+    }
+
     #[test]
     fn bulk_decompress_handles_empty_and_small_packed_objects() {
         let dir = tempfile::tempdir().unwrap();
@@ -8808,20 +8994,33 @@ mod tests {
                 };
                 fs::write(&path, &data).unwrap();
                 for (clone, hot) in [(false, false), (false, true), (true, false)] {
-                    let _ = events();
-                    let (staged, _) =
-                        stage_file(dir, clone, hot, false, false, &src, &roots, &mut scratch)
-                            .unwrap();
-                    assert_eq!(
-                        events(),
-                        0,
-                        "size={size} packed={packed} clone={clone} hot={hot}"
-                    );
-                    assert!(!staged.has_temp());
-                    assert_eq!(staged.digest, digest);
-                    assert_eq!(staged.names, [true]);
-                    assert_eq!(staged.stored, data.len() as u64);
-                    assert_eq!(staged.packed, packed);
+                    for one_pass in [false, true] {
+                        if one_pass && size as u64 > TEXT_LIMIT {
+                            continue;
+                        }
+                        let _ = events();
+                        let (staged, _) = stage_file(
+                            dir,
+                            clone,
+                            hot,
+                            one_pass,
+                            false,
+                            &src,
+                            &roots,
+                            &mut scratch,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            events(),
+                            0,
+                            "size={size} packed={packed} clone={clone} hot={hot}"
+                        );
+                        assert!(!staged.has_temp());
+                        assert_eq!(staged.digest, digest);
+                        assert_eq!(staged.names, [true]);
+                        assert_eq!(staged.stored, data.len() as u64);
+                        assert_eq!(staged.packed, packed);
+                    }
                 }
                 let (retry, _) =
                     stage_file(dir, false, false, true, true, &src, &roots, &mut scratch).unwrap();
@@ -8972,6 +9171,63 @@ mod tests {
                 .is_none()
         );
         assert!(store.candidates(&[3; 32]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inspected_output_reads_stop_at_the_first_extra_byte() {
+        let file = Path::new("output");
+        let mut source = &b"abcdefgh"[..];
+        assert!(read_for_inspection(&mut source, 3, file).is_err());
+        assert_eq!(source, b"efgh");
+        assert!(read_for_inspection(source, 5, file).is_err());
+        assert_eq!(read_for_inspection(source, 4, file).unwrap(), b"efgh");
+    }
+
+    #[test]
+    fn buffered_unit_outputs_share_one_copy_and_preserve_binary_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let roots = Roots {
+            work: Some(crate::roots::Root::at("/work".into())),
+            target: None,
+        };
+        let mut bytes = vec![0; TEXT_LIMIT as usize];
+        bytes[512 * 1024 - 3..512 * 1024 + 8].copy_from_slice(b"/workcalled");
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let paths: Vec<_> = (0..8)
+            .map(|i| {
+                let path = dir.path().join(format!("lib{i}.rmeta"));
+                fs::write(&path, &bytes).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600 | (i & 1))).unwrap();
+                path
+            })
+            .collect();
+        let files: Vec<_> = paths.iter().map(|p| p.as_path()).collect();
+        for (clone, hot) in [(false, false), (false, true), (true, false)] {
+            let outputs = store
+                .stage_many_inner(&files, &roots, clone, hot, true, false, 4)
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            for (i, output) in outputs.iter().enumerate() {
+                assert_eq!(output.digest, digest);
+                assert_eq!(output.size, TEXT_LIMIT);
+                assert_eq!(output.mode, 0o600 | (i as u32 & 1));
+                assert_eq!(output.names, [true]);
+            }
+            assert_eq!(outputs.iter().filter(|s| s.has_temp()).count(), 1);
+            let output = outputs.iter().find(|s| s.has_temp()).unwrap();
+            let stored = fs::read(output.temp.as_ref().unwrap()).unwrap();
+            assert_eq!(output.stored, stored.len() as u64);
+            let raw = if output.packed {
+                zstd::decode_all(&stored[..]).unwrap()
+            } else {
+                stored
+            };
+            assert!(raw == bytes);
+            let retry = store.restage_many(&files[..2], &roots);
+            assert!(retry.iter().all(|s| s.as_ref().unwrap().has_temp()));
+        }
     }
 
     #[test]

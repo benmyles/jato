@@ -6049,6 +6049,62 @@ fn generated_text_has_the_roots_of_the_build_reading_it() {
 }
 
 #[test]
+fn packed_build_restores_an_object_shared_by_binary_and_relocated_text() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let script = p.root.join("build.rs");
+    let seed = r#"fn main() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=build.rs");
+    std::fs::write(out.join("literal.data"), b"\0jato:work\0/generated/file\n".repeat(2048)).unwrap();
+"#;
+    let build = || {
+        success(
+            p.command()
+                .env("JATO_STORAGE", "packed")
+                .env("CARGO_INCREMENTAL", "0")
+                .arg("build"),
+        );
+    };
+    // Publish the raw binary first, so the marked text resolves to its
+    // already compressed object regardless of staging order.
+    write(&script, &format!("{seed}}}"));
+    build();
+    p.clean();
+    write(
+        &script,
+        &format!(
+            r#"{seed}
+    let path = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    std::fs::write(out.join("placed.data"), format!("{{path}}/generated/file\n").repeat(2048)).unwrap();
+}}"#
+        ),
+    );
+    build();
+    p.clean();
+    let hits = p.count("build_hit");
+    build();
+    assert_eq!(p.count("build_hit"), hits + 1);
+    let data = |name: &str| {
+        let entry = ignore::WalkBuilder::new(p.root.join("target"))
+            .standard_filters(false)
+            .build()
+            .map(Result::unwrap)
+            .find(|entry| entry.file_name() == name)
+            .unwrap();
+        fs::read(entry.path()).unwrap()
+    };
+    assert!(data("literal.data") == b"\0jato:work\0/generated/file\n".repeat(2048));
+    let expected = format!(
+        "{}/generated/file\n",
+        p.root.canonicalize().unwrap().display()
+    );
+    assert!(data("placed.data") == expected.repeat(2048).as_bytes());
+}
+
+#[test]
 fn literal_binary_input_does_not_match_a_marked_path() {
     if !observes() {
         return;
