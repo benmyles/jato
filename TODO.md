@@ -92,7 +92,8 @@
 - [ ] Measure rechecks after manifest edits on large shared workspaces. Separate inherited freshness decisions, newly selected units and failed compilations.
 
 - [x] Check execution permission and original bytes on replay, including helpers beneath the target, structural guards and the test and script binaries themselves. Merge a read and an execution conservatively.
-- [ ] Extend freshness checks to a target whose path Cargo must escape. Today a permission-only edit can reach Cargo with an unchanged mtime when Jato has no relocatable target root.
+- [x] Check existing Cargo fingerprints under the target lock even when the target path requires escaping. Cover older edits, permissions, unavailable locks and compiler-only caching.
+- [ ] Measure verified repeats on paths requiring escaping in a large workspace. Compare the cost of rechecking every selected unit with keeping a local record that never relocates.
 - [ ] Measure helper permission checks in large workspaces with many build scripts, including shared interpreters and isolated target directories.
 
 - [x] Require an exact stamp for linked file adoption. Verify the open file again when a link changes during staging. Use the session metadata once and check stored objects in bounded batches.

@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.92
+
+A checkout or target with spaces let Cargo keep an old binary after a backdated edit. Losing execute permission on a build-script helper also gave six false passes across build, check and test. Both new regression cases failed against the previous sources. Use the locked path for freshness checks only. Skip whole-build lookup and publication for these paths, including on the prepared execution route. Keep the record format and the relocation rules.
+
+Checked three local Cargo projects with plain paths, a spaced external target and a spaced checkout. For each command the prototype accepted two passes, rejected the permission change and accepted the repair. Covered both whole-build settings and a failed target lock.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 272 unit tests, 297 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.91
 
 Size decompression buffers to the one frame Jato writes. Still enforce each record limit and validate the decoded record. Streams with unknown size and multiple frames retain the original bound.

@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Targets with spaces in 0.22.92
+
+Earlier versions could run an old program or accept a stale build when a target path needed escaping and an edit kept an old file time. This includes a change to a helper’s execute permission. Repeat affected checks after upgrading. The default target inside a checkout with spaces is affected too.
+
+Jato now checks Cargo’s existing freshness records under the target lock, including with `JATO_WHOLE_BUILDS=0`. It can still reuse individual compilations. It skips whole-build lookup and recording when the target path cannot be relocated. Use a simple target path for faster repeats.
+
 ## Cache lookups in 0.22.91
 
 When comparing builds from different checkouts, Jato can hold several candidate records at once. It now reserves space for the size of each record within the existing limit. The same change applies to compiler plans, focused tests and saved commands. No cache conversion is needed.

@@ -1435,6 +1435,99 @@ fn a_build_whose_program_names_its_checkout_is_started_from_in_another() {
 }
 
 #[test]
+fn escaped_targets_recheck_build_script_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    for (whole, command) in [(true, "build"), (false, "check"), (true, "test")] {
+        let p = Project {
+            whole,
+            ..Project::new()
+        };
+        let target = p.temp.path().join("private target");
+        let helper = p.root.join("helper");
+        write(&helper, "#!/bin/sh\nexit 0\n");
+        let original_mtime = fs::metadata(&helper).unwrap().modified().unwrap();
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+            assert!(std::process::Command::new("./helper").status().unwrap().success());
+            println!("cargo:rerun-if-changed=helper");
+        }"#,
+        );
+        let run = || {
+            let mut cmd = p.command();
+            cmd.arg(command).arg("-q");
+            if command == "check" {
+                cmd.arg("--target-dir").arg(&target);
+            } else {
+                cmd.env("CARGO_TARGET_DIR", &target);
+            }
+            cmd
+        };
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        success(&mut run());
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::metadata(&helper).unwrap().modified().unwrap(),
+            original_mtime
+        );
+        let failed = run().output().unwrap();
+        assert_eq!(failed.status.code(), Some(101), "{command} {failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("PermissionDenied"),
+            "{failed:?}"
+        );
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        success(&mut run());
+        assert_eq!(p.count("build_stored"), 0, "{}", p.stats());
+    }
+}
+
+#[test]
+fn escaped_targets_recheck_old_edits_before_running_the_program() {
+    if !observes() {
+        return;
+    }
+    for whole in [true, false] {
+        let p = Project {
+            whole,
+            ..Project::named("checkout with spaces")
+        };
+        let run = || success(p.command().args(["run", "-q"])).stdout;
+        assert_eq!(run(), b"one:none\n");
+        let input = p.root.join("leaf/src/text file");
+        write(&input, "two");
+        make_old(&input);
+        assert_eq!(run(), b"two:none\n");
+        let report = success(p.command().args(["why", "--target-dir", "target"]));
+        let why = String::from_utf8(report.stdout).unwrap();
+        assert!(
+            why.contains("target whose path cannot be relocated"),
+            "{why}"
+        );
+        assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
+    }
+}
+
+#[test]
+fn escaped_targets_require_the_lock_before_forcing_a_recheck() {
+    if !observes() {
+        return;
+    }
+    let p = Project::named("with spaces");
+    fs::create_dir_all(p.temp.path().join("cache/locks/targets.lock")).unwrap();
+    let result = p.command().arg("build").output().unwrap();
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("cannot lock the target"),
+        "{result:?}"
+    );
+    assert!(!p.root.join("target/debug").exists());
+}
+
+#[test]
 fn a_path_cargo_must_escape_keeps_its_results_where_they_were_made() {
     for mode in ["0", "1"] {
         let p = Project::named("project with spaces");

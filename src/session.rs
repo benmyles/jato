@@ -1645,7 +1645,11 @@ fn prepare(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
     prepare_session(cmd, name, false)
 }
 
-fn prepare_session(cmd: &Command, name: &str, only_if_shared: bool) -> Result<Option<Prepared>> {
+fn prepare_session(
+    cmd: &Command,
+    name: &str,
+    only_if_verification_required: bool,
+) -> Result<Option<Prepared>> {
     command::started();
     if std::env::var_os("JATO_DISABLE").is_some_and(|v| v == "1")
         || std::env::var_os("JATO_SESSION").is_some()
@@ -1674,10 +1678,14 @@ fn prepare_session(cmd: &Command, name: &str, only_if_shared: bool) -> Result<Op
             return Ok(None);
         }
     };
+    let roots = dirs.roots();
     // Without whole builds the usual route is a direct exec into Cargo.
     // A shared target still needs freshness checks. Register the first
     // use of a new external target so it can take the usual route later.
-    if only_if_shared
+    // An escaped target cannot carry a verified whole build. Check
+    // its existing fingerprints even in the original workspace.
+    if only_if_verification_required
+        && (dirs.target.is_none() || roots.target.is_some())
         && !dirs.target.as_deref().is_some_and(|target| {
             let dir = canonical_target(target);
             match WorkspaceUse::probe(dirs.work.as_deref(), &dir) {
@@ -1712,7 +1720,7 @@ fn prepare_session(cmd: &Command, name: &str, only_if_shared: bool) -> Result<Op
             skipped.push(i);
         }
     }
-    let mut job = Job::build(request, name, dirs.roots(), salt);
+    let mut job = Job::build(request, name, roots, salt);
     job.facts.skipped = skipped;
     let mut store = match Store::open() {
         Ok(store) => store,
@@ -1737,7 +1745,7 @@ struct LockedTarget {
     _guard: crate::ofd_lock::OfdLock,
     _writers: crate::index::TargetWriters,
     canonical: PathBuf,
-    needs_tag: bool,
+    unmarked: bool,
     owner: Option<[u8; 32]>,
 }
 
@@ -1754,7 +1762,7 @@ impl LockedTarget {
         self.canonical.parent()?;
         // Only extend automatic tracking to directories Cargo has marked.
         // A command may have failed before creating the requested target.
-        if self.needs_tag
+        if self.unmarked
             && !std::fs::symlink_metadata(self.canonical.join("CACHEDIR.TAG"))
                 .is_ok_and(|meta| meta.is_file())
         {
@@ -1771,13 +1779,19 @@ impl LockedTarget {
 ///
 /// Skipped when already nested inside an active `JATO_SESSION` (e.g. a build
 /// script invoking `jato`) to prevent self-deadlock.
-fn lock_target(prepared: &mut Prepared, name: &str, begun: Instant) -> Option<LockedTarget> {
+fn lock_target(
+    prepared: &mut Prepared,
+    name: &str,
+    begun: Instant,
+) -> Result<Option<LockedTarget>> {
     if std::env::var_os("JATO_SESSION").is_some() {
-        return None;
+        return Ok(None);
     }
     // Cargo may use paths that cannot be relocated in recorded output.
     // Those are still real, shared targets for locking and reporting.
-    let target = prepared.dirs.target.as_deref()?;
+    let Some(target) = prepared.dirs.target.as_deref() else {
+        return Ok(None);
+    };
     let canonical = canonical_target(target);
     let store = &mut prepared.store;
     let job = &prepared.job;
@@ -1791,13 +1805,12 @@ fn lock_target(prepared: &mut Prepared, name: &str, begun: Instant) -> Option<Lo
             name,
             "waiting for another jato build in this target directory",
         );
-    })
-    .ok();
+    });
     let lock_time = before_lock.elapsed();
     let state = match &lease {
-        Some((_, true)) => "contended",
-        Some((_, false)) => "uncontended",
-        None => "unavailable",
+        Ok((_, true)) => "contended",
+        Ok((_, false)) => "uncontended",
+        Err(_) => "unavailable",
     };
     let command = crate::subcommand(&job.request.args).map_or(name, |(_, sub)| sub);
     crate::why::begin_target(
@@ -1814,8 +1827,21 @@ fn lock_target(prepared: &mut Prepared, name: &str, begun: Instant) -> Option<Lo
             lock_time.as_millis()
         ),
     );
-    let needs_tag = job.roots.path(crate::roots::TARGET).is_none();
-    let owner = if lease.is_some() && prepared.dirs.work.is_some() {
+    let unmarked = job.roots.path(crate::roots::TARGET).is_none();
+    let (lock, _) = match lease {
+        Ok(lease) => lease,
+        Err(e) if unmarked => {
+            return Err(e).context("cannot lock the target to verify Cargo freshness");
+        }
+        Err(_) => return Ok(None),
+    };
+    if unmarked {
+        crate::why::build_event(
+            name,
+            "checking Cargo freshness in a target whose path cannot be relocated",
+        );
+    }
+    let owner = if prepared.dirs.work.is_some() {
         match WorkspaceUse::probe(prepared.dirs.work.as_deref(), &canonical) {
             WorkspaceUse::New(id) => Some(id),
             WorkspaceUse::Same => None,
@@ -1834,13 +1860,13 @@ fn lock_target(prepared: &mut Prepared, name: &str, begun: Instant) -> Option<Lo
     } else {
         None
     };
-    lease.map(|(lock, _)| LockedTarget {
+    Ok(Some(LockedTarget {
         _guard: lock,
         _writers: crate::index::TargetWriters::begin(),
         canonical,
-        needs_tag,
+        unmarked,
         owner,
-    })
+    }))
 }
 
 fn continue_build(
@@ -1890,15 +1916,15 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     let begun = Instant::now();
     // Collect script and nested compiler observations for diagnostic plans
     // even when whole-build reuse is disabled.
-    if std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0") {
-        let check = crate::subcommand(&cmd.get_args().map(OsStr::to_owned).collect::<Vec<_>>())
+    let disabled = std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
+    let only_verify = disabled
+        && !crate::subcommand(&cmd.get_args().map(OsStr::to_owned).collect::<Vec<_>>())
             .is_some_and(|(_, sub)| matches!(sub, "check" | "c" | "clippy"));
-        let Some(mut prepared) = prepare_session(&cmd, name, !check)? else {
-            return command::passthrough(cmd);
-        };
-        // These checks still use the same target as restores. Publish
-        // their own report even when there is no whole build to store.
-        let target_lock = lock_target(&mut prepared, name, begun);
+    let Some(mut prepared) = prepare_session(&cmd, name, only_verify)? else {
+        return command::passthrough(cmd);
+    };
+    let target_lock = lock_target(&mut prepared, name, begun)?;
+    if disabled || target_lock.as_ref().is_some_and(|t| t.unmarked) {
         return match supervise(cmd, prepared, name, begun, true, None, target_lock.as_ref())? {
             Supervised::Ran(code, _) => Ok(code),
             Supervised::Unwatched(cmd) => {
@@ -1908,10 +1934,6 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             Supervised::Doubted => bail!("unexpected verification retry for compiler-only check"),
         };
     }
-    let Some(mut prepared) = prepare(&cmd, name)? else {
-        return command::passthrough(cmd);
-    };
-    let target_lock = lock_target(&mut prepared, name, begun);
     let Prepared {
         job, store, recipe, ..
     } = &mut prepared;
@@ -2134,7 +2156,7 @@ pub fn retry_diagnostic(cmd: Command, parent: &std::path::Path) -> Result<i32> {
     let begun = Instant::now();
     let mut prepared =
         prepare_session(&cmd, "cargo", false)?.context("cannot isolate incremental state")?;
-    let target_lock = lock_target(&mut prepared, "cargo", begun);
+    let target_lock = lock_target(&mut prepared, "cargo", begun)?;
     let scratch = tempfile::tempdir_in(parent)?;
     supervise_unwatched(
         cmd,
@@ -2383,12 +2405,17 @@ pub fn ready(
     index: &mut crate::cas::CommandIndex,
 ) -> Result<ReadyOutcome> {
     let begun = Instant::now();
-    if std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0") {
-        let Some(mut prepared) = prepare_session(&cmd, name, true)? else {
-            return Ok(ReadyOutcome::Ready(None));
-        };
-        let target_lock = lock_target(&mut prepared, name, begun);
-        let mixed = prepared.job.mixed_target.is_some();
+    let disabled = std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
+    let Some(mut prepared) = prepare_session(&cmd, name, disabled)? else {
+        return Ok(ReadyOutcome::Ready(None));
+    };
+    if !disabled {
+        index.retain(&prepared.store);
+    }
+    let target_lock = lock_target(&mut prepared, name, begun)?;
+    let escaped = target_lock.as_ref().is_some_and(|t| t.unmarked);
+    if disabled || escaped {
+        let must_verify = escaped || prepared.job.mixed_target.is_some();
         return match supervise(
             cmd,
             prepared,
@@ -2399,7 +2426,7 @@ pub fn ready(
             target_lock.as_ref(),
         )? {
             Supervised::Ran(0, exec) => Ok(ReadyOutcome::Ready(exec)),
-            Supervised::Unwatched(_) if mixed => {
+            Supervised::Unwatched(_) if must_verify => {
                 bail!("could not observe Cargo to verify the prepared build")
             }
             Supervised::Unwatched(_) => Ok(ReadyOutcome::Ready(None)),
@@ -2407,11 +2434,6 @@ pub fn ready(
             Supervised::Doubted => bail!("Cargo could not verify the prepared artifacts"),
         };
     }
-    let Some(mut prepared) = prepare(&cmd, name)? else {
-        return Ok(ReadyOutcome::Ready(None));
-    };
-    index.retain(&prepared.store);
-    let target_lock = lock_target(&mut prepared, name, begun);
     let Prepared {
         job, store, recipe, ..
     } = &mut prepared;
@@ -2617,7 +2639,8 @@ fn supervise(
         ..
     } = prepared;
     let terminal_out = io::stderr().is_terminal();
-    let record_build = !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
+    let escaped = target_lock.is_some_and(|t| t.unmarked);
+    let record_build = !escaped && !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
     if record_build {
         store.count(job.counter("miss"), 1);
     }
@@ -2658,7 +2681,7 @@ fn supervise(
             .filter_map(std::env::var_os)
             .filter_map(|said| crate::jobs::named_pipe(&said)),
     );
-    let verify_units = job.verify_target_units();
+    let verify_units = escaped || job.verify_target_units();
     let verified_build = if job.test_build() {
         "test build"
     } else {
@@ -2666,12 +2689,12 @@ fn supervise(
     };
     // A path that cannot be marked in cached text is still a Cargo
     // target. Use the locked path for verification only.
-    let cargo_target = job.roots.path(crate::roots::TARGET).or_else(|| {
-        target_lock
-            .filter(|_| job.mixed_target.is_some())
-            .map(|t| t.canonical.as_path())
-    });
-    let verify_existing = verify_units && !command::target_is_empty(&job.roots);
+    let cargo_target = job
+        .roots
+        .path(crate::roots::TARGET)
+        .or_else(|| target_lock.map(|t| t.canonical.as_path()));
+    let verify_existing =
+        verify_units && cargo_target.is_some_and(|dir| !command::target_dir_is_empty(dir));
     let config = observe::Config {
         roots: job.roots.clone(),
         test_event_limit: None,
@@ -2683,7 +2706,10 @@ fn supervise(
         // and everything it starts examines and writes.
         programs_in: cargo_target.map(Path::to_owned),
         mount: None,
-        recheck: if job.mixed_target.is_some() && verify_existing && target_lock.is_some() {
+        recheck: if (escaped || job.mixed_target.is_some())
+            && verify_existing
+            && target_lock.is_some()
+        {
             let paths = command::shared_guards(start.as_ref(), job.clippy_no_deps());
             if matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))) {
                 Some(observe::Recheck::ClippyUnits(paths))
