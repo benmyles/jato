@@ -636,12 +636,22 @@ impl RwTxn<'_> {
         Ok(count)
     }
 
-    pub fn cursor<'txn>(&'txn mut self, dbi: Dbi) -> Result<RwCursor<'txn>> {
+    /// Borrow index rows in a write transaction. The cursor and its
+    /// results borrow the transaction, so no update or commit can
+    /// invalidate them while they are in use.
+    pub fn scan<'txn>(&'txn self, dbi: Dbi) -> Result<RoCursor<'txn>> {
         let mut raw: *mut RawCursor = ptr::null_mut();
         let rc = unsafe { jato_mdbx_cursor_open(self.raw, dbi.0, &mut raw) };
-        check(rc, "opening libmdbx write cursor")?;
-        Ok(RwCursor {
+        check(rc, "opening libmdbx read cursor")?;
+        Ok(RoCursor {
             raw,
+            _marker: PhantomData,
+        })
+    }
+
+    pub fn cursor<'txn>(&'txn mut self, dbi: Dbi) -> Result<RwCursor<'txn>> {
+        Ok(RwCursor {
+            scan: self.scan(dbi)?,
             value_limit: usize::MAX,
             _marker: PhantomData,
         })
@@ -730,19 +740,12 @@ impl<'txn> RoCursor<'txn> {
     }
 }
 
+/// Deleting a row can invalidate references to other rows. Hold the
+/// exclusive borrow for the cursor's lifetime and return only copies.
 pub struct RwCursor<'txn> {
-    raw: *mut RawCursor,
+    scan: RoCursor<'txn>,
     value_limit: usize,
     _marker: PhantomData<&'txn mut ()>,
-}
-
-impl Drop for RwCursor<'_> {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe { jato_mdbx_cursor_close(self.raw) };
-            self.raw = ptr::null_mut();
-        }
-    }
 }
 
 impl RwCursor<'_> {
@@ -752,55 +755,23 @@ impl RwCursor<'_> {
         self
     }
 
-    fn step(&mut self, op: c_int, seek: Option<&[u8]>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        let mut key_ptr: *const c_void = seek.map_or(ptr::null(), |k| k.as_ptr().cast());
-        let mut key_len: usize = seek.map_or(0, <[u8]>::len);
-        let mut val_ptr: *const c_void = ptr::null();
-        let mut val_len: usize = 0;
-        let rc = unsafe {
-            jato_mdbx_cursor_get(
-                self.raw,
-                op,
-                &mut key_ptr,
-                &mut key_len,
-                &mut val_ptr,
-                &mut val_len,
-            )
-        };
-        if rc == 0 {
-            let k = if key_len == 0 {
-                Vec::new()
-            } else {
-                unsafe { slice::from_raw_parts(key_ptr.cast::<u8>(), key_len) }.to_vec()
-            };
-            let val_len = val_len.min(self.value_limit);
-            let v = if val_len == 0 {
-                Vec::new()
-            } else {
-                unsafe { slice::from_raw_parts(val_ptr.cast::<u8>(), val_len) }.to_vec()
-            };
-            Ok(Some((k, v)))
-        } else if unsafe { jato_mdbx_is_notfound(rc) != 0 } {
-            Ok(None)
-        } else {
-            Err(anyhow::Error::new(MdbxError { code: rc }).context("libmdbx rw cursor step"))
-        }
+    fn step(&mut self, op: c_int) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .scan
+            .step(op, None)?
+            .map(|(k, v)| (k.to_vec(), v[..v.len().min(self.value_limit)].to_vec())))
     }
 
     pub fn first(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        self.step(CUR_FIRST, None)
+        self.step(CUR_FIRST)
     }
 
     pub fn next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        self.step(CUR_NEXT, None)
-    }
-
-    pub fn set_range(&mut self, key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        self.step(CUR_SET_RANGE, Some(key))
+        self.step(CUR_NEXT)
     }
 
     pub fn del_current(&mut self) -> Result<()> {
-        let rc = unsafe { jato_mdbx_cursor_del(self.raw) };
+        let rc = unsafe { jato_mdbx_cursor_del(self.scan.raw) };
         check(rc, "libmdbx cursor delete")
     }
 }

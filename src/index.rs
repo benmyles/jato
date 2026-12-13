@@ -254,6 +254,7 @@ impl Drop for TargetWriters {
 }
 
 struct WriterTiming {
+    contended: bool,
     phases: WritePhases,
     last: Instant,
     operation: &'static str,
@@ -325,13 +326,14 @@ impl Drop for WriterTiming {
         }
         if let Some((variants, capacity)) = &self.removals {
             let detail = format!(
-                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} unlinks={} unlink_us={} deferred_closes={} close_us={}",
+                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={}",
                 self.operation,
                 variants.elapsed.as_micros(),
                 variants.entries,
                 capacity.elapsed.as_micros(),
                 capacity.entries,
                 capacity.pending,
+                self.contended,
                 if self.committed {
                     variants.unlinks + capacity.unlinks
                 } else {
@@ -358,8 +360,8 @@ impl Drop for WriterTiming {
 impl<'env> WriteGuard<'env> {
     pub fn begin(env: &'env Env, dir: &Path, operation: &'static str) -> Result<Self> {
         let requested = Instant::now();
-        let ofd = OfdLock::lock(dir, "index-writer", 0)?;
-        Self::acquired(env, ofd, operation, requested)
+        let (ofd, contended) = OfdLock::lock_with_wait_hook(dir, "index-writer", 0, || {})?;
+        Self::acquired(env, ofd, operation, requested, contended)
     }
 
     pub fn try_begin(env: &'env Env, dir: &Path, operation: &'static str) -> Result<Option<Self>> {
@@ -367,7 +369,7 @@ impl<'env> WriteGuard<'env> {
         let Some(ofd) = OfdLock::try_lock(dir, "index-writer", 0)? else {
             return Ok(None);
         };
-        Self::acquired(env, ofd, operation, requested).map(Some)
+        Self::acquired(env, ofd, operation, requested, false).map(Some)
     }
 
     fn acquired(
@@ -375,11 +377,13 @@ impl<'env> WriteGuard<'env> {
         ofd: OfdLock,
         operation: &'static str,
         requested: Instant,
+        contended: bool,
     ) -> Result<Self> {
         let acquired = Instant::now();
         let tx = env.begin_rw()?;
         let last = Instant::now();
         let timing = WriterTiming {
+            contended,
             last,
             phases: WritePhases {
                 begin: last.duration_since(acquired),
@@ -401,6 +405,10 @@ impl<'env> WriteGuard<'env> {
             removals: None,
         };
         Ok(Self { tx, ofd, timing })
+    }
+
+    pub(crate) fn contended(&self) -> bool {
+        self.timing.contended
     }
 
     pub(crate) fn mark(&mut self, phase: fn(&mut WritePhases) -> &mut Duration) {
@@ -949,7 +957,7 @@ fn remove_builds_for_key(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest) -> R
     {
         let mut seek = [0u8; 64];
         seek[0..32].copy_from_slice(key);
-        let mut cur = rw.cursor(tables.build_by_key)?;
+        let mut cur = rw.scan(tables.build_by_key)?;
         let mut item = cur.set_range(&seek)?;
         while let Some((k, v)) = item {
             if k.len() != 64 || &k[0..32] != key {
@@ -1461,7 +1469,7 @@ impl PendingLinks {
         {
             let mut seek = [0u8; 48];
             seek[0..32].copy_from_slice(recipe);
-            let mut cur = rw.cursor(tables.entries_by_recipe)?;
+            let mut cur = rw.scan(tables.entries_by_recipe)?;
             let mut item = cur.set_range(&seek)?;
             let mut count = 0usize;
             while let Some((k, v)) = item {
@@ -1512,6 +1520,85 @@ impl PendingLinks {
     }
 }
 
+const EVICT_BATCH: usize = 64;
+const EVICT_UNLINKS: u64 = 64;
+
+// Score the oldest window in place. Only the selected entries need
+// owned keys after the transaction becomes writable again.
+fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(Digest, Digest)>> {
+    const EVICT_WINDOW: usize = 2048;
+    // Maximum cost-density protection bonus (+24 hours) for compact, high-value
+    // shared crates, tiny C/asm tool objects, and whole-build manifests.
+    const MAX_DENSITY_BONUS_US: i64 = 86_400_000_000;
+    // Entries touched within the last 60 s are strictly protected ahead of any
+    // bonused older entry so brand-new results are never evicted prematurely.
+    const FRESH_FLOOR_US: i64 = MAX_DENSITY_BONUS_US + 60_000_000;
+    let cutoff = now_us - 60_000_000;
+
+    let mut cur = rw.scan(tables.entries_by_lru)?;
+    let mut window = Vec::with_capacity(EVICT_WINDOW);
+    let mut item = cur.first()?;
+    while let Some((k, v)) = item {
+        if k.len() == 16 && (v.len() == 72 || v.len() == 80) {
+            let entry_used = u64::from_be_bytes(k[0..8].try_into().unwrap()) as i64;
+            let id = u64::from_be_bytes(k[8..16].try_into().unwrap());
+            let score = if entry_used >= cutoff {
+                // All later rows are fresh too. They already follow in
+                // (used, id) order, after every older candidate.
+                if window.len() >= EVICT_BATCH {
+                    break;
+                }
+                entry_used.saturating_add(FRESH_FLOOR_US)
+            } else {
+                let cost_ms = i64::from_le_bytes(v[64..72].try_into().unwrap());
+                let stored_bytes = if v.len() == 80 {
+                    u64::from_le_bytes(v[72..80].try_into().unwrap())
+                } else {
+                    entry_stored_bytes(rw, tables, id)?
+                };
+                // Legacy whole-build manifests stored the sum of all shared
+                // refcounted outputs (>= 64 outputs, often multi-GiB) in
+                // `entries_by_lru`. Removing a whole-build manifest frees only its
+                // small metadata while destroying whole-build hits, so score it by
+                // its metadata footprint instead of its shared output sum.
+                let effective_bytes = if stored_bytes >= (64 << 20)
+                    && rw
+                        .get(tables.entry_outputs, &id.to_be_bytes())?
+                        .is_some_and(|blob| blob.len() >= 64 * 32)
+                {
+                    rw.get(tables.entries, &v[..32])?
+                        .and_then(EntryRow::decode)
+                        .map_or(256 << 10, |row| row.meta_len.max(4096))
+                } else {
+                    stored_bytes
+                };
+
+                let denom = effective_bytes.max(4096) as u128;
+                let density_ms_per_mib = (cost_ms.max(1) as u128).saturating_mul(1 << 20) / denom;
+                // 1,000 ms/MiB => +1,000 s (~16.7 min), capped at +24 hours.
+                let bonus = density_ms_per_mib
+                    .saturating_mul(1_000_000)
+                    .min(MAX_DENSITY_BONUS_US as u128) as i64;
+                entry_used.saturating_add(bonus)
+            };
+            window.push((score, id, v));
+            if window.len() == EVICT_WINDOW {
+                break;
+            }
+        }
+        item = cur.next()?;
+    }
+    if window.len() > EVICT_BATCH {
+        window.select_nth_unstable_by_key(EVICT_BATCH, |&(score, id, _)| (score, id));
+        window.truncate(EVICT_BATCH);
+    }
+    window.sort_unstable_by_key(|&(score, id, _)| (score, id));
+    Ok(window
+        .into_iter()
+        .map(|(_, _, v)| (v[..32].try_into().unwrap(), v[32..64].try_into().unwrap()))
+        .collect())
+}
+
 /// Keep the hard ceiling in every publication. Once under it, share
 /// further trimming to the lower target across subsequent publications.
 /// Explicit GC passes the same limit and target and always finishes here.
@@ -1522,6 +1609,7 @@ pub fn evict_entries(
     effective_limit: u64,
     effective_target: u64,
     now_us: i64,
+    contended: bool,
 ) -> Result<Removals> {
     const PENDING: &[u8] = b"capacity_trim_limit";
     let started = Instant::now();
@@ -1537,87 +1625,10 @@ pub fn evict_entries(
         return Ok(result);
     }
     let before = used;
-    const EVICT_WINDOW: usize = 2048;
-    const EVICT_BATCH: usize = 64;
-    // Maximum cost-density protection bonus (+24 hours) for compact, high-value
-    // shared crates, tiny C/asm tool objects, and whole-build manifests.
-    const MAX_DENSITY_BONUS_US: i64 = 86_400_000_000;
-    // Entries touched within the last 60 s are strictly protected ahead of any
-    // bonused older entry so brand-new results are never evicted prematurely.
-    const FRESH_FLOOR_US: i64 = MAX_DENSITY_BONUS_US + 60_000_000;
-    let cutoff = now_us - 60_000_000;
     while used > effective_target {
-        // Sample up to 2,048 oldest entries by `used` timestamp and rank them by
-        // KiB-accurate cost-density (`cost_ms / MiB`, up to +24 h) so compact
-        // shared dependencies, tiny C `.o` files, and whole-build manifests
-        // outrank multi-hundred-MiB one-off linked binaries and stale saved state.
-        let mut raw_window: Vec<(i64, u64, Digest, Digest, i64, Option<u64>)> =
-            Vec::with_capacity(EVICT_WINDOW);
-        {
-            let mut cur = rw.cursor(tables.entries_by_lru)?;
-            let mut item = cur.first()?;
-            while let Some((k, v)) = item {
-                if k.len() == 16 && (v.len() == 72 || v.len() == 80) {
-                    let entry_used = u64::from_be_bytes(k[0..8].try_into().unwrap()) as i64;
-                    let id = u64::from_be_bytes(k[8..16].try_into().unwrap());
-                    let key: Digest = v[0..32].try_into().unwrap();
-                    let recipe: Digest = v[32..64].try_into().unwrap();
-                    let cost_ms = i64::from_le_bytes(v[64..72].try_into().unwrap());
-                    let stored_bytes =
-                        (v.len() == 80).then(|| u64::from_le_bytes(v[72..80].try_into().unwrap()));
-                    raw_window.push((entry_used, id, key, recipe, cost_ms, stored_bytes));
-                    if raw_window.len() >= EVICT_WINDOW {
-                        break;
-                    }
-                }
-                item = cur.next()?;
-            }
-        }
-        if raw_window.is_empty() {
-            break;
-        }
-        let mut window: Vec<(i64, u64, Digest, Digest)> = Vec::with_capacity(raw_window.len());
-        for (entry_used, id, key, recipe, cost_ms, stored_opt) in raw_window {
-            let stored_bytes = match stored_opt {
-                Some(b) => b,
-                None => entry_stored_bytes(rw, tables, id)?,
-            };
-            // Legacy whole-build manifests stored the sum of all shared
-            // refcounted outputs (>= 64 outputs, often multi-GiB) in
-            // `entries_by_lru`. Removing a whole-build manifest frees only its
-            // small metadata while destroying whole-build hits, so score it by
-            // its metadata footprint instead of its shared output sum.
-            let effective_bytes = if stored_bytes >= (64 << 20)
-                && rw
-                    .get(tables.entry_outputs, &id.to_be_bytes())?
-                    .is_some_and(|blob| blob.len() >= 64 * 32)
-            {
-                rw.get(tables.entries, &key)?
-                    .and_then(EntryRow::decode)
-                    .map_or(256 << 10, |row| row.meta_len.max(4096))
-            } else {
-                stored_bytes
-            };
-            let score = if entry_used >= cutoff {
-                entry_used.saturating_add(FRESH_FLOOR_US)
-            } else {
-                let denom = effective_bytes.max(4096) as u128;
-                let density_ms_per_mib = (cost_ms.max(1) as u128).saturating_mul(1 << 20) / denom;
-                // 1,000 ms/MiB => +1,000 s (~16.7 min), capped at +24 hours.
-                let bonus = density_ms_per_mib
-                    .saturating_mul(1_000_000)
-                    .min(MAX_DENSITY_BONUS_US as u128) as i64;
-                entry_used.saturating_add(bonus)
-            };
-            window.push((score, id, key, recipe));
-        }
-        if window.len() > EVICT_BATCH {
-            window.select_nth_unstable_by_key(EVICT_BATCH, |&(score, id, _, _)| (score, id));
-            window.truncate(EVICT_BATCH);
-        }
-        window.sort_unstable_by_key(|&(score, id, _, _)| (score, id));
+        let window = eviction_batch(rw, tables, now_us)?;
         let mut removed_any = false;
-        for (_, _, key, recipe) in window {
+        for (key, recipe) in window {
             put_reason(
                 rw,
                 tables,
@@ -1630,9 +1641,12 @@ pub fn evict_entries(
                 removed_any = true;
             }
             used = usage_rw(rw, tables)?;
-            if used <= effective_target
-                || (used <= effective_limit && result.entries >= EVICT_BATCH as u64)
-            {
+            // One compiler session can own hundreds of files. After a
+            // contested acquisition share that work with later writers.
+            // An idle cache can avoid rescanning the same eviction window.
+            let spent = result.entries >= EVICT_BATCH as u64
+                || (contended && result.unlinks >= EVICT_UNLINKS);
+            if used <= effective_target || (used <= effective_limit && spent) {
                 break;
             }
         }
@@ -1832,6 +1846,97 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     #[test]
+    fn optional_trimming_yields_after_retiring_a_file_batch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let mut rw = env.begin_rw()?;
+        let shared = [255; 32];
+        let cost = ENTRY_OVERHEAD + EVICT_UNLINKS * 8;
+        for i in 0u64..8 {
+            let key = [i as u8; 32];
+            let id = insert_entry(&mut rw, &tables, &key, &key, i as i64, 1, &[], &[])?;
+            let mut files = vec![shared];
+            let mut new = NewObjects::default();
+            if i == 0 {
+                new.insert(&mut rw, &tables, &shared, 8, 8, false)?;
+            }
+            for n in 0..EVICT_UNLINKS {
+                let digest = *blake3::hash(&(i * EVICT_UNLINKS + n).to_le_bytes()).as_bytes();
+                new.insert(&mut rw, &tables, &digest, 8, 8, false)?;
+                files.push(digest);
+            }
+            let links = new
+                .link_entry_outputs(&mut rw, &tables, id, &files)?
+                .unwrap();
+            assert_eq!(
+                links
+                    .trim_recipe_variants(&mut rw, &tables, dir, &key, 1, None)?
+                    .entries,
+                0
+            );
+        }
+        let total = cost * 8 + 8;
+        add_counter(&mut rw, &tables, b"bytes", total as i64)?;
+        let hard = total - 1;
+        let target = total - 3 * cost;
+        for round in 1..=3 {
+            let trim = evict_entries(&mut rw, &tables, dir, hard, target, 10, true)?;
+            assert_eq!((trim.entries, trim.unlinks), (1, EVICT_UNLINKS));
+            assert_eq!(usage_rw(&rw, &tables)?, total - round * cost);
+            assert_eq!(trim.pending, round < 3);
+            assert_eq!(trim.force_sync, round == 3);
+            assert!(rw.exists(tables.objects, &shared)?);
+        }
+        // With no queue a single trim can finish the lower target.
+        let trim = evict_entries(
+            &mut rw,
+            &tables,
+            dir,
+            target - 1,
+            target - 2 * cost,
+            10,
+            false,
+        )?;
+        assert_eq!((trim.entries, trim.unlinks), (2, 2 * EVICT_UNLINKS));
+        assert!(!trim.pending);
+        // Reducing the budget still requires two complete entries now.
+        let trim = evict_entries(&mut rw, &tables, dir, cost + 8, 0, 11, true)?;
+        assert_eq!((trim.entries, trim.unlinks), (2, 2 * EVICT_UNLINKS));
+        assert!(trim.pending);
+        assert_eq!(usage_rw(&rw, &tables)?, cost + 8);
+        // An explicit prune must reach zero, including the shared file.
+        let trim = evict_entries(&mut rw, &tables, dir, 0, 0, 12, true)?;
+        assert_eq!((trim.entries, trim.unlinks), (1, EVICT_UNLINKS + 1));
+        assert!(!trim.pending);
+        assert_eq!(usage_rw(&rw, &tables)?, 0);
+        assert_eq!(rw.entries(tables.objects)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_eviction_window_crossing_the_fresh_cutoff_keeps_the_same_order() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        // The older entry gets the maximum density bonus. The fresh
+        // entries share a timestamp and follow in entry id order.
+        for i in 0..100u8 {
+            let key = [i; 32];
+            let (time, cost) = if i == 99 { (1, 10_000) } else { (2, 1) };
+            insert_entry(&mut rw, &tables, &key, &key, time, cost, &[], &[])?;
+        }
+        let batch = eviction_batch(&rw, &tables, 60_000_002)?;
+        let order: Vec<_> = batch.iter().map(|(key, _)| key[0]).collect();
+        assert_eq!(order, std::iter::once(99).chain(0..63).collect::<Vec<_>>());
+        // A moment later, all candidates compete on density.
+        let batch = eviction_batch(&rw, &tables, 60_000_003)?;
+        let order: Vec<_> = batch.iter().map(|(key, _)| key[0]).collect();
+        assert_eq!(order, (0..64).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
     fn a_replacement_inherits_each_shared_object_reference_only_once() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
@@ -1883,7 +1988,7 @@ mod tests {
         assert!(!rw.exists(tables.entries, &[14; 32])?);
         assert_eq!(refs(&rw), [2, 0, 2]);
         // A capacity trim in this very transaction must see the final counts.
-        let removed = evict_entries(&mut rw, &tables, dir, 0, 0, 5)?;
+        let removed = evict_entries(&mut rw, &tables, dir, 0, 0, 5, false)?;
         assert_eq!((removed.entries, removed.unlinks), (2, 2));
         assert_eq!(refs(&rw), [0, 0, 0]);
         assert_eq!(usage_rw(&rw, &tables)?, 0);

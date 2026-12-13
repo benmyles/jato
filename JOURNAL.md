@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.73
+
+One shared-cache writer retired 64 entries and unlinked 1,399 files. After a contested lock acquisition, end optional capacity work at the first entry boundary with at least 64 files to unlink. Always meet the hard limit. Explicit collection runs to completion. Borrow rows during ranking, copy just the selected keys and stop reading once later fresh entries cannot enter the batch. Preserve the eviction order, including the 60-second boundary and ties.
+
+In a private optimized index test on Btrfs (Linux 7.3.4, EPYC 9354, 64 logical CPUs, rustc 1.100.1, one-minute load 105–143), rotated six policies across eight rounds. Each trim started with 2,112 entries and retired 64 with 20 files each. The file threshold of 64 split 1,280 removals into 16 batches of 80. Compared with one original batch, the median longest hold fell from 796 to 92 ms. The median sum of holds and deferred closes rose from 808 to 1,247 ms. The extra cost is why the file threshold applies only when the writer actually encountered contention.
+
+Also ran a Cargo project whose build script writes 128 files on each edit. After 22 builds each private cache held 2,857 objects. Lowered its limit below current usage, made 12 more edits and rebuilt in an empty target. Ran every binary and checked the hard limit after each subsequent build. With a competing writer, two trims reached the lower target across multiple publications. Without competition, each completed in one publication. Explicit GC left zero entries, objects and bytes in both cases.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 245 unit tests, 265 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.72
 
 Keep up to 32,768 existing object rows from the missing-object check under the writer. When a variant or a saved compiler session retires in the same transaction, transfer each shared reference once. Apply remaining increments before capacity eviction. Count transfers and time individual writer phases in the existing shared counter slots, appending new counters after the old ones. Tests cover repeated retirement, a reversed clock, the buffer boundary and the last reference disappearing.

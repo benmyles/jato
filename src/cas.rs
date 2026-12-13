@@ -2501,7 +2501,7 @@ impl Store {
             None,
         )?;
         let evicted = evict_with_headroom(
-            &mut wg.tx,
+            &mut wg,
             &self.tables,
             &dir,
             limit,
@@ -4948,7 +4948,7 @@ impl Store {
         let reasked_1h =
             index::take_evicted_key_within(&mut wg.tx, &self.tables, &key, time, 3_600_000_000)?;
         let evicted = evict_with_headroom(
-            &mut wg.tx,
+            &mut wg,
             &self.tables,
             &dir,
             limit,
@@ -5170,7 +5170,7 @@ impl Store {
             sweep_strays(&wg.tx, &self.tables, &dir)?;
             let time = now();
             let evicted =
-                evict_with_headroom(&mut wg.tx, &self.tables, &dir, limit, limit, false, time)?;
+                evict_with_headroom(&mut wg, &self.tables, &dir, limit, limit, false, time)?;
             index::expire_old_ran(
                 &mut wg.tx,
                 &self.tables,
@@ -5529,7 +5529,7 @@ pub(crate) fn holds_readonly(
 }
 
 fn evict_with_headroom(
-    rw: &mut crate::mdbx::RwTxn<'_>,
+    wg: &mut WriteGuard<'_>,
     tables: &Tables,
     dir: &Path,
     limit: u64,
@@ -5537,6 +5537,8 @@ fn evict_with_headroom(
     enforce_headroom: bool,
     now_us: i64,
 ) -> Result<index::Removals> {
+    let contended = wg.contended();
+    let rw = &mut wg.tx;
     let used = index::usage_rw(rw, tables)?;
     let mut effective_limit = limit;
     let mut effective_target = target;
@@ -5562,7 +5564,15 @@ fn evict_with_headroom(
             }
         }
     }
-    index::evict_entries(rw, tables, dir, effective_limit, effective_target, now_us)
+    index::evict_entries(
+        rw,
+        tables,
+        dir,
+        effective_limit,
+        effective_target,
+        now_us,
+        contended,
+    )
 }
 
 fn entry_older_than(entry: &fs::DirEntry, age_secs: u64, now: SystemTime) -> bool {
@@ -6506,7 +6516,8 @@ mod tests {
             let mut wg = WriteGuard::begin(&store.env, &cache, "test-abort").unwrap();
             if capacity {
                 let evicted =
-                    index::evict_entries(&mut wg.tx, &store.tables, &cache, 0, 0, now()).unwrap();
+                    index::evict_entries(&mut wg.tx, &store.tables, &cache, 0, 0, now(), false)
+                        .unwrap();
                 assert_eq!(evicted.entries, 1);
                 wg.record_removals(Default::default(), evicted);
             } else {
@@ -8066,7 +8077,7 @@ mod tests {
             let peer = Store::at(cache.clone()).unwrap();
             let mut wg = WriteGuard::begin(&peer.env, &cache, "test-trim").unwrap();
             let n = evict_with_headroom(
-                &mut wg.tx,
+                &mut wg,
                 tables,
                 &cache,
                 limit,
@@ -8266,6 +8277,7 @@ mod tests {
                 2 << 20,
                 2 << 20,
                 now(),
+                false,
             )
             .unwrap();
             assert!(evicted.entries >= 1);
@@ -8509,6 +8521,7 @@ mod tests {
                 4 << 20,
                 4 << 20,
                 now(),
+                false,
             )
             .unwrap();
             assert!(ev.entries >= 1);
