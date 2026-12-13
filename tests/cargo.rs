@@ -7864,6 +7864,81 @@ fn recheck_unverified_dependency(early: bool) {
     );
 }
 
+/// A manifest edit selects a dependency which Cargo has already built
+/// for a different feature set. Its source is older than its artifacts.
+/// Waiting until Cargo succeeds to recheck would either link twice or
+/// surface an error for the missing API before we could recheck it.
+#[test]
+fn replanned_test_rechecks_a_new_dependency_before_compiling_the_consumer() {
+    if !observes() {
+        return;
+    }
+    for new_api in [false, true] {
+        let p = Project::whole();
+        let manifest = |features: &str| {
+            write(
+                p.root.join("Cargo.toml"),
+                &format!(
+                    "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n\
+                         [dependencies]\nleaf={{path='leaf', optional=true}}\n\
+                         [features]\ndefault=[{features}]\n"
+                ),
+            );
+        };
+        manifest("");
+        write(p.root.join("src/main.rs"), "fn main() {}");
+        let leaf = p.root.join("leaf/src/lib.rs");
+        let test = p.root.join("tests/content.rs");
+        write(&leaf, "pub fn value() -> i32 { 1 }");
+        write(&test, "#[test] fn content() {}");
+        let args = [
+            "test",
+            "--test",
+            "content",
+            "--no-run",
+            "--message-format=json",
+        ];
+        let build = || {
+            let mut cmd = p.command();
+            cmd.env("CARGO_INCREMENTAL", "0").args(args);
+            cmd
+        };
+        success(&mut build());
+        success(
+            build()
+                .env("JATO_DISABLE", "1")
+                .args(["--features", "leaf"]),
+        );
+        write(
+            &leaf,
+            "pub fn value() -> i32 { 2 } pub fn newer() -> i32 { 2 }",
+        );
+        make_old(&leaf);
+        manifest("'leaf'");
+        let function = if new_api { "newer" } else { "value" };
+        write(
+            &test,
+            &format!("#[test] fn content() {{ assert_eq!(leaf::{function}(), 2); }}"),
+        );
+        let built = success(&mut build());
+        let why = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+        assert!(why.contains("starting from an earlier build"), "{why}");
+        assert!(why.contains("Cargo plans the build again"), "{why}");
+        assert!(
+            why.contains("rechecking Cargo fingerprints during selection"),
+            "{why}"
+        );
+        assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
+        let exe = String::from_utf8(built.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|message| message["target"]["name"] == "content")
+            .unwrap();
+        success(&mut Command::new(exe["executable"].as_str().unwrap()));
+    }
+}
+
 /// A previous build of this exact test command saw the fingerprints its
 /// Cargo wrote. Even if that build cannot be restored, asking for those
 /// units up front lets Cargo link the changed dependency on the first pass.

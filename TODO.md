@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Recheck unverified fingerprints during a repeat of the same test selection. Exercise a new dependency with an old source timestamp and an API change that previously stopped compilation before the final recheck.
+- [ ] Measure rechecks after manifest edits on large shared workspaces. Separate inherited freshness decisions, newly selected units and failed compilations.
+
 - [x] Check execution permission and original bytes on replay, including helpers beneath the target, structural guards and the test and script binaries themselves. Merge a read and an execution conservatively.
 - [ ] Extend freshness checks to a target whose path Cargo must escape. Today a permission-only edit can reach Cargo with an unchanged mtime when Jato has no relocatable target root.
 - [ ] Measure helper permission checks in large workspaces with many build scripts, including shared interpreters and isolated target directories.

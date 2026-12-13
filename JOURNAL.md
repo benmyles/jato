@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.71
+
+A repeated test selection started from an earlier build after a manifest edit. Cargo now needed an optional dependency that it had already compiled in a different selection. Its changed source looked old. On 0.22.70 the test build ran Cargo twice when the API still matched. With a call to a newly added function it failed with status 101 before the final freshness check could ask Cargo to try again.
+
+Use the same proof for the earlier selection as for the final check. Protect verified dep-info files actually in place. When Cargo itself opens an unverified marker for a newly selected unit, let it recheck that unit during selection. Keep the post-build verification and the opt-out. Existing records still have the same meaning.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 241 unit tests, 265 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.70
 
 A test ran a shell helper under its target. Removing execute permission left the contents and mtime intact. Cargo failed with status 101. Jato 0.22.55 and 0.22.69 replayed the old pass. A different helper spelled out its workspace in its own text. Recording raw bytes but checking relocated text made every unchanged build miss.

@@ -2984,14 +2984,14 @@ pub(crate) fn shared_guards(start: Option<&Start>, clippy_no_deps: bool) -> Hash
         .collect()
 }
 
-/// A previous build of this test can have live programs, script inputs
-/// and omitted outputs of its own. Leave it to the normal verification.
-/// Another selection without inherited decisions can supply the shared
-/// libraries even on the very first build of this test.
+/// Cargo can select a different dependency even for the same test
+/// command, for example after a manifest edit. Protect only the markers
+/// we can also verify after Cargo runs. A script's own reads still see
+/// the real files, and inherited decisions still need final verification.
 pub(crate) fn selection_guards(start: Option<&Start>) -> Option<HashSet<PathBuf>> {
     match start {
         None => Some(HashSet::new()),
-        Some(s) if s.other && !inherited_fingerprints(&s.manifest) => {
+        Some(s) if inherited_marker(&s.manifest, !s.other).is_none() => {
             Some(s.placed_markers().map(Path::to_owned).collect())
         }
         _ => None,
