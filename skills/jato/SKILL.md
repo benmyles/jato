@@ -9,7 +9,11 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+Before 0.22.82 use plain Cargo for focused tests after adding or removing binary or library targets, and for diagnostics and tests after changing inherited Cargo settings or the compiler wrapper. Repeat any affected checks. With 0.22.82 a first diagnostic may need a fresh compiler plan. Jato passes custom compiler wrappers set through `RUSTC_WRAPPER` or `CARGO_BUILD_RUSTC_WRAPPER` on to Cargo.
+
 Use one target directory per active checkout and share the Jato cache. If two checkouts already used the same target, give each a fresh target and repeat affected checks. Older sources can look fresh against a different checkout's library. Jato 0.22.63 adds checks on a workspace switch. Plain Cargo does not track that switch.
+
+With 0.22.82, repeat a focused test if a local dependency raised its required Rust version and a prior run used `--ignore-rust-version`. Run it without the override to verify the normal toolchain requirement. Older versions could still reuse a previous selection even when the dependency’s manifest changed.
 
 Upgrading to 0.22.81, repeat focused tests that may have run the wrong program. Earlier versions could miss a failing harness in a pattern or a workspace selection, accept a misspelled target, or reuse a different feature set or profile. The same issue could bypass a newly required Rust version. On an older installation use plain Cargo or set `JATO_DIRECT_TEST=0 JATO_DIRECT_EXEC=0` for those tests. Turning off pass replay alone leaves direct execution enabled.
 

@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.82
+
+After a passing integration test, added a broken file in each automatic location in separate Git checkouts. Cargo rejected a new main, a binary in either layout and a new library. Previously all four repeated tests passed with pass replay disabled. Check names and file types in the selected package and carry the selection identity in the binding. Capture before handing control to the first runner, discard the binding on a second runner, and test a harness that adds its own binary in both runner modes. Cargo and Jato also agreed on the controls involving an unrelated test and a dependency’s binary.
+
+A changed parent Cargo configuration let a direct diagnostic and a focused test report success. A Cargo home override, a missing compiler and a zero job count also escaped focused test validation. Include the ordered configuration locations and bytes, compiler overrides and relevant build variables in the direct checks. Leave explicit custom wrapper execution to Cargo. Repeated the six setting changes twice each in Git checkouts with pass replay disabled. All returned the same failure status as Cargo.
+
+Raised the Rust version in a workspace library after a successful focused integration test and built once with the version check disabled. Ordinary Cargo rejected both repeats. Jato 0.22.81 passed both because the dependency plan changed under the same stem. The new selection records observed local package manifest digests. Check the packages in the selected dependency graph against them, delegating missing evidence to Cargo. Exercised a backdated manifest change as well as the two-package Git case.
+
+A focused repeat opened a different harness’s changed source to rank plans. Keep the workspace names needed to reject unverified dependencies, leave other harnesses out of ranking and compare live files only for competing stems. Move the plans into execution instead of cloning them. The selected graph still checks its own sources and outputs. An inotify test verifies the untouched file and then asks for that test to show its new failure.
+
+Compared development binaries on Linux x86_64 Btrfs, 64 logical CPUs, EPYC 9354. One Git package, 13 test targets, 12 alternating pairs per condition, test replay off. Rewrote twelve unrelated 512 KiB test files before each edited run and drained the writer’s own open events. In both trials Jato’s reads fell from 144 to zero. The ranking change alone reduced median elapsed time from 62.2 to 58.1 ms at load 58–61. With the dependency fix at load 130–134, the edited median moved from 129.6 to 137.1 ms and the unchanged median from 145.7 to 135.7 ms. No consistent wall-time improvement under contention.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 262 unit tests, 284 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.81
 
 A second workspace member’s failing custom test harness disappeared on a quiet test by name. In a two-member workspace, Cargo ran both programs and failed. Jato ran the first one and passed, even with pass replay turned off. Repeated in a virtual workspace, with explicit default members and with a package at the workspace root. Require a single package before direct test dispatch or binding. Parse the nearest manifest as TOML and leave implicit member lists and alternate manifest paths to Cargo.

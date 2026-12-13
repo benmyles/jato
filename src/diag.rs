@@ -49,7 +49,13 @@ const CHECK_PLAN_VERSION: u32 = 8;
 use crate::command::DIAG_OVERRIDE_EPOCH;
 
 fn cargo_build_env() -> Digest {
-    let mut h = blake3::Hasher::new_derive_key("jato diagnostic Cargo environment v1");
+    let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_ENV_EPOCH);
+    if let Some(config) = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::overlay::direct_config(&cwd))
+    {
+        h.update(&config.digest);
+    }
     crate::command::hash_cargo_build_env(&mut h);
     *h.finalize().as_bytes()
 }
@@ -1683,6 +1689,11 @@ pub fn prepare_unit_plan(
     recipe: &Digest,
     write: &mut crate::cas::PlanWrite,
 ) {
+    // Every compiler in one Cargo invocation inherits the same caller
+    // settings. Read the configuration once when recording those plans.
+    // Validation still takes a fresh snapshot on each load. Watch starts
+    // a new Jato process for every command.
+    static RECORDED_ENV: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
     let only_if_missing_or_stale = report.is_none();
     if job.scope != Scope::Unit
         || job.tool
@@ -2286,7 +2297,7 @@ pub fn prepare_unit_plan(
         externs,
         target_deps: target_deps_map.into_values().collect(),
         guard_files,
-        cargo_env: cargo_build_env(),
+        cargo_env: *RECORDED_ENV.get_or_init(cargo_build_env),
         watched_env,
         captured_target_dir: canon_target.clone(),
         state_recipe: (is_metadata_only && job.state_travels())

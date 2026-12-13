@@ -277,7 +277,10 @@ struct DirectTestBinding {
     version: u32,
     recorded_at_secs: u64,
     target_stem: String,
+    selection: [u8; 16],
+    layout: Digest,
     configuration: Digest,
+    dependencies: BTreeMap<PathBuf, Digest>,
     exec_target: ExecTarget,
 }
 
@@ -320,6 +323,85 @@ fn capture_configuration(work: &Path, package: &Path, store: &Store) -> Option<D
     selection_configuration(&package.join("Cargo.toml"), |rel| {
         digest_file_fast(&work.join(rel), store.stamps())
     })
+}
+
+// A package can gain a target without editing any manifest or any
+// previously compiled file. Observe the shape of the package when Cargo
+// selects the test. This guard can only send a selection back to Cargo.
+// Compiler plans still verify the contents of the files they used.
+fn target_layout(package: &Path) -> Option<Digest> {
+    let mut hash = blake3::Hasher::new();
+    for path in ["src/main.rs", "src/lib.rs", "build.rs"] {
+        hash.update(&[u8::from(package.join(path).try_exists().ok()?)]);
+    }
+    let mut left = 8192usize;
+    for path in ["src/bin", "tests", "examples", "benches"] {
+        let dir = match fs::read_dir(package.join(path)) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                hash.update(&[0]);
+                continue;
+            }
+            Err(_) => return None,
+        };
+        let mut entries = Vec::new();
+        for item in dir {
+            left = left.checked_sub(1)?;
+            let item = item.ok()?;
+            let kind = item.file_type().ok()?;
+            let state = if kind.is_dir() {
+                1 + u8::from(item.path().join("main.rs").try_exists().ok()?)
+            } else if kind.is_file() {
+                0
+            } else {
+                return None;
+            };
+            entries.push((item.file_name(), state));
+        }
+        entries.sort_unstable();
+        hash.update(&[1]);
+        hash.update(&(entries.len() as u64).to_le_bytes());
+        for (name, state) in entries {
+            crate::command::field(&mut hash, name.as_bytes());
+            hash.update(&[state]);
+        }
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
+fn package_digest(plan: &BuildPlan) -> Option<Digest> {
+    plan.guard_files
+        .iter()
+        .find(|g| g.check == GuardCheck::Contents && g.rel_path == plan.package_manifest)
+        .and_then(|g| g.digest)
+}
+
+// A later Cargo invocation can replace an upstream plan without
+// changing any filename in the test program's dependency graph. Retain
+// the observed workspace manifests at selection time. Only the packages
+// reached by this particular test need to match when running it.
+fn dependency_manifests(work: &Path, store: &Store) -> BTreeMap<PathBuf, Digest> {
+    let mut manifests = BTreeMap::new();
+    for (key, blob) in store.list_check_plan_entries(&build_ws_prefix(work)) {
+        let Some(plan) = BuildPlan::decode_indexed(&blob, &key, work) else {
+            continue;
+        };
+        if plan.test_harness || manifests.contains_key(&plan.package_manifest) {
+            continue;
+        }
+        let Some(digest) = package_digest(&plan) else {
+            continue;
+        };
+        if plan
+            .package_manifest
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+            && digest_file_fast(&work.join(&plan.package_manifest), store.stamps()) == Some(digest)
+        {
+            manifests.insert(plan.package_manifest, digest);
+        }
+    }
+    manifests
 }
 
 impl DirectTestBinding {
@@ -1283,7 +1365,7 @@ impl DirectTestArgs {
             .or_else(|| crate::direct_exec::implicit_test_package(cwd))
     }
 
-    fn binding_sig(&self, resolved_pkg: &str) -> [u8; 16] {
+    fn binding_sig(&self, resolved_pkg: &str, config: &crate::overlay::CargoConfig) -> [u8; 16] {
         let mut h = blake3::Hasher::new_derive_key(crate::command::DIRECT_TEST_BINDING_EPOCH);
         h.update(&[u8::from(self.dev)]);
         crate::command::field(&mut h, self.toolchain.as_deref().unwrap_or("").as_bytes());
@@ -1294,6 +1376,7 @@ impl DirectTestArgs {
         }
         // Hash build-affecting environment overrides so RUSTFLAGS /
         // CARGO_PROFILE_* / CARGO_BUILD_TARGET changes never reuse a binding.
+        h.update(&config.digest);
         crate::command::hash_cargo_build_env(&mut h);
         h.finalize().as_bytes()[..16].try_into().unwrap()
     }
@@ -1545,42 +1628,48 @@ pub fn record_binding_from_ready(args: &[OsString], at: usize, dev: bool, ready:
     else {
         return;
     };
-    let Ok(store) = Store::open() else {
-        return;
-    };
-    let Some(configuration) = capture_configuration(&canon_work, &target.manifest_dir_rel, &store)
-    else {
-        return;
-    };
-    let sig = parsed.binding_sig(&target.pkg_name);
-    let binding = DirectTestBinding {
-        version: DirectTestBinding::version_for(target),
-        recorded_at_secs: now_secs(),
-        target_stem: stem.to_owned(),
-        configuration,
-        exec_target: target.clone(),
-    };
-    let Some(encoded) = binding.encode() else {
-        return;
-    };
-    let ws_key = bind_ws_key(&canon_work, &sig);
-    if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
-        let lock_hash = workspace_lock_hash(&canon_work, store.stamps()).unwrap_or([0u8; 8]);
-        let repo_key = bind_repo_key(&git_dir, &lock_hash, &sig);
-        store.put_check_plans(&[(&ws_key, &encoded), (&repo_key, &encoded)]);
-    } else {
-        store.put_check_plans(&[(&ws_key, &encoded)]);
+    if let Ok(store) = Store::open()
+        && let Some(write) = prepare_binding(&store, &parsed, &canon_work, stem, target.clone())
+    {
+        store.put_unit_plans(&[write]);
     }
 }
 
-/// Persist a `DirectTestBinding` directly from Cargo's live runtime invocation
-/// inside `tests_cache::run` whenever a single-target `jato test` fallback
-/// executes one test binary. This closes `dt_fb_no_binding` even when
-/// `session::ready()` returned `Ready(None)` (populated target or after a
-/// `Cargo.lock` change) and propagates the repo-wide binding to sibling
-/// worktrees immediately.
+fn prepare_binding(
+    store: &Store,
+    parsed: &DirectTestArgs,
+    work: &Path,
+    stem: &str,
+    target: ExecTarget,
+) -> Option<crate::cas::PlanWrite> {
+    let config = crate::overlay::direct_config(&env::current_dir().ok()?)?;
+    let selection = parsed.binding_sig(&target.pkg_name, &config);
+    let binding = DirectTestBinding {
+        version: DirectTestBinding::version_for(&target),
+        recorded_at_secs: now_secs(),
+        target_stem: stem.to_owned(),
+        selection,
+        layout: target_layout(&work.join(&target.manifest_dir_rel))?,
+        configuration: capture_configuration(work, &target.manifest_dir_rel, store)?,
+        dependencies: dependency_manifests(work, store),
+        exec_target: target,
+    };
+    let mut keys = vec![bind_ws_key(work, &selection).to_vec()];
+    if let Some(git_dir) = crate::ra::git_common_dir(work) {
+        let lock_hash = workspace_lock_hash(work, store.stamps()).unwrap_or([0u8; 8]);
+        keys.push(bind_repo_key(&git_dir, &lock_hash, &selection).to_vec());
+    }
+    Some(crate::cas::PlanWrite {
+        keys,
+        encoded: binding.encode()?,
+        deletes: Vec::new(),
+    })
+}
+
+/// Capture the package while Cargo is launching the runner, before a
+/// test can modify its own checkout. Publish only for a single runner.
 #[allow(clippy::too_many_arguments)]
-pub fn record_binding_from_observed(
+pub fn prepare_binding_from_observed(
     args: &[OsString],
     at: usize,
     dev: bool,
@@ -1589,17 +1678,13 @@ pub fn record_binding_from_observed(
     run_env: &crate::manifest::Env,
     parent_env: &crate::manifest::Env,
     threads_overridden: bool,
-) {
+) -> Option<crate::cas::PlanWrite> {
     if !direct_test_enabled() {
-        return;
+        return None;
     }
-    let Some(parsed) = parse_direct_test_args(args, at, dev) else {
-        return;
-    };
+    let parsed = parse_direct_test_args(args, at, dev)?;
     let cwd = env::current_dir().unwrap_or_else(|_| run_cwd.to_path_buf());
-    let Some(workspace_raw) = roots::workspace_above(&cwd) else {
-        return;
-    };
+    let workspace_raw = roots::workspace_above(&cwd)?;
     let canon_work = fs::canonicalize(&workspace_raw).unwrap_or(workspace_raw);
     let effective_target = if let Some(ref td) = parsed.target_dir_override {
         let abs = if td.is_absolute() {
@@ -1616,16 +1701,12 @@ pub fn record_binding_from_observed(
         .strip_prefix(&effective_target)
         .or_else(|_| binary.strip_prefix(&effective_target))
     else {
-        return;
+        return None;
     };
-    let exe_rel = exe_rel.to_path_buf();
-    let Some(stem) = exe_rel
+    let stem = exe_rel
         .file_stem()
         .and_then(OsStr::to_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
+        .filter(|s| !s.is_empty())?;
     let manifest_dir = run_env
         .get(OsStr::new("CARGO_MANIFEST_DIR"))
         .map(PathBuf::from)
@@ -1635,17 +1716,15 @@ pub fn record_binding_from_observed(
         .strip_prefix(&canon_work)
         .or_else(|_| manifest_dir.strip_prefix(&canon_work))
     else {
-        return;
+        return None;
     };
     let manifest_dir_rel = manifest_dir_rel.to_path_buf();
-    let Some(pkg_name) = parsed.package(&cwd) else {
-        return;
-    };
+    let pkg_name = parsed.package(&cwd)?;
     if run_env
         .get(OsStr::new("CARGO_PKG_NAME"))
         .is_some_and(|v| v != OsStr::new(&pkg_name))
     {
-        return;
+        return None;
     }
 
     let reloc_roots = Roots {
@@ -1713,45 +1792,22 @@ pub fn record_binding_from_observed(
         .get(OsStr::new("CARGO"))
         .map(|v| v.as_bytes().to_vec());
 
-    let Ok(store) = Store::open() else {
-        return;
+    let target = ExecTarget {
+        kind: "test".to_owned(),
+        target_name,
+        crate_name,
+        pkg_name,
+        exe_rel: exe_rel.to_owned(),
+        source_rel: None,
+        manifest_dir_rel,
+        test_label: None,
+        cargo_exe,
+        extra_env,
+        env_defaults: Vec::new(),
+        required_overrides: Vec::new(),
+        lib_dirs,
     };
-    let Some(configuration) = capture_configuration(&canon_work, &manifest_dir_rel, &store) else {
-        return;
-    };
-    let sig = parsed.binding_sig(&pkg_name);
-    let binding = DirectTestBinding {
-        version: BINDING_VERSION,
-        recorded_at_secs: now_secs(),
-        target_stem: stem.to_owned(),
-        configuration,
-        exec_target: ExecTarget {
-            kind: "test".to_owned(),
-            target_name,
-            crate_name,
-            pkg_name,
-            exe_rel,
-            source_rel: None,
-            manifest_dir_rel,
-            test_label: None,
-            cargo_exe,
-            extra_env,
-            env_defaults: Vec::new(),
-            required_overrides: Vec::new(),
-            lib_dirs,
-        },
-    };
-    let Some(encoded) = binding.encode() else {
-        return;
-    };
-    let ws_key = bind_ws_key(&canon_work, &sig);
-    if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
-        let lock_hash = workspace_lock_hash(&canon_work, store.stamps()).unwrap_or([0u8; 8]);
-        let repo_key = bind_repo_key(&git_dir, &lock_hash, &sig);
-        store.put_check_plans(&[(&ws_key, &encoded), (&repo_key, &encoded)]);
-    } else {
-        store.put_check_plans(&[(&ws_key, &encoded)]);
-    }
+    prepare_binding(&Store::open().ok()?, &parsed, &canon_work, stem, target)
 }
 
 // ---- guard validation & loading --------------------------------------------
@@ -1820,6 +1876,8 @@ fn load_workspace_build_plans(
     store: &Store,
     workspace_root: &Path,
     effective_target: &Path,
+    requested: &str,
+    workspace_crates: &mut HashSet<String>,
 ) -> Vec<LoadedBuildPlan> {
     let now = now_secs();
     let stamps = store.stamps();
@@ -1863,29 +1921,51 @@ fn load_workspace_build_plans(
             }
         }
     }
+    // A test harness is never a workspace library or a CARGO_BIN_EXE
+    // dependency. Keep the names for rejecting unverified workspace
+    // dependencies even when this invocation cannot run that harness.
+    let mut competing = HashMap::new();
+    candidates.retain(|(_, plan)| {
+        workspace_crates.insert(plan.crate_name.clone());
+        workspace_crates.insert(plan.package_name.replace('-', "_"));
+        if plan.test_harness && plan.produced_stem != requested {
+            return false;
+        }
+        competing
+            .entry(plan.produced_stem.clone())
+            .and_modify(|seen| *seen = true)
+            .or_insert(false);
+        true
+    });
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut best: HashMap<([u8; 16], String), LoadedBuildPlan> = HashMap::new();
     let mut shared = crate::diag::SharedGuards::default();
     for (relocated, plan) in candidates {
         let guards_valid = plan_guards_valid(&plan, workspace_root, stamps, relocated, &mut shared);
-        let live_path = effective_target.join(&plan.primary_artifact_rel);
-        let usable_here =
-            !plan.pinned || (!relocated && effective_target == plan.captured_target_dir);
-        let primary_matches = usable_here
-            && (plan
-                .primary_artifact_digest
-                .is_some_and(|exp| digest_file_fast(&live_path, stamps) == Some(exp))
-                || plan
-                    .primary_rlib_digest
-                    .is_some_and(|exp| rlib_digest_fast(&live_path, stamps) == Some(exp)));
-        let rmeta_matches = match (&plan.produced_rmeta_rel, plan.produced_rmeta_digest) {
-            (Some(rr), Some(rd)) => {
-                digest_file_fast(&effective_target.join(rr), stamps) == Some(rd)
-            }
-            _ => true,
+        // The live file checks here only break ties. A unique stem has
+        // no competitor in either the target or library index. The
+        // selected closure always checks its sources and artifacts again
+        // before using any of them.
+        let rank_files = guards_valid && competing[&plan.produced_stem];
+        let live_artifact_matches = rank_files && {
+            let path = effective_target.join(&plan.primary_artifact_rel);
+            let usable_here =
+                !plan.pinned || (!relocated && effective_target == plan.captured_target_dir);
+            usable_here
+                && (plan
+                    .primary_artifact_digest
+                    .is_some_and(|exp| digest_file_fast(&path, stamps) == Some(exp))
+                    || plan
+                        .primary_rlib_digest
+                        .is_some_and(|exp| rlib_digest_fast(&path, stamps) == Some(exp)))
+                && match (&plan.produced_rmeta_rel, plan.produced_rmeta_digest) {
+                    (Some(rr), Some(rd)) => {
+                        digest_file_fast(&effective_target.join(rr), stamps) == Some(rd)
+                    }
+                    _ => true,
+                }
         };
-        let live_artifact_matches = guards_valid && primary_matches && rmeta_matches;
-        let sources_match = guards_valid
+        let sources_match = rank_files
             && !plan_sources_changed_cached(&plan, workspace_root, stamps, &mut live_src_cache);
         let key = (plan.target_id_hash(), plan.produced_stem.clone());
         let rank = (
@@ -3210,19 +3290,24 @@ pub fn try_run_direct_test(
     // it. A unique plan can still use different features, or belong to
     // another target with the same normalized rustc crate name. Look up
     // Cargo's exact selection before loading any workspace plans.
+    let sig = parsed.binding_sig(&resolved_pkg, &config);
     let binding = {
-        let sig = parsed.binding_sig(&resolved_pkg);
         let now = now_secs();
         store
             .get_check_plan(&bind_ws_key(&workspace_root, &sig))
             .and_then(|b| DirectTestBinding::decode(&b))
-            .filter(|b| now.saturating_sub(b.recorded_at_secs) <= PLAN_MAX_AGE_SECS)
+            .filter(|b| {
+                b.selection == sig && now.saturating_sub(b.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+            })
             .or_else(|| {
                 git_dir.as_deref().and_then(|gd| {
                     store
                         .get_check_plan(&bind_repo_key(gd, &lock_hash, &sig))
                         .and_then(|b| DirectTestBinding::decode(&b))
-                        .filter(|b| now.saturating_sub(b.recorded_at_secs) <= PLAN_MAX_AGE_SECS)
+                        .filter(|b| {
+                            b.selection == sig
+                                && now.saturating_sub(b.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+                        })
                 })
             })
     };
@@ -3244,7 +3329,14 @@ pub fn try_run_direct_test(
         return Ok(None);
     };
 
-    let loaded = load_workspace_build_plans(&store, &workspace_root, &effective_target);
+    let mut workspace_crates = HashSet::new();
+    let loaded = load_workspace_build_plans(
+        &store,
+        &workspace_root,
+        &effective_target,
+        &bind.target_stem,
+        &mut workspace_crates,
+    );
     let mut matched = None;
     let mut stale = false;
     for (i, candidate) in loaded.iter().enumerate() {
@@ -3284,6 +3376,18 @@ pub fn try_run_direct_test(
         }
         return Ok(None);
     };
+    let manifest = &loaded[target_idx].plan.package_manifest;
+    if manifest != &bind.exec_target.manifest_dir_rel.join("Cargo.toml")
+        || target_layout(&workspace_root.join(&bind.exec_target.manifest_dir_rel))
+            != Some(bind.layout)
+    {
+        fallback_log(
+            &mut store,
+            "dt_fb_guard",
+            "package targets changed since Cargo selected this test",
+        );
+        return Ok(None);
+    }
     let mut exec_target = bind.exec_target;
 
     // A binding recorded by a test runner only sees the effective
@@ -3308,17 +3412,13 @@ pub fn try_run_direct_test(
             }
         }
     }
-    let mut plans: Vec<BuildPlan> = loaded.iter().map(|l| l.plan.clone()).collect();
-    let guards_ok: Vec<bool> = loaded.iter().map(|l| l.guards_valid).collect();
+    let primary_manifest = target_plan.package_manifest.clone();
     // 2. Index library & proc-macro BuildPlans by `produced_stem`, and resolve
     //    any `CARGO_BIN_EXE_*` binary targets referenced by this test target!
     let mut by_stem: HashMap<String, usize> = HashMap::new();
     let mut bin_plans_by_pkg_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    let mut workspace_crates: HashSet<String> = HashSet::new();
     for (idx, item) in loaded.iter().enumerate() {
         let p = &item.plan;
-        workspace_crates.insert(p.crate_name.clone());
-        workspace_crates.insert(p.package_name.replace('-', "_"));
         if !p.test_harness && matches!(p.target_kind.as_str(), "lib" | "proc-macro") {
             let rank = (
                 item.guards_valid,
@@ -3360,6 +3460,11 @@ pub fn try_run_direct_test(
         }
     }
 
+    // Move the plans into the mutable execution graph. Retain only
+    // the two flags needed after ranking.
+    let guards_ok: Vec<_> = loaded.iter().map(|item| item.guards_valid).collect();
+    let relocated: Vec<_> = loaded.iter().map(|item| item.relocated).collect();
+    let mut plans: Vec<_> = loaded.into_iter().map(|item| item.plan).collect();
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     selected.insert(target_idx);
     // Map `CARGO_BIN_EXE_<name>` env keys pointing inside `effective_target`
@@ -3497,6 +3602,19 @@ pub fn try_run_direct_test(
             fallback_log(&mut store, "dt_fb_guard", "structural guard file changed");
             return Ok(None);
         }
+        let plan = &plans[idx];
+        if plan.package_manifest != primary_manifest
+            && !package_digest(plan).is_some_and(|digest| {
+                bind.dependencies.get(&plan.package_manifest) == Some(&digest)
+            })
+        {
+            fallback_log(
+                &mut store,
+                "dt_fb_guard",
+                "dependency manifest changed since Cargo selected this test",
+            );
+            return Ok(None);
+        }
     }
 
     // 4. Determine dirty crates using BLAKE3 digests (zero mtime reliance!).
@@ -3509,7 +3627,7 @@ pub fn try_run_direct_test(
 
     for &idx in &closure {
         let p = &mut plans[idx];
-        let primary = p.package_manifest == target_plan.package_manifest;
+        let primary = p.package_manifest == primary_manifest;
         let role_changed = p.marker.select(&mut p.env, primary);
         let p = &plans[idx];
         let sources_dirty =
@@ -3522,7 +3640,7 @@ pub fn try_run_direct_test(
         // `env!("CARGO_MANIFEST_DIR")`) can never satisfy this checkout from
         // CAS or foreign artifacts — always recompile it locally.
         let usable_here =
-            !p.pinned || (!loaded[idx].relocated && p.captured_target_dir == effective_target);
+            !p.pinned || (!relocated[idx] && p.captured_target_dir == effective_target);
         if !usable_here {
             dirty.insert(idx);
             continue;
@@ -3690,7 +3808,7 @@ pub fn try_run_direct_test(
                     };
                     recorded != want
                 });
-                let missing_relocated_extern = loaded[dep_idx].relocated
+                let missing_relocated_extern = relocated[dep_idx]
                     && plans[dep_idx].externs.iter().any(|ext| {
                         ext.stem == up.produced_stem
                             && !plans[dep_idx]
@@ -5094,7 +5212,7 @@ mod tests {
         let sig = |line: &str| {
             parse_direct_test_args(&words(line), 0, false)
                 .unwrap()
-                .binding_sig("leaf")
+                .binding_sig("leaf", &Default::default())
         };
         let baseline = sig("test -p leaf --lib");
         assert_eq!(baseline, sig("test -q name -p leaf --lib -- --nocapture"));
@@ -5239,7 +5357,8 @@ mod tests {
         fs::create_dir_all(root.join("up/src")).unwrap();
         fs::write(root.join(&plan.package_manifest), "").unwrap();
         fs::write(root.join(&plan.crate_root), "").unwrap();
-        let load = || load_workspace_build_plans(&store, &root, &target);
+        let load =
+            || load_workspace_build_plans(&store, &root, &target, "suite", &mut HashSet::new());
         let key = plan.plan_key_hash();
         let var = plan.repo_variant_hash();
         let wrong = [
@@ -5284,7 +5403,10 @@ mod tests {
             version: BINDING_VERSION,
             recorded_at_secs: 1_700_000_000,
             target_stem: "suite-0123456789abcdef".into(),
+            selection: [1; 16],
+            layout: [2; 32],
             configuration: [8; 32],
+            dependencies: BTreeMap::new(),
             exec_target: ExecTarget {
                 kind: "test".into(),
                 target_name: "suite".into(),

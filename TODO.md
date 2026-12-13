@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- [x] Guard the layout of the selected package before dispatch. Test new main, binary and library targets, including one created by a test.
+- [x] Include parent and Cargo home settings in direct diagnostics and test selections. Exercise caller-supplied compiler wrappers.
+- [ ] Exercise project-level compiler wrapper configuration and command-line configuration files, including relative paths and Cargo’s precedence rules.
+- [ ] Measure diagnostic plan refresh on projects with inherited configuration and follow target discovery across workspace membership changes.
+
+- [x] Bind direct tests to the checked upstream workspace manifests, including after a Rust version override.
+- [x] Skip unrelated test harnesses and avoid reading files to rank a unique stem. Verify file opens and failures after changing targets.
+- [ ] Measure cold selection time and peak memory in a workspace with many existing compiler plans. Avoid decoding unrelated plans while capturing manifest evidence.
+- [ ] Repeat the focused-test comparison under stable disk load and a mix of large workspaces. Track the selected graph separately from plan ranking.
+
 - [x] Require the exact Cargo selection before direct test execution. Exercise feature changes, misspelled names, profiles and rejected flags.
 - [ ] Measure the first focused run after `--no-run`. Investigate carrying an exact Cargo selection forward when the prebuild identifies every executable and the runtime environment.
 - [x] Require an unambiguous package before direct test selection. Exercise a custom harness sharing a name with another member’s ordinary harness.

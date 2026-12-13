@@ -197,16 +197,22 @@ pub(crate) const PRIMARY: &[u8] = b"CARGO_PRIMARY_PACKAGE";
 #[derive(Default)]
 pub(crate) struct CargoConfig {
     pub target_dir: bool,
+    pub digest: Digest,
 }
 
 /// A configured primary marker can reach a dependency even when the
 /// caller has no such variable. Leave precedence, includes and relative
 /// values to Cargo, including for plans captured before this check.
 pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
+    if crate::caller_wraps_rustc() {
+        return None;
+    }
     let home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
     let mut flags = CargoConfig::default();
+    let mut workspace = None;
+    let mut hash = blake3::Hasher::new();
     for dir in cwd.ancestors().map(|d| d.join(".cargo")).chain(home) {
         for name in ["config", "config.toml"] {
             let file = match fs::File::open(dir.join(name)) {
@@ -229,11 +235,23 @@ pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
             {
                 return None;
             }
+            // Cargo resolves relative values from the configuration
+            // location. A parent or Cargo home can change independently
+            // of the two workspace files guarded by compiler plans.
+            let root = workspace.get_or_insert_with(|| crate::roots::workspace_above(cwd));
+            let path = dir.join(name);
+            let location = root
+                .as_ref()
+                .and_then(|w| path.strip_prefix(w).ok())
+                .unwrap_or(&path);
+            crate::command::field(&mut hash, location.as_os_str().as_bytes());
+            crate::command::field(&mut hash, text.as_bytes());
             flags.target_dir |= text.contains("target-dir") || text.contains("include");
             // Cargo prefers the extensionless file.
             break;
         }
     }
+    flags.digest = *hash.finalize().as_bytes();
     Some(flags)
 }
 

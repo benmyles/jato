@@ -13784,6 +13784,304 @@ fn saved_state_skips_fast_crates_and_external_cargo_dependencies() {
 }
 
 #[test]
+fn a_focused_test_must_honor_a_caller_compiler_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(p.root.join("tests/spec.rs"), "#[test] fn runs() {}");
+    let run = || {
+        let mut cmd = p.command();
+        cmd.args(["test", "-p", "app", "--test", "spec"]);
+        cmd
+    };
+    success(&mut run());
+    success(&mut run());
+    let wrapper = p.root.join("my-driver");
+    write(&wrapper, "#!/bin/sh\necho caller-driver-ran >&2\nexit 1\n");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    for var in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+        let failure = output_retry_etxtbsy(run().env(var, &wrapper));
+        assert!(!failure.status.success(), "{var} {failure:?}");
+        assert!(
+            String::from_utf8_lossy(&failure.stderr).contains("caller-driver-ran"),
+            "{var} {failure:?}"
+        );
+    }
+    success(run().env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_jato")));
+}
+
+#[test]
+fn focused_tests_recheck_inherited_cargo_configuration() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("tests/spec.rs"),
+        r#"#[test] fn flags() {assert!(!cfg!(inherited_flags),"saw inherited flags");}"#,
+    );
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_TESTS", "0")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS")
+            .args(["test", "-p", "app", "--test", "spec"]);
+        cmd
+    };
+    success(&mut run());
+    let before = p.count("direct_test_direct");
+    success(&mut run());
+    assert_eq!(p.count("direct_test_direct"), before + 1);
+    for config in [
+        p.root.parent().unwrap().join(".cargo/config.toml"),
+        p.temp.path().join("cargo/config"),
+    ] {
+        write(
+            &config,
+            r#"[build]
+rustflags = ["--cfg", "inherited_flags"]"#,
+        );
+        let failed = output_retry_etxtbsy(&mut run());
+        assert!(!failed.status.success(), "{config:?}: {failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stdout).contains("saw inherited flags"),
+            "{failed:?}"
+        );
+        fs::remove_file(config).unwrap();
+        success(&mut run());
+    }
+    for (key, value) in [
+        ("CARGO_BUILD_RUSTC", "no-such-compiler-in-the-path"),
+        ("CARGO_BUILD_JOBS", "0"),
+    ] {
+        let failure = output_retry_etxtbsy(run().env_remove("RUSTC").env(key, value));
+        assert!(!failure.status.success(), "{key}: {failure:?}");
+    }
+}
+
+#[test]
+fn diagnostics_recheck_inherited_cargo_configuration() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\nautobins=false\n",
+    );
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[cfg(inherited_flags)] compile_error!("new settings");"#,
+    );
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS")
+            .args(["diag", "--json", "src/lib.rs"]);
+        cmd
+    };
+    success(&mut run());
+    success(run().arg("--no-fallback"));
+    for config in [
+        p.root.parent().unwrap().join(".cargo/config"),
+        p.temp.path().join("cargo/config.toml"),
+    ] {
+        write(
+            &config,
+            r#"[build]
+rustflags = ["--cfg", "inherited_flags"]"#,
+        );
+        let declined = output_retry_etxtbsy(run().arg("--no-fallback"));
+        assert_eq!(declined.status.code(), Some(2), "{config:?}: {declined:?}");
+        let failed = output_retry_etxtbsy(&mut run());
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stdout).contains("new settings"),
+            "{failed:?}"
+        );
+        fs::remove_file(config).unwrap();
+        success(&mut run());
+    }
+}
+
+#[test]
+fn the_runner_captures_target_names_before_the_test_creates_one() {
+    if !observes() {
+        return;
+    }
+    for parallel in ["0", "2"] {
+        let p = Project::new();
+        write(
+            p.root.join("tests/spec.rs"),
+            r##"
+#[test]
+fn create_target() {
+    std::fs::create_dir_all("src/bin").unwrap();
+    std::fs::write("src/bin/added.rs",r#"compile_error!("added by test");"#).unwrap();
+}"##,
+        );
+        let run = || {
+            p.command()
+                .env("JATO_CACHE_TESTS", "0")
+                .env("JATO_WHOLE_BUILDS", "0")
+                .env("JATO_PARALLEL_TESTS", parallel)
+                .args(["test", "-p", "app", "--test", "spec"])
+                .output()
+                .unwrap()
+        };
+        let first = run();
+        assert!(first.status.success(), "{first:?}");
+        assert!(p.root.join("src/bin/added.rs").is_file());
+        let second = run();
+        assert!(!second.status.success(), "{parallel} {second:?}");
+        assert!(
+            String::from_utf8_lossy(&second.stderr).contains("added by test"),
+            "{second:?}"
+        );
+    }
+}
+
+#[test]
+fn a_focused_test_notices_new_automatic_targets() {
+    if !observes() {
+        return;
+    }
+    for path in [
+        "src/main.rs",
+        "src/bin/tool.rs",
+        "src/bin/tool/main.rs",
+        "src/lib.rs",
+    ] {
+        let p = Project::whole();
+        let root = p.temp.path().join("discover");
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='probe'\nversion='1.0.0'\nedition='2021'\n",
+        );
+        if path != "src/lib.rs" {
+            write(root.join("src/lib.rs"), "");
+        }
+        if path.ends_with("tool/main.rs") {
+            write(root.join("src/bin/tool/unused"), "");
+        }
+        write(root.join("tests/spec.rs"), "#[test] fn passes() {}");
+        let run = || {
+            p.command_in(&root)
+                .env("JATO_CACHE_TESTS", "0")
+                .args(["test", "-p", "probe", "--test", "spec"])
+                .output()
+                .unwrap()
+        };
+        let first = run();
+        assert!(first.status.success(), "{first:?}");
+        let before = p.count("direct_test_direct");
+        assert!(run().status.success());
+        assert_eq!(p.count("direct_test_direct"), before + 1, "{path}");
+        let new = root.join(path);
+        write(&new, r#"compile_error!("new target reached");"#);
+        make_old(&new);
+        for _ in 0..2 {
+            let result = run();
+            assert!(!result.status.success(), "{path} {result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("new target reached"),
+                "{path} {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_focused_test_cannot_inherit_a_dependency_version_exception() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let manifest = p.root.join("leaf/Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    write(
+        p.root.join("tests/spec.rs"),
+        "#[test] fn runs() { let _ = leaf::value(); }",
+    );
+    let run = |opts: &[&str]| {
+        p.command()
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-p", "app", "--test", "spec"])
+            .args(opts)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&[]).status.success());
+    let before = p.count("direct_test_direct");
+    assert!(run(&[]).status.success());
+    assert_eq!(p.count("direct_test_direct"), before + 1);
+    write(
+        &manifest,
+        &text.replace("[package]", "[package]\nrust-version='1.230'"),
+    );
+    make_old(&manifest);
+    assert!(run(&["--ignore-rust-version"]).status.success());
+    let ordinary = run(&[]);
+    assert!(!ordinary.status.success(), "{ordinary:?}");
+    assert!(String::from_utf8_lossy(&ordinary.stderr).contains("1.230"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn focused_tests_skip_unrelated_plan_inputs_when_ranking() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let root = p.temp.path().join("ranking");
+    write(
+        root.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    write(root.join("src/lib.rs"), "");
+    let other = root.join("tests/other.rs");
+    let test = "#[test] fn passes() {}";
+    write(&other, test);
+    write(root.join("tests/selected.rs"), test);
+    let run = |name: &str| {
+        success(
+            p.command_in(&root)
+                .env("JATO_CACHE_TESTS", "0")
+                .args(["test", "-p", "probe", "--test", name]),
+        )
+    };
+    run("other");
+    run("selected");
+    let direct = p.count("direct_test_direct");
+    // Make sure an accidental ranking read cannot use a previous stamp.
+    write(&other, "#[test] fn edited() { panic!(\"unrelated\"); }");
+    let mut watch = inotify::Inotify::init().unwrap();
+    watch
+        .watches()
+        .add(&other, inotify::WatchMask::OPEN)
+        .unwrap();
+    run("selected");
+    assert_eq!(p.count("direct_test_direct"), direct + 1);
+    let mut buf = [0; 1024];
+    match watch.read_events(&mut buf) {
+        Ok(events) => assert_eq!(events.count(), 0, "opened another test's source"),
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+    }
+    let failed = p
+        .command_in(&root)
+        .env("JATO_CACHE_TESTS", "0")
+        .args(["test", "-p", "probe", "--test", "other"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("unrelated"));
+}
+
+#[test]
 fn direct_test_patterns_must_reach_other_harnesses_after_a_failure() {
     if !observes() {
         return;

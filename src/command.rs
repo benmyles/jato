@@ -84,10 +84,13 @@ const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v3";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v2";
+// Bind the observed package layout and workspace dependency manifests.
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v4";
 // Only CheckPlans requiring live caller overrides use this epoch.
 // Other compiler and whole-build records keep their existing meaning.
 pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 9;
+/// Include the caller's Cargo configuration search through Cargo home.
+pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
 // Only records requiring current overrides use these formats.
 pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 9;
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 3;
@@ -215,7 +218,7 @@ pub fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
 
 /// Hash Cargo's caller-side overrides before Cargo consumes them. A compiler
 /// may never see the original environment, even when it changes the arguments.
-/// Keep this order and encoding identical for existing direct-test bindings.
+/// Used by direct diagnostics and test selections.
 pub(crate) fn hash_cargo_build_env(h: &mut blake3::Hasher) {
     let mut env_affecting: Vec<(Vec<u8>, Vec<u8>)> = env::vars_os()
         .filter_map(|(k, v)| {
@@ -224,12 +227,15 @@ pub(crate) fn hash_cargo_build_env(h: &mut blake3::Hasher) {
                 kb,
                 b"RUSTFLAGS"
                     | b"CARGO_ENCODED_RUSTFLAGS"
-                    | b"CARGO_BUILD_RUSTFLAGS"
-                    | b"CARGO_BUILD_TARGET"
                     | b"RUSTUP_TOOLCHAIN"
                     | b"RUSTC"
-            ) || kb.starts_with(b"CARGO_PROFILE_")
-                || (kb.starts_with(b"CARGO_TARGET_") && kb.ends_with(b"_RUSTFLAGS"));
+                    | b"RUSTC_WORKSPACE_WRAPPER"
+            ) || (kb.starts_with(b"CARGO_BUILD_")
+                && kb != b"CARGO_BUILD_TARGET_DIR")
+                || kb.starts_with(b"CARGO_PROFILE_")
+                || kb.starts_with(b"CARGO_UNSTABLE_")
+                || (kb.starts_with(b"CARGO_TARGET_")
+                    && (kb.ends_with(b"_RUSTFLAGS") || kb.ends_with(b"_LINKER")));
             relevant.then(|| (kb.to_vec(), v.as_bytes().to_vec()))
         })
         .collect();

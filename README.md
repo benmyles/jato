@@ -6,6 +6,16 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.82
+
+**Rerun focused tests if you added or removed targets without changing the manifest.** Earlier versions could run an old integration test after Cargo would have rejected a newly added library or binary. Jato now checks the package layout before direct test execution. It captures that layout before starting the test, even when the test itself writes files.
+
+**Repeat direct checks or tests if you changed a parent Cargo configuration or the one in Cargo home.** Jato now verifies inherited settings before reusing a plan. Older diagnostic plans need refreshing. If `jato diag --no-fallback` reports an incomplete check, run the affected check through Cargo with Jato. A fresh compilation may be needed. When the caller explicitly sets `RUSTC_WRAPPER` or `CARGO_BUILD_RUSTC_WRAPPER` to a custom driver, Jato leaves the build and execution to Cargo. Recognized cache launchers and Jato itself retain the usual behavior.
+
+If a local dependency raised its Rust version and you used `--ignore-rust-version`, repeat the ordinary focused test without that flag. In 0.22.81 the original selection could still accept a refreshed dependency under the same filename. Direct tests now check the workspace dependency manifests against the selection Cargo verified. The first focused run after upgrading can go through Cargo. Keep your cache.
+
+A focused test skips unrelated harnesses when choosing a plan. Jato checks live sources and artifacts to break ties between candidates, then verifies the selected test and its dependency graph before using them.
+
 ## Upgrading to 0.22.81
 
 **Repeat tests that selected multiple default workspace members by a single target name without naming their packages.** If one member used a custom harness, Jato could run only the other member’s test and report success. Disabling pass replay alone did not prevent it. Cargo now handles test dispatch from virtual workspaces and workspaces with explicit default members when the command omits the package. For a single package, use `jato test -p PKG --test NAME`.

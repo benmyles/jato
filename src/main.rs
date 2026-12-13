@@ -22,7 +22,7 @@ mod direct_test {
     }
     pub fn record_binding_from_ready(_: &[OsString], _: usize, _: bool, _: &ReadyExec) {}
     #[allow(clippy::too_many_arguments)]
-    pub fn record_binding_from_observed(
+    pub fn prepare_binding_from_observed(
         _: &[OsString],
         _: usize,
         _: bool,
@@ -31,7 +31,8 @@ mod direct_test {
         _: &crate::manifest::Env,
         _: &crate::manifest::Env,
         _: bool,
-    ) {
+    ) -> Option<crate::cas::PlanWrite> {
+        None
     }
 }
 #[cfg(not(target_os = "linux"))]
@@ -664,7 +665,28 @@ pub(crate) fn cargo_program() -> Result<(OsString, bool)> {
     resolve_cargo(cargo_env.as_deref(), path_env.as_deref(), own.as_deref())
 }
 
-fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
+// RUSTC_WRAPPER is the slot Jato normally occupies. If the caller
+// explicitly assigned it to another tool, only Cargo can run the
+// intended compiler chain. A known cache launcher is safe to bypass.
+fn caller_wraps_rustc() -> bool {
+    let Some(value) =
+        env::var_os("RUSTC_WRAPPER").or_else(|| env::var_os("CARGO_BUILD_RUSTC_WRAPPER"))
+    else {
+        return false;
+    };
+    !value.is_empty()
+        && !Path::new(&value)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| LAUNCHERS.contains(&name))
+        && !is_jato_binary(
+            &value,
+            env::var_os("PATH").as_deref(),
+            env::current_exe().ok().as_deref(),
+        )
+}
+
+fn native_cargo(args: &[OsString], options: CargoOptions) -> Result<Command> {
     let (cargo_exe, unset_cargo) = cargo_program()?;
     let mut cmd = Command::new(cargo_exe);
     if unset_cargo {
@@ -675,6 +697,11 @@ fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
     } else {
         cmd.args(args);
     }
+    Ok(cmd)
+}
+
+fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
+    let mut cmd = native_cargo(args, options)?;
     cmd.env("RUSTC_WRAPPER", env::current_exe()?);
     why::pass(&mut cmd);
     cmd.env("JATO_BUILD_GROUP", std::process::id().to_string());
@@ -952,6 +979,10 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
     )) = sub
     {
         why::begin(name);
+    }
+    if caller_wraps_rustc() {
+        command::log("cargo", "leaving the caller's compiler wrapper to Cargo");
+        return command::passthrough(native_cargo(args, options)?);
     }
     let cmd = cargo_command(args, options)?;
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());

@@ -1670,7 +1670,7 @@ pub fn run(
         serde_json::to_string(&triple)?,
         serde_json::to_string(&runner_command)?
     );
-    let cli_args = args;
+    let cli_args = args.to_vec();
     let original = cmd;
     let mut cmd = Command::new(original.get_program());
     let mut args = original.get_args().peekable();
@@ -1695,15 +1695,39 @@ pub fn run(
 
     let parent_env: Env = own_environment().collect();
     let threads_overridden = matches!(concurrency.rust_test_threads, TestThreads::Set(_));
+    // A runner may create a target or change a manifest while running.
+    // Capture once before dispatch. Any further runner voids the binding.
+    let mut seen = false;
+    let mut observe = move |req: &TestRequest| {
+        if std::mem::replace(&mut seen, true) {
+            return None;
+        }
+        crate::direct_test::prepare_binding_from_observed(
+            &cli_args,
+            at,
+            dev,
+            &req.binary,
+            &req.cwd,
+            &req.env,
+            &parent_env,
+            threads_overridden,
+        )
+    };
+    let finish = |accept: std::thread::JoinHandle<Option<crate::cas::PlanWrite>>| {
+        if let Ok(Some(plan)) = accept.join()
+            && let Ok(store) = Store::open()
+        {
+            store.put_unit_plans(&[plan]);
+        }
+    };
     let Some(workers) = concurrency.parallel_workers else {
         // Synchronous mode: Cargo owns stdout/stderr directly; supervisor
         // serves instant cache hits and hands misses back for live streaming.
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let rv = runner_var.clone();
-        let observed = Arc::new(Mutex::new(Vec::<(PathBuf, PathBuf, Env)>::new()));
-        let obs_accept = observed.clone();
         let accept = std::thread::spawn(move || {
+            let mut binding = None;
             let mut store = Store::open().ok();
             for mut stream in listener.incoming().flatten() {
                 if stopping.load(Ordering::Acquire) {
@@ -1715,12 +1739,7 @@ pub fn run(
                 let Ok(req) = read_request(&mut stream) else {
                     continue;
                 };
-                {
-                    let mut obs = obs_accept.lock().unwrap_or_else(|e| e.into_inner());
-                    if obs.len() < 2 {
-                        obs.push((req.binary.clone(), req.cwd.clone(), req.env.clone()));
-                    }
-                }
+                binding = observe(&req);
                 if replays()
                     && let Some(store) = store.as_mut()
                 {
@@ -1744,25 +1763,12 @@ pub fn run(
                 w.bytes(rv.as_bytes());
                 let _ = wire::send(&mut stream, &w.0);
             }
+            binding
         });
         let status = cmd.status().context("running cargo test")?;
         stop.store(true, Ordering::Release);
         let _ = UnixStream::connect_addr(&address(OsStr::new(&socket))?);
-        let _ = accept.join();
-        let obs = observed.lock().unwrap_or_else(|e| e.into_inner());
-        if obs.len() == 1 {
-            let (binary, run_cwd, run_env) = &obs[0];
-            crate::direct_test::record_binding_from_observed(
-                cli_args,
-                at,
-                dev,
-                binary,
-                run_cwd,
-                run_env,
-                &parent_env,
-                threads_overridden,
-            );
-        }
+        finish(accept);
         return Ok(exit_code(status));
     };
 
@@ -1793,9 +1799,8 @@ pub fn run(
     let pool_accept = pool.clone();
     let dispatched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let disp_accept = dispatched.clone();
-    let observed = Arc::new(Mutex::new(Vec::<(PathBuf, PathBuf, Env)>::new()));
-    let obs_accept = observed.clone();
     let accept = std::thread::spawn(move || {
+        let mut binding = None;
         for mut stream in listener.incoming().flatten() {
             if stopping.load(Ordering::Acquire) {
                 break;
@@ -1807,12 +1812,7 @@ pub fn run(
                 let _ = wire::send(&mut stream, &[DECLINE]);
                 continue;
             };
-            {
-                let mut obs = obs_accept.lock().unwrap_or_else(|e| e.into_inner());
-                if obs.len() < 2 {
-                    obs.push((req.binary.clone(), req.cwd.clone(), req.env.clone()));
-                }
-            }
+            binding = observe(&req);
             // Cargo can set [env] values when it starts its runner. Apply the
             // default here so both the test recipe and the child see that value.
             if let TestThreads::ParallelDefault(n) = concurrency.rust_test_threads {
@@ -1828,6 +1828,7 @@ pub fn run(
             pool_accept.ready.notify_one();
             let _ = wire::send(&mut stream, &[QUEUED]);
         }
+        binding
     });
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1839,23 +1840,7 @@ pub fn run(
 
     stop.store(true, Ordering::Release);
     let _ = UnixStream::connect_addr(&address(OsStr::new(&socket))?);
-    let _ = accept.join();
-    {
-        let obs = observed.lock().unwrap_or_else(|e| e.into_inner());
-        if obs.len() == 1 {
-            let (binary, run_cwd, run_env) = &obs[0];
-            crate::direct_test::record_binding_from_observed(
-                cli_args,
-                at,
-                dev,
-                binary,
-                run_cwd,
-                run_env,
-                &parent_env,
-                threads_overridden,
-            );
-        }
-    }
+    finish(accept);
     {
         let mut state = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
