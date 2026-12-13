@@ -2984,18 +2984,17 @@ pub(crate) fn shared_guards(start: Option<&Start>, clippy_no_deps: bool) -> Hash
         .collect()
 }
 
-/// Cargo can select a different dependency even for the same test
-/// command, for example after a manifest edit. Protect only the markers
-/// we can also verify after Cargo runs. A script's own reads still see
-/// the real files, and inherited decisions still need final verification.
-pub(crate) fn selection_guards(start: Option<&Start>) -> Option<HashSet<PathBuf>> {
-    match start {
-        None => Some(HashSet::new()),
-        Some(s) if inherited_marker(&s.manifest, !s.other).is_none() => {
-            Some(s.placed_markers().map(Path::to_owned).collect())
-        }
-        _ => None,
-    }
+/// Protect only the markers the final verification can also trust.
+/// An inherited freshness decision leaves none. Recheck during Cargo's
+/// selection in that case too: the consumer can fail on a stale API
+/// before a second pass is possible. Scripts still see the real files.
+pub(crate) fn selection_guards(start: Option<&Start>) -> HashSet<PathBuf> {
+    start
+        .filter(|s| inherited_marker(&s.manifest, !s.other).is_none())
+        .into_iter()
+        .flat_map(Start::placed_markers)
+        .map(Path::to_owned)
+        .collect()
 }
 
 /// Cargo can declare a pre-existing test (or its library dependency) fresh

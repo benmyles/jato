@@ -7887,6 +7887,15 @@ fn recheck_unverified_dependency(early: bool) {
 /// surface an error for the missing API before we could recheck it.
 #[test]
 fn replanned_test_rechecks_a_new_dependency_before_compiling_the_consumer() {
+    recheck_new_dependency(false);
+}
+
+#[test]
+fn an_inherited_marker_does_not_disable_rechecks_during_selection() {
+    recheck_new_dependency(true);
+}
+
+fn recheck_new_dependency(nested: bool) {
     if !observes() {
         return;
     }
@@ -7907,7 +7916,37 @@ fn replanned_test_rechecks_a_new_dependency_before_compiling_the_consumer() {
         let leaf = p.root.join("leaf/src/lib.rs");
         let test = p.root.join("tests/content.rs");
         write(&leaf, "pub fn value() -> i32 { 1 }");
-        write(&test, "#[test] fn content() {}");
+        // The test includes a nested build's real dep-info as data.
+        // It remains an input even when the outer Cargo rechecks leaf.
+        let marker = if nested {
+            let inner = p.temp.path().join("inner");
+            write(
+                inner.join("Cargo.toml"),
+                "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            write(inner.join("src/lib.rs"), "pub fn inner() {}");
+            let target = p.root.join("target/inner/tree");
+            success(
+                p.command_in(&inner)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("JATO_DISABLE", "1")
+                    .args(["build", "--release"]),
+            );
+            let path = target.join(
+                files_of(&target)
+                    .into_iter()
+                    .find(|p| p.ends_with("dep-lib-inner"))
+                    .unwrap(),
+            );
+            let contents = fs::read(&path).unwrap();
+            Some((path, contents))
+        } else {
+            None
+        };
+        let include = marker.as_ref().map_or_else(String::new, |(path, _)| {
+            format!("assert!(!include_bytes!({path:?}).is_empty());")
+        });
+        write(&test, &format!("#[test] fn content() {{ {include} }}"));
         let args = [
             "test",
             "--test",
@@ -7935,7 +7974,7 @@ fn replanned_test_rechecks_a_new_dependency_before_compiling_the_consumer() {
         let function = if new_api { "newer" } else { "value" };
         write(
             &test,
-            &format!("#[test] fn content() {{ assert_eq!(leaf::{function}(), 2); }}"),
+            &format!("#[test] fn content() {{ {include} assert_eq!(leaf::{function}(), 2); }}"),
         );
         let built = success(&mut build());
         let why = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
@@ -7953,6 +7992,9 @@ fn replanned_test_rechecks_a_new_dependency_before_compiling_the_consumer() {
             .find(|message| message["target"]["name"] == "content")
             .unwrap();
         success(&mut Command::new(exe["executable"].as_str().unwrap()));
+        if let Some((path, bytes)) = marker {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
     }
 }
 

@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.76
+
+Reproduced a second Cargo pass after a test included a nested release build’s dependency fingerprint as data. A manifest change enabled an optional dependency whose edited source looked older than its old library. Calling the previous API cost two passes. Calling a newly added function failed before the second pass could start. With no trustworthy starting markers, ask Cargo to recheck all selected units during the first pass. Keep the final verification and preserve the nested file for readers.
+
+Ran the fixture with a private target and an explicit host triple under the nested target. Both tests now compile in one pass and pass when run directly. Six focused Cargo tests also covered the old and new APIs, a script reading another project’s fingerprint, a previously absent marker and the opt-out.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 247 unit tests, 268 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.75
 
 In five private Git projects, checked a member from the root and asked for direct diagnostics by package and by file. Before the change all package checks passed. File checks selected the wrong root in four cases. Three had a spaced, quoted or dotted workspace declaration. The fourth had a sample workspace header inside a member description. All ten checks passed directly with the TOML fix. The root resolver also builds on non-Linux platforms, so the existing TOML dependency is now common.

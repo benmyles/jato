@@ -2697,7 +2697,9 @@ fn supervise(
             && target_lock.is_some()
             && std::env::var_os("JATO_EARLY_RECHECK").is_none_or(|v| v != "0")
         {
-            command::selection_guards(start.as_ref()).map(observe::Recheck::Units)
+            Some(observe::Recheck::Units(command::selection_guards(
+                start.as_ref(),
+            )))
         } else {
             None
         },

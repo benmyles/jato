@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Recheck test dependencies during Cargo selection even when an inherited fingerprint prevents trusting any of the restored units.
+- [ ] Measure checks on nested targets and separately track how frequently the outer build can prove that a nested fingerprint was only a compiler or script input.
+
 - [x] Use TOML workspace declarations for file checks and keep the original lookup counts for missing diagnostic plans.
 - [ ] Investigate repeated empty plan lookups in large Git worktrees with conventional manifests. Compare record counts, lockfile scope and read failures across consecutive diagnostics.
 
