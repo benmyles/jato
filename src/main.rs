@@ -196,7 +196,7 @@ Usage
   jato stats [--json] [--storage]  Show cache counters, recent admissions and tracked target sizes
   jato stats --target-dir DIR      Measure just DIR and show cache-wide counters and admissions
   jato stats --disk [-- COMMAND]   Update the object disk sample (Btrfs uses compsize)
-  jato why                         Explain compiler and test decisions in this workspace
+  jato why                         Explain compiler, diagnostic and test decisions here
   jato why --target-dir DIR        Read the last supervised build decisions and timings for DIR
   jato limit [SIZE|--unset]         Read or set this cache directory's budget
   jato memory [SIZE|--unset]       Set RAM budget for hot uncompressed tier & index cache
@@ -1110,6 +1110,12 @@ fn report(stats: &cas::Stats) -> String {
             "files are not cloned here: results are kept compressed and put back as copies (Btrfs and XFS can clone)"
         }
     );
+    if !stats.clones && stats.memory_bytes == 0 {
+        let _ = writeln!(
+            out,
+            "           On hosts with enough memory, try `jato memory 64GiB` to store hot objects uncompressed."
+        );
+    }
     let (whole, made, left) = (
         count("build_hit"),
         count("build_miss"),
@@ -1739,6 +1745,17 @@ fn run() -> Result<i32> {
             return cargo(&build, options);
         }
     }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "__diag-cargo")
+        && let Some(decision) = args.get(1).and_then(|s| s.to_str())
+        && matches!(
+            args.get(2).and_then(|s| s.to_str()),
+            Some("check" | "clippy" | "__diag-retry")
+        )
+    {
+        why::join_diagnostic(decision);
+        args = &args[2..];
+    }
     let first = args.first().map(OsString::as_os_str);
     match first.and_then(OsStr::to_str) {
         Some("--version" | "-V") => {
@@ -1810,15 +1827,16 @@ fn run() -> Result<i32> {
             };
         }
         Some("why") => {
-            let stats = Store::open()?.stats(false)?;
+            let store = Store::open()?;
+            let notes = store.build_notes()?;
             let mut out = String::new();
             use std::fmt::Write;
-            let _ = writeln!(out, "Cache: {}", stats.directory.display());
-            if let Some(last) = why::last(&stats.directory) {
+            let _ = writeln!(out, "Cache: {}", store.dir.display());
+            if let Some(last) = why::last(&store.dir) {
                 out.push_str(&last);
                 out.push_str("\nCache-wide build history\n");
             }
-            match &stats.unrecorded {
+            match &notes.unrecorded {
                 Some((ago, why)) => {
                     let _ = writeln!(out, "Last build not recorded ({ago} s ago): {why}");
                 }
@@ -1826,16 +1844,10 @@ fn run() -> Result<i32> {
                     let _ = writeln!(out, "Last build recorded cleanly.");
                 }
             }
-            if let Some((ago, why)) = &stats.only_there {
+            if let Some((ago, why)) = &notes.only_there {
                 let _ = writeln!(
                     out,
                     "Last recorded build requires pre-existing target files ({ago} s ago): {why}"
-                );
-            }
-            if !stats.clones && stats.memory_bytes == 0 {
-                let _ = writeln!(
-                    out,
-                    "Tip: this filesystem does not clone files. On high-RAM machines, set `jato memory 64GiB` (or use Btrfs/XFS) for near-instant restores."
                 );
             }
             return say(&out);

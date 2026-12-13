@@ -6,7 +6,15 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.57
+## Upgrading to 0.22.58
+
+Keep existing targets and caches. After a slow or incomplete `jato diag`, run `jato why` in the same workspace. It shows where direct checking spent time, whether Jato chose Cargo or you requested `--check`, and the reason for a fallback. A completed check includes its mode, elapsed time and incremental retry count. No logging option is required.
+
+A supervised Cargo fallback also saves its reason in `jato why --target-dir DIR` alongside the build timings. Direct checks and refusals with `--no-fallback` leave that target's last build report alone. Plain `jato why` reads the two cache history notes without waiting for compiler admission or inspecting every registered target.
+
+On Linux, `diag` waits for compiler exit through a process descriptor where available. The same soft notice and explicit `--timeout` apply on kernels where Jato has to poll for exit.
+
+### Changes in 0.22.57
 
 Keep existing targets and caches. If the index writer is busy, Jato can use the compiler options it just verified without waiting to save them. The next invocation may run the two small probes again. `jato stats --json` counts these skipped writes in `compiler_mark_busy`.
 
@@ -352,7 +360,7 @@ jato stats                  # Cache hits, saved time, budget, free space, tracke
 jato stats --storage        # Recent new bytes charged + per-target exclusive/shared bytes (btrfs fi du)
 jato stats --target-dir DIR # Measure one Cargo target, including an untracked or external target
 jato stats --json           # Machine-readable counters and permit pool status
-jato why                    # Explain per-crate misses and test outcomes from the last command
+jato why                    # Explain the last build, test run or diagnostic in this workspace
 jato why --target-dir DIR   # Read the last whole-build lookup and its timings for this target
 jato limit [SIZE|--unset]   # View or set the cache budget (e.g. `jato limit 100GiB`)
 jato memory [SIZE|--unset]  # Set uncompressed hot-tier RAM budget on non-cloning filesystems (ext4)

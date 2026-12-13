@@ -25,6 +25,38 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+/// Readable at exit even if the child finished before the first poll.
+/// Older kernels and restricted processes can still use try_wait.
+#[cfg(target_os = "linux")]
+pub(crate) fn child_exit_fd(child: &std::process::Child) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) } as RawFd;
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Recalculate the remaining timeout on a signal, rounding up to a millisecond.
+pub(crate) fn poll_until(
+    fds: &mut [libc::pollfd],
+    deadline: Option<Instant>,
+) -> std::io::Result<()> {
+    loop {
+        let millis = deadline.map_or(-1, |d| {
+            d.saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(i32::MAX as u128) as i32
+        });
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, millis) };
+        if ready >= 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 /// Changes whenever a result recorded by an earlier version could be wrong
 /// or unreadable for this one.
 const EPOCH: &str = if cfg!(target_arch = "aarch64") {

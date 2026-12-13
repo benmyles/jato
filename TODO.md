@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [ ] Compare first and repeated diagnostic phase timings on large workspaces. Separate direct plan lookup from time spent in Cargo and classify the most common fallback reasons.
+
 - [ ] Measure how often busy writers cause a repeated compiler options probe on the next edit. Record the second edit's latency as well as the first.
 - [ ] Measure skipped compiler recency batches on busy caches and check the effect on eviction of frequently reused units.
 - [ ] Separate the cost of steady sync from unrelated filesystem traffic during large parallel builds. Keep the sync deadline, retry behavior and writer serialization intact.

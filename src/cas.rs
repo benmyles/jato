@@ -506,6 +506,12 @@ pub struct PruneReport {
     pub ra_sweep: crate::sweep::SweepSummary,
 }
 
+/// Both notes must come from one snapshot, including for a busy cache.
+pub struct BuildNotes {
+    pub unrecorded: Option<(u64, String)>,
+    pub only_there: Option<(u64, String)>,
+}
+
 #[derive(Serialize)]
 pub struct Stats {
     pub permits: crate::jobs::PermitStats,
@@ -5064,6 +5070,20 @@ impl Store {
         out
     }
 
+    /// The workspace report needs only these two keys. In particular, do
+    /// not wait for compiler admission while explaining a stalled build.
+    pub fn build_notes(&self) -> Result<BuildNotes> {
+        Ok(self.notes_in(&self.env.begin_ro()?))
+    }
+
+    fn notes_in(&self, ro: &crate::mdbx::RoTxn<'_>) -> BuildNotes {
+        BuildNotes {
+            unrecorded: noted_in(ro, &self.tables, b"unrecorded"),
+            only_there: noted_in(ro, &self.tables, b"only_there"),
+        }
+    }
+
+    #[cfg(test)]
     pub fn stats(&self, recent: bool) -> Result<Stats> {
         self.stats_with_target(recent, None)
     }
@@ -5117,8 +5137,10 @@ impl Store {
                 )
             })
             .transpose()?;
-        let unrecorded = noted_in(&ro, &self.tables, b"unrecorded");
-        let only_there = noted_in(&ro, &self.tables, b"only_there");
+        let BuildNotes {
+            unrecorded,
+            only_there,
+        } = self.notes_in(&ro);
         drop(ro);
 
         // A slow filesystem or btrfs subprocess must not pin old index pages

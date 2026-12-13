@@ -390,6 +390,10 @@ fn finishes_while_writer_is_busy(p: &Project, cmd: &mut Command) -> bool {
         unsafe { libc::lockf(gate.as_raw_fd(), libc::F_TLOCK, 1) },
         0
     );
+    finishes_with_lock_held(gate, cmd)
+}
+
+fn finishes_with_lock_held(gate: fs::File, cmd: &mut Command) -> bool {
     let mut child = cmd.spawn().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
@@ -399,6 +403,34 @@ fn finishes_while_writer_is_busy(p: &Project, cmd: &mut Command) -> bool {
     drop(gate);
     assert!(child.wait().unwrap().success());
     returned.is_some()
+}
+
+#[test]
+fn why_reads_build_history_without_taking_compiler_admission() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(&["check", "-q"]);
+    let jobs = p.temp.path().join("cache/locks/jobs");
+    fs::create_dir_all(jobs.join("waiting")).unwrap();
+    let admission = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(jobs.join("admission.lock"))
+        .unwrap();
+    admission.lock().unwrap();
+    let path = p.temp.path().join("report");
+    let returned = finishes_with_lock_held(
+        admission,
+        p.command()
+            .arg("why")
+            .stdout(fs::File::create(&path).unwrap()),
+    );
+    let report = fs::read_to_string(path).unwrap();
+    assert!(returned && report.contains("Cargo check\n"), "{report}");
+    assert!(report.contains("Last build recorded cleanly"), "{report}");
 }
 
 #[test]
@@ -13459,12 +13491,68 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = success(cmd_in(&repo).arg("why"));
+    let report = String::from_utf8(report.stdout).unwrap();
+    assert!(
+        report
+            .contains("Cargo fallback: structural guard file changed package=db crate=db kind=lib"),
+        "{report}"
+    );
+    assert!(!report.contains("users posts items"), "{report}");
     assert_eq!(val["guard_path"], "crates/db/build.rs", "{val}");
     assert_eq!(val["mode"], "check", "{val}");
     assert_eq!(
         val["fallback_reason"], "structural guard file changed",
         "{val}"
     );
+}
+
+#[test]
+fn diag_reports_the_decision_to_run_cargo_and_preserves_the_build() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let why = || String::from_utf8(p.run(&["why"]).stdout).unwrap();
+    let target = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    let diag = ["diag", "--no-fallback", "src/main.rs"];
+    let cold = p.command().args(diag).output().unwrap();
+    assert_eq!(cold.status.code(), Some(2), "{cold:?}");
+    let first = why();
+    assert!(first.contains("Jato diag\n"), "{first}");
+    assert!(first.contains("[diag] phase=plans elapsed_ms="), "{first}");
+    assert!(
+        first.contains("incomplete: no recorded CheckPlan"),
+        "{first}"
+    );
+    assert!(target().contains("No retained Jato build report"));
+
+    p.run(&["diag", "src/main.rs"]);
+    let built = target();
+    for report in [why(), built.clone()] {
+        assert!(
+            report.contains("[diag] Cargo fallback: no recorded CheckPlan"),
+            "{report}"
+        );
+        assert!(report.contains("before_cargo_ms="), "{report}");
+        assert!(report.contains("[cargo] build setup_ms="), "{report}");
+    }
+    p.run(&diag);
+    let direct = why();
+    assert!(direct.contains("mode=rustc-direct"), "{direct}");
+    assert!(!direct.contains("Cargo fallback"), "{direct}");
+    assert_eq!(target(), built);
+
+    p.run(&["diag", "--check", "src/main.rs"]);
+    let forced = why();
+    assert!(forced.contains("Cargo requested by --check"), "{forced}");
+    assert!(!forced.contains("Cargo fallback"), "{forced}");
+
+    p.run(&["check"]);
+    for report in [why(), target()] {
+        assert!(report.contains("Cargo check\n"), "{report}");
+        assert!(!report.contains("[diag]"), "{report}");
+    }
 }
 
 #[test]
@@ -17841,6 +17929,14 @@ fn diag_falls_back_when_upstream_workspace_crate_lacks_lib_check_plan() {
     assert_eq!(
         v["fallback_reason"], "missing upstream workspace CheckPlan",
         "{v}"
+    );
+    let report = success(&mut jato_cmd(&["why"]));
+    let report = String::from_utf8(report.stdout).unwrap();
+    assert!(
+        report.contains(
+            "Cargo fallback: missing upstream workspace CheckPlan upstream_crate=core_lib"
+        ),
+        "{report}"
     );
     assert_eq!(v["upstream_crate"], "core_lib");
     // The fallback populated `core_lib (lib)`'s CheckPlan, so the next diag runs direct.

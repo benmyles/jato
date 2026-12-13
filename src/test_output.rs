@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
@@ -101,11 +101,6 @@ fn poll(fds: &mut [libc::pollfd], millis: i32) -> io::Result<()> {
     Ok(())
 }
 
-fn pidfd(pid: u32) -> Option<OwnedFd> {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as RawFd;
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
 pub fn capture(
     mut child: Child,
     label: &str,
@@ -133,7 +128,7 @@ pub fn capture(
                 },
             )?,
         ];
-        let process = pidfd(child.id());
+        let process = crate::command::child_exit_fd(&child);
         let mut end = None;
         let mut status = None;
         let mut inherited = false;

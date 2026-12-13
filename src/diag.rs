@@ -4465,6 +4465,25 @@ impl DiagFallback {
         }
     }
 
+    /// Keep the structural reason and the responsible crate. Never copy
+    /// compiler output, environment values or editor buffers to the report.
+    fn summary(&self) -> String {
+        let mut text = self.reason.to_owned();
+        if let Some(name) = &self.upstream_crate {
+            text.push_str(&format!(" upstream_crate={name}"));
+        }
+        if let Some(guard) = &self.guard {
+            text.push_str(&format!(
+                " package={} crate={} kind={}",
+                guard.package, guard.crate_name, guard.kind
+            ));
+        }
+        if let Some(compiler) = &self.compiler {
+            text.push_str(&format!(" target={}", compiler.target));
+        }
+        text
+    }
+
     fn add_to(&self, payload: &mut serde_json::Value) {
         payload["fallback_reason"] = json!(self.reason);
         if let Some(name) = &self.upstream_crate {
@@ -5544,6 +5563,58 @@ fn format_slow_notice(tool_label: &str, elapsed_secs: u64, load1: f64, cpus: usi
     }
 }
 
+fn wait_for_diagnostic(
+    child: &mut std::process::Child,
+    budget: &DiagBudget,
+    mut completion: Option<std::os::fd::OwnedFd>,
+) -> Result<ExitStatus> {
+    use std::os::fd::AsRawFd;
+    let deadline = budget
+        .hard_deadline
+        .map(|(at, _)| at)
+        .or_else(|| budget.started.checked_add(budget.slow_goal));
+    loop {
+        // Always collect an already-exited child before applying the deadline.
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if let Some((end, secs)) = budget.hard_deadline {
+            if Instant::now() >= end {
+                // capture_command_with_budget starts a dedicated process group.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "timed out after {secs} s checking with rustc. Compiler verification is incomplete."
+                );
+            }
+        } else {
+            budget.maybe_report_slow();
+            if budget.was_slow_reported() {
+                return Ok(child.wait()?);
+            }
+        }
+        if let Some(fd) = &completion {
+            let mut pfd = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if crate::command::poll_until(std::slice::from_mut(&mut pfd), deadline).is_ok()
+                && pfd.revents & (libc::POLLNVAL | libc::POLLERR) == 0
+            {
+                continue;
+            }
+            // A failed poll must never abandon the child or spin on a bad fd.
+            completion = None;
+        }
+        let interval = Duration::from_millis(15);
+        thread::sleep(deadline.map_or(interval, |at| {
+            at.saturating_duration_since(Instant::now()).min(interval)
+        }));
+    }
+}
+
 fn capture_command_with_budget(
     mut cmd: Command,
     cwd: &Path,
@@ -5559,32 +5630,8 @@ fn capture_command_with_budget(
     let mut child = cmd.spawn().context(crate::overlay::CompilerStart(
         "starting compiler for diagnostics",
     ))?;
-    let status = if budget.hard_deadline.is_none() && budget.was_slow_reported() {
-        child.wait()?
-    } else {
-        loop {
-            if let Some(st) = child.try_wait()? {
-                break st;
-            }
-            if let Some((deadline, timeout_secs)) = budget.hard_deadline {
-                if Instant::now() >= deadline {
-                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!(
-                        "timed out after {} s checking with rustc. Compiler verification is incomplete.",
-                        timeout_secs
-                    );
-                }
-            } else {
-                budget.maybe_report_slow();
-                if budget.was_slow_reported() {
-                    break child.wait()?;
-                }
-            }
-            thread::sleep(Duration::from_millis(15));
-        }
-    };
+    let completion = crate::command::child_exit_fd(&child);
+    let status = wait_for_diagnostic(&mut child, budget, completion)?;
     stdout.rewind()?;
     stderr.rewind()?;
     let mut out_bytes = Vec::new();
@@ -5615,14 +5662,13 @@ impl DirectTrace {
     }
 
     fn report(&self) {
-        crate::command::log(
-            "diag",
-            format_args!(
-                "phase={} elapsed_ms={}",
-                self.phase,
-                self.since.elapsed().as_millis()
-            ),
+        let line = format!(
+            "phase={} elapsed_ms={}",
+            self.phase,
+            self.since.elapsed().as_millis()
         );
+        crate::command::log("diag", &line);
+        crate::why::event("diag", &line);
     }
 }
 
@@ -7961,6 +8007,7 @@ fn run_cargo_once(
     let run = |scratch: Option<&Path>| {
         budget.check_before_step()?;
         let mut cmd = Command::new(&exe);
+        crate::why::pass_diagnostic(&mut cmd);
         if let Some(parent) = scratch {
             cmd.arg("__diag-retry").arg(parent);
         }
@@ -7984,6 +8031,8 @@ fn run_cargo_once(
         }
         capture_command_with_budget(cmd, workspace_root, budget)
     };
+    let cargo = if want_clippy { "clippy" } else { "check" };
+    crate::why::event("diag", &format!("Cargo {cargo} all_targets={all_targets}"));
     let mut captured = run(None)?;
     if !captured.0.success() && incremental_ice(&captured.1, true) {
         crate::command::log(
@@ -8550,6 +8599,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         bail!("`--no-deps` is only supported with `--clippy`");
     }
 
+    crate::why::begin("diag");
     let budget = DiagBudget::from_cli(started, timeout_secs, want_clippy);
     let cwd = env::current_dir()?;
     let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
@@ -8659,6 +8709,14 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 }
             }
         };
+        let decision = match &fallback {
+            Some(f) => format!("Cargo fallback: {}", f.summary()),
+            None => "Cargo requested by --check".to_owned(),
+        };
+        crate::why::diagnostic_decision(&format!(
+            "{decision} before_cargo_ms={}",
+            started.elapsed().as_millis()
+        ));
         let force_all_targets = matches!(
             fallback.as_ref().map(|f| f.reason),
             Some("missing upstream workspace CheckPlan" | "missing test-harness CheckPlan")
@@ -8694,6 +8752,14 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let run = match run_res? {
         DirectOutcome::Complete(run) => run,
         DirectOutcome::Fallback(fallback) => {
+            crate::why::event(
+                "diag",
+                &format!(
+                    "incomplete: {} elapsed_ms={}",
+                    fallback.summary(),
+                    started.elapsed().as_millis()
+                ),
+            );
             if json_out {
                 let mut payload = json!({
                     "workspace": workspace_root,
@@ -8766,6 +8832,13 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let errors = run.diags.iter().filter(|d| d.severity == "error").count();
     let warnings = run.diags.iter().filter(|d| d.severity == "warning").count();
     let elapsed_ms = started.elapsed().as_millis() as u64;
+    crate::why::event(
+        "diag",
+        &format!(
+            "mode={} elapsed_ms={elapsed_ms} errors={errors} warnings={warnings} incremental_retries={retries}",
+            run.mode_tag
+        ),
+    );
 
     if json_out {
         let mut payload = json!({
@@ -9812,6 +9885,27 @@ exclude = ["crates/skipped"]
         let (st2, out2, _) = capture_command_with_budget(cmd2, Path::new("/"), &budget).unwrap();
         assert!(st2.success());
         assert_eq!(out2, b"second-ok");
+    }
+
+    #[test]
+    fn diag_budget_collects_nonzero_exit_with_or_without_pidfd() {
+        for use_fd in [true, false] {
+            let budget = DiagBudget::new(Instant::now(), Some(10), Duration::ZERO, "rustc");
+            let mut child = Command::new("sh")
+                .args(["-c", "exit 7"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let fd = if use_fd {
+                crate::command::child_exit_fd(&child)
+            } else {
+                None
+            };
+            let status = wait_for_diagnostic(&mut child, &budget, fd).unwrap();
+            assert_eq!(status.code(), Some(7));
+            assert!(!budget.was_slow_reported());
+            assert_eq!(child.try_wait().unwrap(), Some(status));
+        }
     }
 
     #[test]

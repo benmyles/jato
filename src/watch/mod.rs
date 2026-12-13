@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -198,12 +198,7 @@ impl Job {
         cmd.arg("cargo").args(args);
         let child = cmd.process_group(0).spawn().context("starting jato job")?;
         #[cfg(target_os = "linux")]
-        let completion = {
-            // A pidfd becomes readable at exit, even if Cargo finished before
-            // poll starts. It stays associated with this particular child.
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) } as i32;
-            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
-        };
+        let completion = crate::command::child_exit_fd(&child);
         #[cfg(not(target_os = "linux"))]
         let completion = None;
         Ok(Self {
@@ -227,7 +222,7 @@ impl Job {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let _ = poll(std::slice::from_mut(&mut pfd), Some(deadline));
+            let _ = crate::command::poll_until(std::slice::from_mut(&mut pfd), Some(deadline));
         } else {
             while Instant::now() < deadline {
                 if self.child.try_wait().ok().flatten().is_some() {
@@ -240,25 +235,6 @@ impl Job {
             libc::kill(group, libc::SIGKILL);
         }
         let _ = self.child.wait();
-    }
-}
-
-fn poll(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> std::io::Result<()> {
-    loop {
-        let millis = deadline.map_or(-1, |d| {
-            d.saturating_duration_since(Instant::now())
-                .as_nanos()
-                .div_ceil(1_000_000)
-                .min(i32::MAX as u128) as i32
-        });
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, millis) };
-        if ready >= 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(err);
-        }
     }
 }
 
@@ -290,7 +266,7 @@ fn wait(
             revents: 0,
         },
     ];
-    poll(&mut fds, deadline)?;
+    crate::command::poll_until(&mut fds, deadline)?;
     if fds[0].revents != 0 {
         let _ = receiver.recv(&mut [0]);
     }

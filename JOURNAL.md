@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.58
+
+Two slow diagnostics left only a Cargo miss. Keep the decision in the workspace report and carry it to supervised Cargo target reports. Include phase timings and the number of incremental retries. A direct check leaves the last target build intact.
+
+Wait on compiler exit using the same Linux process descriptors as tests and the watcher. Preserve the soft notice, hard deadline, exit status and fallback on hosts without process descriptors. Read the two cache history notes for `why` in one snapshot without sampling compiler permits, probing clones or inspecting other targets.
+
+On a 64-CPU x86_64 EPYC 9354 running Linux 7.3.4 and Btrfs at one-minute load 85, alternated optimized 0.22.57 and 0.22.58 on separate one-library Git projects and private caches. Rust 1.100.1 dev profile, one warm-up pair then 12 edits creating E0308 and 12 fixes each. Median direct diagnostic time went from 52.4 to 46.7 ms on errors and 37.6 to 31.1 ms on fixes. Five runs of `bench/feedback.py` with 0.22.58 gave medians of 81.3 ms to a diagnostic and 18.1 ms to a green workspace.
+
 ## 2026-12-13 · Jato 0.22.57
 
 Wait for both incremental probes before reading their headers or releasing their files. Reject a cached mark if its header length disagrees with rustc's. When another writer owns the index, use the verified mark immediately and leave the next command to probe again. A separate regression showed that publication could backdate a new entry by its entire writer wait. Sample the clock after admission.
