@@ -6,7 +6,13 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.56
+## Upgrading to 0.22.57
+
+Keep existing targets and caches. If the index writer is busy, Jato can use the compiler options it just verified without waiting to save them. The next invocation may run the two small probes again. `jato stats --json` counts these skipped writes in `compiler_mark_busy`.
+
+Compilations, diagnostics and focused tests now wait for every probe they started before removing its files. Jato rejects a cached options mark if the recorded header length disagrees with the compiler's version field. Newly published results start aging for eviction after Jato acquires the index writer.
+
+### Changes in 0.22.56
 
 Keep existing caches and targets. When a build or a focused test falls back to Cargo, counting the reason no longer waits for the cache index writer. Slow diagnostics and scratch cleanup use the same shared counters. `jato stats` includes counts from earlier releases.
 

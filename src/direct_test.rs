@@ -2216,68 +2216,13 @@ fn direct_inc_identity(
         workspace_root.join(&plan.cwd)
     };
 
-    let mut running = Vec::with_capacity(2);
-    for other in [false, true] {
-        let dir = scratch.join(if other { "other" } else { "same" });
-        let out = dir.join("out");
-        let state = dir.join("state");
-        fs::create_dir_all(&out).ok()?;
-        fs::create_dir_all(&state).ok()?;
+    let id = IncIdentity::probe(scratch, || {
         let mut cmd = Command::new(&plan.program);
         cmd.env_clear();
         crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, reloc_roots);
-        cmd.args(&base_argv);
-        if other {
-            cmd.arg("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
-        }
-        cmd.arg("--out-dir")
-            .arg(&out)
-            .arg("-C")
-            .arg(format!("incremental={}", state.display()))
-            .current_dir(&run_cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = cmd.spawn().ok()?;
-        running.push((child, state));
-    }
-
-    let mut parsed = Vec::with_capacity(2);
-    for (mut child, state) in running {
-        if !child.wait().is_ok_and(|st| st.success()) {
-            return None;
-        }
-        let mut dirs = fs::read_dir(&state)
-            .ok()?
-            .flatten()
-            .filter(|e| e.path().is_dir());
-        let entry = dirs.next()?;
-        if dirs.next().is_some() {
-            return None;
-        }
-        let dir_name = entry.file_name().to_str()?.to_owned();
-        let (_, _, sess) = newest_completed_session(&entry.path())?;
-        let mut start = vec![0u8; 7 + 255 + 8];
-        let n = File::open(sess.join("dep-graph.bin"))
-            .ok()?
-            .read(&mut start)
-            .ok()?;
-        start.truncate(n);
-        parsed.push((dir_name, start));
-    }
-    if parsed.len() != 2 || parsed[0].0 != parsed[1].0 {
-        return None;
-    }
-    let (header, mark) = crate::command::state_header(&parsed[0].1)?;
-    let (other_header, other_mark) = crate::command::state_header(&parsed[1].1)?;
-    if header != other_header || mark == other_mark {
-        return None;
-    }
-    let id = IncIdentity {
-        dir_name: parsed[0].0.clone(),
-        header: header.to_vec(),
-        mark: mark.try_into().ok()?,
-    };
+        cmd.args(&base_argv).current_dir(&run_cwd);
+        cmd
+    })?;
     if let Some(encoded) = id.encode() {
         store.put_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes(), &encoded);
     }

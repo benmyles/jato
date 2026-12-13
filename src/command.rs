@@ -8046,16 +8046,18 @@ fn options_mark_key(job: &Job) -> Option<String> {
 
 fn read_options_mark_cache(store: &Store, key: &str) -> Option<(Vec<u8>, [u8; 8])> {
     let (_, bytes) = store.get_aux(crate::index::AUX_KIND_MARK, key.as_bytes())?;
-    if bytes.len() < 10 {
+    decode_options_mark(&bytes)
+}
+
+/// The cached length and rustc's version length must agree before either
+/// can be used as an offset for writing the options mark.
+pub(crate) fn decode_options_mark(bytes: &[u8]) -> Option<(Vec<u8>, [u8; 8])> {
+    let len = u16::from_le_bytes(*bytes.first_chunk()?) as usize;
+    let (header, mark) = state_header(&bytes[2..])?;
+    if len != header.len() || bytes.len() != 2 + len + mark.len() {
         return None;
     }
-    let hlen = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-    if bytes.len() == 2 + hlen + 8 && hlen >= 7 && &bytes[2..6] == b"RSIC" {
-        let header = bytes[2..2 + hlen].to_vec();
-        let mark: [u8; 8] = bytes[2 + hlen..].try_into().ok()?;
-        return Some((header, mark));
-    }
-    None
+    Some((header.to_vec(), mark.try_into().ok()?))
 }
 
 fn write_options_mark_cache(store: &Store, key: &str, header: &[u8], mark: &[u8; 8]) {
@@ -8067,6 +8069,31 @@ fn write_options_mark_cache(store: &Store, key: &str, header: &[u8], mark: &[u8;
     buf.extend_from_slice(header);
     buf.extend_from_slice(mark);
     store.put_aux(crate::index::AUX_KIND_MARK, key.as_bytes(), &buf);
+}
+
+/// Prepare both commands before launching either. Wait for every started
+/// compiler before examining its files or releasing the scratch directory,
+/// including when the other spawn fails or one compiler rejects its options.
+pub(crate) fn run_mark_probes(
+    scratch: &Path,
+    prepare: impl Fn(&Path, bool) -> Option<Command>,
+) -> Option<[PathBuf; 2]> {
+    let dirs = [scratch.join("same"), scratch.join("other")];
+    let command = |dir: &Path, other| {
+        fs::create_dir_all(dir.join("out")).ok()?;
+        let mut cmd = prepare(dir, other)?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Some(cmd)
+    };
+    let mut same = command(&dirs[0], false)?;
+    let mut other = command(&dirs[1], true)?;
+    let mut same = same.spawn().ok()?;
+    let other = other.spawn();
+    let first = same.wait();
+    let second = other.ok()?.wait();
+    (first.ok()?.success() && second.ok()?.success()).then_some(dirs)
 }
 
 /// What the compiler writes for this command's options at the start of its
@@ -8097,53 +8124,30 @@ fn options_mark(job: &Job, cache_dir: &Path) -> Option<(Vec<u8>, [u8; 8])> {
         "//! Compiled to learn about the compiler.\n#![allow(warnings)]\nfn main() {}\n",
     )
     .ok()?;
-    // Both at once: each is a compiler starting up and little more.
-    let mut running = Vec::new();
-    for other in [false, true] {
-        let dir = scratch.join(if other { "other" } else { "same" });
-        fs::create_dir_all(dir.join("out")).ok()?;
-        let argv = job.probe(&source, &dir, other)?;
-        let mut probe_cmd = Command::new(&argv[0]);
-        probe_cmd
-            .args(&argv[1..])
+    let [same, other] = run_mark_probes(scratch, |dir, other| {
+        let argv = job.probe(&source, dir, other)?;
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..])
             .current_dir(&job.request.cwd)
             .env_clear()
-            .envs(&job.request.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .envs(&job.request.env);
         if let Some((real, mp)) = job.mounted() {
-            crate::mount::attach(&mut probe_cmd, real, mp).ok()?;
+            crate::mount::attach(&mut cmd, real, mp).ok()?;
         }
-        let child = probe_cmd.spawn().ok()?;
-        running.push((child, dir));
-    }
-    let mut starts = Vec::new();
-    let mut failed = false;
-    for (mut child, dir) in running {
-        failed |= !child.wait().is_ok_and(|status| status.success());
-        if failed {
-            continue;
-        }
-        let read = || {
-            let crate_dir = fs::read_dir(dir.join("state"))
-                .ok()?
-                .flatten()
-                .next()?
-                .path();
-            let graph = finished_session(&crate_dir)?.join("dep-graph.bin");
-            let mut start = vec![0u8; 7 + 255 + 8];
-            let n = fs::File::open(graph).ok()?.read(&mut start).ok()?;
-            start.truncate(n);
-            Some(start)
-        };
-        starts.push(read()?);
-    }
-    if failed {
-        return None;
-    }
-    let (header, mark) = state_header(&starts[0])?;
-    let (other_header, other_mark) = state_header(&starts[1])?;
+        Some(cmd)
+    })?;
+    let read = |dir: PathBuf| {
+        let crate_dir = fs::read_dir(dir.join("state")).ok()?.next()?.ok()?.path();
+        let graph = finished_session(&crate_dir)?.join("dep-graph.bin");
+        let mut start = vec![0u8; 7 + 255 + 8];
+        let n = fs::File::open(graph).ok()?.read(&mut start).ok()?;
+        start.truncate(n);
+        Some(start)
+    };
+    let same = read(same)?;
+    let other = read(other)?;
+    let (header, mark) = state_header(&same)?;
+    let (other_header, other_mark) = state_header(&other)?;
     (header == other_header && mark != other_mark)
         .then(|| (header.to_vec(), <[u8; 8]>::try_from(mark).unwrap()))
 }
@@ -9284,6 +9288,66 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_mark_probes_reap_both_children_on_failure() {
+        for failure in ["prepare", "spawn", "first", "second", "neither"] {
+            let root = tempfile::tempdir().unwrap();
+            let result = run_mark_probes(root.path(), |dir, other| {
+                if other && failure == "prepare" {
+                    return None;
+                }
+                if other && failure == "spawn" {
+                    return Some(Command::new(dir.join("no-such-compiler")));
+                }
+                let mut cmd = Command::new("sh");
+                let fail = failure == if other { "second" } else { "first" };
+                cmd.current_dir(dir).args([
+                    "-c",
+                    "echo $$ > pid; exit \"$1\"",
+                    "probe",
+                    if fail { "1" } else { "0" },
+                ]);
+                Some(cmd)
+            });
+            assert_eq!(result.is_some(), failure == "neither");
+            for name in ["same", "other"] {
+                let path = root.path().join(name).join("pid");
+                if failure == "prepare" || (failure == "spawn" && name == "other") {
+                    assert!(!path.exists());
+                    continue;
+                }
+                let pid = fs::read_to_string(path).unwrap().trim().parse().unwrap();
+                // This exact child must already have been waited for, even
+                // when it finished too quickly to see it still running.
+                let rc = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+                assert_eq!(rc, -1, "{failure}, {name}");
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiler_mark_cache_requires_the_exact_rustc_header_length() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open_at(root.path().join("cache")).unwrap();
+        let mark = *b"12345678";
+        let header = b"RSIC\x01\x00\x03abc";
+        write_options_mark_cache(&store, "valid", header, &mark);
+        assert_eq!(
+            read_options_mark_cache(&store, "valid"),
+            Some((header.to_vec(), mark))
+        );
+        for len in [2, 4] {
+            let mut broken = *header;
+            broken[6] = len;
+            write_options_mark_cache(&store, "broken", &broken, &mark);
+            assert!(read_options_mark_cache(&store, "broken").is_none());
+        }
+    }
 
     #[test]
     fn only_one_checkout_prepares_the_same_retained_session() {

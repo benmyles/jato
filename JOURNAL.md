@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.57
+
+Wait for both incremental probes before reading their headers or releasing their files. Reject a cached mark if its header length disagrees with rustc's. When another writer owns the index, use the verified mark immediately and leave the next command to probe again. A separate regression showed that publication could backdate a new entry by its entire writer wait. Sample the clock after admission.
+
+Compared three pairs of one-library Git projects with isolated caches and targets. Alternated the starting version. On x86_64 Linux 7.3.4, Btrfs, 64 logical CPUs, Rust 1.100.1, dev profile, one-minute load 123 to 156, ran `check --all-targets` and three module edits with `diag --no-fallback`. Held each private writer for up to four seconds on the first edit. All checks ran directly. Published 0.22.56 waited 3.85 to 3.98 seconds for the writer. The new build finished while the lock was held in 1.371, 0.366 and 0.422 seconds. The second edit paid for probing again and saved the answer in all three runs. The third required no index writes. This measures an induced wait on a small project.
+
 ## 2026-12-13 · Jato 0.22.56
 
 The counter for a populated target going back to Cargo used shared memory. The counter for the reason took the index writer before Cargo could start. Move the remaining handoff, direct test, slow diagnostic and scratch expiry counts into the reserved header space. Keep the previous slot offsets and include the older index totals. At compiler shutdown, skip a batch of last-use times when the writer is busy. Keep required run markers and counters together.

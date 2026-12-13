@@ -163,6 +163,8 @@ When Cargo prints `Finished` long before Jato returns, save `jato why --target-d
 
 On 0.22.46 or newer, if `flush_stores_ms` dominates, save `flush_pending`, `flush_batches`, `flush_wait_ms` and `flush_failed_batches` from the same line. The wait for batch writers is included in the flush time. A failed batch retries its updates individually when stores close.
 
+From 0.22.57, `compiler_mark_busy` in `jato stats --json` counts times Jato used the compiler options it had just verified and skipped saving them because the index writer was busy. A later edit may run two short compiler probes again. Keep the target and cache.
+
 From 0.22.56, `flush_skipped_recency_batches` means the writer was busy and Jato skipped refreshing last-use times. A later hit can refresh them. For a handoff to Cargo, distinguish a missing entry (`left_to_cargo_evicted`) from a record Jato could not read or verify (`left_to_cargo_unreadable`) or one with no compiler units (`left_to_cargo_no_parts`). The missing entry alone cannot tell you whether the cache reached its size limit.
 
 On 0.22.44 or newer, if `join_recorders_ms` dominates, save the final `unit recording`, `state recording` and `[state-links]` lines from a private `JATO_LOG`. Link preparation happens before the writer lock. Its `link_us` is already included in `publish_ms`. A concurrent publisher can save the incremental session for other checkouts while each build keeps its own outputs.

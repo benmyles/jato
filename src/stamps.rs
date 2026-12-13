@@ -183,6 +183,7 @@ pub const COUNTER_NAMES: &[&str] = &[
     "dt_fb_rustc_inc",
     "dt_fb_rustc_failed",
     "dt_fb_other",
+    "compiler_mark_busy",
 ];
 
 // All v3 stores reserve and initially zero the full header page.
@@ -917,6 +918,7 @@ mod tests {
         assert_eq!(counter_slot("dt_fb_rustc_inc"), Some(132));
         assert_eq!(counter_slot("dt_fb_rustc_failed"), Some(133));
         assert_eq!(counter_slot("dt_fb_other"), Some(134));
+        assert_eq!(counter_slot("compiler_mark_busy"), Some(135));
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());
     }

@@ -25,6 +25,55 @@ pub(crate) struct IncIdentity {
 }
 
 impl IncIdentity {
+    /// Direct diagnostics and tests need the same crate directory name,
+    /// header and options mark checks. Only the base rustc command differs.
+    pub fn probe(scratch: &Path, compiler: impl Fn() -> Command) -> Option<Self> {
+        let [same, other] = crate::command::run_mark_probes(scratch, |dir, other| {
+            let state = dir.join("state");
+            fs::create_dir_all(&state).ok()?;
+            let mut cmd = compiler();
+            if other {
+                cmd.arg("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
+            }
+            cmd.arg("--out-dir")
+                .arg(dir.join("out"))
+                .arg("-C")
+                .arg(format!("incremental={}", state.display()));
+            Some(cmd)
+        })?;
+        let read = |dir: PathBuf| {
+            let mut dirs = fs::read_dir(dir.join("state"))
+                .ok()?
+                .flatten()
+                .filter(|e| e.path().is_dir());
+            let entry = dirs.next()?;
+            if dirs.next().is_some() {
+                return None;
+            }
+            let dir_name = entry.file_name().to_str()?.to_owned();
+            let (_, _, sess) = crate::diag::newest_completed_session(&entry.path())?;
+            let mut start = vec![0u8; 7 + 255 + 8];
+            let n = fs::File::open(sess.join("dep-graph.bin"))
+                .ok()?
+                .read(&mut start)
+                .ok()?;
+            start.truncate(n);
+            Some((dir_name, start))
+        };
+        let (dir_name, same) = read(same)?;
+        let (other_dir, other) = read(other)?;
+        let (header, mark) = crate::command::state_header(&same)?;
+        let (other_header, other_mark) = crate::command::state_header(&other)?;
+        if dir_name != other_dir || header != other_header || mark == other_mark {
+            return None;
+        }
+        Some(Self {
+            dir_name,
+            header: header.to_vec(),
+            mark: mark.try_into().ok()?,
+        })
+    }
+
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 4 {
             return None;
@@ -37,19 +86,11 @@ impl IncIdentity {
         {
             return None;
         }
-        let rest = rest.get(dlen..)?;
-        if rest.len() < 2 {
-            return None;
-        }
-        let hlen = u16::from_le_bytes([rest[0], rest[1]]) as usize;
-        let rest = rest.get(2..)?;
-        if rest.len() != hlen + 8 || hlen < 7 || rest.get(..4) != Some(b"RSIC") {
-            return None;
-        }
+        let (header, mark) = crate::command::decode_options_mark(rest.get(dlen..)?)?;
         Some(Self {
             dir_name,
-            header: rest[..hlen].to_vec(),
-            mark: rest[hlen..].try_into().ok()?,
+            header,
+            mark,
         })
     }
 
@@ -683,13 +724,27 @@ mod tests {
         ] {
             let bad = IncIdentity {
                 dir_name: name.to_owned(),
-                header: b"RSIC123".to_vec(),
+                header: b"RSIC\x01\x00\x00".to_vec(),
                 mark: [0; 8],
             };
             assert!(
                 IncIdentity::decode(&bad.encode().unwrap()).is_none(),
                 "{name:?}"
             );
+        }
+    }
+
+    #[test]
+    fn compiler_mark_identity_rejects_inconsistent_version_lengths() {
+        let mut identity = IncIdentity {
+            dir_name: "demo-123".into(),
+            header: b"RSIC\x01\x00\x03abc".to_vec(),
+            mark: *b"12345678",
+        };
+        assert!(IncIdentity::decode(&identity.encode().unwrap()).is_some());
+        for len in [2, 4] {
+            identity.header[6] = len;
+            assert!(IncIdentity::decode(&identity.encode().unwrap()).is_none());
         }
     }
 

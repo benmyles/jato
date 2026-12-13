@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [ ] Measure how often busy writers cause a repeated compiler options probe on the next edit. Record the second edit's latency as well as the first.
 - [ ] Measure skipped compiler recency batches on busy caches and check the effect on eviction of frequently reused units.
 - [ ] Separate the cost of steady sync from unrelated filesystem traffic during large parallel builds. Keep the sync deadline, retry behavior and writer serialization intact.
 
@@ -55,6 +56,12 @@
 
 - [ ] Check direct test unit sharing on a cold sibling after a body edit. Verify the scanner’s per-path flags, stderr, source guards and materialized dependencies before sharing a compiled unit.
 - [ ] Measure the cost of repeated test execution across locations. Keep the location and caller’s literal strings observable to tests.
+
+## 0.22.57
+
+- [x] Reap both incremental compiler probes even when one fails to start or returns an error. Reject cached marks with inconsistent header lengths.
+- [x] Skip saving a verified compiler options mark while the writer is busy and count the skipped writes. Keep the probes that other compilers wait on serialized.
+- [x] Set the age of local and remote publications after acquiring the writer. Test the order of writer admission and the recorded last-use time.
 
 ## 0.22.56
 

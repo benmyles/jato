@@ -1687,9 +1687,23 @@ impl Store {
     }
 
     pub fn put_aux(&self, kind: u8, key: &[u8], payload: &[u8]) {
-        let now_secs = now() / 1_000_000;
         let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir, "aux")?;
+            // The caller already has the verified compiler options mark.
+            // A later invocation can probe again. Other auxiliary writes can
+            // have waiters or invalidate a previous answer, so keep those.
+            let mut wg = if kind == index::AUX_KIND_MARK {
+                let Some(writer) = WriteGuard::try_begin(&self.env, &self.dir, "aux")? else {
+                    self.stamps.add_counter(
+                        crate::stamps::counter_slot("compiler_mark_busy").unwrap(),
+                        1,
+                    );
+                    return Ok(());
+                };
+                writer
+            } else {
+                WriteGuard::begin(&self.env, &self.dir, "aux")?
+            };
+            let now_secs = now() / 1_000_000;
             index::aux_put(&mut wg.tx, &self.tables, kind, key, now_secs, payload)?;
             wg.commit_synced(&self.env, &self.stamps)
         })();
@@ -2253,8 +2267,8 @@ impl Store {
         }
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
-        let time = now();
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "remote_publish")?;
+        let time = now();
         if wg.tx.exists(self.tables.entries, key)? {
             for (_, tmp, ..) in fetched {
                 let _ = fs::remove_file(tmp);
@@ -2480,9 +2494,9 @@ impl Store {
         let Some(key) = index::encode_target_path(target) else {
             return;
         };
-        let now_secs = now() / 1_000_000;
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "target_usage")?;
+            let now_secs = now() / 1_000_000;
             index::record_target(&mut wg.tx, &self.tables, &key, dirs, bytes, now_secs, swept)?;
             index::expire_targets(&mut wg.tx, &self.tables, now_secs)?;
             wg.commit_synced(&self.env, &self.stamps)
@@ -4554,13 +4568,15 @@ impl Store {
                 }
                 Ok(())
             };
-        let time = now();
         let mut wg = if self.standalone_probe {
             WriteGuard::try_begin(&self.env, &self.dir, "publish")?
                 .context("index writer busy during compiler version query")?
         } else {
             WriteGuard::begin(&self.env, &self.dir, "publish")?
         };
+        // The writer queue can outlast the entire eviction protection
+        // interval. Start the entry's age only once we can publish it.
+        let time = now();
         let mut guard = CommitGuard::new();
         let mut placed = HashSet::with_capacity(prepared.len());
         for object in prepared {
@@ -4923,12 +4939,12 @@ impl Store {
             None => self.budget()?,
         };
         let dir = self.dir.clone();
-        let time = now();
         let evicted = {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "prune")?;
             // Sweep against the committed view. After trimming, an old
             // object could look stray even though an abort still needs it.
             sweep_strays(&wg.tx, &self.tables, &dir)?;
+            let time = now();
             let evicted =
                 evict_with_headroom(&mut wg.tx, &self.tables, &dir, limit, limit, false, time)?;
             index::expire_old_ran(
@@ -6529,6 +6545,83 @@ mod tests {
         for name in names {
             assert_eq!(stats.counters[name], 7, "{name}");
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn publishing_uses_the_time_after_writer_admission() {
+        use inotify::{Inotify, WatchMask};
+        use std::time::Instant;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let mut store = Store::at(dir.clone()).unwrap();
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let manifest = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        let gate = crate::ofd_lock::OfdLock::lock(&dir, "index-writer", 0).unwrap();
+        let mut watch = Inotify::init().unwrap();
+        watch
+            .watches()
+            .add(dir.join("locks/index-writer.lock"), WatchMask::OPEN)
+            .unwrap();
+        let holder = std::thread::spawn(move || {
+            // Wait for publication to request this private writer. The only
+            // time comparison is the ordering of admission and the LRU row.
+            let start = Instant::now();
+            let mut buf = [0; 1024];
+            loop {
+                match watch.read_events(&mut buf) {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("{e}"),
+                }
+                assert!(start.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let released = now();
+            drop(gate);
+            released
+        });
+        let key = store
+            .commit("rustc", &[1; 32], &manifest, &detail, 1, &mut [])
+            .unwrap()
+            .unwrap();
+        let released = holder.join().unwrap();
+        let entry = store.entry(&key).unwrap().unwrap();
+        assert!(entry.used >= released, "{} < {released}", entry.used);
+    }
+
+    #[test]
+    fn compiler_mark_does_not_queue_behind_a_busy_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let store = Store::at(dir.clone()).unwrap();
+        let gate = crate::ofd_lock::OfdLock::lock(&dir, "index-writer", 0).unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            // Allow a blocking implementation to fail without hanging the suite.
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            drop(gate);
+        });
+        let before = store.data_version();
+        store.put_aux(index::AUX_KIND_MARK, b"options", b"first");
+        let _ = done.send(());
+        holder.join().unwrap();
+        assert_eq!(store.data_version(), before);
+        assert!(store.get_aux(index::AUX_KIND_MARK, b"options").is_none());
+        store.put_aux(index::AUX_KIND_MARK, b"options", b"next");
+        assert!(
+            store
+                .stamps
+                .read_counters()
+                .contains(&("compiler_mark_busy", 1))
+        );
+        assert_eq!(
+            store.get_aux(index::AUX_KIND_MARK, b"options").unwrap().1,
+            b"next"
+        );
     }
 
     #[test]
