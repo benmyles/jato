@@ -856,6 +856,56 @@ pub(crate) struct SweptTarget {
     at: i64,
 }
 
+/// A sweep has already run. Only the accounting update still needs
+/// the index writer. Carry the original time across retries so a busy
+/// writer cannot extend the sweep interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TargetUsage<'a> {
+    target: &'a Path,
+    dirs: u64,
+    bytes: u64,
+    at: i64,
+}
+
+impl<'a> TargetUsage<'a> {
+    pub fn new(target: &'a Path, dirs: u64, bytes: u64) -> Self {
+        Self {
+            target,
+            dirs,
+            bytes,
+            at: now() / 1_000_000,
+        }
+    }
+
+    fn defer(self, stamps: &StampCache) {
+        if let Some(key) = crate::stamps::sweep_key(self.target) {
+            let mut hint = [0; 32];
+            hint[..8].copy_from_slice(&self.at.to_le_bytes());
+            hint[8..16].copy_from_slice(&self.dirs.to_le_bytes());
+            hint[16..24].copy_from_slice(&self.bytes.to_le_bytes());
+            stamps.put(&key, hint);
+        }
+    }
+
+    pub fn pending(target: &'a Path, stamps: &StampCache, interval: Duration) -> Option<Self> {
+        if interval.is_zero() {
+            return None;
+        }
+        let hint = stamps.get(&crate::stamps::sweep_key(target)?)?;
+        let at = i64::from_le_bytes(hint[..8].try_into().unwrap());
+        let age = (now() / 1_000_000).checked_sub(at)?;
+        if at <= 0 || age < 0 || age as u64 >= interval.as_secs() {
+            return None;
+        }
+        Some(Self {
+            target,
+            at,
+            dirs: u64::from_le_bytes(hint[8..16].try_into().unwrap()),
+            bytes: u64::from_le_bytes(hint[16..24].try_into().unwrap()),
+        })
+    }
+}
+
 pub struct Store {
     env: Env,
     tables: Tables,
@@ -4939,10 +4989,8 @@ impl Store {
     /// writer is busy. A counter or run marker requires a commit. Include
     /// any usage update in that same transaction and retry bookkeeping on
     /// drop if the commit fails. Return whether we skipped optional work.
-    pub fn settle_build(&mut self, usage: Option<(&Path, u64, u64)>) -> bool {
-        let usage = usage.and_then(|(target, dirs, bytes)| {
-            Some((index::encode_target_path(target)?, dirs, bytes))
-        });
+    pub fn settle_build(&mut self, usage: Option<TargetUsage<'_>>) -> bool {
+        let usage = usage.and_then(|u| Some((index::encode_target_path(u.target)?, u)));
         if usage.is_none() && self.pending_updates() == 0 {
             return false;
         }
@@ -4952,6 +5000,9 @@ impl Store {
                 WriteGuard::begin(&self.env, &self.dir, "bookkeeping")?
             } else {
                 let Some(writer) = WriteGuard::try_begin(&self.env, &self.dir, "hit_usage")? else {
+                    if let Some((_, usage)) = usage {
+                        usage.defer(&self.stamps);
+                    }
                     return Ok(true);
                 };
                 writer
@@ -4965,14 +5016,14 @@ impl Store {
                 &self.noted,
                 time,
             )?;
-            if let Some((key, dirs, bytes)) = usage {
+            if let Some((key, usage)) = usage {
                 index::record_target(
                     &mut wg.tx,
                     &self.tables,
                     &key,
-                    dirs,
-                    bytes,
-                    time / 1_000_000,
+                    usage.dirs,
+                    usage.bytes,
+                    usage.at,
                     true,
                 )?;
                 index::expire_targets(&mut wg.tx, &self.tables, time / 1_000_000)?;
@@ -6628,7 +6679,7 @@ mod tests {
         let before = store.data_version();
         store.note_now(&[13; 32]);
         store.count("test_unmapped", 3);
-        assert!(!store.settle_build(Some((&target, 12, 4096))));
+        assert!(!store.settle_build(Some(TargetUsage::new(&target, 12, 4096))));
         assert_eq!(store.data_version(), before + 1);
         assert_eq!(store.pending_updates(), 0);
         assert!(store.seconds_since_note(&[13; 32]).is_some());
@@ -6646,20 +6697,35 @@ mod tests {
         let mut store = Store::at(dir.clone()).unwrap();
         let target = root.path().join("target");
         let interval = Duration::from_secs(300);
-        let usage = Some((target.as_path(), 12, 4096));
+        fs::create_dir(&target).unwrap();
+        let usage = TargetUsage::new(&target, 12, 4096);
         let gate = OfdLock::lock(&dir, "index-writer", 0).unwrap();
         assert!(!store.settle_build(None));
         store.touch(&[7; 32]);
         assert!(store.settle_build(None));
         store.touch(&[8; 32]);
         store.count("build_hit", 1);
-        assert!(store.settle_build(usage));
+        assert!(store.settle_build(Some(usage)));
         assert_eq!(store.pending_updates(), 0);
         assert!(store.target_sweep_due(&target, interval));
+        let pending = || TargetUsage::pending(&target, store.stamps(), interval);
+        assert_eq!(pending(), Some(usage));
+        assert!(TargetUsage::pending(&target, store.stamps(), Duration::ZERO).is_none());
+        let mut old = usage;
+        old.at -= 300;
+        old.defer(store.stamps());
+        assert!(pending().is_none());
+        old.at += 7200;
+        old.defer(store.stamps());
+        assert!(pending().is_none());
+        usage.defer(store.stamps());
+        fs::rename(&target, root.path().join("old-target")).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(pending().is_none());
         drop(gate);
         let before = store.data_version();
         store.touch(&[8; 32]);
-        assert!(!store.settle_build(usage));
+        assert!(!store.settle_build(Some(usage)));
         assert_eq!(store.data_version(), before + 1);
         assert!(!store.target_sweep_due(&target, interval));
         assert!(

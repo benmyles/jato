@@ -1748,7 +1748,7 @@ impl Drop for LockedTarget {
 }
 
 impl LockedTarget {
-    fn sweep_usage(&self, store: &mut Store) -> Option<(&Path, u64, u64)> {
+    fn sweep_usage(&self, store: &mut Store) -> Option<crate::cas::TargetUsage<'_>> {
         self.canonical.parent()?;
         // Only extend automatic tracking to directories Cargo has marked.
         // A command may have failed before creating the requested target.
@@ -1758,8 +1758,7 @@ impl LockedTarget {
         {
             return None;
         }
-        let usage = crate::sweep::maybe_sweep_target(&self.canonical, store)?;
-        Some((&self.canonical, usage.remaining_dirs, usage.remaining_bytes))
+        crate::sweep::maybe_sweep_target(&self.canonical, store)
     }
 }
 
@@ -2832,7 +2831,7 @@ fn supervise(
         ),
     );
     let mut overlapped = false;
-    let _cargo_locks = if let Some(target) = cargo_target {
+    let cargo_locks = if let Some(target) = cargo_target {
         let profiles = crate::target_lock::Profiles::new(
             report
                 .paths
@@ -2968,6 +2967,10 @@ fn supervise(
     after.mark("publish_build");
     let ready_exec = parts.ready_exec.take();
     drop(parts);
+    // Verification and publication are complete. The sweep takes its own
+    // nonblocking profile locks. Holding ours would make every profile
+    // look busy even when there is no other Cargo using it.
+    drop(cargo_locks);
     after.finish(target_lock, &mut store);
     Ok(Supervised::Ran(ran.code, ready_exec))
 }

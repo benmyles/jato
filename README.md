@@ -6,7 +6,13 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.63
+## Upgrading to 0.22.64
+
+Keep existing caches and dedicated targets. If the index writer is busy after an automatic incremental sweep, Jato can report usage on a later build without scanning the same target again. The original sweep time still determines the next scan. Set `JATO_SWEEP_INTERVAL=0` to check every time.
+
+After recording a build, Jato now releases its own Cargo profile locks before the sweep checks for idle directories. The sweep still skips active profiles and compiler sessions.
+
+### Changes in 0.22.63
 
 **If you used one Cargo target directory for different checkouts, give each checkout a fresh target and repeat affected checks.** A build could silently use the other checkout's library when the returning checkout's sources were older than the library. Keep the shared Jato cache. Worktrees with dedicated targets can keep those targets.
 

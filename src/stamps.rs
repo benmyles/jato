@@ -38,6 +38,8 @@ const MAX_STAMPS_MB: usize = 2048;
 const RLIB_RAW_MAP_DEV: u64 = 1u64 << 61;
 /// A whole-build key maps to a checkout or target location hint.
 const BUILD_LOCATION_DEV: u64 = 1u64 << 60;
+/// A deferred automatic sweep measurement. Never used to validate files.
+const SWEEP_DEV: u64 = 1u64 << 59;
 
 /// Fixed table of hot monotonic telemetry counters kept in the lock-free mmap
 /// header page of `stamps-v3.cache`. Incrementing any counter here takes ~5 ns
@@ -207,6 +209,19 @@ pub fn rlib_by_raw_key(raw: &Digest) -> Stamp {
 
 pub fn build_location_key(key: &Digest) -> Stamp {
     digest_stamp(BUILD_LOCATION_DEV, key)
+}
+
+pub fn sweep_key(target: &std::path::Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = target.symlink_metadata().ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let mut hash = blake3::Hasher::new_derive_key("jato pending target usage v1");
+    hash.update(&meta.dev().to_le_bytes());
+    hash.update(&meta.ino().to_le_bytes());
+    hash.update(target.as_os_str().as_encoded_bytes());
+    Some(digest_stamp(SWEEP_DEV, hash.finalize().as_bytes()))
 }
 
 fn digest_stamp(dev: u64, raw: &Digest) -> Stamp {

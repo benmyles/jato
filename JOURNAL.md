@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.64
+
+Reproduced two automatic sweep bugs with real builds. Jato's own profile locks made idle directories look busy. A busy writer prevented recording a completed sweep, so warm hits kept scanning the same target. Release the profile locks after verification and recording, retain the target lock and have the sweep try its own locks. Remember pending usage and its original time in the bounded stamp cache. Ignore expired or future hints. A hint affects accounting only.
+
+Compared debug binaries in eight private Git workspaces on x86_64 Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs, one-minute load 110–165, Rust 1.100.1 dev profile, four jobs. Each target held 120 idle crate directories and 4,800 empty objects. Held the private index writer for three of five consecutive whole restores. All 40 restored programs returned the expected result. In four traced runs in ABBA order, the two repeated hits under contention each made 7,097 statx, newfstatat and getdents64 calls combined before and 930 after. The next hit published usage in 931 calls instead of 7,099. Both needed 927 thereafter. In four untraced runs in BAAB order the repeated sweeps took 46–751 ms before and under 1 ms after. The first scan still runs.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 230 unit tests, 256 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.63
 
 Reproduced a shared target returning the wrong library after switching Git worktrees and package selections. On nightly 2026-11-14, both Cargo and Jato 0.22.61 treated the newer artifact from the other checkout as fresh. With different APIs the consumer failed with E0425. With matching APIs the build succeeded and printed 1 instead of 2.

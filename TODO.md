@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Retry deferred incremental usage updates without repeating a completed sweep. Let the sweep lock idle profiles after a recorded build.
+- [ ] Measure the cost of the first due sweep separately from publishing deferred usage on large incremental targets under load.
+
 - [x] Check Cargo freshness after switching between worktrees that share one target. Include different package selections and source files older than the other checkout's outputs.
 - [ ] Measure the cost of shared-target checks in large workspaces, including dedicated external targets first used before 0.22.63. Compare repeated selections and switches between profiles.
 - [ ] Measure script and compiler plan updates on the shared host after deployment. Separate writer contention from file removal and sync times.

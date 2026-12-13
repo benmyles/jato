@@ -915,7 +915,10 @@ pub(crate) fn overlay_sweep_due(overlay_dir: &Path, interval: Duration, now: Sys
 /// Opportunistically sweep `target` after a build finishes, throttled per
 /// target directory via the `targets` table in `index-v3.mdbx` (zero lock
 /// files created).
-pub fn maybe_sweep_target(target: &Path, store: &mut crate::cas::Store) -> Option<SweepSummary> {
+pub fn maybe_sweep_target<'a>(
+    target: &'a Path,
+    store: &mut crate::cas::Store,
+) -> Option<crate::cas::TargetUsage<'a>> {
     let keep = keep_incremental();
     let max_age = incremental_max_age();
     let max_bytes = target_incremental_max_bytes();
@@ -923,8 +926,13 @@ pub fn maybe_sweep_target(target: &Path, store: &mut crate::cas::Store) -> Optio
         return None;
     }
     let interval = sweep_interval();
-    if !interval.is_zero() && !store.target_sweep_due(target, interval) {
-        return None;
+    if !interval.is_zero() {
+        if !store.target_sweep_due(target, interval) {
+            return None;
+        }
+        if let Some(usage) = crate::cas::TargetUsage::pending(target, store.stamps(), interval) {
+            return Some(usage);
+        }
     }
     let summary = sweep_target_incremental_bounded_at(
         target,
@@ -949,7 +957,11 @@ pub fn maybe_sweep_target(target: &Path, store: &mut crate::cas::Store) -> Optio
             ),
         );
     }
-    Some(summary)
+    Some(crate::cas::TargetUsage::new(
+        target,
+        summary.remaining_dirs,
+        summary.remaining_bytes,
+    ))
 }
 
 /// Latest activity time inside an RA target directory (checking root and

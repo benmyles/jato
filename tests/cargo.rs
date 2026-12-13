@@ -744,6 +744,75 @@ fn a_warm_cargo_check_does_not_queue_to_report_incremental_usage() {
 }
 
 #[test]
+fn a_busy_writer_does_not_make_every_restore_sweep_the_target() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    success(
+        p.command()
+            .env("JATO_KEEP_INCREMENTAL", "0")
+            .env("JATO_INCREMENTAL_MAX_AGE", "0")
+            .env("JATO_TARGET_INCREMENTAL_MAX_BYTES", "0")
+            .args(["build", "-q"]),
+    );
+    let plant = |name: &str| {
+        let dir = p.root.join("target/debug/incremental").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::File::open(&dir)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        dir
+    };
+    let restore = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_INCREMENTAL_MAX_AGE", "3600")
+            .env("JATO_SWEEP_INTERVAL", "300")
+            .args(["build", "-q"]);
+        cmd
+    };
+    let first = plant("old_crate-00000001");
+    assert!(finishes_while_writer_is_busy(&p, &mut restore()));
+    assert!(!first.exists(), "first sweep did not run");
+    let later = plant("old_crate-00000002");
+    assert!(finishes_while_writer_is_busy(&p, &mut restore()));
+    assert!(later.is_dir(), "repeated sweep while the writer was busy");
+    success(&mut restore());
+    assert!(
+        later.is_dir(),
+        "repeated sweep to publish the earlier result"
+    );
+    success(restore().env("JATO_SWEEP_INTERVAL", "0"));
+    assert!(!later.exists(), "forced sweep was suppressed");
+}
+
+#[test]
+fn a_recorded_cargo_build_reclaims_an_idle_crate_directory_and_its_lock() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let dir = p.root.join("target/debug/incremental/old_crate-00000001");
+    let lock = dir.join("s-001.lock");
+    write(&lock, "");
+    make_old(&lock);
+    fs::File::open(&dir)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    success(
+        p.command()
+            .env("JATO_SWEEP_INTERVAL", "0")
+            .args(["build", "-q"]),
+    );
+    assert!(
+        !dir.exists(),
+        "Jato treated its own Cargo lock as a busy profile"
+    );
+}
+
+#[test]
 fn a_new_file_the_compiler_would_find_is_not_overlooked() {
     let p = Project::new();
     p.run(&["build", "-q"]);
