@@ -45,8 +45,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// Older plans could carry a path-marked digest for a literal input.
-const CHECK_PLAN_VERSION: u32 = 8;
+// Old plans could omit a caller variable read for the first time on an edit.
+const CHECK_PLAN_VERSION: u32 = crate::command::SUPPLIED_ENV_EPOCH;
 use crate::command::{DIAG_OVERRIDE_EPOCH, DIAG_RESULT_EPOCH};
 
 fn cargo_build_env() -> Digest {
@@ -2015,20 +2015,7 @@ pub fn prepare_unit_plan(
                 return;
             }
         }
-        let keep = kb == b"PATH"
-            || kb == crate::overlay::PRIMARY
-            || kb == b"CARGO_INCREMENTAL"
-            || kb == b"LD_LIBRARY_PATH"
-            || kb == b"HOME"
-            || crate::facts::keyed(kb)
-            || watched_env_keys.contains(kb);
-        if !keep
-            || kb.starts_with(b"JATO_")
-            || kb == b"RUSTC_WRAPPER"
-            || kb == b"RUSTC_WORKSPACE_WRAPPER"
-            || kb == b"LD_PRELOAD"
-            || kb == b"CARGO_MAKEFLAGS"
-        {
+        if !crate::overlay::plan_variable(kb, v, &job.roots, watched_env_keys.contains(kb)) {
             continue;
         }
         env_pairs.push((kb.to_vec(), job.roots.mark(v.as_bytes()).into_owned()));
@@ -2212,38 +2199,8 @@ pub fn prepare_unit_plan(
     ) else {
         return;
     };
-    // Only watch user-controlled env vars (e.g. `env!("FOO")`) against the
-    // caller's shell environment; Cargo-synthesized env vars (`CARGO_*`,
-    // `CLIPPY_*`, `OUT_DIR`, `TARGET`, `HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`,
-    // `RUSTC*`) and `cargo:rustc-env=` vars emitted by `build.rs` are already
-    // captured and replayed verbatim in `plan.env`.
-    let is_cargo_managed_env = |k: &[u8]| -> bool {
-        k.starts_with(b"CARGO_")
-            || k.starts_with(b"CLIPPY_")
-            || k.starts_with(b"RUSTC")
-            || k.starts_with(b"DEP_")
-            || bs_meta.rustc_env_keys.contains(k)
-            || matches!(
-                k,
-                b"CARGO"
-                    | b"OUT_DIR"
-                    | b"TARGET"
-                    | b"HOST"
-                    | b"PROFILE"
-                    | b"OPT_LEVEL"
-                    | b"DEBUG"
-                    | b"NUM_JOBS"
-                    | b"LD_LIBRARY_PATH"
-                    | b"PATH"
-            )
-    };
-    let mut watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)> = manifest
-        .env
-        .iter()
-        .filter(|(k, _)| !is_cargo_managed_env(k))
-        .cloned()
-        .chain(script_env)
-        .collect();
+    let mut watched_env =
+        crate::overlay::watched_env(manifest, &bs_meta.rustc_env_keys, script_env);
     let mut required_overrides = Vec::new();
     let Some(env_defaults) = crate::overlay::supplied_env(
         &canon_work,
@@ -6116,6 +6073,11 @@ fn try_direct_diag(
         )
     };
     let config = crate::overlay::direct_config(canon_cwd);
+    if config.is_none() {
+        return Ok(DirectOutcome::fallback(
+            "Cargo must resolve the configured package environment",
+        ));
+    }
     let inventory = || {
         // Cargo metadata runs from the workspace root. A member may have
         // its own configuration, which applies to the diagnostic caller.
@@ -6155,11 +6117,6 @@ fn try_direct_diag(
             plan_lookup: Some(Box::new(lookup)),
             ..DiagFallback::new("no recorded CheckPlan")
         }));
-    }
-    if config.is_none() {
-        return Ok(DirectOutcome::fallback(
-            "Cargo must resolve the configured package environment",
-        ));
     }
     // The ranked candidates already own all arguments, dependencies and sources.
     let plans: Vec<&CheckPlan> = loaded.iter().map(|l| &l.plan).collect();

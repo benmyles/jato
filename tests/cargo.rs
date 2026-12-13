@@ -16549,6 +16549,230 @@ fn direct_runs_and_tests_distinguish_cargo_defaults_from_overrides() {
 }
 
 #[test]
+fn explicitly_exported_settings_reach_direct_programs_and_tests() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='settings'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[env]\nDEP_CASE='default'\nJATO_CASE={value='configured',force=true}\nRUSTC_CASE='ignored'\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=RUSTC_CASE=script");
+            println!("cargo::rustc-env=CARGO_CFG_CASE=generated");
+        }"#,
+    );
+    let body = r#"{
+        assert_eq!(std::env::var("DEP_CASE"),std::env::var("EXPECTED"));
+        assert_eq!(std::env::var("RUSTC_CASE").as_deref(),Ok("script"));
+        assert_eq!(std::env::var("CARGO_CFG_CASE").as_deref(),Ok("generated"));
+        assert_eq!(std::env::var("JATO_CASE").as_deref(),Ok("configured"));
+    }"#;
+    write(p.root.join("src/main.rs"), &format!("fn main(){body}"));
+    write(p.root.join("src/lib.rs"), &format!("#[test] fn t(){body}"));
+    for args in [&["run", "-q"][..], &["test", "-q", "--lib"]] {
+        for value in [None, Some("changed"), None] {
+            let mut c = p.command();
+            c.env_remove("DEP_CASE")
+                .env("EXPECTED", value.unwrap_or("default"))
+                .env("RUSTC_CASE", "caller")
+                .env("CARGO_CFG_CASE", "caller")
+                .env("JATO_CASE", "caller")
+                .env("JATO_CACHE_TESTS", "0");
+            if let Some(value) = value {
+                c.env("DEP_CASE", value);
+            }
+            success(c.args(args));
+        }
+    }
+    assert!(p.count("direct_exec") >= 3, "{}", p.stats());
+    assert!(p.count("direct_test_direct") >= 2, "{}", p.stats());
+}
+
+#[test]
+fn direct_edits_see_new_reads_of_exported_compiler_variables() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='settings'\nversion='0.1.0'\nedition='2021'\nautobins=false\n",
+    );
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[env]\nRUST_LOG='warn'\nJATO_CASE={value='fixed',force=true}\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=JATO_GENERATED=script");
+        }"#,
+    );
+    let src = p.root.join("src/lib.rs");
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env_remove("RUST_LOG")
+            .env("JATO_CASE", "caller")
+            .env("JATO_GENERATED", "caller");
+        cmd
+    };
+    write(&src, "#[test] fn edit() {}");
+    success(command().arg("check"));
+    success(command().args(["test", "--lib"]));
+    let diag = ["diag", "--no-fallback", "--json", "src/lib.rs"];
+    let test = ["test", "--lib"];
+    let direct = p.count("direct_test_direct");
+    write(
+        &src,
+        r#"
+        const _: () = assert!(env!("JATO_CASE").len()==5);
+        const _: () = assert!(env!("JATO_GENERATED").len()==6);
+        const _: () = assert!(env!("RUST_LOG").len()==4);
+        #[test] fn edit() { assert_eq!(std::env::var("JATO_GENERATED").as_deref(),Ok("script")); }
+    "#,
+    );
+    success(command().args(diag));
+    success(command().args(test));
+    assert!(p.count("direct_test_direct") > direct, "{}", p.stats());
+    let rejected = output_retry_etxtbsy(command().env("RUST_LOG", "trace").args(diag));
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    success(command().args(diag));
+    // A missing exported value would make this error disappear.
+    write(
+        &src,
+        r#"const _: () = assert!(option_env!("JATO_GENERATED").is_none());"#,
+    );
+    for (args, code) in [(&diag[..], 1), (&test[..], 101)] {
+        let out = output_retry_etxtbsy(command().args(args));
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+    }
+}
+
+#[test]
+fn direct_edits_use_current_caller_values_for_compiler_like_names() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='ambient'\nversion='0.1.0'\nedition='2021'\nautobins=false\n",
+    );
+    let src = p.root.join("src/lib.rs");
+    let vars = [
+        "DEP_CASE",
+        "RUSTC_CASE",
+        "CARGO_CFG_CASE",
+        "JATO_CASE",
+        "RUST_LOG",
+        "CCDATA",
+        "LD_JATO_CASE",
+        "CARGO_TARGET_CASE",
+        "CLIPPY_CASE",
+        "RUSTUP_JATO_CASE",
+        "CARGO_PKG_CASE",
+        "CARGO_BIN_EXE_CASE",
+    ];
+    let command = |value: Option<&str>| {
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_TESTS", "0");
+        for key in vars {
+            if let Some(v) = value {
+                cmd.env(key, v);
+            } else {
+                cmd.env_remove(key);
+            }
+        }
+        cmd
+    };
+    let diag = ["diag", "--no-fallback", "--json", "src/lib.rs"];
+    let test = ["test", "--lib"];
+    write(&src, "#[test] fn edit() {}");
+    success(command(None).arg("check"));
+    success(command(None).args(test));
+    let direct = p.count("direct_test_direct");
+    let mut source = String::from("#[test] fn edit() {}\n");
+    source.push_str("const _: () = assert!(option_env!(\"CARGO_TARGET_DIR\").is_some());\n");
+    for key in vars {
+        source.push_str(&format!(
+            "const _: () = assert!(env!(\"{key}\").len() == 4);\n"
+        ));
+    }
+    write(&src, &source);
+    success(command(Some("good")).args(diag));
+    // Same effective target as the fixture, but Cargo no longer receives
+    // its directory through the environment. The warm verdict must change.
+    let absent = output_retry_etxtbsy(
+        command(Some("good"))
+            .env_remove("CARGO_TARGET_DIR")
+            .args(diag),
+    );
+    assert_eq!(absent.status.code(), Some(1), "{absent:?}");
+    success(command(Some("good")).args(test));
+    assert!(p.count("direct_test_direct") > direct, "{}", p.stats());
+    for value in [Some("bad"), None] {
+        for (args, code) in [(&diag[..], 1), (&test[..], 101)] {
+            let out = output_retry_etxtbsy(command(value).args(args));
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+        }
+    }
+    success(command(Some("good")).args(diag));
+    success(command(Some("good")).args(test));
+    // Missing the caller's value would hide this compilation failure.
+    write(
+        &src,
+        r#"const _: () = assert!(option_env!("DEP_CASE").is_none());"#,
+    );
+    for (args, code) in [(&diag[..], 1), (&test[..], 101)] {
+        let out = output_retry_etxtbsy(command(Some("bad")).args(args));
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+    }
+    success(command(None).args(diag));
+    success(command(None).args(test));
+}
+
+#[test]
+fn cargo_home_exports_are_not_lost_on_a_direct_edit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='settings'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.temp.path().join("cargo/config.toml"),
+        "[env]\nJATO_EXTERNAL={value='home',force=true}\nEXTERNAL_SETTING='from-home'\n",
+    );
+    let src = p.root.join("src/main.rs");
+    write(
+        &src,
+        "fn main() { assert_eq!(std::env::var(\"JATO_EXTERNAL\").as_deref(), Ok(\"home\")); }",
+    );
+    for _ in 0..2 {
+        success(p.command().args(["run", "-q"]));
+    }
+    success(p.command().arg("check"));
+    write(
+        &src,
+        r#"fn main() { const _: () = assert!(option_env!("EXTERNAL_SETTING").is_none()); }"#,
+    );
+    let result = output_retry_etxtbsy(p.command().args(["diag", "--json", "src/main.rs"]));
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+}
+
+#[test]
 fn first_build_with_a_caller_override_can_run_and_test_directly() {
     if !observes() {
         return;
@@ -17540,11 +17764,12 @@ fn direct_diagnostics_repair_unusable_shared_metadata_and_verdicts() {
             )
         };
         let before = hits();
-        // The fixture normally sets PWD to each worktree. Use the same
-        // inherited compiler environment to exercise the shared cache.
+        // Both variables can reach env! on a new edit. Match their
+        // absence across worktrees to exercise the shared cache.
         let out = success(
             p.command_in(root)
                 .env_remove("PWD")
+                .env_remove("CARGO_TARGET_DIR")
                 .env("JATO_DIAG_VERDICT_CACHE", "1")
                 .args(["diag", "--json", "--no-fallback", "shell/src/lib.rs"]),
         );

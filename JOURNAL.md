@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.100
+
+A compilation recipe could include a variable even though an edited direct compilation never received it. Separate caller values from Cargo controls in both kinds of plan. Share the watched-variable filter, guard caller overrides, and preserve explicit exports when reconstructing a program’s environment. Leave external settings and ambiguous controls to Cargo. Retire incompatible direct plans, bindings, execution records and results while keeping whole builds and compiler objects.
+
+In four private Git projects with settings from the workspace, build script, Cargo home and parent directory, 0.22.99 returned success for twelve failing runs, tests and diagnostics. With those same targets and caches the fix caught all twelve, then accepted corrected edits. The candidate matched plain Cargo across 108 test and run observations with three sets of 15 names, covering first reads in edited code, script exports, shell overrides and configured defaults.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 281 unit tests, 306 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.99
 
 Sort at least 1,024 distinct object keys in place before queuing for publication. The references in the local index can be visited in key order without changing manifests, accounting tags or cache keys. A link claimed under the writer already proved the object row was absent. Reuse that check. When a concurrent eviction removes 64 or more objects, index the missing keys and scan the staged files and outputs once each. Retain the first matching output and first available slot. Verify bytes and encoding on every retry.

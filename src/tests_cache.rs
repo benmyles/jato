@@ -491,7 +491,7 @@ struct TestRequest {
 
 // Only Jato's private dispatch fields disappear before the test starts.
 // The caller's other JATO_ variables can be read without a file access.
-fn dispatch_field(name: &[u8]) -> bool {
+pub(crate) fn dispatch_field(name: &[u8]) -> bool {
     matches!(
         name,
         b"JATO_TEST_SESSION" | b"JATO_TEST_PARALLEL" | b"JATO_WHY_RUN" | b"JATO_BUILD_GROUP"

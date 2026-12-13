@@ -84,7 +84,7 @@ pub struct ReadyExec {
 }
 
 fn exec_key(manifest: &Manifest) -> [u8; 33] {
-    let mut h = blake3::Hasher::new_derive_key("jato ready exec v1");
+    let mut h = blake3::Hasher::new_derive_key(crate::command::EXEC_ENV_EPOCH);
     h.update(&manifest.detail);
     for out in &manifest.outputs {
         if out.root == roots::TARGET && (out.mode & 0o111) != 0 {
@@ -222,10 +222,26 @@ pub(crate) fn rustc_only_env(name: &[u8]) -> bool {
 
 /// Return true for Cargo runtime metadata env vars always passed to binaries/tests.
 pub(crate) fn cargo_runtime_env(name: &[u8]) -> bool {
-    name == b"CARGO_MANIFEST_DIR"
-        || name == b"CARGO_MANIFEST_PATH"
-        || name.starts_with(b"CARGO_PKG_")
-        || name.starts_with(b"CARGO_BIN_EXE_")
+    // Other names with a CARGO_PKG_ prefix can be supplied by the caller.
+    matches!(
+        name,
+        b"CARGO_MANIFEST_DIR"
+            | b"CARGO_MANIFEST_PATH"
+            | b"CARGO_PKG_NAME"
+            | b"CARGO_PKG_VERSION"
+            | b"CARGO_PKG_VERSION_MAJOR"
+            | b"CARGO_PKG_VERSION_MINOR"
+            | b"CARGO_PKG_VERSION_PATCH"
+            | b"CARGO_PKG_VERSION_PRE"
+            | b"CARGO_PKG_AUTHORS"
+            | b"CARGO_PKG_DESCRIPTION"
+            | b"CARGO_PKG_HOMEPAGE"
+            | b"CARGO_PKG_REPOSITORY"
+            | b"CARGO_PKG_LICENSE"
+            | b"CARGO_PKG_LICENSE_FILE"
+            | b"CARGO_PKG_RUST_VERSION"
+            | b"CARGO_PKG_README"
+    ) || name.starts_with(b"CARGO_BIN_EXE_")
 }
 
 /// Env vars that Cargo / rustup inject into both `rustc` and test binaries
@@ -427,16 +443,17 @@ fn capture_target(
     let mut extra_env = Vec::new();
     for (k, v) in &job.request.env {
         let kb = k.as_bytes();
-        if rustc_only_env(kb) || required_overrides.iter().any(|k| k == kb) {
+        let supplied = script_keys.contains(kb) || settings.iter().any(|s| s.key == kb);
+        if (rustc_only_env(kb) && !(supplied && crate::overlay::ordinary(kb)))
+            || required_overrides.iter().any(|k| k == kb)
+        {
             continue;
         }
-        let keep = if matches!(source_env, TargetEnv::Plan(_)) && kb.starts_with(b"CARGO_BIN_EXE_")
-        {
+        let keep = if kb.starts_with(b"CARGO_BIN_EXE_") {
             Path::new(v).starts_with(target_dir)
         } else {
             cargo_runtime_env(kb)
-                || script_keys.contains(kb)
-                || settings.iter().any(|s| s.key == kb)
+                || supplied
                 || match source_env {
                     TargetEnv::Build(parent) => parent.get(k) != Some(v),
                     TargetEnv::Plan(_) => {
@@ -912,6 +929,7 @@ fn cargo_sets_runtime_bin_exe(cargo_exe: Option<&OsStr>) -> bool {
 }
 
 pub(crate) fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<Env> {
+    crate::overlay::direct_config(&env::current_dir().ok()?)?;
     let mut env_map: Env = own_environment().collect();
     if !target
         .required_overrides

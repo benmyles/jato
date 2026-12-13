@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+On upgrade to 0.22.100, keep the target and cache. Repeat a focused test, run or diagnostic if it depended on a newly read shell value or a variable exported by Cargo or a build script. A first run may refresh the compiler plan. For settings inherited from parent configuration or Cargo home, allow Cargo fallback.
+
 On upgrade to 0.22.98, keep the cache and target. Tests run once before their passes can be reused. Repeat a verdict if the test or a helper reads a `JATO_` setting that changed between runs. Older versions could replay a pass recorded under the previous setting. A forced run with `JATO_CACHE_TESTS=0` still reuses builds and runs test binaries in parallel, and leaves no test result to replay.
 
 Before 0.22.82 use plain Cargo for focused tests after adding or removing binary or library targets, and for diagnostics and tests after changing inherited Cargo settings or the compiler wrapper. Repeat any affected checks. With 0.22.82 a first diagnostic may need a fresh compiler plan. Jato passes custom compiler wrappers set through `RUSTC_WRAPPER` or `CARGO_BUILD_RUSTC_WRAPPER` on to Cargo.

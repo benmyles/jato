@@ -169,7 +169,11 @@ fn inherited() -> &'static (crate::manifest::Env, Digest) {
     static ENV: std::sync::OnceLock<(crate::manifest::Env, Digest)> = std::sync::OnceLock::new();
     ENV.get_or_init(|| {
         let vars: crate::manifest::Env = crate::command::own_environment()
-            .filter(|(name, _)| ordinary(name.as_bytes()))
+            .filter(|(name, _)| {
+                // An enclosing test can have binary names of its own.
+                // Paths Cargo injects for this project override them below.
+                ordinary(name.as_bytes()) || name.as_bytes().starts_with(b"CARGO_BIN_EXE_")
+            })
             .collect();
         let mut h = blake3::Hasher::new_derive_key("jato direct compiler inherited environment v1");
         for (k, v) in &vars {
@@ -180,16 +184,48 @@ fn inherited() -> &'static (crate::manifest::Env, Digest) {
     })
 }
 
+// A compiler plan records Cargo's controls and package metadata. Pass
+// application variables through from the current caller, including names
+// under prefixes also used by tools. A recipe key alone does not say
+// that Cargo supplied a variable or that it is absent at runtime.
 pub(crate) fn ordinary(k: &[u8]) -> bool {
-    !crate::facts::keyed(k)
-        && !k.starts_with(b"JATO_")
-        && !k.starts_with(b"CARGO_")
-        && !k.starts_with(b"RUST")
-        && !k.starts_with(b"LD_")
-        && !matches!(
-            k,
-            b"CARGO" | b"PATH" | b"NUM_JOBS" | b"MAKEFLAGS" | b"MFLAGS"
-        )
+    !matches!(
+        k,
+        b"CARGO"
+            | b"CARGO_HOME"
+            | b"CARGO_INCREMENTAL"
+            | b"CARGO_PRIMARY_PACKAGE"
+            | b"CARGO_TARGET_TMPDIR"
+            | b"CARGO_BIN_NAME"
+            | b"CARGO_CRATE_NAME"
+            | b"CARGO_MAKEFLAGS"
+            | b"CARGO_ENCODED_RUSTFLAGS"
+            | b"OUT_DIR"
+            | b"RUSTC"
+            | b"RUSTC_WRAPPER"
+            | b"RUSTC_WORKSPACE_WRAPPER"
+            | b"RUSTFLAGS"
+            | b"RUSTDOC"
+            | b"RUSTDOCFLAGS"
+            | b"RUST_RECURSION_COUNT"
+            | b"RUSTUP_HOME"
+            | b"RUSTUP_TOOLCHAIN"
+            | b"RUSTUP_TOOLCHAIN_SOURCE"
+            | b"CLIPPY_ARGS"
+            | b"LD_LIBRARY_PATH"
+            | b"LD_PRELOAD"
+            | b"HOME"
+            | b"PATH"
+            | b"MAKEFLAGS"
+            | b"MFLAGS"
+            | b"JATO_SESSION"
+            | b"JATO_NOTES_TO"
+            | b"JATO_SCRIPT_BIN"
+            | b"JATO_SCRIPT_TARGET"
+            | b"JATO_SCRIPT_DIRECT"
+            | b"JATO_STATE_DIR"
+    ) && !crate::tests_cache::dispatch_field(k)
+        && !crate::direct_exec::cargo_runtime_env(k)
 }
 
 pub(crate) const PRIMARY: &[u8] = b"CARGO_PRIMARY_PACKAGE";
@@ -220,15 +256,20 @@ pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
         if config.contains_key("include") || wrapper == Some(true) {
             return None;
         }
-        if let Some(settings) = config.get("env")
-            && settings.as_table()?.contains_key("CARGO_PRIMARY_PACKAGE")
-        {
-            return None;
-        }
         // Cargo resolves relative values from the configuration
         // location. A parent or Cargo home can change independently
         // of the two workspace files guarded by compiler plans.
         let root = workspace.get_or_insert_with(|| crate::roots::workspace_above(cwd));
+        // Only workspace defaults are captured in plans. Leave the
+        // precedence of settings from other directories to Cargo.
+        if let Some(settings) = config.get("env") {
+            let settings = settings.as_table()?;
+            if settings.keys().any(|name| !ordinary(name.as_bytes()))
+                || (!settings.is_empty() && root.as_ref()?.join(".cargo") != dir)
+            {
+                return None;
+            }
+        }
         let path = dir.join(name);
         let location = root
             .as_ref()
@@ -330,6 +371,12 @@ pub(crate) fn workspace_env<'a>(
     guards: Option<&[crate::diag::GuardFile]>,
     overrides: &mut Vec<Vec<u8>>,
 ) -> Option<Vec<Setting<'a>>> {
+    // Caller variables can share a prefix with a control, but an
+    // explicit override of a control itself has Cargo-specific precedence.
+    // The primary package marker is handled by PackageMarker.
+    if script.iter().any(|key| !ordinary(key) && key != PRIMARY) {
+        return None;
+    }
     let mut vars = Vec::new();
     for name in [".cargo/config", ".cargo/config.toml"] {
         let digest = if let Some(guards) = guards {
@@ -360,7 +407,10 @@ pub(crate) fn workspace_env<'a>(
         if let Some(settings) = config.get("env").and_then(toml::Value::as_table) {
             for (name, setting) in settings {
                 let key = name.as_bytes();
-                if !ordinary(key) || script.contains(key) {
+                if !ordinary(key) {
+                    return None;
+                }
+                if script.contains(key) {
                     continue;
                 }
                 let value = job.request.env.get(OsStr::new(name))?;
@@ -392,6 +442,52 @@ pub(crate) fn workspace_env<'a>(
         break;
     }
     Some(vars)
+}
+
+/// Keep Cargo-provided controls alongside the arguments. The live
+/// caller and explicitly exported settings are applied separately.
+pub(crate) fn plan_variable(kb: &[u8], value: &OsStr, roots: &Roots, observed: bool) -> bool {
+    if kb.starts_with(b"CARGO_BIN_EXE_") {
+        return roots.split(Path::new(value)).0 == crate::roots::TARGET;
+    }
+    let keep = kb == b"PATH"
+        || kb == PRIMARY
+        || kb == b"CARGO_INCREMENTAL"
+        || kb == b"LD_LIBRARY_PATH"
+        || kb == b"HOME"
+        || crate::facts::keyed(kb)
+        || observed;
+    keep && !ordinary(kb)
+        && !kb.starts_with(b"JATO_")
+        && !matches!(
+            kb,
+            b"RUSTC_WRAPPER" | b"RUSTC_WORKSPACE_WRAPPER" | b"LD_PRELOAD" | b"CARGO_MAKEFLAGS"
+        )
+}
+
+/// Only compare observed caller values with the current shell. Cargo's
+/// metadata and a build script's exports are reproduced by the plan.
+/// Script inputs are separately guarded even when their names coincide.
+pub(crate) fn watched_env(
+    manifest: &crate::manifest::Manifest,
+    script: &std::collections::HashSet<Vec<u8>>,
+    script_env: crate::diag::WatchedEnv,
+) -> crate::diag::WatchedEnv {
+    manifest
+        .env
+        .iter()
+        .filter(|(key, _)| {
+            let k = key.as_slice();
+            let from_cargo = !ordinary(k)
+                && (k.starts_with(b"CARGO_")
+                    || k.starts_with(b"CLIPPY_")
+                    || k.starts_with(b"RUSTC")
+                    || matches!(k, b"CARGO" | b"OUT_DIR" | b"LD_LIBRARY_PATH" | b"PATH"));
+            !from_cargo && !script.contains(k)
+        })
+        .cloned()
+        .chain(script_env)
+        .collect()
 }
 
 /// Capture values Cargo supplied to this compiler. The build script's

@@ -71,8 +71,8 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-// A plan must use raw source digests independent of other builds.
-const BUILD_PLAN_VERSION: u32 = 8;
+// A direct compilation uses the current caller and explicit package exports.
+const BUILD_PLAN_VERSION: u32 = crate::command::SUPPLIED_ENV_EPOCH;
 const BINDING_VERSION: u32 = 4;
 const UNIT_CACHE_VERSION: u32 = 6;
 const SUMMARY_LIMIT: usize = 64 << 10;
@@ -1260,21 +1260,7 @@ pub fn prepare_unit_plan(
                 return;
             }
         }
-        let keep = kb == b"PATH"
-            || kb == crate::overlay::PRIMARY
-            || kb == b"CARGO_INCREMENTAL"
-            || kb == b"LD_LIBRARY_PATH"
-            || kb == b"HOME"
-            || kb.starts_with(b"CARGO_BIN_EXE_")
-            || crate::facts::keyed(kb)
-            || watched_env_keys.contains(kb);
-        if !keep
-            || kb.starts_with(b"JATO_")
-            || kb == b"RUSTC_WRAPPER"
-            || kb == b"RUSTC_WORKSPACE_WRAPPER"
-            || kb == b"LD_PRELOAD"
-            || kb == b"CARGO_MAKEFLAGS"
-        {
+        if !crate::overlay::plan_variable(kb, v, &job.roots, watched_env_keys.contains(kb)) {
             continue;
         }
         env_pairs.push((kb.to_vec(), job.roots.mark(v.as_bytes()).into_owned()));
@@ -1447,32 +1433,8 @@ pub fn prepare_unit_plan(
             })
             .collect();
 
-    let is_cargo_managed_env = |k: &[u8]| -> bool {
-        k.starts_with(b"CARGO_")
-            || k.starts_with(b"RUSTC")
-            || k.starts_with(b"DEP_")
-            || bs_meta.rustc_env_keys.contains(k)
-            || matches!(
-                k,
-                b"CARGO"
-                    | b"OUT_DIR"
-                    | b"TARGET"
-                    | b"HOST"
-                    | b"PROFILE"
-                    | b"OPT_LEVEL"
-                    | b"DEBUG"
-                    | b"NUM_JOBS"
-                    | b"LD_LIBRARY_PATH"
-                    | b"PATH"
-            )
-    };
-    let mut watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)> = manifest
-        .env
-        .iter()
-        .filter(|(k, _)| !is_cargo_managed_env(k))
-        .cloned()
-        .chain(script_env)
-        .collect();
+    let mut watched_env =
+        crate::overlay::watched_env(manifest, &bs_meta.rustc_env_keys, script_env);
     let mut required_overrides = Vec::new();
     let Some(env_defaults) = crate::overlay::supplied_env(
         &canon_work,
@@ -1991,6 +1953,9 @@ pub fn prepare_binding_from_observed(
             continue;
         }
         if crate::direct_exec::rustc_only_env(kb) && kb != b"CARGO_TARGET_TMPDIR" {
+            continue;
+        }
+        if kb.starts_with(b"CARGO_BIN_EXE_") && !Path::new(v).starts_with(&effective_target) {
             continue;
         }
         let is_cargo_meta =

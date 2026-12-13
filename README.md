@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Caller settings in 0.22.100
+
+An edit can introduce a new `env!` or `option_env!` read. Direct checks and focused tests now pass the caller’s current variables even when their names resemble tool settings, such as `DEP_CASE` or `RUST_LOG`. Programs and tests receive the workspace’s configured defaults, forced values and build script exports. Cargo resolves settings from a parent directory or Cargo home and overrides of compiler controls. In those cases `jato diag --no-fallback` can exit 2.
+
+Keep existing targets and caches. The first direct check or focused test may need Cargo to refresh its plan. Repeat an earlier check if it depended on an environment value Jato could have missed.
+
 ## Publishing large builds in 0.22.99
 
 Jato groups object lookups before taking the shared index writer. If eviction removes many objects while a build finishes, Jato scans the output and staging lists once each to find the missing files. A retry still requires the recorded digest and encoding of every recovered output. Keep existing caches and targets.

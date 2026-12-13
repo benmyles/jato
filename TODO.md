@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Pass new caller values into edited direct compilations even under tool prefixes. Preserve workspace defaults, forced values and script exports at runtime and invalidate incompatible plans.
+- [ ] Measure fallback frequency for parent and Cargo home settings. Reuse observed exports only when all configuration sources, precedence and caller overrides are verified.
+
 - [x] Visit large sets of objects in index order and reuse negative lookups during publication. Check duplicate outputs, the producer tag and local and remote restoration.
 - [x] Bound the number of scans during large eviction retries. Cover missing, repeated and changed outputs and incompatible encodings.
 - [ ] Measure publication wait and hold times after deployment with multiple concurrent writers and large compiler states. Track how often eviction recovery needs at least 64 objects.

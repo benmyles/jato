@@ -81,17 +81,21 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v3";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v4";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v5";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v6";
+// The compiler's private environment is not the runtime environment.
+// Prior execution records omitted some explicitly supplied values.
+pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v2";
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 10;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
 // Other compiler and whole-build records keep their existing meaning.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 9;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 11;
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
 /// Direct diagnostics must track newly included files even in directories
@@ -100,7 +104,7 @@ pub(crate) const DIAG_RESULT_EPOCH: u32 = 5;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v2";
 // Only records requiring current overrides use these formats.
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 9;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 11;
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
