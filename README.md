@@ -136,7 +136,7 @@ Jato leaves direct compilation to Cargo when the workspace or target name requir
 
 Keep your target and cache. Jato records build scripts, whole builds and target histories anew because earlier records could omit a script’s check for an empty directory inside the target, including a subdirectory of `OUT_DIR`. Individual compiler records remain eligible. The first test selection in a populated target may ask Cargo to recheck many units.
 
-When a build embeds its checkout path, other checkouts can share the libraries and generated files but need their own build records. Jato tries the latest matching record from the current target first. For large checkout-specific builds, Jato can raise the number of records kept for one command to 16 when the additional storage fits its budget. A location hint lets Jato skip older builds that belong to another checkout while leaving the first four available for partial reuse. Every hit still requires verification. The overall cache limit still applies.
+When a build embeds its checkout path, other checkouts can share the libraries and generated files but need their own build records. Jato tries the latest matching record from the current target first. An unchanged hit leaves the target history file in place. When the order changes, Jato replaces the file atomically. For large checkout-specific builds, Jato can raise the number of records kept for one command to 16 when the additional storage fits its budget. A location hint lets Jato skip older builds that belong to another checkout while leaving the first four available for partial reuse. Every hit still requires verification. The overall cache limit still applies.
 
 ## Upgrading to 0.22.41
 

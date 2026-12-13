@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.74
+
+A repeated restore replaced the target history even when its bytes were identical. An existing file at the predictable temporary name disappeared during an update. Both regressions failed before the fix. Compare the bounded history with the new encoding and replace it atomically through a unique temporary file only on change. A return to an older selection still promotes its result.
+
+Compared the optimized 0.22.72 binary and the candidate on one small Rust program in separate Git repositories, targets and caches. Built once from empty and alternated order across 41 warm builds per version. Checked the binary output after each build. All 82 repeats hit. History replacements went from 41 to zero. Median times were 41 and 36 ms, maxima 103 and 678 ms. This measures the write reduction. Wall time varied under load. Cargo dev, debug and incremental off, four jobs, rustc 1.100.1, Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs, one-minute load 135–137.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 246 unit tests, 266 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.73
 
 One shared-cache writer retired 64 entries and unlinked 1,399 files. After a contested lock acquisition, end optional capacity work at the first entry boundary with at least 64 files to unlink. Always meet the hard limit. Explicit collection runs to completion. Borrow rows during ranking, copy just the selected keys and stop reading once later fresh entries cannot enter the batch. Preserve the eviction order, including the 60-second boundary and ties.

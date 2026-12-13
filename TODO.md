@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Leave identical target history in place after a whole hit and preserve unrelated files at the former staging name.
+- [ ] Measure how much of a warm restore still goes to writing reports in large worktrees, including multiple queries for the same target.
+
 - [x] Reuse the object rows checked under the writer and cancel matching reference changes during variant and saved-state replacement. Measure transfers, trim work, unlinks and deferred closes across processes.
 - [x] Split optional capacity trimming for contending writers by files retired. Measure the tradeoff between shorter writer holds and repeated scans of the eviction window.
 - [ ] Measure contended batches after deployment, including the cost of indivisible compiler sessions, the time until the cache reaches 90% and the cost of closing files outside the lock.

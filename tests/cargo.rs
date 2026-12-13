@@ -22911,6 +22911,52 @@ fn a_new_external_run_keeps_compiler_errors_without_whole_builds() {
 }
 
 #[test]
+fn a_whole_hit_only_replaces_the_target_history_when_it_changes() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let build = || success(p.command().args(["build", "-q"]));
+    build();
+    let history = fs::read_dir(p.root.join("target"))
+        .unwrap()
+        .flatten()
+        .find(|item| {
+            item.file_name()
+                .as_encoded_bytes()
+                .starts_with(b".jato-builds-")
+        })
+        .unwrap()
+        .path();
+    let before = fs::File::open(&history).unwrap();
+    let first = fs::read_to_string(&history).unwrap();
+    let hits = p.count("build_hit");
+    build();
+    assert_eq!(p.count("build_hit"), hits + 1);
+    // Keep the old inode live so it cannot be recycled by a rename.
+    assert_eq!(
+        fs::metadata(&history).unwrap().ino(),
+        before.metadata().unwrap().ino()
+    );
+    let input = p.root.join("leaf/src/text file");
+    let saved = fs::read(&input).unwrap();
+    fs::write(&input, "new text").unwrap();
+    build();
+    let updated = fs::read_to_string(&history).unwrap();
+    assert!(updated.starts_with(&first));
+    assert_ne!(updated, first);
+    fs::write(&input, saved).unwrap();
+    let hits = p.count("build_hit");
+    build();
+    assert_eq!(p.count("build_hit"), hits + 1);
+    assert_eq!(
+        fs::read_to_string(&history).unwrap(),
+        format!("{}{first}", &updated[first.len()..])
+    );
+}
+
+#[test]
 fn a_target_from_before_compiler_dependency_tracking_revalidates_fresh_units() {
     if !observes() {
         return;

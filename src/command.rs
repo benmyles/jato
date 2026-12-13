@@ -4009,6 +4009,7 @@ const BUILDS: &str = if cfg!(target_arch = "aarch64") {
 };
 
 const RECENT_BUILDS: usize = 16;
+const BUILD_LINE_BYTES: usize = 64 + 1 + 64 + 1;
 
 /// The target's last matching build can be older than several builds
 /// pinned to other checkouts. Try its record first, keeping all the other
@@ -4032,16 +4033,20 @@ fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
     let Some(target) = roots.path(roots::TARGET) else {
         return Vec::new();
     };
+    parse_builds(&read_build_history(target))
+}
+
+fn read_build_history(target: &Path) -> String {
     // A target can be supplied by another command. Read at most our
     // own fixed-size list of hexadecimal pairs, never a device or pipe.
     use std::os::unix::fs::OpenOptionsExt;
-    const MAX_BYTES: usize = RECENT_BUILDS * (64 + 1 + 64 + 1);
+    const MAX_BYTES: usize = RECENT_BUILDS * BUILD_LINE_BYTES;
     let Ok(file) = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(target.join(BUILDS))
     else {
-        return Vec::new();
+        return String::new();
     };
     let mut text = String::new();
     if !file.metadata().is_ok_and(|info| info.is_file())
@@ -4051,8 +4056,12 @@ fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
             .is_err()
         || text.len() > MAX_BYTES
     {
-        return Vec::new();
+        return String::new();
     }
+    text
+}
+
+fn parse_builds(text: &str) -> Vec<(Digest, Digest)> {
     let digest = |hex: &str| {
         blake3::Hash::from_hex(hex)
             .ok()
@@ -4071,19 +4080,33 @@ pub fn note_build(roots: &Roots, recipe: &Digest, key: &Digest) {
     let Some(target) = roots.path(roots::TARGET) else {
         return;
     };
-    let mut builds = builds_here(roots);
+    let previous = read_build_history(target);
+    let mut builds = parse_builds(&previous);
     builds.retain(|known| known != &(*recipe, *key));
     builds.push((*recipe, *key));
     let from = builds.len().saturating_sub(RECENT_BUILDS);
-    let hex = |digest: &Digest| blake3::Hash::from(*digest).to_hex();
-    let text: String = builds[from..]
-        .iter()
-        .map(|(recipe, key)| format!("{} {}\n", hex(recipe), hex(key)))
-        .collect();
-    // Whole, or not at all.
-    let staging = target.join(format!("{BUILDS}.{}", std::process::id()));
-    if fs::write(&staging, text).is_ok() && fs::rename(&staging, target.join(BUILDS)).is_err() {
-        let _ = fs::remove_file(&staging);
+    let mut text = Vec::with_capacity((builds.len() - from) * BUILD_LINE_BYTES);
+    for (command, result) in &builds[from..] {
+        text.extend_from_slice(blake3::Hash::from(*command).to_hex().as_bytes());
+        text.push(b' ');
+        text.extend_from_slice(blake3::Hash::from(*result).to_hex().as_bytes());
+        text.push(b'\n');
+    }
+    // An identical hit is already last. Still repair malformed history
+    // and promote a result coming back after a different selection.
+    if text == previous.as_bytes() {
+        return;
+    }
+    // Only write a name we created. An abandoned file at a predictable
+    // name can belong to another command in this target.
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(mut staging) = tempfile::Builder::new()
+        .prefix(BUILDS)
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(target)
+        && staging.write_all(&text).is_ok()
+    {
+        let _ = staging.persist(target.join(BUILDS));
     }
 }
 
@@ -9630,6 +9653,21 @@ mod tests {
             &target.join(current),
             &target.join("other")
         ));
+    }
+
+    #[test]
+    fn target_history_leaves_an_existing_staging_name_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: None,
+            target: crate::roots::Root::new(dir.path()),
+        };
+        let occupied = dir.path().join(format!("{BUILDS}.{}", std::process::id()));
+        fs::write(&occupied, "other file").unwrap();
+        note_build(&roots, &[1; 32], &[2; 32]);
+        assert_eq!(fs::read_to_string(&occupied).unwrap(), "other file");
+        assert_eq!(builds_here(&roots), [([1; 32], [2; 32])]);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
