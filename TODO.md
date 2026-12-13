@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Protect stalled file digest writers across PID namespaces, even before their first payload store.
+- [ ] Measure slot loss after interrupted builds and consider recovery at a proven quiescent point.
+- [x] Defer a contested renewal of recently saved compiler state on a busy host, with a bounded extension.
+- [ ] Measure state renewals deferred in shared builds, bytes saved and the cost of the next cross-checkout edit. Include the age of the session rustc actually accepted.
+
 - [x] Recheck test dependencies during Cargo selection even when an inherited fingerprint prevents trusting any of the restored units.
 - [ ] Measure checks on nested targets and separately track how frequently the outer build can prove that a nested fingerprint was only a compiler or script input.
 

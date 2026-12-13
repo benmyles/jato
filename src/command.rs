@@ -7810,6 +7810,26 @@ fn is_external_cargo_crate(job: &Job) -> bool {
     })
 }
 
+// An expired session still gives rustc a starting point. On a busy
+// machine, allow a contested writer one more interval (at most ten
+// minutes) before insisting on a renewal. Never postpone the first
+// save, ranked evidence, or explicit immediate replacement.
+fn renewal_may_wait(age: u64, lasts: u64) -> bool {
+    age >= lasts && age - lasts < lasts.min(KEEP_FOR)
+}
+
+fn defer_renewal(store: &mut Store, name: &str) -> bool {
+    if !store.writer_busy() {
+        return false;
+    }
+    store.count("state_renewal_deferred", 1);
+    log(
+        name,
+        "index writer busy, keeping the previous compiler session",
+    );
+    true
+}
+
 /// What a compiler just left in its incremental directory, kept for builds
 /// elsewhere that have nothing to start from: the files of the session it
 /// just finished. Nothing is kept if some is kept already, if that session
@@ -7892,17 +7912,26 @@ pub fn keep_state(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let earlier = store.candidates(&kept).unwrap_or_default();
-    let fresh = earlier.iter().any(|candidate| {
+    let mut may_wait = false;
+    for candidate in &earlier {
         let stored = store.record(candidate).unwrap_or_default();
-        Manifest::decode_verified(&stored, &kept, &candidate.key).is_ok_and(|m| {
-            if ranked {
-                m.inputs == record.inputs
-            } else {
-                now.saturating_sub(m.saved_at) < lasts
+        let Ok(m) = Manifest::decode_verified(&stored, &kept, &candidate.key) else {
+            continue;
+        };
+        if ranked {
+            if m.inputs == record.inputs {
+                return;
             }
-        })
-    });
-    if fresh {
+        } else {
+            let age = now.saturating_sub(m.saved_at);
+            if age < lasts {
+                return;
+            }
+            may_wait |= !m.saved.is_empty() && renewal_may_wait(age, lasts);
+        }
+    }
+    let optional = may_wait && busy();
+    if optional && defer_renewal(store, job.name()) {
         return;
     }
     timing.next("scan");
@@ -8061,6 +8090,14 @@ pub fn keep_state(
                 record.saved.len(),
                 staged.len()
             );
+        }
+        // Staging can outlast several writers. Check again before
+        // preparing public object links. Once linked, always take the
+        // lease to adopt the names or clean up our own files.
+        if optional && defer_renewal(store, job.name()) {
+            timing.next("cleanup");
+            Staged::discard_state_temps(&mut staged);
+            return Ok(false);
         }
         timing.next("publish");
         let outcome = store
@@ -9499,6 +9536,27 @@ mod tests {
             write_options_mark_cache(&store, "broken", &broken, &mark);
             assert!(read_options_mark_cache(&store, "broken").is_none());
         }
+    }
+
+    #[test]
+    fn state_renewal_only_yields_for_a_bounded_interval() {
+        assert!(!renewal_may_wait(0, 0));
+        assert!(!renewal_may_wait(60, 0));
+        assert!(!renewal_may_wait(29, 30));
+        assert!(renewal_may_wait(30, 30));
+        assert!(renewal_may_wait(59, 30));
+        assert!(!renewal_may_wait(60, 30));
+        assert!(renewal_may_wait(3600 + KEEP_FOR - 1, 3600));
+        assert!(!renewal_may_wait(3600 + KEEP_FOR, 3600));
+        assert!(renewal_may_wait(u64::MAX, u64::MAX));
+
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::at(root.path().join("cache")).unwrap();
+        assert!(!defer_renewal(&mut store, "a"));
+        let lease = crate::ofd_lock::OfdLock::lock(&store.dir, "index-writer", 0).unwrap();
+        assert!(defer_renewal(&mut store, "a"));
+        drop(lease);
+        assert!(!defer_renewal(&mut store, "a"));
     }
 
     #[test]

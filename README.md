@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.77
+
+Jato now leaves an in-progress file digest alone even if the writer is invisible from this process. A killed writer can leave one of eight slots in its bucket unavailable. When all are occupied Jato computes the digest directly. The upgrade keeps the entry index and counters. Jato reads file contents again once to populate fresh digest slots.
+
 ## Upgrading to 0.22.70
 
 Older versions could replay a passing test after a helper lost execute permission or a regular file’s permission bits changed. Repeat any affected tests. For a build script that depended on a permission-only change, use a fresh target directory. Cargo can otherwise consider the script fresh because changing permission leaves the modification time alone. Keep other targets and the shared cache. New records for builds, compilations, scripts, passes and direct plans can make the first run slower.
@@ -545,6 +549,8 @@ Starting with 0.22.46, compiler stores with pending bookkeeping for the same ind
 
 Starting with 0.22.56, `flush_skipped_recency_batches` counts batches that only needed to refresh last-use times and found the writer busy. A later hit can refresh those times. Until then the entry can look older for eviction. Batches with run markers or other required updates still wait for the writer.
 
+Since 0.22.77 a busy machine can keep the previous compiler session when an optional renewal would wait for another index writer. The default 600-second interval allows this between 10 and 20 minutes of age. Later eligible compilations try again. The first save, ranked sessions and immediate renewals still run as before. `jato stats --json` counts these deferrals in `counters.state_renewal_deferred`. The current target keeps rustc’s local incremental state throughout.
+
 When `join_recorders_ms` is large, look in `JATO_LOG` for the last `unit recording` and `state recording` lines. A compiler can finish recording its outputs and still be saving incremental state for another checkout. Recorders overlap, so adding their times can overstate the wait.
 
 One checkout at a time saves incremental state for a given compiler recipe by default. Other checkouts finish without waiting for it. Each still records its own compilation result. With accelerated variants, distinct observations can be saved independently. A failed save leaves a later compilation free to try again.
@@ -593,7 +599,7 @@ Run `jato sweep --dry-run --json` from your usual cache to see candidate paths a
 | `JATO_STAMPS_MB` | Auto (`128`–`512`) | Size in MiB of fixed lock-free `stamps-v3.cache` (auto-scaled from host RAM) |
 | `JATO_ACCELERATE` | Off | Set `1` for observed incremental variants, cross-command seed selection and additional native tools |
 | `JATO_STATE_MIN_MS` | `500` | Min compile time (ms) to save incremental state (external `CARGO_HOME` crates always skip) |
-| `JATO_KEEP_FOR` | `600` | Seconds to keep the default incremental session before renewing it. Set `0` to save every eligible compilation, including concurrent ones |
+| `JATO_KEEP_FOR` | `600` | Seconds to keep the default incremental session before renewing it. A busy host can defer a contested renewal for up to one additional interval, capped at 600 seconds. Set `0` to save every eligible compilation, including concurrent ones |
 | `JATO_RA_MAX_WORKTREES` | `6` | Max worktrees per shared `rust-analyzer` backend before sharding (`0` = unlimited) |
 | `JATO_MEMORY` | `0` | Uncompressed hot-object RAM budget on non-cloning filesystems |
 | `JATO_JOBS` | CPU count | Machine-wide concurrent compiler slot cap (`0` = unlimited) |

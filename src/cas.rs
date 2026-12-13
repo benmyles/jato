@@ -1753,11 +1753,14 @@ impl Store {
     /// for avoiding observation work. A writer can still arrive while
     /// rustc runs, so publication itself must also try the lock.
     pub fn skip_probe_recording(&self) -> bool {
-        self.standalone_probe
-            && matches!(
-                crate::ofd_lock::OfdLock::try_lock(&self.dir, "index-writer", 0),
-                Ok(None)
-            )
+        self.standalone_probe && self.writer_busy()
+    }
+
+    pub(crate) fn writer_busy(&self) -> bool {
+        matches!(
+            crate::ofd_lock::OfdLock::try_lock(&self.dir, "index-writer", 0),
+            Ok(None)
+        )
     }
 
     pub fn stamps(&self) -> &StampCache {

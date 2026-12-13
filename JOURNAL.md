@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.77
+
+The previous stamp writer could take an occupied slot if its owner had yet to publish any metadata or was invisible in another PID namespace. The test paused eight writers at the first instruction after claiming their slots. A ninth published over one of them. Claim only the unchanged even sequence observed during victim selection and order the claim before any payload stores. Ignore previous digest buckets and exercise eight concurrent versions of the same inode.
+
+Check the writer before staging a replacement for an expired compiler session and once more before linking any public objects. A busy host with a competing writer can keep a verified, nonempty record for one more interval, at most ten minutes. A failed probe still permits renewal. No change to the compiler’s local state, the first save, ranked variants or immediate replacement.
+
+Compared optimized 0.22.73 and the working binary, alternating four single-file edits of a Git binary crate in the dev profile with debug info off. The isolated caches had 90 ms writer pulses, an explicit busy threshold and a renewal interval adjusted to the previous save’s age. The 64-thread EPYC 9354 host had one-minute load 137–155. The four edits took eight writer acquisitions and 851 ms of aggregate writer wait on the baseline and four acquisitions and 321 ms on the candidate. Wall times varied from 0.80 to 1.88 s and 0.61 to 8.25 s respectively. This demonstrates less writer work. It does not establish faster edits. Both versions saved again at a zero interval, kept the next fresh session and produced the expected executable on every edit.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 250 unit tests, 268 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.76
 
 Reproduced a second Cargo pass after a test included a nested release build’s dependency fingerprint as data. A manifest change enabled an optional dependency whose edited source looked older than its old library. Calling the previous API cost two passes. Calling a newly added function failed before the second pass could start. With no trustworthy starting markers, ask Cargo to recheck all selected units during the first pass. Keep the final verification and preserve the nested file for readers.

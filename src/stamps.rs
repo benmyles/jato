@@ -8,8 +8,8 @@
 //! - Zero GC, zero WAL, zero writer locks, zero fsyncs: writing into a full
 //!   8-way bucket evicts the least-recently-seen slot inline.
 //! - Shared across all concurrent Jato processes in a single Linux page-cache
-//!   mapping with lock-free atomic seqlock reads (~30 ns/lookup) and dead-PID
-//!   recovery if a writer is `SIGKILL`ed mid-update.
+//!   mapping with lock-free atomic seqlock reads. An interrupted write costs
+//!   one way in that bucket. A full bucket can always miss safely.
 
 use crate::observe::Stamp;
 use crate::scan::Digest;
@@ -215,6 +215,7 @@ counters! {
     index_unlink_us,
     index_close_us,
     index_transferred,
+    state_renewal_deferred,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -301,8 +302,8 @@ fn digest_stamp(dev: u64, raw: &Digest) -> Stamp {
 struct Slot {
     /// Even = consistent readable snapshot; odd = write in progress.
     seq: AtomicU64,
-    /// Upper 32 bits: unix seconds last written; lower 32 bits: writer PID.
-    seen_pid: AtomicU64,
+    /// Unix seconds in the upper half, as in older v3 slots.
+    written: AtomicU64,
     dev: AtomicU64,
     ino: AtomicU64,
     size: AtomicU64,
@@ -404,11 +405,11 @@ fn bucket_index(dev: u64, ino: u64, mask: usize) -> usize {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
-    // Older v3 slots could hold a digest of path-marked bytes under a
-    // physical file stamp. Move file lookups to the adjacent bucket so
-    // none can match, retaining the header counters and maintenance keys.
-    let file = dev <= u32::MAX as u64;
-    ((z as usize) ^ usize::from(file)) & mask
+    // A legacy writer could take another writer’s slot and leave an
+    // inconsistent digest. Leave both earlier digest buckets (offsets
+    // zero and one) behind. Keep the non-file sweep hints and counters.
+    let offset = if dev == SWEEP_DEV { 0 } else { 2 };
+    ((z as usize) ^ offset) & mask
 }
 
 #[inline]
@@ -417,16 +418,6 @@ fn now_secs_u32() -> u32 {
         .duration_since(UNIX_EPOCH)
         .map_or(1, |d| d.as_secs().min(u64::from(u32::MAX)) as u32)
         .max(1)
-}
-
-#[inline]
-fn pack_seen_pid(secs: u32, pid: u32) -> u64 {
-    (u64::from(secs) << 32) | u64::from(pid)
-}
-
-#[inline]
-fn unpack_seen_pid(v: u64) -> (u32, u32) {
-    ((v >> 32) as u32, v as u32)
 }
 
 #[inline]
@@ -570,73 +561,58 @@ impl StampCache {
     pub fn put(&self, stamp: &Stamp, digest: Digest) {
         let bucket = self.bucket(stamp.dev, stamp.ino);
         let now_sec = now_secs_u32();
-        let pid = std::process::id();
         let words = digest_to_words(&digest);
-
-        let mut target_idx: Option<usize> = None;
-        let mut victim_idx: usize = 0;
-        let mut victim_seen: u32 = u32::MAX;
-        let mut dead_locked_idx: Option<usize> = None;
-
-        for (i, slot) in bucket.iter().enumerate() {
-            let s = slot.seq.load(Ordering::Acquire);
-            if s & 1 != 0 {
-                let (w_sec, w_pid) = unpack_seen_pid(slot.seen_pid.load(Ordering::Relaxed));
-                if now_sec.saturating_sub(w_sec) >= 2 && !crate::sweep::pid_alive(w_pid) {
-                    dead_locked_idx = Some(i);
-                }
+        let mut chosen = None;
+        let mut oldest = u32::MAX;
+        for slot in bucket {
+            let seq = slot.seq.load(Ordering::Acquire);
+            // An odd sequence belongs to a writer. It may be paused
+            // before publishing even its first field, or may live in
+            // another PID namespace. Never try to steal its slot.
+            if seq & 1 != 0 {
                 continue;
             }
-            if s == 0 {
-                // Empty slot — prefer immediately unless we find an existing
-                // entry for this `(dev, ino)` later in the bucket.
-                if victim_seen > 0 {
-                    victim_seen = 0;
-                    victim_idx = i;
-                }
-                continue;
-            }
-            let d = slot.dev.load(Ordering::Relaxed);
-            let ino = slot.ino.load(Ordering::Relaxed);
-            if d == stamp.dev && ino == stamp.ino {
-                target_idx = Some(i);
+            if seq != 0
+                && slot.dev.load(Ordering::Relaxed) == stamp.dev
+                && slot.ino.load(Ordering::Relaxed) == stamp.ino
+            {
+                chosen = Some((slot, seq));
                 break;
             }
-            let (seen_sec, _) = unpack_seen_pid(slot.seen_pid.load(Ordering::Relaxed));
-            if seen_sec < victim_seen {
-                victim_seen = seen_sec;
-                victim_idx = i;
+            if oldest != 0 {
+                let written = if seq == 0 {
+                    0
+                } else {
+                    (slot.written.load(Ordering::Relaxed) >> 32) as u32
+                };
+                if chosen.is_none() || written < oldest {
+                    oldest = written;
+                    chosen = Some((slot, seq));
+                }
             }
         }
-
-        let idx = target_idx.unwrap_or(if victim_seen == u32::MAX {
-            dead_locked_idx.unwrap_or(victim_idx)
-        } else {
-            victim_idx
-        });
-        let slot = &bucket[idx];
-        let cur = slot.seq.load(Ordering::Acquire);
-        let locked_seq = if cur & 1 != 0 {
-            // Only reclaim an odd slot if the writer PID is actually dead.
-            let (w_sec, w_pid) = unpack_seen_pid(slot.seen_pid.load(Ordering::Relaxed));
-            if now_sec.saturating_sub(w_sec) < 2 || crate::sweep::pid_alive(w_pid) {
-                return;
-            }
-            cur.wrapping_add(2)
-        } else {
-            cur.wrapping_add(1)
+        let Some((slot, seq)) = chosen else {
+            return;
         };
         if slot
             .seq
-            .compare_exchange(cur, locked_seq, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(
+                seq,
+                seq.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
             .is_err()
         {
             return;
         }
-        // Record our PID/timestamp while holding the odd lock so a dead-PID
-        // check can safely recover if we are SIGKILL'd mid-write.
-        slot.seen_pid
-            .store(pack_seen_pid(now_sec, pid), Ordering::Relaxed);
+        // Pair with the acquire fence in read_slot. A reader observing
+        // any of the new payload must also see the change to seq.
+        fence(Ordering::Release);
+        // Older v3 writers interpret the low word as a PID. Use 1,
+        // which stays live in each namespace, for their benefit.
+        slot.written
+            .store((u64::from(now_sec) << 32) | 1, Ordering::Relaxed);
         slot.dev.store(stamp.dev, Ordering::Relaxed);
         slot.ino.store(stamp.ino, Ordering::Relaxed);
         slot.size.store(stamp.size, Ordering::Relaxed);
@@ -645,9 +621,7 @@ impl StampCache {
         for (dst, &w) in slot.digest.iter().zip(&words) {
             dst.store(w, Ordering::Relaxed);
         }
-        fence(Ordering::Release);
-        slot.seq
-            .store(locked_seq.wrapping_add(1), Ordering::Release);
+        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
     /// Approximate count of populated slots (for `jato stats`).
@@ -796,8 +770,74 @@ mod tests {
         // separated. All allowed masks retain the low bucket bit.
         for mask in [1023, 65535] {
             assert_ne!(bucket_index(7, 42, mask), 0x9dfa & mask);
+            assert_ne!(bucket_index(7, 42, mask), 0x9dfb & mask);
             assert_eq!(bucket_index(SWEEP_DEV, 42, mask), 0x1fe5 & mask);
         }
+    }
+
+    #[test]
+    fn a_suspended_stamp_writer_keeps_its_slot_before_publishing_any_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StampCache::open(dir.path()).unwrap();
+        let stamp = Stamp {
+            dev: 4,
+            ino: 9,
+            size: 8,
+            mtime: 34,
+            ctime: 45,
+        };
+        let bucket = cache.bucket(stamp.dev, stamp.ino);
+        // Pause all eight writers just after their successful CAS. In
+        // particular the time and owner fields still contain zeros.
+        for slot in bucket {
+            slot.seq
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .unwrap();
+        }
+        cache.put(&stamp, [5; 32]);
+        assert_eq!(cache.get(&stamp), None, "an occupied way was stolen");
+        assert!(bucket.iter().all(|s| s.seq.load(Ordering::Acquire) == 1));
+
+        // One completed writer suffices even if all others were killed.
+        bucket[0].seq.store(2, Ordering::Release);
+        cache.put(&stamp, [7; 32]);
+        assert_eq!(cache.get(&stamp), Some([7; 32]));
+        assert!(
+            bucket[1..]
+                .iter()
+                .all(|s| s.seq.load(Ordering::Acquire) == 1)
+        );
+    }
+
+    #[test]
+    fn concurrent_versions_of_one_inode_never_trade_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StampCache::open(dir.path()).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for writer in 0u64..8 {
+                let (barrier, cache) = (&barrier, &cache);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for round in 0..2_000 {
+                        let version = writer * 2_000 + round;
+                        let stamp = Stamp {
+                            dev: 18,
+                            ino: 23,
+                            size: version,
+                            mtime: 9,
+                            ctime: 10,
+                        };
+                        let expected = [version, !version, version + 1, version ^ 9];
+                        let digest = words_to_digest(expected);
+                        cache.put(&stamp, digest);
+                        if let Some(found) = cache.get(&stamp) {
+                            assert_eq!(found, digest);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -999,6 +1039,7 @@ mod tests {
         assert_eq!(counter_slot("index_unlink_us"), Some(144));
         assert_eq!(counter_slot("index_close_us"), Some(145));
         assert_eq!(counter_slot("index_transferred"), Some(146));
+        assert_eq!(counter_slot("state_renewal_deferred"), Some(147));
         for (index, name) in COUNTER_NAMES.iter().enumerate() {
             assert_eq!(counter_slot(name), Some(index));
         }
