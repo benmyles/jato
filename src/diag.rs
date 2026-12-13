@@ -666,6 +666,13 @@ impl CheckPlan {
         (plan.version == CHECK_PLAN_VERSION).then_some(plan)
     }
 
+    /// A metadata index lookup must agree with the record itself.
+    /// A damaged secondary key must not supply a different command.
+    fn decode_for_rmeta(bytes: &[u8], is_clippy: bool, digest: Digest) -> Option<Self> {
+        let plan = Self::decode(bytes)?;
+        (plan.is_clippy == is_clippy && plan.produced_rmeta_digest == Some(digest)).then_some(plan)
+    }
+
     /// Fast header-only peek of `recorded_at_secs` without deserializing full
     /// `args`/`target_deps` vectors.
     fn decode_recorded_at(bytes: &[u8]) -> u64 {
@@ -1000,6 +1007,7 @@ fn enrich_plan_from_existing(plan: &mut CheckPlan, existing: &CheckPlan, store: 
 /// `SCOPE_REPO_V2` + O(1) `SCOPE_REPO_BY_RMETA`, keeping at most
 /// `REPO_GUARD_VARIANTS` distinct guard/rmeta variants per
 /// `(repo, is_clippy, lock_hash, plan_key_hash)`.
+#[cfg(test)]
 fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
     let mut write = crate::cas::PlanWrite::default();
     prepare_check_plan(store, canon_work, plan, &mut write);
@@ -1025,7 +1033,7 @@ fn prepare_check_plan(
             &pkey,
             &plan.repo_variant_hash(),
         );
-        let existing = store.list_check_plan_entries(&repo_prefix);
+        let existing = store.plan_variants_for_write(&repo_prefix, &repo_key, REPO_GUARD_VARIANTS);
         let mut keep_others: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut deletes: Vec<Vec<u8>> = Vec::new();
         for (k, v) in existing {
@@ -1042,8 +1050,10 @@ fn prepare_check_plan(
             .produced_rmeta_digest
             .map(|d| plan_rmeta_key(&git_dir, plan.is_clippy, &d));
         let mut write_rmeta = rmeta_key.is_some();
-        if let Some(ref rk) = rmeta_key
-            && let Some(prev) = store.get_check_plan(rk).and_then(|b| CheckPlan::decode(&b))
+        if let (Some(rk), Some(digest)) = (&rmeta_key, plan.produced_rmeta_digest)
+            && let Some(prev) = store
+                .get_check_plan(rk)
+                .and_then(|b| CheckPlan::decode_for_rmeta(&b, plan.is_clippy, digest))
         {
             enrich_plan_from_existing(&mut plan, &prev, store);
             if prev.plan_rank() > plan.plan_rank() {
@@ -1418,7 +1428,7 @@ pub fn adopt_plans_after_whole_build_restore(
             let Some(blob) = store.get_check_plan(&rk) else {
                 continue;
             };
-            let Some(plan) = CheckPlan::decode(&blob) else {
+            let Some(plan) = CheckPlan::decode_for_rmeta(&blob, is_clippy, *expected_rmeta) else {
                 continue;
             };
             if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
@@ -2138,7 +2148,7 @@ pub fn prepare_unit_plan(
             if let Some(d) = plan.produced_rmeta_digest
                 && let Some(by_rmeta) = store
                     .get_check_plan(&plan_rmeta_key(&git_dir, plan.is_clippy, &d))
-                    .and_then(|b| CheckPlan::decode(&b))
+                    .and_then(|b| CheckPlan::decode_for_rmeta(&b, plan.is_clippy, d))
             {
                 enrich_plan_from_existing(&mut plan, &by_rmeta, store);
             }
@@ -4654,8 +4664,7 @@ fn load_workspace_plans(
                 && rescued_digests.insert(live_d)
                 && let Some(blob) =
                     store.get_check_plan(&plan_rmeta_key(git_dir, want_clippy, &live_d))
-                && let Some(plan) = CheckPlan::decode(&blob)
-                && plan.is_clippy == want_clippy
+                && let Some(plan) = CheckPlan::decode_for_rmeta(&blob, want_clippy, live_d)
                 && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
                 && workspace_root.join(&plan.crate_root).is_file()
                 && workspace_root.join(&plan.package_manifest).is_file()
@@ -5027,9 +5036,17 @@ fn refresh_fresh_plans(
     }
     let stamps = store.stamps();
     let git_dir = crate::ra::git_common_dir(workspace_root);
+    let mut pending = Vec::<crate::cas::PlanWrite>::new();
+    let mut pending_rmetas = HashSet::new();
     let mut seen_stems: HashSet<&str> = HashSet::new();
     for (stem, artifact_path) in fresh_artifacts {
         if !seen_stems.insert(stem.as_str()) {
+            continue;
+        }
+        let candidate = best_by_stem.get(stem).map(|&idx| &loaded[idx]);
+        if candidate.is_some_and(|item| !item.relocated && item.guard_failure.is_none())
+            || (candidate.is_none() && git_dir.is_none())
+        {
             continue;
         }
         let rmeta_path = if artifact_path.extension() == Some(OsStr::new("rmeta")) {
@@ -5039,16 +5056,19 @@ fn refresh_fresh_plans(
         };
         let live_digest = digest_file_fast(&rmeta_path, stamps);
         let rescued_plan: Option<CheckPlan>;
-        let plan: &CheckPlan = if let Some(&idx) = best_by_stem.get(stem) {
-            let item = &loaded[idx];
-            if !item.relocated && item.guard_failure.is_none() {
-                continue;
-            }
+        // Each stem identifies a distinct workspace and repository key.
+        // The rmeta index can alias across stems. Publish its predecessor
+        // before attempting rescue, comparing ranks or inheriting inputs.
+        if live_digest.is_some_and(|d| pending_rmetas.contains(&d)) {
+            store.flush_fresh_plans(&mut pending);
+            pending_rmetas.clear();
+        }
+        let plan: &CheckPlan = if let Some(item) = candidate {
             &item.plan
         } else if let (Some(gd), Some(ld)) = (git_dir.as_deref(), live_digest) {
             rescued_plan = store
                 .get_check_plan(&plan_rmeta_key(gd, want_clippy, &ld))
-                .and_then(|b| CheckPlan::decode(&b))
+                .and_then(|b| CheckPlan::decode_for_rmeta(&b, want_clippy, ld))
                 .filter(|p| {
                     p.produced_stem == *stem
                         && workspace_root.join(&p.crate_root).is_file()
@@ -5105,8 +5125,19 @@ fn refresh_fresh_plans(
             updated.captured_inc_mark = None;
         }
         updated.captured_target_dir = effective_target.to_path_buf();
-        store_check_plan(store, workspace_root, &updated);
+        let mut write = crate::cas::PlanWrite::default();
+        prepare_check_plan(store, workspace_root, &updated, &mut write);
+        if write.keys.is_empty() {
+            continue;
+        }
+        if !write.fits_after(&pending) {
+            store.flush_fresh_plans(&mut pending);
+            pending_rmetas.clear();
+        }
+        pending_rmetas.insert(expected_digest);
+        pending.push(write);
     }
+    store.flush_fresh_plans(&mut pending);
 }
 
 fn plan_sources_changed_cached(
@@ -9720,6 +9751,18 @@ mod tests {
         stale.produced_rmeta_digest = Some([0xff; 32]);
         let ws_key = plan_ws_key_v2(&ws, false, &stale.plan_key_hash());
         store.put_check_plans(&[(&ws_key, &stale.encode().unwrap())]);
+        // A point lookup is only a hint. A valid record filed under
+        // someone else's digest must not introduce a second target.
+        let key = plan_rmeta_key(&git_dir, false, &rmeta_digest);
+        let bytes = plan.encode().unwrap();
+        assert!(CheckPlan::decode_for_rmeta(&bytes, true, rmeta_digest).is_none());
+        assert!(CheckPlan::decode_for_rmeta(&bytes, false, [0xff; 32]).is_none());
+        let mut foreign = stale.clone();
+        foreign.crate_name = "foreign".to_owned();
+        store.put_check_plans(&[(&key, &foreign.encode().unwrap())]);
+        let seen = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
+        assert!(!seen.iter().any(|p| p.plan.crate_name == "foreign"));
+        store.put_check_plans(&[(&key, &plan.encode().unwrap())]);
         let rescued = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
         assert!(
             rescued

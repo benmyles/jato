@@ -13508,6 +13508,53 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
 }
 
 #[test]
+fn diag_refreshes_fresh_workspace_plans_in_bounded_batches() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::new();
+    let work = p.temp.path().join("workspace");
+    let manifest = "[workspace]\nresolver='2'\nmembers=['leaf*']\n";
+    write(work.join("Cargo.toml"), manifest);
+    for i in 0..17 {
+        let name = format!("leaf{i}");
+        write(
+            work.join(&name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(work.join(name).join("src/lib.rs"), "pub fn leaf() {}");
+    }
+    git(&work, &["init", "-q"]);
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-qm", "initial"]);
+    let cmd = || p.command_in(&work);
+    success(cmd().args(["check", "--workspace", "-q"]));
+    // A guard changed, but Cargo has no new compiler invocations. Each
+    // verified rmeta still has to refresh the plan in this checkout.
+    write(
+        work.join("Cargo.toml"),
+        &format!("{manifest}[workspace.metadata]\niteration=1\n"),
+    );
+    let diag = ["diag", "--no-fallback", "--workspace", "--json"];
+    let before = cmd().args(diag).output().unwrap();
+    assert_eq!(before.status.code(), Some(2), "{before:?}");
+    let log = p.temp.path().join("refresh.log");
+    success(
+        cmd()
+            .env("JATO_LOG", &log)
+            .args(["diag", "--check", "--workspace", "--json"]),
+    );
+    let report = fs::read_to_string(log).unwrap();
+    let after = success(cmd().args(diag));
+    let result: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(result["mode"], "rustc-direct", "{result}");
+    let writes = report
+        .matches("[index-writer] operation=check_plans ")
+        .count();
+    assert_eq!(writes, 2, "{report}");
+}
+
+#[test]
 fn diag_reports_the_decision_to_run_cargo_and_preserves_the_build() {
     if !observes() {
         return;

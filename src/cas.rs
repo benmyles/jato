@@ -670,6 +670,19 @@ pub struct PlanWrite {
     pub deletes: Vec<Vec<u8>>,
 }
 
+#[cfg(target_os = "linux")]
+impl PlanWrite {
+    /// The same count and byte limits apply to a sequential refresh as
+    /// to concurrent compiler hits. An oversized plan is always alone.
+    pub fn fits_after(&self, pending: &[Self]) -> bool {
+        pending.is_empty()
+            || (pending.len() <= PlanBatch::MAX_JOINED
+                && PlanBatch::size(pending)
+                    .saturating_add(PlanBatch::size(std::slice::from_ref(self)))
+                    <= PlanBatch::MAX_BYTES)
+    }
+}
+
 /// A supervisor may restore many compilers while a different process
 /// owns the index writer. Let their plan updates join the first waiter,
 /// but never wait to fill a batch. Each caller retains its own request
@@ -1824,19 +1837,40 @@ impl Store {
 
     #[cfg(target_os = "linux")]
     pub fn put_unit_plans(&self, plans: &[PlanWrite]) {
+        if let Err(err) = self.try_put_unit_plans(plans) {
+            crate::command::log("diag-rec", format_args!("put_unit_plans failed: {err:#}"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_put_unit_plans(&self, plans: &[PlanWrite]) -> Result<()> {
         if plans
             .iter()
             .all(|p| p.keys.is_empty() && p.deletes.is_empty())
         {
-            return;
+            return Ok(());
         }
-        if let Err(err) = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
-            self.write_plans(&mut wg.tx, plans)?;
-            wg.commit_synced(&self.env, &self.stamps)
-        })() {
-            crate::command::log("diag-rec", format_args!("put_unit_plans failed: {err:#}"));
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "check_plans")?;
+        self.write_plans(&mut wg.tx, plans)?;
+        wg.commit_synced(&self.env, &self.stamps)
+    }
+
+    /// Fresh artifacts are independent units. A failed transaction
+    /// should not cost the others their individual refreshes.
+    #[cfg(target_os = "linux")]
+    pub fn flush_fresh_plans(&self, plans: &mut Vec<PlanWrite>) {
+        if plans.len() <= 1 {
+            self.put_unit_plans(plans);
+        } else if let Err(err) = self.try_put_unit_plans(plans) {
+            crate::command::log(
+                "diag-rec",
+                format_args!("retrying fresh plans individually: {err:#}"),
+            );
+            for plan in plans.iter() {
+                self.put_unit_plans(std::slice::from_ref(plan));
+            }
         }
+        plans.clear();
     }
 
     pub fn put_check_plans(&self, items: &[(&[u8], &[u8])]) {
@@ -1882,16 +1916,36 @@ impl Store {
         matches!(cursor.set_range(prefix), Ok(Some((key, _))) if key.starts_with(prefix))
     }
 
-    /// Read all serialized `CheckPlan` entries whose key starts with `prefix`.
+    /// Read all serialized plans whose key starts with this prefix.
     pub fn list_check_plans(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
-        self.list_check_plan_entries(prefix)
-            .into_iter()
-            .map(|(_, v)| v)
-            .collect()
+        self.read_plans(prefix, None, |_, value| value.to_vec())
     }
 
-    /// Read all `(key, value)` `CheckPlan` entries whose key starts with `prefix`.
+    /// Return every key for migration.
     pub fn list_check_plan_entries(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.read_plans(prefix, None, |k, v| (k.to_vec(), v.to_vec()))
+    }
+
+    /// A replacement enriches its exact predecessor. Other variants
+    /// need copying and decompressing only when a trim is due.
+    #[cfg(target_os = "linux")]
+    pub fn plan_variants_for_write(
+        &self,
+        prefix: &[u8],
+        replacing: &[u8],
+        keep: usize,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.read_plans(prefix, Some((replacing, keep)), |k, v| {
+            (k.to_vec(), v.to_vec())
+        })
+    }
+
+    fn read_plans<T>(
+        &self,
+        prefix: &[u8],
+        replacement: Option<(&[u8], usize)>,
+        copy: impl Fn(&[u8], &[u8]) -> T,
+    ) -> Vec<T> {
         let Ok(ro) = self.env.begin_ro() else {
             return Vec::new();
         };
@@ -1899,13 +1953,23 @@ impl Store {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let mut variants = Vec::new();
         let mut item = cur.set_range(prefix).ok().flatten();
         while let Some((k, v)) = item {
             if !k.starts_with(prefix) {
                 break;
             }
-            out.push((k.to_vec(), v.to_vec()));
+            if replacement.is_some_and(|(key, _)| key != k) {
+                // Borrow from the read snapshot. Nothing here opens files
+                // or decompresses records while holding the snapshot.
+                variants.push((k, v));
+            } else {
+                out.push(copy(k, v));
+            }
             item = cur.next().ok().flatten();
+        }
+        if replacement.is_some_and(|(_, keep)| variants.len() >= keep) {
+            out.extend(variants.into_iter().map(|(k, v)| copy(k, v)));
         }
         out
     }
@@ -6773,6 +6837,15 @@ mod tests {
         ]);
         let bytes = PlanBatch::size(&*plans);
         assert_eq!(bytes, 2072);
+        assert!(plans[0].fits_after(&plans[..1]));
+        let oversized = PlanWrite {
+            keys: vec![vec![1]],
+            encoded: vec![0; PlanBatch::MAX_BYTES],
+            ..PlanWrite::default()
+        };
+        assert!(oversized.fits_after(&[]));
+        assert!(!oversized.fits_after(&plans[..1]));
+        assert!(!plans[0].fits_after(&[oversized]));
         let mut batch = PlanBatch {
             env: store.env.clone(),
             bytes: PlanBatch::MAX_BYTES - bytes,
@@ -6787,6 +6860,41 @@ mod tests {
                 .push((plans.clone(), std::sync::mpsc::channel().0));
         }
         assert!(!batch.accepts(&peer.env, bytes));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unrelated_plan_variants_stay_in_the_index_until_a_trim_is_due() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("cache")).unwrap();
+        store.put_check_plans(&[(b"va", b"a"), (b"vb", b"b"), (b"xa", b"x")]);
+        let read = |key: &[u8], cap| store.plan_variants_for_write(b"v", key, cap);
+        assert!(read(b"vc", 3).is_empty());
+        assert_eq!(read(b"vb", 2), [(b"vb".to_vec(), b"b".to_vec())]);
+        assert_eq!(read(b"vc", 2), store.list_check_plan_entries(b"v"));
+        assert_eq!(read(b"vb", 1).len(), 2);
+        assert_eq!(store.list_check_plans(b"v"), [b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fresh_plan_retry_preserves_independent_updates_and_atomic_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("cache")).unwrap();
+        let mut updates: Vec<_> = (0..3u8)
+            .map(|id| PlanWrite {
+                keys: vec![vec![id], vec![id; if id == 1 { 65536 } else { 2 }]],
+                encoded: vec![id],
+                ..Default::default()
+            })
+            .collect();
+        store.flush_fresh_plans(&mut updates);
+        assert!(updates.is_empty());
+        for id in [0, 2] {
+            assert_eq!(store.get_check_plan(&[id]), Some(vec![id]));
+            assert_eq!(store.get_check_plan(&[id; 2]), Some(vec![id]));
+        }
+        assert!(store.get_check_plan(&[1]).is_none());
     }
 
     #[cfg(target_os = "linux")]

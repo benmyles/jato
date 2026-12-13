@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [ ] Measure diagnostic plan refreshes after large merges while other builds publish. Compare the number of writer acquisitions, time waiting and the fraction of crates Cargo reports as fresh.
+
 - [ ] Compare first and repeated diagnostic phase timings on large workspaces. Separate direct plan lookup from time spent in Cargo and classify the most common fallback reasons.
 
 - [ ] Measure how often busy writers cause a repeated compiler options probe on the next edit. Record the second edit's latency as well as the first.

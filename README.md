@@ -6,7 +6,13 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.58
+## Upgrading to 0.22.59
+
+Keep existing targets and caches. When Cargo reports several crates as fresh after a manifest change, `jato diag` can update their verified check plans together. Each group holds up to 16 crates or 1 MiB of keys and values. A larger plan goes through on its own. If a group fails, Jato retries each crate separately.
+
+Jato also checks the compiler mode and metadata digest inside each plan recovered by digest. If either disagrees with the lookup, Jato discards that candidate.
+
+### Changes in 0.22.58
 
 Keep existing targets and caches. After a slow or incomplete `jato diag`, run `jato why` in the same workspace. It shows where direct checking spent time, whether Jato chose Cargo or you requested `--check`, and the reason for a fallback. A completed check includes its mode, elapsed time and incremental retry count. No logging option is required.
 

@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.59
+
+An unrelated target appeared when a metadata key pointed to another plan. Verify the embedded compiler mode and metadata digest on every such lookup. Skip hashing fresh artifacts when the workspace plan already passes. Group independent refreshes, flush before reusing a metadata key and retry each crate separately on transaction failure. Avoid copying unused keys and decoding variants below the trimming threshold.
+
+Tested optimized 0.22.58 and 0.22.59 with Rust 1.100.1 on a 64-CPU x86_64 EPYC 9354 running Linux 7.3.4 and Btrfs at one-minute load 93. Used separate Git workspaces, targets and caches. After each of three edits to workspace metadata, `jato diag --check --workspace --json` refreshed all 24 independent dev libraries. Plan transactions fell from 24 to two on every run. Elapsed times overlapped (100–135 ms and 121–133 ms). All six subsequent leaf checks ran directly.
+
 ## 2026-12-13 · Jato 0.22.58
 
 Two slow diagnostics left only a Cargo miss. Keep the decision in the workspace report and carry it to supervised Cargo target reports. Include phase timings and the number of incremental retries. A direct check leaves the last target build intact.
