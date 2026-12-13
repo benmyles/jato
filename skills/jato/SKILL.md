@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+Use one target directory per active checkout and share the Jato cache. If two checkouts already used the same target, give each a fresh target and repeat affected checks. Older sources can look fresh against a different checkout's library. Jato 0.22.63 adds checks on a workspace switch. Plain Cargo does not track that switch.
+
 Keep the project's toolchain, features, target, profile, package selections, lockfile flags and the arguments after `--`. Replace the leading `cargo` with `jato` for build, check, clippy, test, bench and run, or with `jato cargo` for anything else, including a `+toolchain` selector.
 
 | Project command | Jato invocation |

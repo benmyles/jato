@@ -67,6 +67,9 @@ const EPOCH: &str = if cfg!(target_arch = "aarch64") {
 /// Earlier Clippy recipes could answer a primary package from a
 /// dependency-only run. Leave other build and unit epochs intact.
 const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
+// A build recorded in a shared target may rely on an old compiler
+// output with no corresponding source observations.
+const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compilers previously lost Cargo's package marker on edits.
 pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v1";
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
@@ -555,6 +558,10 @@ fn parse_tool_out(args: &[OsString], cwd: &Path, roots: &Roots) -> Option<ToolOu
 }
 
 pub struct Job {
+    /// Shared target directories may contain fresh-looking compiler
+    /// outputs from older source files in another checkout.
+    /// Keep the original recipe only for finding self-contained starts.
+    pub mixed_target: Option<Digest>,
     pub request: Request,
     pub facts: Facts,
     pub roots: Roots,
@@ -618,6 +625,7 @@ impl Job {
             facts,
             roots,
             scope: Scope::Unit,
+            mixed_target: None,
             remap,
             descriptor: true,
             mount: None,
@@ -708,6 +716,7 @@ impl Job {
             request,
             roots,
             scope: Scope::Unit,
+            mixed_target: None,
             remap,
             descriptor: false,
             mount: None,
@@ -729,6 +738,7 @@ impl Job {
             facts,
             roots,
             scope: Scope::Build,
+            mixed_target: None,
             remap: false,
             descriptor: false,
             mount: None,
@@ -817,6 +827,7 @@ impl Job {
     /// on a miss; an exact current-epoch whole hit has already proved them.
     pub fn verify_target_units(&self) -> bool {
         self.test_build()
+            || self.mixed_target.is_some()
             || self.roots.path(roots::TARGET).is_some_and(|dir| {
                 let previous = if cfg!(target_arch = "aarch64") {
                     ".jato-builds-v18-arm64"
@@ -865,6 +876,9 @@ impl Job {
                 && matches!(crate::subcommand(&self.request.args), Some((_, "clippy"))))
         {
             field(&mut hash, CLIPPY_EPOCH);
+        }
+        if self.mixed_target.is_some() && !self.test_build() {
+            field(&mut hash, MIXED_TARGET_EPOCH);
         }
         // Earlier unpacked incremental unit records can lack companions
         // referenced under a previous rustc session's name.
@@ -2948,6 +2962,18 @@ pub(crate) fn clippy_guards(start: Option<&Start>) -> HashSet<PathBuf> {
         .collect()
 }
 
+/// Do not trust an existing dependency on a checkout switch, even on
+/// the original selection. Only verified and placed outputs count.
+pub(crate) fn shared_guards(start: Option<&Start>, clippy_no_deps: bool) -> HashSet<PathBuf> {
+    start
+        .filter(|s| !inherited_fingerprints(&s.manifest))
+        .filter(|s| !clippy_no_deps || (!s.other && s.replanned.is_empty()))
+        .into_iter()
+        .flat_map(Start::placed_markers)
+        .map(Path::to_owned)
+        .collect()
+}
+
 /// A previous build of this test can have live programs, script inputs
 /// and omitted outputs of its own. Leave it to the normal verification.
 /// Another selection without inherited decisions can supply the shared
@@ -2967,10 +2993,12 @@ pub(crate) fn selection_guards(start: Option<&Start>) -> Option<HashSet<PathBuf>
 /// such a decision. On the first encounter with an unverified marker, have
 /// Cargo redo the selected units. Include markers Cargo just wrote so the
 /// retry can stand alone and will record the actual compiler inputs.
-pub fn recheck_target_units(job: &Job, report: &Report, start: Option<&Start>) -> Result<bool> {
-    let Some(target) = job.roots.path(roots::TARGET) else {
-        return Ok(false);
-    };
+pub fn recheck_target_units(
+    job: &Job,
+    report: &Report,
+    start: Option<&Start>,
+    target: &Path,
+) -> Result<bool> {
     // A build from a populated target can have inherited some of Cargo's
     // freshness decisions without observing the corresponding compilers.
     let inherited = start.and_then(|s| inherited_marker(&s.manifest, job.test_build() && !s.other));
@@ -3231,7 +3259,7 @@ pub fn start_from_cached(
     let time = Some(restore_time(&job.roots, cache.as_deref())?);
     let begun = Instant::now();
     store.begin_read();
-    let candidates = match cache.as_ref().and_then(|c| c.candidates.as_ref()) {
+    let mut candidates = match cache.as_ref().and_then(|c| c.candidates.as_ref()) {
         Some(cached) => cached.clone(),
         None => {
             let mut candidates = store.candidates(recipe).unwrap_or_default();
@@ -3239,6 +3267,18 @@ pub fn start_from_cached(
             candidates
         }
     };
+    // A first checkout switch can still start from an ordinary build
+    // of this command. Check its original recipe and all its inputs,
+    // reject inherited target files, and always run Cargo afterwards.
+    let mut source_recipe = recipe;
+    if candidates.is_empty()
+        && let Some(original) = &job.mixed_target
+        && original != recipe
+    {
+        source_recipe = original;
+        candidates = store.candidates(original).unwrap_or_default();
+        prefer_local_build(&job.roots, original, &mut candidates);
+    }
     let seen = cache
         .as_deref_mut()
         .map(|c| std::mem::take(&mut c.seen))
@@ -3266,9 +3306,17 @@ pub fn start_from_cached(
     let mut why = None;
     let limit = candidates.len().min(NEAR);
     for (at, candidate) in candidates.iter().enumerate().take(limit) {
-        let Some(manifest) = build_manifest(store, recipe, candidate, cache.as_deref_mut()) else {
+        let Some(manifest) = build_manifest(store, source_recipe, candidate, cache.as_deref_mut())
+        else {
             continue;
         };
+        if source_recipe != recipe
+            && manifest.inputs.iter().any(|i| {
+                i.root == roots::TARGET && (i.link.is_some() || matches!(i.state, State::File(_)))
+            })
+        {
+            continue;
+        }
         if manifest.parts.is_empty() {
             continue;
         }
@@ -4512,13 +4560,16 @@ fn build_profile_tag(job: &Job) -> (Digest, u8) {
 /// Whether the target directory does not yet exist or holds nothing beyond
 /// Jato/Cargo marker files.
 pub(crate) fn target_is_empty(roots: &Roots) -> bool {
-    let Some(target) = roots.path(roots::TARGET) else {
-        return false;
+    roots.path(roots::TARGET).is_some_and(target_dir_is_empty)
+}
+
+pub(crate) fn target_dir_is_empty(target: &Path) -> bool {
+    let entries = match fs::read_dir(target) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
     };
-    let Ok(entries) = fs::read_dir(target) else {
-        return true;
-    };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
         let name = entry.file_name();
         let bytes = name.as_bytes();
         if bytes == TARGET_TAG.as_bytes()

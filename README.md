@@ -6,7 +6,13 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.62
+## Upgrading to 0.22.63
+
+**If you used one Cargo target directory for different checkouts, give each checkout a fresh target and repeat affected checks.** A build could silently use the other checkout's library when the returning checkout's sources were older than the library. Keep the shared Jato cache. Worktrees with dedicated targets can keep those targets.
+
+Jato now remembers when a second workspace uses a target, even if that build fails or selects only a few packages. In a shared target Jato asks Cargo to recheck selected units unless a verified build supplies them. An existing external target with no recorded owner gets the same checks. A local target from before the upgrade is assumed to belong to its checkout. Plain Cargo does not update Jato's workspace markers.
+
+### Changes in 0.22.62
 
 Keep existing targets and caches. A successful build script and its diagnostic lookup now share one cache write. When scripts are restored together, Jato can also group their lookup updates while waiting for the index writer. Cargo gets each result after its update finishes.
 

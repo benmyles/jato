@@ -47,6 +47,89 @@ pub(crate) fn profile(path: &Path) -> Option<&Path> {
     None
 }
 
+// A Cargo dep-info file can name sources relative to the package. Once
+// another checkout has used a target, even a later successful build can
+// leave some of the other checkout's units in place (different selection,
+// profile or features). A workspace stamp can only request extra checks.
+// It never supplies a record or proves a cache hit.
+const OWNER: &str = ".jato-workspace-v1";
+const MIXED: &str = ".jato-mixed-v1";
+
+#[derive(PartialEq, Debug)]
+pub(crate) enum WorkspaceUse {
+    New([u8; 32]),
+    Same,
+    Mixed,
+}
+
+impl WorkspaceUse {
+    pub(crate) fn probe(work: Option<&Path>, target: &Path) -> Self {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let Some(work) = work else {
+            return Self::Mixed;
+        };
+        if !matches!(fs::symlink_metadata(target.join(MIXED)), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            return Self::Mixed;
+        }
+        let Ok(meta) = fs::metadata(work) else {
+            return Self::Mixed;
+        };
+        let mut hash = blake3::Hasher::new_derive_key("jato target workspace v1");
+        hash.update(&meta.dev().to_le_bytes());
+        hash.update(&meta.ino().to_le_bytes());
+        hash.update(work.as_os_str().as_encoded_bytes());
+        let id = *hash.finalize().as_bytes();
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(target.join(OWNER))
+        {
+            Ok(mut file) => {
+                let mut bytes = [0; 32];
+                if file.metadata().is_ok_and(|m| m.is_file() && m.len() == 32)
+                    && file.read_exact(&mut bytes).is_ok()
+                    && bytes == id
+                {
+                    Self::Same
+                } else {
+                    Self::Mixed
+                }
+            }
+            // Before stamps were introduced a local target was normally
+            // private. A populated external target has no such indication.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && (target.starts_with(work)
+                        || crate::command::target_dir_is_empty(target)) =>
+            {
+                Self::New(id)
+            }
+            Err(_) => Self::Mixed,
+        }
+    }
+
+    pub(crate) fn mark_mixed(target: &Path) -> io::Result<()> {
+        match File::create_new(target.join(MIXED)) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn note_owner(target: &Path, id: &[u8; 32]) {
+        use std::io::Write;
+        // Don't pre-create a missing target. A restore may publish it by
+        // directory rename, and Cargo can fail before creating it at all.
+        if fs::symlink_metadata(target.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file())
+            && let Ok(mut file) = File::create_new(target.join(OWNER))
+        {
+            let _ = file.write_all(id);
+        }
+    }
+}
+
 pub struct Profiles(BTreeSet<PathBuf>);
 
 #[derive(Default)]
@@ -136,6 +219,57 @@ impl Profiles {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_mixed_target_stays_mixed_even_without_a_new_successful_build() {
+        use WorkspaceUse::{Mixed, New, Same};
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        let target = a.join("target");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let probe = |path: &Path| WorkspaceUse::probe(Some(path), &target);
+        let New(id) = probe(&a) else {
+            panic!("expected a new target")
+        };
+        WorkspaceUse::note_owner(&target, &id);
+        assert!(!target.exists());
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), []).unwrap();
+        WorkspaceUse::note_owner(&target, &id);
+        assert_eq!(probe(&a), Same);
+        assert_eq!(probe(&b), Mixed);
+        WorkspaceUse::mark_mixed(&target).unwrap();
+        WorkspaceUse::note_owner(&target, &id);
+        assert_eq!(probe(&a), Mixed);
+        assert_eq!(probe(&b), Mixed);
+    }
+
+    #[test]
+    fn workspace_stamps_reject_links_and_unrecognized_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("t");
+        let work = root.path().join("w");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&work).unwrap();
+        let probe = || WorkspaceUse::probe(Some(&work), &target);
+        let WorkspaceUse::New(id) = probe() else {
+            panic!("expected a new target")
+        };
+        fs::create_dir(target.join("debug")).unwrap();
+        assert_eq!(probe(), WorkspaceUse::Mixed);
+        let other = root.path().join("unrelated");
+        fs::write(target.join("CACHEDIR.TAG"), []).unwrap();
+        fs::write(&other, id).unwrap();
+        symlink(&other, target.join(OWNER)).unwrap();
+        assert_eq!(probe(), WorkspaceUse::Mixed);
+        WorkspaceUse::note_owner(&target, &[0; 32]);
+        assert_eq!(fs::read(&other).unwrap(), id);
+        fs::remove_file(target.join(OWNER)).unwrap();
+        fs::write(target.join(OWNER), &id[..31]).unwrap();
+        assert_eq!(probe(), WorkspaceUse::Mixed);
+    }
 
     #[test]
     fn a_cross_target_lock_cannot_create_a_profile_outside_the_target() {

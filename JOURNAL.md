@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.63
+
+Reproduced a shared target returning the wrong library after switching Git worktrees and package selections. On nightly 2026-11-14, both Cargo and Jato 0.22.61 treated the newer artifact from the other checkout as fresh. With different APIs the consumer failed with E0425. With matching APIs the build succeeded and printed 1 instead of 2.
+
+Remember the workspace at the target and mark a switch before the next build can write anything. Keep checking after failed and partial builds. Use a separate key for shared non-test builds and let Cargo start from an ordinary record only after checking its recipe and excluding inherited target files. Preserve the plain Cargo contention test and its forced retry. Exercise a failed consumer, older sources, a target requiring escaping and compiler-only caching. Cover both a whole script hit and the nested C compiler hit with script reuse disabled.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 230 unit tests, 254 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.62
 
 Save each build script's diagnostic lookup in the transaction that publishes the script, including duplicate publications. On hits and invalidations, let the update join a waiting plan refresh. Keep the 16-request and 1 MiB bounds, wait for completion before returning, and retry each request separately on a failed batch. A second invalidation of an empty lookup does no work.

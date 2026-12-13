@@ -4260,10 +4260,23 @@ fn what_a_build_script_compiled_for_a_check_is_there_for_a_build() {
     assert_eq!(p.count("tool_stored"), 1, "{}", p.stats());
     assert_eq!(p.count("tool_hit"), 0, "{}", p.stats());
     let built = p.temp.path().join("built");
-    success(p.command().env("CARGO_TARGET_DIR", &built).args(["build"]));
+    // A new external target can now reuse the entire script. Force
+    // the script to run so we also exercise its nested compiler.
+    success(
+        p.command()
+            .env("JATO_CACHE_SCRIPTS", "0")
+            .env("CARGO_TARGET_DIR", &built)
+            .args(["build"]),
+    );
     assert_eq!(p.count("tool_hit"), 1, "{}", p.stats());
     assert_eq!(p.count("tool_stored"), 1, "{}", p.stats());
     let out = Command::new(built.join("debug/app")).output().unwrap();
+    assert_eq!(out.stdout, b"42\n");
+    let replay = p.temp.path().join("replay");
+    success(p.command().env("CARGO_TARGET_DIR", &replay).arg("build"));
+    assert_eq!(p.count("script_hit"), 1, "{}", p.stats());
+    assert_eq!(p.count("tool_hit"), 1, "{}", p.stats());
+    let out = Command::new(replay.join("debug/app")).output().unwrap();
     assert_eq!(out.stdout, b"42\n");
     // And the other way round.
     let q = Project::new();
@@ -22119,6 +22132,135 @@ fn verify_unrelated_replay(script: bool) {
     }
     success(p.command().args(build));
     assert_eq!(value(), b"two:none\n");
+}
+
+/// Cargo can keep relative dep-info from another checkout when all
+/// files of the returning checkout are older than the shared artifact.
+#[test]
+fn shared_target_rechecks_the_other_worktrees_dependencies() {
+    if !observes() {
+        return;
+    }
+    for (changed_api, escaped, whole) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, false, false),
+    ] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let target = p
+            .temp
+            .path()
+            .join(if escaped { "shared target" } else { "shared" });
+        let peer = p
+            .temp
+            .path()
+            .join(if escaped { "old checkout" } else { "old" });
+        let src = p.root.join("src/main.rs");
+        let leaf = p.root.join("leaf/src/lib.rs");
+        let main = |name: &str| {
+            format!(
+                r#"fn main() {{ println!("{{}} {{}}", env!("CARGO_MANIFEST_DIR"), leaf::{name}()); }}"#
+            )
+        };
+        write(&src, &main("value"));
+        write(&leaf, "pub fn value() -> i32 { 1 }");
+        git(&p.root, &["init", "-q"]);
+        git(&p.root, &["add", "."]);
+        git(&p.root, &["commit", "-qm", "older"]);
+        let name = if changed_api { "new_api" } else { "value" };
+        write(&leaf, &format!("pub fn {name}() -> i32 {{ 2 }}"));
+        write(&src, &main(name));
+        git(&p.root, &["add", "."]);
+        git(&p.root, &["commit", "-qm", "newer"]);
+        let build = |work: &Path, args: &[&str], expected: i32| {
+            success(
+                p.command_in(work)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .args(args),
+            );
+            let out = success(&mut Command::new(target.join("debug/app")));
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                format!("{} {expected}\n", work.display())
+            );
+        };
+        build(&p.root, &["build", "-p", "leaf", "-p", "app"], 2);
+        git(
+            &p.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                peer.to_str().unwrap(),
+                "HEAD^",
+            ],
+        );
+        if changed_api && whole {
+            // The dependency can have been replaced even though its
+            // consumer failed and no new whole build was recorded.
+            write(
+                peer.join("src/main.rs"),
+                r#"fn main() { leaf::value(); compile_error!("expected failure"); }"#,
+            );
+            let failed = p
+                .command_in(&peer)
+                .env("CARGO_TARGET_DIR", &target)
+                .args(["build", "-q"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&failed.stderr);
+            assert!(
+                !failed.status.success() && stderr.contains("expected failure"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("E0425"), "{stderr}");
+        } else {
+            build(&peer, &["build", "-q"], 1);
+        }
+        // Force a new consumer without touching the library. A stale
+        // library either compiles in the wrong constant or causes E0425.
+        make_old(&leaf);
+        write(&src, &format!("{}\n// edited\n", main(name)));
+        build(&p.root, &["build", "-p", "app"], 2);
+        let report = success(p.command().args(["why", "--target-dir"]).arg(&target));
+        let why = String::from_utf8(report.stdout).unwrap();
+        assert!(why.contains("checking Cargo freshness"), "{why}");
+        assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
+        let hits = p.count("build_hit");
+        build(&p.root, &["build", "-p", "app"], 2);
+        // Whole builds cannot mark a root needing Makefile escaping.
+        if !whole {
+            assert_eq!(p.count("build_stored"), 0, "{}", p.stats());
+        } else if !escaped {
+            assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+        }
+    }
+}
+
+#[test]
+fn a_new_external_run_keeps_compiler_errors_without_whole_builds() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(p.root.join("src/main.rs"), "fn main() { missing_fn(); }");
+    let output = p
+        .command()
+        .env("CARGO_TARGET_DIR", p.temp.path().join("external"))
+        .arg("run")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("E0425"),
+        "{stderr}"
+    );
 }
 
 #[test]

@@ -532,7 +532,8 @@ pub const NEEDS_LISTENER: &str = "a program needs a system call listener of its 
 
 #[derive(Clone)]
 pub enum Recheck {
-    Tests(HashSet<PathBuf>),
+    Units(HashSet<PathBuf>),
+    ClippyUnits(HashSet<PathBuf>),
     Clippy(HashSet<PathBuf>),
 }
 
@@ -2149,12 +2150,12 @@ mod imp {
                 return false;
             };
             let verified = match self {
-                Self::Tests(paths) | Self::Clippy(paths) => paths,
+                Self::Units(paths) | Self::ClippyUnits(paths) | Self::Clippy(paths) => paths,
             };
             if verified.contains(rel) || !crate::command::profile_marker(path, target) {
                 return false;
             }
-            if matches!(self, Self::Tests(_)) {
+            if !matches!(self, Self::Clippy(_)) {
                 return true;
             }
             // Only ask Cargo to redo its Clippy decisions. The Cargo
@@ -2579,10 +2580,12 @@ mod imp {
             // verification pass. No file is removed on this path.
             if state.whole.missing_marker
                 && (state.leader == Some(notif.pid)
-                    || (matches!(state.whole.config.recheck, Some(Recheck::Clippy(_)))
-                        && ids(notif.pid).is_some_and(|(pid, parent)| {
-                            pid == notif.pid && Some(parent) == state.leader
-                        })))
+                    || (matches!(
+                        state.whole.config.recheck,
+                        Some(Recheck::Clippy(_) | Recheck::ClippyUnits(_))
+                    ) && ids(notif.pid).is_some_and(|(pid, parent)| {
+                        pid == notif.pid && Some(parent) == state.leader
+                    })))
                 && matches!(notif.data.nr as u32, nr::OPEN | nr::OPENAT)
                 && std::fs::read_link(format!("/proc/{}/exe", notif.pid))
                     .is_ok_and(|p| p.file_name().is_some_and(|name| name == "cargo"))
