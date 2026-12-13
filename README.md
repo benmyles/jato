@@ -6,7 +6,11 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.65
+## Upgrading to 0.22.66
+
+Keep existing caches and dedicated targets. When publishing many outputs, Jato writes each new object's first reference immediately and updates the cache totals once per entry. Only files the manifest references can enter the cache. This applies to local builds and verified remote downloads.
+
+### Changes in 0.22.65
 
 Keep existing caches and dedicated targets. Direct tests now check common build-script inputs once per invocation when several crates recorded the same files or directories. A later invocation checks them again. Diagnostics and direct tests also reject plans filed under a different target or repository variant. Cargo can supply a replacement.
 

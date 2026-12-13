@@ -2472,7 +2472,7 @@ impl Store {
         )?;
         let metadata = ENTRY_OVERHEAD + (manifest_bytes.len() + detail.len()) as u64;
         let mut charge = metadata;
-        let mut inserted = HashMap::new();
+        let mut inserted = index::NewObjects::default();
         let mut guard = CommitGuard::new();
         for (digest, tmp, size, stored, packed) in fetched.drain(..) {
             if !wg.tx.exists(self.tables.objects, &digest)? {
@@ -2488,9 +2488,8 @@ impl Store {
                     return Err(e.into());
                 }
                 guard.track(path);
-                index::insert_object(&mut wg.tx, &self.tables, &digest, size, stored, packed)?;
+                inserted.insert(&mut wg.tx, &self.tables, &digest, size, stored, packed)?;
                 charge += stored;
-                inserted.insert(digest, stored);
             } else {
                 let _ = fs::remove_file(&tmp);
             }
@@ -2503,7 +2502,7 @@ impl Store {
             }
         }
         let Some(entry_stored_bytes) =
-            index::link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
+            inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
         else {
             anyhow::bail!("an output was evicted while adopting a remote entry");
         };
@@ -2531,7 +2530,7 @@ impl Store {
             "remote fetch",
             metadata,
             record,
-            inserted,
+            inserted.sizes,
         )?;
         let trimmed = index::trim_recipe_variants(
             &mut wg.tx,
@@ -4615,6 +4614,13 @@ impl Store {
         }
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
+        let mut linked_set = HashSet::with_capacity(record.outputs.len() + record.saved.len());
+        let linked_vec: Vec<_> = record
+            .outputs
+            .iter()
+            .chain(&record.saved)
+            .filter_map(|o| linked_set.insert(o.digest).then_some(o.digest))
+            .collect();
         // Prefer a private copy when two outputs have the same digest
         // and one of them depends on an object that could be evicted.
         let mut unique = HashSet::with_capacity(staged.len());
@@ -4623,6 +4629,7 @@ impl Store {
             .enumerate()
             .filter(|(_, s)| s.has_temp())
             .chain(staged.iter().enumerate().filter(|(_, s)| !s.has_temp()))
+            .filter(|(_, s)| linked_set.contains(&s.digest))
             .filter_map(|(i, s)| unique.insert(s.digest).then_some(i))
             .collect();
         // Reject oversized entries before linking any files. A private
@@ -4666,13 +4673,6 @@ impl Store {
         } else {
             private.iter().filter_map(link).collect()
         };
-        let mut linked_set = HashSet::with_capacity(record.outputs.len() + record.saved.len());
-        let linked_vec: Vec<_> = record
-            .outputs
-            .iter()
-            .chain(&record.saved)
-            .filter_map(|o| linked_set.insert(o.digest).then_some(o.digest))
-            .collect();
         // Authenticate the selection against the final manifest key before
         // taking the writer. No separate publication can race eviction.
         let markers = match secondary {
@@ -4851,7 +4851,7 @@ impl Store {
         )?;
         let metadata = ENTRY_OVERHEAD + metadata_bytes;
         let mut charge = metadata;
-        let mut inserted = HashMap::new();
+        let mut inserted = index::NewObjects::default();
         for i in insert {
             let output = &mut staged[i];
             if !placed.contains(&output.digest)
@@ -4866,7 +4866,7 @@ impl Store {
                 }
                 guard.track(path);
             }
-            index::insert_object(
+            inserted.insert(
                 &mut wg.tx,
                 &self.tables,
                 &output.digest,
@@ -4875,11 +4875,10 @@ impl Store {
                 output.packed,
             )?;
             charge += output.stored;
-            inserted.insert(output.digest, output.stored);
         }
         wg.mark(|p| &mut p.insert);
         let Some(entry_stored_bytes) =
-            index::link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
+            inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
         else {
             anyhow::bail!("an output was evicted while it was being recorded");
         };
@@ -4908,7 +4907,7 @@ impl Store {
             producer,
             metadata,
             record,
-            inserted,
+            inserted.sizes,
         )?;
         wg.mark(|p| &mut p.storage);
         // Keep a size-aware bounded history for each command line.
@@ -7200,15 +7199,16 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"complete");
         assert!(!wg.tx.exists(store.tables.objects, &staged.digest).unwrap());
         assert!(PreparedObject::link(&store.dir, &staged).is_none());
-        index::insert_object(
-            &mut wg.tx,
-            &store.tables,
-            &staged.digest,
-            staged.size,
-            staged.stored,
-            staged.packed,
-        )
-        .unwrap();
+        index::NewObjects::default()
+            .insert(
+                &mut wg.tx,
+                &store.tables,
+                &staged.digest,
+                staged.size,
+                staged.stored,
+                staged.packed,
+            )
+            .unwrap();
         wg.commit_synced(&store.env, &store.stamps).unwrap();
 
         let wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
@@ -7262,7 +7262,9 @@ mod tests {
         let candidates = sweep.candidates(&store).unwrap();
         assert_eq!(candidates.len(), 3);
         let mut wg = WriteGuard::begin(&other.env, &other.dir, "test").unwrap();
-        index::insert_object(&mut wg.tx, &other.tables, &digests[0], 0, 0, true).unwrap();
+        index::NewObjects::default()
+            .insert(&mut wg.tx, &other.tables, &digests[0], 0, 0, true)
+            .unwrap();
         touch_path_now(&object_path(&store.dir, &digests[1], false));
         wg.commit_synced(&other.env, &other.stamps).unwrap();
         let wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
@@ -7793,9 +7795,12 @@ mod tests {
             fs::write(&path, n.to_le_bytes()).unwrap();
             let id =
                 index::insert_entry(tx, tables, &digest, &digest, n as i64, 1, &[], &[]).unwrap();
-            index::insert_object(tx, tables, &digest, 8, 8, false).unwrap();
+            let mut objects = index::NewObjects::default();
+            objects.insert(tx, tables, &digest, 8, 8, false).unwrap();
             assert_eq!(
-                index::link_entry_outputs(tx, tables, id, &[digest]).unwrap(),
+                objects
+                    .link_entry_outputs(tx, tables, id, &[digest])
+                    .unwrap(),
                 Some(8)
             );
         }
@@ -8380,6 +8385,87 @@ mod tests {
                 fs::remove_file(path).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn publication_charges_only_referenced_objects_and_retirement_reverses_the_charge() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::at(root.path().join("cache")).unwrap();
+        let src = root.path().join("output");
+        let mut staged = Vec::new();
+        store.clone = false;
+        store.force_packed = false;
+        store.env_memory = Some(1 << 20);
+        for byte in 0..4 {
+            fs::write(&src, [byte; 32 * 1024]).unwrap();
+            if byte % 2 == 0 {
+                staged.push(
+                    store
+                        .stage_many_packed(&[&src], &Roots::default(), 1)
+                        .pop()
+                        .unwrap()
+                        .unwrap(),
+                );
+            } else {
+                staged.push(store.stage(&src, &Roots::default()).unwrap());
+            }
+        }
+        assert!(staged[0].packed && !staged[1].packed);
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let file = |i: usize, name: &str| crate::manifest::Output {
+            root: crate::roots::TARGET,
+            path: name.into(),
+            digest: staged[i].digest,
+            size: staged[i].size,
+            mode: staged[i].mode,
+            encoding: staged[i].encoding,
+        };
+        let mut manifest = Manifest {
+            outputs: vec![file(0, "a"), file(1, "b")],
+            saved: vec![file(0, "copy"), file(2, "c")],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let counts = |store: &Store| {
+            let ro = store.env.begin_ro().unwrap();
+            [
+                "_stored_bytes",
+                "_logical_bytes",
+                "_raw_bytes",
+                "_object_count",
+                "_entry_count",
+            ]
+            .map(|name| index::get_counter_ro(&ro, &store.tables, name.as_bytes()).unwrap() as u64)
+        };
+        let totals = |files: &[Staged], entries| {
+            [
+                files.iter().map(|s| s.stored).sum(),
+                files.iter().map(|s| s.size).sum(),
+                files.iter().filter(|s| !s.packed).map(|s| s.stored).sum(),
+                files.len() as u64,
+                entries,
+            ]
+        };
+        // A leftover staging file must never become a charged object with
+        // no references, even if it could fit within the budget.
+        let k1 = store
+            .commit("compiler", &[1; 32], &manifest, &detail, 1, &mut staged)
+            .unwrap()
+            .unwrap();
+        assert_eq!(counts(&store), totals(&staged[..3], 1));
+        assert!(!store.has_object(&staged[3].digest));
+        assert!(!object_path(&store.dir, &staged[3].digest, staged[3].packed).exists());
+        manifest.saved.clear();
+        let k2 = store
+            .commit("compiler", &[2; 32], &manifest, &detail, 1, &mut [])
+            .unwrap()
+            .unwrap();
+        assert_eq!(counts(&store), totals(&staged[..3], 2));
+        store.retire(&k1);
+        assert_eq!(counts(&store), totals(&staged[..2], 1));
+        store.retire(&k2);
+        assert_eq!(counts(&store), [0; 5]);
+        assert_eq!(store.stats(false).unwrap().stored_bytes, 0);
     }
 
     #[test]

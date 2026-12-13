@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.66
+
+A publication test passed four staged objects to a manifest referencing three. The unused object was charged without an entry that could retire it. Filter staging by the manifest before placement. In local and remote publications, insert new objects with their first reference, update the live totals once per entry, and write the unique digest slice directly. Exercise duplicate saved files, raw and packed objects and retirement of shared references. No evidence links the extra staging case to a particular user's disk usage.
+
+Compared debug binaries in four pairs of cold Git builds alternating order on Btrfs, x86_64 Linux 7.3.4, EPYC 9354 with 64 logical CPUs, one-minute load 104–119, Rust 1.100.1 dev profile, four jobs. The script generated 1,024 distinct files and one duplicate. Each build used a private cache and ran the binary in two targets. Across each build's publications, median combined insertion and linking time went from 5.11 to 4.30 ms. One sync alone took 2.72 seconds. These small changes cannot account for the variation in total time.
+
+Repeated the 0.22.65 direct test comparison below with release executables for 0.22.64 and 0.22.65, new private targets and cache, the same machine, profile and repetitions, median load 81. Median wall time was 88.54 and 53.18 ms, CPU 77.45 and 45.34 ms. The traced pair still made 9,836 and 860 statx calls. All 30 used direct compilation, and both input changes still exposed the expected failure.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 232 unit tests, 256 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.65
 
 Planted valid plans under wrong workspace and repository keys. Both diagnostics and direct tests accepted them. Reconstruct the exact index keys on load and on refresh. For direct tests, share repeated structural checks within one load, keep distinct guard kinds separate, and skip an identical repository copy only if the workspace has a lockfile. Avoid copying unrelated variants during updates below the retention limit.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Account for new objects once per publication and ignore unrelated staging files. Exercise mixed raw and compressed objects, sharing, saved compiler files and retirement.
+- [ ] Measure publication phases for large entries in a populated shared cache. Separate insertion and linking from sync and unlink time.
+
 - [x] Check workspace and repository keys against diagnostic and direct-test plans. Share direct-test file checks within a request and avoid decoding unneeded variants during publication.
 - [ ] Measure how much direct tests spend checking distinct dependency artifacts and external inputs in workspaces with many repository variants.
 

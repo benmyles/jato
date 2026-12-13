@@ -16,7 +16,7 @@ use crate::mdbx::{Dbi, Env, Geometry, RoTxn, RwTxn};
 use crate::ofd_lock::OfdLock;
 use crate::scan::Digest;
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -954,57 +954,89 @@ fn remove_builds_for_key(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest) -> R
     Ok(())
 }
 
-/// Insert a new object record with refcount 0 (caller increments refcount when
-/// linking it into an entry) and update live aggregates.
-pub fn insert_object(
-    rw: &mut RwTxn<'_>,
-    tables: &Tables,
-    digest: &Digest,
-    size: u64,
-    stored: u64,
-    packed: bool,
-) -> Result<()> {
-    let row = ObjectRow {
-        size,
-        stored,
-        refcount: 0,
-        packed,
-    };
-    rw.put(tables.objects, digest, &row.encode())?;
-    add_counter(rw, tables, b"_stored_bytes", stored as i64)?;
-    add_counter(rw, tables, b"_logical_bytes", size as i64)?;
-    if !packed {
-        add_counter(rw, tables, b"_raw_bytes", stored as i64)?;
-    }
-    add_counter(rw, tables, b"_object_count", 1)?;
-    Ok(())
+/// New digests for one entry. Both publishers deduplicate their inputs
+/// and check which objects are missing under the writer. Install each new
+/// row with its first reference and charge the totals once per entry.
+#[derive(Default)]
+pub struct NewObjects {
+    pub sizes: HashMap<Digest, u64>,
+    stored: i64,
+    logical: i64,
+    raw: i64,
 }
 
-/// Link a unique list of object digests to an entry, incrementing each
-/// object's inline refcount. Returns `Some(total_stored_bytes)` on success,
-/// or `None` if any object is missing.
-pub fn link_entry_outputs(
-    rw: &mut RwTxn<'_>,
-    tables: &Tables,
-    entry_id: u64,
-    digests: &[Digest],
-) -> Result<Option<u64>> {
-    let mut blob = Vec::with_capacity(digests.len() * 32);
-    let mut total_stored = 0u64;
-    for digest in digests {
-        let Some(raw) = rw.get(tables.objects, digest)? else {
-            return Ok(None);
+impl NewObjects {
+    pub fn insert(
+        &mut self,
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        digest: &Digest,
+        size: u64,
+        stored: u64,
+        packed: bool,
+    ) -> Result<()> {
+        let row = ObjectRow {
+            size,
+            stored,
+            refcount: 1,
+            packed,
         };
-        let Some(mut obj) = ObjectRow::decode(raw) else {
-            return Ok(None);
-        };
-        obj.refcount = obj.refcount.saturating_add(1);
-        total_stored = total_stored.saturating_add(obj.stored);
-        rw.put(tables.objects, digest, &obj.encode())?;
-        blob.extend_from_slice(digest);
+        rw.put(tables.objects, digest, &row.encode())?;
+        self.sizes.insert(*digest, stored);
+        self.stored = self.stored.saturating_add(stored as i64);
+        self.logical = self.logical.saturating_add(size as i64);
+        if !packed {
+            self.raw = self.raw.saturating_add(stored as i64);
+        }
+        Ok(())
     }
-    rw.put(tables.entry_outputs, &entry_id.to_be_bytes(), &blob)?;
-    Ok(Some(total_stored))
+
+    /// Link the entry's unique outputs and saved files. Only existing
+    /// rows need a read and a refcount increment. A missing object or
+    /// inconsistent set of links aborts the entire publication.
+    pub fn link_entry_outputs(
+        &self,
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        entry_id: u64,
+        digests: &[Digest],
+    ) -> Result<Option<u64>> {
+        let mut total_stored = 0u64;
+        let mut linked = 0;
+        for digest in digests {
+            let stored = if let Some(&stored) = self.sizes.get(digest) {
+                linked += 1;
+                stored
+            } else {
+                let Some(mut obj) = rw.get(tables.objects, digest)?.and_then(ObjectRow::decode)
+                else {
+                    return Ok(None);
+                };
+                obj.refcount = obj.refcount.saturating_add(1);
+                rw.put(tables.objects, digest, &obj.encode())?;
+                obj.stored
+            };
+            total_stored = total_stored.saturating_add(stored);
+        }
+        anyhow::ensure!(
+            linked == self.sizes.len(),
+            "unreferenced object during publication"
+        );
+        if linked != 0 {
+            add_counter(rw, tables, b"_stored_bytes", self.stored)?;
+            add_counter(rw, tables, b"_logical_bytes", self.logical)?;
+            if self.raw != 0 {
+                add_counter(rw, tables, b"_raw_bytes", self.raw)?;
+            }
+            add_counter(rw, tables, b"_object_count", linked as i64)?;
+        }
+        rw.put(
+            tables.entry_outputs,
+            &entry_id.to_be_bytes(),
+            digests.as_flattened(),
+        )?;
+        Ok(Some(total_stored))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
