@@ -3,7 +3,10 @@
 ## Unreleased
 
 - [x] Verify workspace discovery before repeating a focused test and return Cargo’s exit status on compilation errors.
-- [ ] Verify workspace membership and targets in file-only diagnostics, including an unchanged verdict after a wildcard member breaks.
+- [x] Verify workspace membership and targets in file-only diagnostics, including an unchanged verdict after a wildcard member breaks.
+- [ ] Reduce the file-check cost of validating Cargo metadata on large workspaces. Measure guard verification separately from compiler time and test changing the selected manifest path.
+- [ ] Keep the full workspace selection with explicit files and verify coverage before reporting diagnostic success. Align JSON and exit status for unverified files.
+- [ ] Return a structured diagnostic error when a Cargo metadata failure prevents selection in JSON mode.
 - [ ] Measure discovery costs for large wildcard workspaces and track how often a new selection needs Cargo metadata.
 - [x] Guard the layout of the selected package before dispatch. Test new main, binary and library targets, including one created by a test.
 - [x] Include parent and Cargo home settings in direct diagnostics and test selections. Exercise caller-supplied compiler wrappers.

@@ -48,6 +48,7 @@ use crate::diag::{
     resolve_program_path, resolve_target_dir, write_atomic_bytes,
 };
 use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
+use crate::discovery::WorkspaceDiscovery;
 use crate::facts::{Facts, ParallelLinker};
 use crate::manifest::{Manifest, State};
 use crate::observe::{Report, Stamp};
@@ -388,16 +389,6 @@ struct DirectTestBinding {
     exec_target: ExecTarget,
 }
 
-// Observe Cargo's workspace discovery once, while binding the selection.
-// Workspace membership may change without a single edit to the selected
-// package. A new glob match can even invalidate an otherwise valid build.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct WorkspaceDiscovery {
-    identity: Digest,
-    guards: Vec<GuardFile>,
-    probes: Vec<PathBuf>,
-}
-
 impl WorkspaceDiscovery {
     fn key(work: &Path) -> [u8; 33] {
         let mut key = [SCOPE_DISCOVERY; 33];
@@ -405,34 +396,17 @@ impl WorkspaceDiscovery {
         key
     }
 
-    fn identity(
+    fn test_identity(
         work: &Path,
         parsed: &DirectTestArgs,
         config: &crate::overlay::CargoConfig,
     ) -> Option<Digest> {
-        let mut hash = blake3::Hasher::new_derive_key("jato workspace discovery v1");
-        let cwd = env::current_dir().ok()?;
-        let (program, _) = crate::cargo_program().ok()?;
-        let search = ["PATH", crate::tools::DIRECTORY]
-            .into_iter()
-            .filter_map(|key| env::var_os(key).map(|value| (OsString::from(key), value)))
-            .collect();
-        let exe = resolve_program_path(&program, &cwd, &search);
-        crate::command::field(
-            &mut hash,
-            cwd.strip_prefix(work).ok()?.as_os_str().as_bytes(),
-        );
-        crate::command::field(&mut hash, exe.as_os_str().as_bytes());
-        for part in program_stamp(&exe)? {
-            hash.update(&part.to_le_bytes());
-        }
-        crate::command::field(
-            &mut hash,
-            parsed.toolchain.as_deref().unwrap_or("").as_bytes(),
-        );
-        hash.update(&config.digest);
-        crate::command::hash_cargo_build_env(&mut hash);
-        Some(*hash.finalize().as_bytes())
+        Self::identity(
+            work,
+            &env::current_dir().ok()?,
+            parsed.toolchain.as_deref(),
+            config,
+        )
     }
 
     fn capture(
@@ -441,7 +415,7 @@ impl WorkspaceDiscovery {
         config: &crate::overlay::CargoConfig,
         store: &Store,
     ) -> Option<Self> {
-        let identity = Self::identity(work, parsed, config)?;
+        let identity = Self::test_identity(work, parsed, config)?;
         if let Some(bytes) = store.get_check_plan(&Self::key(work))
             && let Some(previous) = DirectTestBinding::decode(&bytes)
             && now_secs().saturating_sub(previous.recorded_at_secs) <= PLAN_MAX_AGE_SECS
@@ -458,7 +432,7 @@ impl WorkspaceDiscovery {
             "direct-test",
             format_args!("observing Cargo workspace discovery"),
         );
-        use crate::observe::{self, Kind};
+        use crate::observe;
         let (program, unset) = crate::cargo_program().ok()?;
         let mut cmd = Command::new(program);
         if unset {
@@ -471,106 +445,14 @@ impl WorkspaceDiscovery {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let config = observe::Config {
-            roots: Roots {
-                work: Root::new(work),
-                target: None,
-            },
-            test_event_limit: Some(250_000),
-            fast: observe::fast_library(&store.dir),
-            ..Default::default()
-        };
+        let config = Self::config(work, store);
         let (mut child, observer) = observe::spawn(&mut cmd, config).ok()?;
         let status = child.wait();
         let report = observer.finish();
-        if !status.ok()?.success()
-            || report.network
-            || report.incomplete.is_some()
-            || report.survivors
-            || !report.sockets.is_empty()
-        {
+        if !status.ok()?.success() {
             return None;
         }
-        let mut snapshot = Self {
-            identity,
-            ..Self::default()
-        };
-        let mut root_manifest = false;
-        for (path, access) in report.paths {
-            let Ok(relative) = path.strip_prefix(work) else {
-                if path.file_name() == Some(OsStr::new("Cargo.toml")) && access.read {
-                    return None;
-                }
-                continue;
-            };
-            if (relative.as_os_str().is_empty() && access.listing.is_none())
-                || relative.starts_with(".git")
-            {
-                continue;
-            }
-            if access.written
-                || access.appeared
-                || access.removed
-                || snapshot.guards.len() + snapshot.probes.len() >= 32768
-            {
-                return None;
-            }
-            if let Some(link) = access.link {
-                snapshot.guards.push(GuardFile {
-                    rel_path: relative.to_owned(),
-                    check: GuardCheck::Link,
-                    digest: Some(*blake3::hash(link.as_os_str().as_bytes()).as_bytes()),
-                });
-            }
-            let (check, digest) = match access.kind {
-                Kind::File if access.read => {
-                    root_manifest |= relative == Path::new("Cargo.toml");
-                    (
-                        GuardCheck::Contents,
-                        Some(digest_stamped_file(&path, access.stamp?, store.stamps())?),
-                    )
-                }
-                Kind::File => {
-                    snapshot.probes.push(relative.to_owned());
-                    continue;
-                }
-                Kind::Dir => match access.listing {
-                    Some(names) => (GuardCheck::Observed, Some(observe::listing_digest(names))),
-                    None => (GuardCheck::Directory, Some([0; 32])),
-                },
-                Kind::Absent => (GuardCheck::Observed, None),
-                Kind::Other => return None,
-            };
-            snapshot.guards.push(GuardFile {
-                rel_path: relative.to_owned(),
-                check,
-                digest,
-            });
-        }
-        snapshot.guards.sort_unstable_by(|a, b| {
-            (&a.rel_path, a.check as u8).cmp(&(&b.rel_path, b.check as u8))
-        });
-        snapshot.probes.sort_unstable();
-        (root_manifest && snapshot.holds(work, store)).then_some(snapshot)
-    }
-
-    fn holds(&self, work: &Path, store: &Store) -> bool {
-        let local = |path: &Path| {
-            path.components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-        };
-        !self.guards.is_empty()
-            && self.guards.iter().all(|guard| {
-                local(&guard.rel_path)
-                    && guard
-                        .current(&work.join(&guard.rel_path), store.stamps())
-                        .ok()
-                        == Some(guard.digest)
-            })
-            && self
-                .probes
-                .iter()
-                .all(|path| local(path) && work.join(path).is_file())
+        Self::from_report(work, store, identity, report)
     }
 }
 
@@ -3722,7 +3604,7 @@ pub fn try_run_direct_test(
         );
         return Ok(None);
     }
-    if WorkspaceDiscovery::identity(&workspace_root, &parsed, &config)
+    if WorkspaceDiscovery::test_identity(&workspace_root, &parsed, &config)
         != Some(bind.discovery.identity)
         || !bind.discovery.holds(&workspace_root, &store)
     {

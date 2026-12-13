@@ -6,13 +6,19 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.86
+
+**Repeat a file-only diagnostic if you relied on it after changing workspace membership, a sibling manifest or a package’s only target.** A warm `jato diag FILE` through 0.22.85 could report success in a workspace that Cargo would reject.
+
+File checks now verify the selected package and target against Cargo’s workspace even when the compiler result is cached. File and package checks can reuse a target list after checking the inputs Cargo examined during discovery. If Jato cannot confirm the selection, it asks Cargo again. With `--no-fallback`, Jato can query Cargo metadata but skips the build and exits 2 when it cannot complete a direct check. Keep the existing cache and targets.
+
+Through 0.22.86, run `jato diag --workspace` without file arguments. Combining a file with `--workspace` can skip other packages. For individual files, use `jato diag FILE` and require exit 0. Combining a file with `--check` or `-p` can report success for an unchecked file, and JSON can say `passed` on exit 2.
+
 ## Upgrading to 0.22.85
 
 **Repeat a focused test if a workspace member was added, removed or broken since the last Cargo selection.** Through 0.22.84, a direct test could pass while Cargo would reject the workspace. This includes packages added through a wildcard in `workspace.members` and packages that lost their only target.
 
 Jato now observes Cargo’s workspace discovery when it records a focused test. Other selections in that checkout can share the observation after Jato verifies the Cargo command, environment, manifests, file probes and directory listings. Existing test selections need one refresh. Keep the build cache and targets. Direct compilation failures now return Cargo’s exit code 101.
-
-For file-only diagnostics after a workspace change, use `cargo check -p PKG`. A warm `jato diag FILE` through 0.22.85 can still pass after a sibling manifest or its only target becomes invalid.
 
 ## Upgrading to 0.22.84
 

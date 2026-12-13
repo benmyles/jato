@@ -6,6 +6,8 @@ mod diag;
 mod direct_exec;
 #[cfg(target_os = "linux")]
 mod direct_test;
+#[cfg(target_os = "linux")]
+mod discovery;
 #[cfg(not(target_os = "linux"))]
 mod direct_test {
     use crate::direct_exec::ReadyExec;

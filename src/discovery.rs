@@ -1,0 +1,164 @@
+//! Inputs Cargo consulted when discovering the members and targets of a workspace.
+//! A new wildcard match can invalidate a command even if the selected
+//! package and all its dependencies are unchanged.
+
+use crate::cas::Store;
+use crate::diag::{
+    GuardCheck, GuardFile, digest_stamped_file, program_stamp, resolve_program_path,
+};
+use crate::observe::{self, Kind, Report};
+use crate::roots::{Root, Roots};
+use crate::scan::Digest;
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct WorkspaceDiscovery {
+    pub(crate) identity: Digest,
+    guards: Vec<GuardFile>,
+    probes: Vec<PathBuf>,
+}
+
+impl WorkspaceDiscovery {
+    pub(crate) fn identity(
+        work: &Path,
+        cwd: &Path,
+        toolchain: Option<&str>,
+        config: &crate::overlay::CargoConfig,
+    ) -> Option<Digest> {
+        let mut hash = blake3::Hasher::new_derive_key("jato workspace discovery v1");
+        let (program, _) = crate::cargo_program().ok()?;
+        let search = ["PATH", crate::tools::DIRECTORY]
+            .into_iter()
+            .filter_map(|key| env::var_os(key).map(|value| (OsString::from(key), value)))
+            .collect();
+        let exe = resolve_program_path(&program, cwd, &search);
+        crate::command::field(
+            &mut hash,
+            cwd.strip_prefix(work).ok()?.as_os_str().as_bytes(),
+        );
+        crate::command::field(&mut hash, exe.as_os_str().as_bytes());
+        for part in program_stamp(&exe)? {
+            hash.update(&part.to_le_bytes());
+        }
+        crate::command::field(&mut hash, toolchain.unwrap_or("").as_bytes());
+        hash.update(&config.digest);
+        crate::command::hash_cargo_build_env(&mut hash);
+        Some(*hash.finalize().as_bytes())
+    }
+
+    pub(crate) fn config(work: &Path, store: &Store) -> observe::Config {
+        observe::Config {
+            roots: Roots {
+                work: Root::new(work),
+                target: None,
+            },
+            test_event_limit: Some(250_000),
+            fast: observe::fast_library(&store.dir),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn from_report(
+        work: &Path,
+        store: &Store,
+        identity: Digest,
+        report: Report,
+    ) -> Option<Self> {
+        if report.network
+            || report.incomplete.is_some()
+            || report.survivors
+            || !report.sockets.is_empty()
+        {
+            return None;
+        }
+        let mut snapshot = Self {
+            identity,
+            ..Self::default()
+        };
+        let mut root_manifest = false;
+        for (path, access) in report.paths {
+            let Ok(relative) = path.strip_prefix(work) else {
+                if path.file_name() == Some(OsStr::new("Cargo.toml")) && access.read {
+                    return None;
+                }
+                continue;
+            };
+            if (relative.as_os_str().is_empty() && access.listing.is_none())
+                || relative.starts_with(".git")
+            {
+                continue;
+            }
+            if access.written
+                || access.appeared
+                || access.removed
+                || snapshot.guards.len() + snapshot.probes.len() >= 32768
+            {
+                return None;
+            }
+            if let Some(link) = access.link {
+                snapshot.guards.push(GuardFile {
+                    rel_path: relative.to_owned(),
+                    check: GuardCheck::Link,
+                    digest: Some(*blake3::hash(link.as_os_str().as_bytes()).as_bytes()),
+                });
+            }
+            let (check, digest) = match access.kind {
+                Kind::File if access.read => {
+                    root_manifest |= relative == Path::new("Cargo.toml");
+                    (
+                        GuardCheck::Contents,
+                        Some(digest_stamped_file(&path, access.stamp?, store.stamps())?),
+                    )
+                }
+                Kind::File => {
+                    snapshot.probes.push(relative.to_owned());
+                    continue;
+                }
+                Kind::Dir => match access.listing {
+                    Some(names) => (GuardCheck::Observed, Some(observe::listing_digest(names))),
+                    None => (GuardCheck::Directory, Some([0; 32])),
+                },
+                Kind::Absent => (GuardCheck::Observed, None),
+                Kind::Other => return None,
+            };
+            snapshot.guards.push(GuardFile {
+                rel_path: relative.to_owned(),
+                check,
+                digest,
+            });
+        }
+        snapshot.guards.sort_unstable_by(|a, b| {
+            (&a.rel_path, a.check as u8).cmp(&(&b.rel_path, b.check as u8))
+        });
+        snapshot.probes.sort_unstable();
+        (root_manifest && snapshot.holds(work, store)).then_some(snapshot)
+    }
+
+    pub(crate) fn holds(&self, work: &Path, store: &Store) -> bool {
+        let local = |path: &Path| {
+            path.components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        };
+        !self.guards.is_empty()
+            && self.guards.iter().all(|guard| {
+                if !local(&guard.rel_path) {
+                    return false;
+                }
+                let path = work.join(&guard.rel_path);
+                // A newly created target or directory already invalidates
+                // an absence probe. Never walk or hash its contents here.
+                if guard.digest.is_none() {
+                    return matches!(path.try_exists(), Ok(false));
+                }
+                guard.current(&path, store.stamps()).ok() == Some(guard.digest)
+            })
+            && self
+                .probes
+                .iter()
+                .all(|path| local(path) && work.join(path).is_file())
+    }
+}

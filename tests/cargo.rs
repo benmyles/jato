@@ -15302,6 +15302,93 @@ fn diag_refreshes_fresh_workspace_plans_in_bounded_batches() {
 }
 
 #[test]
+fn file_diagnostics_require_a_valid_cargo_workspace_even_on_a_verdict_hit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let sibling = p.root.join("steps/sibling");
+    let manifest = "[package]\nname='sibling'\nversion='0.1.0'\nedition='2021'\n";
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['steps/*']\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    write(sibling.join("Cargo.toml"), manifest);
+    write(sibling.join("src/lib.rs"), "");
+    p.run(&["check", "-p", "app"]);
+    let log = p.temp.path().join("workspace.log");
+    let diag = |scope: &[&str]| {
+        let mut cmd = p.command();
+        cmd.env("JATO_LOG", &log)
+            .args(["diag", "--json", "--no-fallback"])
+            .args(scope);
+        let out = output_retry_etxtbsy(&mut cmd);
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+        (out.status.code(), report)
+    };
+    let file = &["src/main.rs"][..];
+    let reject = || {
+        let (code, report) = diag(file);
+        assert_eq!(code, Some(2), "{report}");
+        assert_eq!(report["compiler_check"], "incomplete", "{report}");
+        assert_eq!(
+            report["fallback_reason"], "could not verify Cargo targets",
+            "{report}"
+        );
+        assert_eq!(report["files_checked"], 0);
+        let out = output_retry_etxtbsy(p.command().args(["diag", "--json", "src/main.rs"]));
+        assert!(!out.status.success(), "{out:?}");
+    };
+    let accept = |scope: &[&str]| {
+        let (code, report) = diag(scope);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(report["compiler_check"], "passed", "{report}");
+        assert_eq!(report["mode"], "rustc-direct", "{report}");
+    };
+    accept(file);
+    write(sibling.join("src/lib.rs"), "compile_error!(\"unrelated\");");
+    accept(file);
+    accept(&["-p", "app"]);
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(
+        trace.matches("reused verified Cargo target list").count() >= 2,
+        "{trace}"
+    );
+    // A torn local list cannot authorize a verdict. Relearn the workspace
+    // even when the selected file and all inputs in the plan still match.
+    let inventory = fs::read_dir(p.temp.path().join("cache/diag"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path().join("inventory")))
+        .find(|path| path.is_file())
+        .unwrap();
+    let mut bytes = fs::read(&inventory).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&inventory, &bytes).unwrap();
+    accept(file);
+    assert_ne!(fs::read(inventory).unwrap(), bytes);
+    write(sibling.join("Cargo.toml"), "broken=");
+    reject();
+    write(sibling.join("Cargo.toml"), manifest);
+    fs::remove_file(sibling.join("src/lib.rs")).unwrap();
+    reject();
+    write(sibling.join("src/lib.rs"), "");
+    accept(file);
+    let other = p.root.join("steps/new");
+    write(other.join("Cargo.toml"), "broken=");
+    reject();
+    write(other.join("src/lib.rs"), "");
+    write(other.join("Cargo.toml"), manifest);
+    reject();
+    write(
+        other.join("Cargo.toml"),
+        &manifest.replace("sibling", "new"),
+    );
+    accept(file);
+}
+
+#[test]
 fn file_diagnostics_use_the_workspace_cargo_found_for_the_member() {
     if !observes() {
         return;

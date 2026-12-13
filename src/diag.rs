@@ -21,6 +21,7 @@
 
 use crate::cas::{Store, cache_dir};
 use crate::command::{Job, Scope};
+use crate::discovery::WorkspaceDiscovery;
 use crate::manifest::{Manifest, State};
 use crate::observe::{Report, Stamp};
 use crate::ofd_lock::{OfdLock, key_offset};
@@ -6086,26 +6087,39 @@ fn try_direct_diag(
             editor_buffers,
         )
     };
-    let inventory = || workspace_metadata(workspace_root, manifest_path, budget);
-    // Ask Cargo for the live targets while validating a warm workspace.
-    // A cold lookup may find nothing, so keep that query lazy. File-only
-    // diagnostics never need a package inventory.
-    let ((mut loaded, lookup), inventory_result) = if check_scope
-        && store.has_check_plan_prefix(&plan_ws_prefix_v2(workspace_root, want_clippy))
-    {
-        std::thread::scope(|scope| {
-            let pending = std::thread::Builder::new()
-                .spawn_scoped(scope, inventory)
-                .ok();
-            let plans = load();
-            (
-                plans,
-                pending.map(|task| task.join().expect("listing Cargo targets")),
-            )
-        })
-    } else {
-        (load(), None)
+    let config = crate::overlay::direct_config(canon_cwd);
+    let inventory = || {
+        // Cargo metadata runs from the workspace root. A member may have
+        // its own configuration, which applies to the diagnostic caller.
+        let root_config =
+            (canon_cwd != workspace_root).then(|| crate::overlay::direct_config(workspace_root));
+        let cfg = root_config.as_ref().unwrap_or(&config).as_ref();
+        direct_workspace_metadata(
+            store,
+            workspace_root,
+            manifest_path,
+            want_clippy,
+            cfg,
+            budget,
+        )
     };
+    // Ask Cargo for the live targets while validating a warm workspace.
+    // A cold lookup may find nothing, so keep that query lazy.
+    let ((mut loaded, lookup), inventory_result) =
+        if store.has_check_plan_prefix(&plan_ws_prefix_v2(workspace_root, want_clippy)) {
+            std::thread::scope(|scope| {
+                let pending = std::thread::Builder::new()
+                    .spawn_scoped(scope, inventory)
+                    .ok();
+                let plans = load();
+                (
+                    plans,
+                    pending.map(|task| task.join().expect("listing Cargo targets")),
+                )
+            })
+        } else {
+            (load(), None)
+        };
     trace.next("selection");
     if loaded.is_empty() {
         return Ok(DirectOutcome::Fallback(DiagFallback {
@@ -6113,7 +6127,7 @@ fn try_direct_diag(
             ..DiagFallback::new("no recorded CheckPlan")
         }));
     }
-    if crate::overlay::direct_config(canon_cwd).is_none() {
+    if config.is_none() {
         return Ok(DirectOutcome::fallback(
             "Cargo must resolve the configured package environment",
         ));
@@ -6289,13 +6303,13 @@ fn try_direct_diag(
     //    `jato check` (lib + bin targets only) unless `--all-targets` is set.
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     let mut skipped_targets: BTreeSet<String> = BTreeSet::new();
+    // Existing plans witness individual compilations. Even a
+    // complete set of matching inputs for one target cannot say
+    // whether Cargo would have selected a sibling or a new member.
+    let Ok(meta) = inventory_result.unwrap_or_else(inventory) else {
+        return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
+    };
     if check_scope {
-        // Existing plans witness individual compilations. Even a
-        // complete set of matching inputs for one target cannot say
-        // whether Cargo would have selected a sibling or a new member.
-        let Ok(meta) = inventory_result.unwrap_or_else(inventory) else {
-            return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
-        };
         let wanted: BTreeSet<_> = if workspace_all {
             meta.all_pkgs.iter().map(String::as_str).collect()
         } else {
@@ -6420,6 +6434,19 @@ fn try_direct_diag(
                 matched.extend(extra_tests);
             }
             for idx in matched {
+                let plan = plans[idx];
+                if meta
+                    .manifest_to_pkg
+                    .get(&workspace_root.join(&plan.package_manifest))
+                    != Some(&plan.package_name)
+                    || meta
+                        .roots
+                        .get(&plan_target_label(plan))
+                        .and_then(Option::as_deref)
+                        != Some(workspace_root.join(&plan.crate_root).as_path())
+                {
+                    return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
+                }
                 selected.insert(idx);
             }
         }
@@ -7968,7 +7995,7 @@ struct CargoCheckScope {
     covered: BTreeSet<PathBuf>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct WorkspaceMetadata {
     manifest_to_pkg: HashMap<PathBuf, String>,
     all_pkgs: BTreeSet<String>,
@@ -8041,16 +8068,137 @@ fn collect_pkg_metadata_targets(
     Ok(())
 }
 
-fn cargo_inventory(
+// File diagnostics also need a live Cargo workspace. Without this check a
+// saved compiler plan can pass after Cargo would reject a sibling package.
+// Keep one verified inventory per overlay, off the shared index writer.
+#[derive(Serialize, Deserialize)]
+struct ObservedInventory {
+    discovery: WorkspaceDiscovery,
+    metadata: WorkspaceMetadata,
+}
+
+impl ObservedInventory {
+    const LIMIT: usize = 4 << 20;
+
+    fn load(
+        path: &Path,
+        identity: Digest,
+        workspace: &Path,
+        store: &Store,
+    ) -> Option<WorkspaceMetadata> {
+        let file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file()
+            || meta.len() > Self::LIMIT as u64
+            || meta.modified().ok()?.elapsed().ok()? > Duration::from_secs(PLAN_MAX_AGE_SECS)
+        {
+            return None;
+        }
+        let mut data = Vec::new();
+        file.take(Self::LIMIT as u64 + 1)
+            .read_to_end(&mut data)
+            .ok()?;
+        let (digest, body) = data.split_at_checked(32)?;
+        if digest != blake3::hash(body).as_bytes() {
+            return None;
+        }
+        let saved: Self = serde_json::from_slice(body).ok()?;
+        if saved.discovery.identity != identity || !saved.discovery.holds(workspace, store) {
+            return None;
+        }
+        Some(saved.metadata)
+    }
+
+    fn save(&self, path: &Path) {
+        let mut data = vec![0; 32];
+        if serde_json::to_writer(&mut data, self).is_ok() && data.len() <= Self::LIMIT {
+            let (digest, body) = data.split_at_mut(32);
+            digest.copy_from_slice(blake3::hash(body).as_bytes());
+            let _ = write_atomic_bytes(path, &data);
+        }
+    }
+}
+
+fn direct_workspace_metadata(
+    store: &Store,
     workspace: &Path,
     manifest_path: Option<&Path>,
+    want_clippy: bool,
+    config: Option<&crate::overlay::CargoConfig>,
     budget: &DiagBudget,
-) -> Result<CargoInventory> {
+) -> Result<WorkspaceMetadata> {
+    let live = || workspace_metadata(workspace, manifest_path, budget);
+    if manifest_path.is_some() {
+        return live();
+    }
+    let Some(command) =
+        config.and_then(|cfg| WorkspaceDiscovery::identity(workspace, workspace, None, cfg))
+    else {
+        return live();
+    };
+    // Metadata contains absolute paths. Bind them to the full root even
+    // when the shortened overlay directory names happen to collide.
+    let mut hash = blake3::Hasher::new_derive_key(crate::command::DIAG_INVENTORY_EPOCH);
+    hash.update(&command);
+    hash.update(workspace.as_os_str().as_bytes());
+    let identity = *hash.finalize().as_bytes();
+    let path = store
+        .dir
+        .join("diag")
+        .join(overlay_dir_name(workspace, want_clippy))
+        .join("inventory");
+    if let Some(meta) = ObservedInventory::load(&path, identity, workspace, store) {
+        crate::command::log("diag", format_args!("reused verified Cargo target list"));
+        return Ok(meta);
+    }
+    budget.check_before_step()?;
+    let mut cmd = inventory_command(None)?;
+    let mut stdout = tempfile::tempfile()?;
+    cmd.current_dir(workspace)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(Stdio::null());
+    let config = WorkspaceDiscovery::config(workspace, store);
+    let Ok((mut child, observer)) = crate::observe::spawn(&mut cmd, config) else {
+        return live();
+    };
+    let completion = crate::command::child_exit_fd(&child);
+    let result = wait_for_diagnostic(&mut child, budget, completion);
+    let report = observer.finish();
+    if !result?.success() {
+        bail!("could not verify Cargo targets");
+    }
+    stdout.rewind()?;
+    let inventory = serde_json::from_reader(BufReader::new(stdout))?;
+    let metadata = inventory_metadata(inventory)?;
+    let Some(discovery) = WorkspaceDiscovery::from_report(workspace, store, identity, report)
+    else {
+        return Ok(metadata);
+    };
+    let verified = ObservedInventory {
+        discovery,
+        metadata,
+    };
+    verified.save(&path);
+    Ok(verified.metadata)
+}
+
+fn inventory_command(manifest_path: Option<&Path>) -> Result<Command> {
     let mut cmd = crate::cargo_command(&[], crate::CargoOptions::default())?;
     cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
     if let Some(mp) = manifest_path {
         cmd.arg("--manifest-path").arg(mp);
     }
+    Ok(cmd)
+}
+
+fn cargo_inventory(
+    workspace: &Path,
+    manifest_path: Option<&Path>,
+    budget: &DiagBudget,
+) -> Result<CargoInventory> {
+    let cmd = inventory_command(manifest_path)?;
     let (status, out, err) = capture_command_with_budget(cmd, workspace, budget)?;
     if !status.success() {
         bail!(
@@ -8066,7 +8214,11 @@ fn workspace_metadata(
     manifest_path: Option<&Path>,
     budget: &DiagBudget,
 ) -> Result<WorkspaceMetadata> {
-    let members = cargo_inventory(workspace, manifest_path, budget)?.packages;
+    inventory_metadata(cargo_inventory(workspace, manifest_path, budget)?)
+}
+
+fn inventory_metadata(inventory: CargoInventory) -> Result<WorkspaceMetadata> {
+    let members = inventory.packages;
     let mut ws = WorkspaceMetadata::default();
     for pkg in members {
         let mut def = BTreeSet::new();

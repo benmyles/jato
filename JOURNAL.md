@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.86
+
+On 0.22.84 a warm file diagnostic reported success twice after each of four invalid workspace changes. Cargo rejected the new wildcard member, malformed sibling manifest, missing sole target and duplicate name. Validate the selected plan against the package manifest and target root Cargo reports. Share discovery checks with focused tests and save one checksummed, bounded target list per diagnostic overlay. Reuse it after verifying the observed inputs, without taking the index writer. Exercised both direct refusals and normal fallbacks, corrupt inventories and an unused sibling edit.
+
+Compared optimized 0.22.84 and the prototype on Linux x86_64, Btrfs, 64 logical EPYC 9354 CPUs, load 151–163. Two private 65-package Git workspaces, 12 alternating pairs per workload in each, separate targets and caches. Median package checks fell from 69 to 32 ms. Unchanged file checks rose from 28 to 35 ms and file edits from 177 to 211 ms. Median plan verification took 5–6 ms. The compiler phase varied widely. Neither opened unrelated source files. Both prototype runs reused the list on all 37 eligible calls and recovered from empty, truncated and altered records. A second 24-pair trial at load 127–142 found no consistent gain from serial verification. Kept the overlap with plan loading.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 264 unit tests, 288 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.85
 
 Repeated a focused integration test after adding a broken wildcard member, breaking a sibling manifest, removing a sibling’s only target and adding a duplicate package name. The direct test passed twice in each case while Cargo rejected the workspace. An edit that broke a companion binary also returned compiler status 1 where Cargo returned 101.
