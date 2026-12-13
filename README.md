@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Warm launches and test passes in 0.22.101
+
+A warm focused test or program can skip asking Cargo for its host when there is no runner to select. Only launches that need Cargo’s binary paths query its version. Configured runners still go through Cargo.
+
+Tests see the caller’s compiler wrapper setting and the full suffix of its library search path, including empty and repeated entries. A changed shell variable such as `PWD` or a different jobserver setting can affect the test without a file access. Jato now checks those values before replaying a pass. Keep the target and cache. Existing test passes run once again. Repeat a previous verdict if it relied on one of these settings.
+
 ## Caller settings in 0.22.100
 
 An edit can introduce a new `env!` or `option_env!` read. Direct checks and focused tests now pass the caller’s current variables even when their names resemble tool settings, such as `DEP_CASE` or `RUST_LOG`. Programs and tests receive the workspace’s configured defaults, forced values and build script exports. Cargo resolves settings from a parent directory or Cargo home and overrides of compiler controls. In those cases `jato diag --no-fallback` can exit 2.

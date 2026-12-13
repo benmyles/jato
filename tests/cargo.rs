@@ -9725,6 +9725,136 @@ fn check_tail() {
 }
 
 #[test]
+fn live_test_library_paths_keep_duplicate_and_empty_entries() {
+    if !observes() {
+        return;
+    }
+    for p in [Project::whole(), Project::new()] {
+        write(
+            p.root.join("tests/path.rs"),
+            r#"#[test] fn path() {
+                let value=std::env::var("LD_LIBRARY_PATH").unwrap();
+                assert!(value.ends_with(":some:some::other:"), "{value}");
+                assert!(!value.contains(":other::some:"), "{value}");
+            }"#,
+        );
+        let run = || {
+            let mut c = p.command();
+            let mut value = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+            value.push(":some:some::other:");
+            c.env("LD_LIBRARY_PATH", value)
+                .env("JATO_CACHE_TESTS", "0")
+                .args(["test", "--test", "path"]);
+            c
+        };
+        success(&mut run());
+        success(&mut run());
+        assert!(p.count("direct_exec") > 0, "{}", p.stats());
+    }
+}
+
+#[test]
+fn cargo_test_dispatch_restores_the_callers_wrapper_before_lookup_and_launch() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("tests/wrapper.rs"),
+        r#"#[test] fn pass() {
+            assert!(std::env::var_os("RUSTC_WRAPPER").is_none());
+        }"#,
+    );
+    for workers in ["1", "2"] {
+        let run = || {
+            let mut c = p.command();
+            c.env("JATO_DIRECT_TEST", "0")
+                .env("JATO_DIRECT_EXEC", "0")
+                .env("JATO_PARALLEL_TESTS", workers)
+                .args(["test", "--test", "wrapper"]);
+            c
+        };
+        success(&mut run());
+        let hits = p.count("test_hit");
+        success(&mut run());
+        assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+        // An explicit empty wrapper disables a configured one. Cargo
+        // exposes it as an empty value, distinct from an unset variable.
+        let changed = output_retry_etxtbsy(run().env("RUSTC_WRAPPER", ""));
+        assert_eq!(changed.status.code(), Some(101), "{workers} {changed:?}");
+        assert!(
+            String::from_utf8_lossy(&changed.stdout).contains("pass ... FAILED"),
+            "{workers} {changed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_test_can_read_shell_and_build_values_without_opening_a_file() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("tests/shell.rs"),
+        r#"
+#[test]
+fn shell() {
+    for key in ["PWD", "OLDPWD", "_", "MFLAGS", "MAKEFLAGS", "CARGO_MAKEFLAGS", "LD_LIBRARY_PATH"] {
+        assert!(!std::env::var(key).unwrap_or_default().contains("jato-reject"), "{key}");
+    }
+    assert_ne!(std::env::var("SHLVL").as_deref(), Ok("923"));
+}
+"#,
+    );
+    let run = || {
+        let mut c = p.command();
+        c.env("SHLVL", "921").args(["test", "--test", "shell"]);
+        c
+    };
+    success(&mut run());
+    success(&mut run());
+    let hits = p.count("test_hit");
+    assert!(hits > 0, "{}", p.stats());
+    let value = p.root.join("jato-reject");
+    for key in [
+        "PWD",
+        "OLDPWD",
+        "_",
+        "MFLAGS",
+        "MAKEFLAGS",
+        "CARGO_MAKEFLAGS",
+        "LD_LIBRARY_PATH",
+        "SHLVL",
+    ] {
+        let mut cmd = run();
+        if key == "SHLVL" {
+            cmd.env(key, "923");
+        } else if key == "LD_LIBRARY_PATH" {
+            let old = std::env::var_os(key).unwrap_or_default();
+            cmd.env(
+                key,
+                std::env::join_paths(
+                    std::iter::once(value.clone()).chain(std::env::split_paths(&old)),
+                )
+                .unwrap(),
+            );
+        } else {
+            cmd.env(key, &value);
+        }
+        let out = output_retry_etxtbsy(&mut cmd);
+        assert_eq!(out.status.code(), Some(101), "{key}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("shell ... FAILED"),
+            "{key}: {out:?}"
+        );
+    }
+    assert_eq!(p.count("test_hit"), hits);
+    success(&mut run());
+    assert_eq!(p.count("test_hit"), hits + 1);
+}
+
+#[test]
 fn a_forced_test_pass_cannot_answer_an_ordinary_run() {
     if !observes() {
         return;
@@ -13052,6 +13182,7 @@ fn a_passing_test_replays_after_removing_jatos_own_compiler_directory_from_path(
     write(
         p.root.join("tests/env.rs"),
         r#"#[test] fn pass() {
+            assert!(std::env::var_os("RUSTC_WRAPPER").is_none());
             assert!(std::env::var_os("JATO_STAND_INS").is_none());
             assert_eq!(std::env::var_os("PATH"), std::env::var_os("EXPECTED_PATH"));
         }"#,

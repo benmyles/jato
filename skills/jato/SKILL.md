@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+On upgrade to 0.22.101, keep targets and caches. Test passes refresh once. Repeat a test if its result may depend on shell, compiler wrapper, jobserver or library path settings that changed between runs.
+
 On upgrade to 0.22.100, keep the target and cache. Repeat a focused test, run or diagnostic if it depended on a newly read shell value or a variable exported by Cargo or a build script. A first run may refresh the compiler plan. For settings inherited from parent configuration or Cargo home, allow Cargo fallback.
 
 On upgrade to 0.22.98, keep the cache and target. Tests run once before their passes can be reused. Repeat a verdict if the test or a helper reads a `JATO_` setting that changed between runs. Older versions could replay a pass recorded under the previous setting. A forced run with `JATO_CACHE_TESTS=0` still reuses builds and runs test binaries in parallel, and leaves no test result to replay.

@@ -34,12 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-// Earlier records could replay a forced pass or ignore a change to a JATO_ variable.
-const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v12 arm64 open flags"
-} else {
-    "jato test result v12"
-};
+use crate::command::TEST_EPOCH;
 const TEST_STEM_BACKOFF_DEFAULT_SECS: u64 = 86_400;
 const DONE: u8 = 0;
 const DECLINE: u8 = 1;
@@ -133,7 +128,7 @@ fn is_launcher_runner(program: &str) -> bool {
         .is_some_and(|name| crate::LAUNCHERS.contains(&name))
 }
 
-fn config_needs_cargo_runner(text: &str, triple: &str) -> bool {
+fn config_needs_cargo_runner(text: &str, triple: Option<&str>) -> bool {
     // TOML keys can be quoted, dotted, or escaped. Let Cargo resolve
     // includes and ambiguous configurations before attempting any replay.
     if !text.contains("target") && !text.contains("include") && !text.contains('\\') {
@@ -151,7 +146,7 @@ fn config_needs_cargo_runner(text: &str, triple: &str) -> bool {
         return false;
     };
     targets.iter().any(|(name, settings)| {
-        if name != triple && !name.starts_with("cfg(") {
+        if triple.is_some_and(|triple| name != triple) && !name.starts_with("cfg(") {
             return false;
         }
         let Some(runner) = settings.get("runner") else {
@@ -166,7 +161,7 @@ fn config_needs_cargo_runner(text: &str, triple: &str) -> bool {
     })
 }
 
-fn custom_runner_in_dir(dir: &Path, triple: &str) -> bool {
+fn custom_runner_in_dir(dir: &Path, triple: Option<&str>) -> bool {
     match crate::read_cargo_config(dir) {
         Ok(Some((_, text))) => config_needs_cargo_runner(&text, triple),
         Ok(None) => false,
@@ -189,7 +184,7 @@ fn has_custom_runner(args: &[OsString], triple: &str, runner_var: &str, cwd: &Pa
         // pipe here could consume the only copy of its configuration.
         if !value.contains('=')
             || cwd.join(value).is_file()
-            || config_needs_cargo_runner(value, triple)
+            || config_needs_cargo_runner(value, Some(triple))
         {
             return true;
         }
@@ -200,7 +195,7 @@ fn has_custom_runner(args: &[OsString], triple: &str, runner_var: &str, cwd: &Pa
             .and_then(|s| s.split_whitespace().next())
             .is_some_and(is_launcher_runner);
     }
-    crate::cargo_config_dirs(cwd).any(|dir| custom_runner_in_dir(&dir, triple))
+    crate::cargo_config_dirs(cwd).any(|dir| custom_runner_in_dir(&dir, Some(triple)))
 }
 
 /// True if test arguments after `--` include `--list` (enumeration only).
@@ -500,16 +495,6 @@ pub(crate) fn dispatch_field(name: &[u8]) -> bool {
 
 fn excluded_env(name: &[u8]) -> bool {
     dispatch_field(name)
-        || name == b"LD_PRELOAD"
-        || name == b"PWD"
-        || name == b"OLDPWD"
-        || name == b"SHLVL"
-        || name == b"_"
-        || name == b"CARGO_MAKEFLAGS"
-        || name == b"MAKEFLAGS"
-        || name == b"MFLAGS"
-        || name == b"RUSTC_WRAPPER"
-        || name == crate::manifest::LIBRARY_PATH
         // Ephemeral terminal/Rex/agent-session harness IDs that change per
         // pane, session, or shell command and are never inputs of hermetic tests.
         || matches!(
@@ -556,7 +541,9 @@ fn test_recipe(req: &TestRequest, binary_digest: &Digest) -> Digest {
     hash.update(binary_digest);
     // A test can branch on its location or an environment string without
     // making a file access. Share portable executables, but key their
-    // outcomes on the literal paths supplied to the process.
+    // outcomes on the literal paths supplied to the process. Even when
+    // the loader can find the same libraries, a test can examine the
+    // literal search path, shell context or jobserver flags.
     field(&mut hash, req.cwd.as_os_str().as_bytes());
     field(&mut hash, req.binary.as_os_str().as_bytes());
     field(&mut hash, &(req.args.len() as u64).to_le_bytes());
@@ -1356,6 +1343,8 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
             // Honor the decision made by the original caller.
             let replay = r.byte()? != 0;
             let runner_var = String::from_utf8_lossy(r.bytes()?).into_owned();
+            // Run with exactly the environment used for the lookup above.
+            set_test_wrapper(&mut vars, r.optional()?.map(os));
             let req = TestRequest {
                 cwd: env::current_dir()?,
                 binary: PathBuf::from(binary),
@@ -1472,6 +1461,14 @@ impl Pool {
     }
 }
 
+fn set_test_wrapper(vars: &mut Env, wrapper: Option<OsString>) {
+    if let Some(value) = wrapper {
+        vars.insert(OsString::from("RUSTC_WRAPPER"), value);
+    } else {
+        vars.remove(OsStr::new("RUSTC_WRAPPER"));
+    }
+}
+
 fn read_request(stream: &mut UnixStream) -> Result<TestRequest> {
     let msg = wire::receive(stream)?;
     let mut r = Reader(&msg);
@@ -1485,6 +1482,15 @@ fn read_request(stream: &mut UnixStream) -> Result<TestRequest> {
     for _ in 0..r.count()? {
         let k = os(r.bytes()?);
         env.insert(k, os(r.bytes()?));
+    }
+    // cargo_command set our wrapper for the build. Restore the caller's
+    // value for the test before taking a binding, looking up a pass or
+    // dispatching a worker. Keep any different value set by Cargo.
+    if env
+        .get(OsStr::new("RUSTC_WRAPPER"))
+        .is_some_and(|v| env::current_exe().is_ok_and(|own| own.as_os_str() == v))
+    {
+        set_test_wrapper(&mut env, env::var_os("RUSTC_WRAPPER"));
     }
     Ok(TestRequest {
         cwd,
@@ -1514,11 +1520,30 @@ fn plain_trimmed(line: &[u8]) -> String {
 }
 
 pub(crate) fn has_custom_runner_for_args(args: &[OsString], cwd: &Path) -> bool {
-    let Some(triple) = target_triple(args) else {
-        return true;
+    direct_runner(args, cwd, None).is_none()
+}
+
+/// A direct execution needs the host triple only when some runner could
+/// apply. Cargo itself still needs the exact runner key when we start it.
+/// An empty name removes nothing when launching the test.
+fn direct_runner(args: &[OsString], cwd: &Path, runtime: Option<&Env>) -> Option<String> {
+    let runner = |key: &OsString| {
+        let name = key.as_bytes();
+        name.starts_with(b"CARGO_TARGET_") && name.ends_with(b"_RUNNER")
     };
-    let runner_var = runner_env_name(&triple);
-    has_custom_runner(args, &triple, &runner_var, cwd)
+    if !args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--config" || arg.as_bytes().starts_with(b"--config="))
+        && !env::vars_os().any(|(key, _)| runner(&key))
+        && !runtime.is_some_and(|env| env.keys().any(runner))
+        && !crate::cargo_config_dirs(cwd).any(|dir| custom_runner_in_dir(&dir, None))
+    {
+        return Some(String::new());
+    }
+    let triple = target_triple(args)?;
+    let key = runner_env_name(&triple);
+    (!has_custom_runner(args, &triple, &key, cwd)).then_some(key)
 }
 
 /// Execute a single verified test binary directly through the observed test
@@ -1541,13 +1566,9 @@ pub(crate) fn run_single_direct(
         return Ok(None);
     }
     let caller_cwd = env::current_dir()?;
-    let Some(triple) = target_triple(cargo_args) else {
+    let Some(runner_var) = direct_runner(cargo_args, &caller_cwd, Some(&req_env)) else {
         return Ok(None);
     };
-    let runner_var = runner_env_name(&triple);
-    if has_custom_runner(cargo_args, &triple, &runner_var, &caller_cwd) {
-        return Ok(None);
-    }
     let project_cfg = load_project_test_config(cargo_args, &caller_cwd);
     let available_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let concurrency = resolve_test_concurrency(
@@ -1762,6 +1783,11 @@ pub fn run(
                 }
                 let mut w = Writer(vec![RUN_SYNC, u8::from(replay)]);
                 w.bytes(rv.as_bytes());
+                w.optional(
+                    req.env
+                        .get(OsStr::new("RUSTC_WRAPPER"))
+                        .map(|v| v.as_bytes()),
+                );
                 let _ = wire::send(&mut stream, &w.0);
             }
             binding
@@ -1961,7 +1987,7 @@ mod tests {
 
     #[test]
     fn cargo_owns_configured_runners_except_recognized_cache_launchers() {
-        let needs_cargo = |text| config_needs_cargo_runner(text, "host");
+        let needs_cargo = |text| config_needs_cargo_runner(text, Some("host"));
         for setting in [
             r#"target."host".runner = "custom --check""#,
             r#"target."cfg(target_os = 'linux')".runner = ["custom", "run"]"#,
@@ -1972,6 +1998,7 @@ mod tests {
             "target.host.runner = [",
         ] {
             assert!(needs_cargo(setting), "{setting}");
+            assert!(config_needs_cargo_runner(setting, None), "{setting}");
         }
         for setting in [
             "target.other.runner = 'custom'",
@@ -1981,6 +2008,11 @@ mod tests {
             "# target.host.runner = 'ignored'",
         ] {
             assert!(!needs_cargo(setting), "{setting}");
+            assert_eq!(
+                config_needs_cargo_runner(setting, None),
+                setting.starts_with("target.other."),
+                "{setting}"
+            );
         }
     }
 
@@ -2313,6 +2345,16 @@ test-threads = 3
             b"APP_ENV",
             b"JATO_CACHE_TESTS",
             b"JATO_CASE",
+            b"PWD",
+            b"OLDPWD",
+            b"SHLVL",
+            b"_",
+            b"CARGO_MAKEFLAGS",
+            b"MAKEFLAGS",
+            b"MFLAGS",
+            b"RUSTC_WRAPPER",
+            b"LD_PRELOAD",
+            b"LD_LIBRARY_PATH",
         ] {
             assert!(
                 !excluded_env(real),

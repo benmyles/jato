@@ -939,7 +939,13 @@ pub(crate) fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<En
         return None;
     }
     let cargo = resolve_cargo_env(target.cargo_exe.as_deref());
-    let runtime_bin_exe = cargo_sets_runtime_bin_exe(cargo.as_deref());
+    // Cargo versions differ only for bin paths injected into tests.
+    // A library test or a normal run usually has no such path.
+    let runtime_bin_exe = target
+        .extra_env
+        .iter()
+        .any(|(k, _)| k.starts_with(b"CARGO_BIN_EXE_"))
+        && cargo_sets_runtime_bin_exe(cargo.as_deref());
     if let Some(cargo) = cargo {
         env_map.insert(OsString::from("CARGO"), cargo);
     }
@@ -968,16 +974,14 @@ pub(crate) fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<En
             }
         }
     }
-    if let Some(existing) = env_map.get(OsStr::new("LD_LIBRARY_PATH")) {
-        for p in env::split_paths(existing) {
-            if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
-                dirs.push(p);
-            }
+    // Cargo appends the caller's search path verbatim. Even an empty
+    // component or a second copy of an earlier directory is observable.
+    if !dirs.is_empty() {
+        let mut joined = env::join_paths(&dirs).ok()?;
+        if let Some(existing) = env_map.get(OsStr::new("LD_LIBRARY_PATH")) {
+            joined.push(":");
+            joined.push(existing);
         }
-    }
-    if !dirs.is_empty()
-        && let Ok(joined) = env::join_paths(&dirs)
-    {
         env_map.insert(OsString::from("LD_LIBRARY_PATH"), joined);
     }
     Some(env_map)

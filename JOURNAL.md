@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.101
+
+Changed PWD, OLDPWD, SHLVL, _, MAKEFLAGS, MFLAGS, CARGO_MAKEFLAGS and LD_LIBRARY_PATH separately in three private Git projects. Version 0.22.100 repeated a pass in all 24 cases. The new version and Cargo returned 101 in each case, with two attempts against the same targets and caches for direct, synchronous and parallel tests. Restore the caller’s wrapper before lookup and dispatch. Append the inherited library path literally. Retire earlier pass records.
+
+Skip the Cargo host query when no runner can apply and the version query without bin paths. A process trace found no probes for a focused library test or run and one for an integration test with a binary path, down from two each. Compared optimized builds on a 64-processor x86_64 EPYC 9354 host, Linux 7.3.4, Btrfs and Rust 1.100.1. Used separate Git clones, targets and caches, a dev binary, library and integration test, incremental on, two jobs, three warmups and 20 alternating pairs for each command. With live tests at load 131–139, median milliseconds went from 89 to 66 for focused tests, 84 to 70 for runs and 92 to 79 for integration tests. With test replay at load 166–171 the medians went from 92 to 42, 75 to 41 and 63 to 52. Both versions launched directly 60 times in each comparison, with 40 test hits each in the second one. Integration improved in only 12 pairs per comparison.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 281 unit tests, 309 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.100
 
 A compilation recipe could include a variable even though an edited direct compilation never received it. Separate caller values from Cargo controls in both kinds of plan. Share the watched-variable filter, guard caller overrides, and preserve explicit exports when reconstructing a program’s environment. Leave external settings and ambiguous controls to Cargo. Retire incompatible direct plans, bindings, execution records and results while keeping whole builds and compiler objects.

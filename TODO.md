@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Check literal shell, wrapper, loader and job settings before replaying a test. Preserve duplicate and empty search path entries. Verify direct execution and both supervised launch modes.
+- [x] Skip Cargo host and version queries when a direct launch has no runner or binary path to resolve.
+- [ ] Match the toolchain and native library paths Cargo adds for both proxy and standalone Cargo. Measure warm and cold launches on larger projects with custom runners.
+
 - [x] Pass new caller values into edited direct compilations even under tool prefixes. Preserve workspace defaults, forced values and script exports at runtime and invalidate incompatible plans.
 - [ ] Measure fallback frequency for parent and Cargo home settings. Reuse observed exports only when all configuration sources, precedence and caller overrides are verified.
 

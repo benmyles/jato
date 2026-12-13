@@ -107,6 +107,13 @@ pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v2";
 pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 11;
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
+// The test can read shell and build settings as literal strings. Older
+// results could ignore a changed value or compare only loader resolution.
+pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
+    "jato test result v13 arm64 open flags"
+} else {
+    "jato test result v13"
+};
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato whole test build v27 arm64 open flags"
 } else {
