@@ -207,15 +207,27 @@ pub fn workspace_above(from: &Path) -> Option<PathBuf> {
         let Ok(text) = std::fs::read_to_string(&manifest) else {
             continue;
         };
-        if text
-            .lines()
-            .any(|line| line.trim_start().starts_with("[workspace"))
-        {
+        if declares_workspace(&text) {
             return Some(dir.to_owned());
         }
         nearest.get_or_insert_with(|| dir.to_owned());
     }
     nearest
+}
+
+// A member can have a description containing an entire example
+// Cargo.toml. Only a top-level table marks the workspace. A quoted
+// key can even spell part of its name with Unicode escapes.
+fn declares_workspace(text: &str) -> bool {
+    // Avoid parsing the rest of a large workspace manifest when the
+    // table header is the very first line, outside any string or value.
+    if text.starts_with("[workspace]\n") {
+        return true;
+    }
+    (text.contains("workspace") || text.contains('\\'))
+        && text
+            .parse::<toml::Table>()
+            .is_ok_and(|manifest| manifest.get("workspace").is_some_and(toml::Value::is_table))
 }
 
 /// How many directories deep a path is.
@@ -799,6 +811,28 @@ mod tests {
                 path: target.into(),
                 real: None,
             }),
+        }
+    }
+
+    #[test]
+    fn workspace_table_is_a_top_level_toml_key() {
+        for manifest in [
+            "[workspace]\nmembers = []",
+            "[workspace]",
+            "[ workspace ]",
+            "workspace.members = []",
+            r#"["work\u0073pace".dependencies]"#,
+            "['workspace'.package]",
+        ] {
+            assert!(declares_workspace(manifest), "{manifest}");
+        }
+        for manifest in [
+            "[package]\nworkspace = '..'",
+            "[package.metadata.workspace]",
+            "[workspace_tools]",
+            "[package]\ndescription = \"\"\"\n[workspace]\n\"\"\"",
+        ] {
+            assert!(!declares_workspace(manifest), "{manifest}");
         }
     }
 

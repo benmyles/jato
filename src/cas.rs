@@ -655,6 +655,8 @@ impl Restored {
     }
 }
 
+type PlanEntry = (Vec<u8>, Vec<u8>);
+
 /// One encoded plan can serve the workspace, repository and rmeta keys.
 /// Compute it before taking the index writer. A linked unit produces at
 /// most two families of plans, with disjoint key prefixes.
@@ -1992,10 +1994,15 @@ impl Store {
     #[cfg(test)]
     pub fn list_check_plans(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
         self.read_plans(prefix, None, |_, value| value.to_vec())
+            .unwrap_or_default()
     }
 
     /// Keep the keys for record verification and migration.
-    pub fn list_check_plan_entries(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub fn list_check_plan_entries(&self, prefix: &[u8]) -> Vec<PlanEntry> {
+        self.try_list_check_plan_entries(prefix).unwrap_or_default()
+    }
+
+    pub fn try_list_check_plan_entries(&self, prefix: &[u8]) -> Result<Vec<PlanEntry>> {
         self.read_plans(prefix, None, |k, v| (k.to_vec(), v.to_vec()))
     }
 
@@ -2007,10 +2014,11 @@ impl Store {
         prefix: &[u8],
         replacing: &[u8],
         keep: usize,
-    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+    ) -> Vec<PlanEntry> {
         self.read_plans(prefix, Some((replacing, keep)), |k, v| {
             (k.to_vec(), v.to_vec())
         })
+        .unwrap_or_default()
     }
 
     fn read_plans<T>(
@@ -2018,16 +2026,12 @@ impl Store {
         prefix: &[u8],
         replacement: Option<(&[u8], usize)>,
         copy: impl Fn(&[u8], &[u8]) -> T,
-    ) -> Vec<T> {
-        let Ok(ro) = self.env.begin_ro() else {
-            return Vec::new();
-        };
-        let Ok(mut cur) = ro.cursor(self.tables.check_plans) else {
-            return Vec::new();
-        };
+    ) -> Result<Vec<T>> {
+        let ro = self.env.begin_ro()?;
+        let mut cur = ro.cursor(self.tables.check_plans)?;
         let mut out = Vec::new();
         let mut variants = Vec::new();
-        let mut item = cur.set_range(prefix).ok().flatten();
+        let mut item = cur.set_range(prefix)?;
         while let Some((k, v)) = item {
             if !k.starts_with(prefix) {
                 break;
@@ -2039,12 +2043,12 @@ impl Store {
             } else {
                 out.push(copy(k, v));
             }
-            item = cur.next().ok().flatten();
+            item = cur.next()?;
         }
         if replacement.is_some_and(|(_, keep)| variants.len() >= keep) {
             out.extend(variants.into_iter().map(|(k, v)| copy(k, v)));
         }
-        out
+        Ok(out)
     }
 
     /// Materialize a single raw CAS object (`digest`, `size`, `mode`) to `dest`

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Use TOML workspace declarations for file checks and keep the original lookup counts for missing diagnostic plans.
+- [ ] Investigate repeated empty plan lookups in large Git worktrees with conventional manifests. Compare record counts, lockfile scope and read failures across consecutive diagnostics.
+
 - [x] Leave identical target history in place after a whole hit and preserve unrelated files at the former staging name.
 - [ ] Measure how much of a warm restore still goes to writing reports in large worktrees, including multiple queries for the same target.
 

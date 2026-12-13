@@ -4508,6 +4508,7 @@ struct DiagFallback {
     missing_dependency: Option<PathBuf>,
     guard: Option<Box<GuardMismatch>>,
     compiler: Option<Box<CompilerFailure>>,
+    plan_lookup: Option<Box<PlanLookup>>,
 }
 
 #[derive(Serialize)]
@@ -4535,6 +4536,7 @@ impl DiagFallback {
             missing_dependency: None,
             guard: None,
             compiler: None,
+            plan_lookup: None,
         }
     }
 
@@ -4542,6 +4544,9 @@ impl DiagFallback {
     /// compiler output, environment values or editor buffers to the report.
     fn summary(&self) -> String {
         let mut text = self.reason.to_owned();
+        if let Some(lookup) = &self.plan_lookup {
+            text.push_str(&format!(" {lookup}"));
+        }
         if let Some(name) = &self.upstream_crate {
             text.push_str(&format!(" upstream_crate={name}"));
         }
@@ -4559,6 +4564,9 @@ impl DiagFallback {
 
     fn add_to(&self, payload: &mut serde_json::Value) {
         payload["fallback_reason"] = json!(self.reason);
+        if let Some(lookup) = &self.plan_lookup {
+            payload["plan_lookup"] = json!(lookup);
+        }
         if let Some(name) = &self.upstream_crate {
             payload["upstream_crate"] = json!(name);
         }
@@ -4638,6 +4646,59 @@ struct LoadedPlan {
     sources_match: bool,
 }
 
+// Keep the evidence from this lookup. A second scan after Cargo runs
+// would see the new plans and could no longer explain the fallback.
+#[derive(Default, Serialize)]
+struct PlanLookup {
+    local: usize,
+    repo: usize,
+    repo_scope: &'static str,
+    rejected: usize,
+    expired: usize,
+    absent: usize,
+    read_errors: usize,
+}
+
+impl std::fmt::Display for PlanLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "local={} repo={} repo_scope={} rejected={} expired={} absent={} read_errors={}",
+            self.local,
+            self.repo,
+            self.repo_scope,
+            self.rejected,
+            self.expired,
+            self.absent,
+            self.read_errors
+        )
+    }
+}
+
+impl PlanLookup {
+    fn entries(&mut self, store: &Store, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        store
+            .try_list_check_plan_entries(prefix)
+            .unwrap_or_else(|err| {
+                self.read_errors += 1;
+                crate::command::log("diag", format_args!("reading CheckPlans failed: {err:#}"));
+                Vec::new()
+            })
+    }
+
+    fn decode(&mut self, blob: &[u8], key: &[u8], root: &Path, now: u64) -> Option<CheckPlan> {
+        let Some(plan) = CheckPlan::decode_indexed(blob, key, root) else {
+            self.rejected += 1;
+            return None;
+        };
+        if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
+            self.expired += 1;
+            return None;
+        }
+        Some(plan)
+    }
+}
+
 fn load_workspace_plans(
     store: &Store,
     workspace_root: &Path,
@@ -4645,6 +4706,23 @@ fn load_workspace_plans(
     want_clippy: bool,
     editor_buffers: &BTreeMap<PathBuf, String>,
 ) -> Vec<LoadedPlan> {
+    lookup_workspace_plans(
+        store,
+        workspace_root,
+        effective_target,
+        want_clippy,
+        editor_buffers,
+    )
+    .0
+}
+
+fn lookup_workspace_plans(
+    store: &Store,
+    workspace_root: &Path,
+    effective_target: &Path,
+    want_clippy: bool,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+) -> (Vec<LoadedPlan>, PlanLookup) {
     let now = now_secs();
     let stamps = store.stamps();
     let git_dir = crate::ra::git_common_dir(workspace_root);
@@ -4652,14 +4730,20 @@ fn load_workspace_plans(
     let lock_hash = git_dir
         .as_ref()
         .and_then(|_| workspace_lock_hash(workspace_root, stamps));
+    let mut lookup = PlanLookup {
+        repo_scope: match (&git_dir, &lock_hash) {
+            (None, _) => "none",
+            (_, Some(_)) => "matching_lock",
+            _ => "all_locks",
+        },
+        ..PlanLookup::default()
+    };
     let mut local_records = HashSet::new();
     let mut candidates: Vec<(bool, CheckPlan)> = Vec::new();
-    for (key, blob) in
-        store.list_check_plan_entries(&plan_ws_prefix_v2(workspace_root, want_clippy))
-    {
-        if let Some(plan) = CheckPlan::decode_indexed(&blob, &key, workspace_root)
-            && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
-        {
+    let local = lookup.entries(store, &plan_ws_prefix_v2(workspace_root, want_clippy));
+    lookup.local = local.len();
+    for (key, blob) in local {
+        if let Some(plan) = lookup.decode(&blob, &key, workspace_root, now) {
             // A compiler writes one encoded record under both keys. A
             // local copy wins every tie, except that a relocated copy
             // may pass the guard for a missing gitignored Cargo.lock.
@@ -4671,30 +4755,32 @@ fn load_workspace_plans(
     }
     if let Some(ref git_dir) = git_dir {
         let blobs = if let Some(lock_hash) = lock_hash {
-            store.list_check_plan_entries(&plan_repo_epoch_prefix_v2(
-                git_dir,
-                want_clippy,
-                &lock_hash,
-            ))
+            lookup.entries(
+                store,
+                &plan_repo_epoch_prefix_v2(git_dir, want_clippy, &lock_hash),
+            )
         } else {
             // In library repos where `Cargo.lock` is gitignored, a fresh sibling
             // worktree lacks `Cargo.lock` on disk; scan all binary `SCOPE_REPO_V2`
             // epochs for this `want_clippy` mode so `plan_guards_valid` can inherit
             // matching plans without a Cargo fallback.
-            store.list_check_plan_entries(&plan_repo_mode_prefix_v2(git_dir, want_clippy))
+            lookup.entries(store, &plan_repo_mode_prefix_v2(git_dir, want_clippy))
         };
+        lookup.repo = blobs.len();
         for (key, blob) in blobs {
             // Compare the entire encoded plan. The same stem or metadata
             // digest can still describe different sources and guard files.
             if !local_records.is_empty() && local_records.contains(&blake3::hash(&blob)) {
                 continue;
             }
-            if let Some(plan) = CheckPlan::decode_indexed(&blob, &key, git_dir)
-                && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
-                && workspace_root.join(&plan.crate_root).is_file()
-                && workspace_root.join(&plan.package_manifest).is_file()
-            {
-                candidates.push((true, plan));
+            if let Some(plan) = lookup.decode(&blob, &key, git_dir, now) {
+                if workspace_root.join(&plan.crate_root).is_file()
+                    && workspace_root.join(&plan.package_manifest).is_file()
+                {
+                    candidates.push((true, plan));
+                } else {
+                    lookup.absent += 1;
+                }
             }
         }
     }
@@ -4824,7 +4910,7 @@ fn load_workspace_plans(
             }
         }
     }
-    best.into_values().collect()
+    (best.into_values().collect(), lookup)
 }
 
 pub(crate) fn watched_env_valid(watched: &WatchedEnv, compiler_env: &[(Vec<u8>, Vec<u8>)]) -> bool {
@@ -5942,7 +6028,7 @@ fn try_direct_diag(
     }
     let check_scope = (workspace_all && target_files.is_empty()) || !packages.is_empty();
     let load = || {
-        load_workspace_plans(
+        lookup_workspace_plans(
             store,
             workspace_root,
             &effective_target,
@@ -5954,7 +6040,7 @@ fn try_direct_diag(
     // Ask Cargo for the live targets while validating a warm workspace.
     // A cold lookup may find nothing, so keep that query lazy. File-only
     // diagnostics never need a package inventory.
-    let (mut loaded, inventory_result) = if check_scope
+    let ((mut loaded, lookup), inventory_result) = if check_scope
         && store.has_check_plan_prefix(&plan_ws_prefix_v2(workspace_root, want_clippy))
     {
         std::thread::scope(|scope| {
@@ -5972,7 +6058,10 @@ fn try_direct_diag(
     };
     trace.next("selection");
     if loaded.is_empty() {
-        return Ok(DirectOutcome::fallback("no recorded CheckPlan"));
+        return Ok(DirectOutcome::Fallback(DiagFallback {
+            plan_lookup: Some(Box::new(lookup)),
+            ..DiagFallback::new("no recorded CheckPlan")
+        }));
     }
     if crate::overlay::direct_config(canon_cwd).is_none() {
         return Ok(DirectOutcome::fallback(
@@ -10109,10 +10198,12 @@ mod tests {
         wrong_variant[61] ^= 1;
         for key in [foreign_key.as_slice(), wrong_variant.as_slice()] {
             store.put_check_plans(&[(key, &bin)]);
-            assert!(
-                load_workspace_plans(&store, &ws, &target, false, &BTreeMap::new()).is_empty(),
-                "misfiled CheckPlan {key:?}"
-            );
+            let (loaded, lookup) =
+                lookup_workspace_plans(&store, &ws, &target, false, &BTreeMap::new());
+            assert!(loaded.is_empty(), "misfiled CheckPlan {key:?}");
+            assert_eq!(lookup.local + lookup.repo, 1);
+            assert_eq!(lookup.rejected, 1);
+            assert_eq!(lookup.repo_scope, "matching_lock");
             store.put_check_plans_with_deletes(&[], &[key]);
         }
         let legacy_key = plan_db_key(SCOPE_REPO, &git_dir, &plan.plan_key_hash());
@@ -10159,6 +10250,12 @@ mod tests {
         assert!(load_workspace_plans(&store, &ws, &target, false, &empty_bufs).is_empty());
         let mut expired = plan.clone();
         expired.recorded_at_secs -= PLAN_MAX_AGE_SECS + 1;
+        store.put_check_plans(&[(&ws_key, &expired.encode().unwrap())]);
+        let (loaded, lookup) = lookup_workspace_plans(&store, &ws, &target, false, &empty_bufs);
+        assert!(loaded.is_empty());
+        assert_eq!(lookup.expired, 1);
+        assert_eq!(lookup.rejected, 0);
+        store.put_check_plans_with_deletes(&[], &[&ws_key]);
         store.put_check_plans(&[(&rk, &expired.encode().unwrap())]);
         assert!(!refresh());
         for case in 0..5 {

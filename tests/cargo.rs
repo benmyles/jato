@@ -14341,6 +14341,45 @@ fn diag_refreshes_fresh_workspace_plans_in_bounded_batches() {
 }
 
 #[test]
+fn file_diagnostics_use_the_workspace_cargo_found_for_the_member() {
+    if !observes() {
+        return;
+    }
+    for (header, description) in [
+        ("[ workspace ]", "plain"),
+        ("[\"workspace\"]", "plain"),
+        ("[workspace]", "example\n[workspace]\ntext"),
+    ] {
+        let p = Project::new();
+        write(
+            p.root.join("Cargo.toml"),
+            &format!("{header}\nmembers=['leaf']\nresolver='2'\n"),
+        );
+        write(
+            p.root.join("leaf/Cargo.toml"),
+            &format!(
+                "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\ndescription='''{description}'''\n"
+            ),
+        );
+        p.run(&["check", "-p", "leaf"]);
+        for selection in [&["-p", "leaf"][..], &["leaf/src/lib.rs"][..]] {
+            let out = success(
+                p.command()
+                    .args(["diag", "--json", "--no-fallback"])
+                    .args(selection),
+            );
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["mode"], "rustc-direct", "{report}");
+            assert_eq!(
+                report["targets_checked"].as_array().unwrap().len(),
+                1,
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn diag_reports_the_decision_to_run_cargo_and_preserves_the_build() {
     if !observes() {
         return;
@@ -14367,6 +14406,11 @@ fn diag_reports_the_decision_to_run_cargo_and_preserves_the_build() {
             report.contains("[diag] Cargo fallback: no recorded CheckPlan"),
             "{report}"
         );
+        assert!(
+            report.contains("local=0 repo=0 repo_scope=none"),
+            "{report}"
+        );
+        assert!(report.contains("read_errors=0"), "{report}");
         assert!(report.contains("before_cargo_ms="), "{report}");
         assert!(report.contains("[cargo] build setup_ms="), "{report}");
     }
@@ -14413,6 +14457,13 @@ fn diag_no_fallback_leaves_cargo_build_scripts_for_an_explicit_check() {
     assert_eq!(report["compiler_check"], "incomplete");
     assert_eq!(report["fallback_reason"], "no recorded CheckPlan");
     assert_eq!(
+        report["plan_lookup"],
+        serde_json::json!({
+            "local":0, "repo":0, "repo_scope":"none", "rejected":0,
+            "expired":0, "absent":0, "read_errors":0
+        })
+    );
+    assert_eq!(
         report["unverified_files"],
         serde_json::json!(["src/main.rs"])
     );
@@ -14442,6 +14493,8 @@ fn diag_no_fallback_leaves_cargo_build_scripts_for_an_explicit_check() {
     assert_eq!(report["compiler_check"], "passed");
     assert_eq!(report["fallback_reason"], "no recorded CheckPlan");
     assert!(marker.exists());
+    assert_eq!(report["plan_lookup"]["local"], 0);
+    assert_eq!(report["plan_lookup"]["read_errors"], 0);
     assert!(p.count("diag_cargo") > 0);
 }
 
