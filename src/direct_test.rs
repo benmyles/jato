@@ -173,6 +173,19 @@ struct BuildPlan {
 }
 
 impl BuildPlan {
+    fn decode_indexed(bytes: &[u8], key: &[u8], root: &Path) -> Option<Self> {
+        let plan = Self::decode(bytes)?;
+        let id = plan.plan_key_hash();
+        let matches = match *key.first()? {
+            SCOPE_BUILD_WS => key == build_ws_key(root, &id),
+            SCOPE_BUILD_REPO => {
+                key == build_repo_key(root, &plan.lock_hash(), &id, &plan.repo_variant_hash())
+            }
+            _ => false,
+        };
+        matches.then_some(plan)
+    }
+
     fn target_id_hash(&self) -> [u8; 16] {
         let mut h = blake3::Hasher::new_derive_key("jato build_plan target v1");
         h.update(&[u8::from(self.test_harness)]);
@@ -512,17 +525,17 @@ fn prepare_build_plan(
         let lock_hash = plan.lock_hash();
         let repo_prefix = build_repo_plan_prefix(&git_dir, &lock_hash, &pkey);
         let repo_key = build_repo_key(&git_dir, &lock_hash, &pkey, &plan.repo_variant_hash());
-        let existing = store.list_check_plan_entries(&repo_prefix);
+        let existing = store.plan_variants_for_write(&repo_prefix, &repo_key, REPO_BUILD_VARIANTS);
         let mut keep_others: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut deletes: Vec<Vec<u8>> = Vec::new();
         for (k, v) in existing {
             if k.as_slice() == repo_key.as_slice() {
-                if let Some(prev) = BuildPlan::decode(&v) {
+                if let Some(prev) = BuildPlan::decode_indexed(&v, &k, &git_dir) {
                     enrich_plan_from_existing(&mut plan, &prev);
                 }
                 continue;
             }
-            let ts = BuildPlan::decode(&v).map_or(0, |p| p.recorded_at_secs);
+            let ts = BuildPlan::decode_indexed(&v, &k, &git_dir).map_or(0, |p| p.recorded_at_secs);
             keep_others.push((ts, k));
         }
         let Some(encoded) = plan.encode() else {
@@ -1157,7 +1170,7 @@ pub fn prepare_unit_plan(
     let ws_key = build_ws_key(&canon_work, &pkey);
     let existing_ws = store
         .get_check_plan(&ws_key)
-        .and_then(|b| BuildPlan::decode(&b));
+        .and_then(|b| BuildPlan::decode_indexed(&b, &ws_key, &canon_work));
     if only_if_missing_or_stale
         && let Some(ref existing) = existing_ws
         && plan
@@ -1167,7 +1180,13 @@ pub fn prepare_unit_plan(
         && existing.marker == plan.marker
         && existing.primary_artifact_digest == plan.primary_artifact_digest
         && existing.target_deps.len() >= plan.target_deps.len()
-        && plan_guards_valid(existing, &canon_work, &canon_target, stamps, false)
+        && plan_guards_valid(
+            existing,
+            &canon_work,
+            stamps,
+            false,
+            &mut Default::default(),
+        )
     {
         return;
     }
@@ -1177,8 +1196,8 @@ pub fn prepare_unit_plan(
         }
         if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
             let repo_prefix = build_repo_plan_prefix(&git_dir, &plan.lock_hash(), &pkey);
-            for blob in store.list_check_plans(&repo_prefix) {
-                if let Some(cand) = BuildPlan::decode(&blob) {
+            for (key, blob) in store.list_check_plan_entries(&repo_prefix) {
+                if let Some(cand) = BuildPlan::decode_indexed(&blob, &key, &git_dir) {
                     enrich_plan_from_existing(&mut plan, &cand);
                 }
             }
@@ -1769,15 +1788,15 @@ pub fn record_binding_from_observed(
 fn plan_guards_valid(
     plan: &BuildPlan,
     workspace_root: &Path,
-    _effective_target: &Path,
     stamps: &crate::stamps::StampCache,
     relocated: bool,
+    shared: &mut crate::diag::SharedGuards,
 ) -> bool {
-    if program_stamp(&plan.program) != Some(plan.rustc_stamp) {
+    if shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp) {
         return false;
     }
     for guard in &plan.guard_files {
-        let Ok(cur) = guard.current(&workspace_root.join(&guard.rel_path), stamps) else {
+        let Ok(cur) = shared.current(guard, workspace_root, stamps) else {
             return false;
         };
         if cur != guard.digest {
@@ -1833,23 +1852,37 @@ fn load_workspace_build_plans(
     let now = now_secs();
     let stamps = store.stamps();
     let mut candidates: Vec<(bool, BuildPlan)> = Vec::new();
-    for blob in store.list_check_plans(&build_ws_prefix(workspace_root)) {
-        if let Some(plan) = BuildPlan::decode(&blob)
+    let git_dir = crate::ra::git_common_dir(workspace_root);
+    let lock_hash = git_dir
+        .as_ref()
+        .and_then(|_| workspace_lock_hash(workspace_root, stamps));
+    let mut local_records = HashSet::new();
+    for (key, blob) in store.list_check_plan_entries(&build_ws_prefix(workspace_root)) {
+        if let Some(plan) = BuildPlan::decode_indexed(&blob, &key, workspace_root)
             && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
             && workspace_root.join(&plan.crate_root).is_file()
             && workspace_root.join(&plan.package_manifest).is_file()
         {
+            // A relocated copy can pass a missing lockfile guard where
+            // the local one cannot. With a lockfile, the local copy
+            // wins every tie and can also use pinned artifacts.
+            if lock_hash.is_some() {
+                local_records.insert(blake3::hash(&blob));
+            }
             candidates.push((false, plan));
         }
     }
-    if let Some(git_dir) = crate::ra::git_common_dir(workspace_root) {
-        let blobs = if let Some(lock_hash) = workspace_lock_hash(workspace_root, stamps) {
-            store.list_check_plans(&build_repo_epoch_prefix(&git_dir, &lock_hash))
+    if let Some(git_dir) = git_dir {
+        let blobs = if let Some(lock_hash) = lock_hash {
+            store.list_check_plan_entries(&build_repo_epoch_prefix(&git_dir, &lock_hash))
         } else {
-            store.list_check_plans(&build_repo_mode_prefix(&git_dir))
+            store.list_check_plan_entries(&build_repo_mode_prefix(&git_dir))
         };
-        for blob in blobs {
-            if let Some(plan) = BuildPlan::decode(&blob)
+        for (key, blob) in blobs {
+            if !local_records.is_empty() && local_records.contains(&blake3::hash(&blob)) {
+                continue;
+            }
+            if let Some(plan) = BuildPlan::decode_indexed(&blob, &key, &git_dir)
                 && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
                 && workspace_root.join(&plan.crate_root).is_file()
                 && workspace_root.join(&plan.package_manifest).is_file()
@@ -1860,9 +1893,9 @@ fn load_workspace_build_plans(
     }
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut best: HashMap<([u8; 16], String), LoadedBuildPlan> = HashMap::new();
+    let mut shared = crate::diag::SharedGuards::default();
     for (relocated, plan) in candidates {
-        let guards_valid =
-            plan_guards_valid(&plan, workspace_root, effective_target, stamps, relocated);
+        let guards_valid = plan_guards_valid(&plan, workspace_root, stamps, relocated, &mut shared);
         let live_path = effective_target.join(&plan.primary_artifact_rel);
         let usable_here =
             !plan.pinned || (!relocated && effective_target == plan.captured_target_dir);
@@ -5218,9 +5251,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_plan_v2_preserves_pinned_and_rmeta_and_refuses_unverified_ws_deps() {
-        let mut plan = BuildPlan {
+    fn sample_build_plan() -> BuildPlan {
+        BuildPlan {
             version: BUILD_PLAN_VERSION,
             recorded_at_secs: 1_700_000_000,
             package_name: "up".into(),
@@ -5261,7 +5293,46 @@ mod tests {
             state_recipe: None,
             captured_inc_mark: None,
             exec_target: None,
-        };
+        }
+    }
+
+    #[test]
+    fn direct_tests_ignore_a_plan_filed_under_another_target_or_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        let target = root.join("target");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let git = crate::ra::git_common_dir(&root).unwrap();
+        let store = Store::open_at(dir.path().join("cache")).unwrap();
+        let mut plan = sample_build_plan();
+        plan.recorded_at_secs = now_secs();
+        fs::create_dir_all(root.join("up/src")).unwrap();
+        fs::write(root.join(&plan.package_manifest), "").unwrap();
+        fs::write(root.join(&plan.crate_root), "").unwrap();
+        let load = || load_workspace_build_plans(&store, &root, &target);
+        let key = plan.plan_key_hash();
+        let var = plan.repo_variant_hash();
+        let wrong = [
+            build_ws_key(&root, &[9; 16]).to_vec(),
+            build_repo_key(&git, &[9; 8], &key, &var).to_vec(),
+            build_repo_key(&git, &plan.lock_hash(), &key, &[9; 4]).to_vec(),
+            build_repo_key(&git, &plan.lock_hash(), &[9; 16], &var).to_vec(),
+        ];
+        let bytes = plan.encode().unwrap();
+        for k in wrong {
+            store.put_check_plans(&[(&k, &bytes)]);
+            assert!(load().is_empty(), "accepted a record at {k:?}");
+        }
+        let repo_key = build_repo_key(&git, &plan.lock_hash(), &key, &var);
+        store.put_check_plans(&[(&repo_key, &bytes)]);
+        assert!(load()[0].relocated);
+        store.put_check_plans(&[(&build_ws_key(&root, &key), &bytes)]);
+        assert!(!load()[0].relocated);
+    }
+
+    #[test]
+    fn build_plan_v2_preserves_pinned_and_rmeta_and_refuses_unverified_ws_deps() {
+        let mut plan = sample_build_plan();
         let enc = plan.encode().expect("encode v2 BuildPlan");
         let dec = BuildPlan::decode(&enc).expect("decode v2 BuildPlan");
         assert!(dec.pinned);

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Check workspace and repository keys against diagnostic and direct-test plans. Share direct-test file checks within a request and avoid decoding unneeded variants during publication.
+- [ ] Measure how much direct tests spend checking distinct dependency artifacts and external inputs in workspaces with many repository variants.
+
 - [x] Retry deferred incremental usage updates without repeating a completed sweep. Let the sweep lock idle profiles after a recorded build.
 - [ ] Measure the cost of the first due sweep separately from publishing deferred usage on large incremental targets under load.
 

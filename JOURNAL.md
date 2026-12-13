@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.65
+
+Planted valid plans under wrong workspace and repository keys. Both diagnostics and direct tests accepted them. Reconstruct the exact index keys on load and on refresh. For direct tests, share repeated structural checks within one load, keep distinct guard kinds separate, and skip an identical repository copy only if the workspace has a lockfile. Avoid copying unrelated variants during updates below the retention limit.
+
+Compared debug binaries with a 16-library Git workspace on Btrfs, x86_64 Linux 7.3.4, 64 logical CPUs on EPYC 9354, median one-minute load 92, Rust 1.100.1 dev profile, four jobs. Each build script read one shared directory and 256 files. After a workspace test build, ran `jato test --locked -p crate02 --lib` with test result reuse off. In 12 pairs alternating order after two warm-up pairs, median wall time fell from 222 to 124 ms and child CPU time from 207 to 115 ms. A traced pair made 9,836 and 860 statx calls. All 30 runs took the direct path. A new directory entry and a change to file contents each triggered the expected failing assertion, and restoring the inputs cleared it.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 231 unit tests, 256 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.64
 
 Reproduced two automatic sweep bugs with real builds. Jato's own profile locks made idle directories look busy. A busy writer prevented recording a completed sweep, so warm hits kept scanning the same target. Release the profile locks after verification and recording, retain the target lock and have the sweep try its own locks. Remember pending usage and its original time in the bounded stamp cache. Ignore expired or future hints. A hint affects accounting only.

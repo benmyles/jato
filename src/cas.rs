@@ -2030,12 +2030,12 @@ impl Store {
         matches!(cursor.set_range(prefix), Ok(Some((key, _))) if key.starts_with(prefix))
     }
 
-    /// Read all serialized plans whose key starts with this prefix.
+    #[cfg(test)]
     pub fn list_check_plans(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
         self.read_plans(prefix, None, |_, value| value.to_vec())
     }
 
-    /// Return every key for migration.
+    /// Keep the keys for record verification and migration.
     pub fn list_check_plan_entries(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.read_plans(prefix, None, |k, v| (k.to_vec(), v.to_vec()))
     }

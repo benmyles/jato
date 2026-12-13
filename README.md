@@ -6,7 +6,11 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.64
+## Upgrading to 0.22.65
+
+Keep existing caches and dedicated targets. Direct tests now check common build-script inputs once per invocation when several crates recorded the same files or directories. A later invocation checks them again. Diagnostics and direct tests also reject plans filed under a different target or repository variant. Cargo can supply a replacement.
+
+### Changes in 0.22.64
 
 Keep existing caches and dedicated targets. If the index writer is busy after an automatic incremental sweep, Jato can report usage on a later build without scanning the same target again. The original sweep time still determines the next scan. Set `JATO_SWEEP_INTERVAL=0` to check every time.
 

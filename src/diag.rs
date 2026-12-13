@@ -732,6 +732,27 @@ impl CheckPlan {
         (plan.version == CHECK_PLAN_VERSION).then_some(plan)
     }
 
+    // A well-formed record found under a prefix can still belong to a
+    // different target, compiler mode or set of structural inputs.
+    fn decode_indexed(bytes: &[u8], key: &[u8], root: &Path) -> Option<Self> {
+        let plan = Self::decode(bytes)?;
+        let id = plan.plan_key_hash();
+        let matches = match *key.first()? {
+            SCOPE_WORKSPACE_V2 => key == plan_ws_key_v2(root, plan.is_clippy, &id),
+            SCOPE_REPO_V2 => {
+                key == plan_repo_key_v2(
+                    root,
+                    plan.is_clippy,
+                    &plan.lock_hash(),
+                    &id,
+                    &plan.repo_variant_hash(),
+                )
+            }
+            _ => false,
+        };
+        matches.then_some(plan)
+    }
+
     /// A metadata index lookup must agree with the record itself.
     /// A damaged secondary key must not supply a different command.
     fn decode_for_rmeta(bytes: &[u8], is_clippy: bool, digest: Digest) -> Option<Self> {
@@ -1105,7 +1126,7 @@ fn prepare_check_plan(
         let mut deletes: Vec<Vec<u8>> = Vec::new();
         for (k, v) in existing {
             if k.as_slice() == repo_key.as_slice() {
-                if let Some(prev) = CheckPlan::decode(&v) {
+                if let Some(prev) = CheckPlan::decode_indexed(&v, &k, &git_dir) {
                     enrich_plan_from_existing(&mut plan, &prev, store);
                 }
                 continue;
@@ -1527,7 +1548,7 @@ pub fn adopt_plans_after_whole_build_restore(
         let ws_key = plan_ws_key_v2(&canon_work, is_clippy, &pkey);
         if let Some(existing) = store
             .get_check_plan(&ws_key)
-            .and_then(|b| CheckPlan::decode(&b))
+            .and_then(|b| CheckPlan::decode_indexed(&b, &ws_key, &canon_work))
             && existing.produced_rmeta_digest == plan.produced_rmeta_digest
             && existing.is_metadata_only == plan.is_metadata_only
             && existing.target_deps.len() >= plan.target_deps.len()
@@ -2188,7 +2209,7 @@ pub fn prepare_unit_plan(
     let ws_key = plan_ws_key_v2(&canon_work, plan.is_clippy, &pkey);
     let existing_ws = store
         .get_check_plan(&ws_key)
-        .and_then(|b| CheckPlan::decode(&b));
+        .and_then(|b| CheckPlan::decode_indexed(&b, &ws_key, &canon_work));
     if only_if_missing_or_stale
         && let Some(ref existing) = existing_ws
         && plan
@@ -2219,9 +2240,9 @@ pub fn prepare_unit_plan(
             let repo_prefix =
                 plan_repo_prefix_v2(&git_dir, plan.is_clippy, &plan.lock_hash(), &pkey);
             let mut candidates: Vec<CheckPlan> = store
-                .list_check_plans(&repo_prefix)
+                .list_check_plan_entries(&repo_prefix)
                 .into_iter()
-                .filter_map(|b| CheckPlan::decode(&b))
+                .filter_map(|(k, b)| CheckPlan::decode_indexed(&b, &k, &git_dir))
                 .collect();
             candidates.sort_by_key(|p| {
                 std::cmp::Reverse((
@@ -4655,9 +4676,10 @@ fn load_workspace_plans(
         .and_then(|_| workspace_lock_hash(workspace_root, stamps));
     let mut local_records = HashSet::new();
     let mut candidates: Vec<(bool, CheckPlan)> = Vec::new();
-    for blob in store.list_check_plans(&plan_ws_prefix_v2(workspace_root, want_clippy)) {
-        if let Some(plan) = CheckPlan::decode(&blob)
-            && plan.is_clippy == want_clippy
+    for (key, blob) in
+        store.list_check_plan_entries(&plan_ws_prefix_v2(workspace_root, want_clippy))
+    {
+        if let Some(plan) = CheckPlan::decode_indexed(&blob, &key, workspace_root)
             && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
         {
             // A compiler writes one encoded record under both keys. A
@@ -4671,22 +4693,25 @@ fn load_workspace_plans(
     }
     if let Some(ref git_dir) = git_dir {
         let blobs = if let Some(lock_hash) = lock_hash {
-            store.list_check_plans(&plan_repo_epoch_prefix_v2(git_dir, want_clippy, &lock_hash))
+            store.list_check_plan_entries(&plan_repo_epoch_prefix_v2(
+                git_dir,
+                want_clippy,
+                &lock_hash,
+            ))
         } else {
             // In library repos where `Cargo.lock` is gitignored, a fresh sibling
             // worktree lacks `Cargo.lock` on disk; scan all binary `SCOPE_REPO_V2`
             // epochs for this `want_clippy` mode so `plan_guards_valid` can inherit
             // matching plans without a Cargo fallback.
-            store.list_check_plans(&plan_repo_mode_prefix_v2(git_dir, want_clippy))
+            store.list_check_plan_entries(&plan_repo_mode_prefix_v2(git_dir, want_clippy))
         };
-        for blob in blobs {
+        for (key, blob) in blobs {
             // Compare the entire encoded plan. The same stem or metadata
             // digest can still describe different sources and guard files.
             if !local_records.is_empty() && local_records.contains(&blake3::hash(&blob)) {
                 continue;
             }
-            if let Some(plan) = CheckPlan::decode(&blob)
-                && plan.is_clippy == want_clippy
+            if let Some(plan) = CheckPlan::decode_indexed(&blob, &key, git_dir)
                 && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
                 && workspace_root.join(&plan.crate_root).is_file()
                 && workspace_root.join(&plan.package_manifest).is_file()
@@ -4860,7 +4885,7 @@ fn plan_guards_valid(
 /// A build script can read the same files or list the same directory
 /// across all of them. Keep each kind separate within this root.
 #[derive(Default)]
-struct SharedGuards {
+pub(crate) struct SharedGuards {
     cargo_env: Option<Digest>,
     compiler: Option<(OsString, Option<[u64; 4]>)>,
     contents: HashMap<OsString, Option<Digest>>,
@@ -4875,7 +4900,7 @@ impl SharedGuards {
     const MAX_NAMES: usize = 4096;
     const MAX_NAME_BYTES: usize = 1 << 20;
 
-    fn compiler_stamp(&mut self, path: &Path) -> Option<[u64; 4]> {
+    pub(crate) fn compiler_stamp(&mut self, path: &Path) -> Option<[u64; 4]> {
         if let Some((name, stamp)) = &self.compiler
             && name == path.as_os_str()
         {
@@ -4944,7 +4969,7 @@ impl SharedGuards {
         }
     }
 
-    fn current(
+    pub(crate) fn current(
         &mut self,
         guard: &GuardFile,
         root: &Path,
@@ -5077,8 +5102,8 @@ pub(crate) fn refresh_replanned_tests(
     let buffers = BTreeMap::new();
     let mut writes = Vec::new();
     let now = now_secs();
-    for blob in store.list_check_plans(&plan_ws_prefix_v2(work, false)) {
-        let Some(mut plan) = CheckPlan::decode(&blob) else {
+    for (key, blob) in store.list_check_plan_entries(&plan_ws_prefix_v2(work, false)) {
+        let Some(mut plan) = CheckPlan::decode_indexed(&blob, &key, work) else {
             continue;
         };
         if plan.is_clippy
@@ -10028,6 +10053,26 @@ mod tests {
                 .get_check_plan(&migrated_sentinel_key(true, &git_dir))
                 .is_none()
         );
+        // A valid plan assigned to the wrong workspace slot, lock
+        // epoch or variant cannot contribute a candidate.
+        let mut foreign_key = plan_ws_key_v2(&ws, false, &plan.plan_key_hash());
+        foreign_key[49] ^= 1;
+        let mut wrong_variant = plan_repo_key_v2(
+            &git_dir,
+            false,
+            &plan.lock_hash(),
+            &plan.plan_key_hash(),
+            &plan.repo_variant_hash(),
+        );
+        wrong_variant[61] ^= 1;
+        for key in [foreign_key.as_slice(), wrong_variant.as_slice()] {
+            store.put_check_plans(&[(key, &bin)]);
+            assert!(
+                load_workspace_plans(&store, &ws, &target, false, &BTreeMap::new()).is_empty(),
+                "misfiled CheckPlan {key:?}"
+            );
+            store.put_check_plans_with_deletes(&[], &[key]);
+        }
         let legacy_key = plan_db_key(SCOPE_REPO, &git_dir, &plan.plan_key_hash());
         store.put_check_plans(&[(&legacy_key, &legacy_json)]);
 
