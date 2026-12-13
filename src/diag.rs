@@ -228,6 +228,8 @@ struct CheckPlan {
     captured_inc_mark: Option<[u8; 8]>,
     #[serde(default)]
     pinned: bool,
+    #[serde(default)]
+    marker: crate::overlay::PackageMarker,
 }
 
 impl CheckPlan {
@@ -411,7 +413,8 @@ impl CheckPlan {
         let flags = u8::from(self.is_clippy)
             | (u8::from(self.test_harness) << 1)
             | (u8::from(self.is_metadata_only) << 2)
-            | (u8::from(self.pinned) << 3);
+            | (u8::from(self.pinned) << 3)
+            | ((self.marker as u8) << 4);
         buf.push(flags);
         push_str(&mut buf, &self.package_name);
         push_path(&mut buf, &self.package_manifest);
@@ -709,6 +712,13 @@ impl CheckPlan {
             is_metadata_only,
             captured_inc_mark,
             pinned,
+            marker: match flags >> 4 {
+                0 => crate::overlay::PackageMarker::Legacy,
+                1 => crate::overlay::PackageMarker::Cargo,
+                2 => crate::overlay::PackageMarker::Observed,
+                3 => crate::overlay::PackageMarker::Script,
+                _ => return None,
+            },
         })
     }
 
@@ -1873,7 +1883,7 @@ pub fn prepare_unit_plan(
             }
         }
         let keep = kb == b"PATH"
-            || (is_clippy && kb == b"CARGO_PRIMARY_PACKAGE")
+            || kb == crate::overlay::PRIMARY
             || kb == b"CARGO_INCREMENTAL"
             || kb == b"LD_LIBRARY_PATH"
             || kb == b"HOME"
@@ -2156,6 +2166,7 @@ pub fn prepare_unit_plan(
         args: cleaned_args,
         cwd: cwd_rel,
         env: env_pairs,
+        marker: crate::overlay::PackageMarker::capture(&bs_meta, manifest),
         env_defaults,
         out_dir_rel,
         sources,
@@ -2184,6 +2195,7 @@ pub fn prepare_unit_plan(
             .recorded_at_secs
             .saturating_sub(existing.recorded_at_secs)
             < 3600
+        && existing.marker == plan.marker
         && existing.supports_primary() == plan.supports_primary()
         && existing.produced_rmeta_digest == plan.produced_rmeta_digest
         && existing.is_metadata_only == plan.is_metadata_only
@@ -4845,15 +4857,24 @@ fn plan_guards_valid(
 
 /// A single load can rank hundreds of local and sibling plans for one
 /// workspace. Share current observations, never the verdict for a plan.
-/// Keep links, directory checks and observed script inputs independent.
+/// A build script can read the same files or list the same directory
+/// across all of them. Keep each kind separate within this root.
 #[derive(Default)]
 struct SharedGuards {
     cargo_env: Option<Digest>,
     compiler: Option<(OsString, Option<[u64; 4]>)>,
     contents: HashMap<OsString, Option<Digest>>,
+    observed: HashMap<OsString, Option<Digest>>,
+    directories: HashMap<OsString, Option<Digest>>,
+    links: HashMap<OsString, Option<Digest>>,
+    returns_to_root: HashMap<OsString, bool>,
+    name_bytes: usize,
 }
 
 impl SharedGuards {
+    const MAX_NAMES: usize = 4096;
+    const MAX_NAME_BYTES: usize = 1 << 20;
+
     fn compiler_stamp(&mut self, path: &Path) -> Option<[u64; 4]> {
         if let Some((name, stamp)) = &self.compiler
             && name == path.as_os_str()
@@ -4865,25 +4886,90 @@ impl SharedGuards {
         stamp
     }
 
+    // Jato records paths from each script's working directory. Many
+    // scripts reach the same files as crates/pkg/../../inputs/FILE.
+    // Only share the suffix after checking that the walk out and back
+    // actually works and crosses no links. Keep the original path for IO.
+    fn key<'a>(&mut self, root: &Path, name: &'a OsStr) -> &'a OsStr {
+        let raw = name.as_bytes();
+        let Some(at) = memchr::memmem::find(raw, b"/../") else {
+            return name;
+        };
+        if raw.starts_with(b"/")
+            || root.as_os_str().len() + 1 + raw.len() >= libc::PATH_MAX as usize
+        {
+            return name;
+        }
+        let down = &raw[..at];
+        let depth = 1 + memchr::memchr_iter(b'/', down).count();
+        // A miss here is cheap. Bound the extra probes on deep trees.
+        if depth > 16 {
+            return name;
+        }
+        let mut rest = &raw[at + 1..];
+        for _ in 0..depth {
+            let Some(next) = rest.strip_prefix(b"../") else {
+                return name;
+            };
+            rest = next;
+        }
+        if rest.is_empty() || rest.starts_with(b"/") {
+            return name;
+        }
+        let prefix = OsStr::from_bytes(&raw[..raw.len() - rest.len()]);
+        let verified = if let Some(&ok) = self.returns_to_root.get(prefix) {
+            ok
+        } else {
+            if self.returns_to_root.len() >= 256
+                || prefix.len() > Self::MAX_NAME_BYTES - self.name_bytes
+            {
+                return name;
+            }
+            let mut path = root.to_owned();
+            let ok = down.split(|&b| b == b'/').all(|part| {
+                if matches!(part, b"" | b"." | b"..") {
+                    return false;
+                }
+                path.push(OsStr::from_bytes(part));
+                path.symlink_metadata().is_ok_and(|m| m.is_dir())
+            }) && root.join(prefix).is_dir();
+            self.returns_to_root.insert(prefix.to_owned(), ok);
+            self.name_bytes += prefix.len();
+            ok
+        };
+        if verified {
+            OsStr::from_bytes(rest)
+        } else {
+            name
+        }
+    }
+
     fn current(
         &mut self,
         guard: &GuardFile,
         root: &Path,
         stamps: &crate::stamps::StampCache,
     ) -> io::Result<Option<Digest>> {
-        let name = guard.rel_path.as_os_str();
-        if guard.check == GuardCheck::Contents {
-            if let Some(&actual) = self.contents.get(name) {
-                return Ok(actual);
-            }
-            // Bound the lookup even in a workspace with many unique packages.
-            if self.contents.len() < 256 {
-                let actual = guard.current(&root.join(name), stamps)?;
-                self.contents.insert(name.to_owned(), actual);
-                return Ok(actual);
-            }
+        let name = self.key(root, guard.rel_path.as_os_str());
+        let count =
+            self.contents.len() + self.observed.len() + self.directories.len() + self.links.len();
+        let values = match guard.check {
+            GuardCheck::Contents => &mut self.contents,
+            GuardCheck::Observed => &mut self.observed,
+            GuardCheck::Directory => &mut self.directories,
+            GuardCheck::Link => &mut self.links,
+        };
+        if let Some(&actual) = values.get(name) {
+            return Ok(actual);
         }
-        guard.current(&root.join(name), stamps)
+        let actual = guard.current(&root.join(&guard.rel_path), stamps)?;
+        // Bound both the table and the path storage. Oversize loads still
+        // check each uncached guard, and retain hits up to the bound.
+        if count < Self::MAX_NAMES && name.len() <= Self::MAX_NAME_BYTES - self.name_bytes {
+            values.insert(name.to_owned(), actual);
+            self.name_bytes += name.len();
+        }
+        Ok(actual)
     }
 }
 
@@ -5829,6 +5915,11 @@ fn try_direct_diag(
     if loaded.is_empty() {
         return Ok(DirectOutcome::fallback("no recorded CheckPlan"));
     }
+    if crate::overlay::direct_config(canon_cwd).is_none() {
+        return Ok(DirectOutcome::fallback(
+            "Cargo must resolve the configured package environment",
+        ));
+    }
     // The ranked candidates already own all arguments, dependencies and sources.
     let plans: Vec<&CheckPlan> = loaded.iter().map(|l| &l.plan).collect();
 
@@ -6189,16 +6280,29 @@ fn try_direct_diag(
 
     // Keep the stored plans intact. Update only the in-memory compiler
     // context, before fingerprinting, probing or looking up any verdict.
-    let (plans, extra_args) = if want_clippy {
+    let primary_packages: HashSet<_> = selected
+        .iter()
+        .map(|&i| plans[i].package_manifest.clone())
+        .collect();
+    let mut role_changes = BTreeSet::new();
+    for (idx, item) in loaded.iter_mut().enumerate() {
+        let plan = &mut item.plan;
+        let primary = primary_packages.contains(&plan.package_manifest);
+        if plan.marker.select(&mut plan.env, primary) {
+            role_changes.insert(idx);
+        }
+    }
+    let extra_args = if want_clippy {
         for &idx in &selected {
             if !loaded[idx].plan.set_clippy_lints(want_no_deps, extra_args) {
                 return Ok(DirectOutcome::fallback("Clippy arguments require Cargo"));
             }
         }
-        (loaded.iter().map(|l| &l.plan).collect(), &[][..])
+        &[][..]
     } else {
-        (plans, extra_args)
+        extra_args
     };
+    let plans: Vec<_> = loaded.iter().map(|l| &l.plan).collect();
 
     // Refine cold upstream stems in `by_stem` (where the default stem plan's
     // `.rmeta` is not already live on disk) to prefer a clean, CAS-backed
@@ -6392,7 +6496,9 @@ fn try_direct_diag(
             continue;
         }
         let up = plans[idx];
-        if plan_sources_changed(up, workspace_root, stamps, editor_buffers) {
+        if role_changes.contains(&idx)
+            || plan_sources_changed(up, workspace_root, stamps, editor_buffers)
+        {
             dirty.insert(idx);
             continue;
         }
@@ -6524,6 +6630,16 @@ fn try_direct_diag(
                 }
             }
         }
+    }
+    // Older plans did not distinguish a script-supplied marker from
+    // Cargo's own. Do not guess when recompiling one of those packages.
+    if dirty.iter().any(|&idx| {
+        plans[idx].marker == crate::overlay::PackageMarker::Legacy
+            && plans[idx].out_dir_rel.is_some()
+    }) {
+        return Ok(DirectOutcome::fallback(
+            "missing build script package marker plan",
+        ));
     }
     let to_run = dirty;
 
@@ -9142,6 +9258,7 @@ mod tests {
             is_metadata_only: true,
             captured_inc_mark: Some(*b"12345678"),
             pinned: false,
+            marker: Default::default(),
         };
         let encoded = plan.encode().unwrap();
         let tid = plan.target_id_hash();
@@ -9462,6 +9579,120 @@ mod tests {
     }
 
     #[test]
+    fn shared_guard_listings_and_links_are_checked_again_on_the_next_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = Store::at(root.join("cache")).unwrap();
+        let stamps = store.stamps();
+        let mut cache = SharedGuards::default();
+        let mut guard = GuardFile {
+            rel_path: "inputs".into(),
+            check: GuardCheck::Observed,
+            digest: None,
+        };
+        let inputs = root.join("inputs");
+        fs::create_dir(&inputs).unwrap();
+        let listing = cache.current(&guard, root, stamps).unwrap().unwrap();
+        guard.digest = Some([5; 32]);
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), Some(listing));
+        assert_eq!(cache.observed.len(), 1);
+        guard.check = GuardCheck::Directory;
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), Some([0; 32]));
+        guard.rel_path = "alias".into();
+        guard.check = GuardCheck::Link;
+        assert!(cache.current(&guard, root, stamps).is_err());
+        assert!(cache.links.is_empty());
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink("inputs", &alias).unwrap();
+        let link = cache.current(&guard, root, stamps).unwrap().unwrap();
+        assert_eq!(cache.links.len(), 1);
+        guard.check = GuardCheck::Observed;
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), Some(listing));
+
+        fs::write(inputs.join("new"), b"changed").unwrap();
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink("missing", &alias).unwrap();
+        let mut next = SharedGuards::default();
+        assert_eq!(next.current(&guard, root, stamps).unwrap(), None);
+        guard.check = GuardCheck::Link;
+        assert_ne!(next.current(&guard, root, stamps).unwrap(), Some(link));
+        guard.check = GuardCheck::Observed;
+        guard.rel_path = "inputs".into();
+        assert_ne!(next.current(&guard, root, stamps).unwrap(), Some(listing));
+    }
+
+    #[test]
+    fn shared_guard_prefixes_must_walk_back_to_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = Store::at(root.join("cache")).unwrap();
+        let stamps = store.stamps();
+        fs::create_dir_all(root.join("crates/pkg")).unwrap();
+        fs::write(root.join("data"), b"top").unwrap();
+        fs::write(root.join("crates/data"), b"other").unwrap();
+        std::os::unix::fs::symlink("crates/pkg", root.join("alias")).unwrap();
+        let mut cache = SharedGuards::default();
+        let mut read = |name: &str| {
+            let guard = GuardFile {
+                rel_path: name.into(),
+                check: GuardCheck::Observed,
+                digest: None,
+            };
+            cache.current(&guard, root, stamps).unwrap()
+        };
+        let top = read("crates/pkg/../../data");
+        assert!(top.is_some());
+        assert_eq!(read("data"), top);
+        assert_eq!(read("crates/../data"), top);
+        assert_eq!(read("missing/../data"), None);
+        assert_eq!(read("data/../data"), None);
+        assert_eq!(read("crates/../data/"), None);
+        let other = read("alias/../data");
+        assert!(other.is_some());
+        assert_ne!(top, other);
+        assert_eq!(read("crates/pkg/../data"), other);
+        assert_eq!(cache.observed.len(), 6);
+    }
+
+    #[test]
+    fn shared_guard_limits_do_not_skip_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = Store::at(root.join("cache")).unwrap();
+        let mut cache = SharedGuards::default();
+        let mut guard = GuardFile {
+            rel_path: "actual".into(),
+            check: GuardCheck::Observed,
+            digest: None,
+        };
+        fs::write(root.join("actual"), b"contents").unwrap();
+        for i in 0..SharedGuards::MAX_NAMES {
+            cache.contents.insert(i.to_string().into(), None);
+        }
+        assert!(
+            cache
+                .current(&guard, root, store.stamps())
+                .unwrap()
+                .is_some()
+        );
+        assert!(cache.observed.is_empty());
+        let mut cache = SharedGuards {
+            name_bytes: SharedGuards::MAX_NAME_BYTES - 1,
+            ..SharedGuards::default()
+        };
+        assert!(
+            cache
+                .current(&guard, root, store.stamps())
+                .unwrap()
+                .is_some()
+        );
+        assert!(cache.observed.is_empty());
+        guard.rel_path = "x".into();
+        assert_eq!(cache.current(&guard, root, store.stamps()).unwrap(), None);
+        assert_eq!(cache.name_bytes, SharedGuards::MAX_NAME_BYTES);
+    }
+
+    #[test]
     fn build_script_output_does_not_override_an_observed_shell_input() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = fs::canonicalize(tmp.path()).unwrap();
@@ -9518,6 +9749,7 @@ mod tests {
             is_metadata_only: true,
             captured_inc_mark: None,
             pinned: false,
+            marker: Default::default(),
         };
         let store = Store::at(ws.join("cache")).unwrap();
         assert_eq!(
@@ -9741,6 +9973,7 @@ mod tests {
             is_metadata_only: true,
             captured_inc_mark: Some(*b"12345678"),
             pinned: false,
+            marker: Default::default(),
         };
 
         // 1. Binary JCP2 roundtrip & fast header timestamp peek.
@@ -9972,6 +10205,7 @@ exclude = ["crates/skipped"]
             is_metadata_only: true,
             captured_inc_mark: None,
             pinned: false,
+            marker: Default::default(),
         };
         let deny = os(&["-D", "warnings"]);
         assert!(effective_extra_args(&plan, &deny).is_empty());
@@ -10140,6 +10374,7 @@ exclude = ["crates/skipped"]
             is_metadata_only: true,
             captured_inc_mark: None,
             pinned: false,
+            marker: Default::default(),
         };
         // `app` plan whose `target_deps` references a DIFFERENT stem for `vdep`
         // (`libvdep-aaaa1111aaaa1111.rmeta`) that is missing on disk. Step 4
@@ -10186,6 +10421,7 @@ exclude = ["crates/skipped"]
             is_metadata_only: true,
             captured_inc_mark: None,
             pinned: false,
+            marker: Default::default(),
         };
         store_check_plan(&store, &ws, &vdep_plan);
         store_check_plan(&store, &ws, &app_plan);

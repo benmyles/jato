@@ -67,6 +67,8 @@ const EPOCH: &str = if cfg!(target_arch = "aarch64") {
 /// Earlier Clippy recipes could answer a primary package from a
 /// dependency-only run. Leave other build and unit epochs intact.
 const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
+// Direct compilers previously lost Cargo's package marker on edits.
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v1";
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato whole test build v24 arm64 open flags"
 } else {

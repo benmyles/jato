@@ -192,7 +192,109 @@ pub(crate) fn ordinary(k: &[u8]) -> bool {
         )
 }
 
+pub(crate) const PRIMARY: &[u8] = b"CARGO_PRIMARY_PACKAGE";
+
+#[derive(Default)]
+pub(crate) struct CargoConfig {
+    pub target_dir: bool,
+    pub env_table: bool,
+}
+
+/// A configured primary marker can reach a dependency even when the
+/// caller has no such variable. Leave precedence, includes and relative
+/// values to Cargo, including for plans captured before this check.
+pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    let mut flags = CargoConfig::default();
+    for dir in cwd.ancestors().map(|d| d.join(".cargo")).chain(home) {
+        for name in ["config", "config.toml"] {
+            let file = match fs::File::open(dir.join(name)) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            const LIMIT: u64 = 1024 * 1024;
+            let mut text = String::new();
+            file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+            if text.len() as u64 > LIMIT {
+                return None;
+            }
+            let config = text.parse::<toml::Table>().ok()?;
+            if config.contains_key("include") {
+                return None;
+            }
+            if let Some(settings) = config.get("env") {
+                flags.env_table = true;
+                if settings.as_table()?.contains_key("CARGO_PRIMARY_PACKAGE") {
+                    return None;
+                }
+            }
+            flags.target_dir |= text.contains("target-dir") || text.contains("include");
+            // Cargo prefers the extensionless file.
+            break;
+        }
+    }
+    Some(flags)
+}
+
+/// The package selection can change between recording a unit and
+/// compiling an edit. A build script's explicit value takes precedence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub(crate) enum PackageMarker {
+    #[default]
+    Legacy,
+    Cargo,
+    Observed,
+    Script,
+}
+
+impl PackageMarker {
+    pub fn capture(
+        script: &crate::diag::BuildScriptMeta,
+        manifest: &crate::manifest::Manifest,
+    ) -> Self {
+        if script.rustc_env_keys.contains(PRIMARY) {
+            Self::Script
+        } else if manifest.env.iter().any(|(name, _)| name == PRIMARY) {
+            Self::Observed
+        } else {
+            Self::Cargo
+        }
+    }
+
+    /// Apply the current selection before probing rustc or hashing a
+    /// verdict. A change to an observed input also invalidates a clean
+    /// dependency's artifact, even if its sources have not changed.
+    pub fn select(self, vars: &mut Vec<(Vec<u8>, Vec<u8>)>, primary: bool) -> bool {
+        if self == Self::Script {
+            return false;
+        }
+        let old = vars.iter().position(|(k, _)| k == PRIMARY);
+        let ambient = std::env::var_os("CARGO_PRIMARY_PACKAGE");
+        let requested = if primary {
+            Some(b"1".as_slice())
+        } else {
+            ambient.as_deref().map(OsStrExt::as_bytes)
+        };
+        if old.map(|i| vars[i].1.as_slice()) == requested {
+            return false;
+        }
+        if let Some(i) = old {
+            vars.remove(i);
+        }
+        if let Some(value) = requested {
+            vars.push((PRIMARY.to_vec(), value.to_vec()));
+            vars.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        self == Self::Observed || (self == Self::Legacy && old.is_some())
+    }
+}
+
 pub(crate) fn hash_compiler_env(h: &mut blake3::Hasher, defaults: &[Vec<u8>]) {
+    h.update(crate::command::DIRECT_PACKAGE_EPOCH);
     h.update(&inherited().1);
     h.update(&(defaults.len() as u64).to_le_bytes());
     for name in defaults {

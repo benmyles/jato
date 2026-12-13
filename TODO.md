@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [ ] Measure direct checks in workspaces with included Cargo configuration. Support configured package markers directly once every setting and precedence rule can be verified.
+
+- [ ] Track how often old build script plans need a compiler refresh. Compare direct and normal checks across workspace and dependency selections after the upgrade.
+
+- [ ] Measure diagnostic plan selection in worktrees where many crates read the same migrations. Compare exact and relative spellings and track the effect of the guard memory limit.
+
 - [ ] Compare Clippy freshness rechecks on unchanged selections, package switches and workspace membership changes in large workspaces. Track how often a missing primary package plan triggers a Cargo fallback after upgrading.
 
 - [ ] Measure diagnostic plan refreshes after large merges while other builds publish. Compare the number of writer acquisitions, time waiting and the fraction of crates Cargo reports as fresh.
@@ -62,6 +68,24 @@
 
 - [ ] Check direct test unit sharing on a cold sibling after a body edit. Verify the scanner’s per-path flags, stderr, source guards and materialized dependencies before sharing a compiled unit.
 - [ ] Measure the cost of repeated test execution across locations. Keep the location and caller’s literal strings observable to tests.
+
+## 0.22.61
+
+- [x] Supply the current package marker to direct diagnostics and tests. Preserve build script overrides and reject ambiguous legacy plans before recompiling them.
+
+- [x] Share observed script files and directory listings within one diagnostic plan lookup. Test two crates with different expected digests for the same path, changes between calls, links, failed walks and memory limits.
+
+## 0.22.60
+
+- [x] Preserve Clippy's primary package marker and current lint flags. Recheck unverified Clippy decisions when a dependency becomes a primary package under `--no-deps`.
+
+## 0.22.59
+
+- [x] Batch verified plan refreshes and check that metadata lookups name the right mode and digest.
+
+## 0.22.58
+
+- [x] Keep the diagnostic decision and phase timings in `why`. Wake on compiler exit.
 
 ## 0.22.57
 

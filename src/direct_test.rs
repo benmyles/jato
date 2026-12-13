@@ -145,6 +145,8 @@ struct BuildPlan {
     produced_rmeta_mode: u32,
     #[serde(default)]
     pinned: bool,
+    #[serde(default)]
+    marker: crate::overlay::PackageMarker,
     program: PathBuf,
     rustc_stamp: [u64; 4],
     args: Vec<Vec<u8>>,
@@ -863,6 +865,7 @@ pub fn prepare_unit_plan(
             }
         }
         let keep = kb == b"PATH"
+            || kb == crate::overlay::PRIMARY
             || kb == b"CARGO_INCREMENTAL"
             || kb == b"LD_LIBRARY_PATH"
             || kb == b"HOME"
@@ -1133,6 +1136,7 @@ pub fn prepare_unit_plan(
         args: cleaned_args,
         cwd: cwd_rel,
         env: env_pairs,
+        marker: crate::overlay::PackageMarker::capture(&bs_meta, manifest),
         env_defaults,
         out_dir_rel,
         sources,
@@ -1160,6 +1164,7 @@ pub fn prepare_unit_plan(
             .recorded_at_secs
             .saturating_sub(existing.recorded_at_secs)
             < 3600
+        && existing.marker == plan.marker
         && existing.primary_artifact_digest == plan.primary_artifact_digest
         && existing.target_deps.len() >= plan.target_deps.len()
         && plan_guards_valid(existing, &canon_work, &canon_target, stamps, false)
@@ -1497,29 +1502,6 @@ fn nearest_package_name(cwd: &Path) -> Option<String> {
         }
     }
     None
-}
-
-fn cargo_config_flags(cwd: &Path) -> (bool, bool) {
-    let home = env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".cargo")));
-    let dirs = cwd.ancestors().map(|d| d.join(".cargo")).chain(home);
-    let mut configures_target = false;
-    let mut has_env_table = false;
-    for dir in dirs {
-        for name in ["config.toml", "config"] {
-            let Ok(text) = fs::read_to_string(dir.join(name)) else {
-                continue;
-            };
-            if text.contains("target-dir") || text.contains("include") {
-                configures_target = true;
-            }
-            if text.lines().any(|l| l.trim() == "[env]") {
-                has_env_table = true;
-            }
-        }
-    }
-    (configures_target, has_env_table)
 }
 
 fn target_matches_selector(t: &ExecTarget, want_pkg: Option<&str>, sel: &TestSelector) -> bool {
@@ -3223,8 +3205,10 @@ pub fn try_run_direct_test(
     if crate::tests_cache::has_custom_runner_for_args(args, &cwd) {
         return Ok(None);
     }
-    let (configures_target, config_has_env) = cargo_config_flags(&cwd);
-    if configures_target
+    let Some(config) = crate::overlay::direct_config(&cwd) else {
+        return Ok(None);
+    };
+    if config.target_dir
         && parsed.target_dir_override.is_none()
         && env::var_os("CARGO_TARGET_DIR").is_none()
     {
@@ -3322,7 +3306,7 @@ pub fn try_run_direct_test(
         }
         (matched[0], bind.exec_target.clone())
     } else {
-        if !parsed.is_plain_default() || config_has_env {
+        if !parsed.is_plain_default() || config.env_table {
             fallback_log(
                 &mut store,
                 "dt_fb_no_binding",
@@ -3382,7 +3366,7 @@ pub fn try_run_direct_test(
             }
         }
     }
-    let plans: Vec<BuildPlan> = loaded.iter().map(|l| l.plan.clone()).collect();
+    let mut plans: Vec<BuildPlan> = loaded.iter().map(|l| l.plan.clone()).collect();
     let guards_ok: Vec<bool> = loaded.iter().map(|l| l.guards_valid).collect();
     // 2. Index library & proc-macro BuildPlans by `produced_stem`, and resolve
     //    any `CARGO_BIN_EXE_*` binary targets referenced by this test target!
@@ -3582,10 +3566,13 @@ pub fn try_run_direct_test(
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
 
     for &idx in &closure {
+        let p = &mut plans[idx];
+        let primary = p.package_manifest == target_plan.package_manifest;
+        let role_changed = p.marker.select(&mut p.env, primary);
         let p = &plans[idx];
         let sources_dirty =
             plan_sources_changed_cached(p, &workspace_root, &stamps, &mut live_src_cache);
-        if sources_dirty {
+        if role_changed || sources_dirty {
             dirty.insert(idx);
             continue;
         }
@@ -3909,6 +3896,17 @@ pub fn try_run_direct_test(
 
     crate::overlay::reset_dir(&overlay_meta)?;
 
+    if dirty.iter().any(|&idx| {
+        plans[idx].marker == crate::overlay::PackageMarker::Legacy
+            && plans[idx].out_dir_rel.is_some()
+    }) {
+        fallback_log(
+            &mut store,
+            "dt_fb_guard",
+            "missing build script package marker plan",
+        );
+        return Ok(None);
+    }
     let rebuilt_stems: HashSet<&str> = dirty
         .iter()
         .map(|&idx| plans[idx].produced_stem.as_str())
@@ -5245,6 +5243,7 @@ mod tests {
             produced_rmeta_size: 1024,
             produced_rmeta_mode: 0o644,
             pinned: true,
+            marker: Default::default(),
             program: PathBuf::from("/usr/bin/rustc"),
             rustc_stamp: [1, 2, 3, 4],
             args: Vec::new(),
@@ -5353,6 +5352,7 @@ mod tests {
             produced_rmeta_size: 1024,
             produced_rmeta_mode: 0o644,
             pinned: false,
+            marker: Default::default(),
             program: PathBuf::from("/usr/bin/rustc"),
             rustc_stamp: [1, 2, 3, 4],
             args: vec![b"--crate-type".to_vec(), b"lib".to_vec()],

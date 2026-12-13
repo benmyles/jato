@@ -13508,6 +13508,227 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
 }
 
 #[test]
+fn diag_primary_package_marker_follows_the_selected_package_after_an_edit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let work = p.temp.path().join("workspace");
+    write(
+        work.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['app','dep']\n",
+    );
+    write(
+        work.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n",
+    );
+    write(
+        work.join("dep/Cargo.toml"),
+        "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(work.join("app/src/lib.rs"), "pub use dep::N;\n");
+    let dep = work.join("dep/src/lib.rs");
+    write(&dep, "pub const N: usize = 0;\n");
+    let cmd = || {
+        let mut c = p.command_in(&work);
+        c.env_remove("CARGO_PRIMARY_PACKAGE");
+        c
+    };
+    success(cmd().args(["check", "-p", "app"]));
+    write(
+        &dep,
+        r#"pub const N: usize = if option_env!("CARGO_PRIMARY_PACKAGE").is_some() { 1 } else { 0 };
+pub const CHECK: [u8; 0] = [0; N];"#,
+    );
+    for selection in [&["-p", "dep"][..], &["dep/src/lib.rs"][..]] {
+        let output = cmd()
+            .args(["diag", "--no-fallback", "--json"])
+            .args(selection)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["mode"], "rustc-direct", "{report}");
+        assert!(report.to_string().contains("E0308"), "{report}");
+    }
+    let output = success(cmd().args(["diag", "--no-fallback", "--json", "-p", "app"]));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["mode"], "rustc-direct", "{report}");
+}
+
+#[test]
+fn configured_primary_package_marker_reaches_edited_dependencies() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let work = p.temp.path().join("configured");
+    write(
+        work.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n",
+    );
+    write(
+        work.join("dep/Cargo.toml"),
+        "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        work.join(".cargo/config.toml"),
+        "env.CARGO_PRIMARY_PACKAGE = {value='configured', force=true}\n",
+    );
+    write(work.join("src/lib.rs"), "pub use dep::N;\n");
+    let dep = work.join("dep/src/lib.rs");
+    write(&dep, "pub const N: usize = 0;\n");
+    let cmd = || {
+        let mut c = p.command_in(&work);
+        c.env_remove("CARGO_PRIMARY_PACKAGE")
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_WHOLE_BUILDS", "1");
+        c
+    };
+    success(cmd().arg("check"));
+    success(cmd().args(["test", "--lib"]));
+    write(
+        &dep,
+        r#"pub const N: usize = option_env!("CARGO_PRIMARY_PACKAGE").is_some() as usize;
+pub const CHECK: [u8; 0] = [0; N];"#,
+    );
+    let direct = cmd()
+        .args(["diag", "--no-fallback", "--json", "-p", "app"])
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.code(), Some(2), "{direct:?}");
+    let report: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    assert_eq!(
+        report["fallback_reason"], "Cargo must resolve the configured package environment",
+        "{report}"
+    );
+    for args in [&["diag", "--json", "-p", "app"][..], &["test", "--lib"][..]] {
+        let out = cmd().args(args).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("E0308")
+                || String::from_utf8_lossy(&out.stderr).contains("E0308"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn direct_test_primary_package_marker_preserves_cargo_and_script_values() {
+    if !observes() {
+        return;
+    }
+    for expected in ["1", "script"] {
+        let p = Project::new();
+        if expected == "script" {
+            write(
+                p.root.join("build.rs"),
+                r#"fn main() {println!("cargo:rustc-env=CARGO_PRIMARY_PACKAGE=script");}"#,
+            );
+        }
+        let src = p.root.join("src/lib.rs");
+        write(&src, "#[test] fn marker() {}\n");
+        let test = || {
+            let mut c = p.command();
+            c.env_remove("CARGO_PRIMARY_PACKAGE")
+                .env("JATO_DIRECT_TEST", "1")
+                .env("JATO_WHOLE_BUILDS", "1")
+                .args(["test", "--lib", "--", "--nocapture"]);
+            c
+        };
+        success(&mut test());
+        let before = p.count("direct_test_direct");
+        write(
+            &src,
+            r#"#[test] fn marker() {
+            println!("package={}", option_env!("CARGO_PRIMARY_PACKAGE").unwrap_or("missing"));
+            assert!(option_env!("CARGO_PRIMARY_PACKAGE").is_none());
+        }"#,
+        );
+        let output = test().output().unwrap();
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("package={expected}")),
+            "{output:?}"
+        );
+        assert_eq!(p.count("direct_test_direct"), before + 1);
+    }
+}
+
+#[test]
+fn diag_compares_shared_script_inputs_against_each_plan() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::new();
+    let work = p.temp.path().join("workspace");
+    write(
+        work.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['first','second']\n",
+    );
+    let input = work.join("shared/data");
+    write(&input, "before");
+    for name in ["first", "second"] {
+        let dir = work.join(name);
+        write(
+            dir.join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(
+            dir.join("src/lib.rs"),
+            r#"pub const VALUE: &str = env!("VALUE");"#,
+        );
+        write(
+            dir.join("build.rs"),
+            r#"
+fn main() {
+    let mut value = String::new();
+    for entry in std::fs::read_dir("../shared").unwrap() {
+        value += &std::fs::read_to_string(entry.unwrap().path()).unwrap();
+    }
+    println!("cargo:rerun-if-changed=../shared");
+    println!("cargo:rustc-env=VALUE={value}");
+}"#,
+        );
+    }
+    git(&work, &["init", "-q"]);
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-qm", "initial"]);
+    let cmd = || p.command_in(&work);
+    success(cmd().args(["check", "-p", "first"]));
+    write(&input, "after");
+    success(cmd().args(["check", "-p", "second"]));
+    let verify = |pkg: &str, valid: bool| {
+        let output = cmd()
+            .args(["diag", "--no-fallback", "--json", "-p", pkg])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if valid { 0 } else { 2 }),
+            "{output:?}"
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if valid {
+            assert_eq!(report["mode"], "rustc-direct", "{report}");
+        } else {
+            assert_eq!(
+                report["fallback_reason"], "structural guard file changed",
+                "{report}"
+            );
+            assert_eq!(report["guard_package"], pkg, "{report}");
+        }
+    };
+    verify("first", false);
+    verify("second", true);
+    write(&input, "before");
+    verify("first", true);
+    verify("second", false);
+    write(work.join("shared/extra"), "");
+    verify("first", false);
+}
+
+#[test]
 fn diag_refreshes_fresh_workspace_plans_in_bounded_batches() {
     if !observes() || !has_git() {
         return;
@@ -14911,6 +15132,7 @@ fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_mod
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_jato"));
         cmd.current_dir(dir)
             .env("JATO_CACHE_DIR", &cache)
+            .env_remove("CARGO_PRIMARY_PACKAGE")
             .env("JATO_BUSY", "0")
             .env("JATO_EDIT_WINDOW", "0")
             .env("JATO_WHOLE_BUILDS", "0")
@@ -14952,7 +15174,10 @@ fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_mod
     // 2. Edit core_lib and run `jato diag core_lib/src/lib.rs`: compiles
     //    core_lib (seeding overlay/inc/ from target/debug/incremental/) and
     //    publishes its portable `.rmeta` to overlay/cache/ and diag/shared/.
-    let core_v2 = "pub fn base(x: i32) -> i32 { x + 1 }\npub fn added(x: i32) -> i32 { x * 2 }\n";
+    let core_v2 = r#"pub fn base(x: i32) -> i32 { x + 1 }
+pub fn added(x: i32) -> i32 { x * 2 }
+pub const PRIMARY: usize = option_env!("CARGO_PRIMARY_PACKAGE").is_some() as usize;
+"#;
     fs::write(repo.join("core_lib/src/lib.rs"), core_v2).unwrap();
     let (ok, v) = run_diag_json(&repo, "core_lib/src/lib.rs");
     assert!(ok, "core_lib diag should pass: {v}");
@@ -14960,8 +15185,17 @@ fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_mod
     assert_eq!(v["compiler_check"], "passed");
     assert_eq!(counter_val("diag_rmeta_hit"), 0);
 
-    // 3. Edit mid_lib to call `core_lib::added` and diag mid_lib: MUST reuse
-    //    core_lib's cached `.rmeta` without recompiling core_lib (+1 hit).
+    // 3. The edit introduced a read of the primary marker. The metadata
+    //    from checking core_lib alone would now make mid_lib fail. Once
+    //    compiled as a dependency, it must hit on the next mid_lib edit.
+    fs::write(
+        repo.join("mid_lib/src/lib.rs"),
+        "const _: [(); 0] = [(); core_lib::PRIMARY];\n",
+    )
+    .unwrap();
+    let (ok, v) = run_diag_json(&repo, "mid_lib/src/lib.rs");
+    assert!(ok && v["mode"] == "rustc-direct", "{v}");
+    assert_eq!(counter_val("diag_rmeta_hit"), 0);
     let mid_v2 = "pub fn wrap(x: i32) -> i32 { core_lib::added(x) }\n";
     fs::write(repo.join("mid_lib/src/lib.rs"), mid_v2).unwrap();
     let (ok, v) = run_diag_json(&repo, "mid_lib/src/lib.rs");
@@ -14975,8 +15209,11 @@ fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_mod
         stats_text()
     );
 
-    // 4. Edit app_pkg and diag app_pkg: MUST reuse BOTH core_lib and mid_lib
-    //    cached `.rmeta`s (+2 hits -> total 3).
+    // 4. Only core_lib is already cached as a dependency. The next app
+    //    edit must reuse both upstream libraries.
+    let (ok, v) = run_diag_json(&repo, "app_pkg/src/lib.rs");
+    assert!(ok && v["mode"] == "rustc-direct", "{v}");
+    assert_eq!(counter_val("diag_rmeta_hit"), 2);
     let app_v2 = "pub fn run(x: i32) -> i32 { mid_lib::wrap(x) + 10 }\n";
     fs::write(repo.join("app_pkg/src/lib.rs"), app_v2).unwrap();
     let (ok, v) = run_diag_json(&repo, "app_pkg/src/lib.rs");
@@ -14985,14 +15222,14 @@ fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_mod
     assert_eq!(v["compiler_check"], "passed");
     assert_eq!(
         counter_val("diag_rmeta_hit"),
-        3,
+        4,
         "app_pkg diag should reuse core_lib and mid_lib rmetas:\n{}",
         stats_text()
     );
 
     // 5. Apply the same edits in cold sibling worktree `wt2` (no target/ and
     //    no prior diag overlay) and diag app_pkg: MUST hit `<cache>/diag/shared/`
-    //    for BOTH core_lib and mid_lib (+2 hits -> total 5)!
+    //    for BOTH core_lib and mid_lib (+2 hits -> total 6)!
     fs::write(wt2.join("core_lib/src/lib.rs"), core_v2).unwrap();
     fs::write(wt2.join("mid_lib/src/lib.rs"), mid_v2).unwrap();
     fs::write(wt2.join("app_pkg/src/lib.rs"), app_v2).unwrap();
@@ -15002,7 +15239,7 @@ fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_mod
     assert_eq!(v["compiler_check"], "passed");
     assert_eq!(
         counter_val("diag_rmeta_hit"),
-        5,
+        6,
         "cold sibling worktree should reuse portable shared rmetas for core_lib and mid_lib:\n{}",
         stats_text()
     );
@@ -15025,6 +15262,8 @@ fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_mod
     let (ok, v) = run_diag_json(&repo, "core_lib/src/lib.rs");
     assert!(ok, "core_lib with extra.rs should pass: {v}");
     assert_eq!(v["mode"], "rustc-direct");
+    let (ok, v) = run_diag_json(&repo, "app_pkg/src/lib.rs");
+    assert!(ok && v["mode"] == "rustc-direct", "{v}");
     let hits_before_extra = counter_val("diag_rmeta_hit");
     let (ok, v) = run_diag_json(&repo, "app_pkg/src/lib.rs");
     assert!(ok, "app_pkg with extra.rs should pass: {v}");

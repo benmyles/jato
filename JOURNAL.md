@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.61
+
+A plain direct diagnostic and a library test both passed after edits that failed in clean Cargo. The new code read `CARGO_PRIMARY_PACKAGE`, which the earlier compilation had never used. Make the current package selection part of the direct compiler environment and cache identity. Retain explicit build script values and leave ambiguous script plans to Cargo. In three private projects, both direct file and package checks now report Cargo's E0308. Three failing edited tests agreed with Cargo on status and value, including a conflicting shell setting and a script override.
+
+Checking the same library as a dependency can change its public constants. Require a separate metadata result for that role, then reuse it across edits and worktrees. A configured marker also reached dependencies under Cargo. Reproduced the missed E0308 with both a default and a forced value. Defer these configurations and includes to Cargo.
+
+Share script input observations while loading diagnostic plans for one workspace. Keep separate checks for listings, existence and symlink destinations. Verify directory traversal before sharing relative paths. Cap the tables at 4,096 guard names and 256 verified or rejected prefixes, with 1 MiB for their names together. Check uncached inputs in full.
+
+On x86_64 Linux 7.3.4, Btrfs, 64 logical CPUs on EPYC 9354, one-minute load 90, Rust 1.100.1 dev profile, ran a direct leaf diagnostic in a 32-library Git workspace. Each script read 256 common files. Alternated optimized 0.22.60 and candidate builds against the same warm private cache and target for each path spelling. After two warm-ups, 12 pairs gave median wall times of 32.2 and 11.8 ms for relative paths and 37.1 and 14.1 ms for absolute paths. A separate trace counted 9,259 and 612 `statx` calls on the relative case. Both versions refused direct checks after a file changed or a new directory entry appeared.
+
+After the upgrade, all 12 repeat runs against six retained targets and caches rejected earlier false passes. Checked default and forced Cargo configuration with and without an ambient value. Normal diagnostics matched clean Cargo in all four and in the unconfigured control. Local default, kernel-only and packed runs with nightly and mold each passed 227 unit tests, 252 Cargo tests and 40 fresh mount checks. Formatting and Clippy passed.
+
 ## 2026-12-13 · Jato 0.22.60
 
 A direct Clippy check under `--no-deps` dropped Cargo's primary package marker. An edit outside a Serde derive module then triggered unstable fingerprints in `shallow_lint_levels_on`. The retry could silently skip lints. Carry the marker through compiler keys and direct plans, require primary plans for selected targets and use the caller's lint flags. Cargo also skipped a denied lint after switching from a package to its previously unlinted dependency. Recheck unverified Clippy records on Linux for these selections.

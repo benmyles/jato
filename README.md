@@ -6,7 +6,17 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.60
+## Upgrading to 0.22.61
+
+**Repeat any direct test or diagnostic that depended on `CARGO_PRIMARY_PACKAGE` at compile time.** After an edit, a direct compiler could run without the marker and miss a failure. Direct checks and tests now use the current package selection and preserve a build script's explicit value. Older plans for scripts may need Cargo to refresh them. Direct compiler results warm up again.
+
+When Cargo configuration sets that variable or includes other configuration files, Jato lets Cargo resolve the environment. In that case `jato diag --no-fallback` returns 2. Run the same diagnostic without `--no-fallback`.
+
+Keep existing targets and caches. When several crates read the same build-script inputs, `jato diag` can check those files and directory listings once while choosing plans. Each plan still has to match its own recorded inputs. The next command checks again.
+
+Jato shares a path like `crates/pkg/../../migrations` with `migrations` only after verifying that the walk through the package directories works without crossing a symlink. Missing directories, symlinks and unknown paths keep their original spelling. The optimization uses bounded memory and leaves the files and saved plans unchanged.
+
+### Changes in 0.22.60
 
 **Repeat any required Clippy check that relied on a clean result from an earlier `diag --clippy` or switched packages under `clippy --no-deps`.** Keep the targets and cache. Clippy builds and compiler results warm up again. Other recipes keep their existing keys.
 
