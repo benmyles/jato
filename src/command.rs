@@ -1552,12 +1552,14 @@ fn search(
     } else {
         None
     };
+    let mut skipped_pins = 0;
     for (idx, candidate) in candidates.iter().enumerate() {
-        // Keep the first few records available even across checkouts:
-        // a partial restore can still use their unpinned parts. Beyond
-        // that window, avoid decompressing large, location-bound builds
-        // that cannot produce an exact hit here.
-        if tree && idx >= NEAR && store.built_elsewhere(&candidate.key, &job.roots) {
+        // Read the first candidate for a precise miss reason. A location
+        // hint can rule out an exact hit after that. Keep the full candidate
+        // list for partial restores, which still verify and decode any
+        // record they need, including its unpinned parts.
+        if tree && idx != 0 && store.built_elsewhere(&candidate.key, &job.roots) {
+            skipped_pins += 1;
             continue;
         }
         let (mut manifest, tail) = if let Some(cached) = cache
@@ -1726,9 +1728,14 @@ fn search(
     }
     let why = nearest.unwrap_or_else(|| "recorded output unavailable".into());
     if tree {
+        let pins = if skipped_pins > 0 {
+            format!(", skipped_pinned={skipped_pins}")
+        } else {
+            String::new()
+        };
         job.explain(&format!(
-            "miss: {why} (first recorded mismatch, candidates_checked={})",
-            candidates.len()
+            "miss: {why} (first recorded mismatch, candidates_checked={}{pins})",
+            candidates.len() - skipped_pins
         ));
     } else {
         job.explain(&format!("miss: {why}"));

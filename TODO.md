@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Defer reading location-bound records during exact lookup after the first candidate. Retain partial restores across six checkouts and report skipped records.
+- [ ] Compare skipped exact lookups and eventual partial-restore reads on large edits with competing checkout histories.
+
 - [x] Verify files added to a direct diagnostic by an edit, including Git files, directories skipped during discovery and external target files.
 - [x] Preserve upstream metadata stamps across repeated diagnostics and verify staged copies. Check that later worktrees can use a repaired pair and verdict.
 - [ ] Measure diagnostic cache reads across worktrees with frequent edits to dependencies. Separate time spent on metadata from target discovery and waiting for the compiler.

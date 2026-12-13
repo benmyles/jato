@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Shared checkouts in 0.22.97
+
+When a whole build misses, Jato still reports the first mismatch. During exact lookup, it now skips later records known to require a different checkout or target. A partial restore still considers those builds and checks the records it uses.
+
+In `jato why`, `candidates_checked` counts the records examined during exact lookup. When a location hint rules out other records, `skipped_pinned` gives their count.
+
 ## Repeated diagnostics in 0.22.96
 
 **Repeat a direct diagnostic if you relied on it after changing a newly included file inside a Git or target directory.** Through 0.22.95, an edit could introduce an include in a directory named `target`, a directory with `CACHEDIR.TAG`, or `.git`. A subsequent change to just that file could go unnoticed in the selected crate or one of its dependencies. The same applied to external target directories.

@@ -1298,6 +1298,12 @@ fn a_cleaned_target_prefers_its_checkout_for_a_partial_restore() {
         report.contains("1 of its 2 compilations to make again"),
         "{report}"
     );
+    // Only the local manifest needs decoding in the exact lookup. All
+    // five other entries have a pin, even inside the near-restore window.
+    assert!(
+        report.contains("candidates_checked=1, skipped_pinned=5"),
+        "{report}"
+    );
 }
 
 /// A program that says where it was built is its own in every checkout.

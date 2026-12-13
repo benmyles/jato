@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.97
+
+A source edit with five other checkouts in the shared cache opened up to three extra records just to keep them ready for a partial restore. Read the first record for the miss reason. Use the existing location hint to skip later exact lookups. Preserve every candidate for partial restores, which verify each record when they need it. A cleaned target with five newer checkout builds still reused its own library.
+
+Compared optimized builds in two private caches, each with six Git worktrees of the same dev project, two Cargo jobs and incremental off. A build script probed 24,000 absent names, bringing the whole build to 24,553 inputs. After two warm-ups ran 18 alternating pairs of builds with the same deliberate source error. On x86_64 Linux, Btrfs, EPYC 9354 with 64 logical CPUs, Rust 1.100.1, load 141–145, median time to log the miss fell from 51.8 to 43.9 ms and total median from 252 to 231 ms. The prototype finished sooner in 14 pairs. Both binaries reported the error every time and produced the expected program with both checkout paths after the correction.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 278 unit tests, 300 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.96
 
 After recording both crates in a Git workspace, added an include to the selected crate or its dependency. Warmed a direct check twice and then changed only the included bytes. In five locations, 0.22.69 and the eviction prototype passed all ten checks while a clean Cargo check failed each one. Both tools caught the two edits in ordinary source directories.
