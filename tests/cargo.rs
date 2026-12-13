@@ -6233,9 +6233,26 @@ fn the_budget_is_kept_with_the_cache_and_gc_evicts_to_a_size() {
         assert!(p.stats()["entries"].as_u64().unwrap() >= 2);
         // Everything stored so far fits, so nothing goes.
         assert_eq!(p.run(&["gc"]).stdout, b"Evicted 0 results\n");
-        let out = String::from_utf8(p.run(&["gc", "0"]).stdout).unwrap();
-        assert!(out.starts_with("Evicted "), "{out}");
+        let before = p.stats();
+        let trace = p.temp.path().join("gc-evict.log");
+        let out = success(p.command().env("JATO_LOG", &trace).args(["gc", "0"]));
+        assert!(out.stdout.starts_with(b"Evicted "), "{out:?}");
         let stats = p.stats();
+        let log = fs::read_to_string(trace).unwrap();
+        let trim = log
+            .lines()
+            .find(|line| line.contains("[index-trim] operation=prune "))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(before["objects"].as_u64().unwrap() > 0);
+        for name in ["unlinks", "unlink_us", "close_us"] {
+            let key = format!("index_{name}");
+            let delta = stats["counters"][&key].as_u64().unwrap_or(0)
+                - before["counters"][&key].as_u64().unwrap_or(0);
+            assert_eq!(delta, writer_field(trim, name), "{key}: {trim}");
+            if name == "unlinks" {
+                assert_eq!(delta, before["objects"].as_u64().unwrap());
+            }
+        }
         assert_eq!(stats["entries"], 0, "{stats}");
         assert_eq!(stats["objects"], 0, "{stats}");
         assert_eq!(stats["stored_bytes"], 0, "{stats}");
@@ -13374,6 +13391,13 @@ fn cold_linked_units_publish_their_plans_without_another_writer() {
     assert_eq!(p.count("index_sync_failures"), 0);
 }
 
+fn writer_field(line: &str, name: &str) -> u64 {
+    line.split_whitespace()
+        .filter_map(|word| word.split_once('='))
+        .find_map(|(field, value)| (field == name).then(|| value.parse().unwrap()))
+        .unwrap_or_else(|| panic!("missing {name} in {line}"))
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
@@ -13393,21 +13417,33 @@ fn maintenance_free_mdbx_storage_creates_zero_sqlite_or_per_key_lock_files() {
             line.contains("[index-writer] operation=publish ") && line.ends_with(" committed=true")
         })
         .expect("missing index publication timing");
-    let micros = |field: &str| {
-        publication
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix(field))
-            .unwrap()
-            .parse::<u128>()
-            .unwrap()
-    };
-    let _ = micros("wait_us=");
+    let micros = |field: &str| writer_field(publication, field);
+    let _ = micros("wait_us");
     assert!(
-        micros("commit_us=") + micros("sync_us=") <= micros("held_us="),
+        micros("commit_us") + micros("sync_us") <= micros("held_us"),
         "{publication}"
     );
-    assert!(p.count("index_writes") > 0);
-    assert!(p.count("index_held_us") >= p.count("index_publish_us"));
+    let stats = p.stats();
+    let count = |key: &str| stats["counters"][key].as_u64().unwrap_or(0);
+    assert!(count("index_writes") > 0);
+    assert!(count("index_held_us") >= count("index_publish_us"));
+    // Compare these cold publications to their shared totals. Commands
+    // nested in watched scripts can contribute unlogged transaction times.
+    let mut covered = count("index_trim_us") + count("index_unlink_us");
+    for phase in [
+        "begin", "claim", "check", "insert", "link", "storage", "commit", "sync",
+    ] {
+        let field = format!("{phase}_us");
+        let traced = log
+            .lines()
+            .filter(|line| line.contains("[index-writer] ") && line.ends_with(" committed=true"))
+            .map(|line| writer_field(line, &field))
+            .sum::<u64>();
+        let total = count(&format!("index_{field}"));
+        assert!(total >= traced, "{field} {total} < {traced}: {log}");
+        covered += total;
+    }
+    assert!(covered <= count("index_held_us"), "{stats}");
     let second = p.temp.path().join("second");
     populate(&second);
     fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();

@@ -45,164 +45,183 @@ const PLACED_DEV: u64 = 1u64 << 58;
 /// Verified stored object digest of a live path-bearing output.
 const MARKED_OUTPUT_DEV: u64 = 1u64 << 57;
 
-/// Fixed table of hot monotonic telemetry counters kept in the lock-free mmap
-/// header page of `stamps-v3.cache`. Incrementing any counter here takes ~5 ns
-/// with zero `libmdbx` write locks, making cache hits 100% read-only against
-/// `index-v3.mdbx`.
-///
-/// APPEND ONLY: slot indices are persisted on disk in `stamps-v3.cache` across
-/// Jato upgrades. Always append new counters at the end; never insert before
-/// or reorder existing entries.
-pub const COUNTER_NAMES: &[&str] = &[
-    "hit",
-    "miss",
-    "uncacheable",
-    "saved_ms",
-    "stored",
-    "continued",
-    "queued",
-    "queued_ms",
-    "build_hit",
-    "build_miss",
-    "build_stored",
-    "build_left_to_cargo",
-    "build_near",
-    "build_seeded",
-    "build_continued",
-    "build_doubted",
-    "build_replanned",
-    "build_uncacheable",
-    "ra_seeded",
-    "tool_hit",
-    "tool_miss",
-    "tool_stored",
-    "tool_uncacheable",
-    "script_hit",
-    "script_miss",
-    "script_stored",
-    "script_uncacheable",
-    "test_hit",
-    "test_miss",
-    "test_stored",
-    "test_uncacheable",
-    "test_build_rechecked",
-    "test_event_limit",
-    "test_failed",
-    "test_forced",
-    "test_incomplete",
-    "test_input",
-    "test_network",
-    "test_output_limit",
-    "test_process_table",
-    "test_side_effect",
-    "test_socket",
-    "test_storage",
-    "test_survivor",
-    "test_unobserved",
-    "remote_hit",
-    "remote_push",
-    "incremental_swept_dirs",
-    "incremental_swept_bytes",
-    "noted",
-    "reported",
-    "hashed_bytes",
-    "restored_bytes",
-    "pinned",
-    "coalesced",
-    "damaged",
-    "state_saved",
-    "state_given",
-    "query_hit",
-    "query_miss",
-    "query_stored",
-    "query_uncacheable",
-    "unobserved",
-    "diag_direct",
-    "diag_cargo",
-    "direct_exec",
-    "diag_fb_no_plan",
-    "diag_fb_missing_pkg",
-    "diag_fb_unmapped",
-    "diag_fb_test_harness",
-    "diag_fb_upstream_plan",
-    "diag_fb_proc_macro",
-    "diag_fb_guard",
-    "diag_fb_missing_cas",
-    "diag_fb_rustc_extern",
-    "diag_fb_rustc_failed",
-    "diag_fb_uncovered",
-    "diag_fb_forced",
-    "diag_rmeta_hit",
-    "diag_inc_seeded",
-    "coalesce_waits",
-    "coalesce_wait_ms",
-    "diag_fb_rustc_inc",
-    "diag_verdict_hit",
-    "load_throttled",
-    "load_throttled_ms",
-    "direct_test_direct",
-    "direct_test_clean",
-    "direct_test_unit_hit",
-    "direct_test_cargo",
-    "evicted_reasked_1h",
-    "build_evicted_reasked_1h",
-    "unverified_ws_dep_fallback",
-    "state_variant_saved",
-    "state_older_given",
-    "state_clone_bytes",
-    "state_warm_given",
-    "direct_test_pipelined",
-    "index_writes",
-    "index_wait_us",
-    "index_held_us",
-    "index_commit_us",
-    "index_sync_us",
-    "index_long_waits",
-    "index_long_holds",
-    "index_publish_us",
-    "index_syncs",
-    "index_forced_syncs",
-    "index_sync_failures",
-    "left_to_cargo_edit_window",
-    "left_to_cargo_busy",
-    "left_to_cargo_no_prior",
-    "left_to_cargo_diverged",
-    "left_to_cargo_non_compiler",
-    "left_to_cargo_evicted",
-    "left_to_cargo_pinned",
-    "left_to_cargo_locked",
-    "left_to_cargo_disabled",
-    "left_to_cargo_other",
-    "left_to_cargo_unreadable",
-    "left_to_cargo_no_parts",
-    "diag_slow_goal",
-    "scratch_swept_entries",
-    "scratch_swept_bytes",
-    "dt_fb_no_binding",
-    "dt_fb_no_plan",
-    "dt_fb_upstream_plan",
-    "dt_fb_guard",
-    "dt_fb_build_script",
-    "dt_fb_proc_macro",
-    "dt_fb_missing_cas",
-    "dt_fb_rustc_extern",
-    "dt_fb_rustc_inc",
-    "dt_fb_rustc_failed",
-    "dt_fb_other",
-    "compiler_mark_busy",
-];
+// Keep the static slots, runtime lookup and display names in one list.
+// Writers already know their slots and need no name lookup after commit.
+macro_rules! counters {
+    ($($key:ident),+ $(,)?) => {
+        #[allow(non_camel_case_types)]
+        #[repr(usize)]
+        pub(crate) enum Counter { $($key),+ }
+
+        pub const COUNTER_NAMES: &[&str] = &[$(stringify!($key)),+];
+
+        #[inline]
+        pub fn counter_slot(name: &str) -> Option<usize> {
+            match name {
+                $(stringify!($key) => Some(Counter::$key as usize),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+// APPEND ONLY. Slot numbers are persisted across upgrades in the
+// lock-free header of stamps-v3.cache.
+counters! {
+    hit,
+    miss,
+    uncacheable,
+    saved_ms,
+    stored,
+    continued,
+    queued,
+    queued_ms,
+    build_hit,
+    build_miss,
+    build_stored,
+    build_left_to_cargo,
+    build_near,
+    build_seeded,
+    build_continued,
+    build_doubted,
+    build_replanned,
+    build_uncacheable,
+    ra_seeded,
+    tool_hit,
+    tool_miss,
+    tool_stored,
+    tool_uncacheable,
+    script_hit,
+    script_miss,
+    script_stored,
+    script_uncacheable,
+    test_hit,
+    test_miss,
+    test_stored,
+    test_uncacheable,
+    test_build_rechecked,
+    test_event_limit,
+    test_failed,
+    test_forced,
+    test_incomplete,
+    test_input,
+    test_network,
+    test_output_limit,
+    test_process_table,
+    test_side_effect,
+    test_socket,
+    test_storage,
+    test_survivor,
+    test_unobserved,
+    remote_hit,
+    remote_push,
+    incremental_swept_dirs,
+    incremental_swept_bytes,
+    noted,
+    reported,
+    hashed_bytes,
+    restored_bytes,
+    pinned,
+    coalesced,
+    damaged,
+    state_saved,
+    state_given,
+    query_hit,
+    query_miss,
+    query_stored,
+    query_uncacheable,
+    unobserved,
+    diag_direct,
+    diag_cargo,
+    direct_exec,
+    diag_fb_no_plan,
+    diag_fb_missing_pkg,
+    diag_fb_unmapped,
+    diag_fb_test_harness,
+    diag_fb_upstream_plan,
+    diag_fb_proc_macro,
+    diag_fb_guard,
+    diag_fb_missing_cas,
+    diag_fb_rustc_extern,
+    diag_fb_rustc_failed,
+    diag_fb_uncovered,
+    diag_fb_forced,
+    diag_rmeta_hit,
+    diag_inc_seeded,
+    coalesce_waits,
+    coalesce_wait_ms,
+    diag_fb_rustc_inc,
+    diag_verdict_hit,
+    load_throttled,
+    load_throttled_ms,
+    direct_test_direct,
+    direct_test_clean,
+    direct_test_unit_hit,
+    direct_test_cargo,
+    evicted_reasked_1h,
+    build_evicted_reasked_1h,
+    unverified_ws_dep_fallback,
+    state_variant_saved,
+    state_older_given,
+    state_clone_bytes,
+    state_warm_given,
+    direct_test_pipelined,
+    index_writes,
+    index_wait_us,
+    index_held_us,
+    index_commit_us,
+    index_sync_us,
+    index_long_waits,
+    index_long_holds,
+    index_publish_us,
+    index_syncs,
+    index_forced_syncs,
+    index_sync_failures,
+    left_to_cargo_edit_window,
+    left_to_cargo_busy,
+    left_to_cargo_no_prior,
+    left_to_cargo_diverged,
+    left_to_cargo_non_compiler,
+    left_to_cargo_evicted,
+    left_to_cargo_pinned,
+    left_to_cargo_locked,
+    left_to_cargo_disabled,
+    left_to_cargo_other,
+    left_to_cargo_unreadable,
+    left_to_cargo_no_parts,
+    diag_slow_goal,
+    scratch_swept_entries,
+    scratch_swept_bytes,
+    dt_fb_no_binding,
+    dt_fb_no_plan,
+    dt_fb_upstream_plan,
+    dt_fb_guard,
+    dt_fb_build_script,
+    dt_fb_proc_macro,
+    dt_fb_missing_cas,
+    dt_fb_rustc_extern,
+    dt_fb_rustc_inc,
+    dt_fb_rustc_failed,
+    dt_fb_other,
+    compiler_mark_busy,
+    index_begin_us,
+    index_claim_us,
+    index_check_us,
+    index_insert_us,
+    index_link_us,
+    index_storage_us,
+    index_trim_us,
+    index_unlinks,
+    index_unlink_us,
+    index_close_us,
+    index_transferred,
+}
 
 // All v3 stores reserve and initially zero the full header page.
 // Extending the trailing array keeps every old offset and the first
 // digest bucket at byte 4096.
 const MAX_COUNTERS: usize = 256;
 const _: () = assert!(COUNTER_NAMES.len() <= MAX_COUNTERS);
-
-/// Look up the lock-free header counter slot for `name`, if it is a known hot counter.
-#[inline]
-pub fn counter_slot(name: &str) -> Option<usize> {
-    COUNTER_NAMES.iter().position(|&n| n == name)
-}
 
 /// Construct a collision-free virtual `Stamp` key from a 256-bit raw object
 /// digest for caching `raw_digest -> session-independent rlib_digest`.
@@ -969,6 +988,21 @@ mod tests {
         assert_eq!(counter_slot("dt_fb_rustc_failed"), Some(133));
         assert_eq!(counter_slot("dt_fb_other"), Some(134));
         assert_eq!(counter_slot("compiler_mark_busy"), Some(135));
+        assert_eq!(counter_slot("index_begin_us"), Some(136));
+        assert_eq!(counter_slot("index_claim_us"), Some(137));
+        assert_eq!(counter_slot("index_check_us"), Some(138));
+        assert_eq!(counter_slot("index_insert_us"), Some(139));
+        assert_eq!(counter_slot("index_link_us"), Some(140));
+        assert_eq!(counter_slot("index_storage_us"), Some(141));
+        assert_eq!(counter_slot("index_trim_us"), Some(142));
+        assert_eq!(counter_slot("index_unlinks"), Some(143));
+        assert_eq!(counter_slot("index_unlink_us"), Some(144));
+        assert_eq!(counter_slot("index_close_us"), Some(145));
+        assert_eq!(counter_slot("index_transferred"), Some(146));
+        for (index, name) in COUNTER_NAMES.iter().enumerate() {
+            assert_eq!(counter_slot(name), Some(index));
+        }
+        assert_eq!(counter_slot("index_writer_typo"), None);
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());
     }

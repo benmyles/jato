@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.72
+
+Keep up to 32,768 existing object rows from the missing-object check under the writer. When a variant or a saved compiler session retires in the same transaction, transfer each shared reference once. Apply remaining increments before capacity eviction. Count transfers and time individual writer phases in the existing shared counter slots, appending new counters after the old ones. Tests cover repeated retirement, a reversed clock, the buffer boundary and the last reference disappearing.
+
+Compared optimized 0.22.70 and the change in separate Git checkouts, caches and targets. Each ran one cold build and 43 edits to a binary with 2,048 build-script outputs, alternating order. Ran the binary every time and checked that each final GC left zero objects, entries and bytes. Cargo dev, debug and incremental off, four jobs, rustc 1.100.1, Btrfs on Linux 7.3.4, EPYC 9354 with 64 logical CPUs, one-minute load 84–102.
+
+Across 23 edits before replacement the median combined check and link time fell from 1,428 to 1,068 µs. Across 20 replacement edits it fell from 1,299 to 554 µs, with 2,069 transfers each. Median time holding the writer per build fell from 2.13 to 1.65 ms and from 3.92 to 2.10 ms respectively. Median wall times were mixed, 267 to 278 ms and 215 to 214 ms.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 243 unit tests, 265 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.71
 
 A repeated test selection started from an earlier build after a manifest edit. Cargo now needed an optional dependency that it had already compiled in a different selection. Its changed source looked old. On 0.22.70 the test build ran Cargo twice when the API still matched. With a call to a newly added function it failed with status 101 before the final freshness check could ask Cargo to try again.

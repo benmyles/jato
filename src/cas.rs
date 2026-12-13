@@ -2460,11 +2460,12 @@ impl Store {
                 linked_vec.push(output.digest);
             }
         }
-        let Some(entry_stored_bytes) =
+        let Some(links) =
             inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
         else {
             anyhow::bail!("an output was evicted while adopting a remote entry");
         };
+        let entry_stored_bytes = links.stored;
         let lru_bytes = if record.is_build_manifest() {
             metadata
         } else {
@@ -2491,12 +2492,13 @@ impl Store {
             record,
             inserted.sizes,
         )?;
-        let trimmed = index::trim_recipe_variants(
+        let trimmed = links.trim_recipe_variants(
             &mut wg.tx,
             &self.tables,
             &dir,
             recipe,
             variants_for_record(record, entry_stored_bytes, charge, limit),
+            None,
         )?;
         let evicted = evict_with_headroom(
             &mut wg.tx,
@@ -4631,14 +4633,21 @@ impl Store {
             .collect();
         // Prefer a private copy when two outputs have the same digest
         // and one of them depends on an object that could be evicted.
-        let mut unique = HashSet::with_capacity(staged.len());
+        let mut unique = HashMap::with_capacity(staged.len());
         let outputs: Vec<_> = staged
             .iter()
             .enumerate()
             .filter(|(_, s)| s.has_temp())
             .chain(staged.iter().enumerate().filter(|(_, s)| !s.has_temp()))
             .filter(|(_, s)| linked_set.contains(&s.digest))
-            .filter_map(|(i, s)| unique.insert(s.digest).then_some(i))
+            .filter_map(|(i, s)| {
+                if let std::collections::hash_map::Entry::Vacant(slot) = unique.entry(s.digest) {
+                    slot.insert(i);
+                    Some(i)
+                } else {
+                    None
+                }
+            })
             .collect();
         // Reject oversized entries before linking any files. A private
         // copy can already have been published by another command. Check
@@ -4765,16 +4774,10 @@ impl Store {
         };
         // Charge only the net change before enforcing capacity. Keep
         // sessions a concurrent publisher added while this one staged.
-        let replace_state =
-            |tx: &mut crate::mdbx::RwTxn<'_>, trimmed: &mut index::Removals| -> Result<()> {
-                if let RecordIndex::State { replace, .. } = secondary
-                    && !replace.is_empty()
-                    && tx.exists(self.tables.entries, &key)?
-                {
-                    trimmed.replace_state(tx, &self.tables, &dir, recipe, &key, replace)?;
-                }
-                Ok(())
-            };
+        let replace_state = match secondary {
+            RecordIndex::State { replace, .. } if !replace.is_empty() => Some((&key, replace)),
+            _ => None,
+        };
         let mut wg = if self.standalone_probe {
             WriteGuard::try_begin(&self.env, &self.dir, "publish")?
                 .context("index writer busy during compiler version query")?
@@ -4805,7 +4808,16 @@ impl Store {
                 time,
             )?;
             let mut replaced = index::Removals::default();
-            replace_state(&mut wg.tx, &mut replaced)?;
+            if let Some(replace) = replace_state {
+                replaced.replace_state(
+                    &mut wg.tx,
+                    &self.tables,
+                    &dir,
+                    recipe,
+                    replace,
+                    &mut HashMap::new(),
+                )?;
+            }
             if replaced.entries > 0 {
                 wg.record_removals(replaced, Default::default());
             }
@@ -4822,22 +4834,22 @@ impl Store {
         let mut insert = Vec::new();
         let mut missing = Vec::new();
         let mut new_bytes = 0u64;
-        for i in outputs {
-            let output = &staged[i];
-            if wg.tx.exists(self.tables.objects, &output.digest)? {
+        let mut inserted = index::NewObjects::default();
+        for digest in &linked_vec {
+            if inserted.check(&wg.tx, &self.tables, digest)? {
                 continue;
             }
-            if !output.has_temp() && !object_path(&dir, &output.digest, output.packed).is_file() {
-                missing.push(output.digest);
+            let Some(&i) = unique.get(digest) else {
+                missing.push(*digest);
+                continue;
+            };
+            let output = &staged[i];
+            if !output.has_temp() && !object_path(&dir, digest, output.packed).is_file() {
+                missing.push(*digest);
             } else {
                 // Eviction since the read snapshot can change the charge.
                 new_bytes = new_bytes.saturating_add(output.stored);
                 insert.push(i);
-            }
-        }
-        for digest in &linked_vec {
-            if !unique.contains(digest) && !wg.tx.exists(self.tables.objects, digest)? {
-                missing.push(*digest);
             }
         }
         if !missing.is_empty() {
@@ -4859,7 +4871,6 @@ impl Store {
         )?;
         let metadata = ENTRY_OVERHEAD + metadata_bytes;
         let mut charge = metadata;
-        let mut inserted = index::NewObjects::default();
         for i in insert {
             let output = &mut staged[i];
             if !placed.contains(&output.digest)
@@ -4885,12 +4896,13 @@ impl Store {
             charge += output.stored;
         }
         wg.mark(|p| &mut p.insert);
-        let Some(entry_stored_bytes) =
+        let Some(links) =
             inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
         else {
             anyhow::bail!("an output was evicted while it was being recorded");
         };
         wg.mark(|p| &mut p.link);
+        let entry_stored_bytes = links.stored;
         let lru_bytes = if record.is_build_manifest() {
             metadata
         } else {
@@ -4925,9 +4937,14 @@ impl Store {
         } else {
             variants
         };
-        let mut trimmed =
-            index::trim_recipe_variants(&mut wg.tx, &self.tables, &dir, recipe, variants)?;
-        replace_state(&mut wg.tx, &mut trimmed)?;
+        let trimmed = links.trim_recipe_variants(
+            &mut wg.tx,
+            &self.tables,
+            &dir,
+            recipe,
+            variants,
+            replace_state,
+        )?;
         let reasked_1h =
             index::take_evicted_key_within(&mut wg.tx, &self.tables, &key, time, 3_600_000_000)?;
         let evicted = evict_with_headroom(
@@ -6493,9 +6510,9 @@ mod tests {
                 assert_eq!(evicted.entries, 1);
                 wg.record_removals(Default::default(), evicted);
             } else {
-                let trimmed =
-                    index::trim_recipe_variants(&mut wg.tx, &store.tables, &cache, &recipe, 0)
-                        .unwrap();
+                let trimmed = index::PendingLinks::default()
+                    .trim_recipe_variants(&mut wg.tx, &store.tables, &cache, &recipe, 0, None)
+                    .unwrap();
                 assert_eq!(trimmed.entries, 1);
                 wg.record_removals(trimmed, Default::default());
             }
@@ -7910,8 +7927,9 @@ mod tests {
             .unwrap();
         let recipe = [5; 32];
         let mut previous = None;
-        for version in 1..=3 {
-            fs::write(&src, [version; 42]).unwrap();
+        // The fourth session keeps exactly the third one's bytes.
+        for version in 1u8..=4 {
+            fs::write(&src, [version.min(3); 42]).unwrap();
             let file = store.stage(&src, &Roots::default()).unwrap();
             let path = object_path(&store.dir, &file.digest, file.packed);
             let manifest = Manifest {
@@ -7953,9 +7971,14 @@ mod tests {
             assert!(path.exists());
             if let Some((old, old_path)) = previous.replace((key, path)) {
                 assert!(!store.entry_still_present(&old));
-                assert!(!old_path.exists());
+                assert_eq!(old_path.exists(), version == 4);
             }
         }
+        assert_eq!(store.stats(false).unwrap().counters["index_transferred"], 1);
+        let (key, path) = previous.unwrap();
+        store.retire(&key);
+        assert!(!path.exists());
+        assert!(store.entry_still_present(&keep));
     }
 
     #[test]
@@ -8026,12 +8049,15 @@ mod tests {
                 index::insert_entry(tx, tables, &digest, &digest, n as i64, 1, &[], &[]).unwrap();
             let mut objects = index::NewObjects::default();
             objects.insert(tx, tables, &digest, 8, 8, false).unwrap();
-            assert_eq!(
-                objects
-                    .link_entry_outputs(tx, tables, id, &[digest])
-                    .unwrap(),
-                Some(8)
-            );
+            let links = objects
+                .link_entry_outputs(tx, tables, id, &[digest])
+                .unwrap()
+                .unwrap();
+            assert_eq!(links.stored, 8);
+            let empty = links
+                .trim_recipe_variants(tx, tables, &cache, &digest, 1, None)
+                .unwrap();
+            assert_eq!(empty.entries, 0);
         }
         index::add_counter(&mut seed.tx, tables, b"bytes", (N * COST) as i64).unwrap();
         seed.commit_and_sync_now(&store.env, &store.stamps).unwrap();

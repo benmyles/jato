@@ -1621,6 +1621,15 @@ fn report(stats: &cas::Stats) -> String {
             count("index_long_holds"),
         );
     }
+    if count("index_unlinks") > 0 {
+        let _ = writeln!(
+            out,
+            "Removal    {} files attempted in {} ms holding the index, {} ms closing after release",
+            count("index_unlinks"),
+            count("index_unlink_us") / 1000,
+            count("index_close_us") / 1000,
+        );
+    }
     if count("index_syncs") > 0 {
         let _ = writeln!(
             out,
@@ -1637,6 +1646,16 @@ fn report(stats: &cas::Stats) -> String {
         "index_writes",
         "index_wait_us",
         "index_held_us",
+        "index_begin_us",
+        "index_claim_us",
+        "index_check_us",
+        "index_insert_us",
+        "index_link_us",
+        "index_storage_us",
+        "index_trim_us",
+        "index_unlinks",
+        "index_unlink_us",
+        "index_close_us",
         "index_commit_us",
         "index_sync_us",
         "index_publish_us",

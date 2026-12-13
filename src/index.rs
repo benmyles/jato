@@ -410,6 +410,7 @@ impl<'env> WriteGuard<'env> {
     }
 
     pub fn record_removals(&mut self, variants: Removals, capacity: Removals) {
+        self.timing.phases.link += variants.link_time;
         self.timing.removals = Some((variants, capacity));
     }
 
@@ -474,28 +475,45 @@ impl<'env> WriteGuard<'env> {
         if timing.committed {
             let wait = timing.acquired.duration_since(timing.requested);
             let held = released.duration_since(timing.acquired);
-            let count = |name, value| {
-                if value > 0 {
-                    stamps.add_counter(crate::stamps::counter_slot(name).unwrap(), value);
-                }
-            };
-            count("index_writes", 1);
-            count("index_wait_us", wait.as_micros() as u64);
-            count("index_held_us", held.as_micros() as u64);
-            count("index_commit_us", timing.commit.as_micros() as u64);
+            use crate::stamps::Counter;
+            let count = |key: Counter, value| stamps.add_counter(key as usize, value);
+            let micros = |key, duration: Duration| count(key, duration.as_micros() as u64);
+            micros(Counter::index_begin_us, timing.phases.begin);
+            micros(Counter::index_claim_us, timing.phases.claim);
+            micros(Counter::index_check_us, timing.phases.check);
+            micros(Counter::index_insert_us, timing.phases.insert);
+            micros(Counter::index_link_us, timing.phases.link);
+            micros(Counter::index_storage_us, timing.phases.storage);
+            if let Some((variants, capacity)) = &timing.removals {
+                let unlink = variants.unlink_time + capacity.unlink_time;
+                // Each trim trace includes its post-commit unlinks. Split
+                // those out for non-overlapping totals across the cache.
+                micros(
+                    Counter::index_trim_us,
+                    variants.elapsed + capacity.elapsed - unlink,
+                );
+                count(Counter::index_transferred, variants.transferred);
+                count(Counter::index_unlinks, variants.unlinks + capacity.unlinks);
+                micros(Counter::index_unlink_us, unlink);
+                micros(Counter::index_close_us, timing.close_time);
+            }
+            count(Counter::index_writes, 1);
+            micros(Counter::index_wait_us, wait);
+            micros(Counter::index_held_us, held);
+            micros(Counter::index_commit_us, timing.commit);
             if timing.sync_reason.is_some() {
-                count("index_sync_us", timing.sync.as_micros() as u64);
-                count("index_syncs", 1);
-                count("index_forced_syncs", u64::from(force));
+                micros(Counter::index_sync_us, timing.sync);
+                count(Counter::index_syncs, 1);
+                count(Counter::index_forced_syncs, u64::from(force));
                 count(
-                    "index_sync_failures",
+                    Counter::index_sync_failures,
                     u64::from(timing.sync_error.is_some()),
                 );
             }
-            count("index_long_waits", u64::from(wait.as_secs() > 0));
-            count("index_long_holds", u64::from(held.as_secs() > 0));
+            count(Counter::index_long_waits, u64::from(wait.as_secs() > 0));
+            count(Counter::index_long_holds, u64::from(held.as_secs() > 0));
             if matches!(timing.operation, "publish" | "remote_publish") {
-                count("index_publish_us", held.as_micros() as u64);
+                micros(Counter::index_publish_us, held);
             }
         }
         committed
@@ -954,18 +972,45 @@ fn remove_builds_for_key(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest) -> R
     Ok(())
 }
 
+const MAX_PENDING_LINKS: usize = 32_768;
+
+/// Existing references owed by one new entry in the current writer.
+/// An outgoing reference can pay for one incoming reference to the
+/// same object. The first retirement consumes the pending increment.
+/// Subsequent retirements see the live row and decrement it normally.
+#[must_use = "apply before capacity eviction or commit"]
+#[derive(Default)]
+pub struct PendingLinks {
+    pub stored: u64,
+    increments: Vec<(Digest, ObjectRow)>,
+}
+
 /// New digests for one entry. Both publishers deduplicate their inputs
 /// and check which objects are missing under the writer. Install each new
 /// row with its first reference and charge the totals once per entry.
 #[derive(Default)]
 pub struct NewObjects {
     pub sizes: HashMap<Digest, u64>,
+    existing: Vec<(Digest, ObjectRow)>,
     stored: i64,
     logical: i64,
     raw: i64,
 }
 
 impl NewObjects {
+    /// Keep the rows the local missing-object check already read. No
+    /// other writer can change them between this check and linking.
+    pub fn check(&mut self, rw: &RwTxn<'_>, tables: &Tables, digest: &Digest) -> Result<bool> {
+        let Some(bytes) = rw.get(tables.objects, digest)? else {
+            return Ok(false);
+        };
+        if self.existing.len() < MAX_PENDING_LINKS {
+            let row = ObjectRow::decode(bytes).context("invalid object row")?;
+            self.existing.push((*digest, row));
+        }
+        Ok(true)
+    }
+
     pub fn insert(
         &mut self,
         rw: &mut RwTxn<'_>,
@@ -995,31 +1040,46 @@ impl NewObjects {
     /// rows need a read and a refcount increment. A missing object or
     /// inconsistent set of links aborts the entire publication.
     pub fn link_entry_outputs(
-        &self,
+        &mut self,
         rw: &mut RwTxn<'_>,
         tables: &Tables,
         entry_id: u64,
         digests: &[Digest],
-    ) -> Result<Option<u64>> {
-        let mut total_stored = 0u64;
+    ) -> Result<Option<PendingLinks>> {
+        let mut links = PendingLinks {
+            increments: std::mem::take(&mut self.existing),
+            ..Default::default()
+        };
+        let checked = links.increments.len();
+        let mut reused = 0;
         let mut linked = 0;
         for digest in digests {
             let stored = if let Some(&stored) = self.sizes.get(digest) {
                 linked += 1;
                 stored
+            } else if reused < checked {
+                let (key, row) = &mut links.increments[reused];
+                anyhow::ensure!(key == digest, "out-of-order checked object");
+                reused += 1;
+                row.refcount = row.refcount.saturating_add(1);
+                row.stored
             } else {
-                let Some(mut obj) = rw.get(tables.objects, digest)?.and_then(ObjectRow::decode)
+                let Some(mut row) = rw.get(tables.objects, digest)?.and_then(ObjectRow::decode)
                 else {
                     return Ok(None);
                 };
-                obj.refcount = obj.refcount.saturating_add(1);
-                rw.put(tables.objects, digest, &obj.encode())?;
-                obj.stored
+                row.refcount = row.refcount.saturating_add(1);
+                if links.increments.len() < MAX_PENDING_LINKS {
+                    links.increments.push((*digest, row));
+                } else {
+                    rw.put(tables.objects, digest, &row.encode())?;
+                }
+                row.stored
             };
-            total_stored = total_stored.saturating_add(stored);
+            links.stored = links.stored.saturating_add(stored);
         }
         anyhow::ensure!(
-            linked == self.sizes.len(),
+            linked == self.sizes.len() && reused == checked,
             "unreferenced object during publication"
         );
         if linked != 0 {
@@ -1035,7 +1095,7 @@ impl NewObjects {
             &entry_id.to_be_bytes(),
             digests.as_flattened(),
         )?;
-        Ok(Some(total_stored))
+        Ok(Some(links))
     }
 }
 
@@ -1102,6 +1162,16 @@ pub(crate) fn remove_entry_with(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
     key: &Digest,
+    orphan: impl FnMut(&Digest, &ObjectRow) -> Result<()>,
+) -> Result<bool> {
+    remove_entry(rw, tables, key, &mut HashMap::new(), orphan)
+}
+
+fn remove_entry(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    key: &Digest,
+    links: &mut HashMap<Digest, ObjectRow>,
     mut orphan: impl FnMut(&Digest, &ObjectRow) -> Result<()>,
 ) -> Result<bool> {
     let Some(row) = rw.get(tables.entries, key)?.and_then(EntryRow::decode) else {
@@ -1129,6 +1199,9 @@ pub(crate) fn remove_entry_with(
     let mut raw_delta = 0i64;
     let mut obj_count_delta = 0i64;
     for chunk in outputs_blob.as_chunks::<32>().0 {
+        if links.remove(chunk).is_some() {
+            continue;
+        }
         let digest: Digest = *chunk;
         let Some(obj) = rw.get(tables.objects, &digest)?.and_then(ObjectRow::decode) else {
             continue;
@@ -1285,6 +1358,8 @@ pub struct Removals {
     pub force_sync: bool,
     elapsed: Duration,
     unlinks: u64,
+    transferred: u64,
+    link_time: Duration,
     unlink_time: Duration,
     files: Option<Box<PendingUnlinks>>,
 }
@@ -1293,7 +1368,7 @@ impl Removals {
     pub fn retire(rw: &mut RwTxn<'_>, tables: &Tables, dir: &Path, key: &Digest) -> Result<Self> {
         let started = Instant::now();
         let mut removed = Self::default();
-        removed.remove(rw, tables, dir, key)?;
+        removed.remove(rw, tables, dir, key, &mut HashMap::new())?;
         removed.elapsed = started.elapsed();
         Ok(removed)
     }
@@ -1304,8 +1379,9 @@ impl Removals {
         tables: &Tables,
         dir: &Path,
         key: &Digest,
+        links: &mut HashMap<Digest, ObjectRow>,
     ) -> Result<bool> {
-        let removed = remove_entry_with(rw, tables, key, |digest, obj| {
+        let removed = remove_entry(rw, tables, key, links, |digest, obj| {
             let files = self.files.get_or_insert_with(|| {
                 Box::new(PendingUnlinks {
                     dir: dir.to_owned(),
@@ -1326,8 +1402,8 @@ impl Removals {
         tables: &Tables,
         dir: &Path,
         recipe: &Digest,
-        published: &Digest,
-        earlier: &[crate::cas::Candidate],
+        (published, earlier): (&Digest, &[crate::cas::Candidate]),
+        links: &mut HashMap<Digest, ObjectRow>,
     ) -> Result<()> {
         let started = Instant::now();
         for old in earlier {
@@ -1337,7 +1413,7 @@ impl Removals {
                     .and_then(EntryRow::decode)
                     .is_some_and(|row| &row.recipe == recipe)
             {
-                self.remove(rw, tables, dir, &old.key)?;
+                self.remove(rw, tables, dir, &old.key, links)?;
             }
         }
         self.elapsed += started.elapsed();
@@ -1354,40 +1430,86 @@ impl Removals {
     }
 }
 
-/// Enforce the per-recipe `VARIANTS` cap by dropping oldest entries beyond `keep`.
-pub fn trim_recipe_variants(
-    rw: &mut RwTxn<'_>,
-    tables: &Tables,
-    dir: &Path,
-    recipe: &Digest,
-    keep: usize,
-) -> Result<Removals> {
-    let started = Instant::now();
-    let mut result = Removals::default();
-    let mut surplus = Vec::new();
-    {
-        let mut seek = [0u8; 48];
-        seek[0..32].copy_from_slice(recipe);
-        let mut cur = rw.cursor(tables.entries_by_recipe)?;
-        let mut item = cur.set_range(&seek)?;
-        let mut count = 0usize;
-        while let Some((k, v)) = item {
-            if k.len() != 48 || &k[0..32] != recipe {
-                break;
-            }
-            count += 1;
-            if count > keep && v.len() == 40 {
-                let key: Digest = v[0..32].try_into().unwrap();
-                surplus.push(key);
-            }
-            item = cur.next()?;
+impl PendingLinks {
+    fn apply(
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        increments: impl IntoIterator<Item = (Digest, ObjectRow)>,
+    ) -> Result<Duration> {
+        let started = Instant::now();
+        for (digest, row) in increments {
+            rw.put(tables.objects, &digest, &row.encode())?;
         }
+        Ok(started.elapsed())
     }
-    for key in surplus {
-        result.remove(rw, tables, dir, &key)?;
+
+    /// Drop the oldest entries beyond `keep` and complete the entry's
+    /// references in the same transaction. Nothing else can change the
+    /// buffered rows between the missing-object check and this point.
+    pub fn trim_recipe_variants(
+        self,
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        dir: &Path,
+        recipe: &Digest,
+        keep: usize,
+        replace: Option<(&Digest, &[crate::cas::Candidate])>,
+    ) -> Result<Removals> {
+        let started = Instant::now();
+        let mut result = Removals::default();
+        let mut surplus = Vec::new();
+        {
+            let mut seek = [0u8; 48];
+            seek[0..32].copy_from_slice(recipe);
+            let mut cur = rw.cursor(tables.entries_by_recipe)?;
+            let mut item = cur.set_range(&seek)?;
+            let mut count = 0usize;
+            while let Some((k, v)) = item {
+                if k.len() != 48 || &k[0..32] != recipe {
+                    break;
+                }
+                count += 1;
+                if count > keep && v.len() == 40 {
+                    let key: Digest = v[0..32].try_into().unwrap();
+                    surplus.push(key);
+                }
+                item = cur.next()?;
+            }
+        }
+        let pending = self.increments.len();
+        // The usual publication retires nothing. Keep that path as a
+        // sequential walk over the checked rows, without hashing them.
+        if surplus.is_empty() && replace.is_none() {
+            result.elapsed = started.elapsed();
+            if pending > 0 {
+                result.link_time = Self::apply(rw, tables, self.increments)?;
+            }
+            return Ok(result);
+        }
+        let mut transfers: HashMap<_, _> = self.increments.into_iter().collect();
+        for key in surplus {
+            result.remove(rw, tables, dir, &key, &mut transfers)?;
+        }
+        result.elapsed = started.elapsed();
+        if let Some((published, earlier)) = replace
+            && !earlier.is_empty()
+            && rw.exists(tables.entries, published)?
+        {
+            result.replace_state(
+                rw,
+                tables,
+                dir,
+                recipe,
+                (published, earlier),
+                &mut transfers,
+            )?;
+        }
+        result.transferred = (pending - transfers.len()) as u64;
+        if !transfers.is_empty() {
+            result.link_time = Self::apply(rw, tables, transfers)?;
+        }
+        Ok(result)
     }
-    result.elapsed = started.elapsed();
-    Ok(result)
 }
 
 /// Keep the hard ceiling in every publication. Once under it, share
@@ -1503,7 +1625,7 @@ pub fn evict_entries(
                 now_us,
                 "a prior result was evicted for cache capacity",
             )?;
-            if result.remove(rw, tables, dir, &key)? {
+            if result.remove(rw, tables, dir, &key, &mut HashMap::new())? {
                 put_evicted_key(rw, tables, &key, now_us)?;
                 removed_any = true;
             }
@@ -1708,6 +1830,113 @@ pub fn aux_put(
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn a_replacement_inherits_each_shared_object_reference_only_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let mut rw = env.begin_rw()?;
+        let a = [1; 32];
+        let b = [2; 32];
+        let c = [3; 32];
+        let publish = |rw: &mut RwTxn<'_>,
+                       key: u8,
+                       recipe: u8,
+                       time,
+                       digests: &[Digest],
+                       keep|
+         -> Result<_> {
+            let recipe = [recipe; 32];
+            let id = insert_entry(rw, &tables, &[key; 32], &recipe, time, 1, &[], &[])?;
+            let mut new = NewObjects::default();
+            for digest in digests {
+                if !rw.exists(tables.objects, digest)? {
+                    new.insert(rw, &tables, digest, 42, 23, true)?;
+                }
+            }
+            add_counter(rw, &tables, b"bytes", ENTRY_OVERHEAD as i64 + new.stored)?;
+            let links = new.link_entry_outputs(rw, &tables, id, digests)?.unwrap();
+            assert_eq!(links.stored, 23 * digests.len() as u64);
+            links.trim_recipe_variants(rw, &tables, dir, &recipe, keep, None)
+        };
+        let refs = |rw: &RwTxn<'_>| {
+            [a, b, c].map(|digest| {
+                rw.get(tables.objects, &digest)
+                    .unwrap()
+                    .and_then(ObjectRow::decode)
+                    .map_or(0, |row| row.refcount)
+            })
+        };
+        assert_eq!(publish(&mut rw, 10, 8, 1, &[a, c], 1)?.entries, 0);
+        assert_eq!(publish(&mut rw, 11, 9, 2, &[a, b], 2)?.entries, 0);
+        assert_eq!(publish(&mut rw, 12, 9, 3, &[a, b], 2)?.entries, 0);
+        assert_eq!(refs(&rw), [3, 2, 1]);
+        // Two outgoing entries both own A and B. Only A is carried
+        // over, B becomes an orphan, and C gains a second reference.
+        let trim = publish(&mut rw, 13, 9, 4, &[a, c], 1)?;
+        assert_eq!((trim.entries, trim.transferred, trim.unlinks), (2, 1, 1));
+        assert_eq!(refs(&rw), [2, 0, 2]);
+        // With a clock step, the new entry may itself be the victim.
+        let trim = publish(&mut rw, 14, 9, 1, &[a, c], 1)?;
+        assert_eq!((trim.entries, trim.transferred, trim.unlinks), (1, 2, 0));
+        assert!(!rw.exists(tables.entries, &[14; 32])?);
+        assert_eq!(refs(&rw), [2, 0, 2]);
+        // A capacity trim in this very transaction must see the final counts.
+        let removed = evict_entries(&mut rw, &tables, dir, 0, 0, 5)?;
+        assert_eq!((removed.entries, removed.unlinks), (2, 2));
+        assert_eq!(refs(&rw), [0, 0, 0]);
+        assert_eq!(usage_rw(&rw, &tables)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn references_over_the_buffer_limit_still_balance_after_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (env, tables) = open_index(dir.path())?;
+        let mut rw = env.begin_rw()?;
+        let recipe = [5; 32];
+        let digests: Vec<Digest> = (0..=MAX_PENDING_LINKS)
+            .map(|n| {
+                let mut d = [0; 32];
+                d[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                d
+            })
+            .collect();
+        for i in [1, 2] {
+            let id = insert_entry(&mut rw, &tables, &[i; 32], &recipe, i.into(), 1, &[], &[])?;
+            let mut objects = NewObjects::default();
+            if i == 1 {
+                for digest in &digests {
+                    objects.insert(&mut rw, &tables, digest, 8, 8, false)?;
+                }
+            }
+            add_counter(
+                &mut rw,
+                &tables,
+                b"bytes",
+                ENTRY_OVERHEAD as i64 + objects.stored,
+            )?;
+            let links = objects
+                .link_entry_outputs(&mut rw, &tables, id, &digests)?
+                .unwrap();
+            let trimmed =
+                links.trim_recipe_variants(&mut rw, &tables, dir.path(), &recipe, 1, None)?;
+            assert_eq!(
+                trimmed.transferred,
+                if i == 1 { 0 } else { MAX_PENDING_LINKS as u64 }
+            );
+            assert_eq!(trimmed.unlinks, 0);
+        }
+        for d in [&digests[0], digests.last().unwrap()] {
+            let row = rw
+                .get(tables.objects, d)?
+                .and_then(ObjectRow::decode)
+                .unwrap();
+            assert_eq!(row.refcount, 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn auxiliary_churn_keeps_a_bounded_set_of_recent_test_selections() {

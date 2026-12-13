@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Reuse the object rows checked under the writer and cancel matching reference changes during variant and saved-state replacement. Measure transfers, trim work, unlinks and deferred closes across processes.
+- [ ] Bound optional capacity trimming by the number of files it retires. Measure the tradeoff between shorter writer holds and repeated scans of the eviction window.
+
 - [x] Recheck unverified fingerprints during a repeat of the same test selection. Exercise a new dependency with an old source timestamp and an API change that previously stopped compilation before the final recheck.
 - [ ] Measure rechecks after manifest edits on large shared workspaces. Separate inherited freshness decisions, newly selected units and failed compilations.
 
