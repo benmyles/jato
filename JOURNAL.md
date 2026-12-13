@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.98
+
+An ordinary run replayed a test that passed only under `JATO_CACHE_TESTS=0`. Four changes to visible settings produced false passes on both 0.22.69 and 0.22.97. A forced Cargo environment value could also turn replay back on inside the serial runner. Pass the caller's decision to that runner and skip executable hashing for test lookup, observation and result publication on forced runs. Keep the existing scheduling and output handling. Exclude private dispatch fields from both the child and the test key. Retire only previous test passes.
+
+Kept a 0.22.69 cache and target in three isolated Git projects. Direct, serial and parallel tests each caught all four failures on both repeats, agreed with fresh Cargo and passed the unchanged control. On a separate test that checked 4,096 files, compared optimized binaries with a private cache and Git project each, dev profile, two Cargo jobs, incremental off, Rust 1.100.1, 64 logical CPUs, x86_64 Linux 7.3.4, Btrfs, load 137–141. After two warmups, the median of 16 alternating forced pairs fell from 204 to 78 ms. All 16 were faster. The forced runs stored zero passes, down from 18 including warmups. The first ordinary invocation now runs the test and records a pass, which served the next repeat.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 278 unit tests, 302 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.97
 
 A source edit with five other checkouts in the shared cache opened up to three extra records just to keep them ready for a partial restore. Read the first record for the miss reason. Use the existing location hint to skip later exact lookups. Preserve every candidate for partial restores, which verify each record when they need it. A cleaned target with five newer checkout builds still reused its own library.

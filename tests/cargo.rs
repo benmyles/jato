@@ -9706,18 +9706,103 @@ fn check_tail() {
     success(p.command().args(["test", "--test", "prefix", "light"]));
     assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
 
-    // The limit controls recording on a miss. Forced runs still execute.
+    // A limit change is visible to the test. With a zero limit the new
+    // invocation executes without observation. Forced runs still execute.
     let args = ["test", "--test", "prefix", "light"];
     success(p.command().env("JATO_TEST_EVENT_LIMIT", "0").args(args));
-    assert_eq!(p.count("test_hit"), 2);
+    assert_eq!(p.count("test_hit"), 1);
+    assert_eq!(p.count("test_unobserved"), 3);
     success(
         p.command()
             .env("JATO_TEST_EVENT_LIMIT", "0")
             .env("JATO_CACHE_TESTS", "0")
             .args(args),
     );
-    assert_eq!(p.count("test_unobserved"), 3);
+    assert_eq!(p.count("test_unobserved"), 4);
     assert_eq!(p.count("test_stored"), 1);
+    success(p.command().args(args));
+    assert_eq!(p.count("test_hit"), 2);
+}
+
+#[test]
+fn a_forced_test_pass_cannot_answer_an_ordinary_run() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("tests/settings.rs"),
+        r#"
+#[test]
+fn forced() { assert_eq!(std::env::var("JATO_CACHE_TESTS").as_deref(), Ok("0")); }
+#[test]
+fn visible() { assert_eq!(std::env::var("JATO_CASE").as_deref(), Ok("green")); }
+"#,
+    );
+    for workers in ["0", "2"] {
+        let run = |filter: &str| {
+            let mut c = p.command();
+            c.env_remove("JATO_CASE")
+                .env("JATO_DIRECT_TEST", "0")
+                .env("JATO_DIRECT_EXEC", "0")
+                .env("JATO_PARALLEL_TESTS", workers)
+                .args(["test", "--test", "settings", filter]);
+            c
+        };
+        let stored = p.count("test_stored");
+        success(run("forced").env("JATO_CACHE_TESTS", "0"));
+        let ordinary = run("forced").output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&ordinary.stdout).contains("forced ... FAILED"),
+            "{ordinary:?}"
+        );
+        assert!(!ordinary.status.success());
+        assert_eq!(p.count("test_stored"), stored);
+
+        success(run("visible").env("JATO_CASE", "green"));
+        let hits = p.count("test_hit");
+        success(run("visible").env("JATO_CASE", "green"));
+        assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+        let red = run("visible").env("JATO_CASE", "red").output().unwrap();
+        assert!(!red.status.success(), "{red:?}");
+        assert_eq!(p.count("test_hit"), hits + 1);
+    }
+}
+
+#[test]
+fn cargo_env_cannot_enable_test_replay_for_a_forced_caller() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[env]\nJATO_CACHE_TESTS={value='1',force=true}\n",
+    );
+    write(
+        p.root.join("tests/override.rs"),
+        r#"#[test] fn reads_config() {
+            assert_eq!(std::env::var("JATO_CACHE_TESTS").as_deref(), Ok("1"));
+        }"#,
+    );
+    for workers in ["0", "2"] {
+        let run = || {
+            let mut c = p.command();
+            c.env("JATO_DIRECT_TEST", "0")
+                .env("JATO_DIRECT_EXEC", "0")
+                .env("JATO_PARALLEL_TESTS", workers)
+                .args(["test", "--test", "override"]);
+            c
+        };
+        success(&mut run());
+        let hits = p.count("test_hit");
+        let forced = p.count("test_forced");
+        success(run().env("JATO_CACHE_TESTS", "0"));
+        assert_eq!(p.count("test_hit"), hits);
+        assert_eq!(p.count("test_forced"), forced + 1);
+        success(&mut run());
+        assert_eq!(p.count("test_hit"), hits + 1);
+    }
 }
 
 /// `JATO_CACHE_TESTS=0` runs every test binary and replays no cached pass,
@@ -9750,6 +9835,8 @@ fn forced_ok_{i}() {{
     success(p.command().args(args));
     let hits = p.count("test_hit");
     let misses = p.count("test_miss");
+    let stored = p.count("test_stored");
+    let unobserved = p.count("test_unobserved");
     let out = success(
         p.command()
             .env("JATO_CACHE_TESTS", "0")
@@ -9771,6 +9858,8 @@ fn forced_ok_{i}() {{
         "a forced run didn't run every test binary: {}",
         p.stats()
     );
+    assert_eq!(p.count("test_stored"), stored);
+    assert_eq!(p.count("test_unobserved"), unobserved + 3);
     // (The runner, not Cargo, ran them, and it had more than one worker.)
     let said = String::from_utf8_lossy(&out.stderr);
     let binaries = said
@@ -12962,12 +13051,16 @@ fn a_passing_test_replays_after_removing_jatos_own_compiler_directory_from_path(
     let p = Project::new();
     write(
         p.root.join("tests/env.rs"),
-        "#[test] fn pass() { assert!(std::env::var_os(\"PATH\").is_some()); }",
+        r#"#[test] fn pass() {
+            assert!(std::env::var_os("JATO_STAND_INS").is_none());
+            assert_eq!(std::env::var_os("PATH"), std::env::var_os("EXPECTED_PATH"));
+        }"#,
     );
     let run = |tools: &str| {
         success(
             p.command()
                 .env("JATO_TOOLS", tools)
+                .env("EXPECTED_PATH", std::env::var_os("PATH").unwrap())
                 .args(["test", "--test", "env"]),
         )
     };
@@ -12975,9 +13068,14 @@ fn a_passing_test_replays_after_removing_jatos_own_compiler_directory_from_path(
     let stored = p.count("test_stored");
     let hits = p.count("test_hit");
     assert!(stored > 0, "{}", p.stats());
-    run("0");
+    run("1");
     assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
-    assert_eq!(p.count("test_stored"), stored);
+    // The compiler directory is gone in both cases. JATO_TOOLS itself
+    // is still visible to the executable, so the first switch runs it.
+    run("0");
+    assert_eq!(p.count("test_stored"), stored + 1);
+    run("0");
+    assert_eq!(p.count("test_hit"), hits + 2, "{}", p.stats());
 }
 
 #[test]

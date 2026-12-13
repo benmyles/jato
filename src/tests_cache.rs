@@ -34,11 +34,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-// Earlier records could replay a pass in a different working directory.
+// Earlier records could replay a forced pass or ignore a change to a JATO_ variable.
 const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v11 arm64 open flags"
+    "jato test result v12 arm64 open flags"
 } else {
-    "jato test result v11"
+    "jato test result v12"
 };
 const TEST_STEM_BACKOFF_DEFAULT_SECS: u64 = 86_400;
 const DONE: u8 = 0;
@@ -489,8 +489,17 @@ struct TestRequest {
     env: Env,
 }
 
+// Only Jato's private dispatch fields disappear before the test starts.
+// The caller's other JATO_ variables can be read without a file access.
+fn dispatch_field(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"JATO_TEST_SESSION" | b"JATO_TEST_PARALLEL" | b"JATO_WHY_RUN" | b"JATO_BUILD_GROUP"
+    )
+}
+
 fn excluded_env(name: &[u8]) -> bool {
-    name.starts_with(b"JATO_")
+    dispatch_field(name)
         || name == b"LD_PRELOAD"
         || name == b"PWD"
         || name == b"OLDPWD"
@@ -741,12 +750,7 @@ fn test_command(req: &TestRequest, runner_var: &str) -> Command {
     let mut cmd = Command::new(&req.binary);
     cmd.args(&req.args).current_dir(&req.cwd).env_clear();
     for (k, v) in &req.env {
-        if k != "JATO_TEST_SESSION"
-            && k != "JATO_TEST_PARALLEL"
-            && k != "JATO_WHY_RUN"
-            && k != "JATO_BUILD_GROUP"
-            && k != runner_var
-        {
+        if !dispatch_field(k.as_bytes()) && k != runner_var {
             cmd.env(k, v);
         }
     }
@@ -1070,26 +1074,31 @@ fn run_one(
     store: &mut Store,
     runner_var: &str,
     stream: bool,
+    replay: bool,
 ) -> Result<Outcome> {
     let label = test_label(&req.binary);
-    let replay = replays();
+    // A forced result cannot answer an ordinary invocation. Keep the
+    // parallel runner, but skip hashing, observing and storing the pass.
+    if !replay {
+        store.count("test_forced", 1);
+        return run_direct(
+            req,
+            runner_var,
+            stream,
+            store,
+            "forced by JATO_CACHE_TESTS=0",
+        );
+    }
     let limit = env::var("JATO_TEST_EVENT_LIMIT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(32_768);
-    if !replay {
-        store.count("test_forced", 1);
-        crate::why::event(&label, "forced by JATO_CACHE_TESTS=0");
-        if limit == 0 {
-            return run_direct(req, runner_var, stream, store, "test observation disabled");
-        }
-    }
     let roots = test_roots(req);
     let meta = fs::metadata(&req.binary)
         .with_context(|| format!("examining test binary {}", req.binary.display()))?;
     let binary_digest = store.digest_known(&req.binary, Stamp::of(&meta))?;
     let recipe = test_recipe(req, &binary_digest);
-    if replay && let Ok(Some(hit)) = lookup_test(req, &roots, &recipe, store) {
+    if let Ok(Some(hit)) = lookup_test(req, &roots, &recipe, store) {
         if stream {
             let _ = io::stdout().write_all(&hit.stdout);
             let _ = io::stderr().write_all(&hit.stderr);
@@ -1343,6 +1352,9 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
             Ok(code)
         }
         RUN_SYNC => {
+            // Cargo's [env] can set JATO_CACHE_TESTS in this process.
+            // Honor the decision made by the original caller.
+            let replay = r.byte()? != 0;
             let runner_var = String::from_utf8_lossy(r.bytes()?).into_owned();
             let req = TestRequest {
                 cwd: env::current_dir()?,
@@ -1351,7 +1363,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 env: vars,
             };
             let mut store = Store::open()?;
-            let outcome = run_one(&req, &mut store, &runner_var, true)?;
+            let outcome = run_one(&req, &mut store, &runner_var, true, replay)?;
             store.flush();
             Ok(outcome.code)
         }
@@ -1420,7 +1432,7 @@ impl Pool {
             } else {
                 let run = match self.open_store() {
                     Ok(mut store) => {
-                        let result = run_one(&req, &mut store, &self.runner_var, false);
+                        let result = run_one(&req, &mut store, &self.runner_var, false, replays());
                         self.return_store(store);
                         result
                     }
@@ -1573,7 +1585,7 @@ pub(crate) fn run_single_direct(
         args: test_args,
         env: req_env,
     };
-    let outcome = run_one(&req, &mut store, &runner_var, true)?;
+    let outcome = run_one(&req, &mut store, &runner_var, true, replays())?;
     store.count("direct_exec", 1);
     store.settle();
     Ok(Some(outcome.code))
@@ -1718,7 +1730,8 @@ pub fn run(
         let rv = runner_var.clone();
         let accept = std::thread::spawn(move || {
             let mut binding = None;
-            let mut store = Store::open().ok();
+            let replay = replays();
+            let mut store = if replay { Store::open().ok() } else { None };
             for mut stream in listener.incoming().flatten() {
                 if stopping.load(Ordering::Acquire) {
                     break;
@@ -1730,9 +1743,7 @@ pub fn run(
                     continue;
                 };
                 binding = observe(&req);
-                if replays()
-                    && let Some(store) = store.as_mut()
-                {
+                if let Some(store) = store.as_mut() {
                     let roots = test_roots(&req);
                     if let Ok(meta) = fs::metadata(&req.binary)
                         && let Ok(digest) = store.digest_known(&req.binary, Stamp::of(&meta))
@@ -1749,7 +1760,7 @@ pub fn run(
                         }
                     }
                 }
-                let mut w = Writer(vec![RUN_SYNC]);
+                let mut w = Writer(vec![RUN_SYNC, u8::from(replay)]);
                 w.bytes(rv.as_bytes());
                 let _ = wire::send(&mut stream, &w.0);
             }
@@ -2287,6 +2298,8 @@ test-threads = 3
             b"GPG_TTY",
             b"TERM_SESSION_ID",
             b"TMUX_PANE",
+            b"JATO_TEST_SESSION",
+            b"JATO_WHY_RUN",
         ] {
             assert!(
                 excluded_env(ephemeral),
@@ -2294,7 +2307,13 @@ test-threads = 3
                 String::from_utf8_lossy(ephemeral)
             );
         }
-        for real in [&b"DATABASE_URL"[..], b"RUST_LOG", b"APP_ENV"] {
+        for real in [
+            &b"DATABASE_URL"[..],
+            b"RUST_LOG",
+            b"APP_ENV",
+            b"JATO_CACHE_TESTS",
+            b"JATO_CASE",
+        ] {
             assert!(
                 !excluded_env(real),
                 "{} must stay in test recipes",

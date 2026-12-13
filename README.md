@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Live test runs in 0.22.98
+
+Use `JATO_CACHE_TESTS=0 jato test` to run every selected test binary live. Jato can still reuse a build and run test binaries in parallel. It skips test observation and leaves no test result to replay. Cargo's `[env]` settings still reach the test program, even when they give it a different value for this switch.
+
+Earlier versions could replay a pass after a change to a `JATO_` setting that a test or helper reads at runtime. Repeat any affected tests. Keep your target and cache. This upgrade retires old test passes while retaining builds.
+
 ## Shared checkouts in 0.22.97
 
 When a whole build misses, Jato still reports the first mismatch. During exact lookup, it now skips later records known to require a different checkout or target. A partial restore still considers those builds and checks the records it uses.
@@ -750,7 +756,7 @@ Run `jato sweep --dry-run --json` from your usual cache to see candidate paths a
 | `JATO_RA_TARGET_MAX_AGE` | `259200` (3 d) | Idle expiry (seconds) for abandoned shared analyzer targets (`0` disables) |
 | `JATO_RA_IDLE_SECS` | `1800` | Idle timeout before hibernating a shared `rust-analyzer` backend |
 | `JATO_RA_CHECK_ON_SAVE` | Enabled | Set `0` to disable background Cargo check-on-save in shared analyzer clients |
-| `JATO_CACHE_TESTS` | Enabled | Set `0` to run every test binary live while keeping parallel execution |
+| `JATO_CACHE_TESTS` | Enabled | Set `0` to run test binaries live without observing or caching test results. Keeps build reuse and parallel execution. |
 | `JATO_PARALLEL_TESTS` | Auto | Max concurrent test binaries (`0`/`1` runs serially; also configurable in `[workspace.metadata.jato]`) |
 | `JATO_CACHE_SCRIPTS` | Enabled | Set `0` to disable build-script caching |
 | `JATO_TOOLS` | Enabled | Set `0` to disable C/C++/asm compiler caching inside build scripts |

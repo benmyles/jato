@@ -96,7 +96,8 @@ env = dict(
     JATO_WHOLE_BUILDS="0",
     JATO_BUSY="0",
     JATO_EDIT_WINDOW="0",
-    JATO_CACHE_TESTS="0",
+    # Marker paths are distinct. Exercise the observer on positive limits.
+    JATO_CACHE_TESTS="1",
     CARGO=sys.argv[3],
 )
 for key in ("JATO_SESSION", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS",

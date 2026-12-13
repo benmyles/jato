@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Include caller-visible Jato settings in test pass keys. Keep forced suites parallel and free of test observation even when Cargo supplies a conflicting value to the runner.
+- [ ] Measure test recording avoided in large forced suites and check how often runtime settings vary between ordinary runs.
+
 - [x] Defer reading location-bound records during exact lookup after the first candidate. Retain partial restores across six checkouts and report skipped records.
 - [ ] Compare skipped exact lookups and eventual partial-restore reads on large edits with competing checkout histories.
 

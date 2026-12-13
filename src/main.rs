@@ -297,7 +297,7 @@ Environment
   JATO_REMOTE_READONLY=1
                       Pull from remote cache without pushing local results
   JATO_REMOTE_TOKEN   Bearer token for HTTP remote cache Authorization header
-  JATO_CACHE_TESTS=0  Run every test binary, replaying no cached pass
+  JATO_CACHE_TESTS=0  Run every test binary without observing or caching test results
   JATO_TEST_EVENT_LIMIT  Observer events per test miss (default 32768, 0 runs misses directly)
   JATO_TEST_BACKOFF   Seconds to run structurally uncacheable test binaries
                       unobserved after a miss (default 86400 = 24h; 0 disables)
