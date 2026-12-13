@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Focused tests in 0.22.83
+
+If your build depends on a custom `build.rustc-wrapper` in Cargo configuration or `--config`, run that check with Cargo. Jato through 0.22.83 can replace the configured driver.
+
+Jato now reads a small summary of each saved compiler plan when selecting a test. It unpacks the full plans for the requested test, possible companion programs and the libraries they can reach. It still verifies the selected plans and checks their inputs. Older plans remain usable and get summaries as Cargo replaces them. Keep the existing cache.
+
 ## Upgrading to 0.22.82
 
 **Rerun focused tests if you added or removed targets without changing the manifest.** Earlier versions could run an old integration test after Cargo would have rejected a newly added library or binary. Jato now checks the package layout before direct test execution. It captures that layout before starting the test, even when the test itself writes files.

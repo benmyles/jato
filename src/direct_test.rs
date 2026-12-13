@@ -74,7 +74,8 @@ use std::time::{Duration, SystemTime};
 const BUILD_PLAN_VERSION: u32 = 8;
 const BINDING_VERSION: u32 = 2;
 const UNIT_CACHE_VERSION: u32 = 6;
-const BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
+const SUMMARY_LIMIT: usize = 64 << 10;
+const LEGACY_BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
 const BINDING_MAGIC: &[u8; 4] = b"JTB1";
 
 /// Disjoint key prefixes inside `index-v3.mdbx`'s `check_plans` sub-DB
@@ -174,18 +175,105 @@ struct BuildPlan {
     exec_target: Option<ExecTarget>,
 }
 
-impl BuildPlan {
-    fn decode_indexed(bytes: &[u8], key: &[u8], root: &Path) -> Option<Self> {
-        let plan = Self::decode(bytes)?;
-        let id = plan.plan_key_hash();
+// Keep the small facts needed for selection with the compiler plan,
+// under the same transaction and checksum. No side index to maintain.
+// A selected plan must also reproduce this summary from its full body.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct PlanSummary {
+    id: [u8; 16],
+    lock: [u8; 8],
+    variant: [u8; 4],
+    recorded_at_secs: u64,
+    package_manifest: PathBuf,
+    package_digest: Option<Digest>,
+    package_name: String,
+    crate_root: PathBuf,
+    crate_name: String,
+    test_harness: bool,
+    library: bool,
+    produced_stem: String,
+}
+
+enum PlanBody<'a> {
+    Compressed(&'a [u8]),
+    Legacy(Box<BuildPlan>),
+}
+
+struct PlanRecord<'a> {
+    summary: PlanSummary,
+    body: PlanBody<'a>,
+}
+
+impl<'a> PlanRecord<'a> {
+    fn read(bytes: &'a [u8]) -> Option<Self> {
+        if let Some(body) = bytes.strip_prefix(LEGACY_BUILD_PLAN_MAGIC) {
+            let plan = BuildPlan::decode_body(body)?;
+            return Some(Self {
+                summary: plan.summary(),
+                body: PlanBody::Legacy(Box::new(plan)),
+            });
+        }
+        let mut record = crate::wire::Reader(bytes.strip_prefix(crate::command::BUILD_PLAN_EPOCH)?);
+        let expected = record.digest().ok()?;
+        if *blake3::hash(record.0).as_bytes() != expected {
+            return None;
+        }
+        let summary = record.bytes().ok()?;
+        if summary.len() > SUMMARY_LIMIT || record.0.is_empty() {
+            return None;
+        }
+        Some(Self {
+            summary: serde_json::from_slice(summary).ok()?,
+            body: PlanBody::Compressed(record.0),
+        })
+    }
+
+    fn indexed(bytes: &'a [u8], key: &[u8], root: &Path) -> Option<Self> {
+        let record = Self::read(bytes)?;
+        let info = &record.summary;
         let matches = match *key.first()? {
-            SCOPE_BUILD_WS => key == build_ws_key(root, &id),
-            SCOPE_BUILD_REPO => {
-                key == build_repo_key(root, &plan.lock_hash(), &id, &plan.repo_variant_hash())
-            }
+            SCOPE_BUILD_WS => key == build_ws_key(root, &info.id),
+            SCOPE_BUILD_REPO => key == build_repo_key(root, &info.lock, &info.id, &info.variant),
             _ => false,
         };
-        matches.then_some(plan)
+        matches.then_some(record)
+    }
+
+    fn into_plan(self) -> Option<BuildPlan> {
+        match self.body {
+            PlanBody::Legacy(plan) => Some(*plan),
+            PlanBody::Compressed(bytes) => {
+                let plan = BuildPlan::decode_body(bytes)?;
+                (plan.summary() == self.summary).then_some(plan)
+            }
+        }
+    }
+}
+
+impl BuildPlan {
+    fn library(&self) -> bool {
+        !self.test_harness && matches!(self.target_kind.as_str(), "lib" | "proc-macro")
+    }
+
+    fn summary(&self) -> PlanSummary {
+        PlanSummary {
+            id: self.plan_key_hash(),
+            lock: self.lock_hash(),
+            variant: self.repo_variant_hash(),
+            recorded_at_secs: self.recorded_at_secs,
+            package_manifest: self.package_manifest.clone(),
+            package_digest: package_digest(self),
+            package_name: self.package_name.clone(),
+            crate_root: self.crate_root.clone(),
+            crate_name: self.crate_name.clone(),
+            test_harness: self.test_harness,
+            library: self.library(),
+            produced_stem: self.produced_stem.clone(),
+        }
+    }
+
+    fn decode_indexed(bytes: &[u8], key: &[u8], root: &Path) -> Option<Self> {
+        PlanRecord::indexed(bytes, key, root)?.into_plan()
     }
 
     fn target_id_hash(&self) -> [u8; 16] {
@@ -253,14 +341,26 @@ impl BuildPlan {
         let mut comp = zstd::bulk::Compressor::new(1).ok()?;
         comp.include_checksum(true).ok()?;
         let compressed = comp.compress(&json).ok()?;
-        let mut out = Vec::with_capacity(4 + compressed.len());
-        out.extend_from_slice(BUILD_PLAN_MAGIC);
-        out.extend_from_slice(&compressed);
-        Some(out)
+        let info = serde_json::to_vec(&self.summary()).ok()?;
+        if info.len() > SUMMARY_LIMIT {
+            return None;
+        }
+        let mut out = crate::wire::Writer(Vec::with_capacity(40 + info.len() + compressed.len()));
+        out.0.extend_from_slice(crate::command::BUILD_PLAN_EPOCH);
+        out.0.resize(36, 0);
+        out.bytes(&info);
+        out.0.extend_from_slice(&compressed);
+        let hash = blake3::hash(&out.0[36..]);
+        out.0[4..36].copy_from_slice(hash.as_bytes());
+        Some(out.0)
     }
 
+    #[cfg(test)]
     fn decode(bytes: &[u8]) -> Option<Self> {
-        let rest = bytes.strip_prefix(BUILD_PLAN_MAGIC)?;
+        PlanRecord::read(bytes)?.into_plan()
+    }
+
+    fn decode_body(rest: &[u8]) -> Option<Self> {
         let raw = zstd::bulk::decompress(rest, 16 << 20).ok()?;
         let plan: Self = serde_json::from_slice(&raw).ok()?;
         let expected = if plan.required_overrides.is_empty() {
@@ -383,13 +483,14 @@ fn package_digest(plan: &BuildPlan) -> Option<Digest> {
 fn dependency_manifests(work: &Path, store: &Store) -> BTreeMap<PathBuf, Digest> {
     let mut manifests = BTreeMap::new();
     for (key, blob) in store.list_check_plan_entries(&build_ws_prefix(work)) {
-        let Some(plan) = BuildPlan::decode_indexed(&blob, &key, work) else {
+        let Some(record) = PlanRecord::indexed(&blob, &key, work) else {
             continue;
         };
+        let plan = record.summary;
         if plan.test_harness || manifests.contains_key(&plan.package_manifest) {
             continue;
         }
-        let Some(digest) = package_digest(&plan) else {
+        let Some(digest) = plan.package_digest else {
             continue;
         };
         if plan
@@ -673,7 +774,8 @@ fn prepare_build_plan(
                 }
                 continue;
             }
-            let ts = BuildPlan::decode_indexed(&v, &k, &git_dir).map_or(0, |p| p.recorded_at_secs);
+            let ts =
+                PlanRecord::indexed(&v, &k, &git_dir).map_or(0, |p| p.summary.recorded_at_secs);
             keep_others.push((ts, k));
         }
         let Some(encoded) = plan.encode() else {
@@ -1886,57 +1988,95 @@ fn load_workspace_build_plans(
     let lock_hash = git_dir
         .as_ref()
         .and_then(|_| workspace_lock_hash(workspace_root, stamps));
-    let mut local_records = HashSet::new();
-    for (key, blob) in store.list_check_plan_entries(&build_ws_prefix(workspace_root)) {
-        if let Some(plan) = BuildPlan::decode_indexed(&blob, &key, workspace_root)
-            && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
-            && workspace_root.join(&plan.crate_root).is_file()
-            && workspace_root.join(&plan.package_manifest).is_file()
-        {
-            // A relocated copy can pass a missing lockfile guard where
-            // the local one cannot. With a lockfile, the local copy
-            // wins every tie and can also use pinned artifacts.
-            if lock_hash.is_some() {
-                local_records.insert(blake3::hash(&blob));
+    let local = store.list_check_plan_entries(&build_ws_prefix(workspace_root));
+    let repo = git_dir
+        .as_deref()
+        .map(|git| {
+            if let Some(lock_hash) = lock_hash {
+                store.list_check_plan_entries(&build_repo_epoch_prefix(git, &lock_hash))
+            } else {
+                store.list_check_plan_entries(&build_repo_mode_prefix(git))
             }
-            candidates.push((false, plan));
-        }
-    }
-    if let Some(git_dir) = git_dir {
-        let blobs = if let Some(lock_hash) = lock_hash {
-            store.list_check_plan_entries(&build_repo_epoch_prefix(&git_dir, &lock_hash))
-        } else {
-            store.list_check_plan_entries(&build_repo_mode_prefix(&git_dir))
-        };
-        for (key, blob) in blobs {
-            if !local_records.is_empty() && local_records.contains(&blake3::hash(&blob)) {
+        })
+        .unwrap_or_default();
+    let mut local_records = HashSet::new();
+    let mut libraries = HashMap::<String, Vec<_>>::new();
+    for (relocated, root, records) in [
+        (false, workspace_root, &local),
+        (true, git_dir.as_deref().unwrap_or(workspace_root), &repo),
+    ] {
+        for (key, blob) in records {
+            if relocated && !local_records.is_empty() && local_records.contains(&blake3::hash(blob))
+            {
                 continue;
             }
-            if let Some(plan) = BuildPlan::decode_indexed(&blob, &key, &git_dir)
-                && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
-                && workspace_root.join(&plan.crate_root).is_file()
-                && workspace_root.join(&plan.package_manifest).is_file()
+            let Some(record) = PlanRecord::indexed(blob, key, root) else {
+                continue;
+            };
+            let info = &record.summary;
+            if now.saturating_sub(info.recorded_at_secs) > PLAN_MAX_AGE_SECS
+                || !workspace_root.join(&info.crate_root).is_file()
+                || !workspace_root.join(&info.package_manifest).is_file()
             {
-                candidates.push((true, plan));
+                continue;
+            }
+            // Even omitted targets supply aliases for rejecting unverified
+            // workspace dependencies.
+            workspace_crates.insert(info.crate_name.clone());
+            workspace_crates.insert(info.package_name.replace('-', "_"));
+            if info.test_harness && info.produced_stem != requested {
+                continue;
+            }
+            // Without a lockfile a relocated copy can still pass a
+            // missing lockfile guard where a local copy cannot.
+            if !relocated && lock_hash.is_some() {
+                local_records.insert(blake3::hash(blob));
+            }
+            if info.library && info.produced_stem != requested {
+                libraries
+                    .entry(info.produced_stem.clone())
+                    .or_default()
+                    .push((relocated, record));
+            } else if let Some(plan) = record.into_plan() {
+                candidates.push((relocated, plan));
             }
         }
     }
-    // A test harness is never a workspace library or a CARGO_BIN_EXE
-    // dependency. Keep the names for rejecting unverified workspace
-    // dependencies even when this invocation cannot run that harness.
-    let mut competing = HashMap::new();
-    candidates.retain(|(_, plan)| {
-        workspace_crates.insert(plan.crate_name.clone());
-        workspace_crates.insert(plan.package_name.replace('-', "_"));
-        if plan.test_harness && plan.produced_stem != requested {
-            return false;
+    // Start with every candidate for the requested harness and every
+    // potential CARGO_BIN_EXE. Follow both kinds of dependency evidence
+    // through *all* variants before ranking them. A stem leaves this
+    // map just once, including in cycles and diamond graphs.
+    let mut i = 0;
+    while i < candidates.len() && !libraries.is_empty() {
+        let plan = &candidates[i].1;
+        let stems = plan.externs.iter().map(|ext| ext.stem.as_str()).chain(
+            plan.target_deps
+                .iter()
+                .filter_map(|dep| artifact_crate_name(&dep.rel_path).map(|(stem, _)| stem)),
+        );
+        let mut found = Vec::new();
+        for stem in stems {
+            if let Some(mut variants) = libraries.remove(stem) {
+                found.append(&mut variants);
+            }
         }
+        for (relocated, record) in found {
+            if let Some(plan) = record.into_plan() {
+                candidates.push((relocated, plan));
+            }
+        }
+        i += 1;
+    }
+    drop(libraries);
+    drop(local);
+    drop(repo);
+    let mut competing = HashMap::new();
+    for (_, plan) in &candidates {
         competing
             .entry(plan.produced_stem.clone())
             .and_modify(|seen| *seen = true)
             .or_insert(false);
-        true
-    });
+    }
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut best: HashMap<([u8; 16], String), LoadedBuildPlan> = HashMap::new();
     let mut shared = crate::diag::SharedGuards::default();
@@ -3419,7 +3559,7 @@ pub fn try_run_direct_test(
     let mut bin_plans_by_pkg_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (idx, item) in loaded.iter().enumerate() {
         let p = &item.plan;
-        if !p.test_harness && matches!(p.target_kind.as_str(), "lib" | "proc-macro") {
+        if p.library() {
             let rank = (
                 item.guards_valid,
                 item.live_artifact_matches,
@@ -5345,6 +5485,121 @@ mod tests {
     }
 
     #[test]
+    fn selection_reaches_library_variants_and_keeps_unrelated_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        let store = Store::open_at(dir.path().join("cache")).unwrap();
+        let mut plan = sample_build_plan();
+        plan.recorded_at_secs = now_secs();
+        fs::create_dir_all(root.join("up/src")).unwrap();
+        fs::write(root.join(&plan.package_manifest), "").unwrap();
+        fs::write(root.join(&plan.crate_root), "").unwrap();
+        let record = |name: &str, mut plan: BuildPlan| {
+            plan.produced_stem = name.to_owned();
+            let key = build_ws_key(&root, &plan.plan_key_hash());
+            store.put_check_plans(&[(&key, &plan.encode().unwrap())]);
+        };
+        let mut other = plan.clone();
+        other.package_name = "another-package".into();
+        other.crate_name = "alias".into();
+        record("unrelated", other);
+        record("libleaf-0123456789abcdef", plan.clone());
+        let mut upstream = plan.clone();
+        upstream.target_deps.push(TargetDep {
+            rel_path: "debug/deps/libleaf-0123456789abcdef.rlib".into(),
+            digest: [3; 32],
+            rlib_digest: None,
+            size: 5,
+            mode: 0o644,
+        });
+        // Another checkout compiled the same stem with a different
+        // dependency. Both variants must participate before ranking.
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let git = crate::ra::git_common_dir(&root).unwrap();
+        record("alternate", plan.clone());
+        let mut variant = plan.clone();
+        variant.produced_stem = "middle".into();
+        variant.externs.push(PlanExtern {
+            name: "alternate".into(),
+            stem: "alternate".into(),
+            target_rel: "debug/deps/alternate.rlib".into(),
+        });
+        let key = build_repo_key(
+            &git,
+            &variant.lock_hash(),
+            &variant.plan_key_hash(),
+            &variant.repo_variant_hash(),
+        );
+        store.put_check_plans(&[(&key, &variant.encode().unwrap())]);
+        record("middle", upstream);
+        let mut selected = plan.clone();
+        selected.test_harness = true;
+        selected.externs.push(PlanExtern {
+            name: "up".into(),
+            stem: "middle".into(),
+            target_rel: "debug/deps/middle.rlib".into(),
+        });
+        record("focused", selected);
+        let mut aliases = HashSet::new();
+        let loaded = load_workspace_build_plans(
+            &store,
+            &root,
+            &root.join("target"),
+            "focused",
+            &mut aliases,
+        );
+        let mut stems = loaded
+            .iter()
+            .map(|l| l.plan.produced_stem.as_str())
+            .collect::<Vec<_>>();
+        stems.sort_unstable();
+        assert_eq!(
+            stems,
+            ["alternate", "focused", "libleaf-0123456789abcdef", "middle"]
+        );
+        assert!(aliases.contains("another_package") && aliases.contains("alias"));
+    }
+
+    #[test]
+    fn test_plan_summaries_cover_the_body_and_support_old_plans() {
+        let mut plan = sample_build_plan();
+        let root = Path::new("root");
+        let key = build_ws_key(root, &plan.plan_key_hash());
+        let mut bytes = plan.encode().unwrap();
+        let record = PlanRecord::indexed(&bytes, &key, root).unwrap();
+        assert!(matches!(record.body, PlanBody::Compressed(_)));
+        assert!(record.summary == plan.summary());
+        let legacy = [
+            LEGACY_BUILD_PLAN_MAGIC.as_slice(),
+            &zstd::bulk::compress(&serde_json::to_vec(&plan).unwrap(), 1).unwrap(),
+        ]
+        .concat();
+        let old = PlanRecord::indexed(&legacy, &key, root).unwrap();
+        assert!(old.summary == plan.summary());
+        assert_eq!(old.into_plan().unwrap().produced_stem, plan.produced_stem);
+
+        for offset in [0, 4, 36, 48, bytes.len() - 1] {
+            bytes[offset] ^= 1;
+            assert!(PlanRecord::indexed(&bytes, &key, root).is_none());
+            bytes[offset] ^= 1;
+        }
+        // Even a correctly checksummed record cannot supply another
+        // harness under this key.
+        let mut r = crate::wire::Reader(&bytes[36..]);
+        r.bytes().unwrap();
+        let len = bytes.len() - r.0.len();
+        bytes.truncate(len);
+        plan.produced_stem.push_str("-other");
+        let other = plan.encode().unwrap();
+        let mut r = crate::wire::Reader(&other[36..]);
+        r.bytes().unwrap();
+        bytes.extend_from_slice(r.0);
+        let hash = blake3::hash(&bytes[36..]);
+        bytes[4..36].copy_from_slice(hash.as_bytes());
+        assert!(BuildPlan::decode_indexed(&bytes, &key, root).is_none());
+    }
+
+    #[test]
     fn direct_tests_ignore_a_plan_filed_under_another_target_or_lock() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("work");
@@ -5357,8 +5612,15 @@ mod tests {
         fs::create_dir_all(root.join("up/src")).unwrap();
         fs::write(root.join(&plan.package_manifest), "").unwrap();
         fs::write(root.join(&plan.crate_root), "").unwrap();
-        let load =
-            || load_workspace_build_plans(&store, &root, &target, "suite", &mut HashSet::new());
+        let load = || {
+            load_workspace_build_plans(
+                &store,
+                &root,
+                &target,
+                &plan.produced_stem,
+                &mut HashSet::new(),
+            )
+        };
         let key = plan.plan_key_hash();
         let var = plan.repo_variant_hash();
         let wrong = [

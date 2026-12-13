@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.83
+
+Added a checksummed summary to the compressed test compiler plan. Verify its index identity and compare a selected summary with its decoded plan. Keep the original decoder for older records. Follow externs and observed target dependencies from the requested test and all possible companion binaries through every candidate variant before ranking. Retain the names of omitted targets so a missing workspace plan still causes a fallback.
+
+Measured development builds on Linux x86_64 Btrfs, EPYC 9354, 64 logical CPUs. In six alternating pairs of fresh test processes at load 128–139, a fixture with 40 libraries and 160 test targets, each with 240 artifact paths, took a median 798 to 15 ms to gather manifest evidence and 798 to 18 ms to select a test with no library edges. Median peak process RSS during selection fell from 21.4 to 17.3 MiB. For manifest collection it rose from 17.8 to 19.8 MiB. Stored bytes rose from 2,619,183 to 2,724,582.
+
+Compared against 0.22.82 in a Git workspace with 17 packages, 13 integration tests, separate targets and caches, and pass replay off. Primed with the workspace tests, then ran 12 alternating pairs of a focused test per condition. At load 132–216 median elapsed time fell from 253 to 193 ms after rewriting twelve unrelated 512 KiB tests and from 186 to 152 ms with no edits. Neither version opened those files. Both old and new records detected the changed leaf after upgrading and the assertion failed with status 101. Individual times varied widely on this busy host.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 264 unit tests, 284 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.82
 
 After a passing integration test, added a broken file in each automatic location in separate Git checkouts. Cargo rejected a new main, a binary in either layout and a new library. Previously all four repeated tests passed with pass replay disabled. Check names and file types in the selected package and carry the selection identity in the binding. Capture before handing control to the first runner, discard the binding on a second runner, and test a harness that adds its own binary in both runner modes. Cargo and Jato also agreed on the controls involving an unrelated test and a dependency’s binary.

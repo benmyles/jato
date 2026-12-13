@@ -86,6 +86,9 @@ pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v3
 // directory without selecting the same executable.
 // Bind the observed package layout and workspace dependency manifests.
 pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v4";
+// A checksummed selection summary precedes the same compressed plan.
+// Existing plans remain readable with a full decode.
+pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
 // Other compiler and whole-build records keep their existing meaning.
 pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 9;
