@@ -367,13 +367,19 @@ pub(crate) fn plan_input_value(stdout: &Digest, recipe: &Digest, key: &Digest) -
     value
 }
 
+fn previous_plan_inputs(
+    req: &ScriptRequest,
+    roots: &Roots,
+    store: &Store,
+) -> Option<(Digest, Vec<u8>)> {
+    let out = script_plan_key(req, roots)?;
+    let (_, value) = store.get_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &out)?;
+    (!value.is_empty()).then_some((out, value))
+}
+
 pub(crate) fn forget_plan_inputs(req: &ScriptRequest, roots: &Roots, store: &Store) {
-    if let Some(key) = script_plan_key(req, roots)
-        && store
-            .get_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key)
-            .is_some_and(|(_, value)| !value.is_empty())
-    {
-        store.refresh_script_inputs(key, None);
+    if let Some((out, _)) = previous_plan_inputs(req, roots, store) {
+        store.refresh_script_inputs(out, None);
     }
 }
 
@@ -403,6 +409,7 @@ pub fn lookup(
     if out_dir_of(req).is_none() || !crate::manifest::executable(&req.binary) {
         return Ok(None);
     }
+    let mut previous = previous_plan_inputs(req, roots, store);
     let path = path_dirs(&req.cwd, &req.env);
     for attempt in 0..2 {
         let mut forget = Vec::new();
@@ -435,6 +442,15 @@ pub fn lookup(
             for (candidate, mut manifest, _) in decoded {
                 if manifest.placed(roots).is_err() || manifest.holds(&mut here, store).is_err() {
                     continue;
+                }
+                // Preserve the old binding only for the exact same observed
+                // inputs. Invalidate a different one before changing OUT_DIR,
+                // even if the restore fails part way through.
+                if let Some((out, _)) = previous.take_if(|(_, old)| {
+                    old.get(32..64) != Some(recipe.as_slice())
+                        || old.get(64..) != Some(candidate.key.as_slice())
+                }) {
+                    store.refresh_script_inputs(out, None);
                 }
                 let mut damaged = false;
                 let restored = store.restore(
@@ -483,7 +499,20 @@ pub fn lookup(
                 recipe,
                 &manifest.key(recipe),
             );
+            // Only a fully verified restore with identical relocated
+            // stdout can leave the existing lookup in place.
+            if let Some((old_out, old)) = previous.take() {
+                if old_out == out && old == value {
+                    return Ok(matched);
+                }
+                store.refresh_script_inputs(old_out, None);
+            }
             store.refresh_script_inputs(out, Some(value));
+        } else if matched.is_some()
+            && let Some((out, _)) = previous.take()
+        {
+            // The restored output directory no longer resolves.
+            store.refresh_script_inputs(out, None);
         }
         if matched.is_some() || attempt > 0 || !store.has_remote() {
             return Ok(matched);

@@ -575,12 +575,12 @@ impl Server {
         };
         let script_roots =
             crate::scripts_cache::script_roots(&req, self.roots.path(crate::roots::TARGET));
-        crate::scripts_cache::forget_plan_inputs(&req, &script_roots, &store);
-        let Ok(meta) = std::fs::metadata(&req.binary) else {
-            self.return_store(store);
-            return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
-        };
-        let Ok(binary_digest) = store.digest_known(&req.binary, observe::Stamp::of(&meta)) else {
+        let Some(binary_digest) = std::fs::metadata(&req.binary).ok().and_then(|meta| {
+            store
+                .digest_known(&req.binary, observe::Stamp::of(&meta))
+                .ok()
+        }) else {
+            crate::scripts_cache::forget_plan_inputs(&req, &script_roots, &store);
             self.return_store(store);
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         };
@@ -603,6 +603,8 @@ impl Server {
             w.bytes(&outcome.stderr);
             return wire::send(&mut stream, &w.0).map_err(Into::into);
         }
+        // Invalidate before the script can run, including a lookup error.
+        crate::scripts_cache::forget_plan_inputs(&req, &script_roots, &store);
         store.count("script_miss", 1);
         let mut ignore = vec![store.dir.clone()];
         // Installing a new `jato` release atomically replaces `RUSTC_WRAPPER` on

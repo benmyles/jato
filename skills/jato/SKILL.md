@@ -11,6 +11,10 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 Use one target directory per active checkout and share the Jato cache. If two checkouts already used the same target, give each a fresh target and repeat affected checks. Older sources can look fresh against a different checkout's library. Jato 0.22.63 adds checks on a workspace switch. Plain Cargo does not track that switch.
 
+Upgrading to 0.22.81, repeat focused tests that may have run the wrong program. Earlier versions could miss a failing harness in a pattern or a workspace selection, accept a misspelled target, or reuse a different feature set or profile. The same issue could bypass a newly required Rust version. On an older installation use plain Cargo or set `JATO_DIRECT_TEST=0 JATO_DIRECT_EXEC=0` for those tests. Turning off pass replay alone leaves direct execution enabled.
+
+For a focused test use `jato test -p PKG --test TARGET FILTER` or `jato test -p PKG --lib FILTER`. Cargo confirms the selection first. A different filter can then run directly. Keep the whole selection when several packages or targets are required.
+
 Keep the project's toolchain, features, target, profile, package selections, lockfile flags and the arguments after `--`. Replace the leading `cargo` with `jato` for build, check, clippy, test, bench and run, or with `jato cargo` for anything else, including a `+toolchain` selector.
 
 | Project command | Jato invocation |

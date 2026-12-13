@@ -6,6 +6,22 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.81
+
+**Repeat tests that selected multiple default workspace members by a single target name without naming their packages.** If one member used a custom harness, Jato could run only the other member’s test and report success. Disabling pass replay alone did not prevent it. Cargo now handles test dispatch from virtual workspaces and workspaces with explicit default members when the command omits the package. For a single package, use `jato test -p PKG --test NAME`.
+
+**Repeat focused tests that may have reused a different feature set or target.** Even with `-p` and pass replay disabled, running the default test after a build with `--features` could run the feature-enabled executable. A misspelling such as `dry_run` for `dry-run` could also return success. On older versions use plain Cargo or set both `JATO_DIRECT_TEST=0` and `JATO_DIRECT_EXEC=0` for these checks.
+
+Also repeat any test that switched between `--profile dev` and the test profile, dropped `--ignore-rust-version`, or selected multiple targets by a pattern such as `--test 'spec*'`. Cargo now dispatches patterns itself. If the first harness failed, its run alone could previously stand in for the full set on the next edit.
+
+Direct tests now require a matching selection recorded by Cargo, including the original build options and matching manifests, lockfile, Cargo settings and toolchain files. Expect a first visit to Cargo for each selection after upgrading. Changing only the test filter or the arguments after `--` can reuse that selection. A build with `--no-run` alone does not establish which test to execute.
+
+Large compiler results and build-script outputs now compete for cache space at their recorded sizes. An estimate intended for old whole-build records could make them look as small as their metadata. No cache cleanup is needed.
+
+When the shell overrides an unforced default in the workspace's Cargo configuration, `jato diag` can now record a plan. This matters when a job runner sets `TMPDIR` for each build. The plan remembers which overrides it needs. A later edit that starts reading a variable sees the current caller's value. Inputs already read by the compiler or a build script retain their checks. If an override disappears, Jato can ask Cargo to resolve the default. With `--no-fallback`, an incomplete check exits 2.
+
+The first check may still need Cargo to record a plan. Direct test and run plans also require the caller to supply masked settings. A program gets the value from the invocation that launches it. Older Jato versions skip plans that require caller overrides. No cache cleanup is needed.
+
 ## Upgrading to 0.22.77
 
 Jato now leaves an in-progress file digest alone even if the writer is invisible from this process. A killed writer can leave one of eight slots in its bucket unavailable. When all are occupied Jato computes the digest directly. The upgrade keeps the entry index and counters. Jato reads file contents again once to populate fresh digest slots.
@@ -140,7 +156,7 @@ Jato leaves direct compilation to Cargo when the workspace or target name requir
 
 Keep your target and cache. Jato records build scripts, whole builds and target histories anew because earlier records could omit a script’s check for an empty directory inside the target, including a subdirectory of `OUT_DIR`. Individual compiler records remain eligible. The first test selection in a populated target may ask Cargo to recheck many units.
 
-When a build embeds its checkout path, other checkouts can share the libraries and generated files but need their own build records. Jato tries the latest matching record from the current target first. An unchanged hit leaves the target history file in place. When the order changes, Jato replaces the file atomically. For large checkout-specific builds, Jato can raise the number of records kept for one command to 16 when the additional storage fits its budget. A location hint lets Jato skip older builds that belong to another checkout while leaving the first four available for partial reuse. Every hit still requires verification. The overall cache limit still applies.
+When a build embeds its checkout path, other checkouts can share the libraries and generated files but need their own build records. Jato tries the latest matching record from the current target first. When the history is missing or no longer points to a candidate, it first tries a build whose recorded location matches here. This keeps that build among the four considered for partial reuse even after other worktrees used the cache. An unchanged hit leaves the target history file in place. When the order changes, Jato replaces the file atomically. For large checkout-specific builds, Jato can raise the number of records kept for one command to 16 when the additional storage fits its budget. A location hint lets Jato skip older builds that belong to another checkout while leaving the first four available for partial reuse. Every hit still requires verification. The overall cache limit still applies.
 
 ## Upgrading to 0.22.41
 
@@ -525,7 +541,13 @@ Starting with 0.22.53, `jato stats` gets the explanation of any required pre-exi
 
 A whole build publishes its executable metadata and any test selection hint in the same transaction as its manifest and cross-command seed. A test selection hint lets Jato identify Cargo fingerprints to recheck. It never establishes freshness on its own.
 
+Jato tries a compiler and its wrappers before using a directory on a descriptor. It also probes C compiler path mapping options. Starting with 0.22.81, those answers follow the request's working directory and executable search path. Replacing a wrapper in place can cause a new probe even when the file size and modification time are unchanged. No cache cleanup is necessary.
+
+The auxiliary table reserves up to 64 of its 4,096 entries for recently recorded compiler capability probes, alongside the existing 256 test selections. Look for `compiler_probe`, `compiler_mark`, `script_inputs` and `script_invalidate` in index writer timings to distinguish these operations.
+
 Compiler plan refreshes, build script lookup updates and invalidations can share a write while a request from the same Cargo supervisor waits for the same index writer. The first request starts immediately. Each batch accepts up to 16 units and 1 MiB of encoded values and keys. Once a batch fills, the next request starts another batch immediately. An individual request over 1 MiB proceeds independently. A `[diag-rec]` line reports how many units shared a successful write. If a combined write fails, each worker retries its own updates independently.
+
+Starting with 0.22.81, a repeated build-script hit can leave the previous diagnostic lookup in place. Jato verifies the script and matches the output directory, recipe, manifest key and relocated standard output. A different script record clears the previous association before restoring files. An actual script run still invalidates it before execution.
 
 For publication, retirement and explicit garbage collection, `[index-trim]` breaks out time spent removing old variants of the same command (`variants_us`) and enforcing cache capacity (`capacity_us`). The two counts are `trimmed` and `evicted`. The `unlinks` attempts and their `unlink_us` time are included in those phases.
 

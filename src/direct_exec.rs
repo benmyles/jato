@@ -58,6 +58,10 @@ pub struct ExecTarget {
     /// Cargo configuration values that yield to the current caller.
     #[serde(default)]
     pub env_defaults: Vec<Vec<u8>>,
+    /// Unforced settings that Cargo received from the caller. Do not
+    /// reuse the masked value if a future invocation needs the default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_overrides: Vec<Vec<u8>>,
     /// Dynamic library search directories (marked with build `Roots`).
     pub lib_dirs: Vec<Vec<u8>>,
 }
@@ -94,19 +98,36 @@ fn exec_key(manifest: &Manifest) -> [u8; 33] {
     key
 }
 
+impl StoredExec {
+    fn magic(&self) -> &'static [u8; 4] {
+        if self
+            .targets
+            .iter()
+            .any(|t| !t.required_overrides.is_empty())
+        {
+            crate::command::EXEC_OVERRIDE_EPOCH
+        } else {
+            EXEC_MAGIC
+        }
+    }
+}
+
 fn encode_stored(stored: &StoredExec) -> Option<Vec<u8>> {
     let json = serde_json::to_vec(stored).ok()?;
     let compressed = zstd::bulk::compress(&json, 1).ok()?;
     let mut out = Vec::with_capacity(4 + compressed.len());
-    out.extend_from_slice(EXEC_MAGIC);
+    out.extend_from_slice(stored.magic());
     out.extend_from_slice(&compressed);
     Some(out)
 }
 
 fn decode_stored(bytes: &[u8]) -> Option<StoredExec> {
-    let rest = bytes.strip_prefix(EXEC_MAGIC)?;
-    let raw = zstd::stream::decode_all(rest).ok()?;
-    serde_json::from_slice(&raw).ok()
+    let rest = bytes
+        .strip_prefix(EXEC_MAGIC)
+        .or_else(|| bytes.strip_prefix(crate::command::EXEC_OVERRIDE_EPOCH))?;
+    let raw = zstd::bulk::decompress(rest, 16 << 20).ok()?;
+    let stored: StoredExec = serde_json::from_slice(&raw).ok()?;
+    bytes.starts_with(stored.magic()).then_some(stored)
 }
 
 /// Prepare the execution metadata before taking the build's index writer.
@@ -400,11 +421,13 @@ fn capture_target(
             .unwrap_or_default();
         &script_meta.rustc_env_keys
     };
-    let settings = crate::overlay::workspace_env(work, job, script_keys, None)?;
+    let mut required_overrides = Vec::new();
+    let settings =
+        crate::overlay::workspace_env(work, job, script_keys, None, &mut required_overrides)?;
     let mut extra_env = Vec::new();
     for (k, v) in &job.request.env {
         let kb = k.as_bytes();
-        if rustc_only_env(kb) {
+        if rustc_only_env(kb) || required_overrides.iter().any(|k| k == kb) {
             continue;
         }
         let keep = if matches!(source_env, TargetEnv::Plan(_)) && kb.starts_with(b"CARGO_BIN_EXE_")
@@ -546,6 +569,7 @@ fn capture_target(
         cargo_exe,
         extra_env,
         env_defaults,
+        required_overrides,
         lib_dirs,
     })
 }
@@ -889,13 +913,22 @@ fn cargo_sets_runtime_bin_exe(cargo_exe: Option<&OsStr>) -> bool {
 
 pub(crate) fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<Env> {
     let mut env_map: Env = own_environment().collect();
+    if !target
+        .required_overrides
+        .iter()
+        .all(|key| env_map.contains_key(OsStr::from_bytes(key)))
+    {
+        return None;
+    }
     let cargo = resolve_cargo_env(target.cargo_exe.as_deref());
     let runtime_bin_exe = cargo_sets_runtime_bin_exe(cargo.as_deref());
     if let Some(cargo) = cargo {
         env_map.insert(OsString::from("CARGO"), cargo);
     }
     for (k, marked_v) in &target.extra_env {
-        if !runtime_bin_exe && k.starts_with(b"CARGO_BIN_EXE_") {
+        if target.required_overrides.contains(k)
+            || (!runtime_bin_exe && k.starts_with(b"CARGO_BIN_EXE_"))
+        {
             continue;
         }
         let unmarked = roots.unmark(marked_v)?;
@@ -1199,6 +1232,36 @@ pub(crate) enum TestSelector {
     Example(String),
 }
 
+/// One recorded test executable does not establish how many packages
+/// Cargo selected. A member with a custom harness may have no test plan,
+/// and a quiet build need not print the executable list. Leave a virtual
+/// workspace or an explicit default-member selection to Cargo.
+pub(crate) fn implicit_test_package(cwd: &Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    for dir in cwd.ancestors() {
+        let file = match fs::File::open(dir.join("Cargo.toml")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let mut text = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+        if text.len() as u64 > LIMIT {
+            return None;
+        }
+        let manifest = text.parse::<toml::Table>().ok()?;
+        if manifest
+            .get("workspace")
+            .is_some_and(|w| w.get("default-members").is_some())
+        {
+            return None;
+        }
+        return Some(manifest.get("package")?.get("name")?.as_str()?.to_owned());
+    }
+    None
+}
+
 /// Attempt direct execution of a single-target `jato test` (`--test <name>`,
 /// `--lib`, `--bin <name>`, or `--example <name>`) through `tests_cache`
 /// without launching Cargo a second time. Returns `Ok(None)` on any ambiguity,
@@ -1258,6 +1321,10 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
             }
             continue;
         }
+        if s == "--manifest-path" || s.starts_with("--manifest-path=") {
+            // The package at the caller's directory may not be selected.
+            return Ok(None);
+        }
         if consume_safe_flag(args, &mut i, end) {
             continue;
         }
@@ -1277,16 +1344,15 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
         return Ok(None);
     };
 
+    let caller_cwd = env::current_dir()?;
+    let Some(package) = want_pkg.or_else(|| implicit_test_package(&caller_cwd)) else {
+        return Ok(None);
+    };
     let matches: Vec<&ExecTarget> = ready
         .targets
         .iter()
         .filter(|t| {
-            if t.kind != "test" {
-                return false;
-            }
-            if let Some(pkg) = &want_pkg
-                && &t.pkg_name != pkg
-            {
+            if t.kind != "test" || t.pkg_name != package {
                 return false;
             }
             match &selector {
@@ -1355,7 +1421,6 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
         test_args.extend(args[end + 1..].iter().cloned());
     }
 
-    let caller_cwd = env::current_dir()?;
     let header = if quiet {
         None
     } else {

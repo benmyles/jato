@@ -29,6 +29,10 @@ const AUX_MAX_ENTRIES: u64 = 4096;
 // A single large build can write thousands of state origins. Reserve at
 // most 1/16 of the existing budget for recent self-contained selections.
 const KEEP_TEST_SELECTIONS: usize = AUX_MAX_ENTRIES as usize / 16;
+// Repeating a capability probe can block every compiler behind the
+// same per-program lock and then the shared writer. Reserve at most
+// 1/64 of the existing budget for the newest probe answers.
+const KEEP_PROBES: usize = AUX_MAX_ENTRIES as usize / 64;
 
 pub const AUX_KIND_MARK: u8 = 1;
 pub const AUX_KIND_PROBE: u8 = 2;
@@ -1578,10 +1582,13 @@ fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(D
                 // `entries_by_lru`. Removing a whole-build manifest frees only its
                 // small metadata while destroying whole-build hits, so score it by
                 // its metadata footprint instead of its shared output sum.
+                // A tagged list was published with the correct LRU size.
+                // Treating every long list as a whole build also protects
+                // large compiler sessions and generated files by mistake.
                 let effective_bytes = if stored_bytes >= (64 << 20)
                     && rw
                         .get(tables.entry_outputs, &id.to_be_bytes())?
-                        .is_some_and(|blob| blob.len() >= 64 * 32)
+                        .is_some_and(|blob| blob.len() >= 64 * 32 && blob.len().is_multiple_of(32))
                 {
                     rw.get(tables.entries, &v[..32])?
                         .and_then(EntryRow::decode)
@@ -1826,6 +1833,7 @@ pub fn aux_put(
     if count > AUX_MAX_ENTRIES {
         let mut entries = Vec::with_capacity(count as usize);
         let mut selections = Vec::new();
+        let mut probes = Vec::new();
         {
             // Only the timestamp is needed under the shared writer. A
             // selection can have another 128 KiB after that timestamp.
@@ -1837,17 +1845,19 @@ pub fn aux_put(
                 } else {
                     0
                 };
-                if k.first() == Some(&AUX_KIND_TEST_FILES) {
-                    selections.push((at, k));
-                } else {
-                    entries.push((at, k));
+                match k.first() {
+                    Some(&AUX_KIND_TEST_FILES) => selections.push((at, k)),
+                    Some(&AUX_KIND_PROBE) => probes.push((at, k)),
+                    _ => entries.push((at, k)),
                 }
                 item = cur.next()?;
             }
         }
-        if selections.len() > KEEP_TEST_SELECTIONS {
-            selections.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
-            entries.extend(selections.into_iter().skip(KEEP_TEST_SELECTIONS));
+        for (mut protected, keep) in [(selections, KEEP_TEST_SELECTIONS), (probes, KEEP_PROBES)] {
+            if protected.len() > keep {
+                protected.select_nth_unstable_by_key(keep, |(at, _)| std::cmp::Reverse(*at));
+                entries.extend(protected.into_iter().skip(keep));
+            }
         }
         entries.sort_unstable_by_key(|(at, _)| *at);
         let drop_n = count - AUX_MAX_ENTRIES * 3 / 4;
@@ -1929,6 +1939,40 @@ mod tests {
         assert!(!trim.pending);
         assert_eq!(usage_rw(&rw, &tables)?, 0);
         assert_eq!(rw.entries(tables.objects)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn large_tagged_compiler_entries_are_scored_by_their_stored_bytes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        // 1 s of compilation for 64 MiB is less valuable per byte than
+        // 64 ms for 1 MiB. A legacy build of the same shape still needs
+        // the metadata estimate. A modern build already has that charge.
+        for (i, kind, bytes, ms) in [
+            (1, Some("Rust compiler"), 64 << 20, 1024),
+            (2, Some("native tool"), 1 << 20, 64),
+            (3, None, 64 << 20, 1024),
+            (4, Some("whole build"), 4096, 1024),
+            (5, Some("saved state"), 64 << 20, 0),
+        ] {
+            let key = [i; 32];
+            let id = insert_entry(&mut rw, &tables, &key, &key, 1, ms, &[], &[])?;
+            let mut outputs = Vec::new();
+            for n in 0..if i == 2 { 1 } else { 64 } {
+                outputs.extend_from_slice(&[n; 32]);
+            }
+            if let Some(kind) = kind {
+                outputs.push(crate::stamps::producer_code(kind));
+            }
+            rw.put(tables.entry_outputs, &id.to_be_bytes(), &outputs)?;
+            set_entry_lru_bytes(&mut rw, &tables, id, &key, &key, 1, ms, bytes)?;
+            touch_entry(&mut rw, &tables, &key, 2)?;
+        }
+        let batch = eviction_batch(&rw, &tables, 60_000_003)?;
+        let order: Vec<_> = batch.iter().map(|(key, _)| key[0]).collect();
+        assert_eq!(order, [5, 1, 2, 3, 4]);
         Ok(())
     }
 
@@ -2059,6 +2103,42 @@ mod tests {
                 .and_then(ObjectRow::decode)
                 .unwrap();
             assert_eq!(row.refcount, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn script_publication_keeps_recent_compiler_probes_without_growing_the_table() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let n = KEEP_PROBES as u64 + 8;
+        for i in 0..n {
+            aux_put(
+                &mut rw,
+                &tables,
+                AUX_KIND_PROBE,
+                &i.to_le_bytes(),
+                i as i64,
+                b"yes",
+            )?;
+        }
+        for i in 0..(2 * AUX_MAX_ENTRIES) {
+            aux_put(
+                &mut rw,
+                &tables,
+                AUX_KIND_SCRIPT_INPUTS,
+                &i.to_le_bytes(),
+                (n + i) as i64,
+                &[9; 96],
+            )?;
+        }
+        assert!(rw.entries(tables.aux)? <= AUX_MAX_ENTRIES);
+        rw.commit()?;
+        let ro = env.begin_ro()?;
+        for i in 0..n {
+            let value = aux_get(&ro, &tables, AUX_KIND_PROBE, &i.to_le_bytes());
+            assert_eq!(value.is_some(), i >= 8, "probe {i}");
         }
         Ok(())
     }

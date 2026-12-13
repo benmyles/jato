@@ -82,6 +82,16 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
 pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v3";
+// Cargo options such as --profile dev and --profile test can share a
+// directory without selecting the same executable.
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v2";
+// Only CheckPlans requiring live caller overrides use this epoch.
+// Other compiler and whole-build records keep their existing meaning.
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 9;
+// Only records requiring current overrides use these formats.
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 9;
+pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 3;
+pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato whole test build v26 arm64 open flags"
 } else {
@@ -294,43 +304,68 @@ pub fn own_environment() -> impl Iterator<Item = (OsString, OsString)> {
     })
 }
 
+/// The probe runs in the requesting command's directory and environment.
+/// Keep its answer tied to those programs, including an in-place wrapper
+/// replacement that preserved length and modification time.
+fn probe_key(
+    request: &Request,
+    question: &str,
+    programs: &[&OsStr],
+    more: &[u8],
+) -> Option<blake3::Hash> {
+    use std::os::unix::fs::MetadataExt;
+    let mut hash = blake3::Hasher::new_derive_key("jato learned about a program v2");
+    field(&mut hash, question.as_bytes());
+    let mut dirs = None;
+    for &program in programs {
+        field(&mut hash, program.as_bytes());
+        let path = if program.as_bytes().contains(&b'/') {
+            request.cwd.join(program)
+        } else {
+            let dirs = dirs.get_or_insert_with(|| path_dirs(&request.cwd, &request.env));
+            which(program, dirs)?
+        };
+        field(&mut hash, path.as_os_str().as_bytes());
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let stamp = Stamp::of(&meta);
+        hash.update(&stamp.dev.to_le_bytes());
+        hash.update(&stamp.ino.to_le_bytes());
+        hash.update(&stamp.size.to_le_bytes());
+        hash.update(&stamp.mtime.to_le_bytes());
+        hash.update(&stamp.ctime.to_le_bytes());
+        hash.update(&meta.mode().to_le_bytes());
+    }
+    field(&mut hash, more);
+    Some(hash.finalize())
+}
+
 /// Something found out about a program by trying it, remembered with the
 /// cache for as long as the program's file stays as it is. An answer of no
 /// is asked for again after a day: something passing may have been the
 /// reason. `more` is whatever else decides the answer, and `attempt` is
 /// given a directory of its own to try in.
 fn learned(
+    request: &Request,
     question: &str,
     programs: &[&OsStr],
     more: &[u8],
     attempt: impl FnOnce(&Path) -> Option<bool>,
 ) -> bool {
-    use std::os::unix::fs::MetadataExt;
     const AGAIN_AFTER: u64 = 86_400;
     let Ok(cache) = crate::cas::cache_dir() else {
         return false;
     };
-    let mut hash = blake3::Hasher::new_derive_key("jato learned about a program v1");
-    field(&mut hash, question.as_bytes());
-    for program in programs {
-        field(&mut hash, program.as_bytes());
-        if let Ok(meta) = fs::metadata(program) {
-            for number in [meta.dev(), meta.ino(), meta.size()] {
-                hash.update(&number.to_le_bytes());
-            }
-            hash.update(&meta.mtime().to_le_bytes());
-            hash.update(&meta.mtime_nsec().to_le_bytes());
-        }
-    }
-    field(&mut hash, more);
-    let name: String = hash.finalize().as_bytes()[..12]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let key = || probe_key(request, question, programs, more);
+    let Some(name) = key() else {
+        return false;
+    };
     let Ok(store) = crate::cas::Store::open_at(cache) else {
         return false;
     };
-    let aux_key = format!("{question}-{name}");
+    let aux_key = format!("{question}-{}", name.to_hex());
     let now_secs = || {
         std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -360,7 +395,7 @@ fn learned(
     if _turn.is_some()
         && let Some(found) = answer()
     {
-        return found;
+        return found && key() == Some(name);
     }
     let scratch = tempfile::Builder::new()
         .prefix(&format!("jato-probe-{question}-"))
@@ -374,6 +409,11 @@ fn learned(
         .ok()
         .and_then(|dir| attempt(dir.path()))
         .unwrap_or(false);
+    // Do not publish a trial under the old identity after waiting
+    // behind another probe or racing a program replacement.
+    if key() != Some(name) {
+        return false;
+    }
     store.put_aux(
         crate::index::AUX_KIND_PROBE,
         aux_key.as_bytes(),
@@ -401,7 +441,7 @@ fn keeps_descriptor(request: &Request) -> bool {
     // A proxy takes the compiler it starts from here.
     let toolchain = request.env.get(OsStr::new("RUSTUP_TOOLCHAIN"));
     let toolchain = toolchain.map_or(&b""[..], |t| t.as_bytes());
-    learned("held", &programs, toolchain, |scratch| {
+    learned(request, "held", &programs, toolchain, |scratch| {
         let mut cmd = Command::new(&request.program);
         cmd.args(&request.args[..options])
             .args(["-", "--crate-name", "jato_held", "--crate-type", "lib"])
@@ -430,6 +470,7 @@ fn keeps_descriptor(request: &Request) -> bool {
 /// for a directory into what it compiles.
 fn maps_prefixes(request: &Request, option: &str) -> bool {
     learned(
+        request,
         "maps",
         &[request.program.as_os_str()],
         option.as_bytes(),
@@ -1423,7 +1464,7 @@ fn search(
     } else {
         let mut found = store.candidates(recipe)?;
         if tree {
-            prefer_local_build(&job.roots, recipe, &mut found);
+            prefer_local_build(store, &job.roots, recipe, &mut found);
         }
         if let Some(c) = cache.as_deref_mut() {
             c.candidates = Some(found.clone());
@@ -1710,7 +1751,7 @@ pub fn verify_live_run<T>(
     mut select: impl FnMut(&Store, &Manifest, &[u8]) -> Option<(PathBuf, T)>,
 ) -> Result<Option<(T, u64)>> {
     let mut candidates = store.candidates(recipe)?;
-    prefer_local_build(&job.roots, recipe, &mut candidates);
+    prefer_local_build(store, &job.roots, recipe, &mut candidates);
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -1723,6 +1764,9 @@ pub fn verify_live_run<T>(
         std::mem::take(seen),
     );
     for candidate in &candidates {
+        if store.built_elsewhere(&candidate.key, &job.roots) {
+            continue;
+        }
         let Some(stored) = store.record(candidate) else {
             continue;
         };
@@ -1832,7 +1876,7 @@ pub fn mostly_built_cached(
         let Ok(mut c) = store.candidates(recipe) else {
             return false;
         };
-        prefer_local_build(&job.roots, recipe, &mut c);
+        prefer_local_build(store, &job.roots, recipe, &mut c);
         let Some(first) = c.first().cloned() else {
             return false;
         };
@@ -3272,7 +3316,7 @@ pub fn start_from_cached(
         Some(cached) => cached.clone(),
         None => {
             let mut candidates = store.candidates(recipe).unwrap_or_default();
-            prefer_local_build(&job.roots, recipe, &mut candidates);
+            prefer_local_build(store, &job.roots, recipe, &mut candidates);
             candidates
         }
     };
@@ -3286,7 +3330,7 @@ pub fn start_from_cached(
     {
         source_recipe = original;
         candidates = store.candidates(original).unwrap_or_default();
-        prefer_local_build(&job.roots, original, &mut candidates);
+        prefer_local_build(store, &job.roots, original, &mut candidates);
     }
     let seen = cache
         .as_deref_mut()
@@ -4037,7 +4081,12 @@ const BUILD_LINE_BYTES: usize = 64 + 1 + 64 + 1;
 /// The target's last matching build can be older than several builds
 /// pinned to other checkouts. Try its record first, keeping all the other
 /// candidates in their original order. The hint never supplies a record.
-fn prefer_local_build(roots: &Roots, recipe: &Digest, candidates: &mut [crate::cas::Candidate]) {
+fn prefer_local_build(
+    store: &Store,
+    roots: &Roots,
+    recipe: &Digest,
+    candidates: &mut [crate::cas::Candidate],
+) {
     if candidates.len() < 2 {
         return;
     }
@@ -4046,8 +4095,17 @@ fn prefer_local_build(roots: &Roots, recipe: &Digest, candidates: &mut [crate::c
             && let Some(index) = candidates.iter().position(|c| c.key == key)
         {
             candidates[..=index].rotate_right(1);
-            break;
+            return;
         }
+    }
+    // The target may have been cleaned or its short history displaced.
+    // Keep a result pinned here in the bounded partial-restore window
+    // even when several other checkouts have since built this command.
+    if let Some(index) = candidates
+        .iter()
+        .position(|c| store.pin_matches(&c.key, roots) == Some(true))
+    {
+        candidates[..=index].rotate_right(1);
     }
 }
 
@@ -9488,6 +9546,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn probe_keys_follow_the_callers_working_directory_and_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut req = Request::current(OsStr::new("local-driver"), &[]).unwrap();
+        req.cwd = tmp.path().to_path_buf();
+        for dir in ["a", "b"] {
+            fs::create_dir(req.cwd.join(dir)).unwrap();
+            let file = req.cwd.join(dir).join("local-driver");
+            fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let key = |r: &Request, name: &str| probe_key(r, "held", &[OsStr::new(name)], b"");
+        req.env.insert("PATH".into(), "a:b".into());
+        let first = key(&req, "local-driver").unwrap();
+        let direct = key(&req, "./a/local-driver").unwrap();
+        req.env.insert("PATH".into(), "b:a".into());
+        assert_ne!(first, key(&req, "local-driver").unwrap());
+        assert_eq!(direct, key(&req, "./a/local-driver").unwrap());
+        req.cwd.push("a");
+        assert!(key(&req, "./a/local-driver").is_none());
+        assert!(key(&req, "local-driver").is_none());
+    }
+
+    #[test]
     fn clippy_distinguishes_primary_packages_from_dependencies() {
         let mut req = Request::current(OsStr::new("clippy-driver"), &[]).unwrap();
         let marker = OsStr::new("CARGO_PRIMARY_PACKAGE");
@@ -9767,7 +9849,8 @@ mod tests {
         note_build(&roots, &recipe, &[3; 32]);
         note_build(&roots, &recipe, &[4; 32]);
         note_build(&roots, &[11; 32], &[1; 32]);
-        prefer_local_build(&roots, &recipe, &mut entries);
+        let store = Store::at(dir.path().join("cache")).unwrap();
+        prefer_local_build(&store, &roots, &recipe, &mut entries);
         assert_eq!(entries.each_ref().map(|c| c.key[0]), [3, 1, 2]);
         let file = dir.path().join(BUILDS);
         let bytes = fs::read(&file).unwrap();

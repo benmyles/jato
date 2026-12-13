@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- [x] Require the exact Cargo selection before direct test execution. Exercise feature changes, misspelled names, profiles and rejected flags.
+- [ ] Measure the first focused run after `--no-run`. Investigate carrying an exact Cargo selection forward when the prebuild identifies every executable and the runtime environment.
+- [x] Require an unambiguous package before direct test selection. Exercise a custom harness sharing a name with another member’s ordinary harness.
+- [ ] Measure the cost of delegating implicit default-member selections. Recover direct execution only with evidence that covers the entire selected set.
+- [x] Preserve the metadata estimate for legacy build entries only. Test compiler, tool, state and build records after recency updates.
+- [ ] Track per-producer changes in eviction and first-hour reuse after enough size-tagged entries accumulate on a busy host.
+
+- [x] Keep plans for diagnostics with caller-supplied overrides. Recheck their presence, observed inputs and new reads after edits.
+- [x] Retain the latest 64 compiler capability probes within the existing entry limit and distinguish auxiliary operations in writer reports.
+- [x] Alternate temporary directories and selections across two worktrees. Check direct rustc and Clippy results after each edit.
+- [ ] Measure how often diagnostics still fall back in larger workspaces using caller overrides. Separate missing plans from stale guards.
+- [x] Check compile-time and runtime caller overrides separately in focused test and run plans.
+- [ ] Measure how often removing a shell override sends a job back to Cargo after changing the build environment.
+
+- [x] Recheck compiler capabilities after wrapper changes that preserve mtime and size. Resolve bare names from the request environment.
+- [ ] Measure how often valid capability answers are lost to eviction during build-script or incremental state bursts.
+
+- [x] Keep an identical verified script lookup on a repeat hit and exercise changed inputs and undo.
+- [ ] Compare the number of unchanged build-script lookup hits with actual script invalidations on repeated package selections under contention.
+
+- [x] Prefer the current checkout for partial restores when the target history has been cleaned or displaced.
+- [ ] Compare this choice with using several compatible older builds on a large workspace with both workspace and target pins.
+
 - [x] Avoid a second lock attempt for the same skipped directory in an explicit sweep.
 
 - [x] Keep newly appeared sessions during busy-profile cleanup unless their own lock was acquired.

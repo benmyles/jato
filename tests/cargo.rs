@@ -1259,6 +1259,47 @@ fn output_that_names_its_checkout_is_not_used_in_another() {
     assert_eq!((hits, misses), (2, 0));
 }
 
+#[test]
+fn a_cleaned_target_prefers_its_checkout_for_a_partial_restore() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let build = |root: &Path| {
+        success(
+            p.command_in(root)
+                .env("JATO_SEED", "0")
+                .args(["build", "-q"]),
+        );
+        let out = success(&mut Command::new(root.join("target/debug/app")));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let lib = r#"pub fn value() -> &'static str { env!("CARGO_MANIFEST_DIR") }"#;
+    write(p.root.join("leaf/src/lib.rs"), lib);
+    let local = p.root.join("leaf");
+    assert_eq!(build(&p.root).trim(), local.to_str().unwrap());
+    // Push the local record beyond the four newest candidates.
+    for i in 0..5 {
+        let root = p.temp.path().join(format!("foreign{i}"));
+        populate(&root);
+        write(root.join("leaf/src/lib.rs"), lib);
+        fs::copy(p.root.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
+        assert_eq!(build(&root).trim(), root.join("leaf").to_str().unwrap());
+    }
+    p.clean();
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("edited {}", leaf::value()); }"#,
+    );
+    assert_eq!(build(&p.root), format!("edited {}\n", local.display()));
+    let why = p.run(&["why", "--target-dir", "target"]);
+    let report = String::from_utf8_lossy(&why.stdout);
+    assert!(
+        report.contains("1 of its 2 compilations to make again"),
+        "{report}"
+    );
+}
+
 /// A program that says where it was built is its own in every checkout.
 /// The rest of the build is not: another checkout starts from the build
 /// with that program to make again.
@@ -5259,6 +5300,51 @@ fn saved_state_follows_a_library_into_a_target_directory_elsewhere() {
 }
 
 #[test]
+fn a_wrapper_rewritten_with_the_same_mtime_must_be_probed_again() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let compiler = p.temp.path().join("tools/rustc");
+    let probes = p.temp.path().join("tools/probes.log");
+    let install = |line: &str| {
+        write(
+            &compiler,
+            &format!(
+                "#!/bin/bash\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"jato_held\" ]; then echo probe >> '{}'; fi\ndone\n{line}\nexec rustc \"$@\"\n",
+                probes.display()
+            ),
+        );
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+        let file = fs::File::open(&compiler).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        file.metadata().unwrap().len()
+    };
+    let run = |name: &str| {
+        edit_leaf(&p.root, name);
+        let out = success(
+            p.command()
+                .env("JATO_NEAR", "0")
+                .env("JATO_SEED", "0")
+                .env("JATO_MOUNT", "0")
+                .env("JATO_EDIT_WINDOW", "600")
+                .env("CARGO_TARGET_DIR", p.temp.path().join("scratch").join(name))
+                .env("RUSTC", &compiler)
+                .args(["run", "-q"]),
+        );
+        assert_eq!(out.stdout, format!("{name}\n").as_bytes());
+        fs::read_to_string(&probes).unwrap().lines().count()
+    };
+    let len = install("#exec219<&-");
+    assert_eq!(run("first"), 1);
+    assert_eq!(install("exec 219<&-"), len);
+    assert_eq!(run("second"), 2);
+    assert_eq!(run("third"), 2);
+}
+
+#[test]
 fn a_compiler_that_gives_up_what_it_inherits_is_told_its_real_directory() {
     use std::os::unix::fs::PermissionsExt;
     if !observes() {
@@ -8211,7 +8297,14 @@ fn test_only_dependencies_are_rechecked_alongside_verified_server_outputs() {
         .rsplit_once("[index-writer] operation=publish ")
         .unwrap_or_else(|| panic!("{log}"));
     assert!(tail.contains("whole-build recording "), "{tail}");
-    for operation in ["aux", "check_plans"] {
+    for operation in [
+        "aux",
+        "check_plans",
+        "compiler_mark",
+        "compiler_probe",
+        "script_inputs",
+        "script_invalidate",
+    ] {
         assert!(
             !tail.contains(&format!("[index-writer] operation={operation} ")),
             "{tail}"
@@ -13690,6 +13783,281 @@ fn saved_state_skips_fast_crates_and_external_cargo_dependencies() {
     );
 }
 
+#[test]
+fn direct_test_patterns_must_reach_other_harnesses_after_a_failure() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let root = p.temp.path().join("pattern");
+    write(
+        root.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    write(root.join("src/lib.rs"), "");
+    for name in ["spec1", "spec2"] {
+        write(
+            root.join(format!("tests/{name}.rs")),
+            &format!(r#"#[test] fn runs() {{ panic!("{name} failed"); }}"#),
+        );
+    }
+    let run = || {
+        p.command_in(&root)
+            .env("JATO_CACHE_TESTS", "1")
+            .env("JATO_PARALLEL_TESTS", "0")
+            .args(["test", "-p", "probe", "--test", "spec*"])
+            .output()
+            .unwrap()
+    };
+    // With Cargo's fail-fast behavior only one program reaches the
+    // runner. Fixing that one still leaves another failing program.
+    let first = run();
+    assert!(!first.status.success());
+    let out = String::from_utf8_lossy(&first.stdout);
+    let (fixed, other) = if out.contains("spec1 failed") {
+        ("spec1", "spec2")
+    } else {
+        assert!(out.contains("spec2 failed"), "{first:?}");
+        ("spec2", "spec1")
+    };
+    write(
+        root.join(format!("tests/{fixed}.rs")),
+        "#[test] fn runs() {}",
+    );
+    let second = run();
+    assert!(!second.status.success(), "{second:?}");
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains(&format!("{other} failed")),
+        "{second:?}"
+    );
+}
+
+#[test]
+fn direct_tests_do_not_bypass_cargo_option_validation() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let root = p.temp.path().join("options");
+    write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "probe"
+version = "1.0.0"
+edition = "2021"
+[profile.test]
+debug-assertions = false
+[profile.dev]
+debug-assertions = true
+"#,
+    );
+    write(
+        root.join("src/lib.rs"),
+        r#"#[test] fn check() { println!("debug={}", cfg!(debug_assertions)); }"#,
+    );
+    let run = |opts: &[&str]| {
+        p.command_in(&root)
+            .env("JATO_CACHE_TESTS", "0")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS")
+            .env_remove("CARGO_PROFILE_DEV_DEBUG_ASSERTIONS")
+            .args(["test", "-p", "probe", "--lib"])
+            .args(opts)
+            .args(["--", "--nocapture"])
+            .output()
+            .unwrap()
+    };
+    for flags in [&[][..], &["--profile", "dev"], &["--profile", "test"], &[]] {
+        let result = run(flags);
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success(), "{flags:?} {result:?}");
+        assert!(
+            out.contains(if flags.ends_with(&["dev"]) {
+                "debug=true"
+            } else {
+                "debug=false"
+            }),
+            "{flags:?} {out}"
+        );
+    }
+    for flags in [
+        &["--color", "invalid"][..],
+        &["--jobs", "0"],
+        &["--profile", "dev", "--profile", "test"],
+    ] {
+        let result = run(flags);
+        assert!(!result.status.success(), "{flags:?} {result:?}");
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("debug="));
+    }
+    // Preserve the profile and test stem. A second Cargo selection
+    // can refresh the plan without replacing the old default binding.
+    let path = root.join("Cargo.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    write(
+        &path,
+        &original.replace("[package]", "[package]\nrust-version = '1.230'"),
+    );
+    assert!(run(&["--ignore-rust-version"]).status.success());
+    let checked = run(&[]);
+    assert!(!checked.status.success(), "{checked:?}");
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("1.230"));
+}
+
+#[test]
+fn a_direct_test_needs_the_requested_feature_set_and_exact_target_name() {
+    if !observes() {
+        return;
+    }
+    for compile_only in [false, true] {
+        let p = Project::whole();
+        let root = p.temp.path().join("selector");
+        write(
+            root.join("Cargo.toml"),
+            r#"[package]
+name = "probe"
+version = "1.0.0"
+edition = "2021"
+[features]
+green = []
+[[test]]
+name = "gated"
+path = "tests/gated.rs"
+required-features = ["green"]
+"#,
+        );
+        write(root.join("src/lib.rs"), "");
+        write(
+            root.join("tests/dry-run.rs"),
+            r#"#[test]
+fn color() {
+    println!("green={}", cfg!(feature = "green"));
+    assert!(cfg!(feature = "green"));
+}"#,
+        );
+        write(root.join("tests/gated.rs"), "#[test] fn runs() {}");
+        let run = |name: &str| {
+            let mut cmd = p.command_in(&root);
+            cmd.env("JATO_CACHE_TESTS", "0")
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .args(["test", "-p", "probe", "--test", name]);
+            cmd
+        };
+        let mut green = run("dry-run");
+        green.args(["--features", "green"]);
+        if compile_only {
+            green.arg("--no-run");
+        }
+        success(&mut green);
+        let unknown = run("dry_run").output().unwrap();
+        assert!(!unknown.status.success());
+        let stderr = String::from_utf8_lossy(&unknown.stderr);
+        assert!(
+            stderr.contains("dry_run") && stderr.contains("no test target"),
+            "{stderr}"
+        );
+        // Cargo has only ever built this test with the feature enabled.
+        // Even a unique plan with a matching rustc crate name is insufficient.
+        for _ in 0..2 {
+            let result = run("dry-run").args(["--", "--nocapture"]).output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(stdout.contains("green=false"), "{stdout}");
+            assert!(!result.status.success());
+        }
+        let again = || success(run("dry-run").args(["--features", "green", "--", "--nocapture"]));
+        again();
+        let before = p.count("direct_test_direct");
+        assert!(String::from_utf8_lossy(&again().stdout).contains("green=true"));
+        assert_eq!(p.count("direct_test_direct"), before + 1);
+        success(run("gated").args(["--features", "green"]));
+        let disabled = run("gated").output().unwrap();
+        assert!(!disabled.status.success());
+        assert!(String::from_utf8_lossy(&disabled.stderr).contains("green"));
+    }
+}
+
+#[test]
+fn implicit_test_selection_must_include_every_default_member() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let root = p.temp.path().join("defaults");
+    for name in ["aaa", "zzz"] {
+        let package = root.join(name);
+        let custom = if name == "zzz" {
+            r#"[[test]]
+name = "spec"
+path = "tests/spec.rs"
+harness = false
+"#
+        } else {
+            ""
+        };
+        write(
+            package.join("Cargo.toml"),
+            &format!(
+                r#"[package]
+name = "{name}"
+version = "1.0.0"
+edition = "2021"
+{custom}"#
+            ),
+        );
+        write(package.join("src/lib.rs"), "");
+    }
+    write(
+        root.join("aaa/tests/spec.rs"),
+        r#"#[test] fn runs() { println!("first harness ran"); }"#,
+    );
+    write(
+        root.join("zzz/tests/spec.rs"),
+        r#"fn main() { eprintln!("second harness ran"); std::process::exit(1); }"#,
+    );
+    let run = |flags: &[&str]| {
+        p.command_in(&root)
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-q"])
+            .args(flags)
+            .args(["--test", "spec", "--", "--nocapture"])
+            .output()
+            .unwrap()
+    };
+    for package in [
+        "",
+        "[package]\nname = 'root'\nversion = '1.0.0'\nedition = '2021'\n",
+    ] {
+        write(
+            root.join("Cargo.toml"),
+            &format!(
+                r#"[workspace]
+members = ["aaa", "zzz"]
+default-members = ["aaa", "zzz"]
+resolver = "2"
+{package}"#
+            ),
+        );
+        write(root.join("src/lib.rs"), "");
+        // Prime the successful harness alone. The other member has
+        // harness = false and has no ordinary rustc test plan.
+        let first = run(&["-p", "aaa"]);
+        assert!(first.status.success(), "{first:?}");
+        for _ in 0..2 {
+            let both = run(&[]);
+            assert!(!both.status.success(), "{both:?}");
+            assert!(
+                String::from_utf8_lossy(&both.stdout).contains("first harness ran"),
+                "{both:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&both.stderr).contains("second harness ran"),
+                "{both:?}"
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn direct_exec_skips_second_cargo_for_run_and_single_target_test() {
@@ -15031,6 +15399,117 @@ fn direct_runs_and_tests_distinguish_cargo_defaults_from_overrides() {
     }
     assert!(p.count("direct_exec") >= 3, "{}", p.stats());
     assert!(p.count("direct_test_direct") >= 2, "{}", p.stats());
+}
+
+#[test]
+fn first_build_with_a_caller_override_can_run_and_test_directly() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='sample'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[env]\nAPP_HERE='configured'\nAPP_ALWAYS={value='forced',force=true}\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){
+        println!("{} {}",std::env::var("APP_HERE").unwrap(),std::env::var("APP_ALWAYS").unwrap());
+    }"#,
+    );
+    let test = p.root.join("tests/runner.rs");
+    let body = r#"#[test] fn check(){
+        assert_eq!(std::env::var("APP_HERE").unwrap(),std::env::var("EXPECT_HERE").unwrap());
+        assert_eq!(std::env::var("APP_ALWAYS").unwrap(),"forced");
+    }"#;
+    write(&test, body);
+    let command = |value: Option<&str>| {
+        let mut c = p.command();
+        c.env("APP_ALWAYS", "caller")
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("EXPECT_HERE", value.unwrap_or("configured"))
+            .env_remove("APP_HERE");
+        if let Some(value) = value {
+            c.env("APP_HERE", value);
+        }
+        c
+    };
+    let runs = p.count("direct_exec");
+    for value in ["one", "two"] {
+        let out = success(command(Some(value)).args(["run", "-q"]));
+        assert_eq!(out.stdout, format!("{value} forced\n").as_bytes());
+    }
+    assert_eq!(p.count("direct_exec"), runs + 2, "{}", p.stats());
+    // The default was masked in both earlier runs.
+    let out = success(command(None).args(["run", "-q"]));
+    assert_eq!(out.stdout, b"configured forced\n");
+
+    let args = ["test", "-q", "--test", "runner"];
+    success(command(Some("one")).args(args));
+    let direct = p.count("direct_test_direct");
+    success(command(Some("two")).args(args));
+    write(
+        &test,
+        &format!(
+            r#"{body}
+        const _: () = assert!(env!("APP_HERE").len() == 6);"#
+        ),
+    );
+    success(command(Some("longer")).args(args));
+    assert!(p.count("direct_test_direct") > direct, "{}", p.stats());
+    write(&test, &format!("{body}\n// another edit"));
+    success(command(None).args(args));
+    success(command(Some("last")).args(args));
+}
+
+#[test]
+fn diag_records_plans_when_the_caller_overrides_cargo_defaults() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\nautobins=false\n",
+    );
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[env]\nAPP_LABEL='configured'\nTMP='not-the-callers-directory'\n",
+    );
+    let src = p.root.join("src/lib.rs");
+    write(&src, "pub fn value() -> usize { 1 }");
+    let command = || {
+        let mut c = p.command();
+        c.env("APP_LABEL", "first").env("TMP", p.temp.path());
+        c
+    };
+    // The fallback sees both overrides, neither yet read by the source.
+    success(command().args(["diag", "--json", "src/lib.rs"]));
+    let direct = |c: &mut Command, expected| {
+        let out = output_retry_etxtbsy(c.args(["diag", "--json", "--no-fallback", "src/lib.rs"]));
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+    };
+    write(
+        &src,
+        r#"const _: () = assert!(env!("APP_LABEL").len() == 5);"#,
+    );
+    direct(&mut command(), 0);
+    direct(command().env("APP_LABEL", "changed"), 1);
+    direct(&mut command(), 0);
+    // An absent override needs Cargo to resolve the masked default.
+    direct(command().env_remove("APP_LABEL"), 2);
+    direct(command().env_remove("TMP"), 2);
+
+    // Now an observed read binds the dependency to its exact input.
+    success(command().arg("check"));
+    direct(&mut command(), 0);
+    direct(command().env("APP_LABEL", "other"), 2);
+    direct(command().env_remove("APP_LABEL"), 2);
 }
 
 #[test]
@@ -18596,6 +19075,65 @@ fn main() {
         assert_eq!(run(), b"false", "script cache {scripts}");
         assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
     }
+}
+
+#[test]
+fn unchanged_script_hits_keep_the_verified_plan_binding_without_writes() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let rule = p.root.join("leaf/rule");
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=rule");
+            println!("cargo:rustc-env=RULE={}", std::fs::read_to_string("rule").unwrap());
+        }"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn value() -> &'static str { env!("RULE") }"#,
+    );
+    let build = |value: &str, revision: u8| {
+        // Make Cargo request the same OUT_DIR again with a distinct
+        // application source so a whole-build hit cannot hide the script.
+        if revision != 0 {
+            p.clean();
+        }
+        write(
+            p.root.join("src/main.rs"),
+            &format!("fn main() {{ println!(\"{{}}\", leaf::value()); }} // {revision}"),
+        );
+        write(&rule, value);
+        let out = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .env("JATO_NEAR", "0")
+                .env("JATO_SEED", "0")
+                .env("CARGO_INCREMENTAL", "0")
+                .args(["build", "-q"]),
+        );
+        let binary = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(String::from_utf8_lossy(&binary.stdout).trim(), value);
+        String::from_utf8(out.stderr).unwrap()
+    };
+    build("first", 0);
+    let hits = p.count("script_hit");
+    let log = build("first", 1);
+    assert_eq!(p.count("script_hit"), hits + 1, "{log}");
+    assert!(!log.contains("[index-writer] operation=script_"), "{log}");
+    let changed = build("second", 2);
+    assert!(
+        changed.contains("[index-writer] operation=script_invalidate "),
+        "{changed}"
+    );
+    let restored = build("first", 3);
+    assert!(
+        restored.contains("[index-writer] operation=script_inputs "),
+        "{restored}"
+    );
+    assert_eq!(p.count("script_hit"), hits + 2);
 }
 
 #[test]

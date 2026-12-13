@@ -197,7 +197,6 @@ pub(crate) const PRIMARY: &[u8] = b"CARGO_PRIMARY_PACKAGE";
 #[derive(Default)]
 pub(crate) struct CargoConfig {
     pub target_dir: bool,
-    pub env_table: bool,
 }
 
 /// A configured primary marker can reach a dependency even when the
@@ -225,11 +224,10 @@ pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
             if config.contains_key("include") {
                 return None;
             }
-            if let Some(settings) = config.get("env") {
-                flags.env_table = true;
-                if settings.as_table()?.contains_key("CARGO_PRIMARY_PACKAGE") {
-                    return None;
-                }
+            if let Some(settings) = config.get("env")
+                && settings.as_table()?.contains_key("CARGO_PRIMARY_PACKAGE")
+            {
+                return None;
             }
             flags.target_dir |= text.contains("target-dir") || text.contains("include");
             // Cargo prefers the extensionless file.
@@ -325,6 +323,7 @@ pub(crate) fn workspace_env<'a>(
     job: &'a crate::command::Job,
     script: &std::collections::HashSet<Vec<u8>>,
     guards: Option<&[crate::diag::GuardFile]>,
+    overrides: &mut Vec<Vec<u8>>,
 ) -> Option<Vec<Setting<'a>>> {
     let mut vars = Vec::new();
     for name in [".cargo/config", ".cargo/config.toml"] {
@@ -367,8 +366,15 @@ pub(crate) fn workspace_env<'a>(
                     configured = work.join(configured);
                 }
                 if value != configured.as_os_str() {
-                    // Never save a caller override as a workspace default.
-                    return None;
+                    // A compiler that received the caller's override never
+                    // saw the configured default. Do not save either value
+                    // as a default. Guard the presence of the override
+                    // when using the plan.
+                    if forced || inherited().0.get(OsStr::new(name))? != value {
+                        return None;
+                    }
+                    overrides.push(key.to_vec());
+                    continue;
                 }
                 vars.push(Setting {
                     key: key.to_vec(),
@@ -394,6 +400,7 @@ pub(crate) fn supplied_env(
     guards: &[crate::diag::GuardFile],
     env: &mut Vec<(Vec<u8>, Vec<u8>)>,
     watched: &mut crate::diag::WatchedEnv,
+    overrides: &mut Vec<Vec<u8>>,
 ) -> Option<Vec<Vec<u8>>> {
     let mut defaults = Vec::new();
     let mut capture = |key: &[u8], value: &OsStr| {
@@ -406,7 +413,7 @@ pub(crate) fn supplied_env(
             capture(key, job.request.env.get(OsStr::from_bytes(key))?);
         }
     }
-    for setting in workspace_env(work, job, script, Some(guards))? {
+    for setting in workspace_env(work, job, script, Some(guards), overrides)? {
         let key = setting.key;
         // An unchanged dependency may already have read this variable.
         // The file guards forced values. Guard a default against any
@@ -433,6 +440,13 @@ pub(crate) fn supplied_env(
     env.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     defaults.sort_unstable();
     Some(defaults)
+}
+
+/// An override is only available if the direct compiler will inherit it.
+/// Validate uses that were actually observed separately in watched_env.
+pub(crate) fn has_overrides(keys: &[Vec<u8>]) -> bool {
+    keys.iter()
+        .all(|k| inherited().0.contains_key(OsStr::from_bytes(k)))
 }
 
 /// Give rustc exactly the values it would see under Cargo. A crate

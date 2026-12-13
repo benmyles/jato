@@ -46,6 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Older plans could carry a path-marked digest for a literal input.
 const CHECK_PLAN_VERSION: u32 = 8;
+use crate::command::DIAG_OVERRIDE_EPOCH;
 
 fn cargo_build_env() -> Digest {
     let mut h = blake3::Hasher::new_derive_key("jato diagnostic Cargo environment v1");
@@ -198,6 +199,10 @@ struct CheckPlan {
     env: Vec<(Vec<u8>, Vec<u8>)>,
     #[serde(default)]
     env_defaults: Vec<Vec<u8>>,
+    /// Caller-supplied keys that masked unforced Cargo defaults. The
+    /// actual compiler reads still have their ordinary equality guards.
+    #[serde(default)]
+    required_overrides: Vec<Vec<u8>>,
     /// `TARGET`-relative `OUT_DIR` if the crate had a build script `OUT_DIR`.
     out_dir_rel: Option<PathBuf>,
     sources: Vec<SourceEntry>,
@@ -337,6 +342,12 @@ impl CheckPlan {
             }
         }
         h.update(&self.cargo_env);
+        if !self.required_overrides.is_empty() {
+            h.update(&DIAG_OVERRIDE_EPOCH.to_le_bytes());
+            for key in &self.required_overrides {
+                crate::command::field(&mut h, key);
+            }
+        }
         h.update(&(self.watched_env.len() as u64).to_le_bytes());
         for (k, v) in &self.watched_env {
             h.update(&(k.len() as u64).to_le_bytes());
@@ -516,6 +527,12 @@ impl CheckPlan {
         for k in &self.env_defaults {
             push_bytes(&mut buf, k);
         }
+        if self.version == DIAG_OVERRIDE_EPOCH {
+            buf.extend_from_slice(&(self.required_overrides.len() as u32).to_le_bytes());
+            for key in &self.required_overrides {
+                push_bytes(&mut buf, key);
+            }
+        }
         let mut comp = zstd::bulk::Compressor::new(1)?;
         comp.include_checksum(true)?;
         Ok(comp.compress(&buf)?)
@@ -555,7 +572,7 @@ impl CheckPlan {
         }
 
         let version = u32_v(&mut cur)?;
-        if version != CHECK_PLAN_VERSION {
+        if !matches!(version, CHECK_PLAN_VERSION | DIAG_OVERRIDE_EPOCH) {
             return None;
         }
         let recorded_at_secs = u64_v(&mut cur)?;
@@ -680,6 +697,12 @@ impl CheckPlan {
         for _ in 0..n_defaults {
             env_defaults.push(bytes_v(&mut cur)?);
         }
+        let mut required_overrides = Vec::new();
+        if version == DIAG_OVERRIDE_EPOCH {
+            for _ in 0..u32_v(&mut cur)? {
+                required_overrides.push(bytes_v(&mut cur)?);
+            }
+        }
         if !cur.is_empty() {
             return None;
         }
@@ -704,6 +727,7 @@ impl CheckPlan {
             cwd,
             env,
             env_defaults,
+            required_overrides,
             out_dir_rel,
             sources,
             externs,
@@ -733,7 +757,12 @@ impl CheckPlan {
         } else {
             serde_json::from_slice(&raw).ok()?
         };
-        (plan.version == CHECK_PLAN_VERSION).then_some(plan)
+        let expected = if plan.required_overrides.is_empty() {
+            CHECK_PLAN_VERSION
+        } else {
+            DIAG_OVERRIDE_EPOCH
+        };
+        (plan.version == expected).then_some(plan)
     }
 
     // A well-formed record found under a prefix can still belong to a
@@ -2205,6 +2234,7 @@ pub fn prepare_unit_plan(
         .cloned()
         .chain(script_env)
         .collect();
+    let mut required_overrides = Vec::new();
     let Some(env_defaults) = crate::overlay::supplied_env(
         &canon_work,
         job,
@@ -2212,6 +2242,7 @@ pub fn prepare_unit_plan(
         &guard_files,
         &mut env_pairs,
         &mut watched_env,
+        &mut required_overrides,
     ) else {
         return;
     };
@@ -2224,7 +2255,11 @@ pub fn prepare_unit_plan(
     };
 
     let plan = CheckPlan {
-        version: CHECK_PLAN_VERSION,
+        version: if required_overrides.is_empty() {
+            CHECK_PLAN_VERSION
+        } else {
+            DIAG_OVERRIDE_EPOCH
+        },
         recorded_at_secs: now_secs(),
         is_clippy,
         package_name,
@@ -2245,6 +2280,7 @@ pub fn prepare_unit_plan(
         env: env_pairs,
         marker: crate::overlay::PackageMarker::capture(&bs_meta, manifest),
         env_defaults,
+        required_overrides,
         out_dir_rel,
         sources,
         externs,
@@ -5104,7 +5140,9 @@ fn plan_guard_failure(
             return Some(GuardFailure::Input(index));
         }
     }
-    (!watched_env_valid(&plan.watched_env, &plan.env)).then_some(GuardFailure::Environment)
+    (!crate::overlay::has_overrides(&plan.required_overrides)
+        || !watched_env_valid(&plan.watched_env, &plan.env))
+    .then_some(GuardFailure::Environment)
 }
 
 /// Cargo can replan a test after an unrelated package changed without
@@ -5338,6 +5376,7 @@ fn refresh_fresh_plans(
             || plan.artifact_path() != rel
             || shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp)
             || plan.cargo_env != *shared.cargo_env.get_or_insert_with(cargo_build_env)
+            || !crate::overlay::has_overrides(&plan.required_overrides)
             || !watched_env_valid(&plan.watched_env, &plan.env)
             || plan_sources_changed_cached(
                 plan,
@@ -9358,6 +9397,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())],
             env_defaults: Vec::new(),
+            required_overrides: Vec::new(),
             out_dir_rel: None,
             sources: vec![SourceEntry {
                 rel_path: PathBuf::from("src/lib.rs"),
@@ -9894,6 +9934,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: vec![(b"APP_RULES".to_vec(), b"deadbeef".to_vec())],
             env_defaults: Vec::new(),
+            required_overrides: Vec::new(),
             out_dir_rel: Some(PathBuf::from("debug/build/demo-abc/out")),
             sources: Vec::new(),
             externs: Vec::new(),
@@ -10111,6 +10152,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())],
             env_defaults: Vec::new(),
+            required_overrides: Vec::new(),
             out_dir_rel: None,
             sources: vec![SourceEntry {
                 rel_path: PathBuf::from("src/lib.rs"),
@@ -10443,6 +10485,7 @@ exclude = ["crates/skipped"]
             cwd: PathBuf::new(),
             env: Vec::new(),
             env_defaults: Vec::new(),
+            required_overrides: Vec::new(),
             out_dir_rel: None,
             sources: Vec::new(),
             externs: Vec::new(),
@@ -10609,6 +10652,7 @@ exclude = ["crates/skipped"]
             cwd: PathBuf::new(),
             env: Vec::new(),
             env_defaults: Vec::new(),
+            required_overrides: Vec::new(),
             out_dir_rel: None,
             sources: vec![SourceEntry {
                 rel_path: PathBuf::from("vdep/src/lib.rs"),
@@ -10651,6 +10695,7 @@ exclude = ["crates/skipped"]
             cwd: PathBuf::new(),
             env: Vec::new(),
             env_defaults: Vec::new(),
+            required_overrides: Vec::new(),
             out_dir_rel: None,
             sources: vec![SourceEntry {
                 rel_path: PathBuf::from("app/src/lib.rs"),

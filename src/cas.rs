@@ -765,6 +765,16 @@ impl PlanRefresh {
     }
 }
 
+fn aux_operation(kind: u8, empty: bool) -> &'static str {
+    match kind {
+        index::AUX_KIND_MARK => "compiler_mark",
+        index::AUX_KIND_PROBE => "compiler_probe",
+        index::AUX_KIND_SCRIPT_INPUTS if empty => "script_invalidate",
+        index::AUX_KIND_SCRIPT_INPUTS => "script_inputs",
+        _ => "aux",
+    }
+}
+
 /// A supervisor may restore many compilers while a different process
 /// owns the index writer. Let their plan updates join the first waiter,
 /// but never wait to fill a batch. Each caller retains its own request
@@ -1810,12 +1820,13 @@ impl Store {
     }
 
     pub fn put_aux(&self, kind: u8, key: &[u8], payload: &[u8]) {
+        let operation = aux_operation(kind, payload.is_empty());
         let _ = (|| -> Result<()> {
             // The caller already has the verified compiler options mark.
             // A later invocation can probe again. Other auxiliary writes can
             // have waiters or invalidate a previous answer, so keep those.
             let mut wg = if kind == index::AUX_KIND_MARK {
-                let Some(writer) = WriteGuard::try_begin(&self.env, &self.dir, "aux")? else {
+                let Some(writer) = WriteGuard::try_begin(&self.env, &self.dir, operation)? else {
                     self.stamps.add_counter(
                         crate::stamps::counter_slot("compiler_mark_busy").unwrap(),
                         1,
@@ -1824,7 +1835,7 @@ impl Store {
                 };
                 writer
             } else {
-                WriteGuard::begin(&self.env, &self.dir, "aux")?
+                WriteGuard::begin(&self.env, &self.dir, operation)?
             };
             let now_secs = now() / 1_000_000;
             index::aux_put(&mut wg.tx, &self.tables, kind, key, now_secs, payload)?;
@@ -1912,7 +1923,9 @@ impl Store {
         };
         drop(batches);
         let operation = match update {
-            PlanRefresh::Script { .. } => "aux",
+            PlanRefresh::Script { value, .. } => {
+                aux_operation(index::AUX_KIND_SCRIPT_INPUTS, value.is_none())
+            }
             PlanRefresh::Unit(_) => "check_plans",
         };
         let writer = WriteGuard::begin(&self.env, &self.dir, operation);
@@ -3130,13 +3143,16 @@ impl Store {
         }
     }
 
+    /// Compare the first recorded pin, if available. A match only
+    /// prioritizes a candidate. The manifest verifies every pin.
+    pub(crate) fn pin_matches(&self, key: &Digest, roots: &Roots) -> Option<bool> {
+        let hint = self.stamps.get(&crate::stamps::build_location_key(key))?;
+        let path = roots.path(hint[0])?;
+        Some(blake3::hash(path.as_os_str().as_bytes()).as_bytes()[1..] == hint[1..])
+    }
+
     pub fn built_elsewhere(&self, key: &Digest, roots: &Roots) -> bool {
-        let Some(hint) = self.stamps.get(&crate::stamps::build_location_key(key)) else {
-            return false;
-        };
-        roots.path(hint[0]).is_some_and(|path| {
-            blake3::hash(path.as_os_str().as_bytes()).as_bytes()[1..] != hint[1..]
-        })
+        self.pin_matches(key, roots) == Some(false)
     }
 
     /// Earlier results for a command line, most recently used first.
@@ -8190,12 +8206,19 @@ mod tests {
         let archive = crate::stamps::rlib_by_raw_key(&key);
         store.stamps.put(&archive, [1; 32]);
         assert!(!store.built_elsewhere(&key, &here));
+        assert_eq!(store.pin_matches(&key, &here), None);
         record.pins.push((crate::roots::WORK, "/there".into()));
         store.remember_build_location(&key, &record);
         assert!(!store.built_elsewhere(&key, &here));
 
         record.own.push(0);
         store.remember_build_location(&key, &record);
+        assert_eq!(store.pin_matches(&key, &here), Some(false));
+        let there = Roots {
+            work: crate::roots::Root::new(Path::new("/there")),
+            target: None,
+        };
+        assert_eq!(store.pin_matches(&key, &there), Some(true));
         assert!(store.built_elsewhere(&key, &here));
         assert!(!store.built_elsewhere(&key, &Roots::default()));
         assert!(!store.built_elsewhere(&[41; 32], &here));

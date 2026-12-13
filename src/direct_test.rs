@@ -154,6 +154,8 @@ struct BuildPlan {
     env: Vec<(Vec<u8>, Vec<u8>)>,
     #[serde(default)]
     env_defaults: Vec<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_overrides: Vec<Vec<u8>>,
     out_dir_rel: Option<PathBuf>,
     sources: Vec<SourceEntry>,
     externs: Vec<PlanExtern>,
@@ -240,11 +242,10 @@ impl BuildPlan {
             h.update(&[0]);
         }
         h.update(&[u8::from(self.pinned)]);
+        for key in &self.required_overrides {
+            crate::command::field(&mut h, key);
+        }
         h.finalize().as_bytes()[..4].try_into().unwrap()
-    }
-
-    fn package_dir(&self) -> &Path {
-        self.package_manifest.parent().unwrap_or(Path::new(""))
     }
 
     fn encode(&self) -> Option<Vec<u8>> {
@@ -262,7 +263,12 @@ impl BuildPlan {
         let rest = bytes.strip_prefix(BUILD_PLAN_MAGIC)?;
         let raw = zstd::bulk::decompress(rest, 16 << 20).ok()?;
         let plan: Self = serde_json::from_slice(&raw).ok()?;
-        (plan.version == BUILD_PLAN_VERSION).then_some(plan)
+        let expected = if plan.required_overrides.is_empty() {
+            BUILD_PLAN_VERSION
+        } else {
+            crate::command::TEST_OVERRIDE_EPOCH
+        };
+        (plan.version == expected).then_some(plan)
     }
 }
 
@@ -271,7 +277,49 @@ struct DirectTestBinding {
     version: u32,
     recorded_at_secs: u64,
     target_stem: String,
+    configuration: Digest,
     exec_target: ExecTarget,
+}
+
+const SELECTION_FILES: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/config.toml",
+    ".cargo/config",
+    "rust-toolchain.toml",
+    "rust-toolchain",
+];
+
+// A later command can replace a BuildPlan under the very same stem.
+// For instance, --ignore-rust-version can refresh a test after a manifest
+// edit without revalidating an earlier ordinary Cargo selection. Tie the
+// binding to the manifests and settings in its verified compiler plan.
+fn selection_configuration(
+    manifest: &Path,
+    mut read: impl FnMut(&Path) -> Option<Digest>,
+) -> Option<Digest> {
+    let mut h = blake3::Hasher::new();
+    crate::command::field(&mut h, manifest.as_os_str().as_bytes());
+    h.update(&read(manifest)?);
+    for file in SELECTION_FILES {
+        match read(Path::new(file)) {
+            Some(digest) => {
+                h.update(&[1]);
+                h.update(&digest);
+            }
+            None if *file == "Cargo.toml" => return None,
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+fn capture_configuration(work: &Path, package: &Path, store: &Store) -> Option<Digest> {
+    selection_configuration(&package.join("Cargo.toml"), |rel| {
+        digest_file_fast(&work.join(rel), store.stamps())
+    })
 }
 
 impl DirectTestBinding {
@@ -288,7 +336,15 @@ impl DirectTestBinding {
         let rest = bytes.strip_prefix(BINDING_MAGIC)?;
         let raw = zstd::bulk::decompress(rest, 4 << 20).ok()?;
         let binding: Self = serde_json::from_slice(&raw).ok()?;
-        (binding.version == BINDING_VERSION).then_some(binding)
+        (binding.version == Self::version_for(&binding.exec_target)).then_some(binding)
+    }
+
+    fn version_for(target: &ExecTarget) -> u32 {
+        if target.required_overrides.is_empty() {
+            BINDING_VERSION
+        } else {
+            crate::command::BINDING_OVERRIDE_EPOCH
+        }
     }
 }
 
@@ -1019,14 +1075,7 @@ pub fn prepare_unit_plan(
         .map(|out_rel| parse_build_script_output(&canon_target, out_rel))
         .unwrap_or_default();
     let mut guard_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    for rel in [
-        "Cargo.toml",
-        "Cargo.lock",
-        ".cargo/config.toml",
-        ".cargo/config",
-        "rust-toolchain.toml",
-        "rust-toolchain",
-    ] {
+    for rel in SELECTION_FILES {
         guard_paths.insert(PathBuf::from(rel));
     }
     guard_paths.insert(package_manifest.clone());
@@ -1097,6 +1146,7 @@ pub fn prepare_unit_plan(
         .cloned()
         .chain(script_env)
         .collect();
+    let mut required_overrides = Vec::new();
     let Some(env_defaults) = crate::overlay::supplied_env(
         &canon_work,
         job,
@@ -1104,6 +1154,7 @@ pub fn prepare_unit_plan(
         &guard_files,
         &mut env_pairs,
         &mut watched_env,
+        &mut required_overrides,
     ) else {
         return;
     };
@@ -1121,7 +1172,11 @@ pub fn prepare_unit_plan(
     };
 
     let mut plan = BuildPlan {
-        version: BUILD_PLAN_VERSION,
+        version: if required_overrides.is_empty() {
+            BUILD_PLAN_VERSION
+        } else {
+            crate::command::TEST_OVERRIDE_EPOCH
+        },
         recorded_at_secs: now_secs(),
         package_name,
         package_manifest,
@@ -1150,6 +1205,7 @@ pub fn prepare_unit_plan(
         env: env_pairs,
         marker: crate::overlay::PackageMarker::capture(&bs_meta, manifest),
         env_defaults,
+        required_overrides,
         out_dir_rel,
         sources,
         externs,
@@ -1213,10 +1269,7 @@ struct DirectTestArgs {
     want_pkg: Option<String>,
     selector: TestSelector,
     profile_dir: String,
-    features: Vec<String>,
-    all_features: bool,
-    no_default_features: bool,
-    target_triple: Option<String>,
+    cargo_options: Vec<OsString>,
     target_dir_override: Option<PathBuf>,
     quiet: bool,
     test_filter: Option<OsString>,
@@ -1224,80 +1277,26 @@ struct DirectTestArgs {
 }
 
 impl DirectTestArgs {
-    fn is_plain_default(&self) -> bool {
-        !self.dev
-            && self.toolchain.is_none()
-            && self.profile_dir == "debug"
-            && self.features.is_empty()
-            && !self.all_features
-            && !self.no_default_features
-            && self.target_triple.is_none()
-            && !has_build_env_overrides()
+    fn package(&self, cwd: &Path) -> Option<String> {
+        self.want_pkg
+            .clone()
+            .or_else(|| crate::direct_exec::implicit_test_package(cwd))
     }
 
     fn binding_sig(&self, resolved_pkg: &str) -> [u8; 16] {
-        let mut h = blake3::Hasher::new_derive_key("jato direct_test binding v1");
-        let feed = |h: &mut blake3::Hasher, b: &[u8]| {
-            h.update(&(b.len() as u64).to_le_bytes());
-            h.update(b);
-        };
-        h.update(&[
-            u8::from(self.dev),
-            u8::from(self.all_features),
-            u8::from(self.no_default_features),
-        ]);
-        feed(&mut h, self.toolchain.as_deref().unwrap_or("").as_bytes());
-        feed(&mut h, resolved_pkg.as_bytes());
-        match &self.selector {
-            TestSelector::Integration(n) => {
-                h.update(&[1]);
-                feed(&mut h, n.as_bytes());
-            }
-            TestSelector::Lib => {
-                h.update(&[2]);
-            }
-            TestSelector::Bin(n) => {
-                h.update(&[3]);
-                feed(&mut h, n.as_bytes());
-            }
-            TestSelector::Example(n) => {
-                h.update(&[4]);
-                feed(&mut h, n.as_bytes());
-            }
+        let mut h = blake3::Hasher::new_derive_key(crate::command::DIRECT_TEST_BINDING_EPOCH);
+        h.update(&[u8::from(self.dev)]);
+        crate::command::field(&mut h, self.toolchain.as_deref().unwrap_or("").as_bytes());
+        crate::command::field(&mut h, resolved_pkg.as_bytes());
+        h.update(&(self.cargo_options.len() as u64).to_le_bytes());
+        for option in &self.cargo_options {
+            crate::command::field(&mut h, option.as_bytes());
         }
-        feed(&mut h, self.profile_dir.as_bytes());
-        let mut feats = self.features.clone();
-        feats.sort();
-        h.update(&(feats.len() as u64).to_le_bytes());
-        for f in &feats {
-            feed(&mut h, f.as_bytes());
-        }
-        feed(
-            &mut h,
-            self.target_triple.as_deref().unwrap_or("").as_bytes(),
-        );
         // Hash build-affecting environment overrides so RUSTFLAGS /
         // CARGO_PROFILE_* / CARGO_BUILD_TARGET changes never reuse a binding.
         crate::command::hash_cargo_build_env(&mut h);
         h.finalize().as_bytes()[..16].try_into().unwrap()
     }
-}
-
-fn has_build_env_overrides() -> bool {
-    env::vars_os().any(|(k, v)| {
-        if v.is_empty() {
-            return false;
-        }
-        let kb = k.as_bytes();
-        matches!(
-            kb,
-            b"RUSTFLAGS"
-                | b"CARGO_ENCODED_RUSTFLAGS"
-                | b"CARGO_BUILD_RUSTFLAGS"
-                | b"CARGO_BUILD_TARGET"
-        ) || kb.starts_with(b"CARGO_PROFILE_")
-            || (kb.starts_with(b"CARGO_TARGET_") && kb.ends_with(b"_RUSTFLAGS"))
-    })
 }
 
 fn direct_test_enabled() -> bool {
@@ -1351,19 +1350,27 @@ fn parse_direct_test_args(args: &[OsString], at: usize, dev: bool) -> Option<Dir
     let mut selector: Option<TestSelector> = None;
     let mut want_pkg: Option<String> = None;
     let mut profile_dir = if dev { "dev-fast" } else { "debug" }.to_owned();
-    let mut features: Vec<String> = Vec::new();
-    let mut all_features = false;
-    let mut no_default_features = false;
-    let mut target_triple: Option<String> = None;
+    // Keep the original Cargo arguments and their boundaries. The
+    // runtime filter, harness arguments and display verbosity can change
+    // without changing the executable Cargo selected.
+    let mut cargo_options = Vec::new();
+    let mut start = at + 1;
+    let mut single_target = None;
     let mut target_dir_override: Option<PathBuf> = None;
     let mut test_filter: Option<OsString> = None;
 
     let mut i = at + 1;
     while i < end {
         let s = args[i].to_str()?;
-        if matches!(s, "-q" | "--quiet") {
-            quiet = true;
+        if matches!(s, "-q" | "--quiet") || !s.starts_with('-') {
+            if s.starts_with('-') {
+                quiet = true;
+            } else if test_filter.replace(args[i].clone()).is_some() {
+                return None;
+            }
+            cargo_options.extend_from_slice(&args[start..i]);
             i += 1;
+            start = i;
             continue;
         }
         if matches!(s, "-r" | "--release") {
@@ -1412,26 +1419,8 @@ fn parse_direct_test_args(args: &[OsString], at: usize, dev: bool) -> Option<Dir
             };
             continue;
         }
-        if let Some(v) =
-            take_opt(args, &mut i, end, "-F").or_else(|| take_opt(args, &mut i, end, "--features"))
-        {
-            for feat in v.split([',', ' ']).filter(|f| !f.is_empty()) {
-                features.push(feat.to_owned());
-            }
-            continue;
-        }
-        if s == "--all-features" {
-            all_features = true;
-            i += 1;
-            continue;
-        }
-        if s == "--no-default-features" {
-            no_default_features = true;
-            i += 1;
-            continue;
-        }
-        if let Some(v) = take_opt(args, &mut i, end, "--target") {
-            if target_triple.replace(v).is_some() {
+        if let Some(value) = take_opt(args, &mut i, end, "--target") {
+            if single_target.replace(value).is_some() {
                 return None;
             }
             continue;
@@ -1440,7 +1429,9 @@ fn parse_direct_test_args(args: &[OsString], at: usize, dev: bool) -> Option<Dir
             target_dir_override = Some(PathBuf::from(v));
             continue;
         }
-        if take_opt(args, &mut i, end, "-j").is_some()
+        if take_opt(args, &mut i, end, "-F").is_some()
+            || take_opt(args, &mut i, end, "--features").is_some()
+            || take_opt(args, &mut i, end, "-j").is_some()
             || take_opt(args, &mut i, end, "--jobs").is_some()
             || take_opt(args, &mut i, end, "--color").is_some()
         {
@@ -1448,7 +1439,9 @@ fn parse_direct_test_args(args: &[OsString], at: usize, dev: bool) -> Option<Dir
         }
         if matches!(
             s,
-            "--no-fail-fast"
+            "--all-features"
+                | "--no-default-features"
+                | "--no-fail-fast"
                 | "--keep-going"
                 | "--ignore-rust-version"
                 | "--locked"
@@ -1459,13 +1452,6 @@ fn parse_direct_test_args(args: &[OsString], at: usize, dev: bool) -> Option<Dir
             i += 1;
             continue;
         }
-        if !s.starts_with('-') {
-            if test_filter.replace(args[i].clone()).is_some() {
-                return None;
-            }
-            i += 1;
-            continue;
-        }
         // Any other flag (`--no-run`, `--doc`, `--workspace`, `--all-targets`,
         // `--config`, `--manifest-path`, `--message-format`, `-Z`, `-C`, ...)
         // defers cleanly to Cargo.
@@ -1473,6 +1459,15 @@ fn parse_direct_test_args(args: &[OsString], at: usize, dev: bool) -> Option<Dir
     }
 
     let selector = selector?;
+    // A glob can reach several harnesses. In fail-fast mode observing
+    // just the first one says nothing about which would run after it.
+    if let TestSelector::Integration(name) | TestSelector::Bin(name) | TestSelector::Example(name) =
+        &selector
+        && name.contains(['*', '?', '['])
+    {
+        return None;
+    }
+    cargo_options.extend_from_slice(&args[start..end]);
     let test_extra_args = if end < args.len() {
         args[end + 1..].to_vec()
     } else {
@@ -1484,10 +1479,7 @@ fn parse_direct_test_args(args: &[OsString], at: usize, dev: bool) -> Option<Dir
         want_pkg,
         selector,
         profile_dir,
-        features,
-        all_features,
-        no_default_features,
-        target_triple,
+        cargo_options,
         target_dir_override,
         quiet,
         test_filter,
@@ -1495,40 +1487,11 @@ fn parse_direct_test_args(args: &[OsString], at: usize, dev: bool) -> Option<Dir
     })
 }
 
-fn nearest_package_name(cwd: &Path) -> Option<String> {
-    let dir = cwd.ancestors().find(|d| d.join("Cargo.toml").is_file())?;
-    let text = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
-    let mut in_pkg = false;
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = line.strip_prefix('[') {
-            in_pkg = rest.split(']').next().unwrap_or("").trim() == "package";
-            continue;
-        }
-        if in_pkg
-            && let Some((k, v)) = line.split_once('=')
-            && k.trim() == "name"
-        {
-            let v = v.trim();
-            if let Some(val) = v
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            {
-                return Some(val.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn target_matches_selector(t: &ExecTarget, want_pkg: Option<&str>, sel: &TestSelector) -> bool {
+fn target_matches_selector(t: &ExecTarget, pkg: &str, sel: &TestSelector) -> bool {
     if t.kind != "test" {
         return false;
     }
-    if let Some(pkg) = want_pkg
-        && t.pkg_name != pkg
-    {
+    if t.pkg_name != pkg {
         return false;
     }
     match sel {
@@ -1562,14 +1525,13 @@ pub fn record_binding_from_ready(args: &[OsString], at: usize, dev: bool, ready:
     };
     let canon_work = fs::canonicalize(work).unwrap_or_else(|_| work.to_path_buf());
     let cwd = env::current_dir().unwrap_or_else(|_| canon_work.clone());
-    let resolved_pkg = parsed
-        .want_pkg
-        .clone()
-        .or_else(|| nearest_package_name(&cwd));
+    let Some(resolved_pkg) = parsed.package(&cwd) else {
+        return;
+    };
     let matches: Vec<&ExecTarget> = ready
         .targets
         .iter()
-        .filter(|t| target_matches_selector(t, resolved_pkg.as_deref(), &parsed.selector))
+        .filter(|t| target_matches_selector(t, &resolved_pkg, &parsed.selector))
         .collect();
     if matches.len() != 1 {
         return;
@@ -1586,11 +1548,16 @@ pub fn record_binding_from_ready(args: &[OsString], at: usize, dev: bool, ready:
     let Ok(store) = Store::open() else {
         return;
     };
+    let Some(configuration) = capture_configuration(&canon_work, &target.manifest_dir_rel, &store)
+    else {
+        return;
+    };
     let sig = parsed.binding_sig(&target.pkg_name);
     let binding = DirectTestBinding {
-        version: BINDING_VERSION,
+        version: DirectTestBinding::version_for(target),
         recorded_at_secs: now_secs(),
         target_stem: stem.to_owned(),
+        configuration,
         exec_target: target.clone(),
     };
     let Some(encoded) = binding.encode() else {
@@ -1671,15 +1638,15 @@ pub fn record_binding_from_observed(
         return;
     };
     let manifest_dir_rel = manifest_dir_rel.to_path_buf();
-    let Some(pkg_name) = run_env
-        .get(OsStr::new("CARGO_PKG_NAME"))
-        .and_then(|v| v.to_str())
-        .map(str::to_owned)
-        .or_else(|| parsed.want_pkg.clone())
-        .or_else(|| nearest_package_name(&cwd))
-    else {
+    let Some(pkg_name) = parsed.package(&cwd) else {
         return;
     };
+    if run_env
+        .get(OsStr::new("CARGO_PKG_NAME"))
+        .is_some_and(|v| v != OsStr::new(&pkg_name))
+    {
+        return;
+    }
 
     let reloc_roots = Roots {
         work: Root::new(&canon_work),
@@ -1749,11 +1716,15 @@ pub fn record_binding_from_observed(
     let Ok(store) = Store::open() else {
         return;
     };
+    let Some(configuration) = capture_configuration(&canon_work, &manifest_dir_rel, &store) else {
+        return;
+    };
     let sig = parsed.binding_sig(&pkg_name);
     let binding = DirectTestBinding {
         version: BINDING_VERSION,
         recorded_at_secs: now_secs(),
         target_stem: stem.to_owned(),
+        configuration,
         exec_target: ExecTarget {
             kind: "test".to_owned(),
             target_name,
@@ -1766,6 +1737,7 @@ pub fn record_binding_from_observed(
             cargo_exe,
             extra_env,
             env_defaults: Vec::new(),
+            required_overrides: Vec::new(),
             lib_dirs,
         },
     };
@@ -1815,7 +1787,8 @@ fn plan_guards_valid(
             return false;
         }
     }
-    crate::diag::watched_env_valid(&plan.watched_env, &plan.env)
+    crate::overlay::has_overrides(&plan.required_overrides)
+        && crate::diag::watched_env_valid(&plan.watched_env, &plan.env)
 }
 
 fn plan_sources_changed_cached(
@@ -3125,53 +3098,6 @@ fn capture_rustc_pipelined(
     ))
 }
 
-fn plan_matches_selector(plan: &BuildPlan, want_pkg: Option<&str>, sel: &TestSelector) -> bool {
-    if !plan.test_harness && plan.target_kind != "test" {
-        return false;
-    }
-    if let Some(pkg) = want_pkg
-        && plan.package_name != pkg
-    {
-        return false;
-    }
-    let rel_in_pkg = plan
-        .crate_root
-        .strip_prefix(plan.package_dir())
-        .unwrap_or(&plan.crate_root);
-    match sel {
-        TestSelector::Integration(name) => {
-            let norm = name.replace('-', "_");
-            let under_tests = rel_in_pkg.starts_with("tests");
-            under_tests
-                && (plan.crate_name == norm
-                    || plan
-                        .exec_target
-                        .as_ref()
-                        .is_some_and(|e| e.target_name == *name))
-        }
-        TestSelector::Lib => rel_in_pkg == Path::new("src/lib.rs"),
-        TestSelector::Bin(name) => {
-            let norm = name.replace('-', "_");
-            rel_in_pkg.starts_with("src")
-                && rel_in_pkg != Path::new("src/lib.rs")
-                && (plan.crate_name == norm
-                    || plan
-                        .exec_target
-                        .as_ref()
-                        .is_some_and(|e| e.target_name == *name))
-        }
-        TestSelector::Example(name) => {
-            let norm = name.replace('-', "_");
-            rel_in_pkg.starts_with("examples")
-                && (plan.crate_name == norm
-                    || plan
-                        .exec_target
-                        .as_ref()
-                        .is_some_and(|e| e.target_name == *name))
-        }
-    }
-}
-
 fn is_target_bin_exe_val(v: &[u8], reloc_roots: &Roots, effective_target: &Path) -> bool {
     reloc_roots
         .unmark(v)
@@ -3234,6 +3160,9 @@ pub fn try_run_direct_test(
         return Ok(None);
     };
     let cwd = env::current_dir()?;
+    let Some(resolved_pkg) = parsed.package(&cwd) else {
+        return Ok(None);
+    };
     if crate::tests_cache::has_custom_runner_for_args(args, &cwd) {
         return Ok(None);
     }
@@ -3273,23 +3202,16 @@ pub fn try_run_direct_test(
         return Ok(None);
     };
     index.retain(&store);
-    let loaded = load_workspace_build_plans(&store, &workspace_root, &effective_target);
-    if loaded.is_empty() {
-        return Ok(None);
-    }
-
-    let resolved_pkg = parsed
-        .want_pkg
-        .clone()
-        .or_else(|| nearest_package_name(&cwd));
     let stamps = store.stamps().clone();
     let git_dir = crate::ra::git_common_dir(&workspace_root);
     let lock_hash = workspace_lock_hash(&workspace_root, &stamps).unwrap_or([0u8; 8]);
 
-    // 1. Resolve target BuildPlan + ExecTarget (via DirectTestBinding first,
-    //    or unambiguous default-flavor BuildPlan match when plain defaults).
-    let binding = resolved_pkg.as_deref().and_then(|pkg| {
-        let sig = parsed.binding_sig(pkg);
+    // A compiler plan alone cannot tell which Cargo selection produced
+    // it. A unique plan can still use different features, or belong to
+    // another target with the same normalized rustc crate name. Look up
+    // Cargo's exact selection before loading any workspace plans.
+    let binding = {
+        let sig = parsed.binding_sig(&resolved_pkg);
         let now = now_secs();
         store
             .get_check_plan(&bind_ws_key(&workspace_root, &sig))
@@ -3303,86 +3225,66 @@ pub fn try_run_direct_test(
                         .filter(|b| now.saturating_sub(b.recorded_at_secs) <= PLAN_MAX_AGE_SECS)
                 })
             })
-    });
+    };
 
-    let (target_idx, mut exec_target) = if let Some(ref bind) = binding {
-        let stem_matches: Vec<(usize, bool)> = loaded
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| {
-                l.plan.produced_stem == bind.target_stem
-                    && profile_dir_of(&l.plan.profile_deps_rel) == Path::new(&parsed.profile_dir)
+    let Some(bind) = binding else {
+        // Preserve the distinction between a cold cache and a known
+        // workspace for which this selection still needs Cargo.
+        if store.has_check_plan_prefix(&build_ws_prefix(&workspace_root))
+            || git_dir.as_deref().is_some_and(|gd| {
+                store.has_check_plan_prefix(&build_repo_epoch_prefix(gd, &lock_hash))
             })
-            .map(|(i, l)| (i, l.guards_valid))
-            .collect();
-        let matched: Vec<usize> = stem_matches
-            .iter()
-            .filter(|(_, valid)| *valid)
-            .map(|(i, _)| *i)
-            .collect();
-        if matched.len() != 1 {
-            if matched.is_empty() && !stem_matches.is_empty() {
-                fallback_log(
-                    &mut store,
-                    "dt_fb_guard",
-                    "binding BuildPlan guard file changed",
-                );
-            } else {
-                fallback_log(
-                    &mut store,
-                    "dt_fb_no_plan",
-                    "binding stem missing or ambiguous BuildPlan",
-                );
-            }
-            return Ok(None);
-        }
-        (matched[0], bind.exec_target.clone())
-    } else {
-        if !parsed.is_plain_default() || config.env_table {
+        {
             fallback_log(
                 &mut store,
                 "dt_fb_no_binding",
-                "non-default test flavor requires Cargo binding first",
+                "test selection requires Cargo binding first",
             );
+        }
+        return Ok(None);
+    };
+
+    let loaded = load_workspace_build_plans(&store, &workspace_root, &effective_target);
+    let mut matched = None;
+    let mut stale = false;
+    for (i, candidate) in loaded.iter().enumerate() {
+        if candidate.plan.produced_stem != bind.target_stem
+            || profile_dir_of(&candidate.plan.profile_deps_rel) != Path::new(&parsed.profile_dir)
+        {
+            continue;
+        }
+        let configuration = selection_configuration(&candidate.plan.package_manifest, |rel| {
+            candidate
+                .plan
+                .guard_files
+                .iter()
+                .find(|g| g.check == GuardCheck::Contents && g.rel_path == rel)
+                .and_then(|g| g.digest)
+        });
+        if !candidate.guards_valid || configuration != Some(bind.configuration) {
+            stale = true;
+        } else if matched.replace(i).is_some() {
+            fallback_log(&mut store, "dt_fb_no_plan", "ambiguous binding BuildPlan");
             return Ok(None);
         }
-        let sel_matches: Vec<(usize, bool)> = loaded
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| {
-                profile_dir_of(&l.plan.profile_deps_rel) == Path::new(&parsed.profile_dir)
-                    && plan_matches_selector(&l.plan, resolved_pkg.as_deref(), &parsed.selector)
-            })
-            .map(|(i, l)| (i, l.guards_valid))
-            .collect();
-        let matched: Vec<usize> = sel_matches
-            .iter()
-            .filter(|(_, valid)| *valid)
-            .map(|(i, _)| *i)
-            .collect();
-        if matched.len() != 1 {
-            if matched.is_empty() && !sel_matches.is_empty() {
-                fallback_log(
-                    &mut store,
-                    "dt_fb_guard",
-                    "test BuildPlan guard file changed",
-                );
-            } else {
-                fallback_log(&mut store, "dt_fb_no_plan", "no unambiguous test BuildPlan");
-            }
-            return Ok(None);
-        }
-        let idx = matched[0];
-        let Some(et) = loaded[idx].plan.exec_target.clone() else {
+    }
+    let Some(target_idx) = matched else {
+        if stale {
+            fallback_log(
+                &mut store,
+                "dt_fb_guard",
+                "binding BuildPlan guard file changed",
+            );
+        } else {
             fallback_log(
                 &mut store,
                 "dt_fb_no_plan",
-                "test BuildPlan lacks runtime ExecTarget",
+                "binding stem missing BuildPlan",
             );
-            return Ok(None);
-        };
-        (idx, et)
+        }
+        return Ok(None);
     };
+    let mut exec_target = bind.exec_target;
 
     // A binding recorded by a test runner only sees the effective
     // values. Its matching compiler plan also knows which are defaults.
@@ -3390,6 +3292,14 @@ pub fn try_run_direct_test(
     exec_target
         .env_defaults
         .clone_from(&target_plan.env_defaults);
+    // A binding from a different run may still carry a value for
+    // this key. The selected plan takes precedence in either direction.
+    exec_target
+        .required_overrides
+        .clone_from(&target_plan.required_overrides);
+    exec_target
+        .extra_env
+        .retain(|(k, _)| !target_plan.required_overrides.contains(k));
     if let Some(compiler_target) = &target_plan.exec_target {
         for (key, value) in &compiler_target.extra_env {
             if crate::overlay::ordinary(key) {
@@ -5170,23 +5080,43 @@ mod tests {
         assert_eq!(p.selector, TestSelector::Integration("bdd".into()));
         assert_eq!(p.profile_dir, "debug");
         assert_eq!(p.test_extra_args, words("--tags @visibility"));
-        assert!(p.is_plain_default() || has_build_env_overrides());
+        assert_eq!(p.cargo_options, words("-p shiftup-bdd --test bdd"));
 
         let b = words("test -p leaf --lib works --release -F extra -- --nocapture");
         let pb = parse_direct_test_args(&b, 0, false).expect("lib test");
         assert_eq!(pb.want_pkg.as_deref(), Some("leaf"));
         assert_eq!(pb.selector, TestSelector::Lib);
         assert_eq!(pb.profile_dir, "release");
-        assert_eq!(pb.features, vec!["extra"]);
+        assert_eq!(pb.cargo_options, words("-p leaf --lib --release -F extra"));
         assert_eq!(pb.test_filter, Some(OsString::from("works")));
         assert_eq!(pb.test_extra_args, words("--nocapture"));
-        assert!(!pb.is_plain_default());
+
+        let sig = |line: &str| {
+            parse_direct_test_args(&words(line), 0, false)
+                .unwrap()
+                .binding_sig("leaf")
+        };
+        let baseline = sig("test -p leaf --lib");
+        assert_eq!(baseline, sig("test -q name -p leaf --lib -- --nocapture"));
+        for other in [
+            "test -p leaf --lib --profile dev",
+            "test -p leaf --lib --profile test",
+            "test -p leaf --lib --ignore-rust-version",
+            "test -p leaf --lib --features alt",
+            "test -p leaf --lib --no-default-features",
+            "test -p leaf --lib --target wasm32-unknown-unknown",
+        ] {
+            assert_ne!(baseline, sig(other), "{other}");
+        }
 
         // Unsupported / multi-target / non-executing invocations defer to Cargo.
         for rejected in [
             "test",
             "test --workspace",
             "test -p leaf --test a --test b",
+            "test -p leaf --test spec*",
+            "test -p leaf --bin cli?",
+            "test -p leaf --example e[12]",
             "test -p leaf --test a --no-run",
             "test -p leaf --doc",
             "test -p leaf --test a -- --list",
@@ -5281,6 +5211,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: Vec::new(),
             env_defaults: Vec::new(),
+            required_overrides: Vec::new(),
             out_dir_rel: None,
             sources: Vec::new(),
             externs: Vec::new(),
@@ -5353,6 +5284,7 @@ mod tests {
             version: BINDING_VERSION,
             recorded_at_secs: 1_700_000_000,
             target_stem: "suite-0123456789abcdef".into(),
+            configuration: [8; 32],
             exec_target: ExecTarget {
                 kind: "test".into(),
                 target_name: "suite".into(),
@@ -5365,6 +5297,7 @@ mod tests {
                 cargo_exe: None,
                 extra_env: Vec::new(),
                 env_defaults: Vec::new(),
+                required_overrides: Vec::new(),
                 lib_dirs: Vec::new(),
             },
         };
@@ -5429,6 +5362,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: Vec::new(),
             env_defaults: Vec::new(),
+            required_overrides: Vec::new(),
             out_dir_rel: None,
             sources: Vec::new(),
             externs: Vec::new(),
