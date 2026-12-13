@@ -244,6 +244,62 @@ impl CheckPlan {
         h.finalize().as_bytes()[..16].try_into().unwrap()
     }
 
+    // Cargo sets this marker only for primary packages. Without it
+    // clippy-driver can silently skip all lints under --no-deps. A
+    // dependency plan (or an older plan missing the marker) can still
+    // supply upstream metadata, but cannot verify a selected target.
+    fn supports_primary(&self) -> bool {
+        !self.is_clippy || self.env.iter().any(|(k, _)| k == b"CARGO_PRIMARY_PACKAGE")
+    }
+
+    /// cargo-clippy passes lint arguments in the environment. Leaving
+    /// a previous -A there can even override a new -D on the command line.
+    /// Only replace a known lint-only invocation. Other driver settings
+    /// may affect compilation, so leave those invocations to Cargo.
+    fn set_clippy_lints(&mut self, no_deps: bool, extra: &[OsString]) -> bool {
+        const SEP: &str = "__CLIPPY_HACKERY__";
+        let Some((_, flags)) = self.env.iter_mut().find(|(k, _)| k == b"CLIPPY_ARGS") else {
+            return false;
+        };
+        let Ok(old) = std::str::from_utf8(flags) else {
+            return false;
+        };
+        if !old.is_empty() && !old.ends_with(SEP) {
+            return false;
+        }
+        let previous = old
+            .strip_suffix(SEP)
+            .unwrap_or(old)
+            .split(SEP)
+            .filter(|s| !s.is_empty())
+            .filter(|s| *s != "--no-deps")
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        if !extra_args_are_lint_only(&previous) {
+            return false;
+        }
+        let mut current = Vec::new();
+        for arg in no_deps
+            .then_some(OsStr::new("--no-deps"))
+            .into_iter()
+            .chain(extra.iter().map(OsString::as_os_str))
+        {
+            if memchr::memmem::find(arg.as_bytes(), SEP.as_bytes()).is_some() {
+                return false;
+            }
+            current.extend_from_slice(arg.as_bytes());
+            current.extend_from_slice(SEP.as_bytes());
+        }
+        if *flags != current {
+            *flags = current;
+            // The saved options describe the earlier invocation. Keep
+            // rustc's own check and never translate that mark here.
+            self.captured_inc_mark = None;
+            self.state_recipe = None;
+        }
+        true
+    }
+
     /// Storage key hash distinguishing feature-unified variants of the same
     /// logical target (e.g. plain `cargo check` vs `--all-targets` test builds
     /// that produce different `-C metadata=` stems for the same library crate).
@@ -978,6 +1034,7 @@ pub(crate) fn artifact_crate_name(rel_path: &Path) -> Option<(&str, &str)> {
 /// option mark.
 fn enrich_plan_from_existing(plan: &mut CheckPlan, existing: &CheckPlan, store: &Store) {
     if existing.cargo_env != plan.cargo_env
+        || existing.supports_primary() != plan.supports_primary()
         || existing.produced_stem != plan.produced_stem
         || existing.produced_rmeta_digest != plan.produced_rmeta_digest
         || existing.is_metadata_only != plan.is_metadata_only
@@ -1145,13 +1202,6 @@ pub(crate) fn resolve_program_path(
         (Some(parent), Some(name)) => parent.join(name),
         _ => found,
     }
-}
-
-pub(crate) fn is_clippy_program(program: &Path) -> bool {
-    program
-        .file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|n| n.contains("clippy-driver"))
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -1544,7 +1594,7 @@ pub fn prepare_unit_plan(
         );
         return;
     };
-    let is_clippy = is_clippy_program(&program);
+    let is_clippy = crate::command::is_clippy_program(&program);
 
     let package_name = job
         .request
@@ -1823,6 +1873,7 @@ pub fn prepare_unit_plan(
             }
         }
         let keep = kb == b"PATH"
+            || (is_clippy && kb == b"CARGO_PRIMARY_PACKAGE")
             || kb == b"CARGO_INCREMENTAL"
             || kb == b"LD_LIBRARY_PATH"
             || kb == b"HOME"
@@ -2133,6 +2184,7 @@ pub fn prepare_unit_plan(
             .recorded_at_secs
             .saturating_sub(existing.recorded_at_secs)
             < 3600
+        && existing.supports_primary() == plan.supports_primary()
         && existing.produced_rmeta_digest == plan.produced_rmeta_digest
         && existing.is_metadata_only == plan.is_metadata_only
         && existing.target_deps.len() >= plan.target_deps.len()
@@ -5743,6 +5795,7 @@ fn try_direct_diag(
     workspace_all: bool,
     all_targets: bool,
     want_clippy: bool,
+    want_no_deps: bool,
     extra_args: &[OsString],
     max_sev: u8,
     budget: &DiagBudget,
@@ -5765,7 +5818,7 @@ fn try_direct_diag(
             "workspace or target path needs escaping",
         ));
     }
-    let loaded = load_workspace_plans(
+    let mut loaded = load_workspace_plans(
         store,
         workspace_root,
         &effective_target,
@@ -5883,6 +5936,7 @@ fn try_direct_diag(
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     struct PrimaryPlanRank {
         guards_valid: bool,
+        supports_primary: bool,
         live_rmeta_matches: bool,
         all_externs_backed: bool,
         self_present: bool,
@@ -5927,6 +5981,7 @@ fn try_direct_diag(
             .is_file();
         PrimaryPlanRank {
             guards_valid: item.guard_failure.is_none(),
+            supports_primary: plan.supports_primary(),
             live_rmeta_matches: item.live_rmeta_matches,
             all_externs_backed,
             self_present,
@@ -6125,6 +6180,25 @@ fn try_direct_diag(
     if selected.is_empty() {
         return Ok(DirectOutcome::fallback("no plans matched"));
     }
+
+    if selected.iter().any(|&idx| !plans[idx].supports_primary()) {
+        return Ok(DirectOutcome::fallback(
+            "missing primary package Clippy plan",
+        ));
+    }
+
+    // Keep the stored plans intact. Update only the in-memory compiler
+    // context, before fingerprinting, probing or looking up any verdict.
+    let (plans, extra_args) = if want_clippy {
+        for &idx in &selected {
+            if !loaded[idx].plan.set_clippy_lints(want_no_deps, extra_args) {
+                return Ok(DirectOutcome::fallback("Clippy arguments require Cargo"));
+            }
+        }
+        (loaded.iter().map(|l| &l.plan).collect(), &[][..])
+    } else {
+        (plans, extra_args)
+    };
 
     // Refine cold upstream stems in `by_stem` (where the default stem plan's
     // `.rmeta` is not already live on disk) to prefer a clean, CAS-backed
@@ -8213,12 +8287,15 @@ fn fallback_counter(reason: &str) -> &'static str {
         "no recorded CheckPlan" | "no plans matched" | "file outside workspace" => {
             "diag_fb_no_plan"
         }
-        "missing CheckPlan for requested package" => "diag_fb_missing_pkg",
+        "missing CheckPlan for requested package" | "missing primary package Clippy plan" => {
+            "diag_fb_missing_pkg"
+        }
         "unmapped file or new target" => "diag_fb_unmapped",
         "missing test-harness CheckPlan" => "diag_fb_test_harness",
         "missing upstream workspace CheckPlan" => "diag_fb_upstream_plan",
         "proc-macro crate requires Cargo" => "diag_fb_proc_macro",
-        "structural guard file changed"
+        "Clippy arguments require Cargo"
+        | "structural guard file changed"
         | "Cargo build environment changed"
         | "compiler stamp changed"
         | "watched environment changed" => "diag_fb_guard",
@@ -8722,6 +8799,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 workspace_all,
                 all_targets,
                 want_clippy,
+                want_no_deps,
                 &extra_args,
                 max_sev,
                 &budget,
@@ -10119,6 +10197,7 @@ exclude = ["crates/skipped"]
             &ws,
             &[ws.join("app/src/lib.rs")],
             &[],
+            false,
             false,
             false,
             false,

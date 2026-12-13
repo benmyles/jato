@@ -1938,6 +1938,9 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                     },
                 };
             }
+            // The unobserved path cannot tell that Cargo is about to
+            // reuse an unlinted dependency as a primary package.
+            Err(_) if job.clippy_no_deps() => (),
             Err(reason) => {
                 crate::why::build_event(
                     name,
@@ -2580,12 +2583,16 @@ fn supervise(
         // and everything it starts examines and writes.
         programs_in: job.roots.path(crate::roots::TARGET).map(Path::to_owned),
         mount: None,
-        recheck: if verify_existing
+        recheck: if job.clippy_no_deps() && target_lock.is_some() {
+            Some(observe::Recheck::Clippy(command::clippy_guards(
+                start.as_ref(),
+            )))
+        } else if verify_existing
             && job.test_build()
             && target_lock.is_some()
             && std::env::var_os("JATO_EARLY_RECHECK").is_none_or(|v| v != "0")
         {
-            command::selection_guards(start.as_ref())
+            command::selection_guards(start.as_ref()).map(observe::Recheck::Tests)
         } else {
             None
         },

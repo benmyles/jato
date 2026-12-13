@@ -18258,6 +18258,197 @@ fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
 }
 
 #[test]
+fn diag_clippy_no_deps_lints_the_primary_crate_after_an_edit() {
+    if !observes()
+        || !Path::new(env!("CARGO"))
+            .with_file_name("clippy-driver")
+            .exists()
+    {
+        return;
+    }
+    let p = Project::new();
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='lint_app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let src = p.root.join("src/lib.rs");
+    write(&src, "pub fn flag(b: bool) -> bool { b }");
+    success(p.command().env_remove("CARGO_PRIMARY_PACKAGE").args([
+        "clippy",
+        "--no-deps",
+        "--all-targets",
+    ]));
+    write(
+        &src,
+        "#![deny(clippy::bool_comparison)]\npub fn flag(b: bool) -> bool { b == true }",
+    );
+    for target in [&["-p", "lint_app"][..], &["src/lib.rs"][..]] {
+        let out = output_retry_etxtbsy(
+            p.command()
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(["diag", "--clippy", "--no-deps", "--no-fallback", "--json"])
+                .args(target),
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["mode"], "clippy-direct", "{report}");
+        assert_eq!(out.status.code(), Some(1), "{report}");
+        assert!(
+            report.to_string().contains("clippy::bool_comparison"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn diag_clippy_does_not_lint_a_primary_crate_with_a_no_deps_dependency_plan() {
+    if !observes()
+        || !Path::new(env!("CARGO"))
+            .with_file_name("clippy-driver")
+            .exists()
+    {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['app', 'dep']\nresolver='2'\n",
+    );
+    write(
+        p.root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n",
+    );
+    write(p.root.join("app/src/lib.rs"), "pub use dep::flag;");
+    write(
+        p.root.join("dep/Cargo.toml"),
+        "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("dep/src/lib.rs"),
+        "#![deny(clippy::bool_comparison)]\npub fn flag(b: bool) -> bool { b == true }",
+    );
+    success(p.command().env_remove("CARGO_PRIMARY_PACKAGE").args([
+        "clippy",
+        "-p",
+        "app",
+        "--no-deps",
+    ]));
+    let out = output_retry_etxtbsy(p.command().env_remove("CARGO_PRIMARY_PACKAGE").args([
+        "diag",
+        "--clippy",
+        "--no-deps",
+        "--no-fallback",
+        "--json",
+        "-p",
+        "dep",
+    ]));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{report}");
+    let out = output_retry_etxtbsy(p.command().env_remove("CARGO_PRIMARY_PACKAGE").args([
+        "diag",
+        "--clippy",
+        "--no-deps",
+        "--json",
+        "-p",
+        "dep",
+    ]));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert!(
+        report.to_string().contains("clippy::bool_comparison"),
+        "{report}"
+    );
+}
+
+#[test]
+fn clippy_no_deps_can_repeat_a_build_but_must_lint_a_newly_selected_package() {
+    if !observes()
+        || !Path::new(env!("CARGO"))
+            .with_file_name("clippy-driver")
+            .exists()
+    {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        "#![deny(clippy::bool_comparison)]\npub fn value() -> bool { std::env::var_os(\"FLAG\").is_some() == true }",
+    );
+    let clippy = |pkg| {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_PRIMARY_PACKAGE")
+            .args(["clippy", "--no-deps", "-p", pkg]);
+        cmd
+    };
+    success(&mut clippy("app"));
+    success(&mut clippy("app"));
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    let selected = output_retry_etxtbsy(&mut clippy("leaf"));
+    let stderr = String::from_utf8_lossy(&selected.stderr);
+    assert!(!selected.status.success(), "{stderr}");
+    assert!(stderr.contains("bool_comparison"), "{stderr}");
+}
+
+#[test]
+fn diag_clippy_uses_current_lint_levels_even_after_cached_allow() {
+    if !observes()
+        || !Path::new(env!("CARGO"))
+            .with_file_name("clippy-driver")
+            .exists()
+    {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { if leaf::value().is_empty() == true { std::process::exit(1); } }",
+    );
+    success(p.command().args([
+        "clippy",
+        "-p",
+        "app",
+        "--no-deps",
+        "--",
+        "-A",
+        "clippy::bool_comparison",
+    ]));
+    for (args, status, warnings) in [
+        (&["--", "-A", "clippy::bool_comparison"][..], 0, 0),
+        (&[][..], 0, 1),
+        (&["--", "-D", "warnings"][..], 1, 0),
+        (&["--", "-A", "clippy::bool_comparison"][..], 0, 0),
+    ] {
+        let out = output_retry_etxtbsy(
+            p.command()
+                .args([
+                    "diag",
+                    "--clippy",
+                    "--no-deps",
+                    "--no-fallback",
+                    "--json",
+                    "-p",
+                    "app",
+                ])
+                .args(args),
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["mode"], "clippy-direct", "{report}");
+        assert_eq!(out.status.code(), Some(status), "{report}");
+        assert_eq!(report["warnings"], warnings, "{report}");
+        if status == 1 {
+            assert!(
+                report.to_string().contains("clippy::bool_comparison"),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn diag_clippy_forwards_no_deps_and_deny_warnings() {
     if !observes()
         || !Path::new(env!("CARGO"))

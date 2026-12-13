@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.60
+
+A direct Clippy check under `--no-deps` dropped Cargo's primary package marker. An edit outside a Serde derive module then triggered unstable fingerprints in `shallow_lint_levels_on`. The retry could silently skip lints. Carry the marker through compiler keys and direct plans, require primary plans for selected targets and use the caller's lint flags. Cargo also skipped a denied lint after switching from a package to its previously unlinted dependency. Recheck unverified Clippy records on Linux for these selections.
+
+In a private dev project with 16 derives, nightly 5f4effd57, eight compiler threads and mold, alternated Clippy and direct diagnostics three times. Both binary and harness crashed on every cycle with 0.22.58. With 0.22.60 neither crashed, and a separate edit with a boolean comparison produced the warning on every cycle. All nine combinations of prior and requested default, allow and deny settings agreed with clean Cargo on Rust 1.100.1.
+
 ## 2026-12-13 · Jato 0.22.59
 
 An unrelated target appeared when a metadata key pointed to another plan. Verify the embedded compiler mode and metadata digest on every such lookup. Skip hashing fresh artifacts when the workspace plan already passes. Group independent refreshes, flush before reusing a metadata key and retry each crate separately on transaction failure. Avoid copying unused keys and decoding variants below the trimming threshold.

@@ -39,13 +39,13 @@
 //!   `DirectTestBinding`).
 
 use crate::cas::Store;
-use crate::command::{Job, Scope, log};
+use crate::command::{Job, Scope, is_clippy_program, log};
 use crate::diag::{
     GuardCheck, GuardFile, artifact_crate_name, capture_unit_inc_mark, digest_file_fast,
     discover_local_repo_crates, extract_target_rel_from_search_arg, finalize_staged_inc_session,
-    is_clippy_program, newest_completed_session, now_secs, observed_plan_guards,
-    parse_build_script_output, parse_depfile_sources, profile_dir_of, program_stamp,
-    resolve_program_path, resolve_target_dir, write_atomic_bytes,
+    newest_completed_session, now_secs, observed_plan_guards, parse_build_script_output,
+    parse_depfile_sources, profile_dir_of, program_stamp, resolve_program_path, resolve_target_dir,
+    write_atomic_bytes,
 };
 use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
 use crate::facts::{Facts, ParallelLinker};

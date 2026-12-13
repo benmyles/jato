@@ -5,7 +5,7 @@
 //! process. Reading where a symbolic link points is not reported: programs
 //! do that for every part of every path they tidy, and the links that
 //! matter are found again from the paths that were used. Calls continue
-//! normally except when a test build asks Cargo to recheck an unverified
+//! normally except when a test or Clippy build asks Cargo to recheck a
 //! freshness record. Then only Cargo's read-only open sees ENOENT. The
 //! observer keeps that read for the final verification. It includes what proc
 //! macros, linkers, assemblers and build scripts open, which rustc's dep-info
@@ -530,11 +530,16 @@ pub const TEST_LIMIT_REACHED: &str = "test observation reached its event limit";
 pub const TEST_PROC_SCAN: &str = "it examined the live process table";
 pub const NEEDS_LISTENER: &str = "a program needs a system call listener of its own";
 
+#[derive(Clone)]
+pub enum Recheck {
+    Tests(HashSet<PathBuf>),
+    Clippy(HashSet<PathBuf>),
+}
+
 #[derive(Default, Clone)]
 pub struct Config {
-    /// During test selection, ask Cargo to recheck only unverified units.
-    /// Some holds protected target-relative paths. None disables requests.
-    pub recheck: Option<HashSet<PathBuf>>,
+    /// The set holds protected target-relative paths. None disables requests.
+    pub recheck: Option<Recheck>,
     pub roots: crate::roots::Roots,
     /// Limit work spent on a test that can always run directly on a later miss.
     pub test_event_limit: Option<u64>,
@@ -1697,7 +1702,7 @@ mod imp {
                 Some(path) => {
                     let reading = matches!(how, Use::Read);
                     self.touch_ref(&path, how);
-                    if let Some(verified) = &self.config.recheck
+                    if let Some(recheck) = &self.config.recheck
                         && !self.others
                         && reading
                         && path
@@ -1710,12 +1715,11 @@ mod imp {
                                 && !a.removed
                                 && a.link.is_none()
                         })
-                        && self.config.programs_in.as_ref().is_some_and(|target| {
-                            path.strip_prefix(target).is_ok_and(|rel| {
-                                !verified.contains(rel)
-                                    && crate::command::profile_marker(&path, target)
-                            })
-                        })
+                        && self
+                            .config
+                            .programs_in
+                            .as_ref()
+                            .is_some_and(|target| recheck.needed(&path, target))
                     {
                         self.missing_marker = true;
                     }
@@ -2139,6 +2143,39 @@ mod imp {
         );
     }
 
+    impl Recheck {
+        fn needed(&self, path: &Path, target: &Path) -> bool {
+            let Ok(rel) = path.strip_prefix(target) else {
+                return false;
+            };
+            let verified = match self {
+                Self::Tests(paths) | Self::Clippy(paths) => paths,
+            };
+            if verified.contains(rel) || !crate::command::profile_marker(path, target) {
+                return false;
+            }
+            if matches!(self, Self::Tests(_)) {
+                return true;
+            }
+            // Only ask Cargo to redo its Clippy decisions. The Cargo
+            // freshness file records CLIPPY_ARGS, but can omit the
+            // primary-package switch that controls --no-deps. This is
+            // an extra invalidation, never proof for a cache hit.
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut bytes = Vec::new();
+            const LIMIT: usize = 1024 * 1024;
+            let read = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .and_then(|f| f.take((LIMIT + 1) as u64).read_to_end(&mut bytes));
+            read.is_err()
+                || bytes.len() > LIMIT
+                || memchr::memmem::find(&bytes, b"CLIPPY_ARGS").is_some()
+        }
+    }
+
     impl State {
         // Count both kernel reports and preload notes against the same budget.
         // Only the test runner uses a prefix. A partial report can never be stored.
@@ -2536,12 +2573,16 @@ mod imp {
             state.whole.missing_marker = false;
             state.record_call(&notif.data, notif.pid);
             // Let Cargo handle a missing dep-info record itself. Only the
-            // original Cargo process sees this result, and only for an
+            // original Cargo or cargo-clippy's Cargo child sees it for an
             // observed read of an existing, unverified marker. Keep the read
             // in the report so an unchanged marker still triggers the normal
             // verification pass. No file is removed on this path.
             if state.whole.missing_marker
-                && state.leader == Some(notif.pid)
+                && (state.leader == Some(notif.pid)
+                    || (matches!(state.whole.config.recheck, Some(Recheck::Clippy(_)))
+                        && ids(notif.pid).is_some_and(|(pid, parent)| {
+                            pid == notif.pid && Some(parent) == state.leader
+                        })))
                 && matches!(notif.data.nr as u32, nr::OPEN | nr::OPENAT)
                 && std::fs::read_link(format!("/proc/{}/exe", notif.pid))
                     .is_ok_and(|p| p.file_name().is_some_and(|name| name == "cargo"))

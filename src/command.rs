@@ -64,6 +64,9 @@ const EPOCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "jato whole build v23"
 };
+/// Earlier Clippy recipes could answer a primary package from a
+/// dependency-only run. Leave other build and unit epochs intact.
+const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato whole test build v24 arm64 open flags"
 } else {
@@ -573,6 +576,13 @@ pub struct Job {
     pub salt: Vec<u8>,
 }
 
+pub(crate) fn is_clippy_program(program: &Path) -> bool {
+    program
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|n| n.contains("clippy-driver"))
+}
+
 impl Job {
     /// A compiler command as Cargo runs it. `target` is the target
     /// directory when whoever started the build knows it; otherwise it is
@@ -753,7 +763,11 @@ impl Job {
 
     fn keyed(&self, name: &[u8]) -> bool {
         match self.scope {
-            Scope::Unit => keyed(name),
+            Scope::Unit => {
+                keyed(name)
+                    || (name == b"CARGO_PRIMARY_PACKAGE"
+                        && is_clippy_program(Path::new(&self.request.program)))
+            }
             // Cargo reads its configuration from variables that never reach
             // the compiler except as arguments.
             // And Cargo makes the compilers' library path out of its own.
@@ -774,6 +788,17 @@ impl Job {
                     || name == crate::manifest::LIBRARY_PATH)
             }
         }
+    }
+
+    pub fn clippy_no_deps(&self) -> bool {
+        self.scope == Scope::Build
+            && crate::subcommand(&self.request.args).is_some_and(|(at, sub)| {
+                sub == "clippy"
+                    && self.request.args[at + 1..]
+                        .iter()
+                        .take_while(|a| *a != "--")
+                        .any(|a| a == "--no-deps")
+            })
     }
 
     /// A test build must establish which sources produced its executables.
@@ -833,6 +858,12 @@ impl Job {
                 said.push(b'\n');
             }
         };
+        if (self.scope == Scope::Unit && is_clippy_program(Path::new(&self.request.program)))
+            || (self.scope == Scope::Build
+                && matches!(crate::subcommand(&self.request.args), Some((_, "clippy"))))
+        {
+            field(&mut hash, CLIPPY_EPOCH);
+        }
         // Earlier unpacked incremental unit records can lack companions
         // referenced under a previous rustc session's name.
         if self.scope == Scope::Unit
@@ -2901,6 +2932,18 @@ impl Start {
             .filter(|(o, placed)| **placed && o.root == roots::TARGET && cargo_dep_marker(&o.path))
             .map(|(o, _)| o.path.as_path())
     }
+}
+
+/// With --no-deps, Cargo can keep a dependency's unlinted result when
+/// it becomes a primary package. Only the same selection with an unchanged
+/// package graph can vouch for its own prior Clippy decisions.
+pub(crate) fn clippy_guards(start: Option<&Start>) -> HashSet<PathBuf> {
+    start
+        .filter(|s| !s.other && s.replanned.is_empty())
+        .into_iter()
+        .flat_map(Start::placed_markers)
+        .map(Path::to_owned)
+        .collect()
 }
 
 /// A previous build of this test can have live programs, script inputs
@@ -9320,6 +9363,21 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clippy_distinguishes_primary_packages_from_dependencies() {
+        let mut req = Request::current(OsStr::new("clippy-driver"), &[]).unwrap();
+        let marker = OsStr::new("CARGO_PRIMARY_PACKAGE");
+        req.env.remove(marker);
+        let mut job = Job::unit(req, None);
+        let dependency = job.recipe();
+        job.request.env.insert(marker.to_owned(), "1".into());
+        assert_ne!(job.recipe(), dependency);
+        job.request.program = "rustc".into();
+        let plain = job.recipe();
+        job.request.env.remove(marker);
+        assert_eq!(job.recipe(), plain);
+    }
 
     #[test]
     fn compiler_mark_probes_reap_both_children_on_failure() {

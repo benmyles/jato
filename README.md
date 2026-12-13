@@ -6,7 +6,15 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.59
+## Upgrading to 0.22.60
+
+**Repeat any required Clippy check that relied on a clean result from an earlier `diag --clippy` or switched packages under `clippy --no-deps`.** Keep the targets and cache. Clippy builds and compiler results warm up again. Other recipes keep their existing keys.
+
+With `--no-deps`, a direct check could silently skip lints or trigger an incremental compiler crash because it lost Cargo's primary package marker. Jato now preserves the marker and uses the current lint flags. A dependency-only plan cannot certify a selected package. If `--no-fallback` reports a missing primary package plan, run `jato clippy -p PKG --no-deps`.
+
+Cargo can also treat a previously unlinted dependency as fresh when you select it directly. On Linux, Jato asks Cargo to recheck Clippy freshness records that the current selection cannot verify. The normal Cargo freshness checks still apply to other crates.
+
+### Changes in 0.22.59
 
 Keep existing targets and caches. When Cargo reports several crates as fresh after a manifest change, `jato diag` can update their verified check plans together. Each group holds up to 16 crates or 1 MiB of keys and values. A larger plan goes through on its own. If a group fails, Jato retries each crate separately.
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [ ] Compare Clippy freshness rechecks on unchanged selections, package switches and workspace membership changes in large workspaces. Track how often a missing primary package plan triggers a Cargo fallback after upgrading.
+
 - [ ] Measure diagnostic plan refreshes after large merges while other builds publish. Compare the number of writer acquisitions, time waiting and the fraction of crates Cargo reports as fresh.
 
 - [ ] Compare first and repeated diagnostic phase timings on large workspaces. Separate direct plan lookup from time spent in Cargo and classify the most common fallback reasons.
