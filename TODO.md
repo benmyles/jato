@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Check execution permission and original bytes on replay, including helpers beneath the target, structural guards and the test and script binaries themselves. Merge a read and an execution conservatively.
+- [ ] Extend freshness checks to a target whose path Cargo must escape. Today a permission-only edit can reach Cargo with an unchanged mtime when Jato has no relocatable target root.
+- [ ] Measure helper permission checks in large workspaces with many build scripts, including shared interpreters and isolated target directories.
+
 - [x] Require an exact stamp for linked file adoption. Verify the open file again when a link changes during staging. Use the session metadata once and check stored objects in bounded batches.
 - [ ] Compare verification concurrency on large warm workspaces under light and heavy load. The first small-workspace sample reduced CPU time with fewer workers but had noisy elapsed times.
 - [x] Separate physical file stamps from generated text and Cargo fingerprint digests. Cover different roots on one inode, hardlinks, literal binary markers and generated paths in direct compiler inputs.

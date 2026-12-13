@@ -45,7 +45,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Older plans could carry a path-marked digest for a literal input.
-const CHECK_PLAN_VERSION: u32 = 7;
+const CHECK_PLAN_VERSION: u32 = 8;
 
 fn cargo_build_env() -> Digest {
     let mut h = blake3::Hasher::new_derive_key("jato diagnostic Cargo environment v1");
@@ -141,6 +141,8 @@ pub(crate) enum GuardCheck {
     Directory,
     Link,
     Observed,
+    Program,
+    ScriptFile,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -634,6 +636,8 @@ impl CheckPlan {
                 1 => GuardCheck::Directory,
                 2 => GuardCheck::Link,
                 3 => GuardCheck::Observed,
+                4 => GuardCheck::Program,
+                5 => GuardCheck::ScriptFile,
                 _ => return None,
             };
             let rel_path = path_v(&mut cur)?;
@@ -1325,6 +1329,13 @@ pub(crate) fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -
 
 pub(crate) type WatchedEnv = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
+fn guarded_file(digest: Digest, mode: u16) -> Digest {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&digest);
+    hash.update(&mode.to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
 /// Structural guards retain the names the compiler enumerated, including
 /// the empty set, and probes whose success would change macro expansion.
 impl GuardFile {
@@ -1339,12 +1350,26 @@ impl GuardFile {
                 return fs::read_link(path)
                     .map(|p| Some(*blake3::hash(p.as_os_str().as_bytes()).as_bytes()));
             }
-            GuardCheck::Contents | GuardCheck::Observed => (),
+            GuardCheck::Program if !crate::manifest::executable(path) => {
+                return Err(io::Error::other("program is not executable"));
+            }
+            GuardCheck::Contents
+            | GuardCheck::Observed
+            | GuardCheck::Program
+            | GuardCheck::ScriptFile => (),
         }
         match fs::metadata(path) {
             Ok(meta) if meta.is_dir() => crate::manifest::list(path, &[]).map(Some),
             Ok(meta) if meta.is_file() => digest_stamped_file(path, Stamp::of(&meta), stamps)
-                .map(Some)
+                .map(|digest| {
+                    Some(
+                        if matches!(self.check, GuardCheck::Program | GuardCheck::ScriptFile) {
+                            guarded_file(digest, crate::observe::file_mode(&meta))
+                        } else {
+                            digest
+                        },
+                    )
+                })
                 .ok_or_else(|| io::Error::other("cannot hash guard")),
             Err(err)
                 if matches!(
@@ -1384,7 +1409,15 @@ pub(crate) fn observed_plan_guards(
         std::iter::once((unit, false)).chain(script.as_ref().map(|s| (s, true)))
     {
         for input in &record.inputs {
-            if input.root != roots::WORK && !(is_script && input.root == roots::ABSOLUTE) {
+            // The overlay can relocate target files. A direct plan cannot
+            // certify the execution of a helper from the original target.
+            let program = matches!(input.state, State::Program(..));
+            if program && input.root == roots::TARGET {
+                return None;
+            }
+            if input.root != roots::WORK
+                && !((is_script || program) && input.root == roots::ABSOLUTE)
+            {
                 continue;
             }
             if input.path.components().any(|c| c.as_os_str() == ".git")
@@ -1409,7 +1442,10 @@ pub(crate) fn observed_plan_guards(
                 State::Absent => (GuardCheck::Observed, None),
                 State::Dir(None) => (GuardCheck::Directory, Some([0; 32])),
                 State::Dir(Some(names)) => (GuardCheck::Observed, Some(names)),
-                State::File(hash) if is_script => (GuardCheck::Observed, Some(hash)),
+                State::Program(hash, mode) => (GuardCheck::Program, Some(guarded_file(hash, mode))),
+                State::File(hash, mode) if is_script => {
+                    (GuardCheck::ScriptFile, Some(guarded_file(hash, mode)))
+                }
                 _ => continue,
             };
             let guard = GuardFile {
@@ -1969,7 +2005,7 @@ pub fn prepare_unit_plan(
                 .path
                 .components()
                 .any(|c| c.as_os_str() == OsStr::new(".git"))
-            && let State::File(digest) = inp.state
+            && let State::File(digest, _) = inp.state
         {
             sources_map.insert(inp.path.clone(), digest);
         }
@@ -2051,7 +2087,7 @@ pub fn prepare_unit_plan(
             {
                 continue;
             }
-            let State::File(_) = inp.state else {
+            let State::File(..) = inp.state else {
                 continue;
             };
             let full = canon_target.join(&inp.path);
@@ -4821,6 +4857,7 @@ pub(crate) struct SharedGuards {
     compiler: Option<(OsString, Option<[u64; 4]>)>,
     contents: HashMap<OsString, Option<Digest>>,
     observed: HashMap<OsString, Option<Digest>>,
+    script_files: HashMap<OsString, Option<Digest>>,
     directories: HashMap<OsString, Option<Digest>>,
     links: HashMap<OsString, Option<Digest>>,
     returns_to_root: HashMap<OsString, bool>,
@@ -4907,11 +4944,16 @@ impl SharedGuards {
         stamps: &crate::stamps::StampCache,
     ) -> io::Result<Option<Digest>> {
         let name = self.key(root, guard.rel_path.as_os_str());
-        let count =
-            self.contents.len() + self.observed.len() + self.directories.len() + self.links.len();
+        let count = self.contents.len()
+            + self.script_files.len()
+            + self.observed.len()
+            + self.directories.len()
+            + self.links.len();
         let values = match guard.check {
             GuardCheck::Contents => &mut self.contents,
             GuardCheck::Observed => &mut self.observed,
+            GuardCheck::ScriptFile => &mut self.script_files,
+            GuardCheck::Program => return guard.current(&root.join(&guard.rel_path), stamps),
             GuardCheck::Directory => &mut self.directories,
             GuardCheck::Link => &mut self.links,
         };
@@ -5001,7 +5043,7 @@ pub(crate) fn refresh_replanned_tests(
                 && input.path == lock
                 && input.link.is_none()
                 && m.read.binary_search(&i).is_ok()
-                && let State::File(d) = input.state
+                && let State::File(d, _) = input.state
             {
                 Some(d)
             } else {

@@ -61,7 +61,7 @@ pub(crate) fn poll_until(
 /// in the target list. Retire that list whenever whole records change.
 macro_rules! whole_build_version {
     () => {
-        "v24"
+        "v25"
     };
 }
 
@@ -81,11 +81,11 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v2";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v3";
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v25 arm64 open flags"
+    "jato whole test build v26 arm64 open flags"
 } else {
-    "jato whole test build v25"
+    "jato whole test build v26"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -93,11 +93,11 @@ pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state var
 /// Earlier direct checks and tests could expose the private path of a restored
 /// OUT_DIR. Keep native OUT_DIR fingerprints and Cargo recipes unchanged.
 pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 3;
-/// Older records could use another build’s substitutions in a file digest.
+/// Older records checked program contents without execution permission.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato command v16 arm64 open flags"
+    "jato command v17 arm64 open flags"
 } else {
-    "jato command v16"
+    "jato command v17"
 };
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
@@ -2931,7 +2931,7 @@ fn inherited_marker(manifest: &Manifest, same_test: bool) -> Option<&Path> {
         if same_test
             && manifest.theirs.is_empty()
             && i.link.is_none()
-            && matches!(i.state, State::File(_))
+            && i.state.is_file()
             && manifest.own.binary_search(&at).is_ok()
             && manifest.cargos.binary_search(&at).is_err()
             && manifest.read.binary_search(&at).is_err()
@@ -3321,9 +3321,10 @@ pub fn start_from_cached(
             continue;
         };
         if source_recipe != recipe
-            && manifest.inputs.iter().any(|i| {
-                i.root == roots::TARGET && (i.link.is_some() || matches!(i.state, State::File(_)))
-            })
+            && manifest
+                .inputs
+                .iter()
+                .any(|i| i.root == roots::TARGET && (i.link.is_some() || i.state.is_file()))
         {
             continue;
         }
@@ -3687,9 +3688,7 @@ pub fn continue_from_cached(
 
 fn needs_script_outputs(manifest: &Manifest) -> bool {
     manifest.inputs.iter().any(|i| {
-        i.root == roots::TARGET
-            && matches!(i.state, State::File(_))
-            && Manifest::is_build_script_out_path(&i.path)
+        i.root == roots::TARGET && i.state.is_file() && Manifest::is_build_script_out_path(&i.path)
     })
 }
 
@@ -3867,7 +3866,7 @@ fn continue_in_target(
     let live_tests = keep_live_tests(&manifest, target, &mut leave);
     // Every kept output must still match what the recorded build left on disk;
     // otherwise an earlier unwatched edit diverged the target and we fall back.
-    if !manifest.target_holds(&job.roots, store, None)
+    if !manifest.target_holds(&job.roots, store, Some(&leave))
         || !store.holds_all_parallel(&manifest.outputs, &leave, &job.roots)
     {
         if elsewhere.is_none() {
@@ -4772,7 +4771,7 @@ fn seed_from_in_read(
         let mut probes = manifest
             .inputs
             .iter()
-            .filter(|i| i.root == roots::WORK && matches!(i.state, State::File(_)))
+            .filter(|i| i.root == roots::WORK && i.state.is_file())
             .take(4)
             .peekable();
         if probes.peek().is_some()
@@ -5121,7 +5120,7 @@ pub fn seed_target_for_workspace(
         let mut probes = manifest
             .inputs
             .iter()
-            .filter(|i| i.root == roots::WORK && matches!(i.state, State::File(_)))
+            .filter(|i| i.root == roots::WORK && i.state.is_file())
             .take(4)
             .peekable();
         if probes.peek().is_some()
@@ -5799,7 +5798,7 @@ fn record(
                                                                     .and_then(OsStr::to_str),
                                                                 Some("rmeta" | "rlib" | "so")
                                                             )));
-                                                if stamp != first && !renamed {
+                                                if stamp != first && (!renamed || crate::observe::file_mode(&meta) != access.mode) {
                                                     Err(format!(
                                                         "{} changed while it ran",
                                                         path.display()
@@ -6111,8 +6110,8 @@ fn record(
                 if path == Path::new("/etc/ld.so.cache") {
                     continue;
                 }
-                let digest = if let Some(ready) = prep_digest {
-                    ready?
+                if let Some(ready) = prep_digest {
+                    State::File(ready?, access.mode)
                 } else {
                     let first = access.stamp.unwrap();
                     let Ok(meta) = fs::metadata(path) else {
@@ -6132,21 +6131,14 @@ fn record(
                                     path.extension().and_then(OsStr::to_str),
                                     Some("rmeta" | "rlib" | "so")
                                 )));
-                    if stamp != first && !renamed {
+                    if stamp != first
+                        && (!renamed || crate::observe::file_mode(&meta) != access.mode)
+                    {
                         return Err(format!("{} changed while it ran", path.display()));
                     }
-                    // A program that was run did something whether or not
-                    // it may be read, and only its contents say what.
-                    if access.executed {
-                        store.digest_known(path, stamp)
-                    } else if root == roots::TARGET {
-                        store.digest_placed(path, stamp, roots)
-                    } else {
-                        store.digest_seen(path, stamp)
-                    }
-                    .map_err(|e| format!("{}: {e}", path.display()))?
-                };
-                State::File(digest)
+                    State::observed_file(store, path, stamp, roots, root, access)
+                        .map_err(|e| format!("{}: {e}", path.display()))?
+                }
             }
             Kind::Other if access.read => {
                 return Err(format!("it read {}, not a file", path.display()));
@@ -6157,7 +6149,7 @@ fn record(
         // and does so again every time it runs. Whoever opens the file is
         // the one its contents matter to.
         let only_asked = job.scope == Scope::Build
-            && matches!(state, State::File(_))
+            && matches!(state, State::File(..))
             && !(access.others || access.read || access.executed);
         if only_asked {
             asked.insert((root, rel.to_owned()));
@@ -9063,7 +9055,7 @@ impl BuildRequirements {
         let mut files = manifest
             .inputs
             .iter()
-            .filter(|input| input.root == roots::TARGET && matches!(input.state, State::File(_)));
+            .filter(|input| input.root == roots::TARGET && input.state.is_file());
         let first = files.next();
         let count = usize::from(first.is_some()) + files.count();
         let example = first.map_or_else(String::new, |input| format!(" example={:?}", input.path));
@@ -9675,9 +9667,9 @@ mod tests {
             target: crate::roots::Root::new(dir.path()),
         };
         let old = if cfg!(target_arch = "aarch64") {
-            ".jato-builds-v23-arm64"
+            ".jato-builds-v24-arm64"
         } else {
-            ".jato-builds-v23"
+            ".jato-builds-v24"
         };
         note_build(&roots, &[1; 32], &[2; 32]);
         assert_eq!(builds_here(&roots), [([1; 32], [2; 32])]);
@@ -9796,7 +9788,7 @@ mod tests {
             manifest.inputs[0].link = Some(b"elsewhere".to_vec());
             assert!(inherited_fingerprints(&manifest));
             manifest.inputs[0].link = None;
-            manifest.inputs[0].state = State::File([0; 32]);
+            manifest.inputs[0].state = State::File([0; 32], 0o644);
             assert!(inherited_fingerprints(&manifest));
             assert!(inherited_marker(&manifest, true).is_some());
             manifest.own.push(0);

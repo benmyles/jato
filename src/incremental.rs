@@ -136,7 +136,7 @@ fn observed_file(input: &Input) -> bool {
                 Some("rlib" | "rmeta" | "so" | "rs")
             )))
         && input.link.is_none()
-        && matches!(input.state, State::File(_))
+        && matches!(input.state, State::File(..))
         && relative(&input.path)
 }
 
@@ -182,7 +182,7 @@ fn scores(entries: &[(Candidate, Manifest)], roots: &Roots, store: &Store) -> [i
     for (index, (_, m)) in entries.iter().enumerate() {
         for input in m.inputs.iter().take(MAX_INPUTS) {
             if observed_file(input)
-                && let State::File(digest) = input.state
+                && let State::File(digest, _) = input.state
             {
                 paths
                     .entry((input.root, &input.path))

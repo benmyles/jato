@@ -22,13 +22,50 @@ pub enum State {
     Absent,
     /// A directory, and the digest of its entry names if they were read.
     Dir(Option<Digest>),
-    File(Digest),
+    /// Digest and permission bits of the observed regular file.
+    File(Digest, u16),
+    /// An executed file needs its original bytes, even under TARGET.
+    /// It must also still be executable by this account.
+    Program(Digest, u16),
     /// A build script examined a file before replacing it. A later build
     /// can keep the rest of the record if it makes Cargo run that script.
     Replaced,
 }
 
 impl State {
+    pub fn is_file(&self) -> bool {
+        matches!(self, Self::File(..) | Self::Program(..))
+    }
+
+    /// An unreadable program can still run. Without its bytes we cannot
+    /// certify what it did. A denied exec can also be a successful probe
+    /// for the caller, so decline the record unless execution is allowed.
+    pub fn observed_file(
+        store: &mut Store,
+        path: &Path,
+        stamp: Stamp,
+        roots: &Roots,
+        root: u8,
+        access: &crate::observe::Access,
+    ) -> io::Result<Self> {
+        if access.executed {
+            if !executable(path) {
+                return Err(io::Error::other("cannot verify execution permission"));
+            }
+            store
+                .digest_known(path, stamp)
+                .map(|d| Self::Program(d, access.mode))
+        } else if root == crate::roots::TARGET {
+            store
+                .digest_placed(path, stamp, roots)
+                .map(|d| Self::File(d, access.mode))
+        } else {
+            store
+                .digest_seen(path, stamp)
+                .map(|d| Self::File(d, access.mode))
+        }
+    }
+
     /// A directory traversal and a listing can describe the same input.
     /// Preserve the listing; conflicting observations cannot be replayed.
     pub fn merge(&mut self, next: &Self) -> bool {
@@ -37,6 +74,12 @@ impl State {
                 *left = left.or(*right);
                 true
             }
+            // Cargo may read a program that another part executes.
+            (Self::File(a, x), Self::Program(b, y)) if a == b && x == y => {
+                *self = next.clone();
+                true
+            }
+            (Self::Program(a, x), Self::File(b, y)) if a == b && x == y => true,
             (left, right) => left == right,
         }
     }
@@ -322,11 +365,22 @@ impl Manifest {
                     w.0.push(2);
                     w.0.extend_from_slice(names)
                 }
-                State::File(digest) => {
+                // Keep the original encoding of older records so they
+                // can still be decoded and evicted under their own key.
+                State::File(digest, u16::MAX) => {
                     w.0.push(3);
-                    w.0.extend_from_slice(digest)
+                    w.0.extend_from_slice(digest);
                 }
                 State::Replaced => w.0.push(4),
+                State::File(digest, mode) | State::Program(digest, mode) => {
+                    w.0.push(if matches!(input.state, State::Program(..)) {
+                        6
+                    } else {
+                        5
+                    });
+                    w.number(u64::from(*mode));
+                    w.0.extend_from_slice(digest);
+                }
             }
         }
         w.number(self.env.len() as u64);
@@ -540,6 +594,10 @@ impl Manifest {
                 2 | 3 => {
                     let _ = r.digest()?;
                 }
+                5 | 6 => {
+                    ensure!(r.number()? <= 0o7777, "invalid input permissions");
+                    let _ = r.digest()?;
+                }
                 _ => bail!("unknown manifest state"),
             }
         }
@@ -639,8 +697,17 @@ impl Manifest {
                 0 => State::Absent,
                 1 => State::Dir(None),
                 2 => State::Dir(Some(r.digest()?)),
-                3 => State::File(r.digest()?),
+                3 => State::File(r.digest()?, u16::MAX),
                 4 => State::Replaced,
+                tag @ (5 | 6) => {
+                    let mode = u16::try_from(r.number()?)?;
+                    ensure!(mode <= 0o7777, "invalid input permissions");
+                    if tag == 6 {
+                        State::Program(r.digest()?, mode)
+                    } else {
+                        State::File(r.digest()?, mode)
+                    }
+                }
                 _ => bail!("unknown manifest state"),
             };
             m.inputs.push(Input {
@@ -804,13 +871,18 @@ fn read_positions(r: &mut Reader, end: usize) -> Result<Vec<u32>> {
     Ok(list)
 }
 
+/// The kernel checks effective credentials and mount flags at exec.
+pub(crate) fn executable(path: &Path) -> bool {
+    std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|c| unsafe {
+        libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
+    })
+}
+
 /// The first program called `name` that the directories of PATH offer.
 pub fn which(name: &OsStr, dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter().map(|dir| dir.join(name)).find(|path| {
-        path.is_file()
-            && std::ffi::CString::new(path.as_os_str().as_bytes())
-                .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0)
-    })
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file() && executable(path))
 }
 
 /// A command's environment.
@@ -853,7 +925,9 @@ struct Seen {
     link: Option<Vec<u8>>,
     kind: Kind,
     stamp: Option<Stamp>,
-    digest: Option<Digest>,
+    mode: u16,
+    // A normalized read cannot vouch for the raw program at the same path.
+    digest: Option<(bool, Digest)>,
 }
 
 impl<'a> Here<'a> {
@@ -915,6 +989,7 @@ impl<'a> Here<'a> {
                 link: None,
                 kind: Kind::Absent,
                 stamp: None,
+                mode: 0,
                 digest: None,
             },
             Err(e) => return Err(e),
@@ -926,12 +1001,14 @@ impl<'a> Here<'a> {
                         link,
                         kind: kind_of(&meta),
                         stamp: Some(Stamp::of(&meta)),
+                        mode: crate::observe::file_mode(&meta),
                         digest: None,
                     },
                     Err(e) if absent(&e) => Seen {
                         link,
                         kind: Kind::Absent,
                         stamp: None,
+                        mode: 0,
                         digest: None,
                     },
                     Err(e) => return Err(e),
@@ -941,6 +1018,7 @@ impl<'a> Here<'a> {
                 link: None,
                 kind: kind_of(&meta),
                 stamp: Some(Stamp::of(&meta)),
+                mode: crate::observe::file_mode(&meta),
                 digest: None,
             },
         };
@@ -1006,6 +1084,7 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
             link: None,
             kind: Kind::Absent,
             stamp: None,
+            mode: 0,
             digest: None,
         }),
         Err(e) => Err(format!("{} cannot be examined: {e}", path.display())),
@@ -1018,12 +1097,14 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
                     link,
                     kind: kind_of(&meta),
                     stamp: Some(Stamp::of(&meta)),
+                    mode: crate::observe::file_mode(&meta),
                     digest: None,
                 }),
                 Err(e) if absent(&e) => Ok(Seen {
                     link,
                     kind: Kind::Absent,
                     stamp: None,
+                    mode: 0,
                     digest: None,
                 }),
                 Err(e) => Err(format!("{} cannot be examined: {e}", path.display())),
@@ -1033,6 +1114,7 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
             link: None,
             kind: kind_of(&meta),
             stamp: Some(Stamp::of(&meta)),
+            mode: crate::observe::file_mode(&meta),
             digest: None,
         }),
     }
@@ -1107,10 +1189,18 @@ impl Manifest {
             .enumerate()
             .filter(|(_, input)| input.root == crate::roots::TARGET)
             .all(|(position, input)| {
-                if input.state == State::Replaced
+                if self.as_recorded(input, &mut here, store).is_ok() {
+                    return true;
+                }
+                // A changed executable in the target can be left to the
+                // scripts about to run again, but never to a retained reader.
+                let position = position as u32;
+                let helper = matches!(input.state, State::Program(..))
+                    && self.read.binary_search(&position).is_err()
+                    && self.strays.binary_search(&position).is_err();
+                if (input.state == State::Replaced || helper)
                     && let Some(leave) = leave
                 {
-                    let position = position as u32;
                     let mut scripts = self.scripts.iter().filter(|s| s.inputs.contains(&position));
                     return scripts.next().is_some_and(|s| leave[s.program as usize])
                         && scripts.all(|s| leave[s.program as usize])
@@ -1120,7 +1210,7 @@ impl Manifest {
                             .filter(|p| p.inputs.contains(&position))
                             .any(|p| p.outputs.iter().any(|&o| !leave[o as usize]));
                 }
-                self.as_recorded(input, &mut here, store).is_ok()
+                false
             })
     }
 
@@ -1633,15 +1723,22 @@ impl Manifest {
                     Err(e) => other(format!("{}: {e}", path.display())),
                 }
             }
-            (State::File(recorded), Kind::File) => {
+            (State::File(recorded, mode) | State::Program(recorded, mode), Kind::File) => {
+                if seen.mode != *mode {
+                    return other(format!("the permissions of {} changed", path.display()));
+                }
+                let program = matches!(input.state, State::Program(..));
                 let digest = match seen.digest {
-                    Some(digest) => digest,
-                    None => {
+                    Some((ran, digest)) if ran == program => digest,
+                    _ => {
+                        if program && !executable(path) {
+                            return other(format!("{} is not executable", path.display()));
+                        }
                         let stamp = seen.stamp.unwrap();
                         let res = crate::cas::digest_for_check(
                             path,
                             stamp,
-                            input.root == crate::roots::TARGET,
+                            !program && input.root == crate::roots::TARGET,
                             roots,
                             stamps,
                             shared,
@@ -1654,7 +1751,7 @@ impl Manifest {
                             }
                         };
                         *hashed += bytes;
-                        seen.digest = Some(digest);
+                        seen.digest = Some((program, digest));
                         digest
                     }
                 };
@@ -2119,12 +2216,21 @@ impl Manifest {
                     Err(e) => other(format!("{}: {e}", path.display())),
                 }
             }
-            (State::File(recorded), Kind::File) => {
+            (State::File(recorded, mode) | State::Program(recorded, mode), Kind::File) => {
+                if seen.mode != *mode {
+                    return other(format!("the permissions of {} changed", path.display()));
+                }
+                let program = matches!(input.state, State::Program(..));
                 let digest = match seen.digest {
-                    Some(digest) => digest,
-                    None => {
+                    Some((ran, digest)) if ran == program => digest,
+                    _ => {
+                        if program && !executable(&path) {
+                            return other(format!("{} is not executable", path.display()));
+                        }
                         let stamp = seen.stamp.unwrap();
-                        let digest = if input.root == crate::roots::TARGET {
+                        let digest = if program {
+                            store.digest_known(&path, stamp)
+                        } else if input.root == crate::roots::TARGET {
                             store.digest_placed(&path, stamp, here.roots)
                         } else {
                             store.digest_seen(&path, stamp)
@@ -2134,7 +2240,7 @@ impl Manifest {
                             Err(e) => return other(format!("{}: {e}", path.display())),
                         };
                         if let Some(seen) = here.seen.get_mut(&path) {
-                            seen.digest = Some(digest);
+                            seen.digest = Some((program, digest));
                         }
                         digest
                     }
@@ -2153,7 +2259,12 @@ impl Manifest {
     pub fn now(&self, position: u32, here: &mut Here<'_>) -> Option<State> {
         let input = &self.inputs[position as usize];
         let path = here.roots.join(input.root, &input.path)?;
-        here.seen.get(&path)?.digest.map(State::File)
+        let seen = here.seen.get(&path)?;
+        match (seen.digest?, &input.state) {
+            ((true, digest), State::Program(..)) => Some(State::Program(digest, seen.mode)),
+            ((false, digest), State::File(..)) => Some(State::File(digest, seen.mode)),
+            _ => None,
+        }
     }
 }
 
@@ -2345,7 +2456,7 @@ mod tests {
         // As recorded by a compiler that a build script started in a
         // check: its own libraries, one of the system's, and a name it
         // looked for among its own in vain.
-        let found = State::File([0; 32]);
+        let found = State::File([0; 32], 0o755);
         let m = Manifest {
             inputs: vec![
                 file(tools.join("libdriver.so"), found.clone()),
@@ -2456,6 +2567,18 @@ mod tests {
     }
 
     #[test]
+    fn reading_and_running_the_same_program_preserves_the_stronger_requirement() {
+        let program = State::Program([9; 32], 0o755);
+        let mut read = State::File([9; 32], 0o755);
+        assert!(read.merge(&program));
+        assert_eq!(read, program);
+        assert!(read.merge(&State::File([9; 32], 0o755)));
+        assert_eq!(read, program);
+        assert!(!read.merge(&State::File([8; 32], 0o755)));
+        assert!(!State::File([8; 32], 0o755).merge(&program));
+    }
+
+    #[test]
     fn a_manifest_survives_storage_and_its_key_ignores_what_it_wrote() {
         let mut m = Manifest {
             inputs: vec![
@@ -2463,7 +2586,7 @@ mod tests {
                     root: 1,
                     path: "src/lib.rs".into(),
                     link: None,
-                    state: State::File([7; 32]),
+                    state: State::File([7; 32], 0o755),
                 },
                 Input {
                     root: 0,
@@ -2569,7 +2692,7 @@ mod tests {
             root: 1,
             path: path.into(),
             link: None,
-            state: State::File([1; 32]),
+            state: State::File([1; 32], 0o755),
         };
         // Five inputs: the first is the build's own, the second is one
         // Cargo asked about and the first compiler read, the third only
@@ -2774,7 +2897,7 @@ mod tests {
                 root: WORK,
                 path: PathBuf::from(format!("crates/pkg{i}/src/lib.rs")),
                 link: None,
-                state: State::File([i as u8; 32]),
+                state: State::File([i as u8; 32], 0o755),
             });
         }
         m.pins.push((WORK, PathBuf::from("/checkout/one")));
@@ -2851,7 +2974,7 @@ mod tests {
                     root: crate::roots::ABSOLUTE,
                     path: own_exe,
                     link: None,
-                    state: State::File([0xaa; 32]),
+                    state: State::File([0xaa; 32], 0o755),
                 },
                 // Clean build-script run probed `!flag_check.c.exists()` before creating it.
                 Input {

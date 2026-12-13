@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v10 arm64 open flags"
+    "jato build script v11 arm64 open flags"
 } else {
-    "jato build script v10"
+    "jato build script v11"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -347,7 +347,7 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
 /// it. A compiler plan needs the script's original inputs even when its only
 /// output was a rustc-env directive. Eviction simply makes Cargo run again.
 fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v1");
+    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v2");
     field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
     field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
     Some(*hash.finalize().as_bytes())
@@ -400,7 +400,7 @@ pub fn lookup(
     recipe: &Digest,
     store: &mut Store,
 ) -> Result<Option<(Outcome, Manifest)>> {
-    if out_dir_of(req).is_none() {
+    if out_dir_of(req).is_none() || !crate::manifest::executable(&req.binary) {
         return Ok(None);
     }
     let path = path_dirs(&req.cwd, &req.env);
@@ -426,7 +426,7 @@ pub fn lookup(
                 };
                 let has_dirty_out_input = manifest.inputs.iter().any(|i| {
                     i.root == roots::TARGET
-                        && matches!(i.state, State::File(_))
+                        && i.state.is_file()
                         && Manifest::is_build_script_out_path(&i.path)
                 });
                 decoded.push((candidate, manifest, has_dirty_out_input));
@@ -753,18 +753,11 @@ pub fn record(
                     ..stamp
                 } == first
                     && std::os::unix::fs::MetadataExt::nlink(&meta) != access.links;
-                if stamp != first && !renamed {
+                if stamp != first && (!renamed || crate::observe::file_mode(&meta) != access.mode) {
                     return Err(format!("{} changed while it ran", path.display()));
                 }
-                let digest = if access.executed {
-                    store.digest_known(path, stamp)
-                } else if root == roots::TARGET {
-                    store.digest_placed(path, stamp, roots)
-                } else {
-                    store.digest_seen(path, stamp)
-                }
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-                State::File(digest)
+                State::observed_file(store, path, stamp, roots, root, access)
+                    .map_err(|e| format!("{}: {e}", path.display()))?
             }
             Kind::Other if access.read => {
                 return Err(format!("it read {}, not a file", path.display()));

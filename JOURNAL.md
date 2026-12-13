@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.70
+
+A test ran a shell helper under its target. Removing execute permission left the contents and mtime intact. Cargo failed with status 101. Jato 0.22.55 and 0.22.69 replayed the old pass. A different helper spelled out its workspace in its own text. Recording raw bytes but checking relocated text made every unchanged build miss.
+
+Record permission bits from the initial file observation and carry them through each report. A second reproducer checks permissions directly from Rust metadata and a shell access check. Both now fail on the changed file. Distinguish programs from ordinary reads in the manifest and the verification memo. Check execution with effective credentials and compare raw digests. Keep the execution requirement when Cargo reads the same helper. A build can start from a record whose target helper has changed only if every script and compiler that needs it will run again. Direct plans carry execution guards or decline the check when a helper requires the original target.
+
+The tests cover a cached pass, a chmod-only failure, restored permission, a fresh target, a populated target, direct diagnostics and another checkout with a different path length. A separate experiment with a space in the target path reached Cargo's own freshness check, which can accept the old script result. Use a fresh target for a permission-only change in that case.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 241 unit tests, 264 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.69
 
 A build script wrote its workspace path into a target nested inside another target. The outer project included that text. Replacing the first workspace path with the second left a stale executable on 0.22.55 and the pre-fix test binary. Plain Cargo printed the expected changed value. A physical file stamp had remembered the inner build’s path substitution.

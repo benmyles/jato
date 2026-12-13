@@ -36,9 +36,9 @@ use std::time::Instant;
 
 // Earlier records could replay a pass in a different working directory.
 const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v10 arm64 open flags"
+    "jato test result v11 arm64 open flags"
 } else {
-    "jato test result v10"
+    "jato test result v11"
 };
 const TEST_STEM_BACKOFF_DEFAULT_SECS: u64 = 86_400;
 const DONE: u8 = 0;
@@ -659,6 +659,9 @@ fn lookup_test(
     recipe: &Digest,
     store: &mut Store,
 ) -> Result<Option<Outcome>> {
+    if !crate::manifest::executable(&req.binary) {
+        return Ok(None);
+    }
     let path = path_dirs(&req.cwd, &req.env);
     for attempt in 0..2 {
         let mut forget = Vec::new();
@@ -953,21 +956,14 @@ fn record_test(
                     ..stamp
                 } == first
                     && std::os::unix::fs::MetadataExt::nlink(&meta) != access.links;
-                if stamp != first && !renamed {
+                if stamp != first && (!renamed || crate::observe::file_mode(&meta) != access.mode) {
                     return Err((
                         "test_input",
                         format!("{} changed while it ran", path.display()),
                     ));
                 }
-                let digest = if access.executed {
-                    store.digest_known(path, stamp)
-                } else if root == roots::TARGET {
-                    store.digest_placed(path, stamp, roots)
-                } else {
-                    store.digest_seen(path, stamp)
-                }
-                .map_err(|e| ("test_input", format!("{}: {e}", path.display())))?;
-                State::File(digest)
+                State::observed_file(store, path, stamp, roots, root, access)
+                    .map_err(|e| ("test_input", format!("{}: {e}", path.display())))?
             }
             Kind::Other if access.read => {
                 return Err((

@@ -2139,6 +2139,206 @@ fn a_build_in_a_target_another_command_used_is_put_back_where_that_command_s_is(
 }
 
 #[test]
+fn cached_tests_need_permission_to_execute_their_helpers() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let helper = p.root.join("target/tool");
+    write(&helper, "#!/bin/sh\necho one\n");
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[test] fn calls_tool() {
+            let result = std::process::Command::new("target/tool").output().unwrap();
+            assert!(result.status.success());
+            assert_eq!(result.stdout, b"one\n");
+        }"#,
+    );
+    let run = || {
+        p.command()
+            .env("JATO_CACHE_TESTS", "1")
+            .args(["test", "--lib"])
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    assert!(run().status.success());
+    assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
+    let failed = run();
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stdout).contains("PermissionDenied"),
+        "{failed:?}"
+    );
+    assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(run().status.success());
+    assert_eq!(p.count("test_hit"), 2, "{}", p.stats());
+}
+
+#[test]
+fn a_permission_probe_without_executing_the_file_is_also_a_test_input() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let helper = p.root.join("tool");
+    write(&helper, "#!/bin/sh\nexit 0\n");
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[test] fn permissions() {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata("tool").unwrap().permissions().mode() & 0o777, 0o755);
+        }
+        #[test] fn access() {
+            assert!(std::process::Command::new("/bin/sh").args(["-c", "test -x ./tool"]).status().unwrap().success());
+        }"#,
+    );
+    for (name, mode) in [("permissions", 0o750), ("access", 0o644)] {
+        let run = || {
+            p.command()
+                .env("JATO_CACHE_TESTS", "1")
+                .args(["test", "--lib", name])
+                .output()
+                .unwrap()
+        };
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(run().status.success());
+        let hits = p.count("test_hit");
+        assert!(run().status.success());
+        assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+        fs::set_permissions(&helper, fs::Permissions::from_mode(mode)).unwrap();
+        let failed = run();
+        assert_eq!(failed.status.code(), Some(101), "{name} {failed:?}");
+        assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+    }
+}
+
+#[test]
+fn build_script_helpers_need_execute_permission_on_restore_and_during_diag() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    let tool = p.root.join("helper");
+    write(&tool, "#!/bin/sh\necho answer\n");
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let result = std::process::Command::new("./helper").output().unwrap();
+            assert!(result.status.success());
+            println!("cargo:rerun-if-changed=helper");
+            println!("cargo:rustc-env=VALUE={}", String::from_utf8(result.stdout).unwrap().trim());
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {println!("{}",env!("VALUE"));}"#,
+    );
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "initial"]);
+    let run = |args: &[&str]| p.command().args(args).output().unwrap();
+    let check = ["check", "-p", "app"];
+    let diag = ["diag", "-p", "app", "--no-fallback", "--json"];
+    p.run(&check);
+    p.run(&diag);
+    p.run(&check);
+    let hits = p.count("build_hit");
+    assert!(hits > 0, "{}", p.stats());
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+    let incomplete = run(&diag);
+    assert_eq!(incomplete.status.code(), Some(2), "{incomplete:?}");
+    p.clean();
+    let failed = run(&check);
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("PermissionDenied"),
+        "{failed:?}"
+    );
+    assert_eq!(p.count("build_hit"), hits, "{}", p.stats());
+}
+
+#[test]
+fn a_helper_executed_under_target_can_name_the_checkout() {
+    if !observes() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::whole();
+    let tool = |root: &Path, value: &str| {
+        let path = root.join("target/tool");
+        write(
+            &path,
+            &format!(
+                "#!/bin/sh\nbase='{}'\nprintf '%s %s\\n' '{value}' \"${{#base}}\"\n",
+                root.display()
+            ),
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let prepare = |root: &Path| {
+        write(
+            root.join("build.rs"),
+            r#"
+fn main() {
+    let output = std::process::Command::new("target/tool").output().unwrap();
+    assert!(output.status.success());
+    println!("cargo:rerun-if-changed=target/tool");
+    println!("cargo:rustc-env=ANSWER={}", String::from_utf8(output.stdout).unwrap().trim());
+}"#,
+        );
+        write(
+            root.join("src/main.rs"),
+            r#"fn main() {println!("{}",env!("ANSWER"));}"#,
+        );
+        tool(root, "one");
+    };
+    let check = |root: &Path, value: &str| {
+        success(p.command_in(root).args(["build", "-q"]));
+        let got = success(&mut Command::new(root.join("target/debug/app")));
+        assert_eq!(
+            String::from_utf8(got.stdout).unwrap().trim(),
+            format!("{value} {}", root.as_os_str().len())
+        );
+    };
+    prepare(&p.root);
+    check(&p.root, "one");
+    let hits = p.count("build_hit");
+    check(&p.root, "one");
+    assert_eq!(p.count("build_hit"), hits + 1);
+    // Cargo alone can still consider this script fresh since chmod
+    // preserves the helper's modification time.
+    fs::set_permissions(
+        p.root.join("target/tool"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let failed = p.command().args(["build", "-q"]).output().unwrap();
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("PermissionDenied"),
+        "{failed:?}"
+    );
+    let other = p.temp.path().join("another-checkout");
+    populate(&other);
+    prepare(&other);
+    fs::copy(p.root.join("Cargo.lock"), other.join("Cargo.lock")).unwrap();
+    check(&other, "one");
+    tool(&other, "two");
+    check(&other, "two");
+    fs::set_permissions(other.join("target/tool"), fs::Permissions::from_mode(0o644)).unwrap();
+    let failed = p.command_in(&other).args(["build", "-q"]).output().unwrap();
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+}
+
+#[test]
 fn a_file_a_build_script_writes_that_names_its_checkout_is_the_same_file_in_another() {
     if !observes() {
         return;

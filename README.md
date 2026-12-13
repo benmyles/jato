@@ -6,7 +6,13 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.69
+## Upgrading to 0.22.70
+
+Older versions could replay a passing test after a helper lost execute permission or a regular file’s permission bits changed. Repeat any affected tests. For a build script that depended on a permission-only change, use a fresh target directory. Cargo can otherwise consider the script fresh because changing permission leaves the modification time alone. Keep other targets and the shared cache. New records for builds, compilations, scripts, passes and direct plans can make the first run slower.
+
+Jato checks the permission bits of observed regular files. It checks the exact bytes of observed programs and whether the current account can execute them. This includes helpers inside the target directory. A generated text file can be relocated when read as data. Running the same file may depend on its exact spelling, so Jato checks its original bytes before reusing the result.
+
+### Changes in 0.22.69
 
 Keep your cache and ordinary per-checkout targets. Jato starts new records for builds, compilations, scripts, test passes and direct plans. The first run can take longer. A direct check with `--no-fallback` may need a normal check to record plans first. Existing objects can still save storage.
 

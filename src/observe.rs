@@ -55,6 +55,10 @@ pub struct Stamp {
     pub ctime: i64,
 }
 
+pub(crate) fn file_mode(meta: &fs::Metadata) -> u16 {
+    (meta.mode() & 0o7777) as u16
+}
+
 impl Stamp {
     pub fn of(meta: &fs::Metadata) -> Self {
         Self {
@@ -100,6 +104,8 @@ pub struct Access {
     pub stamp: Option<Stamp>,
     /// How many names the file had then.
     pub links: u64,
+    /// Permission bits of the referent on first observation.
+    pub mode: u16,
     /// The target, if the path itself was a symbolic link.
     pub link: Option<PathBuf>,
     /// Opened for reading while it held what was there before the command.
@@ -387,6 +393,7 @@ impl Report {
                 w.number(s.ctime as u64);
             }
             w.number(a.links);
+            w.number(u64::from(a.mode));
             w.optional(a.link.as_deref().map(|p| p.as_os_str().as_bytes()));
             if let Some(names) = &a.listing {
                 w.number(names.len() as u64);
@@ -465,6 +472,7 @@ impl Report {
                 None
             };
             let links = r.number()?;
+            let mode = u16::try_from(r.number()?)?;
             let link = r
                 .optional()?
                 .map(|b| PathBuf::from(OsString::from_vec(b.to_vec())));
@@ -498,6 +506,7 @@ impl Report {
                     kind,
                     stamp,
                     links,
+                    mode,
                     link,
                     read: flags & (1 << 0) != 0,
                     probed: flags & (1 << 1) != 0,
@@ -1526,16 +1535,28 @@ mod imp {
             }
             // lstat tells a link from what it leads to. Only links cost a
             // second call. Opening a directory does not examine its entries.
-            let (kind, stamp, links, link) = match fs::symlink_metadata(path) {
+            let (kind, stamp, links, mode, link) = match fs::symlink_metadata(path) {
                 Ok(m) if m.file_type().is_symlink() => {
                     let link = fs::read_link(path).ok();
                     match fs::metadata(path) {
-                        Ok(m) => (kind_of(&m), Some(Stamp::of(&m)), m.nlink(), link),
-                        Err(_) => (Kind::Absent, None, 0, link),
+                        Ok(m) => (
+                            kind_of(&m),
+                            Some(Stamp::of(&m)),
+                            m.nlink(),
+                            file_mode(&m),
+                            link,
+                        ),
+                        Err(_) => (Kind::Absent, None, 0, 0, link),
                     }
                 }
-                Ok(m) => (kind_of(&m), Some(Stamp::of(&m)), m.nlink(), None),
-                Err(_) => (Kind::Absent, None, 0, None),
+                Ok(m) => (
+                    kind_of(&m),
+                    Some(Stamp::of(&m)),
+                    m.nlink(),
+                    file_mode(&m),
+                    None,
+                ),
+                Err(_) => (Kind::Absent, None, 0, 0, None),
             };
             let listing = if matches!(how, Use::List)
                 && kind == Kind::Dir
@@ -1552,6 +1573,7 @@ mod imp {
                 kind,
                 stamp,
                 links,
+                mode,
                 link,
                 read: false,
                 probed: false,
@@ -3164,6 +3186,7 @@ mod tests {
             kind: if there { Kind::File } else { Kind::Absent },
             stamp: None,
             links: 1,
+            mode: 0o644,
             link: None,
             read: false,
             probed: false,
@@ -3319,6 +3342,7 @@ mod tests {
                     ctime: 5,
                 }),
                 links: 2,
+                mode: 0o751,
                 link: Some(PathBuf::from("real.rs")),
                 read: true,
                 probed: true,
@@ -3363,6 +3387,7 @@ mod tests {
         assert_eq!(a.kind, b.kind);
         assert_eq!(a.stamp, b.stamp);
         assert_eq!(a.links, b.links);
+        assert_eq!(a.mode, b.mode);
         assert_eq!(a.link, b.link);
         assert_eq!(a.listing, b.listing);
         assert_eq!(a.origin, b.origin);

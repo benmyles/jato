@@ -71,9 +71,9 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 // A plan must use raw source digests independent of other builds.
-const BUILD_PLAN_VERSION: u32 = 7;
+const BUILD_PLAN_VERSION: u32 = 8;
 const BINDING_VERSION: u32 = 2;
-const UNIT_CACHE_VERSION: u32 = 5;
+const UNIT_CACHE_VERSION: u32 = 6;
 const BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
 const BINDING_MAGIC: &[u8; 4] = b"JTB1";
 
@@ -904,7 +904,7 @@ pub fn prepare_unit_plan(
                 .path
                 .components()
                 .any(|c| c.as_os_str() == OsStr::new(".git"))
-            && let State::File(digest) = inp.state
+            && let State::File(digest, _) = inp.state
         {
             sources_map.insert(inp.path.clone(), digest);
         }
@@ -986,7 +986,7 @@ pub fn prepare_unit_plan(
             {
                 continue;
             }
-            let State::File(_) = inp.state else {
+            let State::File(..) = inp.state else {
                 continue;
             };
             let full = canon_target.join(&inp.path);
