@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Let the first workspace become ready immediately. Check analysis errors and reloads before accepting CLI navigation replies, and report queued requests and timeout stages.
+- [ ] Separate rust-analyzer startup, workspace analysis and request processing on a large cold worktree. Check what happens to a daemon started from a short-lived job.
+
 - [x] Reserve the size of a single compressed record during lookup. Keep decode limits and support for unknown sizes, concatenated frames and checksum checks.
 - [x] Compare serial and parallel file removal inside the index writer on private copies of small and large build outputs. Keep serial removal given the measured hold times.
 - [x] Rank compiler plans as they are decoded. Preserve the order of live metadata lookups and count exact duplicates without copying them.

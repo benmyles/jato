@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.94
+
+A single ready notification on startup left a short reference query waiting. A failed load could produce an empty success. Accept the first ready status for the initial workspace and retain the extra guard for folders added to an existing backend. Reject unsuccessful analysis and retry replies across reloads. Tell the CLI where a queued request waits.
+
+Exercised an immediate idle status, a busy server, a load failure and an in-flight reload with a local LSP fixture. With rust-analyzer 1.100.1, queried three real Git worktrees through one backend. Eight queries returned exactly the caller’s reference. The reported timeout from a larger workspace remains unattributed.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 274 unit tests, 298 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.93
 
 Rank plans during decoding and remember all live metadata matches, even for a variant that loses. Preserve first-seen order when recovering plans by metadata digest. Compare complete encoded plans before copying a repository duplicate. Keep both candidates for a missing lock file.

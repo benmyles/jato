@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Code navigation in 0.22.94
+
+`jato refs`, `def`, `hover` and workspace symbol searches wait for rust-analyzer to finish loading the workspace. If loading fails, Jato shows the error. It retries when a reload invalidates a reply. The first workspace can be ready immediately, even if rust-analyzer sends no preceding busy notification.
+
+The timeout includes startup and workspace analysis. A queued request reports the last stage it reached if it times out. `jato rust-analyzer status --json` shows the number of navigation requests waiting for analysis in `waiting_navigation`. The daemon picks up these changes on its next start.
+
 ## Diagnostic plan lookup in 0.22.93
 
 `jato diag` now releases competing compiler plans as soon as it can rank them. When a checkout has a lock file, Jato skips copying the same plan a second time from the repository index. A checkout missing an ignored `Cargo.lock` still checks plans from other worktrees.

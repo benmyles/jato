@@ -11058,27 +11058,19 @@ fn rust_analyzer_shares_backends_across_worktrees_hibernates_and_shims() {
     assert!(!shim_bin.exists());
 }
 
-#[test]
-fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
-    use serde_json::{Value, json};
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-    use std::sync::{Arc, Barrier};
-    use std::time::{Duration, Instant};
-
-    // Fast deterministic chaos mock LSP server written in Python 3.
-    // Supports:
-    //  - Recording every received backend message into `LOG_FILE` (JSONL)
-    //  - Out-of-order delayed responses (`slow_ms` param)
-    //  - Transient `-32801` ContentModified errors (`fail_32801` times per key)
-    //  - Notification flooding (`flood` param -> emits N publishDiagnostics)
-    //  - Returning the backend's current open document text (`method == "chaos/docText"`)
-    //  - Returning backend PID + call counters (`method == "chaos/stats"`)
-    let chaos_script = r#"#!/usr/bin/env python3
+// Fast deterministic chaos mock LSP server written in Python 3.
+// Supports:
+//  - Recording every received backend message into `LOG_FILE` (JSONL)
+//  - Out-of-order delayed responses (`slow_ms` param)
+//  - Transient `-32801` ContentModified errors (`fail_32801` times per key)
+//  - Notification flooding (`flood` param -> emits N publishDiagnostics)
+//  - Returning the backend's current open document text (`method == "chaos/docText"`)
+//  - Returning backend PID + call counters (`method == "chaos/stats"`)
+const CHAOS_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json, os, sys, threading, time
 
 log_path = os.environ["CHAOS_LOG"]
+startup = os.environ.get("CHAOS_STARTUP")
 log_lock = threading.Lock()
 out_lock = threading.Lock()
 state_lock = threading.Lock()
@@ -11145,6 +11137,15 @@ def handle_request(msg):
                 "serverInfo": {"name": "chaos-ra", "version": "1.0"}
             }
         })
+        return
+    if method == "textDocument/references":
+        with state_lock:
+            counts["refs"] = n = counts.get("refs", 0) + 1
+        log({"ev": "refs", "n": n})
+        if startup == "reload" and n == 1:
+            send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": False}})
+            send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": True}})
+        send({"jsonrpc": "2.0", "id": rid, "result": []})
         return
     if method == "shutdown":
         send({"jsonrpc": "2.0", "id": rid, "result": None})
@@ -11237,8 +11238,13 @@ while True:
         threading.Thread(target=handle_request, args=(msg,), daemon=True).start()
         continue
     if method == "initialized":
-        send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": False}})
-        send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": True}})
+        if startup != "idle":
+            send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": False}})
+        if startup != "busy":
+            status = {"quiescent": True}
+            if startup == "failed":
+                status.update(health="error", message="workspace loading failed")
+            send({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": status})
     elif method == "workspace/didChangeWorkspaceFolders":
         ev = params.get("event") or {}
         with state_lock:
@@ -11287,6 +11293,65 @@ while True:
     elif method == "exit":
         break
 "#;
+
+#[test]
+fn rust_analyzer_cli_waits_for_analysis_and_retries_reloads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (status, queries) in [("idle", 1), ("reload", 2), ("failed", 0), ("busy", 0)] {
+        let p = Project::new();
+        let backend = p.temp.path().join("rust-analyzer");
+        let log = p.temp.path().join("requests");
+        write(&backend, CHAOS_SCRIPT);
+        fs::set_permissions(&backend, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = p.command();
+        let result = cmd
+            .env("JATO_RUST_ANALYZER", &backend)
+            .env("CHAOS_LOG", &log)
+            .env("CHAOS_STARTUP", status)
+            .env("JATO_RA_SYSTEMD_SCOPE", "0")
+            .env("JATO_RA_SEED", "0")
+            .args([
+                "refs",
+                "--json",
+                "--timeout",
+                if status == "busy" { "3" } else { "15" },
+                "src/main.rs:1:4",
+            ])
+            .output()
+            .unwrap();
+        success(p.command().args(["rust-analyzer", "stop"]));
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), queries > 0, "{status} {result:?}");
+        match status {
+            "busy" => assert!(
+                err.contains("while waiting for workspace analysis"),
+                "{err}"
+            ),
+            "failed" => assert!(err.contains("workspace loading failed"), "{err}"),
+            _ => assert!(
+                serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+                    == serde_json::json!([]),
+                "{result:?}"
+            ),
+        }
+        let requests = fs::read_to_string(log).unwrap();
+        assert_eq!(
+            requests.matches(r#""ev": "refs""#).count(),
+            queries,
+            "{status} {requests}"
+        );
+    }
+}
+
+#[test]
+fn rust_analyzer_adversarial_chaos_coalescing_cache_and_recovery() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
 
     struct Client {
         child: Child,
@@ -11403,7 +11468,7 @@ while True:
     let cache_hib = base.join("cache-hib");
     let log_file = base.join("chaos.jsonl");
     let chaos_bin = base.join("chaos-ra.py");
-    write(&chaos_bin, chaos_script);
+    write(&chaos_bin, CHAOS_SCRIPT);
     fs::set_permissions(&chaos_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let jato = Path::new(env!("CARGO_BIN_EXE_jato"));
 

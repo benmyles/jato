@@ -764,6 +764,8 @@ struct BackendStatus {
     quiescent: bool,
     #[serde(default)]
     waiting_diagnostics: usize,
+    #[serde(default)]
+    waiting_navigation: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     analysis_error: Option<String>,
     idle_secs: u64,
@@ -1023,6 +1025,12 @@ fn cmd_status(json_out: bool) -> Result<i32> {
             extra,
             b.group.display()
         );
+        if b.waiting_navigation > 0 {
+            println!(
+                "    {} navigation requests waiting for workspace analysis",
+                b.waiting_navigation
+            );
+        }
         if b.waiting_diagnostics > 0 {
             println!(
                 "    {} diagnostic requests waiting for workspace analysis",
@@ -2360,6 +2368,19 @@ impl ClientState {
         self.tx.send(msg);
     }
 
+    // Only queued CLI requests need stage updates. Older clients ignore
+    // these notifications. A timeout may outlive the daemon in a build job.
+    fn query_stage(&self, msg: &Value, stage: &str) {
+        if self.is_cli
+            && let Some(id) = msg.get("id")
+        {
+            self.send(&json!({
+                "jsonrpc":"2.0","method":"jato/queryStage",
+                "params":{"id":id, "stage":stage}
+            }));
+        }
+    }
+
     fn owns_folder(&self, path: &Path) -> bool {
         self.workspace_root.as_deref() == Some(path) || self.extra_folders.contains_key(path)
     }
@@ -2440,7 +2461,7 @@ struct QueuedReadyMsg {
     client_id: ClientId,
     workspace_root: PathBuf,
     msg: Value,
-    diagnostic: bool,
+    needs_analysis: bool,
     retries_left: u8,
 }
 
@@ -2490,11 +2511,20 @@ struct BackendState {
     rss_bytes: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    /// Part of initialize. Even a first idle notification belongs to this root.
+    Initial,
+    /// Waiting for a batched didChangeWorkspaceFolders.
+    Pending,
+    /// The backend may still be reporting on a previous set of folders.
+    Added,
+}
+
 struct FolderState {
     uri: String,
     added_at: Instant,
-    /// False while queued in `pending_added_folders` awaiting batched send.
-    sent: bool,
+    registration: Registration,
     saw_busy: bool,
     ready: bool,
     last_active: Instant,
@@ -2505,7 +2535,7 @@ impl FolderState {
         if self.ready {
             return true;
         }
-        if !self.sent {
+        if self.registration == Registration::Pending {
             return false;
         }
         let limit = if self.saw_busy {
@@ -2526,10 +2556,10 @@ impl BackendState {
         }
     }
 
-    fn can_query(&self, root: &Path, diagnostic: bool) -> bool {
-        if diagnostic {
-            // A CLI pull can legitimately receive an empty report while the
-            // crate graph is being rebuilt. Its own deadline bounds this wait.
+    fn can_query(&self, root: &Path, needs_analysis: bool) -> bool {
+        if needs_analysis {
+            // An empty result during a workspace reload can look like a
+            // successful search. The CLI deadline bounds this wait.
             self.quiescent
                 && (self.analysis_error.is_some()
                     || self.loaded_folders.get(root).is_some_and(|f| f.ready))
@@ -2617,7 +2647,7 @@ impl BackendState {
     }
 }
 
-fn is_coalesceable_read_method(method: &str) -> bool {
+fn is_semantic_navigation(method: &str) -> bool {
     matches!(
         method,
         "textDocument/hover"
@@ -2626,12 +2656,30 @@ fn is_coalesceable_read_method(method: &str) -> bool {
             | "textDocument/declaration"
             | "textDocument/implementation"
             | "textDocument/references"
-            | "textDocument/documentSymbol"
-            | "textDocument/foldingRange"
-            | "textDocument/selectionRange"
-            | "textDocument/diagnostic"
             | "workspace/symbol"
     )
+}
+
+fn is_diagnostic_request(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/diagnostic" | "rust-analyzer/viewFileText"
+    )
+}
+
+fn needs_workspace_analysis(method: &str) -> bool {
+    is_semantic_navigation(method) || is_diagnostic_request(method)
+}
+
+fn is_coalesceable_read_method(method: &str) -> bool {
+    is_semantic_navigation(method)
+        || matches!(
+            method,
+            "textDocument/documentSymbol"
+                | "textDocument/foldingRange"
+                | "textDocument/selectionRange"
+                | "textDocument/diagnostic"
+        )
 }
 
 enum DaemonEvent {
@@ -2942,6 +2990,18 @@ impl Daemon {
                 .count();
             let mut workspaces: Vec<PathBuf> = b.loaded_folders.keys().cloned().collect();
             workspaces.sort();
+            let mut waiting_navigation = 0;
+            let mut waiting_diagnostics = 0;
+            for request in b.pending_folder_ready.iter().filter(|q| q.needs_analysis) {
+                if request.msg["method"]
+                    .as_str()
+                    .is_some_and(is_diagnostic_request)
+                {
+                    waiting_diagnostics += 1;
+                } else {
+                    waiting_navigation += 1;
+                }
+            }
             backends.push(BackendStatus {
                 id: b.id,
                 pid: b.pid,
@@ -2950,11 +3010,8 @@ impl Daemon {
                 target_dir: b.target_dir.clone(),
                 rss_bytes: b.rss_bytes,
                 quiescent: b.quiescent,
-                waiting_diagnostics: b
-                    .pending_folder_ready
-                    .iter()
-                    .filter(|q| q.diagnostic)
-                    .count(),
+                waiting_diagnostics,
+                waiting_navigation,
                 analysis_error: b.analysis_error.clone(),
                 idle_secs: now.saturating_duration_since(b.last_activity).as_secs(),
                 active_clients: count,
@@ -3503,7 +3560,7 @@ impl Daemon {
                         FolderState {
                             uri: uri.clone(),
                             added_at: now,
-                            sent: false,
+                            registration: Registration::Pending,
                             saw_busy: false,
                             ready: false,
                             last_active: now,
@@ -3546,7 +3603,7 @@ impl Daemon {
             .drain(..)
             .map(|(p, u)| {
                 if let Some(f) = b.loaded_folders.get_mut(&p) {
-                    f.sent = true;
+                    f.registration = Registration::Added;
                     f.added_at = now;
                     f.saw_busy = false;
                     f.ready = false;
@@ -3823,7 +3880,7 @@ impl Daemon {
             FolderState {
                 uri: initial_uri.to_owned(),
                 added_at: now,
-                sent: true,
+                registration: Registration::Initial,
                 saw_busy: false,
                 ready: false,
                 last_active: now,
@@ -4176,6 +4233,7 @@ impl Daemon {
         }
 
         if !b.ready {
+            self.clients[&cid].query_stage(&msg, "startup");
             b.pending_init.push_back((cid, msg));
             return;
         }
@@ -4300,24 +4358,21 @@ impl Daemon {
             self.clients[&cid].send(&reply);
             return;
         }
-        let diagnostic = is_cli
-            && matches!(
-                method.as_str(),
-                "textDocument/diagnostic" | "rust-analyzer/viewFileText"
-            );
+        let needs_analysis = is_cli && needs_workspace_analysis(&method);
         let b = self.backends.get_mut(&bid).unwrap();
         if let Some(root) = workspace_root.as_ref() {
-            if !b.can_query(root, diagnostic) {
+            if !b.can_query(root, needs_analysis) {
+                self.clients[&cid].query_stage(&msg, "workspace");
                 b.pending_folder_ready.push_back(QueuedReadyMsg {
                     client_id: cid,
                     workspace_root: root.clone(),
                     msg,
-                    diagnostic,
+                    needs_analysis,
                     retries_left,
                 });
                 return;
             }
-            if diagnostic && let Some(reason) = &b.analysis_error {
+            if needs_analysis && let Some(reason) = &b.analysis_error {
                 self.clients[&cid].send(&json!({
                     "jsonrpc": "2.0", "id": client_req_id,
                     "error": {"code": -32001, "message": format!("rust-analyzer workspace analysis failed: {reason}")}
@@ -4649,7 +4704,7 @@ impl Daemon {
                                     })
                             }))
                 });
-                let reloaded = req.method == "textDocument/diagnostic"
+                let reloaded = needs_workspace_analysis(&req.method)
                     && (req.analysis_generation != b.analysis_generation
                         || !b.quiescent
                         || b.analysis_error.is_some());
@@ -4778,15 +4833,17 @@ impl Daemon {
                     }
                     if !quiescent {
                         for folder in b.loaded_folders.values_mut() {
-                            if folder.sent && !folder.ready {
+                            if folder.registration != Registration::Pending && !folder.ready {
                                 folder.saw_busy = true;
                             }
                         }
                     } else {
                         for folder in b.loaded_folders.values_mut() {
-                            if folder.sent
+                            if b.ready
+                                && folder.registration != Registration::Pending
                                 && !folder.ready
-                                && (folder.saw_busy
+                                && (folder.registration == Registration::Initial
+                                    || folder.saw_busy
                                     || (was_busy
                                         && folder.added_at.elapsed() >= Duration::from_millis(250)))
                             {
@@ -4818,7 +4875,7 @@ impl Daemon {
                     && let Some(b) = self.backends.get_mut(&bid)
                 {
                     for folder in b.loaded_folders.values_mut() {
-                        if folder.sent && !folder.ready {
+                        if folder.registration != Registration::Pending && !folder.ready {
                             folder.saw_busy = true;
                         }
                     }
@@ -4910,7 +4967,8 @@ impl Daemon {
 
         // Flush messages queued before backend initialization finished.
         for (cid, queued) in pending {
-            if self.clients.contains_key(&cid) {
+            if let Some(client) = self.clients.get(&cid) {
+                client.query_stage(&queued, "query");
                 self.dispatch_to_backend(bid, cid, queued);
             }
         }
@@ -4922,14 +4980,15 @@ impl Daemon {
         };
         let mut ready = Vec::new();
         for item in std::mem::take(&mut b.pending_folder_ready) {
-            if b.can_query(&item.workspace_root, item.diagnostic) {
+            if b.can_query(&item.workspace_root, item.needs_analysis) {
                 ready.push(item);
             } else {
                 b.pending_folder_ready.push_back(item);
             }
         }
         for item in ready {
-            if self.clients.contains_key(&item.client_id) {
+            if let Some(client) = self.clients.get(&item.client_id) {
+                client.query_stage(&item.msg, "query");
                 self.send_request(bid, item.client_id, item.msg, item.retries_left);
             }
         }
@@ -5895,7 +5954,7 @@ mod tests {
                         FolderState {
                             uri: format!("file://{f}"),
                             added_at: last_activity,
-                            sent: true,
+                            registration: Registration::Added,
                             saw_busy: false,
                             ready: true,
                             last_active: last_activity,
@@ -5962,7 +6021,7 @@ mod tests {
             FolderState {
                 uri: "file:///repo/wt2".into(),
                 added_at: now,
-                sent: true,
+                registration: Registration::Added,
                 saw_busy: false,
                 ready: true,
                 last_active: now,

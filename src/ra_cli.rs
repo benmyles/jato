@@ -304,10 +304,11 @@ impl CliLspSession {
             frame["jatoCharacterColumn"] = json!(col + 1);
         }
         self.send_raw(&frame)?;
+        let mut stage = "";
         loop {
             let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
                 bail!(
-                    "timed out after {} s waiting for `{method}` from jato rust-analyzer (run `jato rust-analyzer status` to inspect)",
+                    "timed out after {} s waiting for `{method}` from jato rust-analyzer{stage} (run `jato rust-analyzer status` to inspect)",
                     self.timeout_secs
                 );
             };
@@ -324,16 +325,19 @@ impl CliLspSession {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    if Instant::now() >= self.deadline {
-                        bail!(
-                            "timed out after {} s waiting for `{method}` from jato rust-analyzer (run `jato rust-analyzer status` to inspect)",
-                            self.timeout_secs
-                        );
-                    }
                     continue;
                 }
                 Err(e) => return Err(e).context("reading LSP response from daemon"),
             };
+            if msg["method"] == "jato/queryStage" && msg["params"]["id"] == id {
+                stage = match msg["params"]["stage"].as_str() {
+                    Some("startup") => " during backend startup",
+                    Some("workspace") => " while waiting for workspace analysis",
+                    Some("query") => " during query dispatch",
+                    _ => stage,
+                };
+                continue;
+            }
             if msg.get("id").and_then(Value::as_u64) == Some(id) && msg.get("method").is_none() {
                 if let Some(err) = msg.get("error") {
                     let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
