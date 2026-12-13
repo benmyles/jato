@@ -6,7 +6,15 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.55
+## Upgrading to 0.22.56
+
+Keep existing caches and targets. When a build or a focused test falls back to Cargo, counting the reason no longer waits for the cache index writer. Slow diagnostics and scratch cleanup use the same shared counters. `jato stats` includes counts from earlier releases.
+
+When deciding whether to continue an edit in place, Jato verifies the prior record against the command and key before sampling outputs. It reuses that decoded record to check for script inputs and verify the files it will keep.
+
+In `jato why --target-dir DIR`, `left_to_cargo_evicted` means the prior entry was missing from the index. It does not identify what removed it. `left_to_cargo_unreadable` means the record could not be read or verified. `left_to_cargo_no_parts` means it contained no compiler units to continue.
+
+### Changes in 0.22.55
 
 Keep existing caches. On a shared host, use `jato sweep --dry-run --exclude-target ./qa/target` to preview a sweep that leaves a particular target alone. Repeat `--exclude-target DIR` for each target to protect and use the same flags for the live sweep. A running program can outlive its build locks.
 
@@ -436,6 +444,8 @@ If a build takes a long time to return after Cargo prints `Finished`, save `jato
 The phase times in milliseconds are consecutive. `join_recorders_ms` includes waiting for unfinished compiler requests, `observer_ms` closes observation and `profile_lock_ms` covers acquiring Cargo’s profile locks. `verify_ms` covers checking the result and releasing buffered output. `flush_stores_ms` closes the compiler stores. `prepare_exec_ms` prepares direct execution and `publish_build_ms` includes recording the whole build. `sweep_ms` and `settle_ms` cover target cleanup and final cache bookkeeping. A pass can end early or skip phases. Writer timings can overlap these intervals and one another.
 
 Starting with 0.22.46, compiler stores with pending bookkeeping for the same index share a writer transaction when a Cargo pass ends. A batch holds up to 64 stores and 1,024 queued updates. A larger individual store flushes alone. The target report gives the number of stores with pending work (`flush_pending`), batches attempted (`flush_batches`), time acquiring their writers (`flush_wait_ms`) and failed batches (`flush_failed_batches`). Failed batches keep their updates for individual retries. Writer acquisition time is included in `flush_stores_ms`, which also covers commits, retries and closing the stores.
+
+Starting with 0.22.56, `flush_skipped_recency_batches` counts batches that only needed to refresh last-use times and found the writer busy. A later hit can refresh those times. Until then the entry can look older for eviction. Batches with run markers or other required updates still wait for the writer.
 
 When `join_recorders_ms` is large, look in `JATO_LOG` for the last `unit recording` and `state recording` lines. A compiler can finish recording its outputs and still be saving incremental state for another checkout. Recorders overlap, so adding their times can overstate the wait.
 

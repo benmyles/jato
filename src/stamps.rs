@@ -157,10 +157,38 @@ pub const COUNTER_NAMES: &[&str] = &[
     "index_syncs",
     "index_forced_syncs",
     "index_sync_failures",
+    "left_to_cargo_edit_window",
+    "left_to_cargo_busy",
+    "left_to_cargo_no_prior",
+    "left_to_cargo_diverged",
+    "left_to_cargo_non_compiler",
+    "left_to_cargo_evicted",
+    "left_to_cargo_pinned",
+    "left_to_cargo_locked",
+    "left_to_cargo_disabled",
+    "left_to_cargo_other",
+    "left_to_cargo_unreadable",
+    "left_to_cargo_no_parts",
+    "diag_slow_goal",
+    "scratch_swept_entries",
+    "scratch_swept_bytes",
+    "dt_fb_no_binding",
+    "dt_fb_no_plan",
+    "dt_fb_upstream_plan",
+    "dt_fb_guard",
+    "dt_fb_build_script",
+    "dt_fb_proc_macro",
+    "dt_fb_missing_cas",
+    "dt_fb_rustc_extern",
+    "dt_fb_rustc_inc",
+    "dt_fb_rustc_failed",
+    "dt_fb_other",
 ];
 
-// The entire 4096-byte header is reserved in every existing v3 store.
-const MAX_COUNTERS: usize = 128;
+// All v3 stores reserve and initially zero the full header page.
+// Extending the trailing array keeps every old offset and the first
+// digest bucket at byte 4096.
+const MAX_COUNTERS: usize = 256;
 const _: () = assert!(COUNTER_NAMES.len() <= MAX_COUNTERS);
 
 /// Look up the lock-free header counter slot for `name`, if it is a known hot counter.
@@ -223,6 +251,7 @@ struct Header {
     counters: [AtomicU64; MAX_COUNTERS],
 }
 
+const _: () = assert!(std::mem::offset_of!(Header, counters) == 32);
 const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
 
 type CacheRegKey = (u64, u64, String);
@@ -862,6 +891,32 @@ mod tests {
         assert_eq!(counter_slot("index_syncs"), Some(106));
         assert_eq!(counter_slot("index_forced_syncs"), Some(107));
         assert_eq!(counter_slot("index_sync_failures"), Some(108));
+        assert_eq!(counter_slot("left_to_cargo_edit_window"), Some(109));
+        assert_eq!(counter_slot("left_to_cargo_busy"), Some(110));
+        assert_eq!(counter_slot("left_to_cargo_no_prior"), Some(111));
+        assert_eq!(counter_slot("left_to_cargo_diverged"), Some(112));
+        assert_eq!(counter_slot("left_to_cargo_non_compiler"), Some(113));
+        assert_eq!(counter_slot("left_to_cargo_evicted"), Some(114));
+        assert_eq!(counter_slot("left_to_cargo_pinned"), Some(115));
+        assert_eq!(counter_slot("left_to_cargo_locked"), Some(116));
+        assert_eq!(counter_slot("left_to_cargo_disabled"), Some(117));
+        assert_eq!(counter_slot("left_to_cargo_other"), Some(118));
+        assert_eq!(counter_slot("left_to_cargo_unreadable"), Some(119));
+        assert_eq!(counter_slot("left_to_cargo_no_parts"), Some(120));
+        assert_eq!(counter_slot("diag_slow_goal"), Some(121));
+        assert_eq!(counter_slot("scratch_swept_entries"), Some(122));
+        assert_eq!(counter_slot("scratch_swept_bytes"), Some(123));
+        assert_eq!(counter_slot("dt_fb_no_binding"), Some(124));
+        assert_eq!(counter_slot("dt_fb_no_plan"), Some(125));
+        assert_eq!(counter_slot("dt_fb_upstream_plan"), Some(126));
+        assert_eq!(counter_slot("dt_fb_guard"), Some(127));
+        assert_eq!(counter_slot("dt_fb_build_script"), Some(128));
+        assert_eq!(counter_slot("dt_fb_proc_macro"), Some(129));
+        assert_eq!(counter_slot("dt_fb_missing_cas"), Some(130));
+        assert_eq!(counter_slot("dt_fb_rustc_extern"), Some(131));
+        assert_eq!(counter_slot("dt_fb_rustc_inc"), Some(132));
+        assert_eq!(counter_slot("dt_fb_rustc_failed"), Some(133));
+        assert_eq!(counter_slot("dt_fb_other"), Some(134));
         let unique: std::collections::HashSet<&str> = COUNTER_NAMES.iter().copied().collect();
         assert_eq!(unique.len(), COUNTER_NAMES.len());
     }

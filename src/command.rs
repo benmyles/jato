@@ -1707,6 +1707,21 @@ pub fn verify_live_run<T>(
     Ok(None)
 }
 
+/// Materialize a complete build for this lookup. The cache contains only
+/// records verified against this recipe and key, even when just probing
+/// whether enough of the outputs exist to hand the target back to Cargo.
+fn build_manifest(
+    store: &Store,
+    recipe: &Digest,
+    candidate: &crate::cas::Candidate,
+    cache: Option<&mut LookupCache>,
+) -> Option<Manifest> {
+    if let Some(cached) = cache.and_then(|c| c.manifests.remove(&candidate.key)) {
+        return cached.into_full().ok();
+    }
+    Manifest::decode_verified(&store.record(candidate)?, recipe, &candidate.key).ok()
+}
+
 /// Whether the target already holds most of what this command last
 /// produced. Cargo will then find most of it up to date, and watching all
 /// of Cargo's own work would cost more than recording it could give back.
@@ -1737,22 +1752,8 @@ pub fn mostly_built_cached(
         }
         first
     };
-    let manifest: Manifest = if let Some(cached) = cache
-        .as_deref_mut()
-        .and_then(|c| c.manifests.remove(&first.key))
-    {
-        match cached.into_full() {
-            Ok(m) => m,
-            Err(_) => return false,
-        }
-    } else {
-        let Some(m) = store
-            .record(&first)
-            .and_then(|stored| Manifest::decode(&stored).ok())
-        else {
-            return false;
-        };
-        m
+    let Some(manifest) = build_manifest(store, recipe, &first, cache.as_deref_mut()) else {
+        return false;
     };
     // What this command's own compilers wrote is what tells. A build
     // rests on what a check left in the target directory, and its record
@@ -3188,20 +3189,8 @@ pub fn start_from_cached(
     let mut why = None;
     let limit = candidates.len().min(NEAR);
     for (at, candidate) in candidates.iter().enumerate().take(limit) {
-        let manifest = if let Some(cached) = cache
-            .as_deref_mut()
-            .and_then(|c| c.manifests.remove(&candidate.key))
-        {
-            match cached.into_full() {
-                Ok(manifest) => manifest,
-                Err(_) => continue,
-            }
-        } else {
-            let stored = store.record(candidate).unwrap_or_default();
-            match Manifest::decode_verified(&stored, recipe, &candidate.key) {
-                Ok(manifest) => manifest,
-                Err(_) => continue,
-            }
+        let Some(manifest) = build_manifest(store, recipe, candidate, cache.as_deref_mut()) else {
+            continue;
         };
         if manifest.parts.is_empty() {
             continue;
@@ -3513,79 +3502,59 @@ pub fn continue_from_cached(
     // earlier release), prefer a clean cached candidate for `recipe` whose
     // kept outputs match this target so persistent lanes heal into portable
     // whole builds automatically without `cargo clean`.
-    let mut poisoned_key: Option<Digest> = None;
-    let mut saw_prior = false;
-    let mut last_err: &'static str = "left_to_cargo_no_prior";
+    let mut reason = "left_to_cargo_no_prior";
     for (r, key) in builds_here(&job.roots).into_iter().rev() {
         if r != *recipe {
             continue;
         }
-        saw_prior = true;
-        let is_poisoned = store
-            .entry(&key)
-            .ok()
-            .flatten()
-            .and_then(|e| {
-                let raw = store.record(&e)?;
-                Manifest::decode_verified(&raw, recipe, &key).ok()
-            })
-            .is_some_and(|m| {
-                m.inputs.iter().any(|i| {
-                    i.root == roots::TARGET
-                        && matches!(i.state, State::File(_))
-                        && Manifest::is_build_script_out_path(&i.path)
-                })
-            });
-        if is_poisoned {
-            poisoned_key.get_or_insert(key);
-            break;
+        let Some(entry) = store.entry(&key).map_err(|_| "left_to_cargo_unreadable")? else {
+            reason = "left_to_cargo_evicted";
+            continue;
+        };
+        let Some(manifest) = build_manifest(store, recipe, &entry, cache.as_deref_mut()) else {
+            // A concurrent eviction can remove the record between reads.
+            if matches!(store.entry(&key), Ok(None)) {
+                reason = "left_to_cargo_evicted";
+                continue;
+            }
+            return Err("left_to_cargo_unreadable");
+        };
+        // Keep the verified fallback while testing at most one alternative
+        // at a time. Pass the same decoded record on for output validation.
+        if needs_script_outputs(&manifest) {
+            if let Ok(candidates) = store.candidates(recipe) {
+                for cand in candidates.iter().take(12) {
+                    if cand.key != key
+                        && let Some(clean) =
+                            build_manifest(store, recipe, cand, cache.as_deref_mut())
+                        && !needs_script_outputs(&clean)
+                        && let Ok(start) =
+                            continue_in_target(job, store, clean, cache.as_deref_mut(), false)
+                    {
+                        return Ok(start);
+                    }
+                }
+            }
+            return continue_in_target(job, store, manifest, cache, false);
         }
-        match continue_in_target(job, store, recipe, &key, cache.as_deref_mut(), false) {
+        match continue_in_target(job, store, manifest, cache.as_deref_mut(), false) {
             Ok(start) => return Ok(start),
             Err(why) => {
-                if store.entry(&key).ok().flatten().is_some() {
+                if !matches!(store.entry(&key), Ok(None)) {
                     return Err(why);
                 }
-                last_err = why;
+                reason = "left_to_cargo_evicted";
             }
         }
     }
-    if let Some(fallback_key) = poisoned_key {
-        if let Ok(candidates) = store.candidates(recipe) {
-            for cand in candidates.iter().take(12) {
-                if cand.key == fallback_key {
-                    continue;
-                }
-                let is_clean = store
-                    .record(cand)
-                    .and_then(|raw| Manifest::decode_verified(&raw, recipe, &cand.key).ok())
-                    .is_some_and(|m| {
-                        !m.inputs.iter().any(|i| {
-                            i.root == roots::TARGET
-                                && matches!(i.state, State::File(_))
-                                && Manifest::is_build_script_out_path(&i.path)
-                        })
-                    });
-                if is_clean
-                    && let Ok(start) = continue_in_target(
-                        job,
-                        store,
-                        recipe,
-                        &cand.key,
-                        cache.as_deref_mut(),
-                        false,
-                    )
-                {
-                    return Ok(start);
-                }
-            }
-        }
-        return continue_in_target(job, store, recipe, &fallback_key, cache, false);
-    }
-    Err(if saw_prior {
-        last_err
-    } else {
-        "left_to_cargo_no_prior"
+    Err(reason)
+}
+
+fn needs_script_outputs(manifest: &Manifest) -> bool {
+    manifest.inputs.iter().any(|i| {
+        i.root == roots::TARGET
+            && matches!(i.state, State::File(_))
+            && Manifest::is_build_script_out_path(&i.path)
     })
 }
 
@@ -3595,43 +3564,18 @@ pub fn continue_from_cached(
 fn continue_in_target(
     job: &Job,
     store: &mut Store,
-    recipe: &Digest,
-    key: &Digest,
-    mut cache: Option<&mut LookupCache>,
+    manifest: Manifest,
+    cache: Option<&mut LookupCache>,
     other: bool,
 ) -> std::result::Result<Start, &'static str> {
     let Some(target) = job.roots.path(roots::TARGET) else {
         return Err("left_to_cargo_other");
     };
+    if manifest.parts.is_empty() {
+        return Err("left_to_cargo_no_parts");
+    }
     let begun = Instant::now();
     store.begin_read();
-    let manifest = if let Some(cached) = cache.as_deref_mut().and_then(|c| c.manifests.remove(key))
-    {
-        match cached.into_full() {
-            Ok(m) => m,
-            Err(_) => {
-                store.end_read();
-                return Err("left_to_cargo_evicted");
-            }
-        }
-    } else {
-        let Some(entry) = store.entry(key).ok().flatten() else {
-            store.end_read();
-            return Err("left_to_cargo_evicted");
-        };
-        let stored = store.record(&entry).unwrap_or_default();
-        match Manifest::decode_verified(&stored, recipe, key) {
-            Ok(m) => m,
-            Err(_) => {
-                store.end_read();
-                return Err("left_to_cargo_evicted");
-            }
-        }
-    };
-    if manifest.parts.is_empty() {
-        store.end_read();
-        return Err("left_to_cargo_evicted");
-    }
     let elsewhere = manifest.placed(&job.roots).err();
     if elsewhere.is_some() && manifest.pinned.is_empty() {
         store.end_read();
@@ -4288,7 +4232,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         job.facts.ansi,
     );
     let mut best: Option<(usize, Manifest, Vec<bool>)> = None;
-    let mut edited: Vec<(Digest, Digest)> = Vec::new();
+    let mut edited = Vec::new();
     let mut seen_recipes: HashSet<Digest> = HashSet::new();
     for (theirs, key) in recent.into_iter().rev() {
         if theirs == *recipe || !seen_recipes.insert(theirs) {
@@ -4313,7 +4257,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         }
         if manifest.holds(&mut here, store).is_err() {
             if edited.len() < 4 {
-                edited.push((theirs, key));
+                edited.push((theirs, entry));
             }
             continue;
         }
@@ -4375,8 +4319,10 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         });
     }
     if edit_window() == 0 && env::var_os("JATO_RECORD_EDITS").is_none_or(|v| v != "0") {
-        for (theirs, key) in edited {
-            if let Ok(start) = continue_in_target(job, store, &theirs, &key, None, true) {
+        for (theirs, entry) in edited {
+            if let Some(manifest) = build_manifest(store, &theirs, &entry, None)
+                && let Ok(start) = continue_in_target(job, store, manifest, None, true)
+            {
                 return Some(start);
             }
         }
@@ -9517,6 +9463,64 @@ mod tests {
         fs::rename(&file, dir.path().join("prior")).unwrap();
         std::os::unix::fs::symlink("prior", file).unwrap();
         assert!(builds_here(&roots).is_empty());
+    }
+
+    #[test]
+    fn target_probe_cannot_lend_another_recipes_record_to_an_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let job = Job::build(
+            Request::current(OsStr::new("cargo"), &[]).unwrap(),
+            "cargo",
+            Roots {
+                work: None,
+                target: crate::roots::Root::new(&target),
+            },
+            vec![],
+        );
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        let recipe = [1; 32];
+        let other = [2; 32];
+        let detail = encode_detail(0, b"", b"");
+        let manifest = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        let key = store
+            .commit("cargo", &recipe, &manifest, &detail, 1, &mut [])
+            .unwrap()
+            .unwrap();
+        // A stale index can offer a real record under the wrong command.
+        let mut cache = LookupCache {
+            candidates: Some(store.candidates(&recipe).unwrap()),
+            ..LookupCache::default()
+        };
+        assert!(!mostly_built_cached(&job, &store, &other, Some(&mut cache)));
+        assert!(cache.manifests.is_empty());
+        note_build(&job.roots, &other, &key);
+        assert_eq!(
+            continue_from_cached(&job, &mut store, &other, Some(&mut cache)).err(),
+            Some("left_to_cargo_unreadable")
+        );
+        assert!(!mostly_built_cached(
+            &job,
+            &store,
+            &recipe,
+            Some(&mut cache)
+        ));
+        assert!(cache.manifests.contains_key(&key));
+        note_build(&job.roots, &recipe, &key);
+        assert_eq!(
+            continue_from_cached(&job, &mut store, &recipe, Some(&mut cache)).err(),
+            Some("left_to_cargo_no_parts")
+        );
+        assert!(cache.manifests.is_empty());
+        store.retire(&key);
+        assert_eq!(
+            continue_from_cached(&job, &mut store, &recipe, None).err(),
+            Some("left_to_cargo_evicted")
+        );
     }
 
     #[test]

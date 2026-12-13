@@ -464,6 +464,7 @@ impl Manifest {
         Ok(packer.compress(&w.0)?)
     }
 
+    #[cfg(test)]
     pub fn decode(stored: &[u8]) -> Result<Self> {
         let raw = zstd::bulk::decompress(stored, MAX_MANIFEST)?;
         Self::decode_from_raw(&raw)

@@ -771,6 +771,7 @@ pub(crate) struct FlushStats {
     pub batches: usize,
     pub wait: Duration,
     pub failed: usize,
+    pub skipped: usize,
 }
 
 /// A measurement taken while the target is locked. Keep the complete old
@@ -4780,7 +4781,7 @@ impl Store {
         if usage.is_none() && self.pending_updates() == 0 {
             return false;
         }
-        let required = !self.counts.is_empty() || !self.noted.is_empty();
+        let required = self.requires_commit();
         let result = (|| -> Result<bool> {
             let mut wg = if required {
                 WriteGuard::begin(&self.env, &self.dir, "bookkeeping")?
@@ -4831,6 +4832,10 @@ impl Store {
         self.counts.len() + self.used.len() + self.noted.len()
     }
 
+    fn requires_commit(&self) -> bool {
+        !self.counts.is_empty() || !self.noted.is_empty()
+    }
+
     pub fn flush(&mut self) {
         Self::flush_pool(std::slice::from_mut(self));
     }
@@ -4860,7 +4865,7 @@ impl Store {
             }
             let (batch, rest) = remaining.split_at_mut(len);
             stats.batches += 1;
-            if let Err(e) = Self::flush_batch(batch, &mut stats.wait) {
+            if let Err(e) = Self::flush_batch(batch, &mut stats) {
                 // No store has been cleared. Drop will retry each one alone.
                 stats.failed += 1;
                 crate::command::log("cache", format_args!("could not flush bookkeeping: {e:#}"));
@@ -4870,12 +4875,24 @@ impl Store {
         stats
     }
 
-    fn flush_batch(stores: &mut [Self], wait: &mut Duration) -> Result<()> {
+    fn flush_batch(stores: &mut [Self], stats: &mut FlushStats) -> Result<()> {
         let first = &stores[0];
         let requested = std::time::Instant::now();
-        let writer = WriteGuard::begin(&first.env, &first.dir, "bookkeeping");
-        *wait += requested.elapsed();
-        let mut wg = writer?;
+        let writer = if stores.iter().any(Self::requires_commit) {
+            WriteGuard::begin(&first.env, &first.dir, "bookkeeping").map(Some)
+        } else {
+            WriteGuard::try_begin(&first.env, &first.dir, "hit_usage")
+        };
+        stats.wait += requested.elapsed();
+        let Some(mut wg) = writer? else {
+            // Only recency was pending. Do not try for the writer again
+            // when the compiler stores close immediately after the batch.
+            for store in stores {
+                store.used.clear();
+            }
+            stats.skipped += 1;
+            return Ok(());
+        };
         let time = now();
         for store in stores.iter() {
             index::write_bookkeeping(
@@ -6482,6 +6499,85 @@ mod tests {
             index::get_counter_ro(&ro, &store.tables, b"test_unmapped").unwrap(),
             3
         );
+    }
+
+    #[test]
+    fn shared_counters_keep_old_counts_without_new_transactions() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let mut store = Store::at(dir.clone()).unwrap();
+        let names = [
+            "left_to_cargo_disabled",
+            "dt_fb_other",
+            "diag_slow_goal",
+            "scratch_swept_entries",
+            "scratch_swept_bytes",
+        ];
+        // Older versions stored the same counter in the index.
+        for name in names {
+            store.counts.insert(name.into(), 5);
+        }
+        store.flush();
+        let before = store.data_version();
+        for name in names {
+            store.count(name, 2);
+        }
+        store.flush();
+        assert_eq!(store.data_version(), before);
+        drop(store);
+        let stats = Store::at(dir).unwrap().stats(false).unwrap();
+        for name in names {
+            assert_eq!(stats.counters[name], 7, "{name}");
+        }
+    }
+
+    #[test]
+    fn compiler_recency_skips_a_busy_writer_even_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let open = || Store::at(dir.clone()).unwrap();
+        let mut pool = [open(), open()];
+        let mut standalone = open();
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let manifest = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        let key = standalone
+            .commit("rustc", &[5; 32], &manifest, &detail, 1, &mut [])
+            .unwrap()
+            .unwrap();
+        let gate = crate::ofd_lock::OfdLock::lock(&dir, "index-writer", 0).unwrap();
+        // Release even on a regression that blocks while flushing or closing.
+        let (done, wait) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let result = wait.recv_timeout(Duration::from_secs(60));
+            drop(gate);
+            result
+        });
+        let before = pool[0].data_version();
+        pool[0].touch(&key);
+        pool[1].touch(&[2; 32]);
+        let stats = Store::flush_pool(&mut pool);
+        standalone.touch(&key);
+        drop(standalone);
+        done.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        assert_eq!(
+            (stats.pending, stats.batches, stats.failed, stats.skipped),
+            (2, 1, 0, 1)
+        );
+        assert!(pool.iter().all(|s| s.pending_updates() == 0));
+        assert_eq!(pool[0].data_version(), before);
+        // An available writer still records recency. A mixed batch must
+        // commit its run marker as well as the other store's touches.
+        pool[0].touch(&key);
+        assert_eq!(Store::flush_pool(&mut pool).skipped, 0);
+        pool[0].touch(&[2; 32]);
+        pool[1].note_now(&[4; 32]);
+        assert_eq!(Store::flush_pool(&mut pool).skipped, 0);
+        assert_eq!(pool[0].data_version(), before + 2);
+        assert!(pool[0].seconds_since_note(&[4; 32]).is_some());
     }
 
     #[test]

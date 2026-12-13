@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.56
+
+The counter for a populated target going back to Cargo used shared memory. The counter for the reason took the index writer before Cargo could start. Move the remaining handoff, direct test, slow diagnostic and scratch expiry counts into the reserved header space. Keep the previous slot offsets and include the older index totals. At compiler shutdown, skip a batch of last-use times when the writer is busy. Keep required run markers and counters together.
+
+Tested a one-crate Git project on x86_64 Linux 7.3.4, 64 logical CPUs, Btrfs, Rust 1.100.1, dev profile, one-minute load 118 to 129. Used separate caches and targets, built once, edited with `JATO_RECORD_EDITS=0` and repeated the unchanged build twice per binary. Held each private index writer for up to five seconds per repeat. Published 0.22.55 waited 4.99 and 4.98 seconds on bookkeeping. The development build returned in 115 and 67 milliseconds with the writer still held. Checked the program output every time. This isolates a queue wait. Publishing new results still takes the writer.
+
+In a second Git project, reused the same cache and target across the upgrade. All 493 inputs matched on the first upgraded build. Verified that the program printed 42 before the edit and 43 after it, and that statistics included events from both versions. Ran one library test with a new feature per version. The fallback to Cargo took one bookkeeping transaction on 0.22.55 and none on the development build.
+
+The populated-target probe could put a decoded record in the lookup cache without checking that it belonged to the command. Verify the key first, pass the decoded record through script and output checks, and distinguish a missing entry from an unreadable record or a build with no compiler units.
+
 ## 2026-12-12 · Jato 0.22.55
 
 One shared sweep of 48 targets took 461 seconds. Samples showed both filesystem transaction waits and waits on the index writer. Each target waited separately to record its remaining usage while its profile and target locks were still held. Resolve target keys before taking the writer. Release each target before publishing up to 64 measurements together, check the old row before replacing it and run expiry once per batch. A preview makes no usage writes.

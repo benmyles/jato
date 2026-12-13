@@ -1789,6 +1789,23 @@ fn lock_target(prepared: &mut Prepared, name: &str, begun: Instant) -> Option<Lo
     })
 }
 
+fn continue_build(
+    job: &Job,
+    store: &mut Store,
+    recipe: &crate::scan::Digest,
+    cache: &mut LookupCache,
+) -> std::result::Result<command::Start, &'static str> {
+    match command::continue_from_cached(job, store, recipe, Some(cache)) {
+        Err(
+            reason @ ("left_to_cargo_no_prior"
+            | "left_to_cargo_evicted"
+            | "left_to_cargo_unreadable"
+            | "left_to_cargo_no_parts"),
+        ) => command::rest_on(job, store, recipe).ok_or(reason),
+        result => result,
+    }
+}
+
 fn finish_hit(
     job: &Job,
     store: &mut Store,
@@ -1879,13 +1896,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     if !job.verify_target_units()
         && command::mostly_built_cached(job, store, recipe, Some(&mut cache))
     {
-        let continued = match command::continue_from_cached(job, store, recipe, Some(&mut cache)) {
-            Ok(start) => Ok(start),
-            Err(reason @ ("left_to_cargo_no_prior" | "left_to_cargo_evicted")) => {
-                command::rest_on(job, store, recipe).ok_or(reason)
-            }
-            Err(reason) => Err(reason),
-        };
+        let continued = continue_build(job, store, recipe, &mut cache);
         match continued {
             Ok(start) => {
                 let again = copy_of(&cmd);
@@ -1994,6 +2005,13 @@ impl AfterCargo<'_> {
             stats.wait.as_millis(),
             stats.failed
         );
+        if stats.skipped != 0 {
+            let _ = write!(
+                self.phases,
+                " flush_skipped_recency_batches={}",
+                stats.skipped
+            );
+        }
     }
 
     fn finish(&mut self, target_lock: Option<&LockedTarget>, store: &mut Store) {
@@ -2319,13 +2337,7 @@ pub fn ready(
     if !job.verify_target_units()
         && command::mostly_built_cached(job, store, recipe, Some(&mut cache))
     {
-        let continued = match command::continue_from_cached(job, store, recipe, Some(&mut cache)) {
-            Ok(start) => Ok(start),
-            Err(reason @ ("left_to_cargo_no_prior" | "left_to_cargo_evicted")) => {
-                command::rest_on(job, store, recipe).ok_or(reason)
-            }
-            Err(reason) => Err(reason),
-        };
+        let continued = continue_build(job, store, recipe, &mut cache);
         if let Ok(start) = continued {
             let again = copy_of(&cmd);
             let res = match supervise(

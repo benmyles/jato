@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [ ] Measure skipped compiler recency batches on busy caches and check the effect on eviction of frequently reused units.
+- [ ] Separate the cost of steady sync from unrelated filesystem traffic during large parallel builds. Keep the sync deadline, retry behavior and writer serialization intact.
+
 - [ ] Measure first-time target registrations delayed by a busy writer, recovery on the next build and the effect on incremental usage estimates.
 
 - [ ] Measure explicit sweep time on a loaded shared cache after batching usage updates. Separate the time spent measuring exclusive bytes, unlinking files and waiting to publish target statistics.
@@ -52,6 +55,12 @@
 
 - [ ] Check direct test unit sharing on a cold sibling after a body edit. Verify the scanner’s per-path flags, stderr, source guards and materialized dependencies before sharing a compiled unit.
 - [ ] Measure the cost of repeated test execution across locations. Keep the location and caller’s literal strings observable to tests.
+
+## 0.22.56
+
+- [x] Count Cargo handoffs, direct test fallbacks, slow diagnostics and scratch cleanup without taking the index writer. Preserve older counts.
+- [x] Skip compiler recency batches when another process owns the writer. Exercise store shutdown and required updates in mixed batches.
+- [x] Verify the command key before caching a target probe. Use the verified record to continue edits and distinguish absent, unreadable and empty build records.
 
 ## 0.22.55
 

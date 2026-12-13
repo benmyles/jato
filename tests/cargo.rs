@@ -18781,7 +18781,8 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     write(repo.join("crates/app/input.txt"), "seed-v1");
     let fb_before = count("direct_test_cargo");
     let no_bind_before = count("dt_fb_no_binding");
-    let feat_run = success(cmd_in(&repo).args([
+    let trace = dir.path().join("feature-fallback.log");
+    let feat_run = success(cmd_in(&repo).env("JATO_LOG", &trace).args([
         "test",
         "-p",
         "app_pkg",
@@ -18792,6 +18793,11 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
         "scenario_one",
     ]));
     assert!(String::from_utf8_lossy(&feat_run.stdout).contains("scenario_one ... ok"));
+    let log = fs::read_to_string(trace).unwrap();
+    let (before, _) = log
+        .split_once("fallback to Cargo (dt_fb_no_binding)")
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(!before.contains("operation=bookkeeping"), "{before}");
     assert!(count("direct_test_cargo") > fb_before);
     assert_eq!(
         count("dt_fb_no_binding"),
@@ -19342,6 +19348,32 @@ fn verified_fresh_run_skips_target_lock_while_concurrent_build_runs_and_falls_ba
         app_bin.is_file(),
         "deleted binary must be restored on fallback"
     );
+}
+
+#[test]
+fn delegating_a_warm_build_does_not_queue_for_a_reason_counter() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let build = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_RECORD_EDITS", "0").args(["build", "-q"]);
+        cmd
+    };
+    success(&mut build());
+    edit_leaf(&p.root, "disabled-edit");
+    success(&mut build());
+    assert_eq!(p.count("left_to_cargo_disabled"), 1, "{}", p.stats());
+
+    // Cargo can now return without starting a compiler. The reason for
+    // handing back the populated target should require no writer either.
+    let log = p.temp.path().join("handoff.log");
+    success(build().env("JATO_LOG", &log));
+    let trace = fs::read_to_string(log).unwrap();
+    assert!(!trace.contains("operation=bookkeeping"), "{trace}");
+    assert!(finishes_while_writer_is_busy(&p, &mut build()));
+    assert_eq!(p.count("left_to_cargo_disabled"), 3, "{}", p.stats());
 }
 
 #[test]
