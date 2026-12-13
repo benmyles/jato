@@ -692,7 +692,7 @@ impl Restored {
     }
 }
 
-type PlanEntry = (Vec<u8>, Vec<u8>);
+pub(crate) type PlanEntry = (Vec<u8>, Vec<u8>);
 
 /// One encoded plan can serve the workspace, repository and rmeta keys.
 /// Compute it before taking the index writer. A linked unit produces at
@@ -2120,10 +2120,10 @@ impl Store {
         self.read_plans(prefix, None, |k, v| (k.to_vec(), v.to_vec()))
     }
 
-    /// Copy a bounded part of each plan while the read snapshot is
+    /// Choose which bytes to copy from each plan while the read snapshot is
     /// open. Callers must leave decoding and filesystem work until later.
     #[cfg(target_os = "linux")]
-    pub(crate) fn copy_plan_headers<T>(
+    pub(crate) fn copy_plan_records<T>(
         &self,
         prefix: &[u8],
         copy: impl Fn(&[u8], &[u8]) -> T,

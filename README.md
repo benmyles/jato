@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Diagnostic plan lookup in 0.22.93
+
+`jato diag` now releases competing compiler plans as soon as it can rank them. When a checkout has a lock file, Jato skips copying the same plan a second time from the repository index. A checkout missing an ignored `Cargo.lock` still checks plans from other worktrees.
+
 ## Targets with spaces in 0.22.92
 
 Earlier versions could run an old program or accept a stale build when a target path needed escaping and an edit kept an old file time. This includes a change to a helper’s execute permission. Repeat affected checks after upgrading. The default target inside a checkout with spaces is affected too.

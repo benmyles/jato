@@ -250,7 +250,7 @@ impl PlanHeader {
     }
 
     fn list(store: &Store, prefix: &[u8]) -> Option<Vec<Self>> {
-        let records = store.copy_plan_headers(prefix, Self::copy).ok()?;
+        let records = store.copy_plan_records(prefix, Self::copy).ok()?;
         Some(records.into_iter().flatten().collect())
     }
 

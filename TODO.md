@@ -4,7 +4,8 @@
 
 - [x] Reserve the size of a single compressed record during lookup. Keep decode limits and support for unknown sizes, concatenated frames and checksum checks.
 - [x] Compare serial and parallel file removal inside the index writer on private copies of small and large build outputs. Keep serial removal given the measured hold times.
-- [ ] Measure how many decoded compiler plan variants a large diagnostic retains and how many it can release immediately without changing the selection or metadata rescue order.
+- [x] Rank compiler plans as they are decoded. Preserve the order of live metadata lookups and count exact duplicates without copying them.
+- [ ] Measure remaining diagnostic memory on large worktrees. Separate compressed records copied during lookup, retained plans and file guard storage.
 - [ ] Separate time spent retiring entries from file removal and sync in contested publishes with a realistic mix of compiler states and whole builds.
 
 - [x] Bound reads for changing files and damaged local objects. Stop streaming expansion before writing excess bytes. Restore literal bytes and relocated text from the same packed object.

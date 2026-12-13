@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.93
+
+Rank plans during decoding and remember all live metadata matches, even for a variant that loses. Preserve first-seen order when recovering plans by metadata digest. Compare complete encoded plans before copying a repository duplicate. Keep both candidates for a missing lock file.
+
+Compared optimized snapshots on x86_64 Linux, Btrfs, 64 logical EPYC 9354 CPUs. For 64 targets with 16 variants and 400 metadata dependencies per plan, 12 alternating fresh-process pairs at load 131–159 reduced median peak memory from 79,188 to 45,550 KiB with early ranking. A separate 512-target run with one variant per target got slower. Repeated on the same warmed data at load 128–132 in 12 sets rotating all six orders. Median lookup for 64 targets was 81.7 ms originally, 57.7 with early ranking, 56.4 including duplicate filtering. For 512 targets the medians were 35.4, 34.8 and 28.8 ms. All selections agreed.
+
+In a local 65-package Git workspace with separate dev targets and caches, two Cargo jobs and load 107–117, ran 12 alternating pairs of direct file diagnostics per case. Median command time fell from 55 to 48 ms after one revision and from 57 to 50 ms with leaf edits. After four rounds of edits to all libraries both took 19 ms. The lookup phase differed by at most 1 ms at the median. Both builds caught a broken edit.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 274 unit tests, 297 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.92
 
 A checkout or target with spaces let Cargo keep an old binary after a backdated edit. Losing execute permission on a build-script helper also gave six false passes across build, check and test. Both new regression cases failed against the previous sources. Use the locked path for freshness checks only. Skip whole-build lookup and publication for these paths, including on the prepared execution route. Keep the record format and the relocation rules.

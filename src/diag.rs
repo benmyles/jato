@@ -4712,6 +4712,46 @@ struct LoadedPlan {
     sources_match: bool,
 }
 
+/// A live metadata file can outlast its repository variants. Remember
+/// which ones have no matching record, including variants that lose the
+/// ranking. Preserve first-seen order for ties on the rescue path.
+#[derive(Default)]
+struct LiveMetadata {
+    files: HashMap<PathBuf, (Option<Digest>, bool)>,
+    present: Vec<PathBuf>,
+}
+
+impl LiveMetadata {
+    fn matches(
+        &mut self,
+        path: PathBuf,
+        expected: Option<Digest>,
+        target: &Path,
+        stamps: &crate::stamps::StampCache,
+    ) -> bool {
+        let (live, matched) = self.files.entry(path).or_insert_with_key(|path| {
+            let digest = digest_file_fast(&target.join(path), stamps);
+            if digest.is_some() {
+                self.present.push(path.clone());
+            }
+            (digest, false)
+        });
+        let same = live.is_some() && *live == expected;
+        *matched |= same;
+        same
+    }
+
+    fn take_unmatched(&mut self) -> Vec<(PathBuf, Digest)> {
+        std::mem::take(&mut self.present)
+            .into_iter()
+            .filter_map(|path| match self.files.get(&path) {
+                Some((Some(digest), false)) => Some((path, *digest)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 // Keep the evidence from this lookup. A second scan after Cargo runs
 // would see the new plans and could no longer explain the fallback.
 #[derive(Default, Serialize)]
@@ -4742,9 +4782,20 @@ impl std::fmt::Display for PlanLookup {
 }
 
 impl PlanLookup {
-    fn entries(&mut self, store: &Store, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    // Keep a slot for every record for the fallback report. Compare the
+    // entire encoded plan before copying. A shared stem or artifact digest
+    // alone cannot distinguish changes to sources or guard files.
+    fn entries(
+        &mut self,
+        store: &Store,
+        prefix: &[u8],
+        loaded: &HashSet<blake3::Hash>,
+    ) -> Vec<Option<crate::cas::PlanEntry>> {
         store
-            .try_list_check_plan_entries(prefix)
+            .copy_plan_records(prefix, |key, blob| {
+                (loaded.is_empty() || !loaded.contains(&blake3::hash(blob)))
+                    .then(|| (key.to_vec(), blob.to_vec()))
+            })
             .unwrap_or_else(|err| {
                 self.read_errors += 1;
                 crate::command::log("diag", format_args!("reading CheckPlans failed: {err:#}"));
@@ -4805,112 +4856,28 @@ fn lookup_workspace_plans(
         ..PlanLookup::default()
     };
     let mut local_records = HashSet::new();
-    let mut candidates: Vec<(bool, CheckPlan)> = Vec::new();
-    let local = lookup.entries(store, &plan_ws_prefix_v2(workspace_root, want_clippy));
-    lookup.local = local.len();
-    for (key, blob) in local {
-        if let Some(plan) = lookup.decode(&blob, &key, workspace_root, now) {
-            // A compiler writes one encoded record under both keys. A
-            // local copy wins every tie, except that a relocated copy
-            // may pass the guard for a missing gitignored Cargo.lock.
-            if lock_hash.is_some() {
-                local_records.insert(blake3::hash(&blob));
-            }
-            candidates.push((false, plan));
-        }
-    }
-    if let Some(ref git_dir) = git_dir {
-        let blobs = if let Some(lock_hash) = lock_hash {
-            lookup.entries(
-                store,
-                &plan_repo_epoch_prefix_v2(git_dir, want_clippy, &lock_hash),
-            )
-        } else {
-            // In library repos where `Cargo.lock` is gitignored, a fresh sibling
-            // worktree lacks `Cargo.lock` on disk; scan all binary `SCOPE_REPO_V2`
-            // epochs for this `want_clippy` mode so `plan_guards_valid` can inherit
-            // matching plans without a Cargo fallback.
-            lookup.entries(store, &plan_repo_mode_prefix_v2(git_dir, want_clippy))
-        };
-        lookup.repo = blobs.len();
-        for (key, blob) in blobs {
-            // Compare the entire encoded plan. The same stem or metadata
-            // digest can still describe different sources and guard files.
-            if !local_records.is_empty() && local_records.contains(&blake3::hash(&blob)) {
-                continue;
-            }
-            if let Some(plan) = lookup.decode(&blob, &key, git_dir, now) {
-                if workspace_root.join(&plan.crate_root).is_file()
-                    && workspace_root.join(&plan.package_manifest).is_file()
-                {
-                    candidates.push((true, plan));
-                } else {
-                    lookup.absent += 1;
-                }
-            }
-        }
-    }
-    let mut live_target_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
-    // O(1) rescue via `SCOPE_REPO_BY_RMETA`: for any crate whose live `.rmeta`
-    // on disk does not match any plan already loaded (e.g. evicted past
-    // `REPO_GUARD_VARIANTS` by concurrent lanes), look up the exact plan by
-    // live `.rmeta` digest so `warm 1` / sibling artifacts never force spurious
-    // upstream rebuilds.
-    if let Some(ref git_dir) = git_dir {
-        let mut matched_rels: HashSet<PathBuf> = HashSet::new();
-        let mut all_rels: Vec<PathBuf> = Vec::new();
-        let mut seen_rels: HashSet<PathBuf> = HashSet::new();
-        for (_, plan) in &candidates {
-            let rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
-            if seen_rels.insert(rel.clone()) {
-                all_rels.push(rel.clone());
-            }
-            let live_d = *live_target_cache
-                .entry(rel.clone())
-                .or_insert_with(|| digest_file_fast(&effective_target.join(&rel), stamps));
-            if let (Some(ld), Some(exp)) = (live_d, plan.produced_rmeta_digest)
-                && ld == exp
-            {
-                matched_rels.insert(rel);
-            }
-        }
-        for rel in all_rels {
-            if matched_rels.contains(&rel) {
-                continue;
-            }
-            if let Some(Some(live_d)) = live_target_cache.get(&rel).copied()
-                && let Some(blob) =
-                    store.get_check_plan(&artifact_key(git_dir, want_clippy, &live_d, &rel))
-                && let Some(plan) = CheckPlan::decode_for_rmeta(&blob, want_clippy, live_d)
-                && plan.artifact_path() == rel
-                && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
-                && workspace_root.join(&plan.crate_root).is_file()
-                && workspace_root.join(&plan.package_manifest).is_file()
-            {
-                candidates.push((true, plan));
-            }
-        }
-    }
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut has_obj_cache: HashMap<Digest, bool> = HashMap::new();
     let mut best: HashMap<([u8; 16], String, Option<Digest>), LoadedPlan> = HashMap::new();
     let mut shared = SharedGuards::default();
-    for (relocated, plan) in candidates {
+    // Rank while decoding so that the next variant can reuse the space
+    // occupied by a losing plan and its transitive dependencies.
+    let mut metadata = LiveMetadata::default();
+    let mut consider = |plan: CheckPlan, relocated: bool, metadata: &mut LiveMetadata| {
         let guard_failure =
             plan_guard_failure(&plan, workspace_root, stamps, relocated, Some(&mut shared));
         let guards_valid = guard_failure.is_none();
-        let live_rmeta_matches = guards_valid
-            && plan.produced_rmeta_digest.is_some_and(|expected| {
-                let rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
-                let live_d = if let Some(&hit) = live_target_cache.get(&rel) {
-                    hit
-                } else {
-                    let d = digest_file_fast(&effective_target.join(&rel), stamps);
-                    live_target_cache.insert(rel, d);
-                    d
-                };
-                live_d == Some(expected)
-            });
+        // In a repository, a live artifact with no matching variant can
+        // recover a plan even when this candidate fails its guards.
+        let probe = git_dir.is_some() || (guards_valid && plan.produced_rmeta_digest.is_some());
+        let matched = probe
+            && metadata.matches(
+                plan.artifact_path(),
+                plan.produced_rmeta_digest,
+                effective_target,
+                stamps,
+            );
+        let live_rmeta_matches = guards_valid && matched;
         let sources_match = guards_valid
             && !plan_sources_changed_cached(
                 &plan,
@@ -4973,6 +4940,69 @@ fn lookup_workspace_plans(
                         sources_match,
                     },
                 );
+            }
+        }
+    };
+    let local = lookup.entries(
+        store,
+        &plan_ws_prefix_v2(workspace_root, want_clippy),
+        &local_records,
+    );
+    lookup.local = local.len();
+    for (key, blob) in local.into_iter().flatten() {
+        if let Some(plan) = lookup.decode(&blob, &key, workspace_root, now) {
+            // A compiler writes one encoded record under both keys. A
+            // local copy wins every tie, except that a relocated copy
+            // may pass the guard for a missing gitignored Cargo.lock.
+            if lock_hash.is_some() {
+                local_records.insert(blake3::hash(&blob));
+            }
+            consider(plan, false, &mut metadata);
+        }
+    }
+    if let Some(ref git_dir) = git_dir {
+        let blobs = if let Some(lock_hash) = lock_hash {
+            lookup.entries(
+                store,
+                &plan_repo_epoch_prefix_v2(git_dir, want_clippy, &lock_hash),
+                &local_records,
+            )
+        } else {
+            // In library repos where `Cargo.lock` is gitignored, a fresh sibling
+            // worktree lacks `Cargo.lock` on disk; scan all binary `SCOPE_REPO_V2`
+            // epochs for this `want_clippy` mode so `plan_guards_valid` can inherit
+            // matching plans without a Cargo fallback.
+            lookup.entries(
+                store,
+                &plan_repo_mode_prefix_v2(git_dir, want_clippy),
+                &local_records,
+            )
+        };
+        lookup.repo = blobs.len();
+        for (key, blob) in blobs.into_iter().flatten() {
+            if let Some(plan) = lookup.decode(&blob, &key, git_dir, now) {
+                if workspace_root.join(&plan.crate_root).is_file()
+                    && workspace_root.join(&plan.package_manifest).is_file()
+                {
+                    consider(plan, true, &mut metadata);
+                } else {
+                    lookup.absent += 1;
+                }
+            }
+        }
+    }
+    // A live artifact can outlast its ordinary repository variant.
+    if let Some(ref git_dir) = git_dir {
+        for (rel, live_d) in metadata.take_unmatched() {
+            if let Some(blob) =
+                store.get_check_plan(&artifact_key(git_dir, want_clippy, &live_d, &rel))
+                && let Some(plan) = CheckPlan::decode_for_rmeta(&blob, want_clippy, live_d)
+                && plan.artifact_path() == rel
+                && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+                && workspace_root.join(&plan.crate_root).is_file()
+                && workspace_root.join(&plan.package_manifest).is_file()
+            {
+                consider(plan, true, &mut metadata);
             }
         }
     }
@@ -9578,6 +9608,56 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_rescue_preserves_order_and_accounts_for_all_variants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_at(tmp.path().join("cache")).unwrap();
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let mut metadata = LiveMetadata::default();
+        for name in ["b.rmeta", "c.rmeta", "a.rmeta"] {
+            fs::write(target.join(name), name).unwrap();
+        }
+        let digest = |name: &str| digest_file_fast(&target.join(name), store.stamps()).unwrap();
+        let mut check =
+            |name: &str, expected| metadata.matches(name.into(), expected, &target, store.stamps());
+        assert!(!check("missing.rmeta", None));
+        assert!(!check("b.rmeta", None));
+        assert!(!check("c.rmeta", Some([0; 32])));
+        assert!(!check("a.rmeta", Some([0; 32])));
+        assert!(!check("b.rmeta", Some([0; 32])));
+        assert!(check("c.rmeta", Some(digest("c.rmeta"))));
+        assert!(!check("c.rmeta", None));
+        assert_eq!(
+            metadata.take_unmatched(),
+            vec![
+                ("b.rmeta".into(), digest("b.rmeta")),
+                ("a.rmeta".into(), digest("a.rmeta"))
+            ]
+        );
+        assert!(metadata.take_unmatched().is_empty());
+    }
+
+    #[test]
+    fn repository_lookup_counts_exact_duplicates_without_copying_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_at(tmp.path().join("cache")).unwrap();
+        let prefix = plan_repo_mode_prefix_v2(tmp.path(), false);
+        let key = |end: u8| [prefix.as_slice(), &[end]].concat();
+        let blob = vec![42; 64 << 10];
+        let mut other = blob.clone();
+        *other.last_mut().unwrap() ^= 1;
+        store.put_check_plans(&[(&key(1), &blob), (&key(2), &other)]);
+        let mut lookup = PlanLookup::default();
+        let all = lookup.entries(&store, &prefix, &HashSet::new());
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(Option::is_some));
+        let local = HashSet::from([blake3::hash(&blob)]);
+        let unseen = lookup.entries(&store, &prefix, &local);
+        assert_eq!(unseen, vec![None, Some((key(2), other))]);
+        assert_eq!(lookup.read_errors, 0);
+    }
 
     #[test]
     fn only_competing_plans_probe_target_files_and_keep_the_first_tie() {
