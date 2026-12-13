@@ -520,7 +520,7 @@ impl Manifest {
 
     #[cfg(test)]
     pub fn decode(stored: &[u8]) -> Result<Self> {
-        let raw = zstd::bulk::decompress(stored, MAX_MANIFEST)?;
+        let raw = crate::wire::decompress_record(stored, MAX_MANIFEST)?;
         Self::decode_from_raw(&raw)
     }
 
@@ -535,7 +535,7 @@ impl Manifest {
     /// for `recipe`, hashing the raw condition prefix directly without
     /// re-serializing all inputs.
     pub fn decode_verified(stored: &[u8], recipe: &Digest, expected: &Digest) -> Result<Self> {
-        let raw = zstd::bulk::decompress(stored, MAX_MANIFEST)?;
+        let raw = crate::wire::decompress_record(stored, MAX_MANIFEST)?;
         let (mut m, cond_end, out_end) = Self::decode_core_from_raw(&raw)?;
         let key = m.key_from_conditions(recipe, &raw[..cond_end]);
         ensure!(key == *expected, "manifest key mismatch");
@@ -557,7 +557,7 @@ impl Manifest {
         expected: &Digest,
         roots: Option<&Roots>,
     ) -> Result<ReuseDecode> {
-        let raw = zstd::bulk::decompress(stored, MAX_MANIFEST)?;
+        let raw = crate::wire::decompress_record(stored, MAX_MANIFEST)?;
         if let Some(roots) = roots
             && raw.len() >= 16_384
             && let Some(why) = Self::check_pins_zero_alloc(&raw, recipe, expected, roots)?
@@ -2933,6 +2933,8 @@ mod tests {
         match Manifest::decode_for_reuse(&stored, &recipe, &key, Some(&other_roots)).unwrap() {
             ReuseDecode::PinnedOut(why, raw) => {
                 assert!(why.contains("/checkout/one"), "{why}");
+                // Several cross-checkout candidates survive until the best match is chosen.
+                assert_eq!(raw.capacity(), raw.len());
                 let full = Manifest::decode_from_raw(&raw).unwrap();
                 assert_eq!(full, m);
             }

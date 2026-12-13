@@ -758,7 +758,7 @@ impl CheckPlan {
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
-        let raw = zstd::bulk::decompress(bytes, 16 << 20).ok()?;
+        let raw = crate::wire::decompress_record(bytes, 16 << 20).ok()?;
         let plan: Self = if raw.starts_with(CHECK_PLAN_BIN_MAGIC) {
             Self::decode_bin(&raw)?
         } else {
@@ -811,7 +811,7 @@ impl CheckPlan {
     /// Fast header-only peek of `recorded_at_secs` without deserializing full
     /// `args`/`target_deps` vectors.
     fn decode_recorded_at(bytes: &[u8]) -> u64 {
-        let Ok(raw) = zstd::bulk::decompress(bytes, 16 << 20) else {
+        let Ok(raw) = crate::wire::decompress_record(bytes, 16 << 20) else {
             return 0;
         };
         if raw.starts_with(CHECK_PLAN_BIN_MAGIC) && raw.len() >= 16 {
@@ -4099,7 +4099,7 @@ fn try_reuse_cached_verdict(
     editor_buffers: &BTreeMap<PathBuf, String>,
 ) -> Option<(bool, ParsedRustcDiags, Vec<PathBuf>)> {
     let raw = fs::read(verdict_path).ok()?;
-    let json = zstd::bulk::decompress(&raw, 16 << 20).ok()?;
+    let json = crate::wire::decompress_record(&raw, 16 << 20).ok()?;
     let verdict: DiagVerdict = serde_json::from_slice(&json).ok()?;
     if verdict.version != DIAG_VERDICT_VERSION
         || verdict.fingerprint != expected_fp

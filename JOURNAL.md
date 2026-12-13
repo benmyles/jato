@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.91
+
+Size decompression buffers to the one frame Jato writes. Still enforce each record limit and validate the decoded record. Streams with unknown size and multiple frames retain the original bound.
+
+Compared optimized builds on x86_64 Linux, Btrfs, 64 logical EPYC 9354 CPUs. Four rejected worktree candidates with 600 inputs each reserved 256 MiB for 149,112 bytes. Now they reserve 149,112 bytes. Resident memory stayed near 6 MiB. In 12 alternating sets at load 105–106, median thread CPU for 160 decodes with key and pin checks fell from 15.7 to 9.0 ms. A separate trial found no further gain from reusing the decoder.
+
+In a 17-package Git workspace with separate dev targets and caches, 13 test programs and pass replay off, eight paired first selections at load 101–110 took a median 275 and 360 ms. Across 12 alternating pairs per case, unchanged focused tests took 57 and 57 ms, edits to unrelated tests 83 and 77 ms. Both detected a failing leaf edit. No consistent command speedup.
+
+Kept serial file removal after 144 private cache trims at load 112–168. Used 12 sets of one, two and four workers per layout and size, rotating all six orders. Build scripts produced 70 files of 1 MiB or 512 of 96 KiB. For 532 unlinks with automatic storage, four workers cut median unlink time from 836 to 418 ms but raised the writer hold from 1,168 to 1,293 ms. Packed holds rose from 62 to 74 ms. For 72 unlinks, holds rose from 897 to 1,120 ms with automatic storage and fell from 342 to 304 ms packed.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 272 unit tests, 294 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.90
 
 A build script wrote a literal binary and a path list with the same bytes after marking. The cache stored the binary compressed. Both clean restores ran Cargo again because the reader tried to unmark compressed bytes. Decode and verify first, then apply each output’s encoding. Both repeats now hit and the program and files match.

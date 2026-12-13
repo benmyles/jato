@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Reserve the size of a single compressed record during lookup. Keep decode limits and support for unknown sizes, concatenated frames and checksum checks.
+- [x] Compare serial and parallel file removal inside the index writer on private copies of small and large build outputs. Keep serial removal given the measured hold times.
+- [ ] Measure how many decoded compiler plan variants a large diagnostic retains and how many it can release immediately without changing the selection or metadata rescue order.
+- [ ] Separate time spent retiring entries from file removal and sync in contested publishes with a realistic mix of compiler states and whole builds.
+
 - [x] Bound reads for changing files and damaged local objects. Stop streaming expansion before writing excess bytes. Restore literal bytes and relocated text from the same packed object.
 - [x] Reuse files after binary path inspection, including new compilations and parallel batches. Keep independent copies when recovering from concurrent eviction.
 - [ ] Count buffered binary reuse across ordinary edits on large workspaces. Compare time spent probing new objects, copying fresh output and rechecking a cloned snapshot on busy and idle disks.

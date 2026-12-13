@@ -2755,7 +2755,7 @@ fn selection_files(payload: &[u8], recipe: &Digest, key: &Digest) -> Option<Vec<
         return None;
     }
     let packed = body.strip_prefix(recipe.as_slice())?;
-    let raw = zstd::bulk::decompress(packed, MAX_SELECTION_RAW).ok()?;
+    let raw = crate::wire::decompress_record(packed, MAX_SELECTION_RAW).ok()?;
     Some(Manifest::decode_from_raw(&raw).ok()?.outputs)
 }
 

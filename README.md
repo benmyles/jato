@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Cache lookups in 0.22.91
+
+When comparing builds from different checkouts, Jato can hold several candidate records at once. It now reserves space for the size of each record within the existing limit. The same change applies to compiler plans, focused tests and saved commands. No cache conversion is needed.
+
 ## Cache storage in 0.22.90
 
 When a build script writes both literal bytes and text containing checkout paths, the two files may share one compressed cache object. Jato now decompresses and verifies that object before it restores each file with its own path rules. Existing caches work without a conversion.

@@ -7,6 +7,27 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+/// Jato writes one sized zstd frame per record. Several candidates may
+/// stay live at once, so reserve the frame size within the caller's cap.
+/// For streams with no size or multiple frames, keep the full bound.
+pub fn decompress_record(stored: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+    let capacity = match zstd::zstd_safe::get_frame_content_size(stored) {
+        Ok(Some(size)) if size > limit as u64 => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized record",
+            ));
+        }
+        Ok(Some(size))
+            if zstd::zstd_safe::find_frame_compressed_size(stored) == Ok(stored.len()) =>
+        {
+            size as usize
+        }
+        _ => limit,
+    };
+    zstd::bulk::decompress(stored, capacity)
+}
+
 pub struct Writer(pub Vec<u8>);
 
 impl Writer {
@@ -149,6 +170,41 @@ pub fn same_user_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn sized_records_use_the_frame_size_and_keep_the_decode_limit() {
+        let mut packer = zstd::bulk::Compressor::new(1).unwrap();
+        packer.include_checksum(true).unwrap();
+        for input in [b"".as_slice(), b"plan"] {
+            let mut frame = packer.compress(input).unwrap();
+            let raw = decompress_record(&frame, 16 << 20).unwrap();
+            assert_eq!(raw, input);
+            assert_eq!(raw.capacity(), input.len());
+            assert_eq!(decompress_record(&frame, input.len()).unwrap(), input);
+            if !input.is_empty() {
+                assert!(decompress_record(&frame, input.len() - 1).is_err());
+            }
+            *frame.last_mut().unwrap() ^= 1;
+            assert!(decompress_record(&frame, 256).is_err());
+            assert!(decompress_record(&frame[..frame.len() - 1], 256).is_err());
+        }
+    }
+
+    #[test]
+    fn sizes_of_streams_and_concatenated_frames_are_bounded_as_a_whole() {
+        let stream = zstd::encode_all(b"plan".as_slice(), 1).unwrap();
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&stream).unwrap(),
+            None
+        );
+        let mut pair = zstd::bulk::compress(b"pl", 1).unwrap();
+        pair.extend(zstd::bulk::compress(b"an", 1).unwrap());
+        for bytes in [stream, pair] {
+            assert_eq!(decompress_record(&bytes, 4).unwrap(), b"plan");
+            assert!(decompress_record(&bytes, 3).is_err());
+            assert!(decompress_record(&bytes[..bytes.len() - 1], 8).is_err());
+        }
+    }
 
     #[test]
     fn number_accepts_the_full_u64_range_and_rejects_overflow() {

@@ -125,7 +125,7 @@ fn decode_stored(bytes: &[u8]) -> Option<StoredExec> {
     let rest = bytes
         .strip_prefix(EXEC_MAGIC)
         .or_else(|| bytes.strip_prefix(crate::command::EXEC_OVERRIDE_EPOCH))?;
-    let raw = zstd::bulk::decompress(rest, 16 << 20).ok()?;
+    let raw = crate::wire::decompress_record(rest, 16 << 20).ok()?;
     let stored: StoredExec = serde_json::from_slice(&raw).ok()?;
     bytes.starts_with(stored.magic()).then_some(stored)
 }

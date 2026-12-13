@@ -436,7 +436,7 @@ impl BuildPlan {
     }
 
     fn decode_body(rest: &[u8]) -> Option<Self> {
-        let raw = zstd::bulk::decompress(rest, 16 << 20).ok()?;
+        let raw = crate::wire::decompress_record(rest, 16 << 20).ok()?;
         let plan: Self = serde_json::from_slice(&raw).ok()?;
         let expected = if plan.required_overrides.is_empty() {
             BUILD_PLAN_VERSION
@@ -660,7 +660,7 @@ impl DirectTestBinding {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(BINDING_MAGIC)?;
-        let raw = zstd::bulk::decompress(rest, 4 << 20).ok()?;
+        let raw = crate::wire::decompress_record(rest, 4 << 20).ok()?;
         let binding: Self = serde_json::from_slice(&raw).ok()?;
         (binding.version == Self::version_for(&binding.exec_target)).then_some(binding)
     }
