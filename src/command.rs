@@ -84,8 +84,8 @@ const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v3";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
-// Bind the observed package layout and workspace dependency manifests.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v4";
+// Bind the selected package layout, upstream manifests and observed workspace discovery.
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v5";
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
@@ -96,7 +96,7 @@ pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 9;
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
 // Only records requiring current overrides use these formats.
 pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 9;
-pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 3;
+pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato whole test build v26 arm64 open flags"

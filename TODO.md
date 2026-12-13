@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- [ ] Verify workspace discovery before repeating a focused test and return Cargo’s exit status on compilation errors.
-
+- [x] Verify workspace discovery before repeating a focused test and return Cargo’s exit status on compilation errors.
+- [ ] Verify workspace membership and targets in file-only diagnostics, including an unchanged verdict after a wildcard member breaks.
+- [ ] Measure discovery costs for large wildcard workspaces and track how often a new selection needs Cargo metadata.
 - [x] Guard the layout of the selected package before dispatch. Test new main, binary and library targets, including one created by a test.
 - [x] Include parent and Cargo home settings in direct diagnostics and test selections. Exercise caller-supplied compiler wrappers.
 - [x] Exercise project-level compiler wrapper configuration and command-line configuration files, including relative paths and Cargo’s precedence rules.

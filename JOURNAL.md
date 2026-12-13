@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.85
+
+Repeated a focused integration test after adding a broken wildcard member, breaking a sibling manifest, removing a sibling’s only target and adding a duplicate package name. The direct test passed twice in each case while Cargo rejected the workspace. An edit that broke a companion binary also returned compiler status 1 where Cargo returned 101.
+
+Observe Cargo’s offline metadata query without dependencies before saving a focused test selection. Keep its manifest reads, probes, links and directory listings. Verify those observations again before using a binding or sharing discovery with another selection. Decline incomplete observations and outside manifests. Version the test bindings separately so compiler and build entries stay warm. The prototype agreed with Cargo across 11 cases in separate Git projects. Editing the contents of an unused sibling source kept the direct path.
+
+Compared 0.22.84 with the prototype on a 17-package Git workspace on Linux x86_64, Btrfs, 64 logical EPYC 9354 CPUs. Used dev binaries with separate caches and targets, test replay off, alternating order after a workspace test build. Eight first selections had medians of 430 and 473 ms. Over 12 pairs per condition, unchanged repeats took 161 ms each and edits to twelve unrelated 512 KiB tests took 136 and 162 ms. Load rose from 111 to 142 and individual first selections ranged from 285 ms to 4.8 s. Both used the direct path on all 24 repeats and opened none of the unrelated files. Both cache generations caught a transitive library change.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 264 unit tests, 287 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.84
 
 A custom compiler driver rejected a Cargo check. Jato 0.22.82 replaced the driver and passed in eight configurations including the workspace, its parent, Cargo home, an inline override and a separate configuration file. Reproduced the false pass in a focused test and in the Cargo fallback of a diagnostic on 0.22.83.

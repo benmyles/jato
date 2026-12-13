@@ -6,13 +6,19 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.85
+
+**Repeat a focused test if a workspace member was added, removed or broken since the last Cargo selection.** Through 0.22.84, a direct test could pass while Cargo would reject the workspace. This includes packages added through a wildcard in `workspace.members` and packages that lost their only target.
+
+Jato now observes Cargo’s workspace discovery when it records a focused test. Other selections in that checkout can share the observation after Jato verifies the Cargo command, environment, manifests, file probes and directory listings. Existing test selections need one refresh. Keep the build cache and targets. Direct compilation failures now return Cargo’s exit code 101.
+
+For file-only diagnostics after a workspace change, use `cargo check -p PKG`. A warm `jato diag FILE` through 0.22.85 can still pass after a sibling manifest or its only target becomes invalid.
+
 ## Upgrading to 0.22.84
 
 **Repeat any check that depended on a custom compiler wrapper configured through Cargo.** Through 0.22.83, Jato could replace `build.rustc-wrapper` and report success even when the driver would have rejected the build. Earlier versions through 0.22.81 also did this with `RUSTC_WRAPPER` and `CARGO_BUILD_RUSTC_WRAPPER`.
 
 Jato leaves custom compiler drivers to Cargo. This includes wrappers configured in a parent directory, Cargo home or a command-line override. Cargo also handles external `--config` files and directory changes. An explicit empty wrapper setting can still disable an inherited wrapper. Jato recognizes its own executable by file identity and can still step around known cache launchers.
-
-For focused tests after adding or removing workspace members or changing a sibling package’s manifest, use Cargo. Jato through 0.22.84 can miss an invalid workspace during direct test execution.
 
 ## Focused tests in 0.22.83
 

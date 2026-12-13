@@ -6,7 +6,7 @@
 //! `--bin <name>`, `--example <name>`):
 //! - Every successful linked (`--emit=...link...`) workspace `rustc`
 //!   compilation automatically records a compact `BuildPlan` into
-//!   `index-v3.mdbx` (`check_plans`, disjoint scope tags `7..=10`), keyed by
+//!   `index-v3.mdbx` (`check_plans`, disjoint scope tags `7..=11`), keyed by
 //!   both the workspace root and (when in git) the repository's git common
 //!   directory + `Cargo.lock` hash so sibling worktrees inherit warm plans.
 //! - Every successful single-target `jato test` via Cargo also records a
@@ -72,7 +72,7 @@ use std::time::{Duration, SystemTime};
 
 // A plan must use raw source digests independent of other builds.
 const BUILD_PLAN_VERSION: u32 = 8;
-const BINDING_VERSION: u32 = 2;
+const BINDING_VERSION: u32 = 4;
 const UNIT_CACHE_VERSION: u32 = 6;
 const SUMMARY_LIMIT: usize = 64 << 10;
 const LEGACY_BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
@@ -84,6 +84,9 @@ const SCOPE_BUILD_WS: u8 = 7;
 const SCOPE_BUILD_REPO: u8 = 8;
 const SCOPE_TEST_BIND_WS: u8 = 9;
 const SCOPE_TEST_BIND_REPO: u8 = 10;
+// A second key for the most recent discovery on this checkout. It is
+// never consulted for selecting an executable, only to reuse guards.
+const SCOPE_DISCOVERY: u8 = 11;
 
 const REPO_BUILD_VARIANTS: usize = 24;
 const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
@@ -379,9 +382,196 @@ struct DirectTestBinding {
     target_stem: String,
     selection: [u8; 16],
     layout: Digest,
+    discovery: WorkspaceDiscovery,
     configuration: Digest,
     dependencies: BTreeMap<PathBuf, Digest>,
     exec_target: ExecTarget,
+}
+
+// Observe Cargo's workspace discovery once, while binding the selection.
+// Workspace membership may change without a single edit to the selected
+// package. A new glob match can even invalidate an otherwise valid build.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct WorkspaceDiscovery {
+    identity: Digest,
+    guards: Vec<GuardFile>,
+    probes: Vec<PathBuf>,
+}
+
+impl WorkspaceDiscovery {
+    fn key(work: &Path) -> [u8; 33] {
+        let mut key = [SCOPE_DISCOVERY; 33];
+        key[1..].copy_from_slice(&root_hash("jato workspace discovery v1", work));
+        key
+    }
+
+    fn identity(
+        work: &Path,
+        parsed: &DirectTestArgs,
+        config: &crate::overlay::CargoConfig,
+    ) -> Option<Digest> {
+        let mut hash = blake3::Hasher::new_derive_key("jato workspace discovery v1");
+        let cwd = env::current_dir().ok()?;
+        let (program, _) = crate::cargo_program().ok()?;
+        let search = ["PATH", crate::tools::DIRECTORY]
+            .into_iter()
+            .filter_map(|key| env::var_os(key).map(|value| (OsString::from(key), value)))
+            .collect();
+        let exe = resolve_program_path(&program, &cwd, &search);
+        crate::command::field(
+            &mut hash,
+            cwd.strip_prefix(work).ok()?.as_os_str().as_bytes(),
+        );
+        crate::command::field(&mut hash, exe.as_os_str().as_bytes());
+        for part in program_stamp(&exe)? {
+            hash.update(&part.to_le_bytes());
+        }
+        crate::command::field(
+            &mut hash,
+            parsed.toolchain.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash.update(&config.digest);
+        crate::command::hash_cargo_build_env(&mut hash);
+        Some(*hash.finalize().as_bytes())
+    }
+
+    fn capture(
+        work: &Path,
+        parsed: &DirectTestArgs,
+        config: &crate::overlay::CargoConfig,
+        store: &Store,
+    ) -> Option<Self> {
+        let identity = Self::identity(work, parsed, config)?;
+        if let Some(bytes) = store.get_check_plan(&Self::key(work))
+            && let Some(previous) = DirectTestBinding::decode(&bytes)
+            && now_secs().saturating_sub(previous.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+            && previous.discovery.identity == identity
+            && previous.discovery.holds(work, store)
+        {
+            log(
+                "direct-test",
+                format_args!("reused verified workspace discovery"),
+            );
+            return Some(previous.discovery);
+        }
+        log(
+            "direct-test",
+            format_args!("observing Cargo workspace discovery"),
+        );
+        use crate::observe::{self, Kind};
+        let (program, unset) = crate::cargo_program().ok()?;
+        let mut cmd = Command::new(program);
+        if unset {
+            cmd.env_remove("CARGO");
+        }
+        if let Some(toolchain) = &parsed.toolchain {
+            cmd.arg(toolchain);
+        }
+        cmd.args(["metadata", "--format-version=1", "--no-deps", "--offline"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let config = observe::Config {
+            roots: Roots {
+                work: Root::new(work),
+                target: None,
+            },
+            test_event_limit: Some(250_000),
+            fast: observe::fast_library(&store.dir),
+            ..Default::default()
+        };
+        let (mut child, observer) = observe::spawn(&mut cmd, config).ok()?;
+        let status = child.wait();
+        let report = observer.finish();
+        if !status.ok()?.success()
+            || report.network
+            || report.incomplete.is_some()
+            || report.survivors
+            || !report.sockets.is_empty()
+        {
+            return None;
+        }
+        let mut snapshot = Self {
+            identity,
+            ..Self::default()
+        };
+        let mut root_manifest = false;
+        for (path, access) in report.paths {
+            let Ok(relative) = path.strip_prefix(work) else {
+                if path.file_name() == Some(OsStr::new("Cargo.toml")) && access.read {
+                    return None;
+                }
+                continue;
+            };
+            if (relative.as_os_str().is_empty() && access.listing.is_none())
+                || relative.starts_with(".git")
+            {
+                continue;
+            }
+            if access.written
+                || access.appeared
+                || access.removed
+                || snapshot.guards.len() + snapshot.probes.len() >= 32768
+            {
+                return None;
+            }
+            if let Some(link) = access.link {
+                snapshot.guards.push(GuardFile {
+                    rel_path: relative.to_owned(),
+                    check: GuardCheck::Link,
+                    digest: Some(*blake3::hash(link.as_os_str().as_bytes()).as_bytes()),
+                });
+            }
+            let (check, digest) = match access.kind {
+                Kind::File if access.read => {
+                    root_manifest |= relative == Path::new("Cargo.toml");
+                    (
+                        GuardCheck::Contents,
+                        Some(digest_stamped_file(&path, access.stamp?, store.stamps())?),
+                    )
+                }
+                Kind::File => {
+                    snapshot.probes.push(relative.to_owned());
+                    continue;
+                }
+                Kind::Dir => match access.listing {
+                    Some(names) => (GuardCheck::Observed, Some(observe::listing_digest(names))),
+                    None => (GuardCheck::Directory, Some([0; 32])),
+                },
+                Kind::Absent => (GuardCheck::Observed, None),
+                Kind::Other => return None,
+            };
+            snapshot.guards.push(GuardFile {
+                rel_path: relative.to_owned(),
+                check,
+                digest,
+            });
+        }
+        snapshot.guards.sort_unstable_by(|a, b| {
+            (&a.rel_path, a.check as u8).cmp(&(&b.rel_path, b.check as u8))
+        });
+        snapshot.probes.sort_unstable();
+        (root_manifest && snapshot.holds(work, store)).then_some(snapshot)
+    }
+
+    fn holds(&self, work: &Path, store: &Store) -> bool {
+        let local = |path: &Path| {
+            path.components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        };
+        !self.guards.is_empty()
+            && self.guards.iter().all(|guard| {
+                local(&guard.rel_path)
+                    && guard
+                        .current(&work.join(&guard.rel_path), store.stamps())
+                        .ok()
+                        == Some(guard.digest)
+            })
+            && self
+                .probes
+                .iter()
+                .all(|path| local(path) && work.join(path).is_file())
+    }
 }
 
 const SELECTION_FILES: &[&str] = &[
@@ -1751,12 +1941,16 @@ fn prepare_binding(
         recorded_at_secs: now_secs(),
         target_stem: stem.to_owned(),
         selection,
+        discovery: WorkspaceDiscovery::capture(work, parsed, &config, store)?,
         layout: target_layout(&work.join(&target.manifest_dir_rel))?,
         configuration: capture_configuration(work, &target.manifest_dir_rel, store)?,
         dependencies: dependency_manifests(work, store),
         exec_target: target,
     };
-    let mut keys = vec![bind_ws_key(work, &selection).to_vec()];
+    let mut keys = vec![
+        bind_ws_key(work, &selection).to_vec(),
+        WorkspaceDiscovery::key(work).to_vec(),
+    ];
     if let Some(git_dir) = crate::ra::git_common_dir(work) {
         let lock_hash = workspace_lock_hash(work, store.stamps()).unwrap_or([0u8; 8]);
         keys.push(bind_repo_key(&git_dir, &lock_hash, &selection).to_vec());
@@ -3528,6 +3722,17 @@ pub fn try_run_direct_test(
         );
         return Ok(None);
     }
+    if WorkspaceDiscovery::identity(&workspace_root, &parsed, &config)
+        != Some(bind.discovery.identity)
+        || !bind.discovery.holds(&workspace_root, &store)
+    {
+        fallback_log(
+            &mut store,
+            "dt_fb_guard",
+            "workspace discovery changed since Cargo selected this test",
+        );
+        return Ok(None);
+    }
     let mut exec_target = bind.exec_target;
 
     // A binding recorded by a test runner only sees the effective
@@ -5139,7 +5344,9 @@ pub fn try_run_direct_test(
                 store.count("direct_test_pipelined", pipelined_starts);
             }
             store.settle();
-            return Ok(Some(if item.code == 0 { 101 } else { item.code }));
+            // This is a compilation failure, so return Cargo’s status even
+            // when the compiler itself uses a different exit code.
+            return Ok(Some(101));
         }
         if !item.primary_path.is_file() {
             fallback_log(
@@ -5666,6 +5873,7 @@ mod tests {
             recorded_at_secs: 1_700_000_000,
             target_stem: "suite-0123456789abcdef".into(),
             selection: [1; 16],
+            discovery: WorkspaceDiscovery::default(),
             layout: [2; 32],
             configuration: [8; 32],
             dependencies: BTreeMap::new(),

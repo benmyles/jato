@@ -14074,6 +14074,79 @@ fn create_target() {
 }
 
 #[test]
+fn a_focused_test_rechecks_cargo_workspace_discovery() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['steps/*']\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    write(p.root.join("tests/spec.rs"), "#[test] fn works() {}");
+    write(p.root.join("tests/next.rs"), "#[test] fn also_works() {}");
+    let sibling = p.root.join("steps/sibling");
+    let other = p.root.join("steps/other");
+    let manifest = "[package]\nname='sibling'\nversion='0.1.0'\nedition='2021'\n";
+    write(sibling.join("Cargo.toml"), manifest);
+    write(sibling.join("src/lib.rs"), "");
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-p", "app", "--test", "spec"]);
+        cmd
+    };
+    let reject = || {
+        let result = output_retry_etxtbsy(&mut run());
+        assert_eq!(result.status.code(), Some(101), "{result:?}");
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("works ... ok"));
+    };
+    success(&mut run());
+    let log = p.temp.path().join("next.log");
+    success(
+        p.command()
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_LOG", &log)
+            .args(["test", "-p", "app", "--test", "next"]),
+    );
+    let trace = fs::read_to_string(log).unwrap();
+    assert!(
+        trace.contains("reused verified workspace discovery"),
+        "{trace}"
+    );
+    let direct = p.count("direct_test_direct");
+    write(sibling.join("src/lib.rs"), "compile_error!(\"unused\");");
+    success(&mut run());
+    assert_eq!(p.count("direct_test_direct"), direct + 1);
+    let direct = p.count("direct_test_direct");
+    write(
+        p.root.join("src/main.rs"),
+        "compile_error!(\"broken binary\");",
+    );
+    reject();
+    assert_eq!(p.count("direct_test_direct"), direct + 1);
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    write(sibling.join("Cargo.toml"), "broken =");
+    reject();
+    write(sibling.join("Cargo.toml"), manifest);
+    fs::remove_file(sibling.join("src/lib.rs")).unwrap();
+    reject();
+    write(sibling.join("src/lib.rs"), "");
+    success(&mut run());
+    write(other.join("src/lib.rs"), "");
+    write(other.join("Cargo.toml"), "broken =");
+    reject();
+    write(other.join("Cargo.toml"), manifest);
+    reject();
+    write(
+        other.join("Cargo.toml"),
+        &manifest.replace("sibling", "other"),
+    );
+    success(&mut run());
+}
+
+#[test]
 fn a_focused_test_notices_new_automatic_targets() {
     if !observes() {
         return;
