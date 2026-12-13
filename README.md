@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Focused tests in 0.22.89
+
+When selecting a focused test, Jato keeps compact summaries for unrelated compiler plans. It reads the selected plans again by key and checks the full checksum. A change between selection and use sends the request back to Cargo. Existing plans still work.
+
 ## Upgrading to 0.22.88
 
 **Repeat any check that relied on a directory entry changing type under the same name.** Through 0.22.87, replacing a file such as `src/bin/tool` with a directory containing `main.rs` could hide a new target in a warm build or diagnostic. A build script or test that uses `DirEntry::file_type` could also reuse the old result. Jato now verifies the types of listed entries. The first whole build after upgrading needs a new record.

@@ -2059,6 +2059,17 @@ impl Store {
         self.read_plans(prefix, None, |k, v| (k.to_vec(), v.to_vec()))
     }
 
+    /// Copy a bounded part of each plan while the read snapshot is
+    /// open. Callers must leave decoding and filesystem work until later.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn copy_plan_headers<T>(
+        &self,
+        prefix: &[u8],
+        copy: impl Fn(&[u8], &[u8]) -> T,
+    ) -> Result<Vec<T>> {
+        self.read_plans(prefix, None, copy)
+    }
+
     /// A replacement enriches its exact predecessor. Other variants
     /// need copying and decompressing only when a trim is due.
     #[cfg(target_os = "linux")]

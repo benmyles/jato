@@ -21,7 +21,8 @@
 - [x] Bind direct tests to the checked upstream workspace manifests, including after a Rust version override.
 - [x] Skip unrelated test harnesses and avoid reading files to rank a unique stem. Verify file opens and failures after changing targets.
 - [x] Measure selection time and peak memory on 200 plans in fresh processes and verify skipping unrelated plan bodies in a Git workspace.
-- [ ] Bound the compressed records copied during candidate discovery. Measure cold reads with large repositories and depth across multiple worktrees.
+- [x] Limit copying of focused test plans to verified selection summaries. Exercise a concurrent replacement with identical selection data.
+- [ ] Measure cold reads with large repositories across multiple worktrees. Compare copying the selected plans with the cost of reading many bodies twice for a deep dependency graph.
 - [ ] Repeat the focused-test comparison under stable disk load and a mix of large workspaces. Track the selected graph separately from plan ranking.
 
 - [x] Require the exact Cargo selection before direct test execution. Exercise feature changes, misspelled names, profiles and rejected flags.

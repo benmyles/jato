@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.89
+
+Keep just the key, checksum and selection summary for each current-format compiler plan when binding or selecting a test. Verify the whole stored record while reading, decode summaries outside the snapshot and fetch selected bodies by key. Check both checksum and decoded identity. Exercise corruption, legacy records and a writer replacing a plan under the same key with exactly the same summary.
+
+Compared optimized prototypes before the directory fix on x86_64 Linux, Btrfs, 64 logical EPYC 9354 CPUs. With 800 synthetic plans totalling 17,385,798 bytes (40 libraries, 760 harnesses, 400 artifact dependencies each), 12 alternating process pairs at load 113–114 took a median 25.7 and 11.0 ms to identify 40 dependency manifests. Peak resident memory at the median fell from 43.2 to 26.9 MiB. Selecting one harness took 30.6 and 16.8 ms and used 41.9 and 25.3 MiB.
+
+In a 17-package Git workspace, used separate dev targets and caches, 13 integration tests and pass replay disabled at load 108–125. Eight paired first selections had medians of 196 and 203 ms. In 12 alternating pairs per workload, unchanged medians were 51.7 and 46.7 ms, and medians after editing 12 unrelated harnesses were 51.1 and 53.6 ms. Neither build opened an unrelated source. The same leaf edit failed in both the reused and new stores. No consistent end-to-end speedup in the smaller workspace.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 265 unit tests, 293 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.88
 
 In a two-package Git workspace, changed a directory entry without changing its name in six locations. Cargo found a new target with a deliberate compilation error in every case. Two repeats of a whole workspace check falsely passed in five cases on both 0.22.69 and 0.22.87. Two repeats of direct diagnostics on 0.22.87 falsely passed in four cases.

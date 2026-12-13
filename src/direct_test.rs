@@ -198,8 +198,83 @@ struct PlanSummary {
     produced_stem: String,
 }
 
+impl PlanSummary {
+    fn indexed_at(&self, key: &[u8], root: &Path) -> bool {
+        match key.first().copied() {
+            Some(SCOPE_BUILD_WS) => key == build_ws_key(root, &self.id),
+            Some(SCOPE_BUILD_REPO) => {
+                key == build_repo_key(root, &self.lock, &self.id, &self.variant)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn checked_parts(bytes: &[u8]) -> Option<(Digest, &[u8], &[u8])> {
+    let mut record = crate::wire::Reader(bytes.strip_prefix(crate::command::BUILD_PLAN_EPOCH)?);
+    let expected = record.digest().ok()?;
+    if *blake3::hash(record.0).as_bytes() != expected {
+        return None;
+    }
+    let summary = record.bytes().ok()?;
+    if summary.len() > SUMMARY_LIMIT || record.0.is_empty() {
+        return None;
+    }
+    Some((expected, summary, record.0))
+}
+
+// Only the compact selection evidence outlives the index read. Keep
+// legacy records whole until they can be decoded outside the snapshot.
+struct PlanHeader {
+    key: Vec<u8>,
+    checksum: Digest,
+    data: Vec<u8>,
+    legacy: bool,
+}
+
+impl PlanHeader {
+    fn copy(key: &[u8], bytes: &[u8]) -> Option<Self> {
+        let legacy = bytes.starts_with(LEGACY_BUILD_PLAN_MAGIC);
+        let (checksum, data) = if legacy {
+            (*blake3::hash(bytes).as_bytes(), bytes)
+        } else {
+            let (checksum, summary, _) = checked_parts(bytes)?;
+            (checksum, summary)
+        };
+        Some(Self {
+            key: key.to_vec(),
+            checksum,
+            data: data.to_vec(),
+            legacy,
+        })
+    }
+
+    fn list(store: &Store, prefix: &[u8]) -> Option<Vec<Self>> {
+        let records = store.copy_plan_headers(prefix, Self::copy).ok()?;
+        Some(records.into_iter().flatten().collect())
+    }
+
+    fn indexed<'a>(&'a self, root: &Path, store: &'a Store) -> Option<PlanRecord<'a>> {
+        if self.legacy {
+            return PlanRecord::indexed(&self.data, &self.key, root);
+        }
+        let summary: PlanSummary = serde_json::from_slice(&self.data).ok()?;
+        summary.indexed_at(&self.key, root).then_some(PlanRecord {
+            summary,
+            body: PlanBody::Deferred {
+                header: self,
+                store,
+            },
+        })
+    }
+}
+
 enum PlanBody<'a> {
     Compressed(&'a [u8]),
+    Deferred {
+        header: &'a PlanHeader,
+        store: &'a Store,
+    },
     Legacy(Box<BuildPlan>),
 }
 
@@ -217,40 +292,36 @@ impl<'a> PlanRecord<'a> {
                 body: PlanBody::Legacy(Box::new(plan)),
             });
         }
-        let mut record = crate::wire::Reader(bytes.strip_prefix(crate::command::BUILD_PLAN_EPOCH)?);
-        let expected = record.digest().ok()?;
-        if *blake3::hash(record.0).as_bytes() != expected {
-            return None;
-        }
-        let summary = record.bytes().ok()?;
-        if summary.len() > SUMMARY_LIMIT || record.0.is_empty() {
-            return None;
-        }
+        let (_, summary, body) = checked_parts(bytes)?;
         Some(Self {
             summary: serde_json::from_slice(summary).ok()?,
-            body: PlanBody::Compressed(record.0),
+            body: PlanBody::Compressed(body),
         })
     }
 
     fn indexed(bytes: &'a [u8], key: &[u8], root: &Path) -> Option<Self> {
         let record = Self::read(bytes)?;
-        let info = &record.summary;
-        let matches = match *key.first()? {
-            SCOPE_BUILD_WS => key == build_ws_key(root, &info.id),
-            SCOPE_BUILD_REPO => key == build_repo_key(root, &info.lock, &info.id, &info.variant),
-            _ => false,
-        };
-        matches.then_some(record)
+        record.summary.indexed_at(key, root).then_some(record)
     }
 
     fn into_plan(self) -> Option<BuildPlan> {
-        match self.body {
-            PlanBody::Legacy(plan) => Some(*plan),
-            PlanBody::Compressed(bytes) => {
-                let plan = BuildPlan::decode_body(bytes)?;
-                (plan.summary() == self.summary).then_some(plan)
+        let owned;
+        let bytes = match self.body {
+            PlanBody::Deferred { header, store } => {
+                // The key can be replaced between these two snapshots, even
+                // by a different compiler command with an identical summary.
+                owned = store.get_check_plan(&header.key)?;
+                let (checksum, _, body) = checked_parts(&owned)?;
+                if checksum != header.checksum {
+                    return None;
+                }
+                body
             }
-        }
+            PlanBody::Legacy(plan) => return Some(*plan),
+            PlanBody::Compressed(bytes) => bytes,
+        };
+        let plan = BuildPlan::decode_body(bytes)?;
+        (plan.summary() == self.summary).then_some(plan)
     }
 }
 
@@ -552,10 +623,10 @@ fn package_digest(plan: &BuildPlan) -> Option<Digest> {
 // changing any filename in the test program's dependency graph. Retain
 // the observed workspace manifests at selection time. Only the packages
 // reached by this particular test need to match when running it.
-fn dependency_manifests(work: &Path, store: &Store) -> BTreeMap<PathBuf, Digest> {
+fn dependency_manifests(work: &Path, store: &Store) -> Option<BTreeMap<PathBuf, Digest>> {
     let mut manifests = BTreeMap::new();
-    for (key, blob) in store.list_check_plan_entries(&build_ws_prefix(work)) {
-        let Some(record) = PlanRecord::indexed(&blob, &key, work) else {
+    for header in PlanHeader::list(store, &build_ws_prefix(work))? {
+        let Some(record) = header.indexed(work, store) else {
             continue;
         };
         let plan = record.summary;
@@ -574,7 +645,7 @@ fn dependency_manifests(work: &Path, store: &Store) -> BTreeMap<PathBuf, Digest>
             manifests.insert(plan.package_manifest, digest);
         }
     }
-    manifests
+    Some(manifests)
 }
 
 impl DirectTestBinding {
@@ -1826,7 +1897,7 @@ fn prepare_binding(
         discovery: WorkspaceDiscovery::capture(work, parsed, &config, store)?,
         layout: target_layout(&work.join(&target.manifest_dir_rel))?,
         configuration: capture_configuration(work, &target.manifest_dir_rel, store)?,
-        dependencies: dependency_manifests(work, store),
+        dependencies: dependency_manifests(work, store)?,
         exec_target: target,
     };
     let mut keys = vec![
@@ -2064,29 +2135,28 @@ fn load_workspace_build_plans(
     let lock_hash = git_dir
         .as_ref()
         .and_then(|_| workspace_lock_hash(workspace_root, stamps));
-    let local = store.list_check_plan_entries(&build_ws_prefix(workspace_root));
-    let repo = git_dir
-        .as_deref()
-        .map(|git| {
-            if let Some(lock_hash) = lock_hash {
-                store.list_check_plan_entries(&build_repo_epoch_prefix(git, &lock_hash))
-            } else {
-                store.list_check_plan_entries(&build_repo_mode_prefix(git))
-            }
-        })
-        .unwrap_or_default();
+    let Some(local) = PlanHeader::list(store, &build_ws_prefix(workspace_root)) else {
+        return Vec::new();
+    };
+    let repo = match (git_dir.as_deref(), lock_hash) {
+        (Some(git), Some(hash)) => PlanHeader::list(store, &build_repo_epoch_prefix(git, &hash)),
+        (Some(git), None) => PlanHeader::list(store, &build_repo_mode_prefix(git)),
+        (None, _) => Some(Vec::new()),
+    };
+    let Some(repo) = repo else {
+        return Vec::new();
+    };
     let mut local_records = HashSet::new();
     let mut libraries = HashMap::<String, Vec<_>>::new();
     for (relocated, root, records) in [
         (false, workspace_root, &local),
         (true, git_dir.as_deref().unwrap_or(workspace_root), &repo),
     ] {
-        for (key, blob) in records {
-            if relocated && !local_records.is_empty() && local_records.contains(&blake3::hash(blob))
-            {
+        for header in records {
+            if relocated && !local_records.is_empty() && local_records.contains(&header.checksum) {
                 continue;
             }
-            let Some(record) = PlanRecord::indexed(blob, key, root) else {
+            let Some(record) = header.indexed(root, store) else {
                 continue;
             };
             let info = &record.summary;
@@ -2106,14 +2176,17 @@ fn load_workspace_build_plans(
             // Without a lockfile a relocated copy can still pass a
             // missing lockfile guard where a local copy cannot.
             if !relocated && lock_hash.is_some() {
-                local_records.insert(blake3::hash(blob));
+                local_records.insert(header.checksum);
             }
             if info.library && info.produced_stem != requested {
                 libraries
                     .entry(info.produced_stem.clone())
                     .or_default()
                     .push((relocated, record));
-            } else if let Some(plan) = record.into_plan() {
+            } else {
+                let Some(plan) = record.into_plan() else {
+                    return Vec::new();
+                };
                 candidates.push((relocated, plan));
             }
         }
@@ -2137,9 +2210,10 @@ fn load_workspace_build_plans(
             }
         }
         for (relocated, record) in found {
-            if let Some(plan) = record.into_plan() {
-                candidates.push((relocated, plan));
-            }
+            let Some(plan) = record.into_plan() else {
+                return Vec::new();
+            };
+            candidates.push((relocated, plan));
         }
         i += 1;
     }
@@ -5647,6 +5721,52 @@ mod tests {
             ["alternate", "focused", "libleaf-0123456789abcdef", "middle"]
         );
         assert!(aliases.contains("another_package") && aliases.contains("alias"));
+    }
+
+    #[test]
+    fn focused_test_refuses_a_different_plan_after_selecting_its_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        let store = Store::open_at(dir.path().join("cache")).unwrap();
+        let mut plan = sample_build_plan();
+        let key = build_ws_key(&root, &plan.plan_key_hash());
+        let first = plan.encode().unwrap();
+        store.put_check_plans(&[(&key, &first)]);
+        let headers = PlanHeader::list(&store, &build_ws_prefix(&root)).unwrap();
+        assert_eq!(headers.len(), 1);
+        let header = &headers[0];
+        let (_, summary, _) = checked_parts(&first).unwrap();
+        assert_eq!(header.data, summary);
+        let selected = header.indexed(&root, &store).unwrap();
+        plan.captured_target_dir = dir.path().join("different-target");
+        assert!(selected.summary == plan.summary());
+        let mut second = plan.encode().unwrap();
+        assert_ne!(first, second);
+        store.put_check_plans(&[(&key, &second)]);
+        assert!(selected.into_plan().is_none());
+        let read = || PlanHeader::list(&store, &build_ws_prefix(&root)).unwrap();
+        let loaded = read()[0]
+            .indexed(&root, &store)
+            .unwrap()
+            .into_plan()
+            .unwrap();
+        assert_eq!(loaded.captured_target_dir, plan.captured_target_dir);
+        *second.last_mut().unwrap() ^= 1;
+        store.put_check_plans(&[(&key, &second)]);
+        assert!(read().is_empty());
+
+        let legacy = [
+            LEGACY_BUILD_PLAN_MAGIC.as_slice(),
+            &zstd::bulk::compress(&serde_json::to_vec(&plan).unwrap(), 1).unwrap(),
+        ]
+        .concat();
+        store.put_check_plans(&[(&key, &legacy)]);
+        let loaded = read()[0]
+            .indexed(&root, &store)
+            .unwrap()
+            .into_plan()
+            .unwrap();
+        assert_eq!(loaded.captured_target_dir, plan.captured_target_dir);
     }
 
     #[test]
