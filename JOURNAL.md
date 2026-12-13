@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.68
+
+A warm package diagnostic listed Cargo targets after loading plans. Start the query alongside a warm local lookup, joining before selection and preserving the original timeout. Skip it for direct file checks. Use the same typed package and target fields in file fallback and package selection. Test custom roots, missing fields, normalized name collisions, feature requirements and unknown target kinds.
+
+On the 32-library Git workspace described below, compared debug executables on x86_64 Linux 7.3.4, Btrfs, 64 logical CPUs on EPYC 9354, Rust 1.100.1 dev profile, four jobs, median one-minute load 104. Eight alternating pairs after two warm-up pairs took 71.0 and 42.2 ms median for `diag --json --no-fallback -p crate02`, with child CPU 66.3 and 65.9 ms. With the source file alone, medians were 34.8 and 31.9 ms. Each run checked exactly the requested library.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 233 unit tests, 258 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.67
 
 With only a library built, 0.22.55 reported success for a package and for the workspace despite a broken binary and a broken sibling member. Using `--all-targets` still missed both. Check the requested package and target set against Cargo's metadata, including the manifest and source path. Let Cargo decide unresolved feature requirements. Keep file-only diagnostics independent of this query.

@@ -6,7 +6,11 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.67
+## Upgrading to 0.22.68
+
+Keep existing caches and dedicated targets. On a warm package or workspace diagnostic, Jato asks Cargo which targets exist while checking the recorded plans. It reads only the package and target fields needed for diagnostics. File-only direct checks still skip that query.
+
+### Changes in 0.22.67
 
 If you previously used `jato diag -p PKG` or `jato diag --workspace` as your only check after a partial build, repeat it. A library plan alone could make Jato report success while missing a binary or another member. Package and workspace checks now ask `cargo metadata --no-deps` for the target list before running direct diagnostics. This includes `--all-targets`. If Jato cannot verify coverage it falls back to Cargo, or exits 2 with `--no-fallback`. Explicit file checks still take the shorter path.
 

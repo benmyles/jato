@@ -5914,13 +5914,36 @@ fn try_direct_diag(
             "workspace or target path needs escaping",
         ));
     }
-    let mut loaded = load_workspace_plans(
-        store,
-        workspace_root,
-        &effective_target,
-        want_clippy,
-        editor_buffers,
-    );
+    let check_scope = (workspace_all && target_files.is_empty()) || !packages.is_empty();
+    let load = || {
+        load_workspace_plans(
+            store,
+            workspace_root,
+            &effective_target,
+            want_clippy,
+            editor_buffers,
+        )
+    };
+    let inventory = || workspace_metadata(workspace_root, manifest_path, budget);
+    // Ask Cargo for the live targets while validating a warm workspace.
+    // A cold lookup may find nothing, so keep that query lazy. File-only
+    // diagnostics never need a package inventory.
+    let (mut loaded, inventory_result) = if check_scope
+        && store.has_check_plan_prefix(&plan_ws_prefix_v2(workspace_root, want_clippy))
+    {
+        std::thread::scope(|scope| {
+            let pending = std::thread::Builder::new()
+                .spawn_scoped(scope, inventory)
+                .ok();
+            let plans = load();
+            (
+                plans,
+                pending.map(|task| task.join().expect("listing Cargo targets")),
+            )
+        })
+    } else {
+        (load(), None)
+    };
     trace.next("selection");
     if loaded.is_empty() {
         return Ok(DirectOutcome::fallback("no recorded CheckPlan"));
@@ -6101,11 +6124,11 @@ fn try_direct_diag(
     //    `jato check` (lib + bin targets only) unless `--all-targets` is set.
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     let mut skipped_targets: BTreeSet<String> = BTreeSet::new();
-    if (workspace_all && target_files.is_empty()) || !packages.is_empty() {
+    if check_scope {
         // Existing plans witness individual compilations. Even a
         // complete set of matching inputs for one target cannot say
         // whether Cargo would have selected a sibling or a new member.
-        let Ok(meta) = workspace_metadata(workspace_root, manifest_path, budget) else {
+        let Ok(meta) = inventory_result.unwrap_or_else(inventory) else {
             return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
         };
         let wanted: BTreeSet<_> = if workspace_all {
@@ -7791,36 +7814,48 @@ struct WorkspaceMetadata {
     roots: HashMap<String, Option<PathBuf>>,
 }
 
+// Ignore unrelated fields (notably the complete list of dependency
+// declarations for every package), but require every target identity.
+#[derive(Deserialize)]
+struct CargoInventory {
+    packages: Vec<MetadataPackage>,
+}
+
+#[derive(Deserialize)]
+struct MetadataPackage {
+    name: String,
+    manifest_path: PathBuf,
+    targets: Vec<MetadataTarget>,
+}
+
+#[derive(Deserialize)]
+struct MetadataTarget {
+    name: String,
+    src_path: PathBuf,
+    kind: Vec<String>,
+    test: bool,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
+}
+
 fn collect_pkg_metadata_targets(
-    pkg: &Value,
-    name: &str,
+    pkg: &MetadataPackage,
     default_out: &mut BTreeSet<String>,
     non_default_out: &mut BTreeSet<String>,
     roots: &mut HashMap<String, Option<PathBuf>>,
-) {
-    let Some(targets) = pkg["targets"].as_array() else {
-        return;
-    };
-    for t in targets {
-        let Some(tname) = t["name"].as_str() else {
-            continue;
-        };
-        let Some(kind) = t["kind"]
-            .as_array()
-            .and_then(|k| k.first())
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
+) -> Result<()> {
+    for t in &pkg.targets {
+        let kind = t
+            .kind
+            .first()
+            .context("missing Cargo target kind")?
+            .as_str();
         if kind == "custom-build" {
             continue;
         }
         let mut add = |targets: &mut BTreeSet<String>, harness| {
-            let label = format_cargo_target_label(name, kind, tname, harness);
-            let root = t["src_path"]
-                .as_str()
-                .map(PathBuf::from)
-                .filter(|_| t["required-features"].as_array().is_none_or(Vec::is_empty));
+            let label = format_cargo_target_label(&pkg.name, kind, &t.name, harness);
+            let root = t.required_features.is_empty().then(|| t.src_path.clone());
             roots
                 .entry(label.clone())
                 .and_modify(|entry| *entry = None)
@@ -7830,21 +7865,22 @@ fn collect_pkg_metadata_targets(
         match kind {
             "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" | "bin" => {
                 add(default_out, false);
-                if t["test"].as_bool().unwrap_or(false) {
+                if t.test {
                     add(non_default_out, true);
                 }
             }
             "test" | "example" | "bench" => add(non_default_out, false),
-            _ => {}
+            _ => bail!("unknown Cargo target kind {kind}"),
         }
     }
+    Ok(())
 }
 
-fn workspace_metadata(
+fn cargo_inventory(
     workspace: &Path,
     manifest_path: Option<&Path>,
     budget: &DiagBudget,
-) -> Result<WorkspaceMetadata> {
+) -> Result<CargoInventory> {
     let mut cmd = crate::cargo_command(&[], crate::CargoOptions::default())?;
     cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
     if let Some(mp) = manifest_path {
@@ -7857,24 +7893,25 @@ fn workspace_metadata(
             String::from_utf8_lossy(&err)
         );
     }
-    let metadata: Value = serde_json::from_slice(&out)?;
-    let members = metadata["packages"]
-        .as_array()
-        .context("missing Cargo packages")?;
+    Ok(serde_json::from_slice(&out)?)
+}
+
+fn workspace_metadata(
+    workspace: &Path,
+    manifest_path: Option<&Path>,
+    budget: &DiagBudget,
+) -> Result<WorkspaceMetadata> {
+    let members = cargo_inventory(workspace, manifest_path, budget)?.packages;
     let mut ws = WorkspaceMetadata::default();
     for pkg in members {
-        if let (Some(manifest), Some(name)) = (pkg["manifest_path"].as_str(), pkg["name"].as_str())
-        {
-            let p = Path::new(manifest);
-            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            ws.manifest_to_pkg.insert(canon, name.to_owned());
-            ws.all_pkgs.insert(name.to_owned());
-            let mut def = BTreeSet::new();
-            let mut non_def = BTreeSet::new();
-            collect_pkg_metadata_targets(pkg, name, &mut def, &mut non_def, &mut ws.roots);
-            ws.pkg_default_targets.insert(name.to_owned(), def);
-            ws.pkg_non_default_targets.insert(name.to_owned(), non_def);
-        }
+        let mut def = BTreeSet::new();
+        let mut non_def = BTreeSet::new();
+        collect_pkg_metadata_targets(&pkg, &mut def, &mut non_def, &mut ws.roots)?;
+        let canon = fs::canonicalize(&pkg.manifest_path).unwrap_or(pkg.manifest_path);
+        ws.manifest_to_pkg.insert(canon, pkg.name.clone());
+        ws.all_pkgs.insert(pkg.name.clone());
+        ws.pkg_default_targets.insert(pkg.name.clone(), def);
+        ws.pkg_non_default_targets.insert(pkg.name, non_def);
     }
     Ok(ws)
 }
@@ -7989,48 +8026,26 @@ impl CargoCheckScope {
         files: &[PathBuf],
         budget: &DiagBudget,
     ) -> Result<Self> {
-        let mut cmd = crate::cargo_command(&[], crate::CargoOptions::default())?;
-        cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
-        if let Some(mp) = manifest_path {
-            cmd.arg("--manifest-path").arg(mp);
-        }
-        let (status, out, err) = capture_command_with_budget(cmd, workspace, budget)?;
-        if !status.success() {
-            bail!(
-                "could not identify Cargo packages for diagnostics: {}",
-                String::from_utf8_lossy(&err)
-            );
-        }
-        let metadata: Value = serde_json::from_slice(&out)?;
-        let members = metadata["packages"]
-            .as_array()
-            .context("missing Cargo packages")?;
+        let members = cargo_inventory(workspace, manifest_path, budget)?.packages;
         let mut scope = Self::default();
-        for pkg in members {
-            if let (Some(manifest), Some(name)) =
-                (pkg["manifest_path"].as_str(), pkg["name"].as_str())
-            {
-                let p = Path::new(manifest);
-                let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                scope.manifest_to_pkg.insert(canon, name.to_owned());
-            }
+        for pkg in &members {
+            let p = &pkg.manifest_path;
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            scope.manifest_to_pkg.insert(canon, pkg.name.clone());
         }
         for file in files {
             let owner = members
                 .iter()
                 .filter_map(|pkg| {
-                    let manifest = Path::new(pkg["manifest_path"].as_str()?);
+                    let manifest = pkg.manifest_path.as_path();
                     let dir = manifest.parent()?;
-                    let target = pkg["targets"]
-                        .as_array()?
-                        .iter()
-                        .any(|t| t["src_path"].as_str().is_some_and(|p| Path::new(p) == file));
+                    let target = pkg.targets.iter().any(|t| t.src_path == *file);
                     (target || file.starts_with(dir)).then_some((
                         (target, dir.components().count()),
                         manifest,
                         dir,
-                        pkg["name"].as_str()?,
-                        pkg["targets"].as_array()?,
+                        pkg.name.as_str(),
+                        &pkg.targets,
                     ))
                 })
                 .max_by_key(|(rank, ..)| *rank);
@@ -8043,12 +8058,11 @@ impl CargoCheckScope {
                     .insert(file.clone());
                 scope.pkg_dir_by_file.insert(file.clone(), dir.to_owned());
                 if let Some(exact) = targets.iter().find_map(|t| {
-                    let src = Path::new(t["src_path"].as_str()?);
-                    if src != file {
+                    if t.src_path != *file {
                         return None;
                     }
-                    let tname = t["name"].as_str()?;
-                    let kind = t["kind"].as_array()?.first()?.as_str()?;
+                    let tname = t.name.as_str();
+                    let kind = t.kind.first()?.as_str();
                     let flag = match kind {
                         "test" => "--test",
                         "example" => "--example",
@@ -9411,6 +9425,48 @@ mod tests {
                 .fallback,
             RustcFallback::None
         );
+    }
+
+    #[test]
+    fn cargo_inventory_keeps_target_paths_and_rejects_incomplete_or_ambiguous_scopes() {
+        let mut raw = json!({"packages":[{
+            "name":"hello",
+            "manifest_path":"/project/Cargo.toml",
+            "dependencies":[{"name":"ignored-dependency"}],
+            "targets":[
+                {"name":"hello","kind":["lib"],"src_path":"/project/core.rs","test":true},
+                {"name":"a-b","kind":["bin"],"src_path":"/project/a.rs","test":false},
+                {"name":"a_b","kind":["bin"],"src_path":"/project/b.rs","test":false},
+                {"name":"gated","kind":["example"],"src_path":"/project/feature.rs","test":false,"required-features":["optional"]},
+                {"name":"build-script-build","kind":["custom-build"],"src_path":"/project/build.rs","test":false}
+            ]
+        }]});
+        let inventory: CargoInventory = serde_json::from_value(raw.clone()).unwrap();
+        let mut def = BTreeSet::new();
+        let mut extra = BTreeSet::new();
+        let mut paths = HashMap::new();
+        collect_pkg_metadata_targets(&inventory.packages[0], &mut def, &mut extra, &mut paths)
+            .unwrap();
+        assert_eq!(def.len(), 2);
+        assert_eq!(extra.len(), 2);
+        assert_eq!(
+            paths["hello (lib)"].as_deref(),
+            Some(Path::new("/project/core.rs"))
+        );
+        assert_eq!(paths["hello (lib tests)"], paths["hello (lib)"]);
+        assert!(paths["hello (bin:a_b)"].is_none());
+        assert!(paths["hello (example:gated)"].is_none());
+        raw["packages"][0]["targets"][0]["kind"] = json!(["future-target"]);
+        let bad: CargoInventory = serde_json::from_value(raw.clone()).unwrap();
+        assert!(
+            collect_pkg_metadata_targets(&bad.packages[0], &mut def, &mut extra, &mut paths)
+                .is_err()
+        );
+        raw["packages"][0]["targets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("src_path");
+        assert!(serde_json::from_value::<CargoInventory>(raw).is_err());
     }
 
     #[test]

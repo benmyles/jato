@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Overlap warm plan verification with Cargo target discovery and share target decoding with the file fallback. Reject unknown target kinds and incomplete records.
+- [ ] Compare package and file-only warm diagnostics with release binaries at different workspace sizes and degrees of host contention.
+
 - [x] Verify package and workspace diagnostic coverage with Cargo, including new targets and previously unchecked members. Keep empty metadata lookups distinct by target path.
 - [ ] Measure the cost of listing targets in very large workspaces. Preserve correctness for custom targets, optional features and new package members.
 - [x] Recover the first plan after a lockfile change from verified fresh Cargo metadata. Reuse common file checks within one restore.
