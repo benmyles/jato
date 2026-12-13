@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Count capacity evictions, bytes freed, new entries and one-hour repeat publications by producer without scanning manifests.
+- [ ] Compare per-producer recovery costs and bytes reclaimed under sustained storage pressure. Measure older unlabelled entries and marker collisions before changing the eviction policy.
+
 - [x] Protect stalled file digest writers across PID namespaces, even before their first payload store.
 - [ ] Measure slot loss after interrupted builds and consider recovery at a proven quiescent point.
 - [x] Defer a contested renewal of recently saved compiler state on a busy host, with a bounded extension.

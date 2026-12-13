@@ -1342,8 +1342,17 @@ fn report(stats: &cas::Stats) -> String {
     if ev_unit + ev_build > 0 {
         let _ = writeln!(
             out,
-            "Churn      {ev_unit} evicted units and {ev_build} evicted whole builds recomputed within 1h"
+            "Churn      {ev_unit} other entries and {ev_build} whole builds republished within 1h of eviction"
         );
+    }
+    for (kind, row) in &stats.churn {
+        if row.evicted > 0 || row.reasked_1h > 0 {
+            let _ = writeln!(
+                out,
+                "Capacity   {kind}  {} evicted ({} bytes), {} of {} publications within 1h of eviction",
+                row.evicted, row.evicted_bytes, row.reasked_1h, row.published
+            );
+        }
     }
     let _ = writeln!(
         out,

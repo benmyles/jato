@@ -12662,6 +12662,8 @@ fn storage_admissions_charge_new_content_once_and_survive_eviction() {
             "{rows:?}"
         );
     }
+    assert_eq!(before["churn"]["whole build"]["published"], 1);
+    assert_eq!(before["churn"]["Rust compiler"]["published"], 2);
     p.clean();
     p.run(&["build"]);
     let hit = breakdown();
@@ -12670,8 +12672,22 @@ fn storage_admissions_charge_new_content_once_and_survive_eviction() {
         hit["recent_storage"]["admissions"],
         before["recent_storage"]["admissions"]
     );
+    assert_eq!(hit["churn"], before["churn"]);
     p.run(&["gc", "0"]);
     let after = breakdown();
+    let churn = after["churn"].as_object().unwrap();
+    let sum = |field: &str| {
+        churn
+            .values()
+            .map(|row| row[field].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(after["counters"]["evicted"], sum("evicted"));
+    assert_eq!(after["counters"]["evicted_bytes"], sum("evicted_bytes"));
+    assert_eq!(after["churn"]["whole build"]["evicted"], 1);
+    assert_eq!(after["churn"]["Rust compiler"]["evicted"], 2);
+    assert_eq!(after["churn"]["unknown"]["evicted"], 0);
+    assert_eq!(sum("reasked_1h"), 0);
     assert_eq!(after["stored_bytes"], 0);
     assert_eq!(after["counters"]["evicted_bytes"], before["stored_bytes"]);
     assert_eq!(

@@ -493,6 +493,9 @@ impl<'env> WriteGuard<'env> {
             micros(Counter::index_link_us, timing.phases.link);
             micros(Counter::index_storage_us, timing.phases.storage);
             if let Some((variants, capacity)) = &timing.removals {
+                if let Some(by_kind) = &capacity.by_kind {
+                    by_kind.publish(stamps);
+                }
                 let unlink = variants.unlink_time + capacity.unlink_time;
                 // Each trim trace includes its post-commit unlinks. Split
                 // those out for non-overlapping totals across the cache.
@@ -1052,8 +1055,10 @@ impl NewObjects {
         rw: &mut RwTxn<'_>,
         tables: &Tables,
         entry_id: u64,
-        digests: &[Digest],
+        outputs: &[u8],
     ) -> Result<Option<PendingLinks>> {
+        let (digests, tag) = outputs.as_chunks::<32>();
+        anyhow::ensure!(tag.len() <= 1, "invalid object list");
         let mut links = PendingLinks {
             increments: std::mem::take(&mut self.existing),
             ..Default::default()
@@ -1098,11 +1103,7 @@ impl NewObjects {
             }
             add_counter(rw, tables, b"_object_count", linked as i64)?;
         }
-        rw.put(
-            tables.entry_outputs,
-            &entry_id.to_be_bytes(),
-            digests.as_flattened(),
-        )?;
+        rw.put(tables.entry_outputs, &entry_id.to_be_bytes(), outputs)?;
         Ok(Some(links))
     }
 }
@@ -1172,7 +1173,7 @@ pub(crate) fn remove_entry_with(
     key: &Digest,
     orphan: impl FnMut(&Digest, &ObjectRow) -> Result<()>,
 ) -> Result<bool> {
-    remove_entry(rw, tables, key, &mut HashMap::new(), orphan)
+    remove_entry(rw, tables, key, &mut HashMap::new(), None, orphan)
 }
 
 fn remove_entry(
@@ -1180,6 +1181,7 @@ fn remove_entry(
     tables: &Tables,
     key: &Digest,
     links: &mut HashMap<Digest, ObjectRow>,
+    evictions: Option<&mut crate::stamps::Evictions>,
     mut orphan: impl FnMut(&Digest, &ObjectRow) -> Result<()>,
 ) -> Result<bool> {
     let Some(row) = rw.get(tables.entries, key)?.and_then(EntryRow::decode) else {
@@ -1206,7 +1208,11 @@ fn remove_entry(
     let mut logical_delta = 0i64;
     let mut raw_delta = 0i64;
     let mut obj_count_delta = 0i64;
-    for chunk in outputs_blob.as_chunks::<32>().0 {
+    // Legacy rows contain only complete digests. A trailing byte on
+    // newer rows labels the producer. It is never a reference, even
+    // for older readers which also walk only complete digests.
+    let (digests, tag) = outputs_blob.as_chunks::<32>();
+    for chunk in digests {
         if links.remove(chunk).is_some() {
             continue;
         }
@@ -1246,6 +1252,9 @@ fn remove_entry(
     }
     add_counter(rw, tables, b"_entry_count", -1)?;
     add_counter(rw, tables, b"bytes", -(freed as i64))?;
+    if let Some(evictions) = evictions {
+        evictions.record(tag, freed);
+    }
     Ok(true)
 }
 
@@ -1370,6 +1379,7 @@ pub struct Removals {
     link_time: Duration,
     unlink_time: Duration,
     files: Option<Box<PendingUnlinks>>,
+    by_kind: Option<Box<crate::stamps::Evictions>>,
 }
 
 impl Removals {
@@ -1389,17 +1399,24 @@ impl Removals {
         key: &Digest,
         links: &mut HashMap<Digest, ObjectRow>,
     ) -> Result<bool> {
-        let removed = remove_entry(rw, tables, key, links, |digest, obj| {
-            let files = self.files.get_or_insert_with(|| {
-                Box::new(PendingUnlinks {
-                    dir: dir.to_owned(),
-                    ..PendingUnlinks::default()
-                })
-            });
-            files.push(digest, obj.packed)?;
-            self.unlinks += 1;
-            Ok(())
-        })?;
+        let removed = remove_entry(
+            rw,
+            tables,
+            key,
+            links,
+            self.by_kind.as_deref_mut(),
+            |digest, obj| {
+                let files = self.files.get_or_insert_with(|| {
+                    Box::new(PendingUnlinks {
+                        dir: dir.to_owned(),
+                        ..PendingUnlinks::default()
+                    })
+                });
+                files.push(digest, obj.packed)?;
+                self.unlinks += 1;
+                Ok(())
+            },
+        )?;
         self.entries += u64::from(removed);
         Ok(removed)
     }
@@ -1625,6 +1642,7 @@ pub fn evict_entries(
         return Ok(result);
     }
     let before = used;
+    result.by_kind = Some(Box::default());
     while used > effective_target {
         let window = eviction_batch(rw, tables, now_us)?;
         let mut removed_any = false;
@@ -1867,7 +1885,7 @@ mod tests {
                 files.push(digest);
             }
             let links = new
-                .link_entry_outputs(&mut rw, &tables, id, &files)?
+                .link_entry_outputs(&mut rw, &tables, id, files.as_flattened())?
                 .unwrap();
             assert_eq!(
                 links
@@ -1961,7 +1979,9 @@ mod tests {
                 }
             }
             add_counter(rw, &tables, b"bytes", ENTRY_OVERHEAD as i64 + new.stored)?;
-            let links = new.link_entry_outputs(rw, &tables, id, digests)?.unwrap();
+            let links = new
+                .link_entry_outputs(rw, &tables, id, digests.as_flattened())?
+                .unwrap();
             assert_eq!(links.stored, 23 * digests.len() as u64);
             links.trim_recipe_variants(rw, &tables, dir, &recipe, keep, None)
         };
@@ -2023,7 +2043,7 @@ mod tests {
                 ENTRY_OVERHEAD as i64 + objects.stored,
             )?;
             let links = objects
-                .link_entry_outputs(&mut rw, &tables, id, &digests)?
+                .link_entry_outputs(&mut rw, &tables, id, digests.as_flattened())?
                 .unwrap();
             let trimmed =
                 links.trim_recipe_variants(&mut rw, &tables, dir.path(), &recipe, 1, None)?;

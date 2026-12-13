@@ -222,7 +222,67 @@ counters! {
 // Extending the trailing array keeps every old offset and the first
 // digest bucket at byte 4096.
 const MAX_COUNTERS: usize = 256;
-const _: () = assert!(COUNTER_NAMES.len() <= MAX_COUNTERS);
+// Producer codes are persisted in the index. Append only. Each group
+// grows down from the end of the reserved stamp counters so pre-existing
+// names, offsets and the first stamp bucket stay put.
+const PRODUCERS: &[&str] = &[
+    "unknown",
+    "Rust compiler",
+    "Rust test harness",
+    "compiler probe",
+    "native tool",
+    "build script",
+    "test run",
+    "whole build",
+    "saved state",
+    crate::incremental::PRODUCER,
+    "remote fetch",
+];
+const PER_KIND: usize = 4;
+const _: () = assert!(COUNTER_NAMES.len() + PER_KIND * PRODUCERS.len() <= MAX_COUNTERS);
+
+fn churn_start(code: usize) -> usize {
+    MAX_COUNTERS - (code + 1) * PER_KIND
+}
+
+pub(crate) fn producer_code(producer: &str) -> u8 {
+    PRODUCERS
+        .iter()
+        .position(|&kind| kind == producer)
+        .unwrap_or(0) as u8
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Evictions([(u64, u64); PRODUCERS.len()]);
+
+impl Evictions {
+    pub fn record(&mut self, tag: &[u8], bytes: u64) {
+        let code = match tag {
+            [code] if (*code as usize) < PRODUCERS.len() => *code as usize,
+            _ => 0,
+        };
+        self.0[code].0 += 1;
+        self.0[code].1 += bytes;
+    }
+
+    pub fn publish(&self, stamps: &StampCache) {
+        for (code, &(entries, bytes)) in self.0.iter().enumerate() {
+            if entries > 0 {
+                let start = churn_start(code);
+                stamps.add_counter(start + 2, entries);
+                stamps.add_counter(start + 3, bytes);
+            }
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct Churn {
+    pub published: u64,
+    pub reasked_1h: u64,
+    pub evicted: u64,
+    pub evicted_bytes: u64,
+}
 
 /// Construct a collision-free virtual `Stamp` key from a 256-bit raw object
 /// digest for caching `raw_digest -> session-independent rlib_digest`.
@@ -666,6 +726,33 @@ impl StampCache {
         if delta > 0 && slot < MAX_COUNTERS {
             self.header().counters[slot].fetch_add(delta, Ordering::Relaxed);
         }
+    }
+
+    pub fn note_publication(&self, producer: &str, reasked: bool) {
+        let start = churn_start(producer_code(producer) as usize);
+        self.add_counter(start, 1);
+        self.add_counter(start + 1, u64::from(reasked));
+    }
+
+    pub fn churn(&self) -> std::collections::BTreeMap<&'static str, Churn> {
+        let counters = &self.header().counters;
+        PRODUCERS
+            .iter()
+            .enumerate()
+            .map(|(code, &name)| {
+                let start = churn_start(code);
+                let read = |offset: usize| counters[start + offset].load(Ordering::Relaxed);
+                (
+                    name,
+                    Churn {
+                        published: read(0),
+                        reasked_1h: read(1),
+                        evicted: read(2),
+                        evicted_bytes: read(3),
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Read all non-zero lock-free counters from the shared mmap header.

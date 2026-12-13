@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.78
+
+The aggregate for entries republished within an hour of eviction mixed native tools, tests, saved state and Rust compilations. Comparing it with the compilation count gave an ambiguous rate. Record a producer byte after the local index’s list of complete digests, outside the entry key and remote payload. Count actual bytes freed when removing a reference. Publish counters in the reserved stamp header after commit and writer release. Preserve the aggregate keys.
+
+Tests cover aborted evictions, old rows, multiple references to a shared object, duplicate publications, expired and consumed markers and a whole-build hit that leaves totals unchanged. In both automatic and packed storage, 0.22.74 read and pruned new tagged entries, and the new reader counted legacy evictions under unknown. A private Cargo binary rebuilt after eviction produced identical bytes but new keys. Its 14 library probes under rustc’s temporary raw-dylibs directory used different paths, so only the two compiler probes counted as repeats.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 251 unit tests, 268 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.77
 
 The previous stamp writer could take an occupied slot if its owner had yet to publish any metadata or was invisible in another PID namespace. The test paused eight writers at the first instruction after claiming their slots. A ninth published over one of them. Claim only the unchanged even sequence observed during victim selection and order the claim before any payload stores. Ignore previous digest buckets and exercise eight concurrent versions of the same inode.

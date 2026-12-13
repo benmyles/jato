@@ -530,6 +530,7 @@ pub struct Stats {
     pub objects: u64,
     pub remembered_files: u64,
     pub counters: BTreeMap<String, u64>,
+    pub churn: BTreeMap<&'static str, crate::stamps::Churn>,
     /// Why the latest build that ran under watch was not recorded as a
     /// whole, and how many seconds ago that was.
     pub unrecorded: Option<(u64, String)>,
@@ -541,6 +542,22 @@ pub struct Stats {
     pub clones: bool,
     /// Configured remote/shared cache URL, if any.
     pub remote: Option<String>,
+}
+
+/// Encode the digest list once before queuing for the writer. Its
+/// trailing producer code is local accounting, outside the manifest,
+/// remote wire format, entry key and object reference counts.
+fn entry_outputs(record: &Manifest, producer: &str) -> (HashSet<Digest>, Vec<u8>) {
+    let count = record.outputs.len() + record.saved.len();
+    let mut seen = HashSet::with_capacity(count);
+    let mut encoded = Vec::with_capacity(count * 32 + 1);
+    for output in record.outputs.iter().chain(&record.saved) {
+        if seen.insert(output.digest) {
+            encoded.extend_from_slice(&output.digest);
+        }
+    }
+    encoded.push(crate::stamps::producer_code(producer));
+    (seen, encoded)
 }
 
 /// Whether one file in `dir` can be made a clone of another.
@@ -2417,6 +2434,7 @@ impl Store {
         }
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
+        let (_, linked) = entry_outputs(record, "remote fetch");
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "remote_publish")?;
         let time = now();
         if wg.tx.exists(self.tables.entries, key)? {
@@ -2460,15 +2478,8 @@ impl Store {
                 let _ = fs::remove_file(&tmp);
             }
         }
-        let mut linked_set: HashSet<Digest> = HashSet::new();
-        let mut linked_vec: Vec<Digest> = Vec::new();
-        for output in record.outputs.iter().chain(&record.saved) {
-            if linked_set.insert(output.digest) {
-                linked_vec.push(output.digest);
-            }
-        }
         let Some(links) =
-            inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
+            inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked)?
         else {
             anyhow::bail!("an output was evicted while adopting a remote entry");
         };
@@ -2520,6 +2531,7 @@ impl Store {
         let force = evicted.force_sync;
         wg.record_removals(trimmed, evicted);
         wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
+        self.stamps.note_publication("remote fetch", false);
         self.remember_build_location(key, record);
         self.run_inline_sweep(sweep);
         Ok(true)
@@ -4631,13 +4643,8 @@ impl Store {
         }
         let dir = self.dir.clone();
         let checkout = crate::why::admission_checkout(&dir);
-        let mut linked_set = HashSet::with_capacity(record.outputs.len() + record.saved.len());
-        let linked_vec: Vec<_> = record
-            .outputs
-            .iter()
-            .chain(&record.saved)
-            .filter_map(|o| linked_set.insert(o.digest).then_some(o.digest))
-            .collect();
+        let (linked_set, linked) = entry_outputs(record, producer);
+        let digests = linked.as_chunks::<32>().0;
         // Prefer a private copy when two outputs have the same digest
         // and one of them depends on an object that could be evicted.
         let mut unique = HashMap::with_capacity(staged.len());
@@ -4842,7 +4849,7 @@ impl Store {
         let mut missing = Vec::new();
         let mut new_bytes = 0u64;
         let mut inserted = index::NewObjects::default();
-        for digest in &linked_vec {
+        for digest in digests {
             if inserted.check(&wg.tx, &self.tables, digest)? {
                 continue;
             }
@@ -4904,7 +4911,7 @@ impl Store {
         }
         wg.mark(|p| &mut p.insert);
         let Some(links) =
-            inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked_vec)?
+            inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked)?
         else {
             anyhow::bail!("an output was evicted while it was being recorded");
         };
@@ -4982,6 +4989,7 @@ impl Store {
         )?;
         write_secondary(&mut wg.tx)?;
         wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
+        self.stamps.note_publication(producer, reasked_1h);
         self.remember_build_location(&key, record);
         self.counts.clear();
         self.used.clear();
@@ -5000,7 +5008,7 @@ impl Store {
         if let Some(remote) = self.remote.clone()
             && !remote.readonly
         {
-            match remote.push_entry(&dir, recipe, &key, &manifest, detail, cost_ms, &linked_vec) {
+            match remote.push_entry(&dir, recipe, &key, &manifest, detail, cost_ms, digests) {
                 Ok(()) => self.count("remote_push", 1),
                 Err(e) => crate::command::log("remote", format_args!("push failed: {e:#}")),
             }
@@ -5419,6 +5427,7 @@ impl Store {
             objects,
             remembered_files,
             counters,
+            churn: self.stamps.churn(),
             unrecorded,
             only_there,
             clones: self.clone && clones(&self.dir.join("objects")),
@@ -8068,7 +8077,7 @@ mod tests {
             let mut objects = index::NewObjects::default();
             objects.insert(tx, tables, &digest, 8, 8, false).unwrap();
             let links = objects
-                .link_entry_outputs(tx, tables, id, &[digest])
+                .link_entry_outputs(tx, tables, id, &digest)
                 .unwrap()
                 .unwrap();
             assert_eq!(links.stored, 8);
@@ -8181,6 +8190,56 @@ mod tests {
     }
 
     #[test]
+    fn churn_keeps_legacy_entries_and_aborted_evictions_separate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::at(dir.path().join("cache"))?;
+        let mut seed = WriteGuard::begin(&store.env, &store.dir, "seed")?;
+        let tx = &mut seed.tx;
+        let tables = &store.tables;
+        let digest = [7; 32];
+        for (i, producer) in [None, Some("saved state"), Some("test run")]
+            .into_iter()
+            .enumerate()
+        {
+            let key = [i as u8; 32];
+            let id = index::insert_entry(tx, tables, &key, &key, i as i64, 1, &[], &[])?;
+            let mut new = index::NewObjects::default();
+            if i == 0 {
+                new.insert(tx, tables, &digest, 8, 8, false)?;
+            }
+            let mut encoded = digest.to_vec();
+            if let Some(kind) = producer {
+                encoded.push(crate::stamps::producer_code(kind));
+            }
+            let links = new.link_entry_outputs(tx, tables, id, &encoded)?.unwrap();
+            assert_eq!(links.stored, 8);
+            let trimmed = links.trim_recipe_variants(tx, tables, &store.dir, &key, 1, None)?;
+            assert_eq!(trimmed.entries, 0);
+        }
+        index::add_counter(tx, tables, b"bytes", (3 * ENTRY_OVERHEAD + 8) as i64)?;
+        seed.commit_synced(&store.env, &store.stamps)?;
+        let evict = || -> Result<_> {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "test")?;
+            let trim = index::evict_entries(&mut wg.tx, tables, &store.dir, 0, 0, 10, false)?;
+            wg.record_removals(Default::default(), trim);
+            Ok(wg)
+        };
+        drop(evict()?);
+        assert!(store.stamps.churn().values().all(|c| c.evicted == 0));
+        evict()?.commit_synced(&store.env, &store.stamps)?;
+        let kinds = store.stamps.churn();
+        for (name, charged) in [
+            ("unknown", ENTRY_OVERHEAD),
+            ("saved state", ENTRY_OVERHEAD),
+            ("test run", ENTRY_OVERHEAD + 8),
+        ] {
+            assert_eq!(kinds[name].evicted, 1);
+            assert_eq!(kinds[name].evicted_bytes, charged);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cost_density_eviction_variants_and_concurrent_eviction_not_damaged() {
         // Small cache (10 GiB): preserves the conservative per-size floors.
         let small_cache = 10u64 << 30;
@@ -8250,7 +8309,7 @@ mod tests {
 
         let small_key = store
             .commit(
-                "test",
+                "Rust compiler",
                 &small_recipe,
                 &small_manifest,
                 b"ok",
@@ -8261,7 +8320,7 @@ mod tests {
             .unwrap();
         let big_key = store
             .commit(
-                "test",
+                "native tool",
                 &big_recipe,
                 &big_manifest,
                 b"ok",
@@ -8345,7 +8404,7 @@ mod tests {
         let big_manifest2 = make_manifest("big.bin", &big_staged2[0]);
         store
             .commit(
-                "test",
+                "native tool",
                 &big_recipe,
                 &big_manifest2,
                 b"ok",
@@ -8355,6 +8414,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let stats1 = store.stats(false).unwrap();
+        let tools = &stats1.churn["native tool"];
+        assert_eq!(
+            (tools.evicted, tools.published, tools.reasked_1h),
+            (1, 2, 1)
+        );
+        assert_eq!(tools.evicted_bytes, stats1.counters["evicted_bytes"]);
+        assert_eq!(stats1.churn["Rust compiler"].evicted, 0);
+        assert_eq!(stats1.churn["Rust compiler"].published, 1);
         assert_eq!(stats1.counters.get("evicted_reasked_1h").copied(), Some(1));
         assert_eq!(
             stats1.counters.get("build_evicted_reasked_1h").copied(),
@@ -8365,7 +8432,7 @@ mod tests {
         let mut big_staged3 = vec![store.stage(&big_path, &roots).unwrap()];
         store
             .commit(
-                "test",
+                "native tool",
                 &big_recipe,
                 &big_manifest2,
                 b"ok",
@@ -8384,6 +8451,11 @@ mod tests {
             Some(1)
         );
 
+        assert_eq!(
+            store.stats(false).unwrap().churn["native tool"].published,
+            2
+        );
+
         // Capacity-evicting a whole-build manifest and re-committing within 1h
         // increments `build_evicted_reasked_1h`; an eviction older than 1h does not.
         let build_recipe = *blake3::hash(b"build-reask-recipe").as_bytes();
@@ -8392,7 +8464,7 @@ mod tests {
         build_manifest.own.push(0);
         let build_key = store
             .commit(
-                "cargo",
+                "whole build",
                 &build_recipe,
                 &build_manifest,
                 b"ok",
@@ -8406,7 +8478,7 @@ mod tests {
         let mut b_staged2 = vec![store.stage(&small_path, &roots).unwrap()];
         store
             .commit(
-                "cargo",
+                "whole build",
                 &build_recipe,
                 &build_manifest,
                 b"ok",
@@ -8435,7 +8507,7 @@ mod tests {
         let mut b_staged3 = vec![store.stage(&small_path, &roots).unwrap()];
         store
             .commit(
-                "cargo",
+                "whole build",
                 &build_recipe,
                 &build_manifest,
                 b"ok",
@@ -8452,6 +8524,21 @@ mod tests {
                 .get("build_evicted_reasked_1h")
                 .copied(),
             Some(1)
+        );
+
+        let stats = store.stats(false).unwrap();
+        let builds = &stats.churn["whole build"];
+        assert_eq!(
+            (builds.evicted, builds.published, builds.reasked_1h),
+            (2, 3, 1)
+        );
+        assert_eq!(
+            stats.churn.values().map(|k| k.evicted).sum::<u64>(),
+            stats.counters["evicted"]
+        );
+        assert_eq!(
+            stats.churn.values().map(|k| k.evicted_bytes).sum::<u64>(),
+            stats.counters["evicted_bytes"]
         );
 
         // Tiny tool object (20 KiB, 100 ms => ~5,120 ms/MiB) and a whole-build

@@ -529,6 +529,19 @@ Compiler plan refreshes, build script lookup updates and invalidations can share
 
 For publication, retirement and explicit garbage collection, `[index-trim]` breaks out time spent removing old variants of the same command (`variants_us`) and enforcing cache capacity (`capacity_us`). The two counts are `trimmed` and `evicted`. The `unlinks` attempts and their `unlink_us` time are included in those phases.
 
+Starting with 0.22.78, `jato stats --json | jq .churn` groups capacity statistics by the same producers used in storage reports. Plain `jato stats` shows producers with evictions or repeat publications. Compare snapshots over the same interval. Each row has four cumulative counters.
+
+| Field | What it counts |
+|---|---|
+| `published` | New entries inserted by that producer. An existing entry used again adds nothing. Remote imports have their own row. |
+| `reasked_1h` | Local publications whose exact key was evicted for capacity at most an hour earlier. Each marker counts once. |
+| `evicted` | Entries removed to enforce capacity, including explicit size trims. Older unlabelled entries appear under `unknown`. |
+| `evicted_bytes` | Index charge released, including metadata. Shared objects count only when their last reference goes away. |
+
+For a producer’s repeat fraction, divide the change in `reasked_1h` by the change in `published` when that denominator is positive. The one hour is the maximum age of the eviction at publication. The counters themselves accumulate across hours. Each of 65,536 marker buckets holds one full key. Another key in the same bucket can replace a marker and cause an undercount. Discarded variants and skipped lookups contribute no capacity eviction. A repeated command can have a new key even when its outputs are identical. For example, a linker may probe for libraries under a different temporary directory on each run. The older `counters.evicted_reasked_1h` combines all entries outside whole builds, including compiler probes, native tools and saved state. `counters.build_evicted_reasked_1h` covers whole builds. `counters.stored` covers Rust compilations only.
+
+Compare `stored_bytes` with `limit_bytes`. The `artifact_bytes` field is the logical size before compression.
+
 A publication that exceeds the budget reclaims enough space to fit. Jato then aims for 90% of the budget in batches of 64 entries. Starting with 0.22.73, `contended=true` means another writer held the lock when this command tried to acquire it. In that case, capacity trimming can also stop at an entry boundary once it has scheduled at least 64 files for removal. One entry can own hundreds of files. A large new entry or a smaller budget can also require more work to meet the hard limit. With `pending=true`, later publications continue toward 90%.
 
 Explicit `jato gc` finishes the requested trim in one invocation and forces a sync. Automatic trims that remove fewer than 64 entries and attempt fewer than 64 unlinks in a single batch share the normal sync schedule. Larger trims and trims spread over multiple batches force a sync when they finish.
