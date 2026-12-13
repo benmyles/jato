@@ -94,6 +94,9 @@ pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 9;
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
+/// Direct diagnostics must track newly included files even in directories
+/// skipped during source discovery. Invalidate only metadata and verdicts.
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 5;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v2";
 // Only records requiring current overrides use these formats.

@@ -1044,19 +1044,38 @@ fn verified_table_clone(source: &Path, dest: &Path, output: &crate::manifest::Ou
 /// Atomically copy `src` to `dst`, using copy-on-write extent cloning (`FICLONE`)
 /// when the filesystem supports it and falling back to streaming copy otherwise.
 pub(crate) fn clone_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut reader = File::open(src)?;
+    stage_copy(&mut reader, dst, None)?
+        .persist(dst)
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Keep the new bytes private until the caller has finished verifying
+/// them. An expected length bounds the streaming fallback on a growing
+/// source. A clone must satisfy the same length check.
+fn stage_copy(
+    reader: &mut File,
+    dst: &Path,
+    expected: Option<u64>,
+) -> io::Result<tempfile::NamedTempFile> {
     let parent = dst.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".jato-clone-")
         .tempfile_in(parent)?;
-    if clone_file(&reader, temp.as_file()).is_err() {
-        io::copy(&mut reader, temp.as_file_mut())?;
+    if clone_file(reader, temp.as_file()).is_err() {
+        match expected {
+            Some(len) => io::copy(&mut reader.take(len), temp.as_file_mut())?,
+            None => io::copy(reader, temp.as_file_mut())?,
+        };
     }
-    temp.persist(dst).map_err(|e| e.error)?;
-    Ok(())
+    if let Some(len) = expected
+        && temp.as_file().metadata()?.len() != len
+    {
+        return Err(io::Error::other("unexpected length for staged file"));
+    }
+    Ok(temp)
 }
 
 fn hex(digest: &Digest) -> String {
@@ -1902,6 +1921,49 @@ impl Store {
             index::aux_put(&mut wg.tx, &self.tables, kind, key, now_secs, payload)?;
             wg.commit_synced(&self.env, &self.stamps)
         })();
+    }
+
+    /// Use the same open file for its stamp and for materialization. Hash
+    /// the private snapshot on a cold lookup and whenever restore
+    /// verification is required, even with a cached source digest.
+    pub(crate) fn restore_diag_metadata(
+        &self,
+        src: &Path,
+        dst: &Path,
+        size: u64,
+        digest: Digest,
+    ) -> Option<()> {
+        use std::io::Seek;
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(src)
+            .ok()?;
+        let st = file.metadata().ok()?;
+        if !st.is_file() || st.len() != size {
+            return None;
+        }
+        let stamp = Stamp::of(&st);
+        let cached = self.stamps.get(&stamp);
+        if cached.is_some_and(|known| known != digest) {
+            return None;
+        }
+        let mut temp = stage_copy(&mut file, dst, Some(size)).ok()?;
+        if Stamp::of(&file.metadata().ok()?) != stamp {
+            return None;
+        }
+        if self.verify || cached.is_none() {
+            temp.as_file_mut().rewind().ok()?;
+            let (actual, n, _) = scan::digest_open(temp.as_file_mut(), &[]).ok()?;
+            if actual != digest || n != size {
+                return None;
+            }
+            if cached.is_none() {
+                self.stamps.put(&stamp, actual);
+            }
+        }
+        temp.persist(dst).ok()?;
+        Some(())
     }
 
     pub fn supports_clones(&self) -> bool {
@@ -6163,6 +6225,35 @@ mod tests {
             fs::write(&source, b"changed").unwrap();
             assert_eq!(fs::read(&dest).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn verified_metadata_checks_the_staged_bytes_even_with_a_matching_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::at(tmp.path().join("cache")).unwrap();
+        store.verify = true;
+        let src = tmp.path().join("from.rmeta");
+        let dst = tmp.path().join("to.rmeta");
+        let expected = *blake3::hash(b"valid").as_bytes();
+        fs::write(&src, b"wrong").unwrap();
+        fs::write(&dst, b"keep").unwrap();
+        // Simulate damage invisible to stat on a non-checksumming volume.
+        store
+            .stamps()
+            .put(&Stamp::of(&fs::metadata(&src).unwrap()), expected);
+        assert!(
+            store
+                .restore_diag_metadata(&src, &dst, 5, expected)
+                .is_none()
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        fs::write(&src, b"valid").unwrap();
+        assert!(
+            store
+                .restore_diag_metadata(&src, &dst, 5, expected)
+                .is_some()
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"valid");
     }
 
     #[test]

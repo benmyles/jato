@@ -17302,6 +17302,187 @@ fn main() {
 }
 
 #[test]
+fn direct_diagnostics_track_new_includes_inside_skipped_directories() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[workspace]\nmembers=['leaf']\n",
+    );
+    let target = p.temp.path().join("external");
+    let app = p.root.join("src/main.rs");
+    let leaf = p.root.join("leaf/src/lib.rs");
+    write(&leaf, "pub const N: usize = 1;\n");
+    write(&app, "fn main() { let _: [u8; 1] = [0; leaf::N]; }\n");
+    git(&p.root, &["init", "-q"]);
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env("CARGO_TARGET_DIR", &target)
+            .env("JATO_DIAG_VERDICT_CACHE", "1");
+        cmd
+    };
+    success(command().args(["check", "--workspace", "--all-targets"]));
+    let check = |ok: bool| {
+        let out = output_retry_etxtbsy(command().args([
+            "diag",
+            "--json",
+            "--no-fallback",
+            "src/main.rs",
+        ]));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["mode"], "rustc-direct", "{v}");
+        assert_eq!(out.status.code(), Some(i32::from(!ok)), "{v}");
+        assert_eq!(
+            v["compiler_check"],
+            if ok { "passed" } else { "failed" },
+            "{v}"
+        );
+    };
+    // Add includes after recording the plan, then change just the included
+    // bytes. The upstream metadata and leaf verdict must both expire.
+    write(p.root.join("src/data/CACHEDIR.TAG"), "cache marker");
+    let upstream = p.root.join("leaf/src/target/value");
+    let local = p.root.join("src/data/value");
+    let git_file = p.root.join(".git/value");
+    for file in [&upstream, &local, &git_file] {
+        write(file, "1");
+    }
+    write(
+        &leaf,
+        "pub const N: usize = include_bytes!(\"target/value\").len();\n",
+    );
+    write(
+        &app,
+        &format!(
+            "fn main() {{ let _: [u8; 1] = [0; leaf::N]; let _: [u8; 1] = *include_bytes!(\"data/value\"); let _: [u8; 1] = *include_bytes!({git_file:?}); }}\n"
+        ),
+    );
+    check(true);
+    check(true);
+    for file in [&upstream, &local, &git_file] {
+        write(file, "22");
+        check(false);
+        write(file, "1");
+        check(true);
+    }
+    // A file in an external target is not automatically protected by the
+    // original plan's observed generated inputs.
+    let external = target.join("value");
+    write(&external, "1");
+    write(
+        &leaf,
+        &format!("pub const N: usize = include_bytes!({external:?}).len();\n"),
+    );
+    check(true);
+    write(&external, "22");
+    check(false);
+}
+
+#[test]
+fn direct_diagnostics_repair_unusable_shared_metadata_and_verdicts() {
+    if !has_git() {
+        return;
+    }
+    let temp = scratch();
+    let p = Project {
+        root: temp.path().join("tree"),
+        temp,
+        whole: false,
+    };
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['shell','dep']\nresolver='2'\n",
+    );
+    for name in ["shell", "dep"] {
+        let extra = if name == "shell" {
+            "[dependencies]\ndep={path='../dep'}\n"
+        } else {
+            ""
+        };
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{extra}"),
+        );
+    }
+    write(
+        p.root.join("dep/src/lib.rs"),
+        "pub fn value() -> usize { 2 }\n",
+    );
+    write(
+        p.root.join("shell/src/lib.rs"),
+        "pub fn invoke() -> usize { dep::value() }\n",
+    );
+    git(&p.root, &["init", "-q"]);
+    p.run(&["cargo", "generate-lockfile"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "fixture"]);
+    p.run(&["check", "--workspace", "--all-targets"]);
+    let check = |root: &Path| {
+        write(
+            root.join("dep/src/lib.rs"),
+            "pub fn changed() -> usize { 3 }\n",
+        );
+        write(
+            root.join("shell/src/lib.rs"),
+            "pub fn invoke() -> usize { dep::changed() }\n",
+        );
+        let hits = || {
+            let c = &p.stats()["counters"];
+            (
+                c["diag_rmeta_hit"].as_u64().unwrap_or(0),
+                c["diag_verdict_hit"].as_u64().unwrap_or(0),
+            )
+        };
+        let before = hits();
+        // The fixture normally sets PWD to each worktree. Use the same
+        // inherited compiler environment to exercise the shared cache.
+        let out = success(
+            p.command_in(root)
+                .env_remove("PWD")
+                .env("JATO_DIAG_VERDICT_CACHE", "1")
+                .args(["diag", "--json", "--no-fallback", "shell/src/lib.rs"]),
+        );
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["mode"], "rustc-direct", "{result}");
+        let after = hits();
+        (after.0 - before.0, after.1 - before.1)
+    };
+    let sibling = |name: &str| {
+        let path = p.temp.path().join(name);
+        git(
+            &p.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                path.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        check(&path)
+    };
+    assert_eq!(check(&p.root), (0, 0));
+    assert_eq!(sibling("reuse"), (1, 1));
+    let shared = p.temp.path().join("cache/diag/shared");
+    for path in files_of(&shared) {
+        if matches!(
+            path.extension().and_then(OsStr::to_str),
+            Some("rmeta" | "verdict")
+        ) {
+            let file = shared.join(path);
+            let len = fs::metadata(&file).unwrap().len();
+            fs::write(file, vec![0; len as usize]).unwrap();
+        }
+    }
+    // The first sibling has to compile. The next must see the repair.
+    assert_eq!(sibling("rebuild"), (0, 0));
+    assert_eq!(sibling("repaired"), (1, 1));
+}
+
+#[test]
 fn diag_reuses_upstream_rmeta_across_calls_and_worktrees_and_invalidates_new_modules() {
     let temp = tempfile::TempDir::new().unwrap();
     let repo = temp.path().join("repo");

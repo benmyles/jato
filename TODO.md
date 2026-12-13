@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Verify files added to a direct diagnostic by an edit, including Git files, directories skipped during discovery and external target files.
+- [x] Preserve upstream metadata stamps across repeated diagnostics and verify staged copies. Check that later worktrees can use a repaired pair and verdict.
+- [ ] Measure diagnostic cache reads across worktrees with frequent edits to dependencies. Separate time spent on metadata from target discovery and waiting for the compiler.
+
 - [x] Stop scoring eviction candidates when the next last-use time and entry ID cannot improve the batch. Check ties, legacy rows, recent entries and the scan limit.
 - [x] Compare deferred file close limits in both storage modes during repeated builds and on private copies of the same cache.
 - [ ] Measure how often eviction reaches the full window in production. Separate the cost of scoring from object retirement, sync and closing files.

@@ -47,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Older plans could carry a path-marked digest for a literal input.
 const CHECK_PLAN_VERSION: u32 = 8;
-use crate::command::DIAG_OVERRIDE_EPOCH;
+use crate::command::{DIAG_OVERRIDE_EPOCH, DIAG_RESULT_EPOCH};
 
 fn cargo_build_env() -> Digest {
     let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_ENV_EPOCH);
@@ -60,8 +60,6 @@ fn cargo_build_env() -> Digest {
     crate::command::hash_cargo_build_env(&mut h);
     *h.finalize().as_bytes()
 }
-const DIAG_RMETA_VERSION: u32 = 4;
-const DIAG_VERDICT_VERSION: u32 = 4;
 const DIAG_SLOW_GOAL_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 const PLAN_MAX_AGE_SECS: u64 = 14 * 86_400;
@@ -2775,7 +2773,14 @@ fn prune_diag_shared(shared_root: &Path, now: SystemTime, max_age: Duration) {
                 verdicts.push((mtime, meta.len(), path));
             } else {
                 let meta_path = path.with_extension("meta");
-                items.push((mtime, meta.len(), path, meta_path));
+                // Current readers refresh only the small sidecar. Older
+                // readers touched the payload. Respect either timestamp.
+                let recent = fs::symlink_metadata(&meta_path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .map_or(mtime, |at| mtime.max(at));
+                items.push((recent, meta.len(), path, meta_path));
             }
         }
     }
@@ -3930,13 +3935,13 @@ fn try_reuse_cached_rmeta(
     expected_fp: Digest,
     rmeta_dest: &Path,
     roots: (&Path, &Path),
-    stamps: &crate::stamps::StampCache,
+    store: &Store,
     editor_buffers: &BTreeMap<PathBuf, String>,
 ) -> Option<Digest> {
     let (workspace_root, effective_target) = roots;
     let raw = fs::read(meta_path).ok()?;
     let meta: DiagRmetaMeta = serde_json::from_slice(&raw).ok()?;
-    if meta.version != DIAG_RMETA_VERSION
+    if meta.version != DIAG_RESULT_EPOCH
         || meta.fingerprint != expected_fp
         || meta
             .location
@@ -3945,19 +3950,15 @@ fn try_reuse_cached_rmeta(
         return None;
     }
     for (rel, expected_d) in &meta.extra_sources {
-        if live_file_digest(workspace_root, rel, stamps, editor_buffers) != Some(*expected_d) {
+        if live_file_digest(workspace_root, rel, store.stamps(), editor_buffers)
+            != Some(*expected_d)
+        {
             return None;
         }
     }
-    let st = fs::symlink_metadata(rmeta_src).ok()?;
-    if !st.is_file() || st.len() != meta.rmeta_size {
-        return None;
-    }
-    if digest_file_fast(rmeta_src, stamps) != Some(meta.rmeta_digest) {
-        return None;
-    }
-    crate::cas::clone_or_copy_file(rmeta_src, rmeta_dest).ok()?;
-    crate::cas::touch_path_now(rmeta_src);
+    store.restore_diag_metadata(rmeta_src, rmeta_dest, meta.rmeta_size, meta.rmeta_digest)?;
+    // The sweeper groups the pair. Touching the payload on a hit would
+    // invalidate the stamp we just verified and force another full hash.
     crate::cas::touch_path_now(meta_path);
     Some(meta.rmeta_digest)
 }
@@ -3975,6 +3976,45 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Discovery may ignore an entire target or Git directory. A compiler
+/// dependency in the same directory is still an input, including one
+/// introduced after Cargo recorded the plan. Keep a single verified list
+/// for both cache records. Unrepresented external files prevent reuse.
+fn diagnostic_sources(
+    plan: &CheckPlan,
+    deps: &Depfile,
+    workspace: &Path,
+    target: &Path,
+    overlay: &Path,
+    stamps: &crate::stamps::StampCache,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+) -> Option<Vec<(PathBuf, Digest)>> {
+    if deps.indirect || deps.files.is_empty() {
+        return None;
+    }
+    let mut sources = Vec::with_capacity(deps.files.len());
+    for path in &deps.files {
+        if let Ok(rel) = path.strip_prefix(workspace) {
+            let digest = live_file_digest(workspace, rel, stamps, editor_buffers)?;
+            sources.push((rel.to_owned(), digest));
+            continue;
+        }
+        // Only a generated input actually present in the compiler plan
+        // is covered by the target digests in diag_unit_fingerprint.
+        let rel = path
+            .strip_prefix(target)
+            .or_else(|_| path.strip_prefix(overlay))
+            .ok()?;
+        if !rel.starts_with(plan.out_dir_rel.as_ref()?)
+            || !plan.target_deps.iter().any(|dep| dep.rel_path == rel)
+        {
+            return None;
+        }
+    }
+    sources.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    (!sources.is_empty()).then_some(sources)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn save_cached_rmeta(
     plan: &CheckPlan,
@@ -3985,9 +4025,8 @@ fn save_cached_rmeta(
     shared_root: &Path,
     workspace_root: &Path,
     effective_target: &Path,
-    overlay_target: &Path,
+    sources: Option<&[(PathBuf, Digest)]>,
     stamps: &crate::stamps::StampCache,
-    editor_buffers: &BTreeMap<PathBuf, String>,
     allow_shared: bool,
 ) -> Option<Digest> {
     let work_bytes = workspace_root.as_os_str().as_bytes();
@@ -3996,41 +4035,20 @@ fn save_cached_rmeta(
         scan::digest_file(rmeta_path, &[work_bytes, target_bytes]).ok()?;
     stamps.put(&rmeta_stamp, rmeta_digest);
 
-    if deps.indirect || deps.files.is_empty() {
+    let Some(sources) = sources else {
         return Some(rmeta_digest);
-    }
+    };
     let known: HashSet<&Path> = plan.sources.iter().map(|s| s.rel_path.as_path()).collect();
-    let mut target_dir_cache: HashMap<PathBuf, bool> = HashMap::new();
-    let mut extra_sources: Vec<(PathBuf, Digest)> = Vec::new();
-    for f in &deps.files {
-        let Ok(rel) = f.strip_prefix(workspace_root) else {
-            if f.starts_with(effective_target) || f.starts_with(overlay_target) {
-                continue;
-            }
-            // Out-of-workspace include*!() dependency: skip persisting to cache
-            // so edits outside the workspace can never produce a stale hit.
-            return Some(rmeta_digest);
-        };
-        if known.contains(rel)
-            || rel
-                .components()
-                .any(|c| c.as_os_str() == OsStr::new(".git"))
-            || is_inside_cargo_target_dir(f, workspace_root, &mut target_dir_cache)
-        {
-            continue;
-        }
-        let Some(d) = live_file_digest(workspace_root, rel, stamps, editor_buffers) else {
-            return Some(rmeta_digest);
-        };
-        extra_sources.push((rel.to_path_buf(), d));
-    }
-    extra_sources.sort_by(|a, b| a.0.cmp(&b.0));
-
+    let extra_sources = sources
+        .iter()
+        .filter(|(rel, _)| !known.contains(rel.as_path()))
+        .cloned()
+        .collect();
     let rmeta_size = rmeta_stamp.size;
     let portable = allow_shared && !deps.location_dependent && !names[0] && !names[1];
 
     let meta = DiagRmetaMeta {
-        version: DIAG_RMETA_VERSION,
+        version: DIAG_RESULT_EPOCH,
         fingerprint: fp,
         location: deps
             .location_dependent
@@ -4057,13 +4075,11 @@ fn save_cached_rmeta(
         let shard = shared_root.join(&hex[..2]);
         let shared_rmeta = shard.join(format!("{hex}.rmeta"));
         let shared_meta = shard.join(format!("{hex}.meta"));
-        if !shared_rmeta.is_file() || !shared_meta.is_file() {
-            if crate::cas::clone_or_copy_file(rmeta_path, &shared_rmeta).is_ok() {
-                let _ = write_atomic_bytes(&shared_meta, &meta_bytes);
-            }
-        } else {
-            crate::cas::touch_path_now(&shared_rmeta);
-            crate::cas::touch_path_now(&shared_meta);
+        // A compiler run can follow a rejected pair, even when both
+        // names exist. Replace the payload first. A concurrent reader
+        // can only accept it together with the matching sidecar digest.
+        if crate::cas::clone_or_copy_file(rmeta_path, &shared_rmeta).is_ok() {
+            let _ = write_atomic_bytes(&shared_meta, &meta_bytes);
         }
     }
 
@@ -4101,7 +4117,7 @@ fn try_reuse_cached_verdict(
     let raw = fs::read(verdict_path).ok()?;
     let json = crate::wire::decompress_record(&raw, 16 << 20).ok()?;
     let verdict: DiagVerdict = serde_json::from_slice(&json).ok()?;
-    if verdict.version != DIAG_VERDICT_VERSION
+    if verdict.version != DIAG_RESULT_EPOCH
         || verdict.fingerprint != expected_fp
         || verdict
             .location
@@ -4146,44 +4162,11 @@ fn save_cached_verdict(
     shared_root: &Path,
     workspace_root: &Path,
     effective_target: &Path,
-    overlay_target: &Path,
-    stamps: &crate::stamps::StampCache,
-    editor_buffers: &BTreeMap<PathBuf, String>,
+    dep_sources: Vec<(PathBuf, Digest)>,
     allow_shared: bool,
 ) {
-    if deps.indirect || deps.files.is_empty() {
-        return;
-    }
-    let mut target_dir_cache: HashMap<PathBuf, bool> = HashMap::new();
-    let mut dep_sources: Vec<(PathBuf, Digest)> = Vec::new();
-    for f in &deps.files {
-        let Ok(rel) = f.strip_prefix(workspace_root) else {
-            if f.starts_with(effective_target) || f.starts_with(overlay_target) {
-                continue;
-            }
-            // Out-of-workspace dependency: refuse to cache verdict so external
-            // edits can never produce a false pass.
-            return;
-        };
-        if rel
-            .components()
-            .any(|c| c.as_os_str() == OsStr::new(".git"))
-            || is_inside_cargo_target_dir(f, workspace_root, &mut target_dir_cache)
-        {
-            continue;
-        }
-        let Some(d) = live_file_digest(workspace_root, rel, stamps, editor_buffers) else {
-            return;
-        };
-        dep_sources.push((rel.to_path_buf(), d));
-    }
-    if dep_sources.is_empty() {
-        return;
-    }
-    dep_sources.sort_by(|a, b| a.0.cmp(&b.0));
-
     let verdict = DiagVerdict {
-        version: DIAG_VERDICT_VERSION,
+        version: DIAG_RESULT_EPOCH,
         fingerprint: fp,
         location: deps
             .location_dependent
@@ -4216,11 +4199,8 @@ fn save_cached_verdict(
         let hex = diag_fp_hex(&fp);
         let shard = shared_root.join(&hex[..2]);
         let shared_verdict = shard.join(format!("{hex}.verdict"));
-        if !shared_verdict.is_file() {
-            let _ = write_atomic_bytes(&shared_verdict, &encoded);
-        } else {
-            crate::cas::touch_path_now(&shared_verdict);
-        }
+        // Refresh a damaged record or one whose extra sources changed.
+        let _ = write_atomic_bytes(&shared_verdict, &encoded);
     }
 }
 
@@ -7249,7 +7229,7 @@ fn try_direct_diag(
                         fp,
                         &rmeta_dest,
                         (workspace_root, &effective_target),
-                        stamps,
+                        store,
                         editor_buffers,
                     )
                     .or_else(|| {
@@ -7264,7 +7244,7 @@ fn try_direct_diag(
                             fp,
                             &rmeta_dest,
                             (workspace_root, &effective_target),
-                            stamps,
+                            store,
                             editor_buffers,
                         )
                     });
@@ -7329,7 +7309,7 @@ fn try_direct_diag(
                                 fp,
                                 &rmeta_dest,
                                 (workspace_root, &effective_target),
-                                stamps,
+                                store,
                                 editor_buffers,
                             )
                             .or_else(|| {
@@ -7344,7 +7324,7 @@ fn try_direct_diag(
                                     fp,
                                     &rmeta_dest,
                                     (workspace_root, &effective_target),
-                                    stamps,
+                                    store,
                                     editor_buffers,
                                 )
                             });
@@ -7766,8 +7746,20 @@ fn try_direct_diag(
             // Share the complete read between metadata, verdict and file
             // coverage. A partial depfile cannot validate a cached answer.
             let deps = parse_depfile_sources(&item.depfile, workspace_root).unwrap_or_default();
+            let plan = plans[item.idx];
+            let fp = wave_fps.get(&item.idx).copied();
+            let sources = fp.and_then(|_| {
+                diagnostic_sources(
+                    plan,
+                    &deps,
+                    workspace_root,
+                    &effective_target,
+                    &overlay_target,
+                    stamps,
+                    editor_buffers,
+                )
+            });
             if item.success {
-                let plan = plans[item.idx];
                 let plan_extra: &[OsString] = if selected.contains(&item.idx) {
                     effective_extra_args(plan, extra_args)
                 } else {
@@ -7785,7 +7777,7 @@ fn try_direct_diag(
                 if item.rmeta_path.is_file() {
                     produced_rmeta.insert(plan.produced_stem.clone(), item.rmeta_path.clone());
                     let rmeta_digest = if !plan.test_harness
-                        && let Some(&fp) = wave_fps.get(&item.idx)
+                        && let Some(fp) = fp
                     {
                         save_cached_rmeta(
                             plan,
@@ -7796,9 +7788,8 @@ fn try_direct_diag(
                             &shared_rmeta_root,
                             workspace_root,
                             &effective_target,
-                            &overlay_target,
+                            sources.as_deref(),
                             stamps,
-                            editor_buffers,
                             editor_overlay.is_none(),
                         )
                     } else {
@@ -7808,43 +7799,25 @@ fn try_direct_diag(
                         produced_rmeta_digests.insert(plan.produced_stem.clone(), d);
                     }
                 }
-                if verdict_cache_enabled && let Some(&fp) = wave_fps.get(&item.idx) {
-                    save_cached_verdict(
-                        plan,
-                        fp,
-                        true,
-                        &item.raw_stderr,
-                        &deps,
-                        &overlay_cache,
-                        &shared_rmeta_root,
-                        workspace_root,
-                        &effective_target,
-                        &overlay_target,
-                        stamps,
-                        editor_buffers,
-                        editor_overlay.is_none(),
-                    );
-                }
+            }
+            if verdict_cache_enabled && let (Some(fp), Some(sources)) = (fp, sources) {
+                save_cached_verdict(
+                    plan,
+                    fp,
+                    item.success,
+                    &item.raw_stderr,
+                    &deps,
+                    &overlay_cache,
+                    &shared_rmeta_root,
+                    workspace_root,
+                    &effective_target,
+                    sources,
+                    editor_overlay.is_none(),
+                );
+            }
+            if item.success {
                 covered_files.extend(deps.files);
             } else {
-                let plan = plans[item.idx];
-                if verdict_cache_enabled && let Some(&fp) = wave_fps.get(&item.idx) {
-                    save_cached_verdict(
-                        plan,
-                        fp,
-                        false,
-                        &item.raw_stderr,
-                        &deps,
-                        &overlay_cache,
-                        &shared_rmeta_root,
-                        workspace_root,
-                        &effective_target,
-                        &overlay_target,
-                        stamps,
-                        editor_buffers,
-                        editor_overlay.is_none(),
-                    );
-                }
                 any_failed = true;
                 any_other_failed |= item.saw_other_error;
                 failed_other_errors.extend(item.other_errors);
@@ -9608,6 +9581,66 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_hits_refresh_the_pair_without_invalidating_the_content_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = Store::open_at(root.join("store")).unwrap();
+        let shared = root.join("shared");
+        let fp = [42; 32];
+        let hex = diag_fp_hex(&fp);
+        let file = shared.join(&hex[..2]).join(format!("{hex}.rmeta"));
+        let sidecar = file.with_extension("meta");
+        let dest = root.join("restored/lib.rmeta");
+        let digest = *blake3::hash(b"first").as_bytes();
+        let meta = DiagRmetaMeta {
+            version: DIAG_RESULT_EPOCH,
+            fingerprint: fp,
+            location: None,
+            rmeta_digest: digest,
+            rmeta_size: 5,
+            extra_sources: Vec::new(),
+        };
+        write_atomic_bytes(&file, b"first").unwrap();
+        write_atomic_bytes(&sidecar, &serde_json::to_vec(&meta).unwrap()).unwrap();
+        let age = Duration::from_secs(3600);
+        let past = SystemTime::now() - age * 2;
+        for path in [&sidecar, &file] {
+            File::open(path).unwrap().set_modified(past).unwrap();
+        }
+        let saved = Stamp::of(&fs::metadata(&file).unwrap());
+        let hit = || {
+            try_reuse_cached_rmeta(
+                &sidecar,
+                &file,
+                fp,
+                &dest,
+                (root, root),
+                &store,
+                &BTreeMap::new(),
+            )
+        };
+        for _ in 0..2 {
+            assert_eq!(hit(), Some(digest));
+            assert_eq!(fs::read(&dest).unwrap(), b"first");
+            assert_eq!(Stamp::of(&fs::metadata(&file).unwrap()), saved);
+            assert_eq!(store.stamps().get(&saved), Some(digest));
+        }
+        // Both shared and local pruning use the newer member of the pair.
+        prune_diag_shared(&shared, SystemTime::now(), age);
+        assert!(file.is_file() && sidecar.is_file());
+
+        // A same-size replacement with the old mtime must fail verification
+        // without publishing the bad bytes over the previous destination.
+        write_atomic_bytes(&file, b"other").unwrap();
+        File::open(&file).unwrap().set_modified(past).unwrap();
+        assert!(hit().is_none());
+        assert_eq!(fs::read(&dest).unwrap(), b"first");
+        File::open(&sidecar).unwrap().set_modified(past).unwrap();
+        prune_diag_shared(&shared, SystemTime::now(), age);
+        assert!(!file.exists() && !sidecar.exists());
+    }
 
     #[test]
     fn metadata_rescue_preserves_order_and_accounts_for_all_variants() {

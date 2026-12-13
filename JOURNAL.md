@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.96
+
+After recording both crates in a Git workspace, added an include to the selected crate or its dependency. Warmed a direct check twice and then changed only the included bytes. In five locations, 0.22.69 and the eviction prototype passed all ten checks while a clean Cargo check failed each one. Both tools caught the two edits in ordinary source directories.
+
+Collect one list of live inputs for upstream metadata and verdicts. A directory skipped during discovery can contain a compiler input. Accept an external target file only if it belongs to the generated files already protected by the plan. Advance the result epoch independently of plan and build records.
+
+A metadata hit touched the very file whose identity indexed its digest. Keep the file intact and refresh only its sidecar. Expire the pair by the newer timestamp. Check and stage from one open file, checking the staged bytes on the first read and whenever verification is required.
+
+In a private two-package Git project, damaged the shared metadata and verdict after a successful sibling hit. Three fresh worktrees rejected both results and compiled in turn. Publish portable results again when the compiler runs, even when both names still exist. After the fix the first worktree repaired both files and the next two hit.
+
+The corrected prototype agreed with clean Cargo in all 12 cases. Repeating with caches populated by the earlier binary gave the same result.
+
+Compared optimized binaries on Btrfs, x86_64 Linux, EPYC 9354 with 64 logical CPUs, Rust 1.100.1. Used one five-package Git workspace, separate dev targets and private caches, two Cargo jobs, no debug info or incremental state. Ran two warm-up pairs and 24 alternating pairs of direct file diagnostics per workload. Both binaries reused four 8.1 MB metadata files per check. Across edits to the last crate at load 142–146, median time fell from 170 to 127 ms. With no edits at load 144, median time fell from 20 to 10 ms and median logical reads from 32,539,857 to 23,400 bytes per process. An earlier prototype at load 155–163 had a higher edit median than the baseline (436 vs 372 ms), with the same 31 MiB reduction in reads on unchanged checks. Wall time varied widely.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 278 unit tests, 300 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.95
 
 Keep the best 64 eviction candidates in a heap. The index visits entries in last-use and ID order, and protection can only raise the score. Once the next plain key cannot displace the worst retained candidate, stop before consulting more output lists. Tests cover exact ties, large tagged and legacy entries, the fresh cutoff and the 2,048-entry window.

@@ -6,6 +6,16 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Repeated diagnostics in 0.22.96
+
+**Repeat a direct diagnostic if you relied on it after changing a newly included file inside a Git or target directory.** Through 0.22.95, an edit could introduce an include in a directory named `target`, a directory with `CACHEDIR.TAG`, or `.git`. A subsequent change to just that file could go unnoticed in the selected crate or one of its dependencies. The same applied to external target directories.
+
+Jato now verifies these workspace files and declines to cache results with external inputs outside the verified plan. Existing compiler plans and whole builds stay valid. Diagnostic results and upstream metadata warm up again.
+
+When `jato diag` reuses upstream metadata it now refreshes the small record beside the file. On Btrfs this lets another check reuse the verified digest without reading the entire file again. On other filesystems and with `JATO_VERIFY=1`, Jato checks the bytes of the staged copy before using it.
+
+A fresh compiler result also replaces damaged shared metadata and diagnostic results. Other worktrees can use the repair without clearing their caches.
+
 ## Cache eviction in 0.22.95
 
 When the cache fills, Jato considers up to 2,048 older entries and picks up to 64 at a time. The index writer now stops scanning as soon as it can prove that later entries cannot change the selection. The space budget, eviction order and protection for recent entries stay the same.
