@@ -155,6 +155,8 @@ Use `jato stats --target-dir DIR --json` to measure one Cargo target. The cache 
 
 Avoid deleting split debug files by age. A current executable can reference earlier `.dwo` names. `jato sweep --dry-run` previews eligible incremental sessions and scratch caches. Whole target removal requires coordination with every user of that target.
 
+From 0.22.55, pass `--exclude-target DIR` once per existing target to skip its incremental cleanup in a sweep. Use the same exclusions in the preview and the live command. Check `skipped_excluded` in JSON. A running program may have released its build locks. The flag resolves aliases, applies only to the exact target for this invocation and leaves normal scratch cache and overlay expiry in effect.
+
 For a scratch build on Linux, place its private `JATO_CACHE_DIR` under your private `TMPDIR`. Jato can expire its indexed objects after seven idle days on a later supervised build. Set `JATO_SCRATCH_MAX_AGE` in seconds on first use to choose the lifetime (0 opts out). From your usual cache, `jato sweep --dry-run --json` previews candidates under that `TMPDIR`. `jato stats` reports retired entries and object bytes unlinked. The project owns the lifetime of its Cargo targets.
 
 When Cargo prints `Finished` long before Jato returns, save `jato why --target-dir DIR` before another command replaces it. Where available, each `after Cargo` line measures from collection of Cargo’s exit status. Compare `join_recorders_ms` (pending compiler requests), `profile_lock_ms` (Cargo target contention), `verify_ms`, `flush_stores_ms`, `publish_build_ms` and `sweep_ms`. The phases are part of `post_cargo_ms`. Writer waits may overlap, so avoid adding them to the total.
@@ -164,6 +166,8 @@ On 0.22.46 or newer, if `flush_stores_ms` dominates, save `flush_pending`, `flus
 On 0.22.44 or newer, if `join_recorders_ms` dominates, save the final `unit recording`, `state recording` and `[state-links]` lines from a private `JATO_LOG`. Link preparation happens before the writer lock. Its `link_us` is already included in `publish_ms`. A concurrent publisher can save the incremental session for other checkouts while each build keeps its own outputs.
 
 On 0.22.53 or newer, a slow whole-build hit shows `reply_ms`, `sweep_ms` and `settle_ms` in the target report. If `maintenance_busy=true`, another publisher held the writer. The hit returned without updating recency or the target usage estimate. Leave the cache intact.
+
+From 0.22.55, the `after Cargo` line can also show `maintenance_busy=true`. Cleanup ran if due. The usage estimate can lag, and a new target can be missing from `jato stats` and `jato sweep` until a later build registers it. Required bookkeeping still goes through the writer.
 
 On 0.22.52 or newer, save `jato why --target-dir DIR` as soon as a slow build returns. The `index leases=` line shows the longest wait with its operation and the longest hold with its own operation. They can be different. The remaining times on that line describe the longest hold, in microseconds. For a slow publication, compare `begin_us`, `claim_us`, `check_us`, `insert_us`, `link_us`, `storage_us`, `commit_us`, `unlink_us` and `sync_us`. The line appears without tracing when a supervisor used the writer under the target lock. Upgrading from 0.22.51 keeps prior records eligible.
 

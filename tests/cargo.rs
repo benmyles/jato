@@ -379,6 +379,28 @@ fn first_git_restore_with_current_plans_needs_no_migration_writer() {
     success(p.command().args(["diag", "--no-fallback", "src/main.rs"]));
 }
 
+fn finishes_while_writer_is_busy(p: &Project, cmd: &mut Command) -> bool {
+    use std::os::fd::AsRawFd;
+    let gate = fs::OpenOptions::new()
+        .write(true)
+        .open(p.temp.path().join("cache/locks/index-writer.lock"))
+        .unwrap();
+    // SAFETY: the descriptor is open for writing at offset zero.
+    assert_eq!(
+        unsafe { libc::lockf(gate.as_raw_fd(), libc::F_TLOCK, 1) },
+        0
+    );
+    let mut child = cmd.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let returned = child.try_wait().unwrap();
+    drop(gate);
+    assert!(child.wait().unwrap().success());
+    returned.is_some()
+}
+
 #[test]
 fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
     if !observes() {
@@ -405,6 +427,12 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
         .lines()
         .filter(|line| line.contains("[index-writer] "))
         .collect();
+    assert!(
+        !writers
+            .iter()
+            .any(|line| line.contains("operation=target_usage ")),
+        "separate writer for a completed build: {log}"
+    );
     for (field, maximum) in [("wait_us=", "max_wait_us="), ("held_us=", "max_held_us=")] {
         let longest = writers
             .iter()
@@ -590,32 +618,15 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
 
     // No files need replacing. Even when cleanup is due the reply
     // must be delivered while a different publisher owns the writer.
-    use std::os::fd::AsRawFd;
-    let gate = fs::OpenOptions::new()
-        .write(true)
-        .open(p.temp.path().join("cache/locks/index-writer.lock"))
-        .unwrap();
-    // SAFETY: the descriptor is open for writing at offset zero.
-    assert_eq!(
-        unsafe { libc::lockf(gate.as_raw_fd(), libc::F_TLOCK, 1) },
-        0
+    let returned = finishes_while_writer_is_busy(
+        &p,
+        p.command()
+            .env("CARGO_TARGET_DIR", &restored)
+            .env("JATO_SWEEP_INTERVAL", "0")
+            .args(["build", "-q"]),
     );
-    let mut child = p
-        .command()
-        .env("CARGO_TARGET_DIR", &restored)
-        .env("JATO_SWEEP_INTERVAL", "0")
-        .args(["build", "-q"])
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let returned = child.try_wait().unwrap();
-    drop(gate);
-    assert!(child.wait().unwrap().success());
     let report = why(&restored);
-    assert!(returned.is_some(), "{report}");
+    assert!(returned, "{report}");
     assert!(report.contains("whole restore files=0/"), "{report}");
     assert!(report.contains("maintenance_busy=true"), "{report}");
     assert!(
@@ -672,6 +683,32 @@ fn compiler_only_checks_replace_the_previous_target_report_without_tracing() {
     assert!(!report.contains("Cargo build\n"), "{report}");
     assert!(report.contains("target_lock=uncontended"), "{report}");
     assert!(report.contains("[cargo] index leases="), "{report}");
+}
+
+#[test]
+fn a_warm_cargo_check_does_not_queue_to_report_incremental_usage() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let check = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_SWEEP_INTERVAL", "0").args(["check", "-q"]);
+        cmd
+    };
+    success(&mut check());
+    let returned = finishes_while_writer_is_busy(&p, &mut check());
+    let report =
+        String::from_utf8(success(p.command().args(["why", "--target-dir", "target"])).stdout)
+            .unwrap();
+    assert!(returned, "{report}");
+    assert!(
+        report
+            .lines()
+            .any(|line| line.contains("after Cargo post_cargo_ms=")
+                && line.contains("maintenance_busy=true")),
+        "{report}"
+    );
 }
 
 #[test]
@@ -12431,6 +12468,65 @@ fn scratch_cache_sweep_expires_only_registered_idle_objects() {
         after["counters"]["scratch_swept_bytes"].as_u64().unwrap()
             > candidate["object_bytes"].as_u64().unwrap()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_sweep_excludes_exact_targets_by_real_path_for_one_invocation() {
+    use std::time::{Duration, SystemTime};
+    let p = Project::whole();
+    let targets = ["qa build", "gate", "gate-peer"].map(|name| p.root.join(name));
+    let sessions = targets.each_ref().map(|target| {
+        success(
+            p.command()
+                .env("CARGO_TARGET_DIR", target)
+                .env("CARGO_INCREMENTAL", "1")
+                .args(["build", "--quiet"]),
+        );
+        let old = target.join("debug/incremental/previous-00000001a");
+        fs::create_dir_all(&old).unwrap();
+        fs::File::open(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(86_400))
+            .unwrap();
+        old
+    });
+    std::os::unix::fs::symlink(&targets[0], p.root.join("alias")).unwrap();
+    let sweep = |args: &[&str]| {
+        let out = success(p.command().args(["sweep", "--json"]).args(args));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    for bad in ["--dry-run", "nonexistent", "Cargo.toml"] {
+        let output = p
+            .command()
+            .args(["sweep", "--exclude-target", bad])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(sessions.iter().all(|s| s.exists()));
+    }
+    let flags = ["--exclude-target", "alias", "--exclude-target", "./gate"];
+    let mut preview = flags.to_vec();
+    preview.push("--dry-run");
+    let dry = sweep(&preview);
+    assert!(sessions.iter().all(|s| s.exists()));
+    let live = sweep(&flags);
+    for report in [dry, live] {
+        assert_eq!(report["total_dirs"], 1, "{report}");
+        let results = report["targets"].as_array().unwrap();
+        for (i, target) in targets.iter().enumerate() {
+            let path = target.canonicalize().unwrap();
+            let row = results
+                .iter()
+                .find(|r| r["path"] == path.to_str().unwrap())
+                .unwrap();
+            assert_eq!(row["skipped_excluded"], i < 2);
+            assert_eq!(row["skipped_busy"], false);
+            assert_eq!(sessions[i].exists(), i < 2);
+        }
+    }
+    assert_eq!(sweep(&[])["total_dirs"], 2);
+    assert!(sessions.iter().all(|s| !s.exists()));
 }
 
 #[cfg(target_os = "linux")]

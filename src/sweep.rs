@@ -1228,11 +1228,12 @@ pub struct TargetStorage {
     pub method: String,
 }
 
-/// Per-target result reported by `jato sweep [--dry-run] [--json]`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+/// Per-target result reported by `jato sweep`.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct TargetSweepEntry {
     pub path: String,
     pub skipped_busy: bool,
+    pub skipped_excluded: bool,
     pub skipped_locked_dirs: u64,
     pub dirs: u64,
     pub logical_bytes: u64,
@@ -1392,10 +1393,12 @@ pub fn measure_targets_storage(paths: &[PathBuf]) -> Vec<TargetStorage> {
 pub fn sweep_tracked_targets(
     store: &mut crate::cas::Store,
     dry_run: bool,
+    excluded: &HashSet<PathBuf>,
 ) -> anyhow::Result<SweepReport> {
     sweep_tracked_targets_at(
         store,
         dry_run,
+        excluded,
         keep_incremental(),
         incremental_grace(),
         incremental_max_age(),
@@ -1409,6 +1412,7 @@ pub fn sweep_tracked_targets(
 pub(crate) fn sweep_tracked_targets_at(
     store: &mut crate::cas::Store,
     dry_run: bool,
+    excluded: &HashSet<PathBuf>,
     keep: usize,
     grace: Duration,
     max_age: Option<Duration>,
@@ -1422,9 +1426,22 @@ pub(crate) fn sweep_tracked_targets_at(
     let ra_root_canon = fs::canonicalize(&ra_root).unwrap_or(ra_root);
     let stale_working_cutoff = now.checked_sub(Duration::from_secs(ORPHAN_WORKING_GRACE_SECS));
     let mut entries = Vec::with_capacity(paths.len());
+    const USAGE_BATCH: usize = 64;
+    let mut usage = Vec::new();
 
     for path in paths {
-        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        // A live program need not own a build lock. Honor explicit
+        // exclusions before opening any lock or scanning a profile.
+        let resolved = fs::canonicalize(&path);
+        if !excluded.is_empty() && resolved.as_ref().ok().is_none_or(|p| excluded.contains(p)) {
+            entries.push(TargetSweepEntry {
+                path: path.display().to_string(),
+                skipped_excluded: true,
+                ..Default::default()
+            });
+            continue;
+        }
+        let canon = resolved.unwrap_or_else(|_| path.clone());
         let effective_max_bytes = if canon.starts_with(&ra_root_canon) {
             ra_max_bytes
         } else {
@@ -1432,18 +1449,13 @@ pub(crate) fn sweep_tracked_targets_at(
         };
         let target_offset =
             crate::ofd_lock::key_offset("jato target lock v1", canon.as_os_str().as_bytes());
-        let Ok(Some(_target_lock)) =
+        let Ok(Some(target_lock)) =
             crate::ofd_lock::OfdLock::try_lock(&cache_dir, "targets", target_offset)
         else {
             entries.push(TargetSweepEntry {
                 path: path.display().to_string(),
                 skipped_busy: true,
-                skipped_locked_dirs: 0,
-                dirs: 0,
-                logical_bytes: 0,
-                exclusive_bytes: None,
-                remaining_dirs: 0,
-                remaining_bytes: 0,
+                ..Default::default()
             });
             continue;
         };
@@ -1467,12 +1479,7 @@ pub(crate) fn sweep_tracked_targets_at(
             entries.push(TargetSweepEntry {
                 path: path.display().to_string(),
                 skipped_busy: true,
-                skipped_locked_dirs: 0,
-                dirs: 0,
-                logical_bytes: 0,
-                exclusive_bytes: None,
-                remaining_dirs: 0,
-                remaining_bytes: 0,
+                ..Default::default()
             });
             continue;
         }
@@ -1582,13 +1589,23 @@ pub(crate) fn sweep_tracked_targets_at(
                 store.count("incremental_swept_dirs", actual_removed);
                 store.count("incremental_swept_bytes", actual_bytes);
             }
-            store.record_target_swept(&path, remaining_dirs, remaining_bytes);
+            if let Some(row) = store.measure_swept_target(&canon, remaining_dirs, remaining_bytes) {
+                usage.push(row);
+            }
         }
         drop(profile_locks);
+        drop(target_lock);
+        // Do not make a build wait for the sweep's bookkeeping. The
+        // files are already gone and the surviving sizes are only hints.
+        if usage.len() == USAGE_BATCH {
+            store.record_swept_targets(&usage);
+            usage.clear();
+        }
 
         entries.push(TargetSweepEntry {
             path: path.display().to_string(),
             skipped_busy: false,
+            skipped_excluded: false,
             skipped_locked_dirs,
             dirs: dirs_count,
             logical_bytes: reported_logical,
@@ -1598,6 +1615,7 @@ pub(crate) fn sweep_tracked_targets_at(
         });
     }
 
+    store.record_swept_targets(&usage);
     #[cfg(target_os = "linux")]
     if !dry_run {
         crate::diag::OVERLAYS.prune(&cache_dir, None);
@@ -2113,6 +2131,32 @@ mod tests {
     }
 
     #[test]
+    fn explicit_sweep_batches_target_updates_without_writing_during_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = crate::cas::Store::at(tmp.path().join("cache")).unwrap();
+        for i in 0..65 {
+            let target = tmp.path().join(format!("target-{i}"));
+            fs::create_dir_all(&target).unwrap();
+            store.record_target_swept(&target, 1, 1024);
+        }
+        let writes = |store: &crate::cas::Store| {
+            store
+                .stamps()
+                .read_counters()
+                .into_iter()
+                .find_map(|(name, count)| (name == "index_writes").then_some(count))
+                .unwrap_or(0)
+        };
+        let before = writes(&store);
+        let preview = sweep_tracked_targets(&mut store, true, &HashSet::new()).unwrap();
+        assert_eq!(preview.targets.len(), 65);
+        assert_eq!(writes(&store), before);
+        let report = sweep_tracked_targets(&mut store, false, &HashSet::new()).unwrap();
+        assert_eq!(report.targets.len(), 65);
+        assert_eq!(writes(&store) - before, 2);
+    }
+
+    #[test]
     fn sweep_tracked_targets_dry_run_skips_busy_and_live_deletes_only_idle() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join("cache");
@@ -2140,6 +2184,7 @@ mod tests {
         let dry = sweep_tracked_targets_at(
             &mut store,
             true,
+            &HashSet::new(),
             2,
             Duration::from_secs(3600),
             Some(Duration::from_secs(18 * 3600)),
@@ -2162,6 +2207,7 @@ mod tests {
         let live = sweep_tracked_targets_at(
             &mut store,
             false,
+            &HashSet::new(),
             2,
             Duration::from_secs(3600),
             Some(Duration::from_secs(18 * 3600)),

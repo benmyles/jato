@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-12 · Jato 0.22.55
+
+One shared sweep of 48 targets took 461 seconds. Samples showed both filesystem transaction waits and waits on the index writer. Each target waited separately to record its remaining usage while its profile and target locks were still held. Resolve target keys before taking the writer. Release each target before publishing up to 64 measurements together, check the old row before replacing it and run expiry once per batch. A preview makes no usage writes.
+
+An ordinary build waited 167 seconds to report target usage, then held the writer for 44 milliseconds. Include usage in the same transaction as required bookkeeping. When just recency or usage remains, try the writer once. The regression for a pending run marker, counter and measurement first counted two transactions, now one.
+
+In a paired check on the same Linux host and toolchain described below, a wrapper held Cargo at exit while a separate process took the private index writer for up to five seconds. Used a tiny Git project, dev profile, forced cleanup due and disabled whole builds. The first check and its unchanged repeat on 0.22.54 waited 4.91 and 4.84 seconds for the writer. Both development checks returned before unlock with `maintenance_busy=true`. A third check recorded usage after contention cleared. The built program printed 42 every time. One-minute load ranged from 231 to 247.
+
+In one paired run on x86_64 Linux 7.3.4, 64 logical CPUs, Btrfs and Rust 1.100.1, built a dev binary into nine targets per version in a Git project with private caches. Added one old session per target and held the ninth profile lock. While the index writer was occupied, the published 0.22.54 removed one old session and left seven other profiles available. The development build removed all eight eligible sessions and released all eight profiles. After releasing the writer, counted eight usage transactions and one respectively. All programs still printed the expected value. One-minute load was 195 to 201. This checks progress under contention. The shared sweep has not been repeated.
+
+The preview found eligible state under targets whose programs were still running. Protecting those targets with locks also delayed new builds. Accept repeated `--exclude-target DIR` options to leave exact targets out of incremental cleanup for one invocation. Resolve aliases before the walk and report exclusions separately from busy targets.
+
+One orphaned-output test hit its eight-second deadline for the whole suite. Four isolated repeats passed. Delaying just the following binary by nine seconds reproduced the timeout. Check with `waitid` that the pipe holder is still alive when the suite returns, keeping a separate thirty-second watchdog for hangs. The same delayed fixture passed. The original delay was not localized.
+
 ## 2026-12-12 · Jato 0.22.54
 
 After an edit, a diagnostic handed back to Cargo still failed on a missing include. Plain Cargo failed on that target too and passed on a clean one. The build script’s output path was still in its stdout. Moving aside just the script run marker made Cargo regenerate the file.

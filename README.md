@@ -6,7 +6,17 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.54
+## Upgrading to 0.22.55
+
+Keep existing caches. On a shared host, use `jato sweep --dry-run --exclude-target ./qa/target` to preview a sweep that leaves a particular target alone. Repeat `--exclude-target DIR` for each target to protect and use the same flags for the live sweep. A running program can outlive its build locks.
+
+The exclusion applies to that invocation's incremental cleanup. Jato resolves each existing directory, including symlink aliases, and skips the exact target before taking any build lock. Text output marks it `[excluded]` and JSON sets `skipped_excluded`. Other targets, scratch cache expiry, overlay cleanup and future commands keep their usual settings.
+
+An explicit sweep releases each target's locks before waiting to record usage. It writes up to 64 measurements together. If a target's recorded usage changed in the meantime, Jato keeps the newer record.
+
+After Cargo exits, Jato saves any incremental usage estimate alongside required bookkeeping. When only recency or usage needs updating and another process owns the writer, Jato skips the update. Look for `maintenance_busy=true` in the `after Cargo` line of `jato why --target-dir DIR`. Cleanup still runs when due. A new target may be missing from `jato stats` and explicit sweeps until a later build registers it.
+
+### Changes in 0.22.54
 
 If a check fails because a generated file disappeared, retry the check. When Jato finds a missing script output in a previous build in that target, it can ask Cargo to recheck the script. Look for `a recorded build script output is missing` in `jato why`. This needs a matching record and an unchanged Cargo run marker. Without them, a fresh target may still be necessary.
 
@@ -334,7 +344,7 @@ jato limit [SIZE|--unset]   # View or set the cache budget (e.g. `jato limit 100
 jato memory [SIZE|--unset]  # Set uncompressed hot-tier RAM budget on non-cloning filesystems (ext4)
 jato remote [URL|--unset]   # Configure a shared remote cache (`file://` or `http://`)
 jato gc [SIZE]              # Optional manual trim to a smaller size (not required for normal operation)
-jato sweep [--dry-run]      # Preview or reclaim idle incremental directories and scratch cache objects
+jato sweep [--dry-run] [--exclude-target DIR]...  # Preview or reclaim idle incremental directories and scratch cache objects
 ```
 
 The cache budget applies to indexed objects and their records. Diagnostic and direct-test overlays, the index files themselves, and Cargo targets also use disk space. A directory total from `du` can count cloned data more than once.

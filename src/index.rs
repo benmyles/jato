@@ -1519,7 +1519,7 @@ pub fn evict_entries(
 
 pub const MAX_TARGET_PATH_BYTES: usize = 1024;
 
-fn encode_target_path(target: &Path) -> Option<Vec<u8>> {
+pub fn encode_target_path(target: &Path) -> Option<Vec<u8>> {
     let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     let bytes = canonical.as_os_str().as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_TARGET_PATH_BYTES {
@@ -1553,35 +1553,40 @@ pub fn target_sweep_due(
     now_secs.saturating_sub(last_sweep) >= interval.as_secs() as i64
 }
 
+/// Only index operations belong under the writer lease. Callers resolve
+/// target names before admission and run expiry once per transaction.
 pub fn record_target(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
-    target: &Path,
+    key: &[u8],
     dirs: u64,
     bytes: u64,
     now_secs: i64,
     swept: bool,
 ) -> Result<()> {
-    let Some(key) = encode_target_path(target) else {
-        return Ok(());
-    };
     if dirs == 0 && bytes == 0 && !swept {
-        let _ = rw.del(tables.targets, &key)?;
+        let _ = rw.del(tables.targets, key)?;
     } else {
-        let prev_sweep = rw
-            .get(tables.targets, &key)?
-            .and_then(|v| {
-                (v.len() == 32).then(|| i64::from_le_bytes(v[24..32].try_into().unwrap()))
-            })
-            .unwrap_or(0);
-        let last_sweep = if swept { now_secs } else { prev_sweep };
+        let last_sweep = if swept {
+            now_secs
+        } else {
+            rw.get(tables.targets, key)?
+                .and_then(|v| {
+                    (v.len() == 32).then(|| i64::from_le_bytes(v[24..32].try_into().unwrap()))
+                })
+                .unwrap_or(0)
+        };
         let mut val = [0u8; 32];
         val[0..8].copy_from_slice(&dirs.to_le_bytes());
         val[8..16].copy_from_slice(&bytes.to_le_bytes());
         val[16..24].copy_from_slice(&now_secs.to_le_bytes());
         val[24..32].copy_from_slice(&last_sweep.to_le_bytes());
-        rw.put(tables.targets, &key, &val)?;
+        rw.put(tables.targets, key, &val)?;
     }
+    Ok(())
+}
+
+pub fn expire_targets(rw: &mut RwTxn<'_>, tables: &Tables, now_secs: i64) -> Result<()> {
     // Inline expiry of targets untouched for >7 days.
     let cutoff = now_secs - 7 * 86_400;
     let mut stale = Vec::new();

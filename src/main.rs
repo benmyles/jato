@@ -202,7 +202,9 @@ Usage
   jato memory [SIZE|--unset]       Set RAM budget for hot uncompressed tier & index cache
   jato remote [URL|--unset]        Read or set shared/remote cache (file:// or http://)
   jato gc [SIZE]                   Evict least-recently-used results to SIZE
-  jato sweep [--dry-run] [--json]  Sweep idle incremental dirs and registered scratch cache objects
+  jato sweep [--dry-run] [--json] [--exclude-target DIR]...
+                          Sweep idle incremental dirs and registered scratch cache objects
+                          Skip the named targets during incremental cleanup
   jato --version
 
 Examples
@@ -1871,17 +1873,35 @@ fn run() -> Result<i32> {
             }
         }
         Some("sweep") => {
-            let flags = &args[1..];
-            anyhow::ensure!(
-                flags
-                    .iter()
-                    .all(|s| matches!(s.to_str(), Some("--dry-run" | "--json"))),
-                "usage: jato sweep [--dry-run] [--json]"
-            );
-            let dry_run = flags.iter().any(|s| s == "--dry-run");
-            let json = flags.iter().any(|s| s == "--json");
+            let mut dry_run = false;
+            let mut json = false;
+            let mut excluded = std::collections::HashSet::new();
+            let mut flags = args[1..].iter();
+            while let Some(flag) = flags.next() {
+                match flag.to_str() {
+                    Some("--dry-run") => dry_run = true,
+                    Some("--json") => json = true,
+                    Some("--exclude-target") => {
+                        let dir = flags
+                            .next()
+                            .filter(|d| !d.as_encoded_bytes().starts_with(b"-"))
+                            .context("--exclude-target needs a directory")?;
+                        let dir = Path::new(dir);
+                        let canonical = dir.canonicalize().with_context(|| {
+                            format!("resolving excluded target {}", dir.display())
+                        })?;
+                        anyhow::ensure!(
+                            canonical.is_dir(),
+                            "expected a directory at {}",
+                            dir.display()
+                        );
+                        excluded.insert(canonical);
+                    }
+                    _ => bail!("usage: jato sweep [--dry-run] [--json] [--exclude-target DIR]..."),
+                }
+            }
             let mut store = Store::open()?;
-            let report = sweep::sweep_tracked_targets(&mut store, dry_run)?;
+            let report = sweep::sweep_tracked_targets(&mut store, dry_run, &excluded)?;
             if json {
                 return say(&format!("{}\n", serde_json::to_string_pretty(&report)?));
             }
@@ -1912,7 +1932,13 @@ fn run() -> Result<i32> {
                 );
             }
             for t in &report.targets {
-                if t.skipped_busy {
+                if t.skipped_excluded {
+                    let _ = writeln!(
+                        out,
+                        "  [excluded]                              {}",
+                        t.path.escape_debug()
+                    );
+                } else if t.skipped_busy {
                     let _ = writeln!(
                         out,
                         "  [busy]                                  {}",

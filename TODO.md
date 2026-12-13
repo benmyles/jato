@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [ ] Measure first-time target registrations delayed by a busy writer, recovery on the next build and the effect on incremental usage estimates.
+
+- [ ] Measure explicit sweep time on a loaded shared cache after batching usage updates. Separate the time spent measuring exclusive bytes, unlinking files and waiting to publish target statistics.
+
 - [ ] Measure missing script output checks on large diverged targets. Include nested builds, multiple profiles and a target whose previous records were evicted.
 
 - [ ] Measure how often missing generated inputs require a Cargo run because the live directory has extra files. Compare the cost of preserving a complete directory on large native builds with the cost of rebuilding.
@@ -48,6 +52,12 @@
 
 - [ ] Check direct test unit sharing on a cold sibling after a body edit. Verify the scanner’s per-path flags, stderr, source guards and materialized dependencies before sharing a compiled unit.
 - [ ] Measure the cost of repeated test execution across locations. Keep the location and caller’s literal strings observable to tests.
+
+## 0.22.55
+
+- [x] Save usage after Cargo with required bookkeeping. Let optional recency and usage wait for the next opportunity when the writer is busy. Cover a warm check and required counters and run markers.
+- [x] Release Cargo and Jato target locks before waiting for the writer during an explicit sweep. Batch usage records, skip rows changed since measurement and test the batch boundary.
+- [x] Exclude named targets from a single sweep without reserving their build locks. Cover aliases, repeated options, invalid arguments, previews and the following unrestricted invocation.
 
 ## 0.22.53
 

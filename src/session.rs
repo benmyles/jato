@@ -1716,13 +1716,7 @@ struct LockedTarget {
 }
 
 impl LockedTarget {
-    fn sweep(&self, store: &mut Store) {
-        if let Some(usage) = self.sweep_usage(store) {
-            store.record_target_swept(&self.canonical, usage.remaining_dirs, usage.remaining_bytes);
-        }
-    }
-
-    fn sweep_usage(&self, store: &mut Store) -> Option<crate::sweep::SweepSummary> {
+    fn sweep_usage(&self, store: &mut Store) -> Option<(&Path, u64, u64)> {
         self.canonical.parent()?;
         // Only extend automatic tracking to directories Cargo has marked.
         // A command may have failed before creating the requested target.
@@ -1732,7 +1726,8 @@ impl LockedTarget {
         {
             return None;
         }
-        crate::sweep::maybe_sweep_target(&self.canonical, store)
+        let usage = crate::sweep::maybe_sweep_target(&self.canonical, store)?;
+        Some((&self.canonical, usage.remaining_dirs, usage.remaining_bytes))
     }
 }
 
@@ -1802,17 +1797,9 @@ fn finish_hit(
     lookup_done: Instant,
 ) {
     let replied = Instant::now();
-    let usage = target_lock.and_then(|target| {
-        target.sweep_usage(store).map(|s| {
-            (
-                target.canonical.as_path(),
-                s.remaining_dirs,
-                s.remaining_bytes,
-            )
-        })
-    });
+    let usage = target_lock.and_then(|target| target.sweep_usage(store));
     let swept = Instant::now();
-    let busy = store.settle_hit(usage);
+    let busy = store.settle_build(usage);
     let finished = Instant::now();
     crate::why::build_event(
         job.name(),
@@ -2009,6 +1996,16 @@ impl AfterCargo<'_> {
         );
     }
 
+    fn finish(&mut self, target_lock: Option<&LockedTarget>, store: &mut Store) {
+        let usage = target_lock.and_then(|target| target.sweep_usage(store));
+        self.mark("sweep");
+        let busy = store.settle_build(usage);
+        self.mark("settle");
+        if busy {
+            self.phases.push_str(" maintenance_busy=true");
+        }
+    }
+
     fn mark(&mut self, phase: &str) {
         use std::fmt::Write;
         let now = Instant::now();
@@ -2150,12 +2147,7 @@ fn supervise_unwatched(
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     after.mark("join_recorders");
     after.flush_stores(&server);
-    if let Some(target) = target_lock {
-        target.sweep(&mut store);
-    }
-    after.mark("sweep");
-    store.settle();
-    after.mark("settle");
+    after.finish(target_lock, &mut store);
     Ok(command::exit_code(status))
 }
 
@@ -2849,12 +2841,7 @@ fn supervise(
     after.mark("publish_build");
     let ready_exec = parts.ready_exec.take();
     drop(parts);
-    if let Some(target) = target_lock {
-        target.sweep(&mut store);
-    }
-    after.mark("sweep");
-    store.settle();
-    after.mark("settle");
+    after.finish(target_lock, &mut store);
     Ok(Supervised::Ran(ran.code, ready_exec))
 }
 

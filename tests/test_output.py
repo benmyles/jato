@@ -161,17 +161,28 @@ def run_test(name, workers="2", limit="32768", exit_code=1, cmd=args, **extra):
                 pass
 
 
+# The deadline covers every remaining binary, Cargo and cache bookkeeping.
+# Prove progress with the live writer itself. A zombie passes kill(pid, 0).
+SUITE_TIMEOUT = 30
+
+
+def finish_with_live_writer(proc, holder):
+    output = proc.communicate(timeout=SUITE_TIMEOUT)
+    status = os.waitid(os.P_PID, holder, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    assert status is None, f"pipe holder exited before the suite finished: {status}"
+    return output
+
+
 cases = [("0", "32768", 1), ("2", "32768", 1), ("2", "0", 1), ("2", "32768", 0)]
 for i, (workers, limit, exit_code) in enumerate(cases):
     with run_test(f"pid-{i}", workers, limit, exit_code) as (proc, holder, marker):
         started = time.monotonic()
-        stdout, stderr = proc.communicate(timeout=8)
+        stdout, stderr = finish_with_live_writer(proc, holder)
         elapsed = time.monotonic() - started
         assert (proc.returncode == 0) == (exit_code == 0), (proc.returncode, stdout, stderr)
         assert b"before test exit: stdout" in stdout and b"before test exit: stderr" in stderr
         assert b"next test binary ran" in stdout, stdout
         assert b"a_orphan" in stderr and f"sleep (pid {holder})".encode() in stderr, stderr
-        os.kill(holder, 0)
         print(f"parallel={workers} observe={limit} test_exit={exit_code} elapsed_after_exit={elapsed:.3f}s", flush=True)
 
 def counters():
@@ -184,7 +195,7 @@ before = counters()
 for _ in range(2):
     with run_test("cache-probe", exit_code=0, cmd=[jato, "test", "--test", "a_orphan"],
                   JATO_CACHE_TESTS="1") as (proc, holder, marker):
-        out, err = proc.communicate(timeout=8)
+        out, err = finish_with_live_writer(proc, holder)
         assert proc.returncode == 0 and f"sleep (pid {holder})".encode() in err, (out, err)
 after = counters()
 for name, delta in [("test_miss", 2), ("test_uncacheable", 2), ("test_hit", 0), ("test_stored", 0)]:
@@ -215,12 +226,12 @@ with run_test("helper-pid", NEXT_GATE=str(gate)) as (proc, holder, marker):
     gate.touch()
     # The helper is already gone. Allow the same time for suite shutdown
     # as the other cases, including Cargo and cache bookkeeping.
-    out, err = proc.communicate(timeout=8)
+    out, err = proc.communicate(timeout=SUITE_TIMEOUT)
     assert proc.returncode != 0 and b"next test binary ran" in out, (out, err)
 
 for case in ("tail", "steady"):
     with run_test(f"pid-{case}", PIPE_CASE=case) as (proc, holder, marker):
-        out, err = proc.communicate(timeout=8)
+        out, err = proc.communicate(timeout=SUITE_TIMEOUT)
         assert proc.returncode != 0 and b"next test binary ran" in out
         assert b"A" * (192 * 1024) in out and b"B" * (192 * 1024) in err
         if case == "tail":

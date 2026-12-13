@@ -773,6 +773,16 @@ pub(crate) struct FlushStats {
     pub failed: usize,
 }
 
+/// A measurement taken while the target is locked. Keep the complete old
+/// row (including both activity times) to detect intervening publishers.
+pub(crate) struct SweptTarget {
+    key: Vec<u8>,
+    previous: Option<[u8; 32]>,
+    dirs: u64,
+    bytes: u64,
+    at: i64,
+}
+
 pub struct Store {
     env: Env,
     tables: Tables,
@@ -2399,8 +2409,64 @@ impl Store {
         self.record_target_incremental_inner(target, dirs, bytes, false);
     }
 
+    #[cfg(test)]
     pub fn record_target_swept(&mut self, target: &Path, dirs: u64, bytes: u64) {
         self.record_target_incremental_inner(target, dirs, bytes, true);
+    }
+
+    pub(crate) fn measure_swept_target(
+        &self,
+        canonical: &Path,
+        dirs: u64,
+        bytes: u64,
+    ) -> Option<SweptTarget> {
+        let key = canonical.as_os_str().as_encoded_bytes();
+        if key.is_empty() || key.len() > index::MAX_TARGET_PATH_BYTES {
+            return None;
+        }
+        let ro = self.env.begin_ro().ok()?;
+        let previous = match ro.get(self.tables.targets, key).ok()? {
+            Some(row) => Some(row.try_into().ok()?),
+            None => None,
+        };
+        Some(SweptTarget {
+            key: key.to_vec(),
+            previous,
+            dirs,
+            bytes,
+            at: now() / 1_000_000,
+        })
+    }
+
+    pub(crate) fn record_swept_targets(&self, targets: &[SweptTarget]) {
+        if targets.is_empty() {
+            return;
+        }
+        if let Err(err) = (|| -> Result<()> {
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, "target_usage")?;
+            for target in targets {
+                // A build or another sweep can finish after we release the
+                // profile and target locks. Keep its accounting intact.
+                if wg.tx.get(self.tables.targets, &target.key)?
+                    != target.previous.as_ref().map(|row| row.as_slice())
+                {
+                    continue;
+                }
+                index::record_target(
+                    &mut wg.tx,
+                    &self.tables,
+                    &target.key,
+                    target.dirs,
+                    target.bytes,
+                    target.at,
+                    true,
+                )?;
+            }
+            index::expire_targets(&mut wg.tx, &self.tables, now() / 1_000_000)?;
+            wg.commit_synced(&self.env, &self.stamps)
+        })() {
+            crate::command::log("sweep", format_args!("could not record usage: {err:#}"));
+        }
     }
 
     fn record_target_incremental_inner(
@@ -2410,18 +2476,14 @@ impl Store {
         bytes: u64,
         swept: bool,
     ) {
+        let Some(key) = index::encode_target_path(target) else {
+            return;
+        };
         let now_secs = now() / 1_000_000;
         let _ = (|| -> Result<()> {
             let mut wg = WriteGuard::begin(&self.env, &self.dir, "target_usage")?;
-            index::record_target(
-                &mut wg.tx,
-                &self.tables,
-                target,
-                dirs,
-                bytes,
-                now_secs,
-                swept,
-            )?;
+            index::record_target(&mut wg.tx, &self.tables, &key, dirs, bytes, now_secs, swept)?;
+            index::expire_targets(&mut wg.tx, &self.tables, now_secs)?;
             wg.commit_synced(&self.env, &self.stamps)
         })();
     }
@@ -4707,48 +4769,60 @@ impl Store {
         self.flush();
     }
 
-    /// A whole hit has already delivered its files. Recency and the
-    /// sweep timestamp can wait for the next hit if another process is
-    /// publishing. Never discard a counter or a marker for a real run.
-    /// Return whether the writer was busy.
-    pub fn settle_hit(&mut self, usage: Option<(&Path, u64, u64)>) -> bool {
-        if !self.counts.is_empty() || !self.noted.is_empty() {
-            if let Some((target, dirs, bytes)) = usage {
-                self.record_target_swept(target, dirs, bytes);
-            }
-            self.settle();
+    /// A completed command can defer recency and sweep hints when the
+    /// writer is busy. A counter or run marker requires a commit. Include
+    /// any usage update in that same transaction and retry bookkeeping on
+    /// drop if the commit fails. Return whether we skipped optional work.
+    pub fn settle_build(&mut self, usage: Option<(&Path, u64, u64)>) -> bool {
+        let usage = usage.and_then(|(target, dirs, bytes)| {
+            Some((index::encode_target_path(target)?, dirs, bytes))
+        });
+        if usage.is_none() && self.pending_updates() == 0 {
             return false;
         }
-        if usage.is_none() && self.used.is_empty() {
-            return false;
-        }
-        // Take the hints out before trying the lock. Drop must not
-        // silently queue for the same writer if this attempt loses.
-        let used = std::mem::take(&mut self.used);
+        let required = !self.counts.is_empty() || !self.noted.is_empty();
         let result = (|| -> Result<bool> {
-            let Some(mut wg) = WriteGuard::try_begin(&self.env, &self.dir, "hit_usage")? else {
-                return Ok(true);
+            let mut wg = if required {
+                WriteGuard::begin(&self.env, &self.dir, "bookkeeping")?
+            } else {
+                let Some(writer) = WriteGuard::try_begin(&self.env, &self.dir, "hit_usage")? else {
+                    return Ok(true);
+                };
+                writer
             };
             let time = now();
-            if let Some((target, dirs, bytes)) = usage {
+            index::write_bookkeeping(
+                &mut wg.tx,
+                &self.tables,
+                &self.counts,
+                &self.used,
+                &self.noted,
+                time,
+            )?;
+            if let Some((key, dirs, bytes)) = usage {
                 index::record_target(
                     &mut wg.tx,
                     &self.tables,
-                    target,
+                    &key,
                     dirs,
                     bytes,
                     time / 1_000_000,
                     true,
                 )?;
-            }
-            for key in &used {
-                index::touch_entry(&mut wg.tx, &self.tables, key, time)?;
+                index::expire_targets(&mut wg.tx, &self.tables, time / 1_000_000)?;
             }
             wg.commit_synced(&self.env, &self.stamps)?;
             Ok(false)
         })();
+        // Never retry an optional update in Drop. Doing so would silently
+        // queue for the very writer we stepped around.
+        if !required || result.is_ok() {
+            self.counts.clear();
+            self.noted.clear();
+            self.used.clear();
+        }
         result.unwrap_or_else(|e| {
-            crate::command::log("cache", format_args!("could not record hit usage: {e:#}"));
+            crate::command::log("cache", format_args!("could not settle build: {e:#}"));
             false
         })
     }
@@ -5109,7 +5183,7 @@ fn noted_in(ro: &crate::mdbx::RoTxn<'_>, tables: &Tables, name: &[u8]) -> Option
 impl Drop for Store {
     fn drop(&mut self) {
         if self.standalone_probe {
-            self.settle_hit(None);
+            self.settle_build(None);
         } else {
             self.flush();
         }
@@ -6312,6 +6386,61 @@ mod tests {
     }
 
     #[test]
+    fn delayed_sweep_preserves_updated_created_and_deleted_target_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::at(root.path().join("cache")).unwrap();
+        let paths = ["changed", "added", "deleted", "unchanged"].map(|name| {
+            let p = root.path().join(name);
+            fs::create_dir_all(&p).unwrap();
+            p.canonicalize().unwrap()
+        });
+        for i in [0, 2, 3] {
+            store.record_target_incremental(&paths[i], 3, 3072);
+        }
+        let batch = paths
+            .each_ref()
+            .map(|p| store.measure_swept_target(p, 1, 1024).unwrap());
+        // Builds start after the walk releases its locks but before the
+        // writer is available. Only the last target still has its old row.
+        store.record_target_incremental(&paths[0], 4, 4096);
+        store.record_target_incremental(&paths[1], 5, 5120);
+        store.record_target_incremental(&paths[2], 0, 0);
+        store.record_swept_targets(&batch);
+        let ro = store.env.begin_ro().unwrap();
+        for (i, n) in [4, 5, 0, 1].into_iter().enumerate() {
+            let rows = store.target_records(&ro, Some(&paths[i])).unwrap();
+            if n == 0 {
+                assert!(rows.is_empty());
+            } else {
+                assert_eq!((rows[0].dirs, rows[0].bytes), (n, n * 1024));
+            }
+            assert_eq!(
+                index::target_sweep_due(&ro, &store.tables, &paths[i], Duration::from_secs(3600)),
+                i != 3
+            );
+        }
+    }
+
+    #[test]
+    fn required_bookkeeping_and_sweep_usage_take_one_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::at(root.path().join("cache")).unwrap();
+        let target = root.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        let before = store.data_version();
+        store.note_now(&[13; 32]);
+        store.count("test_unmapped", 3);
+        assert!(!store.settle_build(Some((&target, 12, 4096))));
+        assert_eq!(store.data_version(), before + 1);
+        assert_eq!(store.pending_updates(), 0);
+        assert!(store.seconds_since_note(&[13; 32]).is_some());
+        assert!(!store.target_sweep_due(&target, Duration::from_secs(300)));
+        let ro = store.env.begin_ro().unwrap();
+        let rows = store.target_records(&ro, None).unwrap();
+        assert_eq!((rows[0].dirs, rows[0].bytes), (12, 4096));
+    }
+
+    #[test]
     fn whole_hit_can_skip_busy_usage_and_retries_after_contention() {
         use crate::ofd_lock::OfdLock;
         let root = tempfile::tempdir().unwrap();
@@ -6321,18 +6450,18 @@ mod tests {
         let interval = Duration::from_secs(300);
         let usage = Some((target.as_path(), 12, 4096));
         let gate = OfdLock::lock(&dir, "index-writer", 0).unwrap();
-        assert!(!store.settle_hit(None));
+        assert!(!store.settle_build(None));
         store.touch(&[7; 32]);
-        assert!(store.settle_hit(None));
+        assert!(store.settle_build(None));
         store.touch(&[8; 32]);
         store.count("build_hit", 1);
-        assert!(store.settle_hit(usage));
+        assert!(store.settle_build(usage));
         assert_eq!(store.pending_updates(), 0);
         assert!(store.target_sweep_due(&target, interval));
         drop(gate);
         let before = store.data_version();
         store.touch(&[8; 32]);
-        assert!(!store.settle_hit(usage));
+        assert!(!store.settle_build(usage));
         assert_eq!(store.data_version(), before + 1);
         assert!(!store.target_sweep_due(&target, interval));
         assert!(
@@ -6345,7 +6474,7 @@ mod tests {
 
         store.note_now(&[9; 32]);
         store.count("test_unmapped", 3);
-        assert!(!store.settle_hit(None));
+        assert!(!store.settle_build(None));
         assert_eq!(store.pending_updates(), 0);
         assert!(store.seconds_since_note(&[9; 32]).is_some());
         let ro = store.env.begin_ro().unwrap();
