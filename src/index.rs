@@ -16,7 +16,7 @@ use crate::mdbx::{Dbi, Env, Geometry, RoTxn, RwTxn};
 use crate::ofd_lock::OfdLock;
 use crate::scan::Digest;
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -1557,16 +1557,28 @@ fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(D
     let cutoff = now_us - 60_000_000;
 
     let mut cur = rw.scan(tables.entries_by_lru)?;
-    let mut window = Vec::with_capacity(EVICT_WINDOW);
+    let mut batch = BinaryHeap::<(i64, u64, &[u8])>::with_capacity(EVICT_BATCH);
+    let mut examined = 0;
     let mut item = cur.first()?;
     while let Some((k, v)) = item {
         if k.len() == 16 && (v.len() == 72 || v.len() == 80) {
-            let entry_used = u64::from_be_bytes(k[0..8].try_into().unwrap()) as i64;
+            let entry_used =
+                u64::from_be_bytes(k[0..8].try_into().unwrap()).min(i64::MAX as u64) as i64;
             let id = u64::from_be_bytes(k[8..16].try_into().unwrap());
+            // The index is ordered by (used, id). Every bonus is
+            // nonnegative. Once the next unadjusted key cannot beat
+            // the worst retained score, neither can any later key.
+            if batch.len() == EVICT_BATCH
+                && batch
+                    .peek()
+                    .is_some_and(|&(score, last, _)| (entry_used, id) >= (score, last))
+            {
+                break;
+            }
             let score = if entry_used >= cutoff {
                 // All later rows are fresh too. They already follow in
                 // (used, id) order, after every older candidate.
-                if window.len() >= EVICT_BATCH {
+                if batch.len() == EVICT_BATCH {
                     break;
                 }
                 entry_used.saturating_add(FRESH_FLOOR_US)
@@ -1605,19 +1617,22 @@ fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(D
                     .min(MAX_DENSITY_BONUS_US as u128) as i64;
                 entry_used.saturating_add(bonus)
             };
-            window.push((score, id, v));
-            if window.len() == EVICT_WINDOW {
+            if batch.len() < EVICT_BATCH {
+                batch.push((score, id, v));
+            } else if let Some(mut worst) = batch.peek_mut()
+                && (score, id) < (worst.0, worst.1)
+            {
+                *worst = (score, id, v);
+            }
+            examined += 1;
+            if examined == EVICT_WINDOW {
                 break;
             }
         }
         item = cur.next()?;
     }
-    if window.len() > EVICT_BATCH {
-        window.select_nth_unstable_by_key(EVICT_BATCH, |&(score, id, _)| (score, id));
-        window.truncate(EVICT_BATCH);
-    }
-    window.sort_unstable_by_key(|&(score, id, _)| (score, id));
-    Ok(window
+    Ok(batch
+        .into_sorted_vec()
         .into_iter()
         .map(|(_, _, v)| (v[..32].try_into().unwrap(), v[32..64].try_into().unwrap()))
         .collect())
@@ -1973,6 +1988,83 @@ mod tests {
         let batch = eviction_batch(&rw, &tables, 60_000_003)?;
         let order: Vec<_> = batch.iter().map(|(key, _)| key[0]).collect();
         assert_eq!(order, [5, 1, 2, 3, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn eviction_matches_the_full_window_across_ties_and_late_candidates() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let mut expected = Vec::new();
+        // Insert out of LRU order. Scores use the same timestamp unit as
+        // the index. One MiB gives a second per millisecond, with costs floored at one.
+        for id in 1u64..=2100 {
+            let n = id * 31 % 2100;
+            let used = (n as i64 / 8 + 1) * 1_000_000;
+            let cost = if n < 64 { 15 } else { (n * 73 % 37) as i64 };
+            let key = *blake3::hash(&id.to_le_bytes()).as_bytes();
+            let recipe = [42; 32];
+            rw.put(
+                tables.entries_by_lru,
+                &lru_idx_key(used, id),
+                &lru_idx_val(&key, &recipe, cost, 1 << 20),
+            )?;
+            expected.push((used, id, cost, key, recipe));
+        }
+        expected.sort_unstable();
+        expected.truncate(2048);
+        expected.sort_unstable_by_key(|&(used, id, cost, ..)| (used + cost.max(1) * 1_000_000, id));
+        let chosen = eviction_batch(&rw, &tables, 1_000_000_000)?;
+        assert_eq!(
+            chosen,
+            expected
+                .into_iter()
+                .take(EVICT_BATCH)
+                .map(|(_, _, _, key, recipe)| (key, recipe))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn eviction_stops_only_after_ties_and_respects_the_window_limit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let put = |rw: &mut RwTxn<'_>, id, used, ms, bytes| {
+            rw.put(
+                tables.entries_by_lru,
+                &lru_idx_key(used, id),
+                &lru_idx_val(&[id as u8; 32], &[0; 32], ms, bytes),
+            )
+        };
+        let ids = |rw: &RwTxn<'_>| -> Result<Vec<_>> {
+            Ok(eviction_batch(rw, &tables, 100_000_000)?
+                .into_iter()
+                .map(|(key, _)| key[0])
+                .collect())
+        };
+        // The first 64 scores tie at two seconds. A later zero-bonus
+        // entry ties that score but wins on its smaller id.
+        for id in 2..=65 {
+            put(&mut rw, id, 1_000_000, 1, 1 << 20)?;
+        }
+        put(&mut rw, 1, 2_000_000, 1, 2 << 20)?;
+        assert_eq!(ids(&rw)?, (1..=64).collect::<Vec<_>>());
+
+        // Give all 2048 in-window entries the same bonus. The cheaper
+        // 2049th entry must wait for another batch.
+        for id in 1..=2048 {
+            let used = match id {
+                1 => 2_000_000,
+                2..=65 => 1_000_000,
+                _ => 3_000_000,
+            };
+            put(&mut rw, id, used, 100, 1 << 20)?;
+        }
+        put(&mut rw, 2049, 3_000_000, 1, 1 << 20)?;
+        assert_eq!(ids(&rw)?, (2..=65).collect::<Vec<_>>());
         Ok(())
     }
 

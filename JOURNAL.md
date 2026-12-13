@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.95
+
+Keep the best 64 eviction candidates in a heap. The index visits entries in last-use and ID order, and protection can only raise the score. Once the next plain key cannot displace the worst retained candidate, stop before consulting more output lists. Tests cover exact ties, large tagged and legacy entries, the fresh cutoff and the 2,048-entry window.
+
+Compared three optimized scans on x86_64 Linux, Btrfs, EPYC 9354 with 64 logical CPUs, load 126–131. Rotated all six orders over 24 rounds of 40 scans on each of seven synthetic indexes with 2,148 entries. All chose identical batches in order. For mixed entries spaced 250 ms apart the median fell from 124 to 13 µs per scan. With large entries spaced 25 ms apart it fell from 509 to 45 µs. With uniform costs and one timestamp it went from 72 to 64 µs. These are selection times only.
+
+In a 198-package Git workspace with a private cache, dev profile, four jobs and incremental off, lowered the budget below the initial build size after the entries aged. Checked the executable after each of 12 edits and a build in an empty target. All matched. The final count was 278 evictions and the cache stayed within budget.
+
+Kept the deferred-close limit at 64. In 144 private trim trials on the same host, increasing it to 1,024 reduced median writer time for 532 files but increased total time in packed storage. Then alternated limits on a Cargo project whose build script wrote 512 files per edit. For six large trims per limit and mode, median elapsed time rose from 621 to 853 ms in automatic storage and fell from 1,684 to 1,316 ms in packed storage. Sync time varied widely. Load ranged from 90 to 173 on copied caches and the median was 77–94 during repeated builds.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 276 unit tests, 298 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.94
 
 A single ready notification on startup left a short reference query waiting. A failed load could produce an empty success. Accept the first ready status for the initial workspace and retain the extra guard for folders added to an existing backend. Reject unsuccessful analysis and retry replies across reloads. Tell the CLI where a queued request waits.

@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Cache eviction in 0.22.95
+
+When the cache fills, Jato considers up to 2,048 older entries and picks up to 64 at a time. The index writer now stops scanning as soon as it can prove that later entries cannot change the selection. The space budget, eviction order and protection for recent entries stay the same.
+
 ## Code navigation in 0.22.94
 
 `jato refs`, `def`, `hover` and workspace symbol searches wait for rust-analyzer to finish loading the workspace. If loading fails, Jato shows the error. It retries when a reload invalidates a reply. The first workspace can be ready immediately, even if rust-analyzer sends no preceding busy notification.

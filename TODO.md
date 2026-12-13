@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Stop scoring eviction candidates when the next last-use time and entry ID cannot improve the batch. Check ties, legacy rows, recent entries and the scan limit.
+- [x] Compare deferred file close limits in both storage modes during repeated builds and on private copies of the same cache.
+- [ ] Measure how often eviction reaches the full window in production. Separate the cost of scoring from object retirement, sync and closing files.
+
 - [x] Let the first workspace become ready immediately. Check analysis errors and reloads before accepting CLI navigation replies, and report queued requests and timeout stages.
 - [ ] Separate rust-analyzer startup, workspace analysis and request processing on a large cold worktree. Check what happens to a daemon started from a short-lived job.
 
