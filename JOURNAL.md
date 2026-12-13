@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.99
+
+Sort at least 1,024 distinct object keys in place before queuing for publication. The references in the local index can be visited in key order without changing manifests, accounting tags or cache keys. A link claimed under the writer already proved the object row was absent. Reuse that check. When a concurrent eviction removes 64 or more objects, index the missing keys and scan the staged files and outputs once each. Retain the first matching output and first available slot. Verify bytes and encoding on every retry.
+
+Compared optimized binaries on a 64-processor x86_64 Btrfs host, Linux 7.3.4 and Rust 1.100.1. Alternated two private caches and Git projects. A build script generated 6,000 files and a binary used one of them. Edited the main program, built in the dev profile with two Cargo jobs and incremental off, and checked its output each time. After two warmups at load 107–116, 14 of 16 sample pairs had shorter publication holds. The median fell from 4.12 to 3.18 ms. Overall command time varied, with six faster pairs and medians of 294 and 290 ms.
+
+On the same host at load 155–159, a separate optimized unit benchmark selected retry sources from 12,000 outputs and staged slots. After one warmup and ten alternating pairs per size, medians in microseconds for 1, 8, 128 and 4,096 missing digests went from 18, 114, 1,764 and 55,105 to 18, 120, 724 and 1,260. Both large batches improved in all ten pairs. This measures discovery alone. File reads, verification and writes are outside the benchmark.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 281 unit tests, 302 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.98
 
 An ordinary run replayed a test that passed only under `JATO_CACHE_TESTS=0`. Four changes to visible settings produced false passes on both 0.22.69 and 0.22.97. A forced Cargo environment value could also turn replay back on inside the serial runner. Pass the caller's decision to that runner and skip executable hashing for test lookup, observation and result publication on forced runs. Keep the existing scheduling and output handling. Exclude private dispatch fields from both the child and the test key. Retire only previous test passes.

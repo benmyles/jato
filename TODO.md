@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Visit large sets of objects in index order and reuse negative lookups during publication. Check duplicate outputs, the producer tag and local and remote restoration.
+- [x] Bound the number of scans during large eviction retries. Cover missing, repeated and changed outputs and incompatible encodings.
+- [ ] Measure publication wait and hold times after deployment with multiple concurrent writers and large compiler states. Track how often eviction recovery needs at least 64 objects.
+
 - [x] Include caller-visible Jato settings in test pass keys. Keep forced suites parallel and free of test observation even when Cargo supplies a conflicting value to the runner.
 - [ ] Measure test recording avoided in large forced suites and check how often runtime settings vary between ordinary runs.
 

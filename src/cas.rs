@@ -576,6 +576,13 @@ fn entry_outputs(record: &Manifest, producer: &str) -> (HashSet<Digest>, Vec<u8>
             encoded.extend_from_slice(&output.digest);
         }
     }
+    // Whole builds can reference thousands of objects scattered across
+    // the index. Visit nearby keys together when checking, linking and
+    // eventually retiring them. Sort in place outside the writer, before
+    // appending the tag. The manifest retains its original output order.
+    if seen.len() >= 1024 {
+        encoded.as_chunks_mut::<32>().0.sort_unstable();
+    }
     encoded.push(crate::stamps::producer_code(producer));
     (seen, encoded)
 }
@@ -5017,7 +5024,9 @@ impl Store {
         let mut new_bytes = 0u64;
         let mut inserted = index::NewObjects::default();
         for digest in digests {
-            if inserted.check(&wg.tx, &self.tables, digest)? {
+            // A successfully claimed link was absent from this very
+            // transaction. No object rows have been inserted since.
+            if !placed.contains(digest) && inserted.check(&wg.tx, &self.tables, digest)? {
                 continue;
             }
             let Some(&i) = unique.get(digest) else {
@@ -8207,6 +8216,38 @@ mod tests {
             hashed, 0,
             "second worktree rlib must hit rlib_by_raw_key with 0 disk I/O"
         );
+    }
+
+    #[test]
+    fn large_entries_group_object_keys_without_changing_the_manifest() {
+        let mut record = Manifest::default();
+        for i in (0..1536_u32).rev() {
+            let mut digest = [0; 32];
+            digest[..4].copy_from_slice(&i.to_be_bytes());
+            let file = crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: i.to_string().into(),
+                digest,
+                size: 12,
+                mode: 0o644,
+                encoding: crate::manifest::Encoding::Raw,
+            };
+            if i % 2 == 0 {
+                record.outputs.push(file.clone());
+            }
+            if i % 3 == 0 || i % 2 != 0 {
+                record.saved.push(file);
+            }
+        }
+        let (seen, list) = entry_outputs(&record, "saved state");
+        let (keys, tag) = list.as_chunks::<32>();
+        assert_eq!(tag, [crate::stamps::producer_code("saved state")]);
+        assert_eq!(keys.len(), 1536);
+        assert_eq!(seen.len(), keys.len());
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        assert!(keys.iter().all(|key| seen.contains(key)));
+        assert_eq!(record.outputs[0].path, Path::new("1534"));
+        assert_eq!(record.saved[0].path, Path::new("1535"));
     }
 
     #[test]

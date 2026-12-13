@@ -7657,56 +7657,7 @@ fn record(
                 break;
             }
             Ok(crate::cas::CommitOutcome::Missing(missing)) if attempt < 2 => {
-                // A concurrent capacity eviction removed one or more objects
-                // while this command/build was recording. Re-stage ONLY those
-                // digests directly from disk and verify exact BLAKE3 + encoding
-                // matches before retrying commit.
-                let mut restage_outs: Vec<&Output> = Vec::with_capacity(missing.len());
-                let mut restage_paths: Vec<PathBuf> = Vec::with_capacity(missing.len());
-                let mut all_found = true;
-                for digest in &missing {
-                    let found = manifest
-                        .outputs
-                        .iter()
-                        .find(|o| o.digest == *digest)
-                        .and_then(|o| roots.join(o.root, &o.path).map(|p| (o, p)));
-                    if let Some((out, path)) = found {
-                        restage_outs.push(out);
-                        restage_paths.push(path);
-                    } else {
-                        all_found = false;
-                        break;
-                    }
-                }
-                if !all_found {
-                    stored = Err("an output was evicted while it was being recorded".into());
-                    break;
-                }
-                let path_refs: Vec<&Path> = restage_paths.iter().map(PathBuf::as_path).collect();
-                let mut recovered = true;
-                for (out, res) in restage_outs
-                    .into_iter()
-                    .zip(store.restage_many(&path_refs, roots))
-                {
-                    match res {
-                        Ok(st) if st.digest == out.digest && st.encoding == out.encoding => {
-                            if let Some(slot) = staged
-                                .iter_mut()
-                                .find(|s| s.digest == st.digest && !s.has_temp())
-                            {
-                                *slot = st;
-                            } else {
-                                staged.push(st);
-                            }
-                        }
-                        _ => {
-                            recovered = false;
-                            break;
-                        }
-                    }
-                }
-                if !recovered {
-                    stored = Err("an output was evicted while it was being recorded".into());
+                if !restage_evicted(store, roots, &manifest.outputs, &missing, &mut staged) {
                     break;
                 }
                 log(
@@ -7773,6 +7724,83 @@ fn record(
         }
         Err(msg) => Err(msg),
     }
+}
+
+/// A concurrent eviction can drop thousands of objects shared with an
+/// earlier build. For a large batch scan each list once. For a few missing
+/// objects, direct comparisons cost less than hashing the entire build.
+/// Both paths take the first output and first non-private staging slot.
+fn eviction_sources<'a>(
+    outputs: &'a [Output],
+    missing: &[Digest],
+    staged: &[Staged],
+) -> Option<Vec<(&'a Output, Option<usize>)>> {
+    if missing.len() < 64 {
+        return missing
+            .iter()
+            .map(|d| {
+                let out = outputs.iter().find(|o| o.digest == *d)?;
+                let slot = staged.iter().position(|s| s.digest == *d && !s.has_temp());
+                Some((out, slot))
+            })
+            .collect();
+    }
+    let mut wanted: HashMap<_, _> = missing.iter().map(|d| (d, None)).collect();
+    for (i, file) in staged.iter().enumerate() {
+        if !file.has_temp()
+            && let Some(slot) = wanted.get_mut(&file.digest)
+        {
+            slot.get_or_insert(i);
+        }
+    }
+    let mut sources = Vec::with_capacity(wanted.len());
+    for out in outputs {
+        if let Some(slot) = wanted.remove(&out.digest) {
+            sources.push((out, slot));
+            if wanted.is_empty() {
+                break;
+            }
+        }
+    }
+    wanted.is_empty().then_some(sources)
+}
+
+/// Re-read only missing objects. If bytes or encoding changed between
+/// recording and recovery, abandon the retry.
+fn restage_evicted(
+    store: &mut Store,
+    roots: &Roots,
+    outputs: &[Output],
+    missing: &[Digest],
+    staged: &mut Vec<Staged>,
+) -> bool {
+    let Some(sources) = eviction_sources(outputs, missing, staged) else {
+        return false;
+    };
+    let Some(paths) = sources
+        .iter()
+        .map(|(out, _)| roots.join(out.root, &out.path))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+    let recovered = store.restage_many(&refs, roots);
+    if recovered.len() != sources.len() {
+        return false;
+    }
+    for ((out, slot), result) in sources.into_iter().zip(recovered) {
+        let Ok(file) = result else { return false };
+        if file.digest != out.digest || file.encoding != out.encoding {
+            return false;
+        }
+        if let Some(i) = slot {
+            staged[i] = file;
+        } else {
+            staged.push(file);
+        }
+    }
+    true
 }
 
 /// Whether the compiler's saved state is kept with results and handed to
@@ -9565,6 +9593,115 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_eviction_reuses_only_missing_slots_and_checks_the_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::at(tmp.path().join("cache")).unwrap();
+        let roots = Roots::default();
+        let mut outputs = Vec::new();
+        let mut staged = Vec::new();
+        for (i, body) in ["kept", "first", "second", "first"].into_iter().enumerate() {
+            let path = tmp.path().join(i.to_string());
+            fs::write(&path, body).unwrap();
+            let file = store.stage(&path, &roots).unwrap();
+            outputs.push(Output {
+                root: roots::ABSOLUTE,
+                path,
+                digest: file.digest,
+                mode: file.mode,
+                size: file.size,
+                encoding: file.encoding,
+            });
+            staged.push(file);
+        }
+        let missing = [outputs[2].digest, outputs[1].digest];
+        // One borrowed object has no staged slot. Two slots share
+        // another digest. A private copy of the kept object stays put.
+        staged.remove(2);
+        Staged::discard_state_temps(&mut staged[1..]);
+        fs::remove_file(&outputs[3].path).unwrap();
+        assert!(restage_evicted(
+            &mut store,
+            &roots,
+            &outputs,
+            &missing,
+            &mut staged
+        ));
+        assert_eq!(staged.len(), 4);
+        assert!(staged[0].has_temp() && staged[1].has_temp() && staged[3].has_temp());
+        assert!(!staged[2].has_temp());
+        assert_eq!(staged[3].digest, missing[0]);
+        assert_eq!(staged[1].digest, missing[1]);
+
+        assert!(eviction_sources(&outputs[..2], &missing, &staged).is_none());
+        let encoding = outputs[2].encoding;
+        outputs[2].encoding = Encoding::CargoDep;
+        assert!(!restage_evicted(
+            &mut store,
+            &roots,
+            &outputs,
+            &missing[..1],
+            &mut staged
+        ));
+        outputs[2].encoding = encoding;
+        fs::write(&outputs[2].path, "edited").unwrap();
+        assert!(!restage_evicted(
+            &mut store,
+            &roots,
+            &outputs,
+            &missing[..1],
+            &mut staged
+        ));
+    }
+
+    #[test]
+    fn large_evictions_recover_each_digest_once_in_output_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::at(tmp.path().join("cache")).unwrap();
+        let roots = Roots::default();
+        let mut outputs = Vec::new();
+        let mut staged = Vec::new();
+        for n in 0..128_u32 {
+            let path = tmp.path().join(n.to_string());
+            fs::write(&path, n.to_be_bytes()).unwrap();
+            let file = store.stage(&path, &roots).unwrap();
+            outputs.push(Output {
+                root: roots::ABSOLUTE,
+                path,
+                digest: file.digest,
+                mode: file.mode,
+                size: file.size,
+                encoding: file.encoding,
+            });
+            staged.push(file);
+        }
+        Staged::discard_state_temps(&mut staged);
+        staged.reverse();
+        // Repeated outputs, reverse request order and one borrowed file.
+        let missing: Vec<_> = outputs.iter().rev().step_by(2).map(|o| o.digest).collect();
+        staged.remove(0);
+        let mut duplicate = outputs[1].clone();
+        duplicate.path = tmp.path().join("duplicate");
+        outputs.push(duplicate);
+        assert!(eviction_sources(&outputs[..127], &missing, &staged).is_none());
+        let sources = eviction_sources(&outputs, &missing, &staged).unwrap();
+        assert_eq!(sources.len(), missing.len());
+        assert_eq!(sources[0].0.path, outputs[1].path);
+        assert_eq!(sources.last().unwrap().1, None);
+        assert!(restage_evicted(
+            &mut store,
+            &roots,
+            &outputs,
+            &missing,
+            &mut staged
+        ));
+        assert_eq!(staged.len(), 128);
+        assert_eq!(staged.last().unwrap().digest, outputs[127].digest);
+        for file in &staged {
+            assert_eq!(file.has_temp(), missing.contains(&file.digest));
+        }
+    }
 
     #[test]
     fn probe_keys_follow_the_callers_working_directory_and_path() {

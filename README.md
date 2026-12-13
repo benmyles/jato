@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Publishing large builds in 0.22.99
+
+Jato groups object lookups before taking the shared index writer. If eviction removes many objects while a build finishes, Jato scans the output and staging lists once each to find the missing files. A retry still requires the recorded digest and encoding of every recovered output. Keep existing caches and targets.
+
 ## Live test runs in 0.22.98
 
 Use `JATO_CACHE_TESTS=0 jato test` to run every selected test binary live. Jato can still reuse a build and run test binaries in parallel. It skips test observation and leaves no test result to replay. Cargo's `[env]` settings still reach the test program, even when they give it a different value for this switch.
