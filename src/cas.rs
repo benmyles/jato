@@ -683,6 +683,54 @@ impl PlanWrite {
     }
 }
 
+/// A script lookup is a prerequisite for planning its consumers. A
+/// clear or refresh can share a waiting writer, but must finish before
+/// returning to Cargo, just like a compiler's plan updates.
+#[cfg(target_os = "linux")]
+enum PlanRefresh {
+    Unit([PlanWrite; 2]),
+    Script {
+        out: Digest,
+        value: Option<[u8; 96]>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+impl PlanRefresh {
+    fn size(&self) -> usize {
+        match self {
+            Self::Unit(plans) => PlanBatch::size(plans),
+            // Include the aux table's kind byte and timestamp.
+            Self::Script { .. } => 1 + 32 + 8 + 96,
+        }
+    }
+
+    fn apply(&self, store: &Store, tx: &mut crate::mdbx::RwTxn<'_>) -> Result<()> {
+        match self {
+            Self::Unit(plans) => store.write_plans(tx, plans),
+            Self::Script { out, value } => index::aux_put(
+                tx,
+                &store.tables,
+                index::AUX_KIND_SCRIPT_INPUTS,
+                out,
+                now() / 1_000_000,
+                value.as_ref().map_or(&[][..], |v| v.as_slice()),
+            ),
+        }
+    }
+
+    fn standalone(&self, store: &Store) {
+        match self {
+            Self::Unit(plans) => store.put_unit_plans(plans),
+            Self::Script { out, value } => store.put_aux(
+                index::AUX_KIND_SCRIPT_INPUTS,
+                out,
+                value.as_ref().map_or(&[][..], |v| v.as_slice()),
+            ),
+        }
+    }
+}
+
 /// A supervisor may restore many compilers while a different process
 /// owns the index writer. Let their plan updates join the first waiter,
 /// but never wait to fill a batch. Each caller retains its own request
@@ -691,7 +739,7 @@ impl PlanWrite {
 struct PlanBatch {
     env: Env,
     bytes: usize,
-    joined: Vec<(Arc<[PlanWrite; 2]>, std::sync::mpsc::Sender<()>)>,
+    joined: Vec<(Arc<PlanRefresh>, std::sync::mpsc::Sender<()>)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -755,6 +803,11 @@ pub enum TestSelection {
 #[derive(Clone, Copy)]
 pub enum RecordIndex<'a> {
     Plans(&'a [PlanWrite]),
+    #[cfg(target_os = "linux")]
+    Script {
+        out: Digest,
+        stdout: Digest,
+    },
     Build {
         env_tag: Digest,
         kind: u8,
@@ -1752,13 +1805,23 @@ impl Store {
         {
             return;
         }
-        let bytes = PlanBatch::size(&plans);
+        self.refresh_plans(PlanRefresh::Unit(plans));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn refresh_script_inputs(&self, out: Digest, value: Option<[u8; 96]>) {
+        self.refresh_plans(PlanRefresh::Script { out, value });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_plans(&self, update: PlanRefresh) {
+        let bytes = update.size();
         let Some(shared) = self
             .shared
             .as_ref()
             .filter(|_| bytes <= PlanBatch::MAX_BYTES)
         else {
-            return self.put_unit_plans(&plans);
+            return update.standalone(self);
         };
         let queue = &shared.waiting_plans;
         let mut batches = queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1768,12 +1831,12 @@ impl Store {
             .find(|batch| batch.accepts(&self.env, bytes))
         {
             let (done, completion) = std::sync::mpsc::channel();
-            let request = Arc::new(plans);
+            let request = Arc::new(update);
             batch.bytes += bytes;
             batch.joined.push((request.clone(), done));
             drop(batches);
             if completion.recv().is_err() {
-                self.put_unit_plans(&*request);
+                request.standalone(self);
             }
             return;
         }
@@ -1797,14 +1860,18 @@ impl Store {
             slot: Some(slot),
         };
         drop(batches);
-        let writer = WriteGuard::begin(&self.env, &self.dir, "check_plans");
+        let operation = match update {
+            PlanRefresh::Script { .. } => "aux",
+            PlanRefresh::Unit(_) => "check_plans",
+        };
+        let writer = WriteGuard::begin(&self.env, &self.dir, operation);
         // Close admission before the first mutation. No queue mutex is
         // held while waiting for the writer, publishing or notifying peers.
         let batch = waiting.take().unwrap();
         let result = writer.and_then(|mut wg| {
-            self.write_plans(&mut wg.tx, &plans)?;
+            update.apply(self, &mut wg.tx)?;
             for (request, _) in &batch.joined {
-                self.write_plans(&mut wg.tx, &**request)?;
+                request.apply(self, &mut wg.tx)?;
             }
             wg.commit_synced(&self.env, &self.stamps)
         });
@@ -1824,12 +1891,9 @@ impl Store {
             Err(err) => {
                 let retry = !batch.joined.is_empty();
                 drop(batch);
-                crate::command::log(
-                    "diag-rec",
-                    format_args!("refresh_unit_plans failed: {err:#}"),
-                );
+                crate::command::log("diag-rec", format_args!("plan refresh failed: {err:#}"));
                 if retry {
-                    self.put_unit_plans(&plans);
+                    update.standalone(self);
                 }
             }
         }
@@ -4577,6 +4641,21 @@ impl Store {
         };
         let write_secondary = |tx: &mut crate::mdbx::RwTxn<'_>| match secondary {
             RecordIndex::Plans(plans) => self.write_plans(tx, plans),
+            #[cfg(target_os = "linux")]
+            RecordIndex::Script { out, stdout } => {
+                if tx.exists(self.tables.entries, &key)? {
+                    let value = crate::scripts_cache::plan_input_value(&stdout, recipe, &key);
+                    index::aux_put(
+                        tx,
+                        &self.tables,
+                        index::AUX_KIND_SCRIPT_INPUTS,
+                        &out,
+                        now() / 1_000_000,
+                        &value,
+                    )?;
+                }
+                Ok(())
+            }
             RecordIndex::State { origin, .. } => {
                 if let Some(path) = origin
                     && tx.exists(self.tables.entries, &key)?
@@ -6827,15 +6906,15 @@ mod tests {
         let store = Store::at(root.path().join("cache")).unwrap();
         let peer = Store::at(store.dir.clone()).unwrap();
         let other = Store::at(root.path().join("other")).unwrap();
-        let plans = Arc::new([
+        let plans = [
             PlanWrite {
                 keys: vec![vec![0; 8], vec![1; 8]],
                 deletes: vec![vec![2; 8]],
                 encoded: vec![7; 1024],
             },
             PlanWrite::default(),
-        ]);
-        let bytes = PlanBatch::size(&*plans);
+        ];
+        let bytes = PlanBatch::size(&plans);
         assert_eq!(bytes, 2072);
         assert!(plans[0].fits_after(&plans[..1]));
         let oversized = PlanWrite {
@@ -6854,6 +6933,7 @@ mod tests {
         assert!(batch.accepts(&peer.env, bytes));
         assert!(!batch.accepts(&other.env, bytes));
         assert!(!batch.accepts(&peer.env, bytes + 1));
+        let plans = Arc::new(PlanRefresh::Unit(plans));
         for _ in 0..PlanBatch::MAX_JOINED {
             batch
                 .joined
@@ -6903,11 +6983,13 @@ mod tests {
         use crate::ofd_lock::OfdLock;
         // Hold the writer while peers arrive. Exercise both caps, including
         // requests that arrive after the first batch has filled.
-        for (count, bytes, fail, commits) in [
-            (4, 5, false, 1),
-            (4, 5, true, 3),
-            (36, 5, false, 3),
-            (6, 400 * 1024, false, 3),
+        for (count, bytes, fail, mixed, commits) in [
+            (4, 5, false, false, 1),
+            (4, 5, true, false, 3),
+            (36, 5, false, false, 3),
+            (6, 400 * 1024, false, false, 3),
+            (8, 5, false, true, 1),
+            (8, 5, true, true, 7),
         ] {
             let root = tempfile::tempdir().unwrap();
             let dir = root.path().join("cache");
@@ -6933,6 +7015,15 @@ mod tests {
                 let gate = OfdLock::lock(&dir, "index-writer", 0).unwrap();
                 for (id, peer) in peers.into_iter().enumerate() {
                     let worker = scope.spawn(move || {
+                        if mixed && (id % 2 == 1 || id == 0) {
+                            let out = [id as u8; 32];
+                            let value = (id % 4 == 1).then_some([id as u8; 96]);
+                            peer.refresh_script_inputs(out, value);
+                            let (_, actual) =
+                                peer.get_aux(index::AUX_KIND_SCRIPT_INPUTS, &out).unwrap();
+                            assert_eq!(actual, value.map(|v| v.to_vec()).unwrap_or_default());
+                            return;
+                        }
                         let invalid = fail && id == 2;
                         let key = vec![id as u8];
                         let check = PlanWrite {

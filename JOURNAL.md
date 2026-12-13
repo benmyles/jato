@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.62
+
+Save each build script's diagnostic lookup in the transaction that publishes the script, including duplicate publications. On hits and invalidations, let the update join a waiting plan refresh. Keep the 16-request and 1 MiB bounds, wait for completion before returning, and retry each request separately on a failed batch. A second invalidation of an empty lookup does no work.
+
+Compared debug binaries of 0.22.61 and the candidate in alternating order reversed for the second pair. On x86_64 Linux 7.3.4, Btrfs, 64 logical CPUs on EPYC 9354, one-minute load 83–93, Rust 1.100.1 dev profile, eight jobs, each Git workspace built an app with eight libraries and eight scripts. Private caches and targets, near restores off. Cold builds used 38 writer leases before and 30 after. Editing all eight script inputs used 33 and 33 leases before, 23 and 25 after. In a second worktree, held the private writer until all eight script hits arrived. Their lookup updates used eight writes before and one after in both pairs. All 12 binaries produced the expected value and all 12 direct library diagnostics passed. Elapsed times varied with host load.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with nightly and mold each passed 228 unit tests, 252 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.61
 
 A plain direct diagnostic and a library test both passed after edits that failed in clean Cargo. The new code read `CARGO_PRIMARY_PACKAGE`, which the earlier compilation had never used. Make the current package selection part of the direct compiler environment and cache identity. Retain explicit build script values and leave ambiguous script plans to Cargo. In three private projects, both direct file and package checks now report Cargo's E0308. Three failing edited tests agreed with Cargo on status and value, including a conflicting shell setting and a script override.

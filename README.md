@@ -6,7 +6,11 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.61
+## Upgrading to 0.22.62
+
+Keep existing targets and caches. A successful build script and its diagnostic lookup now share one cache write. When scripts are restored together, Jato can also group their lookup updates while waiting for the index writer. Cargo gets each result after its update finishes.
+
+### Changes in 0.22.61
 
 **Repeat any direct test or diagnostic that depended on `CARGO_PRIMARY_PACKAGE` at compile time.** After an edit, a direct compiler could run without the marker and miss a failure. Direct checks and tests now use the current package selection and preserve a build script's explicit value. Older plans for scripts may need Cargo to refresh them. Direct compiler results warm up again.
 
@@ -465,7 +469,7 @@ Starting with 0.22.53, `jato stats` gets the explanation of any required pre-exi
 
 A whole build publishes its executable metadata and any test selection hint in the same transaction as its manifest and cross-command seed. A test selection hint lets Jato identify Cargo fingerprints to recheck. It never establishes freshness on its own.
 
-When a compiler cache hit needs to refresh diagnostic or test plans, it can join another refresh from the same Cargo supervisor while that request waits for the same index writer. The first request starts immediately. Each batch accepts up to 16 units and 1 MiB of encoded values and keys. Once a batch fills, the next request starts another batch immediately. An individual request over 1 MiB proceeds independently. A `[diag-rec]` line reports how many units shared a successful write. If a combined write fails, each worker retries its own updates independently.
+Compiler plan refreshes, build script lookup updates and invalidations can share a write while a request from the same Cargo supervisor waits for the same index writer. The first request starts immediately. Each batch accepts up to 16 units and 1 MiB of encoded values and keys. Once a batch fills, the next request starts another batch immediately. An individual request over 1 MiB proceeds independently. A `[diag-rec]` line reports how many units shared a successful write. If a combined write fails, each worker retries its own updates independently.
 
 For publication, retirement and explicit garbage collection, `[index-trim]` breaks out time spent removing old variants of the same command (`variants_us`) and enforcing cache capacity (`capacity_us`). The two counts are `trimmed` and `evicted`. The `unlinks` attempts and their `unlink_us` time are included in those phases. A publication that exceeds the budget reclaims enough space to fit. If the 90% target still needs work after a batch of 64 entries, `pending=true` means subsequent publications can continue the trim. This lets other writers proceed between batches. A large new entry or a smaller budget can require more than one batch to fit. Explicit `jato gc` finishes the requested trim in one invocation and forces a sync. Automatic trims that remove fewer than 64 entries and attempt fewer than 64 unlinks in a single batch share the normal sync schedule. Larger trims and trims spread over multiple batches force a sync when they finish.
 

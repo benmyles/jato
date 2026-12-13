@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [ ] Check Cargo freshness after switching between worktrees that share one target. Include different package selections and source files older than the other checkout's outputs.
+- [ ] Measure script and compiler plan updates on the shared host after deployment. Separate writer contention from file removal and sync times.
+- [x] Publish a build script and its diagnostic lookup together. Batch contended script hits and invalidations with compiler plan updates and test failed transactions.
+
 - [ ] Measure direct checks in workspaces with included Cargo configuration. Support configured package markers directly once every setting and precedence rule can be verified.
 
 - [ ] Track how often old build script plans need a compiler refresh. Compare direct and normal checks across workspace and dependency selections after the upgrade.

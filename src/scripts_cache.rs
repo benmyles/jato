@@ -11,7 +11,7 @@
 //! are cached and replayed (restoring `OUT_DIR` outputs, Cargo stdout
 //! directives, and stderr) across clean builds, checkouts, and config changes,
 //! while attributing all inputs and outputs to the enclosing whole build.
-use crate::cas::{Placing, Staged, Store};
+use crate::cas::{CommitOutcome, Placing, RecordIndex, Staged, Store};
 use crate::command::{
     self, Outcome, Ran, decode_detail, encode_detail, exit_code, field, harmless_socket, log,
     own_environment, tee, umask,
@@ -353,33 +353,27 @@ fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
     Some(*hash.finalize().as_bytes())
 }
 
-fn remember_plan_inputs(
-    req: &ScriptRequest,
-    roots: &Roots,
-    stdout: &[u8],
-    recipe: &Digest,
-    manifest: &Manifest,
-    store: &Store,
-) {
-    let (Some(work), Some(out)) = (roots.path(roots::WORK), out_dir_of(req)) else {
-        return;
-    };
-    if let Some(key) = plan_input_key(work, &out) {
-        let mut value = blake3::hash(stdout).as_bytes().to_vec();
-        value.extend_from_slice(recipe);
-        value.extend_from_slice(&manifest.key(recipe));
-        store.put_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key, &value);
-    }
+fn script_plan_key(req: &ScriptRequest, roots: &Roots) -> Option<Digest> {
+    plan_input_key(roots.path(roots::WORK)?, &out_dir_of(req)?)
+}
+
+/// Bind Cargo's stdout to the precise recipe and verified manifest. Use
+/// the same bytes for a local publication and a restored script.
+pub(crate) fn plan_input_value(stdout: &Digest, recipe: &Digest, key: &Digest) -> [u8; 96] {
+    let mut value = [0; 96];
+    value[..32].copy_from_slice(stdout);
+    value[32..64].copy_from_slice(recipe);
+    value[64..].copy_from_slice(key);
+    value
 }
 
 pub(crate) fn forget_plan_inputs(req: &ScriptRequest, roots: &Roots, store: &Store) {
-    if let (Some(work), Some(out)) = (roots.path(roots::WORK), out_dir_of(req))
-        && let Some(key) = plan_input_key(work, &out)
+    if let Some(key) = script_plan_key(req, roots)
         && store
             .get_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key)
-            .is_some()
+            .is_some_and(|(_, value)| !value.is_empty())
     {
-        store.put_aux(crate::index::AUX_KIND_SCRIPT_INPUTS, &key, &[]);
+        store.refresh_script_inputs(key, None);
     }
 }
 
@@ -481,8 +475,15 @@ pub fn lookup(
         for key in forget {
             store.forget(&key);
         }
-        if let Some((outcome, manifest)) = &matched {
-            remember_plan_inputs(req, roots, &outcome.stdout, recipe, manifest, store);
+        if let Some((outcome, manifest)) = &matched
+            && let Some(out) = script_plan_key(req, roots)
+        {
+            let value = plan_input_value(
+                blake3::hash(&outcome.stdout).as_bytes(),
+                recipe,
+                &manifest.key(recipe),
+            );
+            store.refresh_script_inputs(out, Some(value));
         }
         if matched.is_some() || attempt > 0 || !store.has_remote() {
             return Ok(matched);
@@ -961,16 +962,25 @@ pub fn record(
     let detail = encode_detail(0, &roots.mark(stdout), &roots.mark(stderr));
     manifest.detail = *blake3::hash(&detail).as_bytes();
     manifest.normalize();
-    match store.commit(
+    // Publish the script and its input lookup under one writer lease.
+    // The next compiler must see the lookup before it prepares a plan.
+    let secondary = match script_plan_key(req, roots) {
+        Some(out) => RecordIndex::Script {
+            out,
+            stdout: *blake3::hash(stdout).as_bytes(),
+        },
+        None => RecordIndex::Plans(&[]),
+    };
+    match store.commit_with_missing(
         "build script",
         recipe,
         &manifest,
         &detail,
         ran.millis,
         &mut staged,
+        secondary,
     ) {
-        Ok(Some(_)) => {
-            remember_plan_inputs(req, roots, stdout, recipe, &manifest, store);
+        Ok(CommitOutcome::Stored(_)) => {
             store.count("script_stored", 1);
             log(
                 &script_label(req),
@@ -983,7 +993,10 @@ pub fn record(
             );
             Ok(manifest)
         }
-        Ok(None) => Err("larger than half the cache".into()),
+        Ok(CommitOutcome::TooLarge) => Err("larger than half the cache".into()),
+        Ok(CommitOutcome::Missing(_)) => {
+            Err("an output was evicted while it was being recorded".into())
+        }
         Err(e) => Err(format!("{e:#}")),
     }
 }
@@ -1159,5 +1172,89 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
         }
         DECLINE => direct(),
         _ => direct(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_and_plan_inputs_share_one_commit_even_on_duplicate_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let target = work.join("target");
+        let out = target.join("debug/build/example/out");
+        fs::create_dir_all(&out).unwrap();
+        let roots = Roots {
+            work: Some(crate::roots::Root::at(work.clone())),
+            target: Some(crate::roots::Root::at(target.clone())),
+        };
+        let req = ScriptRequest {
+            cwd: work.clone(),
+            binary: target.join("build-script-build"),
+            args: vec![],
+            env: [(OsString::from("OUT_DIR"), out.clone().into_os_string())]
+                .into_iter()
+                .collect(),
+        };
+        let stdout = b"cargo:rustc-env=CHOICE=first\n";
+        let ran = Ran {
+            code: 0,
+            success: true,
+            stdout: Some(stdout.to_vec()),
+            stderr: Some(vec![]),
+            millis: 10,
+        };
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let writes = |store: &Store| {
+            store
+                .stamps()
+                .read_counters()
+                .into_iter()
+                .find_map(|(name, count)| (name == "index_writes").then_some(count))
+                .unwrap_or(0)
+        };
+        let recipe = [43; 32];
+        let hash = *blake3::hash(stdout).as_bytes();
+        // The first publication also records completion of the legacy
+        // cache sweep. Keep that separate from the per-script writes.
+        record(
+            &req,
+            &roots,
+            &[42; 32],
+            &ran,
+            &Report::default(),
+            &ScriptChildren::default(),
+            &mut store,
+        )
+        .unwrap();
+        forget_plan_inputs(&req, &roots, &store);
+        for _ in 0..2 {
+            let before = writes(&store);
+            let manifest = record(
+                &req,
+                &roots,
+                &recipe,
+                &ran,
+                &Report::default(),
+                &ScriptChildren::default(),
+                &mut store,
+            )
+            .unwrap();
+            assert_eq!(writes(&store) - before, 1);
+            assert_eq!(
+                plan_inputs(&work, &out, &hash, &store)
+                    .unwrap()
+                    .key(&recipe),
+                manifest.key(&recipe)
+            );
+            assert!(plan_inputs(&work, &out, &[0; 32], &store).is_none());
+            forget_plan_inputs(&req, &roots, &store);
+            assert!(plan_inputs(&work, &out, &hash, &store).is_none());
+            let cleared = writes(&store);
+            forget_plan_inputs(&req, &roots, &store);
+            assert_eq!(writes(&store), cleared);
+        }
     }
 }
