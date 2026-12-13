@@ -13784,6 +13784,134 @@ fn saved_state_skips_fast_crates_and_external_cargo_dependencies() {
 }
 
 #[test]
+fn a_configured_compiler_wrapper_controls_cargo_and_focused_tests() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(p.root.join("tests/spec.rs"), "#[test] fn spec() {}");
+    let wrapper = p.root.join("reject");
+    write(&wrapper, "#!/bin/sh\necho driver-was-called >&2\nexit 3\n");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .args(["test", "-p", "app", "--test", "spec"]);
+        cmd
+    };
+    let reject = |cmd: &mut Command| {
+        let result = output_retry_etxtbsy(cmd);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("driver-was-called"),
+            "{result:?}"
+        );
+    };
+    success(&mut run());
+    let before = p.count("direct_test_direct");
+    success(&mut run());
+    assert_eq!(p.count("direct_test_direct"), before + 1);
+    let value = format!("build.rustc-wrapper='{}'", wrapper.display());
+    let local = p.root.join(".cargo/config.toml");
+    for (config, contents) in [
+        (
+            local.clone(),
+            "[build]\nrustc-wrapper='./reject'".to_string(),
+        ),
+        (
+            p.root.parent().unwrap().join(".cargo/config"),
+            value.clone(),
+        ),
+        (
+            p.temp.path().join("cargo/config.toml"),
+            value.replace("rustc-wrapper", r#""rustc-\u0077rapper""#),
+        ),
+    ] {
+        write(&config, &contents);
+        reject(&mut run());
+        reject(
+            p.command()
+                .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+                .arg("check"),
+        );
+        success(run().env("RUSTC_WRAPPER", ""));
+        fs::remove_file(config).unwrap();
+    }
+    // A relative wrapper named jato can be a separate program.
+    std::os::unix::fs::symlink(&wrapper, p.root.join("jato")).unwrap();
+    write(&local, "build.rustc-wrapper='./jato'\n");
+    reject(&mut run());
+    fs::remove_file(&local).unwrap();
+    reject(run().args(["--config", &value]));
+    write(p.root.join("more.toml"), &value);
+    reject(run().arg("--config=more.toml"));
+    // The configuration bytes in this pipe can be read just once.
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = p
+            .command()
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .args(["check", "--config=/proc/self/fd/0"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(value.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("driver-was-called"),
+            "{result:?}"
+        );
+    }
+    // Cargo gives the extensionless file priority.
+    write(&local, &value);
+    write(p.root.join(".cargo/config"), "[build]\njobs=1\n");
+    success(&mut run());
+}
+
+#[test]
+fn a_configured_compiler_wrapper_controls_direct_diagnostics() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .args(["diag", "--json", "-p", "app"]);
+        cmd
+    };
+    success(&mut run());
+    success(run().arg("--no-fallback"));
+    let wrapper = p.root.join("reject");
+    write(&wrapper, "#!/bin/sh\necho driver-was-called >&2\nexit 3\n");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[build]\nrustc-wrapper='./reject'\n",
+    );
+    let refused = output_retry_etxtbsy(run().arg("--no-fallback"));
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let result = output_retry_etxtbsy(&mut run());
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("driver-was-called")
+            || String::from_utf8_lossy(&result.stdout).contains("driver-was-called"),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn a_focused_test_must_honor_a_caller_compiler_wrapper() {
     use std::os::unix::fs::PermissionsExt;
     if !observes() {

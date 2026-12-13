@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+- [ ] Verify workspace discovery before repeating a focused test and return Cargo’s exit status on compilation errors.
+
 - [x] Guard the layout of the selected package before dispatch. Test new main, binary and library targets, including one created by a test.
 - [x] Include parent and Cargo home settings in direct diagnostics and test selections. Exercise caller-supplied compiler wrappers.
-- [ ] Exercise project-level compiler wrapper configuration and command-line configuration files, including relative paths and Cargo’s precedence rules.
+- [x] Exercise project-level compiler wrapper configuration and command-line configuration files, including relative paths and Cargo’s precedence rules.
+- [ ] Measure configuration reads across build setup, target discovery, job selection and diagnostics. Check nested Cargo invocations with their own directory settings.
 - [ ] Measure diagnostic plan refresh on projects with inherited configuration and follow target discovery across workspace membership changes.
 
 - [x] Bind direct tests to the checked upstream workspace manifests, including after a Rust version override.

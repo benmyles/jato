@@ -167,15 +167,11 @@ fn config_needs_cargo_runner(text: &str, triple: &str) -> bool {
 }
 
 fn custom_runner_in_dir(dir: &Path, triple: &str) -> bool {
-    // Cargo prefers the extensionless file when both names exist.
-    for name in ["config", "config.toml"] {
-        match fs::read_to_string(dir.join(name)) {
-            Ok(text) => return config_needs_cargo_runner(&text, triple),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return true,
-        }
+    match crate::read_cargo_config(dir) {
+        Ok(Some((_, text))) => config_needs_cargo_runner(&text, triple),
+        Ok(None) => false,
+        Err(_) => true,
     }
-    false
 }
 
 fn has_custom_runner(args: &[OsString], triple: &str, runner_var: &str, cwd: &Path) -> bool {
@@ -204,13 +200,7 @@ fn has_custom_runner(args: &[OsString], triple: &str, runner_var: &str, cwd: &Pa
             .and_then(|s| s.split_whitespace().next())
             .is_some_and(is_launcher_runner);
     }
-    let home = env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".cargo")));
-    cwd.ancestors()
-        .map(|dir| dir.join(".cargo"))
-        .chain(home)
-        .any(|dir| custom_runner_in_dir(&dir, triple))
+    crate::cargo_config_dirs(cwd).any(|dir| custom_runner_in_dir(&dir, triple))
 }
 
 /// True if test arguments after `--` include `--list` (enumeration only).

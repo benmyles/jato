@@ -204,52 +204,39 @@ pub(crate) struct CargoConfig {
 /// caller has no such variable. Leave precedence, includes and relative
 /// values to Cargo, including for plans captured before this check.
 pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
-    if crate::caller_wraps_rustc() {
+    let mut wrapper = crate::wrapper_override(&[], cwd);
+    if wrapper == Some(true) {
         return None;
     }
-    let home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
     let mut flags = CargoConfig::default();
     let mut workspace = None;
     let mut hash = blake3::Hasher::new();
-    for dir in cwd.ancestors().map(|d| d.join(".cargo")).chain(home) {
-        for name in ["config", "config.toml"] {
-            let file = match fs::File::open(dir.join(name)) {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            };
-            const LIMIT: u64 = 1024 * 1024;
-            let mut text = String::new();
-            file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
-            if text.len() as u64 > LIMIT {
-                return None;
-            }
-            let config = text.parse::<toml::Table>().ok()?;
-            if config.contains_key("include") {
-                return None;
-            }
-            if let Some(settings) = config.get("env")
-                && settings.as_table()?.contains_key("CARGO_PRIMARY_PACKAGE")
-            {
-                return None;
-            }
-            // Cargo resolves relative values from the configuration
-            // location. A parent or Cargo home can change independently
-            // of the two workspace files guarded by compiler plans.
-            let root = workspace.get_or_insert_with(|| crate::roots::workspace_above(cwd));
-            let path = dir.join(name);
-            let location = root
-                .as_ref()
-                .and_then(|w| path.strip_prefix(w).ok())
-                .unwrap_or(&path);
-            crate::command::field(&mut hash, location.as_os_str().as_bytes());
-            crate::command::field(&mut hash, text.as_bytes());
-            flags.target_dir |= text.contains("target-dir") || text.contains("include");
-            // Cargo prefers the extensionless file.
-            break;
+    for dir in crate::cargo_config_dirs(cwd) {
+        let Some((name, text)) = crate::read_cargo_config(&dir).ok()? else {
+            continue;
+        };
+        let config = text.parse::<toml::Table>().ok()?;
+        wrapper = wrapper.or_else(|| crate::config_wrapper(&config, dir.parent().unwrap_or(cwd)));
+        if config.contains_key("include") || wrapper == Some(true) {
+            return None;
         }
+        if let Some(settings) = config.get("env")
+            && settings.as_table()?.contains_key("CARGO_PRIMARY_PACKAGE")
+        {
+            return None;
+        }
+        // Cargo resolves relative values from the configuration
+        // location. A parent or Cargo home can change independently
+        // of the two workspace files guarded by compiler plans.
+        let root = workspace.get_or_insert_with(|| crate::roots::workspace_above(cwd));
+        let path = dir.join(name);
+        let location = root
+            .as_ref()
+            .and_then(|w| path.strip_prefix(w).ok())
+            .unwrap_or(&path);
+        crate::command::field(&mut hash, location.as_os_str().as_bytes());
+        crate::command::field(&mut hash, text.as_bytes());
+        flags.target_dir |= text.contains("target-dir") || text.contains("include");
     }
     flags.digest = *hash.finalize().as_bytes();
     Some(flags)

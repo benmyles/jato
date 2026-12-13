@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.84
+
+A custom compiler driver rejected a Cargo check. Jato 0.22.82 replaced the driver and passed in eight configurations including the workspace, its parent, Cargo home, an inline override and a separate configuration file. Reproduced the false pass in a focused test and in the Cargo fallback of a diagnostic on 0.22.83.
+
+Resolve the wrapper in Cargo priority order, preserving empty values. Inspect only the preferred configuration file in each directory, share the bounded reader with direct diagnostics and runner selection, and let Cargo handle external overrides and uncertain configurations. Compare the executable with Jato by device and inode so a project’s unrelated program called jato still runs.
+
+Compared the prototype with Cargo in 17 isolated Git projects per binary. Exit codes and driver markers agreed in all cases, including a relative path, a quoted key with an escape, both configuration filenames, environment precedence and a separate workspace wrapper. Exercised a single-use configuration pipe, warm focused tests, diagnostics with and without fallback, and an ordinary check in the regression suite.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 264 unit tests, 286 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.83
 
 Added a checksummed summary to the compressed test compiler plan. Verify its index identity and compare a selected summary with its decoded plan. Keep the original decoder for older records. Follow externs and observed target dependencies from the requested test and all possible companion binaries through every candidate variant before ranking. Retain the names of omitted targets so a missing workspace plan still causes a fallback.

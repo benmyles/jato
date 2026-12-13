@@ -429,21 +429,12 @@ fn past_launchers(cwd: &Path) -> Vec<(String, String)> {
         }
     }
     // Nearest first, as Cargo ranks them; its own home directory last.
-    let mut files: Vec<_> = cwd
-        .ancestors()
-        .map(|dir| dir.join(".cargo/config.toml"))
-        .collect();
-    let home = env::var_os("CARGO_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")));
-    files.extend(home.map(|home| home.join("config.toml")));
-    for file in files {
-        let Ok(text) = std::fs::read_to_string(&file) else {
+    for dir in cargo_config_dirs(cwd) {
+        let Ok(Some((_, text))) = read_cargo_config(&dir) else {
             continue;
         };
-        // A relative path in a configuration file starts beside the
-        // directory the file is in.
-        let base = file.parent().and_then(Path::parent).unwrap_or(cwd);
+        // Cargo interprets paths relative to the parent of .cargo.
+        let base = dir.parent().unwrap_or(cwd);
         let mut table = "";
         for line in text.lines().map(str::trim) {
             if let Some(header) = line.strip_prefix('[') {
@@ -665,25 +656,143 @@ pub(crate) fn cargo_program() -> Result<(OsString, bool)> {
     resolve_cargo(cargo_env.as_deref(), path_env.as_deref(), own.as_deref())
 }
 
-// RUSTC_WRAPPER is the slot Jato normally occupies. If the caller
-// explicitly assigned it to another tool, only Cargo can run the
-// intended compiler chain. A known cache launcher is safe to bypass.
-fn caller_wraps_rustc() -> bool {
-    let Some(value) =
-        env::var_os("RUSTC_WRAPPER").or_else(|| env::var_os("CARGO_BUILD_RUSTC_WRAPPER"))
-    else {
-        return false;
-    };
-    !value.is_empty()
-        && !Path::new(&value)
+// Cargo prefers the extensionless file even when the setting we need
+// occurs only in config.toml. Never consume a pipe on Cargo's behalf.
+fn read_cargo_config(dir: &Path) -> Result<Option<(&'static str, String)>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    for name in ["config", "config.toml"] {
+        let path = dir.join(name);
+        // Opening even a nonblocking FIFO could wake a waiting writer.
+        match std::fs::metadata(&path) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => continue,
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_file() => bail!("Cargo must read a special configuration file"),
+            Ok(_) => (),
+        }
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            bail!("Cargo must read a special configuration file");
+        }
+        const LIMIT: u64 = 1024 * 1024;
+        let mut text = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > LIMIT {
+            bail!("Cargo configuration exceeds the direct execution limit");
+        }
+        return Ok(Some((name, text)));
+    }
+    Ok(None)
+}
+
+fn cargo_config_dirs(cwd: &Path) -> impl Iterator<Item = std::path::PathBuf> + '_ {
+    let home = env::var_os("CARGO_HOME")
+        .filter(|p| !p.is_empty())
+        .map(|p| cwd.join(p))
+        .or_else(|| env::var_os("HOME").map(|p| Path::new(&p).join(".cargo")));
+    cwd.ancestors().map(|dir| dir.join(".cargo")).chain(home)
+}
+
+// A user driver can reject a build or change what rustc sees. Only
+// replace a known cache or this executable. A driver named "jato" in a
+// package need not be us.
+fn custom_wrapper(value: &OsStr, base: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    if value.is_empty()
+        || Path::new(value)
             .file_name()
             .and_then(OsStr::to_str)
             .is_some_and(|name| LAUNCHERS.contains(&name))
-        && !is_jato_binary(
-            &value,
-            env::var_os("PATH").as_deref(),
-            env::current_exe().ok().as_deref(),
-        )
+    {
+        return false;
+    }
+    let path = if value.as_bytes().contains(&b'/') {
+        base.join(value)
+    } else {
+        let Some(path) = env::var_os("PATH").and_then(|paths| {
+            env::split_paths(&paths)
+                .map(|dir| dir.join(value))
+                .find(|p| is_executable_file(p))
+        }) else {
+            return true;
+        };
+        path
+    };
+    let identity = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
+    !matches!(
+        (env::current_exe().and_then(|p| identity(&p)), identity(&path)),
+        (Ok(own), Ok(driver)) if own == driver
+    )
+}
+
+// None asks the next configuration location. An explicit empty value
+// shadows lower-priority settings. Includes and ambiguities need Cargo.
+fn config_wrapper(config: &toml::Table, base: &Path) -> Option<bool> {
+    if config.contains_key("include") {
+        return Some(true);
+    }
+    let wrapper = config.get("build")?.get("rustc-wrapper")?;
+    Some(
+        wrapper
+            .as_str()
+            .is_none_or(|s| custom_wrapper(s.as_ref(), base)),
+    )
+}
+
+fn wrapper_setting(text: &str, base: &Path) -> Option<bool> {
+    if !text.contains("rustc-wrapper") && !text.contains("include") && !text.contains('\\') {
+        return None;
+    }
+    match text.parse::<toml::Table>() {
+        Ok(config) => config_wrapper(&config, base),
+        Err(_) => Some(true),
+    }
+}
+
+fn wrapper_override(args: &[OsString], cwd: &Path) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    let mut cli = None;
+    while let Some(arg) = args.next() {
+        let value = if arg == "--config" {
+            args.next().and_then(|v| v.to_str())
+        } else if let Some(raw) = arg.as_bytes().strip_prefix(b"--config=") {
+            std::str::from_utf8(raw).ok()
+        } else if arg.as_bytes().starts_with(b"-C") {
+            // Cargo may discover a different chain of config files.
+            return Some(true);
+        } else {
+            continue;
+        };
+        let Some(value) = value else {
+            return Some(true);
+        };
+        if !value.contains('=') || cwd.join(value).try_exists().unwrap_or(true) {
+            // A command-line config file may be a pipe.
+            return Some(true);
+        }
+        cli = wrapper_setting(value, cwd).or(cli);
+    }
+    if let Some(value) = env::var_os("RUSTC_WRAPPER") {
+        return Some(custom_wrapper(&value, cwd));
+    }
+    cli.or_else(|| env::var_os("CARGO_BUILD_RUSTC_WRAPPER").map(|v| custom_wrapper(&v, cwd)))
+}
+
+fn caller_wraps_rustc(args: &[OsString], cwd: &Path) -> bool {
+    wrapper_override(args, cwd)
+        .or_else(|| {
+            cargo_config_dirs(cwd).find_map(|dir| match read_cargo_config(&dir) {
+                Ok(Some((_, text))) => wrapper_setting(&text, dir.parent().unwrap_or(cwd)),
+                Ok(None) => None,
+                Err(_) => Some(true),
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn native_cargo(args: &[OsString], options: CargoOptions) -> Result<Command> {
@@ -980,7 +1089,7 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
     {
         why::begin(name);
     }
-    if caller_wraps_rustc() {
+    if caller_wraps_rustc(args, &env::current_dir()?) {
         command::log("cargo", "leaving the caller's compiler wrapper to Cargo");
         return command::passthrough(native_cargo(args, options)?);
     }
