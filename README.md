@@ -6,13 +6,17 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Upgrading to 0.22.87
+
+**Repeat checks that relied on `jato diag --workspace FILE` or `--all FILE` through 0.22.86.** Those combinations could skip a failing sibling package. A file filter now keeps the requested workspace or package scope. File-specific checks with `-p` or `--check` could also return success for a file outside the selected targets. Repeat them if you relied on file coverage.
+
+When Cargo succeeds but leaves a requested file unchecked, Jato exits 2 and reports `"compiler_check": "incomplete"`. Earlier JSON could say `passed` on exit 2. The `files_checked` count now excludes `unverified_files`. If Cargo metadata fails during selection, `--json` includes an `error` and any fallback reason alongside the incomplete result. A command error still exits 1.
+
 ## Upgrading to 0.22.86
 
 **Repeat a file-only diagnostic if you relied on it after changing workspace membership, a sibling manifest or a package’s only target.** A warm `jato diag FILE` through 0.22.85 could report success in a workspace that Cargo would reject.
 
 File checks now verify the selected package and target against Cargo’s workspace even when the compiler result is cached. File and package checks can reuse a target list after checking the inputs Cargo examined during discovery. If Jato cannot confirm the selection, it asks Cargo again. With `--no-fallback`, Jato can query Cargo metadata but skips the build and exits 2 when it cannot complete a direct check. Keep the existing cache and targets.
-
-Through 0.22.86, run `jato diag --workspace` without file arguments. Combining a file with `--workspace` can skip other packages. For individual files, use `jato diag FILE` and require exit 0. Combining a file with `--check` or `-p` can report success for an unchecked file, and JSON can say `passed` on exit 2.
 
 ## Upgrading to 0.22.85
 

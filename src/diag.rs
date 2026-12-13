@@ -94,10 +94,10 @@ Usage: jato diag [OPTIONS] [FILE...] [-- CLIPPY_ARGS...]
 
 Fast incremental compiler diagnostics via direct `rustc` (or `clippy-driver`
 with `--clippy`), backed by automatically recorded `CheckPlan`s and Jato's
-object cache. Runs without Cargo, `rust-analyzer`, or `.cargo-lock` contention
-whenever plans are valid, and falls back transparently to targeted `jato check`
-(or `jato clippy`) when `Cargo.toml`, `Cargo.lock`, `.cargo`, or build scripts
-change.
+object cache. Jato can ask Cargo for metadata to verify the workspace. When
+a compiler plan is unavailable it falls back to `jato check` or `jato clippy`.
+Specifying files with --workspace or -p keeps the requested package scope.
+An unverified file makes a successful compiler check incomplete (exit 2).
 
 Options:
   --workspace, --all          Check all workspace packages (lib and bins)
@@ -2628,6 +2628,24 @@ fn git_modified_rs_files(workspace_root: &Path) -> Option<BTreeSet<PathBuf>> {
         &repo_root,
         workspace_root,
     ))
+}
+
+fn files_need_all_targets(
+    workspace_root: &Path,
+    target_files: &[PathBuf],
+    editor_buffers: &BTreeMap<PathBuf, String>,
+) -> bool {
+    target_files.iter().any(|f| {
+        let is_non_src_dir = f.strip_prefix(workspace_root).ok().is_some_and(|rel| {
+            rel.components().any(|c| {
+                matches!(
+                    c.as_os_str().to_str(),
+                    Some("tests" | "examples" | "benches")
+                )
+            })
+        });
+        is_non_src_dir || file_has_inline_tests(f, editor_buffers)
+    })
 }
 
 fn file_has_inline_tests(path: &Path, editor_buffers: &BTreeMap<PathBuf, String>) -> bool {
@@ -6077,7 +6095,7 @@ fn try_direct_diag(
             "workspace or target path needs escaping",
         ));
     }
-    let check_scope = (workspace_all && target_files.is_empty()) || !packages.is_empty();
+    let check_scope = workspace_all || !packages.is_empty();
     let load = || {
         lookup_workspace_plans(
             store,
@@ -6310,6 +6328,8 @@ fn try_direct_diag(
         return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
     };
     if check_scope {
+        let all_targets =
+            all_targets || files_need_all_targets(workspace_root, target_files, editor_buffers);
         let wanted: BTreeSet<_> = if workspace_all {
             meta.all_pkgs.iter().map(String::as_str).collect()
         } else {
@@ -8343,9 +8363,14 @@ impl CargoCheckScope {
         files: &[PathBuf],
         budget: &DiagBudget,
     ) -> Result<Self> {
-        let members = cargo_inventory(workspace, manifest_path, budget)?.packages;
+        let inventory = cargo_inventory(workspace, manifest_path, budget)?;
+        Ok(Self::from_inventory(&inventory, files))
+    }
+
+    fn from_inventory(inventory: &CargoInventory, files: &[PathBuf]) -> Self {
+        let members = &inventory.packages;
         let mut scope = Self::default();
-        for pkg in &members {
+        for pkg in members {
             let p = &pkg.manifest_path;
             let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
             scope.manifest_to_pkg.insert(canon, pkg.name.clone());
@@ -8392,7 +8417,7 @@ impl CargoCheckScope {
                 }
             }
         }
-        Ok(scope)
+        scope
     }
 
     fn initial_check_args(
@@ -8749,7 +8774,7 @@ fn run_cargo_diag(
     target_files: &[PathBuf],
     explicit_packages: &[OsString],
     manifest_path: Option<&Path>,
-    force_check: bool,
+    full_scope: bool,
     want_all_targets: bool,
     force_all_targets: bool,
     want_clippy: bool,
@@ -8766,7 +8791,7 @@ fn run_cargo_diag(
     let mut targets_checked: Vec<String> = Vec::new();
     let mut targets_unchecked: Vec<String> = Vec::new();
     let mut targets_skipped: Vec<String> = Vec::new();
-    let (diags, failed, other_failed) = if force_check
+    let (diags, failed, other_failed) = if full_scope
         || !explicit_packages.is_empty()
         || target_files.is_empty()
     {
@@ -8782,18 +8807,18 @@ fn run_cargo_diag(
                 checked_packages.push(name);
             }
         }
-        let files_need_all = !target_files.is_empty()
-            && target_files.iter().any(|f| {
-                let is_non_src_dir = f.strip_prefix(workspace_root).ok().is_some_and(|rel| {
-                    rel.components().any(|c| {
-                        matches!(
-                            c.as_os_str().to_str(),
-                            Some("tests" | "examples" | "benches")
-                        )
-                    })
-                });
-                is_non_src_dir || file_has_inline_tests(f, editor_buffers)
-            });
+        // The package selection controls what Cargo checks. When a caller
+        // also names files, check coverage against the artifacts Cargo
+        // actually emits, just as for an implicit package selection.
+        let inventory = if target_files.is_empty() {
+            None
+        } else {
+            cargo_inventory(workspace_root, manifest_path, budget).ok()
+        };
+        let mut scope = inventory
+            .as_ref()
+            .map(|inv| CargoCheckScope::from_inventory(inv, target_files));
+        let files_need_all = files_need_all_targets(workspace_root, target_files, editor_buffers);
         let use_all_targets = want_all_targets || force_all_targets || files_need_all;
         let mut res = run_cargo_once(
             store,
@@ -8808,10 +8833,14 @@ fn run_cargo_diag(
             target_files,
             max_sev,
             budget,
-            None,
+            scope.as_mut(),
             editor_overlay,
         )?;
-        let ws_meta = workspace_metadata(workspace_root, manifest_path, budget).unwrap_or_default();
+        let ws_meta = match inventory {
+            Some(inv) => inventory_metadata(inv),
+            None => workspace_metadata(workspace_root, manifest_path, budget),
+        }
+        .unwrap_or_default();
         if requested_pkgs.is_empty() {
             requested_pkgs = ws_meta.all_pkgs.clone();
         }
@@ -8869,27 +8898,30 @@ fn run_cargo_diag(
                 unchecked_packages = unchecked_set.into_iter().collect();
                 targets_unchecked = unchecked_tset.into_iter().collect();
             }
-            if !target_files.is_empty() && !unchecked_packages.is_empty() {
-                let errors_here: HashSet<PathBuf> = res
-                    .diags
-                    .iter()
-                    .filter(|d| d.severity == "error")
-                    .map(|d| {
-                        let p = canon_cwd.join(&d.file);
-                        fs::canonicalize(&p).unwrap_or(p)
-                    })
-                    .collect();
-                unverified_files = target_files
-                    .iter()
-                    .filter(|p| !errors_here.contains(*p))
-                    .map(|p| display_path(p, canon_cwd))
-                    .collect();
-            }
-            if !unchecked_packages.is_empty() || !unverified_files.is_empty() {
-                res.diags.extend(res.other_errors);
-                res.diags.sort();
-                res.diags.dedup();
-            }
+        }
+        if !target_files.is_empty() {
+            let errors_here: HashSet<PathBuf> = res
+                .diags
+                .iter()
+                .filter(|d| d.severity == "error")
+                .map(|d| {
+                    let p = canon_cwd.join(&d.file);
+                    fs::canonicalize(&p).unwrap_or(p)
+                })
+                .collect();
+            unverified_files = target_files
+                .iter()
+                .filter(|p| {
+                    !errors_here.contains(*p)
+                        && !scope.as_ref().is_some_and(|s| s.covered.contains(*p))
+                })
+                .map(|p| display_path(p, canon_cwd))
+                .collect();
+        }
+        if res.failed && (!unchecked_packages.is_empty() || !unverified_files.is_empty()) {
+            res.diags.extend(res.other_errors);
+            res.diags.sort();
+            res.diags.dedup();
         }
         (res.diags, res.failed, res.other_failed)
     } else {
@@ -9216,6 +9248,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         .filter_map(|p| fs::metadata(p).ok().map(|m| (p.clone(), Stamp::of(&m))))
         .collect();
 
+    let mut pending_fallback = None;
     let run_res: Result<DirectOutcome> = (|| {
         let fallback = if force_check {
             store.count("diag_fb_forced", 1);
@@ -9262,6 +9295,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             fallback.as_ref().map(|f| f.reason),
             Some("missing upstream workspace CheckPlan" | "missing test-harness CheckPlan")
         ) && (all_targets || (packages.is_empty() && !workspace_all));
+        pending_fallback = fallback;
         let mut res = run_cargo_diag(
             &mut store,
             &workspace_root,
@@ -9269,7 +9303,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             &target_files,
             &packages,
             manifest_path.as_deref(),
-            force_check,
+            force_check || workspace_all,
             all_targets,
             force_all_targets,
             want_clippy,
@@ -9280,7 +9314,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             &editor_buffers,
             editor_overlay.as_ref(),
         )?;
-        res.fallback = fallback;
+        res.fallback = pending_fallback.take();
         Ok(DirectOutcome::Complete(Box::new(res)))
     })();
     if budget.was_slow_reported() {
@@ -9289,6 +9323,31 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let retries = budget.incremental_retries.load(Ordering::Relaxed);
     if retries != 0 && !json_out {
         eprintln!("Jato retried with fresh incremental state after a compiler crash.");
+    }
+    let incomplete = |mode: &str| {
+        let mut payload = json!({
+            "workspace": workspace_root,
+            "mode": mode,
+            "compiler_check": "incomplete",
+            "files_checked": 0,
+            "unverified_files": target_files.iter().map(|p| display_path(p, &canon_cwd)).collect::<Vec<_>>(),
+            "diagnostics": [],
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        });
+        if retries != 0 {
+            payload["incremental_retries"] = json!(retries);
+        }
+        payload
+    };
+    if let Err(error) = &run_res
+        && json_out
+    {
+        let mut payload = incomplete("diagnostic-error");
+        payload["error"] = json!(format!("{error:#}"));
+        if let Some(fallback) = &pending_fallback {
+            fallback.add_to(&mut payload);
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
     }
     let run = match run_res? {
         DirectOutcome::Complete(run) => run,
@@ -9302,18 +9361,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 ),
             );
             if json_out {
-                let mut payload = json!({
-                    "workspace": workspace_root,
-                    "mode": "direct-unavailable",
-                    "compiler_check": "incomplete",
-                    "files_checked": 0,
-                    "unverified_files": target_files.iter().map(|p| display_path(p, &canon_cwd)).collect::<Vec<_>>(),
-                    "diagnostics": [],
-                    "elapsed_ms": started.elapsed().as_millis() as u64,
-                });
-                if retries != 0 {
-                    payload["incremental_retries"] = json!(retries);
-                }
+                let mut payload = incomplete("direct-unavailable");
                 fallback.add_to(&mut payload);
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
@@ -9381,6 +9429,13 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         ),
     );
 
+    let (status, code) = if run.failed || errors > 0 {
+        ("failed", 1)
+    } else if !run.unverified_files.is_empty() {
+        ("incomplete", 2)
+    } else {
+        ("passed", 0)
+    };
     if json_out {
         let mut payload = json!({
             "workspace": workspace_root,
@@ -9388,11 +9443,11 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             "source": run.source_tag,
             "packages": run.packages,
             "unverified_files": run.unverified_files,
-            "compiler_check": if run.failed { "failed" } else { "passed" },
+            "compiler_check": status,
             "files_checked": if (force_check || workspace_all) && target_files.is_empty() {
                 Value::Null
             } else {
-                json!(target_files.len())
+                json!(target_files.len().saturating_sub(run.unverified_files.len()))
             },
             "errors": errors,
             "warnings": warnings,
@@ -9506,13 +9561,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         }
     }
 
-    Ok(if errors > 0 || run.failed {
-        1
-    } else if !run.unverified_files.is_empty() {
-        2
-    } else {
-        0
-    })
+    Ok(code)
 }
 
 #[cfg(test)]

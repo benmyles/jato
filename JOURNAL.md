@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.87
+
+A file argument silently narrowed `diag --workspace` and `--all` to one package. Both warm direct checks and cold Cargo fallbacks missed a broken sibling. Separately, `--check` and `-p` returned success for a source no selected target compiled, while file-only checks exited 2 and still reported JSON success.
+
+Keep the requested scope, use the same policy for inline tests on both paths and check named files against Cargo’s reported artifacts in package and forced checks. Derive JSON status and exit code together. Exclude unverified files from the count and retain a structured error and fallback reason when metadata fails. Exercised two isolated Git projects with cold and warm checks, mixed coverage, explicit packages, both workspace spellings, a malformed member and an unrelated source. Added integration tests including a module and a test-only error.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 264 unit tests, 290 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.86
 
 On 0.22.84 a warm file diagnostic reported success twice after each of four invalid workspace changes. Cargo rejected the new wildcard member, malformed sibling manifest, missing sole target and duplicate name. Validate the selected plan against the package manifest and target root Cargo reports. Share discovery checks with focused tests and save one checksummed, bounded target list per diagnostic overlay. Reuse it after verifying the observed inputs, without taking the index writer. Exercised both direct refusals and normal fallbacks, corrupt inventories and an unused sibling edit.

@@ -15389,6 +15389,108 @@ fn file_diagnostics_require_a_valid_cargo_workspace_even_on_a_verdict_hit() {
 }
 
 #[test]
+fn diag_keeps_workspace_scope_with_a_file_filter() {
+    if !observes() {
+        return;
+    }
+    for warm in [false, true] {
+        let p = Project::new();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf']\n",
+        );
+        write(p.root.join("src/main.rs"), "fn main() {}");
+        if warm {
+            p.run(&["check", "--workspace"]);
+        }
+        write(
+            p.root.join("leaf/src/lib.rs"),
+            "compile_error!(\"sibling failed\");",
+        );
+        for flag in ["--workspace", "--all"] {
+            let out =
+                output_retry_etxtbsy(p.command().args(["diag", "--json", flag, "src/main.rs"]));
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{report}");
+            assert_eq!(report["compiler_check"], "failed", "{report}");
+            assert_eq!(report["other_files_failed"], true, "{report}");
+        }
+        success(p.command().args(["diag", "-p", "app", "src/main.rs"]));
+    }
+}
+
+#[test]
+fn diag_reports_only_files_the_selected_targets_covered() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf']\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "mod included; fn main() { included::call() }",
+    );
+    write(p.root.join("src/included.rs"), "pub fn call(){}");
+    write(
+        p.root.join("src/orphan.rs"),
+        "compile_error!(\"never compiled\");",
+    );
+    let check = |args: &[&str], code: i32, status: &str, count: usize| {
+        let out = output_retry_etxtbsy(p.command().args(["diag", "--json"]).args(args));
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+        assert_eq!(out.status.code(), Some(code), "{report}");
+        assert_eq!(report["compiler_check"], status, "{report}");
+        assert_eq!(report["files_checked"], count, "{report}");
+        report
+    };
+    for _ in 0..2 {
+        for args in [
+            &["src/orphan.rs"][..],
+            &["--check", "src/orphan.rs"][..],
+            &["-p", "app", "src/orphan.rs"][..],
+            &["-p", "app", "leaf/src/lib.rs"][..],
+            &["--check", "src/included.rs", "src/orphan.rs"][..],
+            &["src/main.rs", "src/orphan.rs"][..],
+        ] {
+            let count = usize::from(args.iter().filter(|f| f.ends_with(".rs")).count() == 2);
+            let report = check(args, 2, "incomplete", count);
+            assert_eq!(
+                report["unverified_files"],
+                serde_json::json!([args.last().unwrap()]),
+                "{report}"
+            );
+        }
+        check(
+            &["--check", "src/included.rs", "leaf/src/lib.rs"],
+            0,
+            "passed",
+            2,
+        );
+        check(&["-p", "app", "src/main.rs"], 0, "passed", 1);
+    }
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() {} #[cfg(test)] compile_error!(\"test config\");",
+    );
+    check(&["-p", "app", "src/main.rs"], 1, "failed", 1);
+    write(p.root.join("leaf/Cargo.toml"), "broken=");
+    let report = check(&["src/main.rs"], 1, "incomplete", 0);
+    assert_eq!(report["mode"], "diagnostic-error", "{report}");
+    assert_eq!(
+        report["fallback_reason"], "could not verify Cargo targets",
+        "{report}"
+    );
+    assert!(
+        report["error"].as_str().unwrap().contains("Cargo.toml"),
+        "{report}"
+    );
+}
+
+#[test]
 fn file_diagnostics_use_the_workspace_cargo_found_for_the_member() {
     if !observes() {
         return;
