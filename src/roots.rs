@@ -593,6 +593,11 @@ pub(crate) fn replace_path(text: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8
 /// no root path.
 pub fn mark_cargo_dep(bytes: &[u8], roots: &Roots) -> Option<Vec<u8>> {
     transform_cargo_dep(bytes, |field| {
+        // Neither Unix paths nor environment values contain a NUL.
+        // Never expand literal markers found in a binary lookalike.
+        if memchr::memchr(0, field).is_some() {
+            return None;
+        }
         let marked = roots.mark(field);
         let changed = matches!(marked, Cow::Owned(_));
         Some((marked.into_owned(), changed))

@@ -57,12 +57,22 @@ pub(crate) fn poll_until(
     }
 }
 
-/// Changes whenever a result recorded by an earlier version could be wrong
-/// or unreadable for this one.
+/// An earlier command can supply the starting build by its own recipe
+/// in the target list. Retire that list whenever whole records change.
+macro_rules! whole_build_version {
+    () => {
+        "v24"
+    };
+}
+
 const EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole build v23 arm64 open flags"
+    concat!(
+        "jato whole build ",
+        whole_build_version!(),
+        " arm64 open flags"
+    )
 } else {
-    "jato whole build v23"
+    concat!("jato whole build ", whole_build_version!())
 };
 /// Earlier Clippy recipes could answer a primary package from a
 /// dependency-only run. Leave other build and unit epochs intact.
@@ -70,12 +80,12 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // A build recorded in a shared target may rely on an old compiler
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
-// Direct compilers previously lost Cargo's package marker on edits.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v1";
+// Direct compiler caches also depend on the distinction between raw and placed inputs.
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v2";
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v24 arm64 open flags"
+    "jato whole test build v25 arm64 open flags"
 } else {
-    "jato whole test build v24"
+    "jato whole test build v25"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -83,11 +93,11 @@ pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state var
 /// Earlier direct checks and tests could expose the private path of a restored
 /// OUT_DIR. Keep native OUT_DIR fingerprints and Cargo recipes unchanged.
 pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 3;
-/// Older records could relocate a compiler environment value folded into code.
+/// Older records could use another build’s substitutions in a file digest.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato command v15 arm64 open flags"
+    "jato command v16 arm64 open flags"
 } else {
-    "jato command v15"
+    "jato command v16"
 };
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
@@ -3994,9 +4004,9 @@ fn time_before(roots: &Roots) -> Option<libc::timespec> {
 /// whole builds it recorded or put back there, the latest last: each by
 /// its command and its record.
 const BUILDS: &str = if cfg!(target_arch = "aarch64") {
-    ".jato-builds-v23-arm64"
+    concat!(".jato-builds-", whole_build_version!(), "-arm64")
 } else {
-    ".jato-builds-v23"
+    concat!(".jato-builds-", whole_build_version!())
 };
 
 const RECENT_BUILDS: usize = 16;
@@ -6999,21 +7009,11 @@ fn record(
         }
     }
     for (at, ((_, _, path), meta)) in outputs.iter().zip(&metas).enumerate() {
-        // A file that still holds exactly what one of the parts stored
-        // needs no second look — including when Cargo hardlinked a finished
-        // binary out of `deps/`, which bumps `ctime` and `nlink` without
-        // modifying its bytes.
+        // A changed ctime may be Cargo linking a finished artifact.
+        // Check the bytes before assigning it a part's old digest.
         let adopted = meta
             .as_ref()
-            .and_then(|meta| {
-                let stamp = Stamp::of(meta);
-                store.recall(&stamp).or_else(|| {
-                    use std::os::unix::fs::MetadataExt;
-                    (meta.nlink() > 1 && !report.paths.get(path).is_some_and(|a| a.updated))
-                        .then(|| store.recall_hardlink(&stamp))
-                        .flatten()
-                })
-            })
+            .and_then(|meta| store.recall(&Stamp::of(meta)))
             .and_then(|digest| known.get(&digest))
             .filter(|output| !output.encoding.is_marked());
         if let (Some(output), Some(meta)) = (adopted, meta) {
@@ -7929,7 +7929,7 @@ pub fn keep_state(
                 return Err(format!("non-file in session: {}", entry.path().display()));
             }
             bytes += meta.len();
-            files.push(entry.path());
+            files.push((entry.path(), Stamp::of(&meta)));
         }
         if files.is_empty() || files.len() > MOST_FILES || bytes > most_bytes {
             return Err(format!(
@@ -7938,23 +7938,18 @@ pub fn keep_state(
                 bytes
             ));
         }
-        files.sort();
-        // Adopt hardlinked files (such as `metadata.rmeta` hardlinked to the
-        // crate's just-stored `.rmeta`) directly from the store without
-        // re-reading or re-compressing them.
+        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        // The session enumeration already read each regular file's stamp.
+        // An exact match can share storage regardless of the link count.
         let mut to_stage_paths: Vec<PathBuf> = Vec::with_capacity(files.len());
         let mut adopted: Vec<(PathBuf, Digest, u64)> = Vec::new();
-        for path in files {
-            use std::os::unix::fs::MetadataExt;
-            if let Ok(meta) = fs::metadata(&path)
-                && meta.nlink() > 1
-                && let Some(digest) = store.recall_hardlink(&Stamp::of(&meta))
-                && store.has_object(&digest)
-            {
-                adopted.push((path, digest, meta.len()));
-                continue;
+        let digests = store.indexed_stamps(files.iter().map(|(_, stamp)| stamp));
+        for ((path, stamp), digest) in files.into_iter().zip(digests) {
+            if let Some(digest) = digest {
+                adopted.push((path, digest, stamp.size));
+            } else {
+                to_stage_paths.push(path);
             }
-            to_stage_paths.push(path);
         }
         // Split highly-compressible incremental state metadata tables
         // (`dep-graph.bin`, `query-cache.bin`) from work-product object files:
@@ -9670,6 +9665,26 @@ mod tests {
         fs::rename(&file, dir.path().join("prior")).unwrap();
         std::os::unix::fs::symlink("prior", file).unwrap();
         assert!(builds_here(&roots).is_empty());
+    }
+
+    #[test]
+    fn target_history_does_not_admit_builds_from_before_raw_stamp_separation() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: None,
+            target: crate::roots::Root::new(dir.path()),
+        };
+        let old = if cfg!(target_arch = "aarch64") {
+            ".jato-builds-v23-arm64"
+        } else {
+            ".jato-builds-v23"
+        };
+        note_build(&roots, &[1; 32], &[2; 32]);
+        assert_eq!(builds_here(&roots), [([1; 32], [2; 32])]);
+        fs::rename(dir.path().join(BUILDS), dir.path().join(old)).unwrap();
+        assert!(builds_here(&roots).is_empty());
+        note_build(&roots, &[3; 32], &[4; 32]);
+        assert_eq!(builds_here(&roots), [([3; 32], [4; 32])]);
     }
 
     #[test]

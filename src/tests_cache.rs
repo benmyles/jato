@@ -36,9 +36,9 @@ use std::time::Instant;
 
 // Earlier records could replay a pass in a different working directory.
 const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v9 arm64 open flags"
+    "jato test result v10 arm64 open flags"
 } else {
-    "jato test result v9"
+    "jato test result v10"
 };
 const TEST_STEM_BACKOFF_DEFAULT_SECS: u64 = 86_400;
 const DONE: u8 = 0;
@@ -1119,15 +1119,12 @@ fn run_one(
     //    uncacheable binaries (network, external Unix sockets, event limit,
     //    /proc scan, seccomp listener), surviving rebuilds and sibling lanes.
     // 2. Per-recipe 10 min backoff for transient/side-effecting misses.
-    let stem = test_binary_stem(&req.binary);
     let backoff_secs = test_stem_backoff_secs();
-    let backoff_scope = test_backoff_scope(req, &roots);
-    let pos_filter = test_positional_filter(&req.args);
-    let whole_stem_key = stem_backoff_key(&backoff_scope, &stem, None, limit);
-    let filtered_stem_key =
-        pos_filter.map(|f| stem_backoff_key(&backoff_scope, &stem, Some(f), limit));
-    if backoff_secs > 0 {
-        if let Some((age, reason)) = store.last_reason(&whole_stem_key)
+    let structural_key = if backoff_secs > 0 {
+        let stem = test_binary_stem(&req.binary);
+        let scope = test_backoff_scope(req, &roots);
+        let whole = stem_backoff_key(&scope, &stem, None, limit);
+        if let Some((age, reason)) = store.last_reason(&whole)
             && age < backoff_secs
         {
             return run_direct(
@@ -1138,7 +1135,9 @@ fn run_one(
                 &format!("ran unobserved ({stem}): recent uncacheable observation: {reason}"),
             );
         }
-        if let Some(ref fkey) = filtered_stem_key
+        let filtered = test_positional_filter(&req.args)
+            .map(|filter| stem_backoff_key(&scope, &stem, Some(filter), limit));
+        if let Some(ref fkey) = filtered
             && let Some((age, reason)) = store.last_reason(fkey)
             && age < backoff_secs
         {
@@ -1150,8 +1149,13 @@ fn run_one(
                 &format!("ran unobserved ({stem}): recent uncacheable observation: {reason}"),
             );
         }
-    }
-    let mut key = blake3::Hasher::new_derive_key("jato costly test observation v1");
+        Some(filtered.unwrap_or(whole))
+    } else {
+        None
+    };
+    // Earlier exact hints included structural reasons and could therefore
+    // keep observation disabled for ten minutes even with a zero backoff.
+    let mut key = blake3::Hasher::new_derive_key("jato transient test observation v2");
     key.update(&recipe);
     key.update(&limit.to_le_bytes());
     let hint = key.finalize();
@@ -1194,11 +1198,9 @@ fn run_one(
         None
     };
     if let Some(ref sreason) = structural_reason {
-        if backoff_secs > 0 {
-            let target_key = filtered_stem_key.as_ref().unwrap_or(&whole_stem_key);
-            store.remember_reason(target_key, sreason);
+        if let Some(key) = structural_key {
+            store.remember_reason(&key, sreason);
         }
-        store.remember_reason(hint.as_bytes(), sreason);
     } else if matches!(rejected, Some(("test_side_effect", _))) {
         let reason = rejected
             .as_ref()

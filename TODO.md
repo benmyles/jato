@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [x] Require an exact stamp for linked file adoption. Verify the open file again when a link changes during staging. Use the session metadata once and check stored objects in bounded batches.
+- [ ] Compare verification concurrency on large warm workspaces under light and heavy load. The first small-workspace sample reduced CPU time with fewer workers but had noisy elapsed times.
+- [x] Separate physical file stamps from generated text and Cargo fingerprint digests. Cover different roots on one inode, hardlinks, literal binary markers and generated paths in direct compiler inputs.
+- [x] Honor disabled structural test backoff on retries with identical arguments and avoid the duplicate reason write.
+- [ ] Measure cold and warm generated-file reads across large worktrees. Break out digest lookup time, payload bytes and hits after restoring output to a new directory.
+
 - [x] Overlap warm plan verification with Cargo target discovery and share target decoding with the file fallback. Reject unknown target kinds and incomplete records.
 - [ ] Compare package and file-only warm diagnostics with release binaries at different workspace sizes and degrees of host contention.
 

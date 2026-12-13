@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.69
+
+A build script wrote its workspace path into a target nested inside another target. The outer project included that text. Replacing the first workspace path with the second left a stale executable on 0.22.55 and the pre-fix test binary. Plain Cargo printed the expected changed value. A physical file stamp had remembered the inner build’s path substitution.
+
+Keep raw stamps through staging and skip unknown expanded bytes after restore. Move physical stamps away from legacy buckets while retaining counters and maintenance hints. Share the same generated-input comparison in recording and validation, keyed by the raw digest, ordered root spellings and Cargo fingerprint eligibility. Separate literal binary data from marked input hashes. Require literal bytes when constructing direct plans. Retire recipes and direct plans that may contain ambiguous digests.
+
+A second input replaced path-bearing text with the corresponding literal binary marker. Both independent Cargo reproducers now print the same changed value as a clean build. The target history follows the whole-build recipe version. Verified marked outputs can skip reading again only for the same file stamp, roots and encoding.
+
+With two warm-up pairs and 30 alternating pairs of optimized Jato builds on an isolated Git workspace, median CPU time for a zero-write restore went from 62.25 to 56.14 ms with the marked-output memo. Median elapsed time rose from 87.39 to 98.92 ms. Tracing one of each showed 1,106 to 50 opens and 2,157 to 45 reads. Both repaired one changed output out of 1,666. The workload was `check --workspace --locked` in the dev profile with four jobs, Rust 1.100.1, 32 libraries, 64 shared inputs and 32 generated path files per library. The host ran Linux 7.3.4 on Btrfs with 64 logical EPYC 9354 CPUs and median one-minute load 101.51.
+
+A structural test miss also wrote a ten-minute hint, so `JATO_TEST_BACKOFF=0` still skipped observation of identical arguments. A loopback test ran all four times with delays configured to 86400, 0, 0 and 86400 seconds. Observed runs went from one to three, and the first run wrote one reason instead of two.
+
+A hardlink could be rewritten from `old` to `new` and backdated. Two failing tests showed adoption and staging still accepted the old digest. Require an exact stamp before adoption and verify a changed ctime on the open descriptor, including when the link count changed. Keep the session directory scan’s metadata, check up to 256 candidate objects per read transaction, and probe linked work products by digest before making private copies.
+
+Before adding batched lookups, compared optimized builds with and without the hardlink fix over 12 alternating edit pairs after a cold build in each of two private Git clones. A 30-module library and its executable used the dev profile, 32 codegen units, three jobs and immediate saved-state renewal with whole builds off. All 26 programs printed the right value. Median library session recording changed from 193.5 to 179 ms and median total build time from 2.90 to 2.47 seconds on the same machine, at median one-minute loads of 118 and 119. Variation under load limits conclusions about elapsed time.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 240 unit tests, 260 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.68
 
 A warm package diagnostic listed Cargo targets after loading plans. Start the query alongside a warm local lookup, joining before selection and preserving the original timeout. Skip it for direct file checks. Use the same typed package and target fields in file fallback and package selection. Test custom roots, missing fields, normalized name collisions, feature requirements and unknown target kinds.

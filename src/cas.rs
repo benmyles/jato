@@ -65,11 +65,6 @@ impl SharedStamps {
             .map(|(_, d)| *d)
     }
 
-    pub fn get_inode(&self, dev: u64, ino: u64) -> Option<(Stamp, Digest)> {
-        let guard = self.map.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(&(dev, ino)).copied()
-    }
-
     pub fn put(&self, stamp: Stamp, digest: Digest) {
         let mut guard = self.map.write().unwrap_or_else(|e| e.into_inner());
         guard.insert((stamp.dev, stamp.ino), (stamp, digest));
@@ -1382,39 +1377,27 @@ fn place(
     }
 }
 
-/// Whether `meta` still reflects the same file contents as `before` (taking
-/// into account that Cargo hardlinking a finished artifact bumps `ctime` and
-/// `nlink` without changing the file's bytes).
-fn unchanged_since(before: Stamp, before_nlink: u64, meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let after = Stamp::of(meta);
-    after == before || (before.same_contents(&after) && meta.nlink() != before_nlink)
-}
-
-/// Confirm that an open file's contents did not change while it was read.
-/// Fast path checks `unchanged_since`; if `ctime` moved with identical
-/// `(dev, ino, size, mtime)` and equal `nlink` (e.g., Cargo's artifact uplift
-/// doing `link` + `unlink` concurrently), re-hash the open descriptor from
-/// offset 0 and prove the bytes match `expected`.
+/// Link and rename can bump ctime while Cargo publishes an artifact.
+/// Even an increased link count does not rule out a same-size rewrite
+/// with a restored mtime. Verify the bytes on the same open descriptor.
 fn verify_unchanged(
     source: &mut File,
     file: &Path,
     before: Stamp,
-    before_nlink: u64,
     expected: &Digest,
     buf: &mut Vec<u8>,
 ) -> Result<Stamp> {
     use std::io::Seek;
-    let after_meta = source.metadata()?;
-    if unchanged_since(before, before_nlink, &after_meta) {
-        return Ok(Stamp::of(&after_meta));
+    let after = Stamp::of(&source.metadata()?);
+    if before == after {
+        return Ok(after);
     }
-    let after = Stamp::of(&after_meta);
     if before.same_contents(&after) {
         source.rewind()?;
         let (digest2, length2, _) = scan::digest_open_with(source, &[], buf)?;
-        if length2 == before.size && &digest2 == expected {
-            return Ok(Stamp::of(&source.metadata()?));
+        if length2 == before.size && &digest2 == expected && Stamp::of(&source.metadata()?) == after
+        {
+            return Ok(after);
         }
     }
     bail!("{} changed while it was stored", file.display())
@@ -1501,7 +1484,6 @@ fn stage_file(
     let meta = source.metadata()?;
     ensure!(meta.is_file(), "{} is not a regular file", file.display());
     let before = Stamp::of(&meta);
-    let before_nlink = meta.nlink();
     let mode = meta.permissions().mode() & 0o777;
     let mut staged = Staged {
         digest: [0; 32],
@@ -1513,7 +1495,10 @@ fn stage_file(
         packed: false,
         stored: before.size,
     };
-    let precheck = !one_pass && !force_temp;
+    // rustc links unchanged work products into its next session. When
+    // ctime moved, hash those links before cloning or compressing a
+    // speculative copy of an object that is probably already present.
+    let precheck = !force_temp && (!one_pass || (needles.is_empty() && meta.nlink() > 1));
     let mut checked = None;
     // Opaque incremental work products have no roots to rewrite. Hash
     // them while cloning or packing instead of also reading for text.
@@ -1573,24 +1558,15 @@ fn stage_file(
             } else {
                 names
             };
-            let after_meta = source.metadata()?;
-            let final_stamp = if unchanged_since(before, before_nlink, &after_meta) {
-                Stamp::of(&after_meta)
-            } else if before.same_contents(&Stamp::of(&after_meta)) {
-                use std::io::Seek;
-                source.rewind()?;
-                let mut bytes2 = Vec::with_capacity(bytes.len());
-                source.read_to_end(&mut bytes2)?;
-                ensure!(
-                    bytes2 == bytes,
-                    "{} changed while it was stored",
-                    file.display()
-                );
-                Stamp::of(&source.metadata()?)
+            // The object holds marked bytes. Its source inode still
+            // holds the original bytes, even for a different build.
+            let digest = if encoding.is_marked() {
+                *blake3::hash(&bytes).as_bytes()
             } else {
-                bail!("{} changed while it was stored", file.display());
+                staged.digest
             };
-            let digest = staged.digest;
+            let final_stamp =
+                verify_unchanged(&mut source, file, before, &digest, &mut scratch.in_buf)?;
             return Ok((staged, Some((final_stamp, digest))));
         }
         if precheck {
@@ -1626,14 +1602,8 @@ fn stage_file(
     if let Some((digest, names)) = checked.as_mut() {
         let ready = existing(digest);
         if ready.is_some() || !scratch.claim(*digest) {
-            let final_stamp = verify_unchanged(
-                &mut source,
-                file,
-                before,
-                before_nlink,
-                digest,
-                &mut scratch.in_buf,
-            )?;
+            let final_stamp =
+                verify_unchanged(&mut source, file, before, digest, &mut scratch.in_buf)?;
             staged.digest = *digest;
             staged.names = std::mem::take(names);
             if let Some((packed, stored)) = ready {
@@ -1671,31 +1641,20 @@ fn stage_file(
     }
     staged.digest = digest;
     staged.names = names;
-    if !cloned {
-        let final_stamp = verify_unchanged(
-            &mut source,
-            file,
-            before,
-            before_nlink,
-            &digest,
-            &mut scratch.in_buf,
-        )?;
-        if one_pass
-            && !force_temp
-            && let Some((packed, stored)) = existing(&digest)
-        {
-            drop(out);
-            staged.discard_temp();
-            staged.packed = packed;
-            staged.stored = stored;
-            return Ok((staged, Some((final_stamp, digest))));
-        }
+    let final_stamp = verify_unchanged(&mut source, file, before, &digest, &mut scratch.in_buf)?;
+    if !cloned
+        && one_pass
+        && !force_temp
+        && let Some((packed, stored)) = existing(&digest)
+    {
+        drop(out);
+        staged.discard_temp();
+        staged.packed = packed;
+        staged.stored = stored;
+        return Ok((staged, Some((final_stamp, digest))));
     }
     out.set_permissions(fs::Permissions::from_mode(0o444))?;
-    let after_meta = source.metadata()?;
-    let learned = unchanged_since(before, before_nlink, &after_meta)
-        .then_some((Stamp::of(&after_meta), staged.digest));
-    Ok((staged, learned))
+    Ok((staged, Some((final_stamp, digest))))
 }
 
 impl Store {
@@ -2733,34 +2692,12 @@ impl Store {
         Some(digest)
     }
 
-    /// Like `recall`, but also matches when a hardlink bumped `ctime` on the
-    /// same inode without changing its size or modification time (e.g. Cargo
-    /// hardlinking a freshly compiled binary out of `deps/`).
-    pub fn recall_hardlink(&mut self, stamp: &Stamp) -> Option<Digest> {
-        let matches = |known: &Stamp| known.same_contents(stamp) && stamp.ctime >= known.ctime;
-        if let Some(shared) = &self.shared
-            && let Some((known, digest)) = shared.get_inode(stamp.dev, stamp.ino)
-            && matches(&known)
-        {
-            return Some(digest);
-        }
-        let (found, digest) = self.stamps.get_matching(stamp.dev, stamp.ino, matches)?;
-        if let Some(shared) = &self.shared {
-            shared.put(found, digest);
-        }
-        Some(digest)
-    }
-
     /// Record that a file in this state has these contents directly into the
     /// shared lock-free mmap cache (immediately visible to all processes).
     pub fn remember(&mut self, stamp: Stamp, digest: Digest) {
-        if !fine_grained_times() {
-            // A write in the same clock tick as the last one would leave
-            // this stamp unchanged. Only a file at rest can be trusted.
-            let age = now() as i128 * 1000 - stamp.mtime.max(stamp.ctime) as i128;
-            if age < 50_000_000 {
-                return;
-            }
+        // A write in the same clock tick can leave the stamp unchanged.
+        if !stamp_at_rest(stamp) {
+            return;
         }
         if let Some(shared) = &self.shared {
             shared.put(stamp, digest);
@@ -2772,9 +2709,12 @@ impl Store {
     /// propagate any cached `raw_digest -> session-independent rlib_digest`
     /// mapping so cross-worktree restores avoid re-hashing `.rlib` archives.
     fn remember_output(&mut self, stamp: Stamp, out: &crate::manifest::Output) {
+        if out.encoding.is_marked() {
+            // The paths were expanded for this checkout at restore.
+            return;
+        }
         self.remember(stamp, out.digest);
         if out.root == crate::roots::TARGET
-            && out.encoding == Encoding::Raw
             && out.path.extension() == Some(std::ffi::OsStr::new("rlib"))
             && stamp.dev & RLIB_STAMP_BIT == 0
             && let Some(rlib_digest) = self
@@ -2822,12 +2762,7 @@ impl Store {
     /// the command could not read either, what can be seen from outside.
     pub fn digest_seen(&mut self, path: &Path, stamp: Stamp) -> io::Result<Digest> {
         match self.digest_known(path, stamp) {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                let mut hash = blake3::Hasher::new_derive_key("jato file that may not be read v1");
-                hash.update(&stamp.size.to_le_bytes());
-                hash.update(&stamp.mtime.to_le_bytes());
-                Ok(*hash.finalize().as_bytes())
-            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(unreadable_digest(stamp)),
             digest => digest,
         }
     }
@@ -2913,37 +2848,13 @@ impl Store {
                 return Ok(digest);
             }
         }
-        if let Some(digest) = self.recall(&stamp) {
-            return Ok(digest);
-        }
-        if stamp.size <= TEXT_LIMIT
-            && let Ok(bytes) = fs::read(path)
-        {
-            let spellings = roots.spellings();
-            let names = spellings
-                .iter()
-                .any(|(_, spelling)| scan::names_path(&bytes, spelling));
-            if names {
-                let marked = if memchr::memchr(0, &bytes).is_none() {
-                    Some(roots.mark(&bytes))
-                } else if path
-                    .file_name()
-                    .is_some_and(|n| n.as_bytes().starts_with(b"dep-"))
-                {
-                    crate::roots::mark_cargo_dep(&bytes, roots).map(std::borrow::Cow::Owned)
-                } else {
-                    None
-                };
-                if let Some(marked) = marked {
-                    let read = fs::metadata(path).map(|meta| Stamp::of(&meta))?;
-                    if !stamp.same_contents(&read) {
-                        return Err(io::Error::other("file changed while it was read"));
-                    }
-                    let digest = *blake3::hash(&marked).as_bytes();
-                    self.remember(read, digest);
-                    return Ok(digest);
-                }
+        if stamp.size <= TEXT_LIMIT {
+            let (digest, _, hashed) =
+                digest_small_placed(path, stamp, roots, &self.stamps, self.shared.as_deref())?;
+            if hashed > 0 {
+                self.count("hashed_bytes", hashed);
             }
+            return Ok(digest);
         }
         self.digest_seen(path, stamp)
     }
@@ -2952,6 +2863,119 @@ impl Store {
 /// Result of a lock-free file digest check: the digest, an optional stamp to
 /// remember, and the number of file bytes newly hashed.
 pub type CheckDigest = (Digest, Option<(Stamp, Digest)>, u64);
+
+/// Both callers limit the initial size. Do not follow a growing file
+/// beyond it, or assign the bytes of a replacement to the earlier inode.
+fn read_stamped_bytes(file: &File, stamp: Stamp) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(stamp.size as usize);
+    file.take(stamp.size + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != stamp.size || stamp != Stamp::of(&file.metadata()?) {
+        return Err(io::Error::other("file changed while it was read"));
+    }
+    Ok(bytes)
+}
+
+fn stamp_at_rest(stamp: Stamp) -> bool {
+    fine_grained_times()
+        || (now() as i128 * 1000 - stamp.mtime.max(stamp.ctime) as i128) >= 50_000_000
+}
+
+/// Both serial recording and parallel verification must use exactly the
+/// same placement rules. Only the raw digest belongs to the inode stamp.
+fn digest_small_placed(
+    path: &Path,
+    stamp: Stamp,
+    roots: &Roots,
+    stamps: &StampCache,
+    shared: Option<&SharedStamps>,
+) -> io::Result<CheckDigest> {
+    let dep = path
+        .file_name()
+        .is_some_and(|n| n.as_bytes().starts_with(b"dep-"));
+    let key = |raw: &Digest| crate::stamps::placed_key(raw, roots, dep);
+    if let Some(raw) = shared
+        .and_then(|sh| sh.get(&stamp))
+        .or_else(|| stamps.get(&stamp))
+        && let Some(placed) = stamps.get(&key(&raw))
+    {
+        return Ok((placed, None, 0));
+    }
+
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok((unreadable_digest(stamp), None, 0));
+        }
+        Err(e) => return Err(e),
+    };
+    let bytes = read_stamped_bytes(&file, stamp)?;
+    let raw = *blake3::hash(&bytes).as_bytes();
+    // The marks themselves are legal bytes in a binary input. An
+    // include_bytes! of those literal bytes must differ from the text
+    // that acquires the same marks when its paths are made portable.
+    let placed = if memchr::memchr(0, &bytes).is_none() {
+        match roots.mark(&bytes) {
+            std::borrow::Cow::Borrowed(_) => raw,
+            std::borrow::Cow::Owned(marked) => blake3::derive_key("jato placed text v1", &marked),
+        }
+    } else if dep && let Some(marked) = crate::roots::mark_cargo_dep(&bytes, roots) {
+        blake3::derive_key("jato placed Cargo dep v1", &marked)
+    } else {
+        raw
+    };
+    stamps.put(&key(&raw), placed);
+    if stamp_at_rest(stamp) {
+        stamps.put(&stamp, raw);
+        if let Some(sh) = shared {
+            sh.put(stamp, raw);
+        }
+    }
+    Ok((placed, Some((stamp, raw)), stamp.size))
+}
+
+/// Check the bytes after applying this build's path substitutions. No
+/// stamp produced here is a raw digest or a generated-input digest.
+fn holds_marked(
+    output: &crate::manifest::Output,
+    dest: &Path,
+    stamp: Stamp,
+    roots: &Roots,
+    stamps: &StampCache,
+) -> (bool, u64) {
+    if stamp.size > TEXT_LIMIT * 4 {
+        return (false, 0);
+    }
+    let key = crate::stamps::marked_output_key(stamp, roots, output.encoding);
+    if let Some(digest) = stamps.get(&key) {
+        return (digest == output.digest, 0);
+    }
+    let Ok(file) = File::open(dest) else {
+        return (false, 0);
+    };
+    let Ok(bytes) = read_stamped_bytes(&file, stamp) else {
+        return (false, 0);
+    };
+    let matches = match output.encoding {
+        Encoding::Text => {
+            memchr::memchr(0, &bytes).is_none()
+                && blake3::hash(&roots.mark(&bytes)).as_bytes() == &output.digest
+        }
+        Encoding::CargoDep => crate::roots::mark_cargo_dep(&bytes, roots)
+            .is_some_and(|marked| blake3::hash(&marked).as_bytes() == &output.digest),
+        Encoding::Raw => unreachable!(),
+    };
+    if matches && stamp_at_rest(stamp) {
+        stamps.put(&key, output.digest);
+    }
+    (matches, stamp.size)
+}
+
+fn unreadable_digest(stamp: Stamp) -> Digest {
+    let mut hash = blake3::Hasher::new_derive_key("jato file that may not be read v1");
+    hash.update(&stamp.size.to_le_bytes());
+    hash.update(&stamp.mtime.to_le_bytes());
+    *hash.finalize().as_bytes()
+}
 
 /// Lock-free file digest lookup for parallel manifest checking. Probes the
 /// shared memory-mapped `StampCache` (~30 ns) and optional in-process
@@ -3008,37 +3032,8 @@ pub fn digest_for_check(
                 return Ok((digest, Some((learned, digest)), stamp.size));
             }
         }
-        if let Some(digest) = recall(&stamp) {
-            return Ok((digest, None, 0));
-        }
-        if stamp.size <= TEXT_LIMIT
-            && let Ok(bytes) = fs::read(path)
-        {
-            let spellings = roots.spellings();
-            let names = spellings
-                .iter()
-                .any(|(_, spelling)| scan::names_path(&bytes, spelling));
-            if names {
-                let marked = if memchr::memchr(0, &bytes).is_none() {
-                    Some(roots.mark(&bytes))
-                } else if path
-                    .file_name()
-                    .is_some_and(|n| n.as_bytes().starts_with(b"dep-"))
-                {
-                    crate::roots::mark_cargo_dep(&bytes, roots).map(std::borrow::Cow::Owned)
-                } else {
-                    None
-                };
-                if let Some(marked) = marked {
-                    let read = fs::metadata(path).map(|meta| Stamp::of(&meta))?;
-                    if !stamp.same_contents(&read) {
-                        return Err(io::Error::other("file changed while it was read"));
-                    }
-                    let digest = *blake3::hash(&marked).as_bytes();
-                    save(read, digest);
-                    return Ok((digest, Some((read, digest)), 0));
-                }
-            }
+        if stamp.size <= TEXT_LIMIT {
+            return digest_small_placed(path, stamp, roots, stamps, shared);
         }
     }
     if let Some(digest) = recall(&stamp) {
@@ -3053,10 +3048,7 @@ pub fn digest_for_check(
             Ok((digest, Some((read, digest)), stamp.size))
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            let mut hash = blake3::Hasher::new_derive_key("jato file that may not be read v1");
-            hash.update(&stamp.size.to_le_bytes());
-            hash.update(&stamp.mtime.to_le_bytes());
-            Ok((*hash.finalize().as_bytes(), None, 0))
+            Ok((unreadable_digest(stamp), None, 0))
         }
         Err(e) => Err(e),
     }
@@ -4248,6 +4240,33 @@ impl Store {
             }))
     }
 
+    /// Collect exact stamp matches before opening the index, then
+    /// check the objects under short read transactions. A recorder must
+    /// stage anything missing, including a previously evicted object.
+    pub fn indexed_stamps<'a>(
+        &mut self,
+        stamps: impl Iterator<Item = &'a Stamp>,
+    ) -> Vec<Option<Digest>> {
+        let mut digests: Vec<_> = stamps.map(|stamp| self.recall(stamp)).collect();
+        for batch in digests.chunks_mut(256) {
+            if batch.iter().all(Option::is_none) {
+                continue;
+            }
+            let Ok(ro) = self.env.begin_ro() else {
+                batch.fill(None);
+                continue;
+            };
+            for slot in batch {
+                if let Some(digest) = slot
+                    && !ro.exists(self.tables.objects, digest).unwrap_or(false)
+                {
+                    *slot = None;
+                }
+            }
+        }
+        digests
+    }
+
     /// Whether the cache index already holds an object with this digest.
     pub fn has_object(&self, digest: &Digest) -> bool {
         self.env
@@ -4265,23 +4284,12 @@ impl Store {
         if !meta.is_file() || meta.permissions().mode() & 0o777 != output.mode & 0o777 {
             return false;
         }
-        match output.encoding {
-            Encoding::Text => {
-                // Text is stored with marks for the roots. Compare it that way.
-                return meta.len() <= TEXT_LIMIT * 4
-                    && fs::read(dest).is_ok_and(|text| {
-                        blake3::hash(&roots.mark(&text)).as_bytes() == &output.digest
-                    });
+        if output.encoding.is_marked() {
+            let (ok, hashed) = holds_marked(output, dest, Stamp::of(&meta), roots, &self.stamps);
+            if hashed != 0 {
+                self.count("hashed_bytes", hashed);
             }
-            Encoding::CargoDep => {
-                return meta.len() <= TEXT_LIMIT * 4
-                    && fs::read(dest).is_ok_and(|bytes| {
-                        crate::roots::mark_cargo_dep(&bytes, roots).is_some_and(|marked| {
-                            blake3::hash(&marked).as_bytes() == &output.digest
-                        })
-                    });
-            }
-            Encoding::Raw => (),
+            return ok;
         }
         meta.len() == output.size
             && self
@@ -5467,23 +5475,9 @@ pub(crate) fn holds_readonly(
     if !meta.is_file() || meta.permissions().mode() & 0o777 != output.mode & 0o777 {
         return (false, None, 0);
     }
-    match output.encoding {
-        Encoding::Text => {
-            let ok = meta.len() <= TEXT_LIMIT * 4
-                && fs::read(dest).is_ok_and(|text| {
-                    blake3::hash(&roots.mark(&text)).as_bytes() == &output.digest
-                });
-            return (ok, None, 0);
-        }
-        Encoding::CargoDep => {
-            let ok = meta.len() <= TEXT_LIMIT * 4
-                && fs::read(dest).is_ok_and(|bytes| {
-                    crate::roots::mark_cargo_dep(&bytes, roots)
-                        .is_some_and(|marked| blake3::hash(&marked).as_bytes() == &output.digest)
-                });
-            return (ok, None, 0);
-        }
-        Encoding::Raw => (),
+    if output.encoding.is_marked() {
+        let (ok, hashed) = holds_marked(output, dest, Stamp::of(meta), roots, stamps);
+        return (ok, None, hashed);
     }
     if meta.len() != output.size {
         return (false, None, 0);
@@ -7524,6 +7518,241 @@ mod tests {
             after > before,
             "touch_path_now must advance mtime even on 0444 objects"
         );
+    }
+
+    #[test]
+    fn raw_and_placed_digests_stay_distinct_through_staging_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let shared = Arc::new(SharedStamps::new());
+        store.set_shared_stamps(shared.clone());
+        let work = dir.path().join("work");
+        let target = dir.path().join("target");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(&target).unwrap();
+        let roots = Roots {
+            work: crate::roots::Root::new(&work),
+            target: crate::roots::Root::new(&target),
+        };
+        let other = Roots {
+            work: None,
+            target: crate::roots::Root::new(&target),
+        };
+        let path = target.join("generated");
+        let text = format!("{}/probe", work.display());
+        fs::write(&path, &text).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        let raw = *blake3::hash(text.as_bytes()).as_bytes();
+        let marked = roots.mark(text.as_bytes());
+        let placed = blake3::derive_key("jato placed text v1", &marked);
+        assert_ne!(raw, placed);
+        let staged = store.stage(&path, &roots).unwrap();
+        assert_eq!(staged.digest, *blake3::hash(&marked).as_bytes());
+        assert_eq!(store.digest_known(&path, stamp).unwrap(), raw);
+        assert_eq!(store.digest_placed(&path, stamp, &roots).unwrap(), placed);
+        for (in_target, build, want) in [
+            (true, &other, raw),
+            (false, &roots, raw),
+            (true, &roots, placed),
+        ] {
+            let (got, _, _) = digest_for_check(
+                &path,
+                stamp,
+                in_target,
+                build,
+                store.stamps(),
+                Some(&shared),
+            )
+            .unwrap();
+            assert_eq!(got, want);
+        }
+
+        // A restore to a new inode expands the marks. Start with no
+        // process-local hints, then verify the raw and marked views.
+        let dest = target.join("restored");
+        fs::copy(&path, &dest).unwrap();
+        let restored = Stamp::of(&fs::metadata(&dest).unwrap());
+        let output = crate::manifest::Output {
+            root: crate::roots::TARGET,
+            path: "restored".into(),
+            digest: staged.digest,
+            size: staged.size,
+            mode: staged.mode,
+            encoding: staged.encoding,
+        };
+        store.remember_output(restored, &output);
+        let (got, _, _) =
+            digest_for_check(&dest, restored, false, &roots, store.stamps(), None).unwrap();
+        assert_eq!(got, raw);
+        assert_eq!(
+            store.digest_placed(&dest, restored, &roots).unwrap(),
+            placed
+        );
+        assert_eq!(store.digest_placed(&dest, restored, &other).unwrap(), raw);
+        assert!(store.holds(&output, &dest, &roots));
+        fs::write(&dest, &marked).unwrap();
+        assert!(!store.holds(&output, &dest, &roots));
+        assert!(!store.holds_all_parallel(&[output], &[false], &roots));
+    }
+
+    fn linked_file_with_restored_mtime(dir: &Path) -> (PathBuf, File, Stamp, Digest) {
+        let path = dir.join("product.o");
+        fs::write(&path, b"old").unwrap();
+        let file = File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let before = Stamp::of(&meta);
+        // Make sure the change of ctime is visible on coarse filesystems.
+        std::thread::sleep(Duration::from_millis(60));
+        let alias = dir.join("new-name.o");
+        fs::hard_link(&path, &alias).unwrap();
+        fs::write(&alias, b"new").unwrap();
+        file.set_modified(meta.modified().unwrap()).unwrap();
+        let after = Stamp::of(&file.metadata().unwrap());
+        assert!(before.same_contents(&after));
+        assert_ne!(before, after);
+        (path, file, before, *blake3::hash(b"old").as_bytes())
+    }
+
+    #[test]
+    fn hardlink_adoption_rejects_a_rewrite_with_restored_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, file, before, old) = linked_file_with_restored_mtime(dir.path());
+        let after = Stamp::of(&file.metadata().unwrap());
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let original = dir.path().join("unchanged");
+        fs::write(&original, b"old").unwrap();
+        let staged = store.stage(&original, &Roots::default()).unwrap();
+        let detail = crate::command::encode_detail(0, &[], &[]);
+        let record = Manifest {
+            saved: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: "product.o".into(),
+                digest: staged.digest,
+                size: staged.size,
+                mode: staged.mode,
+                encoding: staged.encoding,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        store.remember(before, old);
+        assert_eq!(store.indexed_stamps([&before].into_iter()), [None]);
+        store
+            .commit("state", &[9; 32], &record, &detail, 0, &mut [staged])
+            .unwrap()
+            .unwrap();
+        for shared in [false, true] {
+            if shared {
+                store.set_shared_stamps(Arc::new(SharedStamps::new()));
+                store.remember(before, old);
+            }
+            let mut stamps = [before; 258];
+            stamps[256] = after;
+            let digests = store.indexed_stamps(stamps.iter());
+            assert_eq!(digests[255..], [Some(old), None, Some(old)]);
+        }
+        assert_eq!(
+            store.digest_known(&path, after).unwrap(),
+            *blake3::hash(b"new").as_bytes()
+        );
+    }
+
+    #[test]
+    fn hardlink_during_staging_must_preserve_the_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut file, before, old) = linked_file_with_restored_mtime(dir.path());
+        let mut buf = Vec::new();
+        assert!(verify_unchanged(&mut file, &path, before, &old, &mut buf).is_err());
+        let before = Stamp::of(&file.metadata().unwrap());
+        fs::hard_link(&path, dir.path().join("uplift")).unwrap();
+        let new = *blake3::hash(b"new").as_bytes();
+        assert_eq!(
+            verify_unchanged(&mut file, &path, before, &new, &mut buf).unwrap(),
+            Stamp::of(&file.metadata().unwrap())
+        );
+    }
+
+    #[test]
+    fn verified_marked_outputs_are_reused_only_with_the_same_stamp_roots_and_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let roots = Roots {
+            work: crate::roots::Root::new(dir.path()),
+            target: None,
+        };
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let text = format!("{}/test", dir.path().display());
+        fs::write(&path, &text).unwrap();
+        let staged = store.stage(&path, &roots).unwrap();
+        let mut out = crate::manifest::Output {
+            root: crate::roots::WORK,
+            path: "file".into(),
+            digest: staged.digest,
+            size: staged.size,
+            mode: staged.mode,
+            encoding: staged.encoding,
+        };
+        assert_eq!(out.encoding, Encoding::Text);
+        if !fine_grained_times() {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let before = Stamp::of(&fs::metadata(&path).unwrap());
+        let check = |out: &crate::manifest::Output, roots: &Roots, stamps: &StampCache| {
+            let (matches, _, bytes) = holds_readonly(out, &path, None, roots, stamps, None);
+            (matches, bytes)
+        };
+        assert_eq!(check(&out, &roots, store.stamps()), (true, before.size));
+        assert!(store.holds(&out, &path, &roots));
+        assert_eq!(check(&out, &roots, store.stamps()), (true, 0));
+        assert!(!store.holds(&out, &path, &Roots::default()));
+        out.encoding = Encoding::CargoDep;
+        assert!(!check(&out, &roots, store.stamps()).0);
+        out.encoding = Encoding::Text;
+        out.digest[0] ^= 1;
+        assert!(!store.holds(&out, &path, &roots));
+        out.digest[0] ^= 1;
+        fs::write(&path, text.replace("/test", "/edit")).unwrap();
+        assert!(!store.holds(&out, &path, &roots));
+        assert!(!check(&out, &roots, store.stamps()).0);
+    }
+
+    #[test]
+    fn cargo_dep_placement_is_specific_to_the_name_of_a_hardlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let roots = Roots {
+            work: crate::roots::Root::new(dir.path()),
+            target: None,
+        };
+        let name = dir.path().join("source");
+        let data = name.as_os_str().as_bytes();
+        let mut dep = b"\x01\0\0\0\0".to_vec();
+        dep.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        dep.extend_from_slice(data);
+        dep.extend_from_slice(&0u32.to_le_bytes());
+        let plain = dir.path().join("ordinary");
+        let fingerprint = dir.path().join("dep-lib");
+        fs::write(&plain, &dep).unwrap();
+        fs::hard_link(&plain, &fingerprint).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&plain).unwrap());
+        let raw = *blake3::hash(&dep).as_bytes();
+        let marked = crate::roots::mark_cargo_dep(&dep, &roots).unwrap();
+        let placed = blake3::derive_key("jato placed Cargo dep v1", &marked);
+        assert_ne!(placed, raw);
+        assert_eq!(store.digest_placed(&plain, stamp, &roots).unwrap(), raw);
+        let (got, _, _) =
+            digest_for_check(&fingerprint, stamp, true, &roots, store.stamps(), None).unwrap();
+        assert_eq!(got, placed);
+        assert_eq!(store.digest_placed(&plain, stamp, &roots).unwrap(), raw);
+        assert_eq!(store.digest_known(&fingerprint, stamp).unwrap(), raw);
+        // An apparent fingerprint with a literal mark is binary data.
+        let mut invalid = dep[..5].to_vec();
+        let mut value = data.to_vec();
+        value.extend_from_slice(b"/\0jato:work\0");
+        invalid.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        invalid.extend_from_slice(&value);
+        invalid.extend_from_slice(&0u32.to_le_bytes());
+        assert!(crate::roots::mark_cargo_dep(&invalid, &roots).is_none());
     }
 
     #[test]

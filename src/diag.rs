@@ -44,8 +44,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// Older plans could label an artifact containing its checkout as portable.
-const CHECK_PLAN_VERSION: u32 = 6;
+// Older plans could carry a path-marked digest for a literal input.
+const CHECK_PLAN_VERSION: u32 = 7;
 
 fn cargo_build_env() -> Digest {
     let mut h = blake3::Hasher::new_derive_key("jato diagnostic Cargo environment v1");
@@ -2012,37 +2012,21 @@ pub fn prepare_unit_plan(
             if !meta.is_file() {
                 continue;
             }
-            let raw_digest = stamps
-                .get(&stamp)
-                .or_else(|| {
-                    stamps
-                        .get_matching(stamp.dev, stamp.ino, |k| {
-                            k.same_contents(&stamp) && stamp.ctime >= k.ctime
-                        })
-                        .map(|(_, d)| d)
-                })
-                .or_else(|| {
-                    if path.extension() == Some(OsStr::new("rlib")) {
-                        let s = Stamp::of(&meta);
-                        stamps.get(&s)
-                    } else {
-                        manifest.inputs.iter().find_map(|inp| {
-                            if inp.root == roots::TARGET && inp.path == rel {
-                                if let State::File(d) = inp.state {
-                                    Some(d)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        })
-                    }
-                });
+            // Direct compilers consume literal bytes. A manifest input
+            // can instead be a relocated digest or a normalized archive.
+            let raw_digest = stamps.get(&stamp).or_else(|| {
+                let live = Stamp::of(&meta);
+                if !stamp.same_contents(&live) {
+                    return None;
+                }
+                digest_stamped_file(path, live, stamps)
+            });
             let Some(digest) = raw_digest else {
                 continue;
             };
-            if !store.has_object(&digest) {
+            if !out_dir_rel.as_ref().is_some_and(|out| rel.starts_with(out))
+                && !store.has_object(&digest)
+            {
                 continue;
             }
             target_deps_map.insert(
@@ -2067,7 +2051,7 @@ pub fn prepare_unit_plan(
             {
                 continue;
             }
-            let State::File(inp_digest) = inp.state else {
+            let State::File(_) = inp.state else {
                 continue;
             };
             let full = canon_target.join(&inp.path);
@@ -2077,16 +2061,15 @@ pub fn prepare_unit_plan(
             if !meta.is_file() {
                 continue;
             }
-            let raw_digest = if full.extension() == Some(OsStr::new("rlib")) {
-                let s = Stamp::of(&meta);
-                stamps.get(&s)
-            } else {
-                Some(inp_digest)
-            };
+            let raw_digest = digest_stamped_file(&full, Stamp::of(&meta), stamps);
             let Some(digest) = raw_digest else {
                 continue;
             };
-            if !store.has_object(&digest) {
+            if !out_dir_rel
+                .as_ref()
+                .is_some_and(|out| inp.path.starts_with(out))
+                && !store.has_object(&digest)
+            {
                 continue;
             }
             target_deps_map.insert(
@@ -2344,7 +2327,7 @@ pub(crate) fn digest_file_fast(path: &Path, stamps: &crate::stamps::StampCache) 
     digest_stamped_file(path, Stamp::of(&meta), stamps)
 }
 
-fn digest_stamped_file(
+pub(crate) fn digest_stamped_file(
     path: &Path,
     stamp: Stamp,
     stamps: &crate::stamps::StampCache,
@@ -2353,9 +2336,10 @@ fn digest_stamped_file(
         return Some(d);
     }
     let (digest, read, _) = scan::digest_file(path, &[]).ok()?;
-    if stamp.same_contents(&read) {
-        stamps.put(&read, digest);
+    if stamp != read {
+        return None;
     }
+    stamps.put(&read, digest);
     Some(digest)
 }
 

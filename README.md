@@ -6,7 +6,15 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
-## Upgrading to 0.22.68
+## Upgrading to 0.22.69
+
+Keep your cache and ordinary per-checkout targets. Jato starts new records for builds, compilations, scripts, test passes and direct plans. The first run can take longer. A direct check with `--no-fallback` may need a normal check to record plans first. Existing objects can still save storage.
+
+Older versions could reuse a stale binary when a project read generated text under its target tree that a different project had recorded with other paths. If your targets overlap this way, repeat the affected checks in fresh separate target directories. A binary file containing the literal Jato path markers could also match a text input. Jato now keeps the digest of the bytes on disk separate from the digest used to compare paths between builds.
+
+A change to the link count no longer excuses a change to a file’s status timestamp. Jato verifies the bytes before it adopts a hardlinked output. If another program rewrote a linked artifact while preserving its size and modification time, rebuild the affected target from scratch.
+
+### Changes in 0.22.68
 
 Keep existing caches and dedicated targets. On a warm package or workspace diagnostic, Jato asks Cargo which targets exist while checking the recorded plans. It reads only the package and target fields needed for diagnostics. File-only direct checks still skip that query.
 
@@ -579,7 +587,7 @@ Run `jato sweep --dry-run --json` from your usual cache to see candidate paths a
 | `JATO_TARGET_INCREMENTAL_MAX_BYTES` | `2GiB` | Per-target byte budget for `incremental/` across profiles (`0` disables) |
 | `JATO_RA_INCREMENTAL_MAX_BYTES` | `1GiB` | Per-target byte budget for `incremental/` inside `<cache>-ra-targets/` (`0` disables) |
 | `JATO_DIAG_VERDICT_CACHE` | Enabled | Set `0` to re-run direct `rustc`/`clippy` on selected crates without reusing cached verdicts |
-| `JATO_TEST_BACKOFF` | `86400` (24 h) | Seconds to run structurally uncacheable test binaries unobserved after a miss (`0` disables) |
+| `JATO_TEST_BACKOFF` | `86400` (24 h) | Seconds to skip observation after a structural miss (`0` disables). A transient side effect has a separate ten-minute hint for the exact recipe. |
 | `JATO_RA_TARGET_MAX_AGE` | `259200` (3 d) | Idle expiry (seconds) for abandoned shared analyzer targets (`0` disables) |
 | `JATO_RA_IDLE_SECS` | `1800` | Idle timeout before hibernating a shared `rust-analyzer` backend |
 | `JATO_RA_CHECK_ON_SAVE` | Enabled | Set `0` to disable background Cargo check-on-save in shared analyzer clients |

@@ -40,6 +40,10 @@ const RLIB_RAW_MAP_DEV: u64 = 1u64 << 61;
 const BUILD_LOCATION_DEV: u64 = 1u64 << 60;
 /// A deferred automatic sweep measurement. Never used to validate files.
 const SWEEP_DEV: u64 = 1u64 << 59;
+/// A digest with the paths of a particular build replaced by marks.
+const PLACED_DEV: u64 = 1u64 << 58;
+/// Verified stored object digest of a live path-bearing output.
+const MARKED_OUTPUT_DEV: u64 = 1u64 << 57;
 
 /// Fixed table of hot monotonic telemetry counters kept in the lock-free mmap
 /// header page of `stamps-v3.cache`. Incrementing any counter here takes ~5 ns
@@ -207,6 +211,42 @@ pub fn rlib_by_raw_key(raw: &Digest) -> Stamp {
     digest_stamp(RLIB_RAW_MAP_DEV, raw)
 }
 
+/// The same bytes can be generated text for one build and literal
+/// input for another. Mirror the ordered substitutions in Roots::mark.
+/// Only a dep-* name permits rewriting a binary Cargo fingerprint.
+pub fn placed_key(raw: &Digest, roots: &crate::roots::Roots, cargo_dep: bool) -> Stamp {
+    let mut h = blake3::Hasher::new();
+    h.update(raw);
+    h.update(&[u8::from(cargo_dep)]);
+    digest_stamp(PLACED_DEV, &with_roots(h, roots))
+}
+
+/// A marked output must still have the exact physical stamp that was
+/// verified, interpreted with the same encoding and path spellings.
+pub fn marked_output_key(
+    stamp: Stamp,
+    roots: &crate::roots::Roots,
+    encoding: crate::manifest::Encoding,
+) -> Stamp {
+    let mut h = blake3::Hasher::new();
+    h.update(&stamp.dev.to_le_bytes());
+    h.update(&stamp.ino.to_le_bytes());
+    h.update(&stamp.size.to_le_bytes());
+    h.update(&stamp.mtime.to_le_bytes());
+    h.update(&stamp.ctime.to_le_bytes());
+    h.update(&[encoding as u8]);
+    digest_stamp(MARKED_OUTPUT_DEV, &with_roots(h, roots))
+}
+
+fn with_roots(mut h: blake3::Hasher, roots: &crate::roots::Roots) -> Digest {
+    for (id, spelling) in roots.spellings() {
+        h.update(&[id]);
+        h.update(&(spelling.len() as u64).to_le_bytes());
+        h.update(spelling);
+    }
+    *h.finalize().as_bytes()
+}
+
 pub fn build_location_key(key: &Digest) -> Stamp {
     digest_stamp(BUILD_LOCATION_DEV, key)
 }
@@ -345,7 +385,11 @@ fn bucket_index(dev: u64, ino: u64, mask: usize) -> usize {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
-    (z as usize) & mask
+    // Older v3 slots could hold a digest of path-marked bytes under a
+    // physical file stamp. Move file lookups to the adjacent bucket so
+    // none can match, retaining the header counters and maintenance keys.
+    let file = dev <= u32::MAX as u64;
+    ((z as usize) ^ usize::from(file)) & mask
 }
 
 #[inline]
@@ -497,25 +541,6 @@ impl StampCache {
                 && found == *stamp
             {
                 return Some(digest);
-            }
-        }
-        None
-    }
-
-    /// Look up `(dev, ino)` and return `(Stamp, Digest)` if `matches(&stamp)` holds.
-    #[inline]
-    pub fn get_matching<F>(&self, dev: u64, ino: u64, matches: F) -> Option<(Stamp, Digest)>
-    where
-        F: Fn(&Stamp) -> bool,
-    {
-        let bucket = self.bucket(dev, ino);
-        for slot in bucket {
-            if let Some((found, digest)) = read_slot(slot)
-                && found.dev == dev
-                && found.ino == ino
-                && matches(&found)
-            {
-                return Some((found, digest));
             }
         }
         None
@@ -745,6 +770,16 @@ fn read_slot(slot: &Slot) -> Option<(Stamp, Digest)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_file_digests_cannot_answer_raw_or_hardlink_lookups() {
+        // Values from v3 before raw and relocated file digests were
+        // separated. All allowed masks retain the low bucket bit.
+        for mask in [1023, 65535] {
+            assert_ne!(bucket_index(7, 42, mask), 0x9dfa & mask);
+            assert_eq!(bucket_index(SWEEP_DEV, 42, mask), 0x1fe5 & mask);
+        }
+    }
 
     #[test]
     fn lock_free_stamp_cache_handles_concurrent_reads_writes_and_inline_eviction() {

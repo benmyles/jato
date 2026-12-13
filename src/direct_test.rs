@@ -42,10 +42,10 @@ use crate::cas::Store;
 use crate::command::{Job, Scope, is_clippy_program, log};
 use crate::diag::{
     GuardCheck, GuardFile, artifact_crate_name, capture_unit_inc_mark, digest_file_fast,
-    discover_local_repo_crates, extract_target_rel_from_search_arg, finalize_staged_inc_session,
-    newest_completed_session, now_secs, observed_plan_guards, parse_build_script_output,
-    parse_depfile_sources, profile_dir_of, program_stamp, resolve_program_path, resolve_target_dir,
-    write_atomic_bytes,
+    digest_stamped_file, discover_local_repo_crates, extract_target_rel_from_search_arg,
+    finalize_staged_inc_session, newest_completed_session, now_secs, observed_plan_guards,
+    parse_build_script_output, parse_depfile_sources, profile_dir_of, program_stamp,
+    resolve_program_path, resolve_target_dir, write_atomic_bytes,
 };
 use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
 use crate::facts::{Facts, ParallelLinker};
@@ -70,8 +70,8 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-// A plan must use literal root checks for opaque compiler outputs.
-const BUILD_PLAN_VERSION: u32 = 6;
+// A plan must use raw source digests independent of other builds.
+const BUILD_PLAN_VERSION: u32 = 7;
 const BINDING_VERSION: u32 = 2;
 const UNIT_CACHE_VERSION: u32 = 5;
 const BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
@@ -945,18 +945,21 @@ pub fn prepare_unit_plan(
             if !meta.is_file() {
                 continue;
             }
+            // Direct compilers consume literal bytes. A manifest input
+            // can instead be a relocated digest or a normalized archive.
             let raw_digest = access
                 .stamp
-                .and_then(|stamp| {
-                    stamps.get(&stamp).or_else(|| {
-                        stamps
-                            .get_matching(stamp.dev, stamp.ino, |k| {
-                                k.same_contents(&stamp) && stamp.ctime >= k.ctime
-                            })
-                            .map(|(_, d)| d)
-                    })
-                })
-                .or_else(|| digest_file_fast(path, stamps));
+                .and_then(|stamp| stamps.get(&stamp))
+                .or_else(|| {
+                    let live = Stamp::of(&meta);
+                    if access
+                        .stamp
+                        .is_some_and(|stamp| !stamp.same_contents(&live))
+                    {
+                        return None;
+                    }
+                    digest_stamped_file(path, live, stamps)
+                });
             let Some(digest) = raw_digest else {
                 continue;
             };
@@ -983,7 +986,7 @@ pub fn prepare_unit_plan(
             {
                 continue;
             }
-            let State::File(inp_digest) = inp.state else {
+            let State::File(_) = inp.state else {
                 continue;
             };
             let full = canon_target.join(&inp.path);
@@ -993,11 +996,7 @@ pub fn prepare_unit_plan(
             if !meta.is_file() {
                 continue;
             }
-            let raw_digest = if full.extension() == Some(OsStr::new("rlib")) {
-                digest_file_fast(&full, stamps)
-            } else {
-                Some(inp_digest)
-            };
+            let raw_digest = digest_stamped_file(&full, Stamp::of(&meta), stamps);
             let Some(digest) = raw_digest else {
                 continue;
             };

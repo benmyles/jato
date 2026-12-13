@@ -5623,6 +5623,85 @@ fn a_variable_a_proc_macro_reads_can_be_declared() {
 }
 
 #[test]
+fn generated_text_has_the_roots_of_the_build_reading_it() {
+    if !observes() {
+        return;
+    }
+    let p = Project::named("alpha");
+    let other = p.temp.path().join("bravo");
+    let out = p.temp.path().join("out");
+    let nested = out.join("nested");
+    for (name, root) in [("alpha", &p.root), ("bravo", &other)] {
+        write(
+            root.join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(root.join("src/main.rs"), "fn main() {}\n");
+    }
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("probe.txt");
+        std::fs::write(path,format!("{}/test", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        println!("cargo:rerun-if-changed=build.rs");
+    }"#,
+    );
+    let build = |root: &Path, target: &Path| {
+        success(
+            p.command_in(root)
+                .args(["build", "--offline"])
+                .env("CARGO_TARGET_DIR", target)
+                .env("CARGO_INCREMENTAL", "0"),
+        );
+    };
+    build(&p.root, &nested);
+    let probe = nested.join(
+        files_of(&nested)
+            .into_iter()
+            .find(|p| p.ends_with("probe.txt"))
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(&probe).unwrap(),
+        format!("{}/test", p.root.display())
+    );
+    // The second build sees alpha's literal path. Only bravo's own
+    // paths can be normalized in its inputs, even for the same inode.
+    write(
+        other.join("src/main.rs"),
+        &format!(
+            r#"fn main() {{ println!("{{}}", include_str!({probe:?}).starts_with(env!("CARGO_MANIFEST_DIR"))); }}"#
+        ),
+    );
+    let read = || {
+        build(&other, &out);
+        success(Command::new(out.join("debug/bravo")).current_dir(&other)).stdout
+    };
+    assert_eq!(read(), b"false\n");
+    write(&probe, &format!("{}/test", other.display()));
+    assert_eq!(read(), b"true\n");
+}
+
+#[test]
+fn literal_binary_input_does_not_match_a_marked_path() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let input = p.root.join("target/data");
+    write(&input, &format!("{}/test", p.root.display()));
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+        println!("{}", include_bytes!("../target/data").contains(&0));
+    }"#,
+    );
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"false\n");
+    fs::write(&input, b"\0jato:work\0/test").unwrap();
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"true\n");
+}
+
+#[test]
 fn generated_sources_follow_their_build_script() {
     if !observes() {
         return;
@@ -14742,6 +14821,8 @@ fn direct_compilers_see_both_live_and_restored_out_dir_files() {
                 let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
                 std::fs::create_dir_all(out.join("sub")).unwrap();
                 std::fs::write(out.join("sub/left.rs"), "const LEFT:u32=19;").unwrap();
+                let generated = format!("{}/literal", std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                std::fs::write(out.join("sub/location.txt"), generated).unwrap();
                 std::fs::write(out.join("sub/extra.rs"), "const EXTRA:u32=123;").unwrap();
                 let size = out.as_os_str().len();
                 std::fs::write(out.join("right.rs"), format!("const RIGHT:u32=23; const SIZE:usize={size};")).unwrap();
@@ -14754,6 +14835,9 @@ fn direct_compilers_see_both_live_and_restored_out_dir_files() {
                 &format!(
                     r#"include!(concat!(env!("OUT_DIR"), "/sub/left.rs"));
                     include!(env!("RIGHT_FILE"));
+                    // A literal generated path must stay live when Jato restores
+                    // its sibling. The stored object contains a root marker.
+                    const _: () = assert!(include_bytes!(concat!(env!("OUT_DIR"), "/sub/location.txt"))[0] == b'/');
                     pub fn value() -> u32 {{ LEFT + RIGHT + {n} }}
                     const _: () = assert!(env!("OUT_DIR").len() == SIZE);
                     const _: () = assert!(env!("RIGHT_FILE").len() == SIZE + "/right.rs".len());
@@ -18322,6 +18406,15 @@ fn bdd_connect() {
     success(p.command().args(["test", "--test", "bdd_net"]));
     assert_eq!(p.count("test_network"), 1, "{}", p.stats());
 
+    // The same binary and arguments used to hit a duplicate ten-minute
+    // reason, even after structural backoff was explicitly disabled.
+    success(
+        p.command()
+            .env("JATO_TEST_BACKOFF", "0")
+            .args(["test", "--test", "bdd_net"]),
+    );
+    assert_eq!(p.count("test_network"), 2, "{}", p.stats());
+
     write(
         p.root.join("tests/bdd_net.rs"),
         r#"#[test]
@@ -18340,7 +18433,7 @@ fn bdd_connect() {
     assert!(String::from_utf8_lossy(&out2.stdout).contains("bdd-v2"));
     assert_eq!(
         p.count("test_network"),
-        1,
+        2,
         "rebuilt network test binary must skip observation via stem backoff: {}",
         p.stats()
     );
