@@ -9,7 +9,7 @@
 //! `rust-analyzer` target directories.
 //!
 //! This module bounds `<crate>-<hash>/` directories per crate (default: keep
-//! the 2 newest, never touching anything modified within the last hour or held
+//! the newest, never touching anything modified within the last hour or held
 //! by any running `rustc` or Cargo process) and expires abandoned shared
 //! `rust-analyzer` target directories.
 
@@ -52,6 +52,18 @@ pub const DEFAULT_RA_INCREMENTAL_MAX_BYTES: u64 = 1 << 30;
 /// Default minimum interval (seconds) between opportunistic sweeps of the same
 /// target directory so back-to-back builds pay only one `fstat`.
 pub const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 300;
+
+// Finish the current crate, even if removing one session takes longer.
+// Only routine, throttled cleanup can leave work for the next sweep.
+struct ReclaimBudget {
+    duration: Duration,
+    deficit: fn(&Path) -> Option<u64>,
+}
+
+const AUTOMATIC_RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
+    duration: Duration::from_millis(250),
+    deficit: crate::cas::filesystem_deficit,
+};
 
 /// Default maximum idle age (seconds) before an unowned directory inside
 /// `<cache>-ra-targets/` is removed (3 d; `0` disables expiry).
@@ -534,6 +546,23 @@ pub(crate) fn sweep_target_incremental_at(
     sweep_target_incremental_bounded_at(target, keep, grace, None, None, now)
 }
 
+/// Another Cargo can finalize a session after we checked the crate.
+/// Only reclaim sessions covered by the locks acquired in that check.
+/// Rustc names both the working and final directory after the lock stem.
+fn protected_by_held_lock(session: &Path, locks: &HashSet<(u64, u64)>) -> bool {
+    let Some(name) = session.file_name() else {
+        return false;
+    };
+    let name = name.as_bytes();
+    let Some(separator) = name.iter().rposition(|&b| b == b'-') else {
+        return false;
+    };
+    let mut stem = OsStr::from_bytes(&name[..separator]).to_os_string();
+    stem.push(".lock");
+    let lock = session.with_file_name(stem);
+    fs::symlink_metadata(lock).is_ok_and(|m| m.is_file() && locks.contains(&(m.dev(), m.ino())))
+}
+
 fn reclaim_crate_dir(
     path: &Path,
     busy: bool,
@@ -542,7 +571,7 @@ fn reclaim_crate_dir(
     seen: SystemTime,
     measured: Option<u64>,
 ) -> Option<u64> {
-    let _session_locks = lock_finalized_crate_dir(path, stale_working_cutoff)?;
+    let session_locks = lock_finalized_crate_dir(path, stale_working_cutoff)?;
     // A later pass can reacquire the Cargo profile lock after a different
     // build has refreshed this crate. Never act on its previous age then.
     if dir_latest_mtime(path)? != seen {
@@ -561,12 +590,19 @@ fn reclaim_crate_dir(
         // While Cargo holds the profile lock, reclaim finalized (or stale
         // orphaned `-working`) unlocked `s-*` session subdirectories so the
         // parent `<crate>-<hash>` stays intact for concurrent rustc.
+        let held = session_locks
+            .iter()
+            .filter_map(|lock| lock.metadata().ok().map(|m| (m.dev(), m.ino())))
+            .collect();
         let mut reclaimed = 0u64;
         for child in children.flatten() {
             let cname = child.file_name();
             let cbytes = cname.as_bytes();
             let cpath = child.path();
-            if cbytes.starts_with(b"s-") && is_real_dir(&cpath) {
+            if cbytes.starts_with(b"s-")
+                && is_real_dir(&cpath)
+                && protected_by_held_lock(&cpath, &held)
+            {
                 let is_working = cbytes.ends_with(b"-working");
                 let stale_working = is_working
                     && stale_working_cutoff.is_some_and(|cutoff| {
@@ -598,7 +634,7 @@ pub(crate) fn sweep_target_incremental_bounded_at(
     max_bytes: Option<u64>,
     now: SystemTime,
 ) -> SweepSummary {
-    measured_target_sweep(target, keep, grace, max_age, max_bytes, now).0
+    measured_target_sweep(target, keep, grace, max_age, max_bytes, now, None).0
 }
 
 fn measured_target_sweep(
@@ -608,9 +644,21 @@ fn measured_target_sweep(
     max_age: Option<Duration>,
     max_bytes: Option<u64>,
     now: SystemTime,
-) -> (SweepSummary, Duration) {
+    mut budget: Option<ReclaimBudget>,
+) -> (SweepSummary, Duration, bool) {
     let mut reclaim_time = Duration::ZERO;
+    let mut deferred = false;
     let mut reclaim = |path: &Path, busy, cutoff, summary: &mut SweepSummary, seen, bytes| {
+        if summary.removed_dirs != 0
+            && let Some(limit) = budget.take_if(|limit| reclaim_time >= limit.duration)
+        {
+            // One space check per slow sweep. Fall back to a full pass
+            // under disk pressure or when the filesystem cannot tell us.
+            deferred = (limit.deficit)(target) == Some(0);
+        }
+        if deferred {
+            return None;
+        }
         let started = Instant::now();
         let removed = reclaim_crate_dir(path, busy, cutoff, summary, seen, bytes);
         reclaim_time += started.elapsed();
@@ -618,7 +666,7 @@ fn measured_target_sweep(
     };
     let mut summary = SweepSummary::default();
     if !is_real_dir(target) {
-        return (summary, reclaim_time);
+        return (summary, reclaim_time, deferred);
     }
     sweep_leaked_time_probes(target, now);
     let stale_working_cutoff = now.checked_sub(Duration::from_secs(ORPHAN_WORKING_GRACE_SECS));
@@ -720,7 +768,7 @@ fn measured_target_sweep(
             }
         }
     }
-    (summary, reclaim_time)
+    (summary, reclaim_time, deferred)
 }
 
 /// Sweep a single `incremental` directory directly (used for isolated
@@ -993,16 +1041,17 @@ pub fn maybe_sweep_target<'a>(
         }
     }
     let started = Instant::now();
-    let (summary, reclaim) = measured_target_sweep(
+    let (summary, reclaim, deferred) = measured_target_sweep(
         target,
         keep,
         incremental_grace(),
         max_age,
         max_bytes,
         SystemTime::now(),
+        (!interval.is_zero()).then_some(AUTOMATIC_RECLAIM_BUDGET),
     );
     let line = format!(
-        "incremental sweep scan_ms={} reclaim_ms={} removed_dirs={} reclaimed_bytes={} remaining_dirs={} remaining_bytes={}",
+        "incremental sweep scan_ms={} reclaim_ms={} removed_dirs={} reclaimed_bytes={} remaining_dirs={} remaining_bytes={} deferred={deferred}",
         started.elapsed().saturating_sub(reclaim).as_millis(),
         reclaim.as_millis(),
         summary.removed_dirs,
@@ -1614,7 +1663,9 @@ pub(crate) fn sweep_tracked_targets_at(
                     }
                     remaining_dirs += 1;
                     remaining_bytes = remaining_bytes.saturating_add(bytes);
-                    if !in_grace && effective_max_bytes.is_some() {
+                    // A directory already skipped for its session lock must
+                    // not be counted twice or retried by the byte-limit pass.
+                    if !in_grace && !excess && !aged_out && effective_max_bytes.is_some() {
                         evictable.push((mtime, bytes, dir_path));
                     }
                 }
@@ -1884,6 +1935,31 @@ mod tests {
     }
 
     #[test]
+    fn busy_profile_never_removes_a_session_without_its_own_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let dir = make_inc_session(tmp.path(), "beta-00000001a", 7200, false, now);
+        let known = dir.join("s-aaa-bbb-finalhash");
+        let new = dir.join("s-new-key-finalhash");
+        let new_lock = dir.join("s-new-key.lock");
+        let old_lock = dir.join("s-aaa-bbb.lock");
+        let meta = fs::metadata(&old_lock).unwrap();
+        let held = HashSet::from([(meta.dev(), meta.ino())]);
+        assert!(protected_by_held_lock(&known, &held));
+        fs::create_dir(&new).unwrap();
+        File::create(&new_lock).unwrap();
+        assert!(!protected_by_held_lock(&new, &held));
+        fs::rename(&new_lock, &old_lock).unwrap();
+        assert!(!protected_by_held_lock(&known, &held));
+        let seen = dir_latest_mtime(&dir).unwrap();
+        let mut summary = SweepSummary::default();
+        reclaim_crate_dir(&dir, true, None, &mut summary, seen, None);
+        assert!(new.is_dir());
+        assert!(!known.exists());
+        assert_eq!(summary.removed_dirs, 1);
+    }
+
+    #[test]
     fn busy_profile_reclaims_only_finalized_sessions_and_keeps_shell() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("target");
@@ -2040,6 +2116,80 @@ mod tests {
             fresh_gone.exists(),
             "recent deleted origin stays within 1h grace"
         );
+    }
+
+    #[test]
+    fn slow_automatic_reclamation_accounts_for_deferred_sessions() {
+        // Force the handoff at a crate boundary without relying on timing
+        // or available space on the test machine.
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let inc = target.join("debug/incremental");
+        let now = SystemTime::now();
+        for max_age in [None, Some(Duration::from_secs(7200))] {
+            for i in 0..3 {
+                make_inc_session(&inc, &format!("idle{i}-11111111a"), 8000 + i, false, now);
+            }
+            let (partial, _, deferred) = measured_target_sweep(
+                &target,
+                1,
+                Duration::ZERO,
+                max_age,
+                Some(1),
+                now,
+                Some(ReclaimBudget {
+                    duration: Duration::ZERO,
+                    deficit: |_| Some(0),
+                }),
+            );
+            assert!(deferred);
+            assert_eq!(partial.removed_dirs, 1);
+            assert_eq!(partial.remaining_dirs, 2);
+            assert_eq!(partial.remaining_bytes, disk_bytes(&inc));
+            let rest = sweep_target_incremental_bounded_at(
+                &target,
+                1,
+                Duration::ZERO,
+                max_age,
+                Some(1),
+                now,
+            );
+            assert_eq!(rest.removed_dirs, 2);
+            assert_eq!(rest.reclaimed_bytes, partial.remaining_bytes);
+            assert_eq!(rest.remaining_dirs, 0);
+        }
+    }
+
+    #[test]
+    fn slow_sweep_continues_when_reserve_is_low_or_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let inc = target.join("debug/incremental");
+        let now = SystemTime::now();
+        for deficit in [None, Some(42)] {
+            for i in 0..3 {
+                make_inc_session(&inc, &format!("idle{i}-11111111a"), 8000 + i, false, now);
+            }
+            let (all, _, deferred) = measured_target_sweep(
+                &target,
+                1,
+                Duration::ZERO,
+                Some(Duration::from_secs(7200)),
+                None,
+                now,
+                Some(ReclaimBudget {
+                    duration: Duration::ZERO,
+                    deficit: if deficit.is_none() {
+                        |_| None
+                    } else {
+                        |_| Some(42)
+                    },
+                }),
+            );
+            assert!(!deferred);
+            assert_eq!(all.removed_dirs, 3);
+            assert_eq!(all.remaining_dirs, 0);
+        }
     }
 
     #[test]
@@ -2310,6 +2460,42 @@ mod tests {
         let report = sweep_tracked_targets(&mut store, false, &HashSet::new()).unwrap();
         assert_eq!(report.targets.len(), 65);
         assert_eq!(writes(&store) - before, 2);
+    }
+
+    #[test]
+    fn sweep_counts_a_locked_directory_once_across_age_and_byte_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = crate::cas::Store::at(tmp.path().join("cache")).unwrap();
+        let target = tmp.path().join("target");
+        let now = SystemTime::now();
+        let dir = make_inc_session(
+            &target.join("debug/incremental"),
+            "alpha-00000001a",
+            7200,
+            false,
+            now,
+        );
+        store.record_target_swept(&target, 1, 1024);
+        store.flush();
+        let lock = File::open(dir.join("s-aaa-bbb.lock")).unwrap();
+        lock.lock_shared().unwrap();
+        for preview in [true, false] {
+            let report = sweep_tracked_targets_at(
+                &mut store,
+                preview,
+                &HashSet::new(),
+                1,
+                Duration::ZERO,
+                Some(Duration::from_secs(3600)),
+                Some(1),
+                None,
+                now,
+            )
+            .unwrap();
+            assert_eq!(report.targets[0].skipped_locked_dirs, 1);
+            assert_eq!(report.total_dirs, 0);
+            assert!(dir.is_dir());
+        }
     }
 
     #[test]

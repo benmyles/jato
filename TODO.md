@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [x] Avoid a second lock attempt for the same skipped directory in an explicit sweep.
+
+- [x] Keep newly appeared sessions during busy-profile cleanup unless their own lock was acquired.
+- [x] Spread slow incremental removal work across routine sweeps with sufficient headroom. Preserve immediate and explicit cleanup.
+- [ ] Track remaining incremental bytes and the number of intervals to reach the target after heavy edits. Compare the time to scan with the time to remove one large session.
+
 - [x] Honor the compiler’s shared and exclusive session flocks in incremental sweeps alongside record locks.
 - [x] Measure in-place verification and cleanup separately, avoid duplicate hashes of hard links and recheck idle sessions under the profile lock.
 - [ ] Compare output bytes hashed and plan adoption time on a large in-place selection during concurrent gate runs. Measure scan cost on cold directories.

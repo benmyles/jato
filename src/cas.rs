@@ -440,6 +440,26 @@ fn headroom_deficit(configured: Option<u64>, space: impl FnOnce() -> Option<(u64
     reserve.saturating_sub(available)
 }
 
+/// Whether the configured free space is still available on this
+/// filesystem. Keep an unknown reading distinct from a zero deficit.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn filesystem_deficit(dir: &Path) -> Option<u64> {
+    let configured = env::var("JATO_MIN_FREE")
+        .ok()
+        .and_then(|raw| parse_size(&raw).ok());
+    if configured == Some(0) {
+        return Some(0);
+    }
+    let info = filesystem(dir)?;
+    let block = info.f_bsize as u64;
+    Some(headroom_deficit(configured, || {
+        Some((
+            (info.f_blocks as u64).saturating_mul(block),
+            (info.f_bavail as u64).saturating_mul(block),
+        ))
+    }))
+}
+
 fn stray_grace_secs() -> u64 {
     env::var("JATO_STRAY_GRACE_SECS")
         .ok()
@@ -5554,18 +5574,7 @@ fn evict_with_headroom(
     let mut effective_limit = limit;
     let mut effective_target = target;
     if enforce_headroom && used > HEADROOM_MIN_KEEP {
-        let configured = env::var("JATO_MIN_FREE")
-            .ok()
-            .and_then(|raw| parse_size(&raw).ok());
-        #[allow(clippy::unnecessary_cast)]
-        let deficit = headroom_deficit(configured, || {
-            let info = filesystem(dir)?;
-            let block = info.f_bsize as u64;
-            Some((
-                (info.f_blocks as u64).saturating_mul(block),
-                (info.f_bavail as u64).saturating_mul(block),
-            ))
-        });
+        let deficit = filesystem_deficit(dir).unwrap_or_default();
         if deficit > 0 {
             let headroom_limit = used.saturating_sub(deficit).max(HEADROOM_MIN_KEEP);
             if headroom_limit < effective_limit {

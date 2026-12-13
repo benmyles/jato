@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-13 · Jato 0.22.80
+
+A compiler can finish another session after a busy profile was checked. Match the session lock by device and inode against the files held by the sweep before removing a directory. Tests cover a new session, a replaced lock and an unlocked session without a corresponding lock file. An explicit sweep now counts each locked directory once, even if it exceeds both age and size limits.
+
+For periodic cleanup let the next interval take over after 250 ms of reclamation at a crate boundary. Require progress first. Continue when the target filesystem is low on space or cannot report it. Tests forced the handoff with an immediate budget for both age and byte policies, compared remaining usage to a fresh walk and verified a later full sweep removed the balance. Low and unknown headroom kept a complete pass.
+
+Compared dev binaries on a Git binary crate on x86_64 Linux, EPYC 9354 (64 logical CPUs), Btrfs, four alternating edits per version in private targets. With a one-second interval, zero reserve and 48 synthetic session directories of 96 files each (4 KiB per file, 9 MiB cap), median sweep time was 83 ms before and 93.5 ms after. Both removed 24 each time. At 576 files per directory and a 54 MiB cap (one-minute load 110 to 104), median sweep time fell from 5,872.5 to 2,279 ms and median wall time from 8,187 to 4,704.5 ms. The old pass removed 24 each time. The new one removed 1, 1, 1 and 4 before deferring, then an immediate full pass reached 24 remaining. This shifts work to later passes and a single removal can still take seconds.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 259 unit tests, 268 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.79
 
 A one-unit edit took 101 seconds before Cargo started. The target report now separates input, selection, lock, prerequisite, output, cleanup and plan work. Give in-place workers a shared digest table like restore workers. A cold 1 MiB file under 128 names hashes once. A single wrong digest, changed mode or missing name still fails verification.
