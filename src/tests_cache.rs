@@ -1637,6 +1637,7 @@ fn direct_runner(args: &[OsString], cwd: &Path, runtime: Option<&Env>) -> Option
 /// execution should defer to `tests_cache::run` (e.g. custom runner, `--list`,
 /// `JATO_DISABLE=1`, or observer unavailable).
 pub(crate) fn run_single_direct(
+    existing: Option<&mut Store>,
     cargo_args: &[OsString],
     binary: &Path,
     cwd: &Path,
@@ -1680,8 +1681,17 @@ pub(crate) fn run_single_direct(
         }
         TestThreads::Inherit => {}
     }
-    let Ok(mut store) = Store::open() else {
-        return Ok(None);
+    // Direct compilation still owns the open index and scratch lease.
+    // Only the separate ready-executable path needs another handle.
+    let mut opened;
+    let store = if let Some(store) = existing {
+        store
+    } else {
+        let Ok(st) = Store::open() else {
+            return Ok(None);
+        };
+        opened = st;
+        &mut opened
     };
     if let Some(hdr) = header {
         let _ = writeln!(io::stderr(), "{hdr}");
@@ -1692,7 +1702,7 @@ pub(crate) fn run_single_direct(
         args: test_args,
         env: req_env,
     };
-    let outcome = run_one(&req, &mut store, &runner_var, true, replays())?;
+    let outcome = run_one(&req, store, &runner_var, true, replays())?;
     store.count("direct_exec", 1);
     store.settle();
     Ok(Some(outcome.code))

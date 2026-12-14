@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.134
+
+A changed test can introduce an environment read that embeds no path in the final binary. Keep the result local when the new dependency information, observed inputs, diagnostics or output require its original roots. A negative path scan returns one false flag per root. Reading that list as a match for every test had disabled reuse of portable edits in another worktree.
+
+Require every file named by the current compiler plan before publishing a test unit into its working directory. The missing-metadata test caught a partial hit before the fix. Verify sizes and digests through open files, keep the index open for the subsequent test and publish a complete replacement together. Keep the original warning bytes beside bounded metadata, and check the type, length and digest before replay.
+
+On x86_64 Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs and Rust 1.100.1, compared optimized builds without LTO in private Git projects using two jobs. With four libraries and 384 warnings, eight alternating pairs at load 127–132 cut median direct test replay from 36.5 to 24.3 ms and diagnostic replay from 33.1 to 22.7 ms. Both replays preserved the warning stream.
+
+With 12 libraries, measured 12 pairs and then 18 more with the starting order reversed at load 98–128. The median paired change for an unchanged test was 11.4 ms less elapsed and 5.1 ms less CPU. Times after edits varied substantially across the two runs. The paired median was 0.1 ms slower for a program test and 15.4 ms slower for a library test, with 1.1 and 1.5 ms less CPU respectively. Keep measuring the compile and link path separately.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 377 unit tests, 414 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.133
 
 A restored library can be fresh after both its diagnostic plan and its script observation have gone. Rechecking only the library then failed to learn a plan on six successive requests. When Cargo selects the dependency, ask it to revisit the script compilation as well. Keep a renamed library’s package in the recovery hints. Cargo still chooses which dependencies to build.

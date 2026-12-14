@@ -52,7 +52,7 @@ use crate::discovery::WorkspaceDiscovery;
 use crate::facts::{Facts, ParallelLinker};
 use crate::manifest::{Manifest, State};
 use crate::observe::{Report, Stamp};
-use crate::overlay::IncIdentity;
+use crate::overlay::{DirectRecord, IncIdentity};
 use crate::roots::{self, Root, Roots};
 use crate::scan::{self, Digest};
 use anyhow::{Context, Result};
@@ -681,23 +681,25 @@ impl DirectTestBinding {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedArtifact {
+    name: String,
+    size: u64,
+    digest: Digest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedBuildUnitMeta {
     observed: CompilerInputs,
     version: u32,
     fingerprint: Digest,
     location: Option<Digest>,
-    primary_filename: String,
-    primary_digest: Digest,
-    #[serde(default)]
+    primary: CachedArtifact,
     primary_rlib_digest: Option<Digest>,
     primary_mode: u32,
-    rmeta_filename: Option<String>,
-    rmeta_digest: Option<Digest>,
+    rmeta: Option<CachedArtifact>,
     /// Workspace-relative extra input files learned from `rustc`'s `.d` depfile
     /// (catches newly added `mod foo;` files not in the original `BuildPlan`).
     dep_inputs: Vec<(PathBuf, Digest)>,
-    /// Rendered compiler warnings captured on stderr.
-    stderr: Vec<u8>,
 }
 
 // ---- MDBX key layout -------------------------------------------------------
@@ -2993,10 +2995,12 @@ fn try_reuse_cached_unit(
     dest_dir: &Path,
     workspace_root: &Path,
     effective_target: &Path,
-    stamps: &crate::stamps::StampCache,
+    plan: &BuildPlan,
+    store: &Store,
 ) -> Option<ReusedUnit> {
-    let meta_bytes = fs::read(unit_dir.join("unit.meta")).ok()?;
-    let meta: CachedBuildUnitMeta = serde_json::from_slice(&meta_bytes).ok()?;
+    let stamps = store.stamps();
+    let record = unit_dir.join("unit.meta");
+    let (meta, stderr) = DirectRecord::TestUnit.load::<CachedBuildUnitMeta>(&record)?;
     if meta.version != UNIT_CACHE_VERSION
         || meta.fingerprint != expected_fp
         || meta
@@ -3014,56 +3018,65 @@ fn try_reuse_cached_unit(
             return None;
         }
     }
-    let src_primary = unit_dir.join(&meta.primary_filename);
-    if digest_file_fast(&src_primary, stamps) != Some(meta.primary_digest) {
+    // Only the current compiler plan can name an output in the overlay.
+    // A missing partner in a library/metadata pair is a cache miss.
+    let primary = plan.primary_artifact_rel.file_name()?;
+    if primary != OsStr::new(&meta.primary.name) {
         return None;
     }
-    let src_rmeta = if let (Some(rname), Some(rd)) = (&meta.rmeta_filename, meta.rmeta_digest) {
-        let p = unit_dir.join(rname);
-        if digest_file_fast(&p, stamps) != Some(rd) {
-            return None;
+    let rmeta = match (&plan.produced_rmeta_rel, &meta.rmeta) {
+        (None, None) => None,
+        (Some(rel), Some(part))
+            if rel.file_name()? == OsStr::new(&part.name) && rel.file_name()? != primary =>
+        {
+            Some(part)
         }
-        Some((rname.as_str(), p))
+        _ => return None,
+    };
+
+    // Publish nothing until both artifacts have been copied and verified.
+    // In particular a second lookup or a compiler after a miss must never
+    // see half of another worktree's unit in its search directory.
+    let staged = tempfile::Builder::new()
+        .prefix(".jato-restore-")
+        .tempdir_in(dest_dir.parent()?)
+        .ok()?;
+    store.restore_verified_file(
+        &unit_dir.join(primary),
+        &staged.path().join(primary),
+        meta.primary.size,
+        meta.primary.digest,
+        Some(meta.primary_mode),
+    )?;
+    let dst_rmeta = if let Some(part) = rmeta {
+        store.restore_verified_file(
+            &unit_dir.join(&part.name),
+            &staged.path().join(&part.name),
+            part.size,
+            part.digest,
+            None,
+        )?;
+        Some(dest_dir.join(&part.name))
     } else {
         None
     };
+    fs::rename(staged.path(), dest_dir).ok()?;
+    let _ = staged.keep();
+    let dst_primary = dest_dir.join(primary);
 
-    fs::create_dir_all(dest_dir).ok()?;
-    let dst_primary = dest_dir.join(&meta.primary_filename);
-    if dst_primary.exists() {
-        let _ = fs::remove_file(&dst_primary);
-    }
-    crate::cas::clone_or_copy_file(&src_primary, &dst_primary).ok()?;
-    let _ = fs::set_permissions(&dst_primary, fs::Permissions::from_mode(meta.primary_mode));
-
-    let dst_rmeta = if let Some((rname, src_r)) = src_rmeta {
-        let dst_r = dest_dir.join(rname);
-        if dst_r.exists() {
-            let _ = fs::remove_file(&dst_r);
-        }
-        crate::cas::clone_or_copy_file(&src_r, &dst_r).ok()?;
-        Some(dst_r)
-    } else {
-        None
-    };
-
-    // Touch unit.meta mtime for LRU pruning.
-    let _ = fs::File::options()
-        .write(true)
-        .open(unit_dir.join("unit.meta"))
-        .and_then(|f| f.set_modified(SystemTime::now()));
-
+    crate::cas::touch_path_now(&record);
     Some(ReusedUnit {
         primary_path: dst_primary,
         rmeta_path: dst_rmeta,
-        content_digest: meta.primary_rlib_digest.unwrap_or(meta.primary_digest),
-        stderr: meta.stderr,
+        content_digest: meta.primary_rlib_digest.unwrap_or(meta.primary.digest),
+        stderr,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn save_cached_unit(
-    unit_dir: &Path,
+    local_unit: &Path,
+    shared: Option<(&Path, &Path)>,
     fp: Digest,
     primary_path: &Path,
     rmeta_path: Option<&Path>,
@@ -3076,24 +3089,60 @@ fn save_cached_unit(
 ) -> Option<Digest> {
     let primary_name = primary_path.file_name()?.to_str()?.to_owned();
     let primary_meta = fs::symlink_metadata(primary_path).ok()?;
+    if !primary_meta.is_file() {
+        return None;
+    }
     let primary_mode = primary_meta.mode() & 0o777;
-    let primary_digest = digest_file_fast(primary_path, stamps)?;
-    let primary_rlib_digest = rlib_digest_fast(primary_path, stamps);
-
-    let (rmeta_filename, rmeta_digest) = if let Some(rp) = rmeta_path
-        && rp.is_file()
-        && let Some(rname) = rp.file_name().and_then(OsStr::to_str)
-        && let Some(rd) = digest_file_fast(rp, stamps)
-    {
-        (Some(rname.to_owned()), Some(rd))
-    } else {
-        (None, None)
-    };
-
     let deps = parse_depfile_sources(depfile, workspace_root).ok()?;
     if deps.indirect || deps.files.is_empty() {
         return None;
     }
+
+    // A portable Cargo plan can produce a location-specific test after
+    // an edit. Include all diagnostics in this decision, even on a
+    // quiet run. Publish exactly once, either here or across worktrees.
+    let mut portable = shared.is_some() && !deps.location_dependent && observed.relocatable();
+    let roots = [
+        workspace_root,
+        effective_target,
+        shared.map_or(effective_target, |(_, overlay)| overlay),
+    ];
+    portable = portable && !crate::overlay::mentions_output_location(stderr, &roots);
+    let needles = roots.map(|p| p.as_os_str().as_bytes());
+    let mut artifact_digest = |path: &Path, meta: &fs::Metadata| -> Option<Digest> {
+        if !portable {
+            return digest_file_fast(path, stamps);
+        }
+        // Each path has its own flag. A scan with no match returns
+        // all false flags, one for each path supplied to the scanner.
+        let (digest, stamp, hits) = scan::digest_file(path, &needles).ok()?;
+        if stamp != Stamp::of(meta) {
+            return None;
+        }
+        portable = !hits.contains(&true);
+        stamps.put(&stamp, digest);
+        Some(digest)
+    };
+    let primary_digest = artifact_digest(primary_path, &primary_meta)?;
+    let primary_rlib_digest = rlib_digest_fast(primary_path, stamps);
+
+    let rmeta = if let Some(path) = rmeta_path {
+        let file = fs::symlink_metadata(path).ok()?;
+        if !file.is_file() {
+            return None;
+        }
+        Some(CachedArtifact {
+            name: path.file_name()?.to_str()?.to_owned(),
+            size: file.len(),
+            digest: artifact_digest(path, &file)?,
+        })
+    } else {
+        None
+    };
+    let unit_dir = match shared {
+        Some((unit, _)) if portable => unit,
+        _ => local_unit,
+    };
     // The edit can add inputs missing from the original Cargo plan.
     // A partial list lets an old executable stand in for a changed one.
     let mut dep_inputs = Vec::new();
@@ -3116,36 +3165,59 @@ fn save_cached_unit(
         tmp_path.join(&primary_name),
         fs::Permissions::from_mode(primary_mode),
     );
-    if let (Some(rname), Some(rp)) = (&rmeta_filename, rmeta_path) {
-        crate::cas::clone_or_copy_file(rp, &tmp_path.join(rname)).ok()?;
+    if let (Some(part), Some(rp)) = (&rmeta, rmeta_path) {
+        crate::cas::clone_or_copy_file(rp, &tmp_path.join(&part.name)).ok()?;
     }
     let meta = CachedBuildUnitMeta {
         observed: observed.clone(),
         version: UNIT_CACHE_VERSION,
         fingerprint: fp,
-        location: deps
-            .location_dependent
-            .then(|| crate::overlay::location(workspace_root, effective_target)),
-        primary_filename: primary_name,
-        primary_digest,
+        location: (!portable).then(|| crate::overlay::location(workspace_root, effective_target)),
+        primary: CachedArtifact {
+            name: primary_name,
+            size: primary_meta.len(),
+            digest: primary_digest,
+        },
         primary_rlib_digest,
         primary_mode,
-        rmeta_filename,
-        rmeta_digest,
+        rmeta,
         dep_inputs,
-        stderr: stderr.to_vec(),
     };
-    let meta_json = serde_json::to_vec(&meta).ok()?;
-    write_atomic_bytes(&tmp_path.join("unit.meta"), &meta_json).ok()?;
+    let record = DirectRecord::TestUnit.encode(&meta, stderr)?;
+    write_atomic_bytes(&tmp_path.join("unit.meta"), &record).ok()?;
 
-    let tmp_kept = tmp.keep();
-    if unit_dir.exists() {
-        let _ = fs::remove_dir_all(unit_dir);
-    }
-    if fs::rename(&tmp_kept, unit_dir).is_err() {
-        let _ = fs::remove_dir_all(&tmp_kept);
-    }
+    publish_unit(tmp, unit_dir)?;
     Some(primary_rlib_digest.unwrap_or(primary_digest))
+}
+
+// Two worktrees can finish the same unit together. Keep the old entry
+// visible until we can replace all of it. A reader which straddles the
+// exchange checks each file against the digest in the record it opened.
+fn publish_unit(tmp: tempfile::TempDir, dest: &Path) -> Option<()> {
+    match fs::rename(tmp.path(), dest) {
+        Ok(()) => {
+            let _ = tmp.keep();
+            return Some(());
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
+        Err(_) => return None,
+    }
+    let from = std::ffi::CString::new(tmp.path().as_os_str().as_bytes()).ok()?;
+    let to = std::ffi::CString::new(dest.as_os_str().as_bytes()).ok()?;
+    // SAFETY: both path strings are NUL terminated and live for the call.
+    // After an exchange the TempDir owns the previous entry. If the
+    // filesystem cannot exchange, leave the existing entry intact.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    (rc == 0).then_some(())
 }
 
 // ---- rustc invocation helpers ----------------------------------------------
@@ -4307,6 +4379,7 @@ pub fn try_run_direct_test(
         );
         let header = format_header(&exe_path);
         return crate::tests_cache::run_single_direct(
+            Some(&mut store),
             args,
             &exe_path,
             &test_cwd,
@@ -4894,7 +4967,8 @@ pub fn try_run_direct_test(
                     &stem_out,
                     &workspace_root,
                     &effective_target,
-                    &stamps,
+                    plan,
+                    &store,
                 )
                 .or_else(|| {
                     (!plan.pinned).then(|| {
@@ -4904,7 +4978,8 @@ pub fn try_run_direct_test(
                             &stem_out,
                             &workspace_root,
                             &effective_target,
-                            &stamps,
+                            plan,
+                            &store,
                         )
                     })?
                 });
@@ -4988,20 +5063,18 @@ pub fn try_run_direct_test(
                     None
                 };
 
-                let inc_dir_name = Store::open().ok().and_then(|st| {
-                    seed_inc_for_crate(
-                        &st,
-                        &overlay_inc,
-                        &effective_target,
-                        &overlay_target,
-                        &workspace_root,
-                        &reloc_roots,
-                        plan,
-                        has_out_dir_mat,
-                        store_clones,
-                        mold_threads_args.as_ref(),
-                    )
-                });
+                let inc_dir_name = seed_inc_for_crate(
+                    &store,
+                    &overlay_inc,
+                    &effective_target,
+                    &overlay_target,
+                    &workspace_root,
+                    &reloc_roots,
+                    plan,
+                    has_out_dir_mat,
+                    store_clones,
+                    mold_threads_args.as_ref(),
+                );
 
                 if !parsed.quiet {
                     if color_tty {
@@ -5485,6 +5558,7 @@ pub fn try_run_direct_test(
             let shared_unit = shared_root.join(&hex[..2]).join(hex.as_str());
             let _ = save_cached_unit(
                 &local_unit,
+                (!plan.pinned).then_some((shared_unit.as_path(), overlay.dir.as_path())),
                 fp,
                 &item.primary_path,
                 item.rmeta_path.as_deref(),
@@ -5495,39 +5569,6 @@ pub fn try_run_direct_test(
                 &effective_target,
                 &stamps,
             );
-            // Only publish portable (non-pinned) units to the cross-worktree
-            // shared cache: scan emitted artifacts for workspace/target/
-            // overlay paths so checkout-specific binaries/rlibs (e.g.
-            // `env!("CARGO_MANIFEST_DIR")`) are never shared across trees.
-            let portable_shared = !plan.pinned && {
-                let needles: [&[u8]; 5] = [
-                    workspace_root.as_os_str().as_bytes(),
-                    effective_target.as_os_str().as_bytes(),
-                    overlay_deps.as_os_str().as_bytes(),
-                    overlay_target.as_os_str().as_bytes(),
-                    overlay_meta.as_os_str().as_bytes(),
-                ];
-                let primary_ok = scan::digest_file(&item.primary_path, &needles)
-                    .is_ok_and(|(_, _, hits)| hits.is_empty());
-                let rmeta_ok = item.rmeta_path.as_deref().is_none_or(|rp| {
-                    scan::digest_file(rp, &needles).is_ok_and(|(_, _, hits)| hits.is_empty())
-                });
-                primary_ok && rmeta_ok
-            };
-            if portable_shared {
-                let _ = save_cached_unit(
-                    &shared_unit,
-                    fp,
-                    &item.primary_path,
-                    item.rmeta_path.as_deref(),
-                    &item.depfile,
-                    observed,
-                    &item.stderr,
-                    &workspace_root,
-                    &effective_target,
-                    &stamps,
-                );
-            }
         }
     }
 
@@ -5605,6 +5646,7 @@ pub fn try_run_direct_test(
     );
     let header = format_header(&exe_path);
     let result = crate::tests_cache::run_single_direct(
+        Some(&mut store),
         args,
         &exe_path,
         &test_cwd,
@@ -5778,6 +5820,128 @@ mod tests {
             captured_inc_mark: None,
             exec_target: None,
         }
+    }
+
+    #[test]
+    fn test_unit_publication_swaps_both_files_and_retires_the_old_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("published");
+        for id in ["old", "new"] {
+            let tmp = tempfile::tempdir_in(dir.path()).unwrap();
+            let was = tmp.path().to_owned();
+            fs::write(tmp.path().join("unit.meta"), id).unwrap();
+            fs::write(tmp.path().join(id), id).unwrap();
+            publish_unit(tmp, &dest).unwrap();
+            assert!(!was.exists());
+            assert_eq!(fs::read_to_string(dest.join("unit.meta")).unwrap(), id);
+            assert_eq!(fs::read_to_string(dest.join(id)).unwrap(), id);
+        }
+        assert!(!dest.join("old").exists());
+        fs::write(dir.path().join("occupied"), "keep").unwrap();
+        let tmp = tempfile::tempdir_in(dir.path()).unwrap();
+        assert!(publish_unit(tmp, &dir.path().join("occupied")).is_none());
+        assert_eq!(fs::read(dir.path().join("occupied")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn test_unit_warnings_keep_both_rendered_and_escaped_paths_local() {
+        use crate::overlay::mentions_output_location;
+        let root = Path::new("/a path/with \"quotes\" and a\\slash");
+        let roots = [Path::new("/overlay"), root];
+        let text = format!("included by {}/src/test.rs", root.display());
+        assert!(mentions_output_location(text.as_bytes(), &roots));
+        assert!(mentions_output_location(
+            &serde_json::to_vec(&text).unwrap(),
+            &roots
+        ));
+        assert!(mentions_output_location(
+            b"warning /overlay/generated",
+            &roots
+        ));
+        assert!(!mentions_output_location(b"unrelated warning", &roots));
+    }
+
+    #[test]
+    fn cached_test_unit_needs_both_artifacts_from_the_requested_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("cache")).unwrap();
+        let plan = sample_build_plan();
+        let unit = dir.path().join("unit");
+        let out = dir.path().join("deps").join(&plan.produced_stem);
+        let work = dir.path().join("work");
+        let target = work.join("target");
+        fs::create_dir_all(&unit).unwrap();
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        let prim = plan
+            .primary_artifact_rel
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let other = plan
+            .produced_rmeta_rel
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let mut meta = CachedBuildUnitMeta {
+            observed: Default::default(),
+            version: UNIT_CACHE_VERSION,
+            fingerprint: [33; 32],
+            location: None,
+            primary: CachedArtifact {
+                name: prim.into(),
+                size: 7,
+                digest: *blake3::hash(b"primary").as_bytes(),
+            },
+            primary_mode: 0o755,
+            primary_rlib_digest: None,
+            rmeta: Some(CachedArtifact {
+                name: other.into(),
+                size: 8,
+                digest: *blake3::hash(b"metadata").as_bytes(),
+            }),
+            dep_inputs: vec![],
+        };
+        let reuse = |record: &CachedBuildUnitMeta| {
+            fs::write(
+                unit.join("unit.meta"),
+                DirectRecord::TestUnit.encode(record, b"warning").unwrap(),
+            )
+            .unwrap();
+            try_reuse_cached_unit(&unit, [33; 32], &out, &work, &target, &plan, &store)
+        };
+        fs::write(unit.join(prim), b"primary").unwrap();
+        fs::write(unit.join(other), b"mismatch").unwrap();
+        assert!(reuse(&meta).is_none());
+        assert!(!out.exists());
+        fs::write(unit.join(other), b"metadata").unwrap();
+        let part = meta.rmeta.take();
+        assert!(
+            reuse(&meta).is_none(),
+            "a half record cannot restore just the primary"
+        );
+        assert!(!out.exists());
+        meta.rmeta = part;
+        fs::write(unit.join("other.rmeta"), b"metadata").unwrap();
+        meta.rmeta.as_mut().unwrap().name = "other.rmeta".into();
+        assert!(reuse(&meta).is_none());
+        assert!(!out.exists());
+        meta.rmeta.as_mut().unwrap().name = other.into();
+        meta.primary.size += 1;
+        assert!(reuse(&meta).is_none());
+        assert!(!out.exists());
+        meta.primary.size -= 1;
+        let hit = reuse(&meta).unwrap();
+        assert_eq!(hit.stderr, b"warning");
+        assert_eq!(fs::read(&hit.primary_path).unwrap(), b"primary");
+        assert_eq!(fs::read(hit.rmeta_path.unwrap()).unwrap(), b"metadata");
+        assert_eq!(
+            fs::metadata(&hit.primary_path).unwrap().mode() & 0o777,
+            0o755
+        );
     }
 
     #[test]

@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Edited tests and compiler warnings in 0.22.134
+
+A focused test can now reuse an edited compilation from another worktree when its inputs, artifacts and diagnostics permit it. If the compiler plan requires a library and its metadata, Jato verifies both files before making either available. An edit that adds a location-dependent input or warning keeps the result at the original location.
+
+Direct tests and diagnostics store compiler messages as bytes so a long warning stream costs less to replay. Older direct results are learned again on demand. Cargo’s build cache and your target directories stay in place.
+
 ## Recovering a missing dependency plan in 0.22.133
 
 When a local library and its build script both lose their diagnostic records, the next `jato diag` can learn both in one Cargo pass. This covers excluded path patches and libraries with a different name from the package. `--no-fallback` still reports incomplete coverage until an ordinary check supplies the missing observations. Leave build-script caching enabled for Jato to learn these inputs.

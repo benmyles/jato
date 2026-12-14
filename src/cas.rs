@@ -2522,6 +2522,19 @@ impl Store {
         size: u64,
         digest: Digest,
     ) -> Option<()> {
+        self.restore_verified_file(src, dst, size, digest, None)
+    }
+
+    /// Use one open description throughout. Another worktree can replace the
+    /// cached directory while we restore a library and its metadata.
+    pub(crate) fn restore_verified_file(
+        &self,
+        src: &Path,
+        dst: &Path,
+        expected_size: u64,
+        digest: Digest,
+        mode: Option<u32>,
+    ) -> Option<()> {
         use std::io::Seek;
         let mut file = File::options()
             .read(true)
@@ -2529,7 +2542,8 @@ impl Store {
             .open(src)
             .ok()?;
         let st = file.metadata().ok()?;
-        if !st.is_file() || st.len() != size {
+        let size = st.len();
+        if !st.is_file() || expected_size != size {
             return None;
         }
         let stamp = Stamp::of(&st);
@@ -2551,7 +2565,16 @@ impl Store {
                 self.stamps.put(&stamp, actual);
             }
         }
-        temp.persist(dst).ok()?;
+        if let Some(mode) = mode {
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode & 0o777))
+                .ok()?;
+        }
+        let placed = temp.persist(dst).ok()?;
+        // A test runner looks up the binary by its new inode. Let it reuse
+        // the digest of the bytes we just verified.
+        let written = Stamp::of(&placed.metadata().ok()?);
+        self.stamps.put(&written, digest);
         Some(())
     }
 

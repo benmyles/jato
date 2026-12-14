@@ -25,7 +25,7 @@ use crate::discovery::WorkspaceDiscovery;
 use crate::manifest::{Manifest, State};
 use crate::observe::{Report, Stamp};
 use crate::ofd_lock::{OfdLock, key_offset};
-use crate::overlay::IncIdentity;
+use crate::overlay::{DirectRecord, IncIdentity};
 use crate::roots::{self, Root, Roots};
 use crate::scan::{self, Digest};
 use anyhow::{Context, Result, bail};
@@ -1609,6 +1609,10 @@ pub(crate) fn unverified_local_read(
 }
 
 impl CompilerInputs {
+    pub(crate) fn relocatable(&self) -> bool {
+        self.location.is_none()
+    }
+
     pub(crate) fn collect(
         report: Report,
         profile_search: Option<&Path>,
@@ -4434,8 +4438,7 @@ fn try_reuse_cached_rmeta(
     editor_buffers: &BTreeMap<PathBuf, String>,
 ) -> Option<Digest> {
     let (workspace_root, effective_target) = roots;
-    let raw = fs::read(meta_path).ok()?;
-    let meta: DiagRmetaMeta = serde_json::from_slice(&raw).ok()?;
+    let (meta, _) = DirectRecord::Metadata.load::<DiagRmetaMeta>(meta_path)?;
     if meta.version != DIAG_RESULT_EPOCH
         || (require_quiet && !meta.quiet)
         || meta.fingerprint != expected_fp
@@ -4533,10 +4536,13 @@ fn save_cached_rmeta(
     stamps: &crate::stamps::StampCache,
     allow_shared: bool,
 ) -> Option<Digest> {
-    let work_bytes = workspace_root.as_os_str().as_bytes();
-    let target_bytes = effective_target.as_os_str().as_bytes();
+    let roots = [
+        workspace_root,
+        effective_target,
+        overlay_cache_dir.parent().unwrap_or(overlay_cache_dir),
+    ];
     let (rmeta_digest, rmeta_stamp, names) =
-        scan::digest_file(rmeta_path, &[work_bytes, target_bytes]).ok()?;
+        scan::digest_file(rmeta_path, &roots.map(|p| p.as_os_str().as_bytes())).ok()?;
     stamps.put(&rmeta_stamp, rmeta_digest);
 
     let (Some(sources), Some(observed)) = (sources, observed) else {
@@ -4549,21 +4555,25 @@ fn save_cached_rmeta(
         .cloned()
         .collect();
     let rmeta_size = rmeta_stamp.size;
-    let portable = allow_shared && !deps.location_dependent && !names[0] && !names[1];
+    let portable = allow_shared
+        && !deps.location_dependent
+        && observed.relocatable()
+        && !names.contains(&true);
 
     let meta = DiagRmetaMeta {
         quiet,
         observed: observed.clone(),
         version: DIAG_RESULT_EPOCH,
         fingerprint: fp,
-        location: deps
-            .location_dependent
-            .then(|| crate::overlay::location(workspace_root, effective_target)),
+        location: (!portable).then(|| crate::overlay::location(workspace_root, effective_target)),
         rmeta_digest,
         rmeta_size,
         extra_sources,
     };
-    let meta_bytes = serde_json::to_vec(&meta).ok()?;
+    let Some(meta_bytes) = DirectRecord::Metadata.encode(&meta, &[]) else {
+        // The compiler still produced useful metadata for this wave.
+        return Some(rmeta_digest);
+    };
 
     // 1. Always save into the per-worktree overlay cache for instant reuse on
     //    subsequent `jato diag` calls against downstream crates.
@@ -4599,9 +4609,6 @@ struct DiagVerdict {
     fingerprint: Digest,
     location: Option<Digest>,
     success: bool,
-    /// Raw `rustc --error-format=json` stderr bytes; re-parsed against each
-    /// caller's live `filter_set`, `max_sev`, and `canon_cwd`.
-    stderr: Vec<u8>,
     /// All workspace-relative files from `rustc`'s `.d` depfile with exact
     /// BLAKE3 digests verified live on every reuse hit and added to
     /// `covered_files` so Step 7 coverage checks stay 100% intact.
@@ -4621,9 +4628,8 @@ fn try_reuse_cached_verdict(
     stamps: &crate::stamps::StampCache,
     editor_buffers: &BTreeMap<PathBuf, String>,
 ) -> Option<(bool, ParsedRustcDiags, Vec<PathBuf>)> {
-    let raw = fs::read(verdict_path).ok()?;
-    let json = crate::wire::decompress_record(&raw, 16 << 20).ok()?;
-    let verdict: DiagVerdict = serde_json::from_slice(&json).ok()?;
+    // Parse the original rustc bytes for this caller's paths and severity.
+    let (verdict, stderr) = DirectRecord::Verdict.load::<DiagVerdict>(verdict_path)?;
     if verdict.version != DIAG_RESULT_EPOCH
         || verdict.fingerprint != expected_fp
         || verdict
@@ -4647,7 +4653,7 @@ fn try_reuse_cached_verdict(
         covered.push(workspace_root.join(rel));
     }
     let parsed = parse_rustc_json_diagnostics(
-        &verdict.stderr,
+        &stderr,
         workspace_root,
         canon_cwd,
         filter_set,
@@ -4679,37 +4685,34 @@ fn save_cached_verdict(
     observed: CompilerInputs,
     allow_shared: bool,
 ) {
+    // The local cache is per workspace. Changing only the target must
+    // also miss when rustc named the old one, even in escaped JSON.
+    let portable = allow_shared
+        && !deps.location_dependent
+        && observed.relocatable()
+        && !crate::overlay::mentions_output_location(
+            raw_stderr,
+            &[
+                workspace_root,
+                effective_target,
+                overlay_cache_dir.parent().unwrap_or(overlay_cache_dir),
+            ],
+        );
     let verdict = DiagVerdict {
         observed,
         version: DIAG_RESULT_EPOCH,
         fingerprint: fp,
-        location: deps
-            .location_dependent
-            .then(|| crate::overlay::location(workspace_root, effective_target)),
+        location: (!portable).then(|| crate::overlay::location(workspace_root, effective_target)),
         success,
-        stderr: raw_stderr.to_vec(),
         dep_sources,
     };
-    let Ok(json) = serde_json::to_vec(&verdict) else {
-        return;
-    };
-    let Ok(mut comp) = zstd::bulk::Compressor::new(1) else {
-        return;
-    };
-    let _ = comp.include_checksum(true);
-    let Ok(encoded) = comp.compress(&json) else {
+    let Some(encoded) = DirectRecord::Verdict.encode(&verdict, raw_stderr) else {
         return;
     };
 
     let local_verdict = overlay_cache_dir.join(format!("{}.verdict", plan.produced_stem));
     let _ = write_atomic_bytes(&local_verdict, &encoded);
 
-    let work_bytes = workspace_root.as_os_str().as_bytes();
-    let target_bytes = effective_target.as_os_str().as_bytes();
-    let portable = allow_shared
-        && !deps.location_dependent
-        && !scan::names_path(raw_stderr, work_bytes)
-        && !scan::names_path(raw_stderr, target_bytes);
     if portable {
         let hex = blake3::Hash::from(fp).to_hex();
         let shard = shared_root.join(&hex[..2]);
@@ -10776,7 +10779,11 @@ mod tests {
             extra_sources: Vec::new(),
         };
         write_atomic_bytes(&file, b"first").unwrap();
-        write_atomic_bytes(&sidecar, &serde_json::to_vec(&meta).unwrap()).unwrap();
+        write_atomic_bytes(
+            &sidecar,
+            &DirectRecord::Metadata.encode(&meta, &[]).unwrap(),
+        )
+        .unwrap();
         let age = Duration::from_secs(3600);
         let past = SystemTime::now() - age * 2;
         for path in [&sidecar, &file] {
@@ -10921,6 +10928,99 @@ mod tests {
             pinned: false,
             marker: Default::default(),
         }
+    }
+
+    #[test]
+    fn direct_metadata_and_escaped_diagnostics_follow_the_original_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let cache = tmp.path().join("overlay/cache");
+        let shared = tmp.path().join("shared");
+        let store = Store::at(tmp.path().join("store")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let plan = example_plan(&work);
+        let target = tmp.path().join("t\"arget");
+        let other = tmp.path().join("other");
+        let rmeta = tmp.path().join("compiled.rmeta");
+        fs::write(&rmeta, target.as_os_str().as_bytes()).unwrap();
+        let fp = [9; 32];
+        let meta = cache.join(format!("{}.meta", plan.produced_stem));
+        let src = cache.join(format!("{}.rmeta", plan.produced_stem));
+        let dst = tmp.path().join("copy.rmeta");
+        let deps = Depfile::default();
+        let recorded = save_cached_rmeta(
+            &plan,
+            true,
+            fp,
+            &rmeta,
+            &deps,
+            &cache,
+            &shared,
+            &work,
+            &target,
+            Some(&[]),
+            Some(&CompilerInputs::default()),
+            store.stamps(),
+            true,
+        )
+        .unwrap();
+        let restore = |dir: &Path| {
+            try_reuse_cached_rmeta(
+                false,
+                &meta,
+                &src,
+                fp,
+                &dst,
+                (&work, dir),
+                &store,
+                &BTreeMap::new(),
+            )
+        };
+        assert_eq!(restore(&target), Some(recorded));
+        fs::remove_file(&dst).unwrap();
+        assert_eq!(restore(&other), None);
+        assert!(!dst.exists());
+
+        let stderr = serde_json::to_vec(&serde_json::json!({
+            "message": format!("warning for {}",target.display()),
+            "level":"warning","spans":[],"children":[],
+        }))
+        .unwrap();
+        let sources = vec![(PathBuf::from("lib.rs"), *blake3::hash(b"").as_bytes())];
+        fs::write(work.join("lib.rs"), b"").unwrap();
+        save_cached_verdict(
+            &plan,
+            fp,
+            true,
+            &stderr,
+            &deps,
+            &cache,
+            &shared,
+            &work,
+            &target,
+            sources,
+            CompilerInputs::default(),
+            true,
+        );
+        let v = cache.join(format!("{}.verdict", plan.produced_stem));
+        let lookup = |dir: &Path| {
+            try_reuse_cached_verdict(
+                &v,
+                fp,
+                &work,
+                dir,
+                &work,
+                &HashSet::new(),
+                0,
+                "test",
+                store.stamps(),
+                &BTreeMap::new(),
+            )
+        };
+        assert!(lookup(&target).is_some());
+        assert!(lookup(&other).is_none());
+        assert!(!shared.exists());
     }
 
     #[test]

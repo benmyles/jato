@@ -16,6 +16,119 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+/// Each direct compiler result has small structured metadata. Keep the
+/// original diagnostic stream as bytes, outside the JSON, so that a large
+/// warning does not become thousands of decimal numbers. Check the kind,
+/// lengths and digest before trusting either part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectRecord {
+    Metadata,
+    Verdict,
+    TestUnit,
+}
+
+impl DirectRecord {
+    const LIMIT: usize = 16 << 20;
+
+    fn magic(self) -> &'static [u8; 4] {
+        match self {
+            Self::Metadata => b"JDM1",
+            Self::Verdict => b"JDV1",
+            Self::TestUnit => b"JTU1",
+        }
+    }
+
+    pub fn encode(self, meta: &impl serde::Serialize, stderr: &[u8]) -> Option<Vec<u8>> {
+        // Stop an oversized serialization before allocating the full result.
+        struct Limited {
+            bytes: Vec<u8>,
+            limit: usize,
+        }
+        impl io::Write for Limited {
+            fn write(&mut self, part: &[u8]) -> io::Result<usize> {
+                if part.len() > self.limit - self.bytes.len() {
+                    return Err(io::Error::other("direct record too large"));
+                }
+                self.bytes.extend_from_slice(part);
+                Ok(part.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        if stderr.len() > Self::LIMIT - 40 || (self == Self::Metadata && !stderr.is_empty()) {
+            return None;
+        }
+        let mut record = Limited {
+            bytes: Vec::with_capacity(512),
+            limit: Self::LIMIT - 32 - stderr.len(),
+        };
+        record.bytes.extend_from_slice(self.magic());
+        record.bytes.extend_from_slice(&[0; 4]);
+        serde_json::to_writer(&mut record, meta).ok()?;
+        let mut bytes = record.bytes;
+        let len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(stderr);
+        let digest = blake3::hash(&bytes);
+        bytes.extend_from_slice(digest.as_bytes());
+        if self != Self::Metadata {
+            zstd::bulk::compress(&bytes, 1).ok()
+        } else {
+            Some(bytes)
+        }
+    }
+
+    pub fn load<T: serde::de::DeserializeOwned>(self, path: &Path) -> Option<(T, Vec<u8>)> {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let file_meta = file.metadata().ok()?;
+        let max = if self != Self::Metadata {
+            zstd::zstd_safe::compress_bound(Self::LIMIT)
+        } else {
+            Self::LIMIT
+        };
+        if !file_meta.is_file() || file_meta.len() > max as u64 {
+            return None;
+        }
+        let mut bytes = vec![0u8; file_meta.len() as usize];
+        file.read_exact(&mut bytes).ok()?;
+        if file.read(&mut [0u8]).ok()? != 0 {
+            return None;
+        }
+        if self != Self::Metadata {
+            bytes = crate::wire::decompress_record(&bytes, Self::LIMIT).ok()?;
+        }
+        let (payload, digest) = bytes.split_last_chunk::<32>()?;
+        let (header, body) = payload.split_first_chunk::<8>()?;
+        if &header[..4] != self.magic() || blake3::hash(payload).as_bytes() != digest {
+            return None;
+        }
+        let len = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+        let (metadata, stderr) = body.split_at_checked(len)?;
+        if self == Self::Metadata && !stderr.is_empty() {
+            return None;
+        }
+        let meta = serde_json::from_slice(metadata).ok()?;
+        let n = stderr.len();
+        // Keep the decompression allocation for a long warning stream.
+        // Most hits have no diagnostics, so don't keep a large metadata
+        // buffer alive until the last worker reports.
+        if n >= 4096 && n >= bytes.len() / 2 {
+            bytes.copy_within(8 + len..8 + len + n, 0);
+            bytes.truncate(n);
+            Some((meta, bytes))
+        } else {
+            Some((meta, stderr.to_vec()))
+        }
+    }
+}
+
 /// Both direct paths cache the name rustc chose for one subdirectory of
 /// incremental/. Check it before using it for staging or cleanup.
 pub(crate) struct IncIdentity {
@@ -366,6 +479,30 @@ pub(crate) fn hash_compiler_env(h: &mut blake3::Hasher, defaults: &[Vec<u8>]) {
     for name in defaults {
         crate::command::field(h, name);
     }
+}
+
+pub(crate) fn mentions_output_location(stderr: &[u8], roots: &[&Path]) -> bool {
+    if stderr.is_empty() {
+        return false;
+    }
+    // Diagnostics may be rendered text, JSON or both. A path in a
+    // rendered source line is output too.
+    roots.iter().any(|path| {
+        let Some(name) = path.to_str() else {
+            return true;
+        };
+        let found = |needle: &[u8]| memchr::memmem::find(stderr, needle).is_some();
+        if found(name.as_bytes()) {
+            return true;
+        }
+        if !name
+            .bytes()
+            .any(|byte| byte < 32 || matches!(byte, b'"' | b'\\'))
+        {
+            return false;
+        }
+        serde_json::to_vec(name).map_or(true, |s| found(&s[1..s.len() - 1]))
+    })
 }
 
 /// Bind a direct compilation that used a path in its environment to
@@ -1005,6 +1142,72 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     const NAME: &str = "0123456789abcdef";
+
+    #[test]
+    fn direct_records_check_kind_length_and_contents_before_replaying_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        let diagnostics = b"warning\n\0\xff\n".repeat(16384);
+        let meta = [7u32, 8, 9];
+        for kind in [DirectRecord::TestUnit, DirectRecord::Verdict] {
+            let bytes = kind.encode(&meta, &diagnostics).unwrap();
+            assert!(bytes.len() < diagnostics.len() / 4);
+            fs::write(&path, &bytes).unwrap();
+            let (got, raw) = kind.load::<[u32; 3]>(&path).unwrap();
+            assert_eq!(got, meta);
+            assert_eq!(raw, diagnostics);
+            assert!(DirectRecord::Metadata.load::<[u32; 3]>(&path).is_none());
+
+            for index in [0, 7, 8, bytes.len() / 2, bytes.len() - 1] {
+                let mut bad = bytes.clone();
+                bad[index] ^= 1;
+                fs::write(&path, bad).unwrap();
+                assert!(kind.load::<[u32; 3]>(&path).is_none());
+            }
+            fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+            assert!(kind.load::<[u32; 3]>(&path).is_none());
+        }
+        let kind = DirectRecord::Metadata;
+        assert!(kind.encode(&meta, b"unexpected").is_none());
+        let mut record = kind.encode(&meta, &[]).unwrap();
+        fs::write(&path, &record).unwrap();
+        assert_eq!(kind.load::<[u32; 3]>(&path), Some((meta, Vec::new())));
+        assert!(DirectRecord::TestUnit.load::<[u32; 3]>(&path).is_none());
+        let link = dir.path().join("link");
+        symlink(&path, &link).unwrap();
+        assert!(kind.load::<[u32; 3]>(&link).is_none());
+        // Even a checksummed header cannot authorize a read outside the payload.
+        record[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        record.truncate(record.len() - 32);
+        record.extend_from_slice(blake3::hash(&record).as_bytes());
+        fs::write(&path, record).unwrap();
+        assert!(kind.load::<[u32; 3]>(&path).is_none());
+    }
+
+    #[test]
+    fn direct_records_bound_file_and_decoded_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len((2 * DirectRecord::LIMIT) as u64)
+            .unwrap();
+        for kind in [
+            DirectRecord::TestUnit,
+            DirectRecord::Metadata,
+            DirectRecord::Verdict,
+        ] {
+            assert!(kind.load::<()>(&path).is_none());
+        }
+        let full = vec![1; DirectRecord::LIMIT - 40];
+        assert!(DirectRecord::Verdict.encode(&(), &full).is_none());
+        let excess = vec![0; DirectRecord::LIMIT + 1];
+        assert!(DirectRecord::TestUnit.encode(&(), &excess).is_none());
+        fs::write(&path, zstd::bulk::compress(&excess, 1).unwrap()).unwrap();
+        for kind in [DirectRecord::Verdict, DirectRecord::TestUnit] {
+            assert!(kind.load::<()>(&path).is_none());
+        }
+    }
 
     #[test]
     fn cached_incremental_name_must_be_a_single_directory_entry() {

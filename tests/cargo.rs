@@ -21683,6 +21683,142 @@ fn direct_diagnostics_track_new_includes_inside_skipped_directories() {
 }
 
 #[test]
+fn direct_test_reuses_an_edited_portable_unit_in_another_worktree() {
+    if !observes() || !has_git() {
+        return;
+    }
+    // Keep the linker's temporary files outside the trees' surrounding
+    // directories. Observations beside a checkout are location guards.
+    let p = Project {
+        whole: true,
+        ..Project::named("copies/work/project")
+    };
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='portable'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() {}\n#[test]fn answer(){println!(\"initial\");}\n",
+    );
+    // No build script or location-dependent inputs in the portable case.
+    write(p.root.join(".gitignore"), "/target\n");
+    p.run(&["cargo", "generate-lockfile"]);
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "initial"]);
+    let tree = p.temp.path().join("copies/work/other");
+    git(
+        &p.root,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let run = |work: &Path, marker: &str| {
+        let mut cmd = p.command_in(work);
+        // The caller environment is part of the compiler key. Use one
+        // relative setting, so the two commands see the same value
+        // while Cargo still resolves a different private target per tree.
+        cmd.env("CARGO_TARGET_DIR", "target")
+            .env("CARGO_PROFILE_TEST_DEBUG", "0")
+            .env_remove("PWD")
+            .env_remove("CARGO_PRIMARY_PACKAGE")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_EXEC", "1")
+            .env("JATO_DIRECT_TEST", "1")
+            .args([
+                "test",
+                "-p",
+                "portable",
+                "--bin",
+                "portable",
+                "answer",
+                "--",
+                "--exact",
+                "--nocapture",
+            ]);
+        let res = success(&mut cmd);
+        let out = String::from_utf8_lossy(&res.stdout);
+        assert!(out.contains("1 passed") && out.contains(marker), "{res:?}");
+    };
+    for work in [&p.root, &tree] {
+        run(work, "initial");
+        write(
+            work.join("src/main.rs"),
+            "fn main() {}\n#[test]fn answer(){println!(\"after_edit\");}\n",
+        );
+    }
+    let started = p.count("direct_test_direct");
+    run(&p.root, "after_edit");
+    let hits = p.count("direct_test_unit_hit");
+    run(&tree, "after_edit");
+    assert_eq!(p.count("direct_test_direct"), started + 2, "{}", p.stats());
+    assert!(p.count("direct_test_unit_hit") > hits, "{}", p.stats());
+    let locations =
+        "fn main() {}\n#[test]fn answer(){println!(\"{}\",env!(\"CARGO_MANIFEST_DIR\"));}\n";
+    let hits = p.count("direct_test_unit_hit");
+    for work in [&p.root, &tree] {
+        write(work.join("src/main.rs"), locations);
+        run(work, work.to_str().unwrap());
+    }
+    assert_eq!(p.count("direct_test_unit_hit"), hits);
+}
+
+#[test]
+fn direct_records_replay_the_entire_warning_stream_after_an_edit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='sample'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    let src = p.root.join("src/main.rs");
+    let mut source = "fn main() {}\n#[test] fn known() { assert_eq!(1+1, 2); }\n".to_owned();
+    write(&src, &source);
+    git(&p.root, &["init", "-q"]);
+    let command = || {
+        let mut c = p.command();
+        c.env_remove("CARGO_PRIMARY_PACKAGE")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_EXEC", "1")
+            .env("JATO_DIRECT_TEST", "1");
+        c
+    };
+    let test = [
+        "test", "-p", "sample", "--bin", "sample", "known", "--", "--exact",
+    ];
+    let diag = ["diag", "--json", "--no-fallback", "-p", "sample"];
+    success(command().args(["check", "-p", "sample"]));
+    success(command().args(test));
+    for i in 0..64 {
+        source.push_str(&format!("fn unused_function_{i}() {{}}\n"));
+    }
+    write(&src, &source);
+    let check = || {
+        let report = success(command().args(diag));
+        let v: Value = serde_json::from_slice(&report.stdout).unwrap();
+        assert_eq!(v["source"], "rustc-direct");
+        assert_eq!(v["warnings"], 64);
+        let out = success(command().args(test));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        let warnings = String::from_utf8_lossy(&out.stderr);
+        for i in 0..64 {
+            assert!(
+                warnings.contains(&format!("unused_function_{i}()")),
+                "{warnings}"
+            );
+        }
+        v["diagnostics"].clone()
+    };
+    let diags = check();
+    let units = p.count("direct_test_unit_hit");
+    let verdicts = p.count("diag_verdict_hit");
+    assert_eq!(check(), diags);
+    assert!(p.count("direct_test_unit_hit") > units);
+    assert!(p.count("diag_verdict_hit") > verdicts);
+}
+
+#[test]
 fn direct_diagnostics_repair_unusable_shared_metadata_and_verdicts() {
     if !has_git() {
         return;

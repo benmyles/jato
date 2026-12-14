@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Verify both files in a direct library result and publish them together. Cover a missing partner, damaged metadata, corrupt messages, oversized records and a long warning stream.
+- [x] Share portable edits across worktrees after checking all path flags. Bind newly location-dependent direct results to the workspace and target.
+- [ ] Measure direct test reuse after switching worktrees in larger projects. Separate compiler reuse, linking and actual test time.
+
 - [x] Separate settled file digests from older writers on coarse clocks. Exercise raw, archive and relocated file keys across upgrades.
 - [x] Recover library plans after losing the input record for the build script. Exercise aliased path patches, backdated edits, failed builds and repairs.
 - [ ] Count the next fallback reason after recovery in large worktrees. Check whether a different Cargo selection still needs to request another plan.
