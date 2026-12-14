@@ -123,6 +123,10 @@ pub struct Access {
     /// Opened for writing while it still held earlier contents.
     pub updated: bool,
     pub removed: bool,
+    /// The program attempted to remove this name before writing it.
+    /// The result of unlink can matter even when it failed, or when
+    /// the program subsequently created a file at the same path.
+    pub tried_removal: bool,
     /// Nothing was there at first, and later something was that the
     /// command read without having written it.
     pub appeared: bool,
@@ -179,6 +183,7 @@ impl Access {
             whole.removed && !whole.created && later.kind == Kind::Absent && !later.appeared;
         if !own {
             whole.read |= later.read;
+            whole.tried_removal |= later.tried_removal;
             if !saw_own_removal {
                 whole.probed |= later.probed;
             }
@@ -383,6 +388,9 @@ impl Report {
             if a.listing.is_some() {
                 flags |= 1 << 14;
             }
+            if a.tried_removal {
+                flags |= 1 << 15;
+            }
             w.number(u64::from(flags));
             if let Some(s) = a.stamp {
                 w.number(s.dev);
@@ -529,6 +537,7 @@ impl Report {
                     wrote,
                     own_read: flags & (1 << 11) != 0,
                     own_wrote: flags & (1 << 12) != 0,
+                    tried_removal: flags & (1 << 15) != 0,
                     first,
                     made,
                 },
@@ -1240,7 +1249,9 @@ mod imp {
             replace: bool,
             read: bool,
         },
-        Remove,
+        Remove {
+            by_cargo: bool,
+        },
     }
 
     struct Tracker {
@@ -1627,6 +1638,7 @@ mod imp {
                 wrote: 0,
                 own_read: false,
                 own_wrote: false,
+                tried_removal: false,
                 first: self.now,
                 made: 0,
             };
@@ -1719,7 +1731,25 @@ mod imp {
                         access.writer = Some(command_line(caller).into());
                     }
                 }
-                Use::Remove => access.removed = true,
+                Use::Remove { by_cargo } => {
+                    if !access.written && !access.created {
+                        // A nested Cargo clears diagnostics and replaces
+                        // uplifted binaries. Like a Cargo probe, its miss
+                        // can match the exact TARGET file it then creates.
+                        // A script can branch on the same unlink failing.
+                        if by_cargo && access.kind == Kind::Absent {
+                            access.probed = true;
+                        } else {
+                            access.tried_removal = true;
+                        }
+                        if access.writer.is_none()
+                            && (access.kind != Kind::Absent || access.link.is_some())
+                        {
+                            access.writer = Some(command_line(caller).into());
+                        }
+                    }
+                    access.removed = true;
+                }
             }
         }
 
@@ -1819,10 +1849,13 @@ mod imp {
             );
         }
 
-        fn handle(&mut self, data: &Data, tid: u32) {
+        fn handle(&mut self, data: &Data, tid: u32, cargo_unlink: bool) {
             self.caller = tid;
             let a = &data.args;
             let call = data.nr as u32;
+            let remove = Use::Remove {
+                by_cargo: cargo_unlink,
+            };
             *self.report.reported.entry(call).or_default() += 1;
             if data.arch != nr::ARCH || (cfg!(target_arch = "x86_64") && call >= 0x4000_0000) {
                 return self.incomplete("a program used another system call table");
@@ -1885,8 +1918,8 @@ mod imp {
                 nr::MKNOD => self.make_directory(tid, CWD, a[0]),
                 nr::MKNODAT => self.make_directory(tid, a[0] as i32, a[1]),
                 nr::TRUNCATE => self.at(tid, CWD, a[0], replace),
-                nr::UNLINK | nr::RMDIR => self.at(tid, CWD, a[0], Use::Remove),
-                nr::UNLINKAT => self.at(tid, a[0] as i32, a[1], Use::Remove),
+                nr::UNLINK | nr::RMDIR => self.at(tid, CWD, a[0], remove),
+                nr::UNLINKAT => self.at(tid, a[0] as i32, a[1], remove),
                 nr::BIND => {
                     if let Some((is_abstract, path)) = self.unix_socket_addr(tid, a[1], a[2]) {
                         if is_abstract {
@@ -2063,7 +2096,7 @@ mod imp {
             if fs::symlink_metadata(&source).is_err() {
                 return self.touch(source, Use::Probe);
             }
-            self.touch(source.clone(), Use::Remove);
+            self.touch(source.clone(), Use::Remove { by_cargo: false });
             let (ours, origin) = match self.report.paths.get(&source) {
                 Some(a) if !a.created => (false, a.origin.clone().or(Some(source))),
                 _ => (true, None),
@@ -2264,6 +2297,11 @@ mod imp {
             let now = self.events;
             self.leader.get_or_insert(tid);
             let scope = self.scope_of(tid);
+            // Keep attributing the call to the enclosing script, but
+            // distinguish Cargo itself by the executable it is running.
+            let cargo_unlink = matches!(data.nr as u32, nr::UNLINK | nr::UNLINKAT)
+                && self.whole.config.programs_in.is_some()
+                && self.own_program(tid);
             let others = scope.is_some() || !self.own_program(tid);
             let under = match scope {
                 None if others => self.under_program(tid),
@@ -2279,7 +2317,7 @@ mod imp {
             tracker.starting = None;
             // Recording must never keep the command from continuing.
             let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tracker.handle(data, tid);
+                tracker.handle(data, tid, cargo_unlink);
                 if let Some(program) = tracker.starting.take() {
                     tracker.interpreters(tid, &program);
                     tracker.starting = Some(program);
@@ -3241,6 +3279,7 @@ mod tests {
             wrote: 0,
             own_read: false,
             own_wrote: false,
+            tried_removal: false,
             first,
             made: 0,
         }
@@ -3406,6 +3445,7 @@ mod tests {
                 wrote: 2,
                 own_read: true,
                 own_wrote: false,
+                tried_removal: false,
                 first: 10,
                 made: 20,
             },

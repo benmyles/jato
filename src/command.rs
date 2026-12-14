@@ -61,7 +61,7 @@ pub(crate) fn poll_until(
 /// in the target list. Retire that list whenever whole records change.
 macro_rules! whole_build_version {
     () => {
-        "v26"
+        "v27"
     };
 }
 
@@ -107,17 +107,17 @@ pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v2";
 pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 11;
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
-// The test can read shell and build settings as literal strings. Older
-// results could ignore a changed value or compare only loader resolution.
+// A passing test can depend on an unsuccessful removal. Older records
+// could miss this observation even when the test left no files behind.
 pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v13 arm64 open flags"
+    "jato test result v14 arm64 open flags"
 } else {
-    "jato test result v13"
+    "jato test result v14"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v27 arm64 open flags"
+    "jato whole test build v28 arm64 open flags"
 } else {
-    "jato whole test build v27"
+    "jato whole test build v28"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -125,11 +125,11 @@ pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state var
 /// Earlier direct checks and tests could expose the private path of a restored
 /// OUT_DIR. Keep native OUT_DIR fingerprints and Cargo recipes unchanged.
 pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 3;
-/// Older records checked program contents without execution permission.
+/// A compiler or macro can observe an unsuccessful removal.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato command v17 arm64 open flags"
+    "jato command v18 arm64 open flags"
 } else {
-    "jato command v17"
+    "jato command v18"
 };
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
@@ -1676,11 +1676,6 @@ fn search(
         else {
             continue;
         };
-        for (root, path) in &manifest.removed {
-            if let Some(path) = job.roots.join(*root, path) {
-                let _ = fs::remove_file(path);
-            }
-        }
         store.count(job.counter("hit"), 1);
         store.count("saved_ms", restored.cost_ms);
         store.count("restored_bytes", restored.bytes);
@@ -1856,12 +1851,7 @@ pub fn verify_live_run<T>(
         if !extras_ok {
             continue;
         }
-        let removed_ok = manifest.removed.iter().all(|(root, rel)| {
-            job.roots.join(*root, rel).is_some_and(|p| {
-                matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound)
-            })
-        });
-        if !removed_ok {
+        if !manifest.removals_hold(&job.roots) {
             continue;
         }
         *seen = here.into_seen();
@@ -2396,17 +2386,17 @@ impl Parts {
             Some((root, rest.to_owned()))
         };
         if !cargo && under != 0 {
-            let absent: HashSet<_> = manifest
+            let guarded: HashSet<_> = manifest
                 .inputs
                 .iter()
-                .filter(|i| i.state == State::Absent)
+                .filter(|i| i.state.absent() || i.state.is_file())
                 .map(|i| (i.root, &i.path))
                 .collect();
             self.conditional_outputs.extend(
                 manifest
                     .outputs
                     .iter()
-                    .filter(|o| absent.contains(&(o.root, &o.path)))
+                    .filter(|o| guarded.contains(&(o.root, &o.path)))
                     .filter_map(|o| place(o.root, &o.path)),
             );
         }
@@ -2998,7 +2988,7 @@ fn inherited_fingerprints(manifest: &Manifest) -> bool {
 fn inherited_marker(manifest: &Manifest, same_test: bool) -> Option<&Path> {
     manifest.inputs.iter().enumerate().find_map(|(at, i)| {
         if i.root != roots::TARGET
-            || (i.state == State::Absent && i.link.is_none())
+            || (i.state.absent() && i.link.is_none())
             || !cargo_dep_marker(&i.path)
         {
             return None;
@@ -3269,9 +3259,9 @@ impl Start {
     /// and everything the build that started from it wrote there, with the
     /// directories that leaves empty: what a build from nothing is to find
     /// is nothing.
-    pub fn undo(&self, roots: &Roots, report: &Report, parts: &Parts) {
+    pub fn undo(&self, roots: &Roots, report: &Report, parts: &Parts) -> (usize, usize) {
         let Some(target) = roots.path(roots::TARGET) else {
-            return;
+            return (0, 0);
         };
         let keep: HashSet<_> = self
             .preserved_programs
@@ -3294,24 +3284,46 @@ impl Start {
         let written = written
             .map(|(path, _)| path.clone())
             .filter(|path| path.starts_with(target));
-        let mut directories: BTreeSet<PathBuf> = BTreeSet::new();
-        for path in placed.chain(made).chain(written) {
-            if crate::target_lock::cargo_lock(&path) || keep.contains(&path) {
-                continue;
-            }
-            if fs::remove_file(&path).is_ok() {
-                directories.extend(
-                    path.ancestors()
-                        .skip(1)
-                        .take_while(|dir| *dir != target)
-                        .map(Path::to_owned),
-                );
+        // A path can be in all three groups. Keep removals in directory
+        // order and issue at most one unlink per name.
+        let mut paths: Vec<_> = placed.chain(made).chain(written).collect();
+        paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        paths.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
+        paths.retain(|path| !crate::target_lock::cargo_lock(path) && !keep.contains(path));
+        // Open each parent once for a run of files. Split very large
+        // runs so one directory does not serialize a metadata stall.
+        let Ok(cleanup) = crate::target_cleanup::Target::open(target) else {
+            return (0, 0);
+        };
+        let groups: Vec<_> = paths
+            .chunk_by(|a, b| a.parent() == b.parent())
+            .flat_map(|group| group.chunks(32))
+            .collect();
+        let (workers, removed) = crate::cas::process_files(groups.len(), |i| {
+            let group = groups[i];
+            let parent = group[0].parent()?;
+            let dir = cleanup.directory(parent).ok()?;
+            let files = group
+                .iter()
+                .filter(|path| dir.remove_file(path).is_ok())
+                .count();
+            (files > 0).then_some((parent, files))
+        });
+        let mut directories = BTreeSet::new();
+        let mut count = 0;
+        for (parent, files) in removed.into_iter().flatten() {
+            count += files;
+            for dir in parent.ancestors() {
+                // The first child already added every higher parent.
+                if dir == target || !directories.insert(dir) {
+                    break;
+                }
             }
         }
-        // The deepest first. One that still holds something stays.
-        for directory in directories.iter().rev() {
-            let _ = fs::remove_dir(directory);
+        for directory in directories.into_iter().rev() {
+            let _ = cleanup.remove_dir(directory);
         }
+        (count, workers)
     }
 }
 
@@ -3599,11 +3611,6 @@ pub fn start_from_cached(
             return None;
         }
     };
-    for (root, path) in &manifest.removed {
-        if let Some(path) = job.roots.join(*root, path) {
-            let _ = fs::remove_file(path);
-        }
-    }
     let now = differences
         .iter()
         .filter(|difference| manifest.asked.binary_search(&difference.input).is_ok())
@@ -3841,17 +3848,15 @@ fn continue_in_target(
             return Err("left_to_cargo_non_compiler");
         }
     };
-    let still_absent = |(root, rel): &(u8, PathBuf)| {
-        job.roots.join(*root, rel).is_some_and(
-            |p| matches!(fs::symlink_metadata(p), Err(e) if e.kind()==io::ErrorKind::NotFound),
-        )
-    };
+    if !manifest.removals_hold(&job.roots) {
+        store.end_read();
+        return Err("left_to_cargo_diverged");
+    }
     if other
         && (elsewhere.is_some()
             || !replanned.is_empty()
             || scripts.iter().any(|s| *s)
-            || differences.is_empty()
-            || !manifest.removed.iter().all(still_absent))
+            || differences.is_empty())
     {
         log(
             job.name(),
@@ -3982,7 +3987,7 @@ fn continue_in_target(
     // Unlink stale outputs inside TARGET (leaving rustc's `incremental/` dir
     // completely intact so edits compile incrementally at full speed) so Cargo
     // is guaranteed to recompile hidden inputs and rerun stale build scripts.
-    let Ok(canonical) = target.canonicalize() else {
+    let Ok(cleanup) = crate::target_cleanup::Target::open(target) else {
         return Err("left_to_cargo_other");
     };
     let mut preserved_programs = manifest.existing_borrowed_programs(&job.roots, other);
@@ -3994,17 +3999,10 @@ fn continue_in_target(
             && output.root == roots::TARGET
             && let Some(path) = job.roots.join(output.root, &output.path)
         {
-            if other {
-                match path.parent().ok_or("left_to_cargo_other")?.canonicalize() {
-                    Ok(parent) if parent.starts_with(&canonical) => (),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    _ => return Err("left_to_cargo_other"),
-                }
-            }
             if crate::split_debug::unit_name(&output.path).is_some() {
                 continue;
             }
-            match fs::remove_file(&path) {
+            match cleanup.remove_file(&path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => return Err("left_to_cargo_other"),
@@ -4018,14 +4016,7 @@ fn continue_in_target(
         }
     }
     for directory in emptied.iter().rev() {
-        let _ = fs::remove_dir(directory);
-    }
-    if !other {
-        for (root, path) in &manifest.removed {
-            if let Some(path) = job.roots.join(*root, path) {
-                let _ = fs::remove_file(path);
-            }
-        }
+        let _ = cleanup.remove_dir(directory);
     }
     let now = differences
         .iter()
@@ -5743,6 +5734,10 @@ fn record(
         }
         // The directories that leaves empty go with it, the deepest
         // first.
+        let cleanup = roots
+            .path(roots::TARGET)
+            .filter(|_| !gone.is_empty())
+            .and_then(|target| crate::target_cleanup::Target::open(target).ok());
         let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
         for (at, (output, placed)) in base.outputs.iter().zip(&start.placed).enumerate() {
             if *placed
@@ -5752,15 +5747,18 @@ fn record(
                 && gone.contains(&(output.root, output.path.clone()))
                 && crate::split_debug::unit_name(&output.path).is_none()
                 && let Some(path) = roots.join(output.root, &output.path)
-                && fs::remove_file(&path).is_ok()
+                && let Some(cleanup) = &cleanup
+                && cleanup.remove_file(&path).is_ok()
                 && let Some(target) = roots.path(roots::TARGET)
             {
                 let above = path.ancestors().skip(1);
                 emptied.extend(above.take_while(|dir| *dir != target).map(Path::to_owned));
             }
         }
-        for directory in emptied.iter().rev() {
-            let _ = fs::remove_dir(directory);
+        if let Some(cleanup) = cleanup {
+            for directory in emptied.iter().rev() {
+                let _ = cleanup.remove_dir(directory);
+            }
         }
     }
     if let Some(start) = start {
@@ -6047,14 +6045,23 @@ fn record(
         if access.executed && root == roots::TARGET && start.is_some() {
             started.push(((root, rel.to_owned()), path.clone()));
         }
+        let own_metadata = job.scope == Scope::Build
+            && root == roots::TARGET
+            && !access.others
+            && !access.stray
+            && access.by.is_empty();
+        let removal = access.tried_removal
+            && !own_metadata
+            && !artifacts.contains(access.origin.as_ref().unwrap_or(path));
         if access.written {
-            if access.wrote != 0
-                && access.probed
-                && access.first < access.made
-                && now.as_ref().is_ok_and(|m| m.is_file())
+            if removal
+                || (access.wrote != 0
+                    && access.probed
+                    && access.first < access.made
+                    && now.as_ref().is_ok_and(|m| m.is_file()))
             {
                 let place = (root, rel.to_owned());
-                if access.kind != Kind::Absent || access.link.is_some() {
+                let Some(state) = State::before_replacement(store, root, rel, access) else {
                     // Keep the observations for the other units. Cargo has
                     // to run this script again, with the file it finds there.
                     if job.test_build()
@@ -6067,7 +6074,8 @@ fn record(
                         && access.by.as_slice() == [access.wrote]
                         && Manifest::is_build_script_out_path(rel)
                         && !parts.is_some_and(|parts| parts.outputs.contains_key(&place))
-                        && let Some(did) = scripts_did.get_mut(usize::from(access.wrote) - 1)
+                        && let Some(did) =
+                            scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1))
                     {
                         own.insert(place.clone());
                         did.0.push(place);
@@ -6084,23 +6092,26 @@ fn record(
                         named(access.writer.as_deref()),
                         path.display()
                     ));
-                }
+                };
                 conditional_outputs.insert(place.clone());
                 own.insert(place.clone());
-                if let Some(did) = scripts_did.get_mut(usize::from(access.wrote) - 1) {
+                if let Some(did) = scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1)) {
                     did.0.push(place);
                 }
                 manifest.inputs.push(Input {
                     root,
                     path: rel.to_owned(),
                     link: None,
-                    state: State::Absent,
+                    state,
                 });
             }
-            // Cargo compares what it is about to write with what is there,
-            // and rewrites. What was there does not change what it writes.
-            let stale = artifacts.contains(access.origin.as_ref().unwrap_or(path))
-                || (job.scope == Scope::Build && root == roots::TARGET);
+            // Cargo compares its own metadata before replacing it. That
+            // exemption does not extend to a script or another tool just
+            // because it opened a file under the target directory. An
+            // open for reading or updating needs no preceding stat.
+            let cargo_metadata = own_metadata && access.own_wrote;
+            let stale =
+                cargo_metadata || artifacts.contains(access.origin.as_ref().unwrap_or(path));
             let writer = named(access.writer.as_deref());
             if access.read && !stale {
                 return Err(format!(
@@ -6130,13 +6141,16 @@ fn record(
             }
             continue;
         }
-        if access.removed {
-            // A file the build made, in the part of it that ran earlier.
-            if access.kind == Kind::Absent || carried.contains_key(&(root, rel.to_owned())) {
+        if access.removed && (access.kind != Kind::Absent || access.link.is_some()) {
+            if carried.contains_key(&(root, rel.to_owned())) {
                 continue;
             }
-            if access.read || root == roots::ABSOLUTE {
-                return Err(format!("it removed {}", path.display()));
+            if removal || access.read || root == roots::ABSOLUTE {
+                return Err(format!(
+                    "{} removed {}",
+                    named(access.writer.as_deref()),
+                    path.display()
+                ));
             }
             if now.is_err() {
                 manifest.removed.push((root, rel.to_owned()));
@@ -6612,7 +6626,7 @@ fn record(
                 if !planned
                     && !own_jato
                     && (!made.contains(&place)
-                        || (input.state == State::Absent && carried.contains_key(&place)))
+                        || (input.state.absent() && carried.contains_key(&place)))
                 {
                     let mut input = input.clone();
                     if let Some(state) = start.now.get(&position) {
@@ -6898,9 +6912,7 @@ fn record(
                         found: at
                             .range(1..=last)
                             .map(|(_, input)| *input)
-                            .filter(|input| {
-                                input.state != State::Absent && !around.named(&input.path)
-                            })
+                            .filter(|input| !input.state.absent() && !around.named(&input.path))
                             .map(|input| input.path.clone())
                             .collect(),
                     };
@@ -7020,6 +7032,20 @@ fn record(
                 manifest.env.push((name, value));
             }
         }
+    }
+    if let Some(target) = roots.path(roots::TARGET)
+        && let Err(rel) = crate::target_cleanup::check_parents(
+            Some(target),
+            outputs
+                .iter()
+                .filter(|(root, _, _)| *root == roots::TARGET)
+                .map(|(_, rel, _)| rel.as_path()),
+        )
+    {
+        return Err(format!(
+            "an output goes through a link or a parent directory below the target: {}",
+            target.join(rel).display()
+        ));
     }
     // Pre-index output directories once so listing filtering and checking are
     // O(1) instead of scanning all 14k outputs per listed directory.

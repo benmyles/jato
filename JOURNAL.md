@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.102
+
+A script that opened a target file without first probing its path could read and overwrite that file, yet the whole build treated it like Cargo comparing its own metadata. In six build and test cases the original value or appended bytes survived a target replacement. Restrict that exception to Cargo and invalidate both old whole-build recipes and their local history. All 30 target replacement cases across upgrades from 0.22.69 and 0.22.101 and a new cache matched Cargo. So did 18 in-place build, test and run checks.
+
+A retry also deleted a script's external log between its first and second appends. Both `target/../` and a symlink under the target reproduced the loss. Open the target once, descend one directory at a time without following symlinks and unlink only the final name from that directory. Both original files survived each append after the fix.
+
+An unchanged build had a separate way to overwrite an external file. Replace a generated directory with a link to the checkout after a build. Both the installed 0.22.69 and the first cleanup fix wrote the cached contents to the new destination. Plain Cargo kept the external file. Check each distinct parent once before recording or restoring outputs and skip replacement links. A full restore now keeps the external file in the parent-path, pre-existing link and changed link cases. A change to the manifest already left all three files alone.
+
+A cached test passed when removing a fixture had originally failed but now succeeded. A build script made the same mistake in both directions. Keep attempted removals separate from the final state of a path and guard absence even if the old output would match. Check for a new file instead of replaying an earlier deletion. Invalidate the affected records, including previous test passes.
+
+The same failed removal in a procedural macro changed the program it generated. With 0.22.101, six of eight small projects kept a stale pass or program. All eight now agree with clean Cargo, both with an older cache and with a new one. An archive builder checks its original archive when available. An empty target gets a separate record because removing a missing archive fails. The full suite also caught a lost restore of a nested Cargo build. Distinguish Cargo clearing its own diagnostic file by the executable making the call. A script using that same file name still depends on the outcome.
+
+A successful first Cargo pass could leave an expected output missing or a script unrun. Only a debug log named the reason for the second pass. Both why reports and stderr now identify it. Report file removal time, count and worker count separately. Deduplicate paths before using the same bounded file workers as incremental recording.
+
+Before adding the directory checks, forced one retry per edit in a private Git project, dev profile without incremental compilation or debug info. Checked the program after every pass. Four alternating pairs with 1,536 generated files on Btrfs, 64 logical CPUs, EPYC 9354, load 125–138, gave median combined check and cleanup times of 6.65 s before and 5.94 s after deduplication. With 1,024 files and load 94–96, four more pairs gave median cleanup of 140 ms serial and 110 ms with helpers, with individual times from 39 ms to 2.12 s. These are separate runs under varying contention.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 282 unit tests, 315 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-13 · Jato 0.22.101
 
 Changed PWD, OLDPWD, SHLVL, _, MAKEFLAGS, MFLAGS, CARGO_MAKEFLAGS and LD_LIBRARY_PATH separately in three private Git projects. Version 0.22.100 repeated a pass in all 24 cases. The new version and Cargo returned 101 in each case, with two attempts against the same targets and caches for direct, synchronous and parallel tests. Restore the caller’s wrapper before lookup and dispatch. Append the inherited library path literally. Retire earlier pass records.

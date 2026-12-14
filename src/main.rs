@@ -165,6 +165,7 @@ mod overlay;
 mod split_debug;
 mod stamps;
 mod storage;
+mod target_cleanup;
 mod target_lock;
 mod tools;
 mod watch;

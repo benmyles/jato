@@ -2905,25 +2905,29 @@ fn supervise(
         .as_ref()
         .filter(|_| ran.success)
         .and_then(|start| {
-            // The tests name a file here to go through what follows.
-            let pretended = || std::env::var_os("JATO_TEST_DOUBT").map(PathBuf::from);
             start
                 .unmade(&job.roots, &report, &parts)
-                .or_else(|| start.unrun(&job.roots, &report))
-                .or_else(pretended)
+                .map(|path| ("remake", path))
+                .or_else(|| start.unrun(&job.roots, &report).map(|path| ("rerun", path)))
+                .or_else(|| {
+                    // Exercise the missing output path in integration tests.
+                    std::env::var_os("JATO_TEST_DOUBT").map(|p| ("remake", PathBuf::from(p)))
+                })
         });
-    if let Some(unmade) = unmade {
-        log(
-            name,
-            format_args!(
-                "Cargo did not make or run {} again: taking away what this build started from, and building from nothing",
-                unmade.display()
-            ),
+    if let Some((action, path)) = unmade {
+        let reason = format!(
+            "Cargo did not {action} {}. Discarding the starting build so Cargo runs once more",
+            path.display()
         );
-        if let Some(start) = &parts.start {
-            start.undo(&job.roots, &report, &parts);
-        }
+        crate::why::build_event(name, &reason);
+        command::tell(name, &reason);
         after.mark("verify");
+        if let Some(start) = &parts.start {
+            use std::fmt::Write;
+            let (files, workers) = start.undo(&job.roots, &report, &parts);
+            after.mark("undo");
+            let _ = write!(after.phases, " undo_files={files} undo_workers={workers}");
+        }
         drop(parts);
         after.flush_stores(&server);
         store.count("build_doubted", 1);

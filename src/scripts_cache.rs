@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v11 arm64 open flags"
+    "jato build script v12 arm64 open flags"
 } else {
-    "jato build script v11"
+    "jato build script v12"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -699,18 +699,19 @@ pub fn record(
         let place = (root, rel.to_owned());
         let now = fs::symlink_metadata(path);
         if access.written {
-            if access.probed
-                && access.first < access.made
-                && now.as_ref().is_ok_and(|m| m.is_file())
+            if access.tried_removal
+                || (access.probed
+                    && access.first < access.made
+                    && now.as_ref().is_ok_and(|m| m.is_file()))
             {
-                if access.kind != Kind::Absent || access.link.is_some() {
+                let Some(state) = State::before_replacement(store, root, rel, access) else {
                     return Err(format!("it examined {} before writing it", path.display()));
-                }
+                };
                 manifest.inputs.push(Input {
                     root,
                     path: rel.to_owned(),
                     link: None,
-                    state: State::Absent,
+                    state,
                 });
             }
             if access.read {
@@ -737,8 +738,8 @@ pub fn record(
             }
             continue;
         }
-        if access.removed {
-            if access.created || access.kind == Kind::Absent || was_made(&place) {
+        if access.removed && (access.kind != Kind::Absent || access.link.is_some()) {
+            if access.created || was_made(&place) {
                 continue;
             }
             return Err(format!("it removed {}", path.display()));
@@ -954,6 +955,20 @@ pub fn record(
         }
     }
 
+    if let Some(target) = roots.path(roots::TARGET)
+        && let Err(rel) = crate::target_cleanup::check_parents(
+            Some(target),
+            outputs
+                .iter()
+                .filter(|(root, _, _)| *root == roots::TARGET)
+                .map(|(_, rel, _)| rel.as_path()),
+        )
+    {
+        return Err(format!(
+            "an output goes through a link or a parent directory below the target: {}",
+            target.join(rel).display()
+        ));
+    }
     // Stage all surviving OUT_DIR outputs.
     let to_read: Vec<&Path> = outputs.iter().map(|(_, _, p)| p.as_path()).collect();
     let mut staged: Vec<Staged> = Vec::with_capacity(to_read.len());

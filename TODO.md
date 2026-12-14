@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- [x] Check the parent directories of target outputs before recording or replay. Preserve a link installed after the build and the external file it names.
+- [ ] Measure the cost of parent checks on a large no-write hit and a partial restore. Preserve the same checks for configured targets that are themselves links.
+- [x] Keep retry cleanup inside the selected target even when a script writes through a parent path or a directory symlink. Check both log files after a forced retry.
+- [x] Keep the result of a failed removal as an input. Never replay a deletion on a replacement file.
+- [ ] Compare the cost of walking target directories from an open descriptor with the time spent removing files on a busy build server. Check both shallow and deeply nested outputs.
+
+- [x] Distinguish Cargo comparing its own metadata from build tools reading or updating an existing file under the target. Cover replacement, in-place changes and appends in builds and tests.
+- [ ] Measure how often nested tool caches change a file after reading it. Consider partial reuse only where Cargo will run every affected reader and writer again.
+
+- [x] Explain a missing output or skipped script before the next Cargo pass in both reports. Separate verification from cleanup. Remove a name only once and preserve unrelated programs and Cargo locks.
+- [ ] Compare missing outputs, skipped scripts and unverified fingerprints on large builds after deployment. Track cleanup time per file separately on Btrfs and ext4.
+
 - [x] Check literal shell, wrapper, loader and job settings before replaying a test. Preserve duplicate and empty search path entries. Verify direct execution and both supervised launch modes.
 - [x] Skip Cargo host and version queries when a direct launch has no runner or binary path to resolve.
 - [ ] Match the toolchain and native library paths Cargo adds for both proxy and standalone Cargo. Measure warm and cold launches on larger projects with custom runners.

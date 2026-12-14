@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Absent,
+    /// Unlink failed because the name was missing. Even an identical
+    /// output at this path would change the answer to the next unlink.
+    AbsentAtRemoval,
     /// A directory, and the digest of its entry names if they were read.
     Dir(Option<Digest>),
     /// Digest and permission bits of the observed regular file.
@@ -33,6 +36,42 @@ pub enum State {
 }
 
 impl State {
+    pub fn absent(&self) -> bool {
+        matches!(self, Self::Absent | Self::AbsentAtRemoval)
+    }
+
+    /// A script can remove a library and recreate it without reading
+    /// the old bytes. A known stamp lets us guard the predecessor even
+    /// though the name now holds a different file.
+    pub fn before_replacement(
+        store: &mut Store,
+        root: u8,
+        rel: &Path,
+        access: &crate::observe::Access,
+    ) -> Option<Self> {
+        if access.link.is_some() {
+            return None;
+        }
+        if access.kind == Kind::Absent {
+            return Some(if access.tried_removal {
+                Self::AbsentAtRemoval
+            } else {
+                Self::Absent
+            });
+        }
+        if access.tried_removal
+            && !access.read
+            && !access.updated
+            && !access.executed
+            && access.kind == Kind::File
+            && root == crate::roots::TARGET
+            && Manifest::is_build_script_out_path(rel)
+        {
+            return Some(Self::File(store.recall(&access.stamp?)?, access.mode));
+        }
+        None
+    }
+
     pub fn is_file(&self) -> bool {
         matches!(self, Self::File(..) | Self::Program(..))
     }
@@ -372,6 +411,7 @@ impl Manifest {
                     w.0.extend_from_slice(digest);
                 }
                 State::Replaced => w.0.push(4),
+                State::AbsentAtRemoval => w.0.push(7),
                 State::File(digest, mode) | State::Program(digest, mode) => {
                     w.0.push(if matches!(input.state, State::Program(..)) {
                         6
@@ -590,7 +630,7 @@ impl Manifest {
             let _ = r.bytes()?;
             let _ = r.optional()?;
             match r.byte()? {
-                0 | 1 | 4 => (),
+                0 | 1 | 4 | 7 => (),
                 2 | 3 => {
                     let _ = r.digest()?;
                 }
@@ -699,6 +739,7 @@ impl Manifest {
                 2 => State::Dir(Some(r.digest()?)),
                 3 => State::File(r.digest()?, u16::MAX),
                 4 => State::Replaced,
+                7 => State::AbsentAtRemoval,
                 tag @ (5 | 6) => {
                     let mode = u16::try_from(r.number()?)?;
                     ensure!(mode <= 0o7777, "invalid input permissions");
@@ -1122,6 +1163,16 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
 }
 
 impl Manifest {
+    /// A previous deletion never authorizes removing a new file. Only
+    /// replay it when the name is still absent, including dangling links.
+    pub fn removals_hold(&self, roots: &Roots) -> bool {
+        self.removed.iter().all(|(root, rel)| {
+            roots.join(*root, rel).is_some_and(|path| {
+                matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            })
+        })
+    }
+
     /// Whether a search upward from `work` finds what each recorded one
     /// found. `named` says what has a name of its own in this environment.
     fn walks_hold(&self, work: &Path, named: impl Fn(&Path) -> bool) -> Result<(), String> {
@@ -1676,7 +1727,7 @@ impl Manifest {
                     path.display()
                 ))
             }
-            (State::Absent, Kind::Absent) => {
+            (State::Absent | State::AbsentAtRemoval, Kind::Absent) => {
                 push_seen(seen);
                 Ok(())
             }
@@ -1693,7 +1744,7 @@ impl Manifest {
                 push_seen(seen);
                 other(format!("{} now exists", path.display()))
             }
-            (State::Absent, _) => {
+            (State::Absent | State::AbsentAtRemoval, _) => {
                 push_seen(seen);
                 other(format!("{} now exists", path.display()))
             }
@@ -2136,7 +2187,7 @@ impl Manifest {
                 continue;
             };
             let listed = was.contains(&parent);
-            if listed && input.state != State::Absent && !now.contains(&parent) {
+            if listed && !input.state.absent() && !now.contains(&parent) {
                 return Err(changed(format!(
                     "{} was found in a directory that is no longer in it",
                     parent.join(name).display()
@@ -2190,7 +2241,7 @@ impl Manifest {
                 "{} needs its build script to run again",
                 path.display()
             )),
-            (State::Absent, Kind::Absent) => Ok(()),
+            (State::Absent | State::AbsentAtRemoval, Kind::Absent) => Ok(()),
             (State::Absent, Kind::File) => {
                 if let Some(out) = self.own_output_found_absent(input)
                     && store.holds(out, &path, here.roots)
@@ -2199,7 +2250,9 @@ impl Manifest {
                 }
                 other(format!("{} now exists", path.display()))
             }
-            (State::Absent, _) => other(format!("{} now exists", path.display())),
+            (State::Absent | State::AbsentAtRemoval, _) => {
+                other(format!("{} now exists", path.display()))
+            }
             (_, Kind::Absent) => other(format!("{} is gone", path.display())),
             (State::Dir(None), Kind::Dir) => Ok(()),
             (State::Dir(Some(recorded)), Kind::Dir) => {

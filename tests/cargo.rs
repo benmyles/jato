@@ -2242,6 +2242,248 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
 }
 
 #[test]
+fn missing_test_fixtures_cannot_be_removed_on_a_cached_pass() {
+    if !observes() {
+        return;
+    }
+    for temporary in [
+        "",
+        r#"std::fs::write(file,"tmp").unwrap();std::fs::remove_file(file).unwrap();"#,
+    ] {
+        let p = Project::whole();
+        write(
+            p.root.join("src/lib.rs"),
+            &format!(
+                r#"#[test]fn remove() {{
+            let file="fixture";
+            let removed=std::fs::remove_file(file).is_ok();
+            {temporary}
+            assert!(!removed);
+        }}"#
+            ),
+        );
+        let run = || {
+            p.command()
+                .env("JATO_CACHE_TESTS", "1")
+                .args(["test", "--lib"])
+                .output()
+                .unwrap()
+        };
+        assert!(run().status.success());
+        assert!(run().status.success());
+        assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+        write(p.root.join("fixture"), "test");
+        let failed = run();
+        assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+        assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+    }
+}
+
+#[test]
+fn a_script_observes_the_result_of_removing_a_file_even_if_it_recreates_it() {
+    if !observes() {
+        return;
+    }
+    for after in [
+        "",
+        r#"std::fs::write(file,b"generated").unwrap();"#,
+        r#"std::fs::write(file,b"generated").unwrap(); std::fs::remove_file(file).unwrap();"#,
+    ] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            &format!(
+                r#"fn main(){{
+            println!("cargo:rerun-if-changed=build.rs");
+            // Cargo can clear its prior diagnostics. The very same
+            // name used by a script can affect the generated program.
+            let file="target/nested/debug/build/p/0000000000000000/fingerprint/output-bin-inner";
+            std::fs::create_dir_all(std::path::Path::new(file).parent().unwrap()).unwrap();
+            let removed=std::fs::remove_file(file).is_ok();
+            {after}
+            println!("cargo:rustc-env=REMOVED={{removed}}");
+        }}"#
+            ),
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}",env!("REMOVED"));}"#,
+        );
+        for (i, present) in [false, true, false].into_iter().enumerate() {
+            let target = p.root.join("target");
+            if i > 0 {
+                fs::rename(&target, p.temp.path().join(format!("old-{i}"))).unwrap();
+            }
+            if present {
+                // Match the output of a prior run exactly. The first unlink
+                // can still tell that output from a missing file.
+                write(
+                    target
+                        .join("nested/debug/build/p/0000000000000000/fingerprint/output-bin-inner"),
+                    "generated",
+                );
+            }
+            success(p.command().env("JATO_NEAR", "0").arg("build"));
+            let out = success(&mut Command::new(target.join("debug/app")));
+            assert_eq!(
+                out.stdout,
+                format!("{present}\n").as_bytes(),
+                "{after} {i} {}",
+                p.stats()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_restore_never_follows_an_output_directory_replaced_by_a_symlink() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        println!("cargo:rerun-if-changed=build.rs");
+        std::fs::create_dir_all("target/generated/nested").unwrap();
+        std::fs::write("target/generated/nested/result", b"generated").unwrap();
+    }"#,
+    );
+    p.run(&["build"]);
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    let generated = p.root.join("target/generated");
+    let outside = p.temp.path().join("external");
+    write(outside.join("nested/result"), "keep");
+    fs::rename(&generated, p.temp.path().join("old")).unwrap();
+    std::os::unix::fs::symlink(&outside, &generated).unwrap();
+    p.run(&["build"]);
+    assert_eq!(fs::read(outside.join("nested/result")).unwrap(), b"keep");
+    assert_eq!(p.count("build_hit"), 0, "{}", p.stats());
+    fs::remove_file(&generated).unwrap();
+    fs::create_dir_all(generated.join("nested")).unwrap();
+    let link = generated.join("nested/result");
+    std::os::unix::fs::symlink(outside.join("nested/result"), &link).unwrap();
+    p.run(&["build"]);
+    assert!(link.is_symlink());
+    assert_eq!(fs::read(&link).unwrap(), b"keep");
+}
+
+#[test]
+fn retry_cleanup_never_follows_a_build_script_outside_the_target() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    fs::create_dir_all(p.root.join("target")).unwrap();
+    std::os::unix::fs::symlink("..", p.root.join("target/dest")).unwrap();
+    for name in ["plain", "parent", "link"] {
+        write(p.root.join(name), "original");
+    }
+    write(p.root.join("choice"), "wait");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        use std::io::Write;
+        println!("cargo:rerun-if-changed=choice");
+        if std::fs::read_to_string("choice").unwrap() == "go" {
+            for path in ["plain", "target/../parent", "target/dest/link"] {
+                std::fs::OpenOptions::new().create(true).append(true)
+                    .open(path).unwrap().write_all(b"+").unwrap();
+            }
+        }
+    }"#,
+    );
+    p.run(&["build"]);
+    write(p.root.join("choice"), "go");
+    success(p.command().env("JATO_TEST_DOUBT", "retry").arg("build"));
+    assert_eq!(p.count("build_doubted"), 1, "{}", p.stats());
+    for name in ["plain", "parent", "link"] {
+        assert_eq!(
+            fs::read_to_string(p.root.join(name)).unwrap(),
+            "original++",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_target_file_read_or_updated_by_a_script_is_not_cargos_own_metadata() {
+    if !observes() {
+        return;
+    }
+    for test in [false, true] {
+        for operation in [
+            r#"let value=std::fs::read_to_string(file).unwrap();
+               std::fs::write(file,"replaced").unwrap();"#,
+            r#"use std::io::{Read,Seek,Write};
+               let mut f=std::fs::OpenOptions::new().read(true).write(true).open(file).unwrap();
+               let mut value=String::new();
+               f.read_to_string(&mut value).unwrap();
+               f.rewind().unwrap();
+               f.write_all(b"replaced").unwrap();"#,
+            r#"use std::io::Write;
+               let value="appended";
+               std::fs::OpenOptions::new().append(true).open(file).unwrap().write_all(b"+").unwrap();"#,
+        ] {
+            let p = Project::whole();
+            write(
+                p.root.join("build.rs"),
+                &format!(
+                    r#"fn main(){{
+                println!("cargo:rerun-if-changed=build.rs");
+                println!("cargo:rerun-if-changed=target/previous");
+                let file="target/previous";
+                {operation}
+                println!("cargo:rustc-env=INITIAL={{value}}");
+            }}"#
+                ),
+            );
+            let show = r#"println!("initial={}",env!("INITIAL"));"#;
+            write(p.root.join("src/main.rs"), &format!("fn main(){{{show}}}"));
+            write(
+                p.root.join("src/lib.rs"),
+                &format!("#[test] fn initial(){{{show}}}"),
+            );
+            let file = p.root.join("target/previous");
+            for initial in ["first", "second"] {
+                write(&file, initial);
+                let bytes = if test {
+                    success(p.command().env("JATO_CACHE_TESTS", "0").args([
+                        "test",
+                        "--lib",
+                        "--",
+                        "--nocapture",
+                    ]))
+                    .stdout
+                } else {
+                    p.run(&["build", "-q"]);
+                    success(&mut Command::new(p.root.join("target/debug/app"))).stdout
+                };
+                let text = String::from_utf8(bytes).unwrap();
+                let append = operation.contains("append(true)");
+                let value = if append { "appended" } else { initial };
+                assert!(text.contains(&format!("initial={value}")), "{text}");
+                assert_eq!(
+                    fs::read_to_string(&file).unwrap(),
+                    if append {
+                        format!("{initial}+")
+                    } else {
+                        "replaced".into()
+                    }
+                );
+                assert_eq!(p.count("build_stored"), 0, "{}", p.stats());
+                if initial == "first" {
+                    // A second, freshly populated target at exactly the
+                    // same name rules out any Cargo freshness decision.
+                    fs::rename(p.root.join("target"), p.temp.path().join("previous-target"))
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_script_that_rewrites_an_input_explains_the_skipped_build_in_one_transaction() {
     if !observes() {
         return;
@@ -2924,9 +3166,26 @@ fn a_build_started_from_another_and_then_doubted_is_made_from_nothing() {
                 .env("JATO_TEST_DOUBT", "a file")
                 .args(["run", "-q"]),
         );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Cargo did not remake a file"),
+            "{out:?}"
+        );
         assert_eq!(out.stdout, b"two 5\n");
     });
     assert_eq!(p.count("build_doubted"), 1, "{}", p.stats());
+    for args in [vec!["why"], vec!["why", "--target-dir", "target"]] {
+        let why = String::from_utf8(success(p.command_in(&second).args(args)).stdout).unwrap();
+        assert!(
+            why.contains("Cargo did not remake a file") && why.contains("so Cargo runs once more"),
+            "{why}"
+        );
+        assert!(
+            why.lines()
+                .any(|line| line.contains("verify_ms=") && line.contains("undo_ms=")),
+            "{why}"
+        );
+        assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 2, "{why}");
+    }
     // The library and the program were compiled when the build started
     // from the first one. From nothing, they and the other library are
     // found in the cache.
@@ -5997,6 +6256,39 @@ fn settings_found_above_a_crate_are_found_again_from_where_it_is_kept() {
         assert_eq!(out.stdout, b"from elsewhere\n");
     });
     assert_eq!((hits, misses), (2, 1), "{}", p.stats());
+}
+
+#[test]
+fn a_macro_can_observe_a_missing_file_before_creating_and_removing_it() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    add_macros(&p.root);
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+    );
+    write(
+        p.root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+        #[proc_macro]
+        pub fn remove(_: TokenStream) -> TokenStream {
+            let removed=std::fs::remove_file("fixture").is_ok();
+            std::fs::write("fixture","temporary").unwrap();
+            std::fs::remove_file("fixture").unwrap();
+            removed.to_string().parse().unwrap()
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",macros::remove!());}"#,
+    );
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"false\n");
+    p.clean();
+    write(p.root.join("fixture"), "present");
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"true\n");
+    assert!(!p.root.join("fixture").exists());
 }
 
 #[test]
@@ -17700,6 +17992,22 @@ fn main() {
     assert_eq!(p.count("script_stored"), 2, "{}", p.stats());
     assert_eq!(p.count("build_stored"), 2, "{}", p.stats());
 
+    // The v2 script saw an existing archive. On an empty target its
+    // removal returns NotFound, an observable difference even when this
+    // particular script ignores the answer. Record the fresh case too.
+    let fresh = p.temp.path().join("fresh");
+    populate(&fresh);
+    setup(&fresh, "v2");
+    fs::copy(p.root.join("Cargo.lock"), fresh.join("Cargo.lock")).unwrap();
+    let misses = p.count("script_miss");
+    success(
+        p.command_in(&fresh)
+            .env("JATO_NEAR", "0")
+            .args(["test", "--no-run"]),
+    );
+    assert_eq!(p.count("script_miss"), misses + 1, "{}", p.stats());
+    assert_eq!(p.count("script_stored"), 3, "{}", p.stats());
+
     // In a second checkout with completely different agent/session/app env vars
     // and an extra unrelated PATH prefix, the cached build script MUST hit!
     let hits_before = p.count("script_hit");
@@ -25384,6 +25692,18 @@ fn retrying_a_narrower_build_preserves_already_published_helpers() {
         return;
     }
     let p = workspace_with_published_helpers();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+        let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        for i in 0..48 {
+            let sub=out.join(format!("dir{}",i%4));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("{i}")),i.to_string()).unwrap();
+        }
+        println!("cargo:rerun-if-changed=build.rs");
+    }"#,
+    );
     let wide = ["build", "-p", "daemon", "-p", "app"];
     let narrow = ["build", "-p", "other", "-p", "app"];
     p.run(&wide);
@@ -25396,6 +25716,16 @@ fn retrying_a_narrower_build_preserves_already_published_helpers() {
     let before = p.count("build_doubted");
     success(p.command().env("JATO_TEST_DOUBT", "retry").args(narrow));
     assert_eq!(p.count("build_doubted"), before + 1);
+    let why =
+        String::from_utf8(success(p.command().args(["why", "--target-dir", "target"])).stdout)
+            .unwrap();
+    let count = |key: &str| {
+        why.split_whitespace()
+            .find_map(|f| f.strip_prefix(key)?.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("missing {key} in {why}"))
+    };
+    assert!(count("undo_files=") >= 48, "{why}");
+    assert!((1..=4).contains(&count("undo_workers=")), "{why}");
     check_published_helpers(&p, "one:none");
     assert_eq!(
         success(&mut Command::new(p.root.join("target/debug/other"))).stdout,

@@ -278,11 +278,14 @@ pub enum CommitOutcome {
     Missing(Vec<Digest>),
 }
 
-// Large incremental sessions have hundreds of independent private files.
-// Allow only one recorder per process to recruit helpers at a time. Other
-// recorders and small batches do the work inline without waiting. The
+// Incremental recording and retry cleanup have many independent files.
+// Allow only one batch per process to recruit helpers at a time. Other
+// batches and small jobs do the work inline without waiting. The
 // caller drains the same queue, including if no thread could be started.
-fn state_files<T: Send>(count: usize, op: impl Fn(usize) -> T + Sync) -> (usize, Vec<T>) {
+pub(crate) fn process_files<T: Send>(
+    count: usize,
+    op: impl Fn(usize) -> T + Sync,
+) -> (usize, Vec<T>) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static HELPERS: Mutex<()> = Mutex::new(());
     let inline = || (1, (0..count).map(&op).collect());
@@ -650,7 +653,7 @@ impl Staged {
             .iter_mut()
             .filter_map(|file| file.temp.take())
             .collect();
-        state_files(names.len(), |i| {
+        process_files(names.len(), |i| {
             let _ = fs::remove_file(&names[i]);
         });
     }
@@ -3447,7 +3450,29 @@ impl Store {
         }
         let most = std::thread::available_parallelism().map_or(8, |n| n.get());
         let target_root = roots.path(crate::roots::TARGET);
-        let target_missing = tree && target_root.is_some_and(|t| fs::symlink_metadata(t).is_err());
+        let target_missing = tree
+            && target_root.is_some_and(
+                |t| matches!(fs::symlink_metadata(t), Err(e) if e.kind()==io::ErrorKind::NotFound),
+            );
+        if let Some(target) = target_root
+            && let Err(rel) = crate::target_cleanup::check_parents(
+                (!target_missing).then_some(target),
+                manifest
+                    .outputs
+                    .iter()
+                    .filter(|out| out.root == crate::roots::TARGET)
+                    .map(|out| out.path.as_path()),
+            )
+        {
+            crate::command::log(
+                "restore",
+                format_args!(
+                    "leaving {} to Cargo because its output directory changed",
+                    target.join(rel).display()
+                ),
+            );
+            return Ok(None);
+        }
         let profiles = tree.then(|| crate::target_lock::Profiles::manifest(manifest));
         let mut cargo_locks = crate::target_lock::CargoLocks::default();
         if !target_missing && let (Some(profiles), Some(target)) = (&profiles, target_root) {
@@ -3455,6 +3480,9 @@ impl Store {
             if !manifest.target_holds(roots, self, leave.as_deref()) {
                 return Ok(None);
             }
+        }
+        if !manifest.removals_hold(roots) {
+            return Ok(None);
         }
         let live_tests = match (leave.as_deref_mut(), target_root) {
             (Some(omit), Some(target)) if !target_missing => {
@@ -3535,6 +3563,17 @@ impl Store {
             }
             todo
         };
+        // A symlink cannot have passed the regular file check above.
+        // Keep a newly installed link intact even if its referent is gone.
+        if !target_missing
+            && todo
+                .iter()
+                .copied()
+                .chain((0..dests.len()).filter(|&i| left(i)))
+                .any(|i| manifest.outputs[i].root == crate::roots::TARGET && dests[i].is_symlink())
+        {
+            return Ok(None);
+        }
         // Consult ownership before unlinking a stale compiler output's Cargo
         // copy or replacing a live program with another selection's version.
         // Exact hits in fresh and already matching targets need only the core.
@@ -4861,7 +4900,7 @@ impl Store {
         let link = |&i: &usize| PreparedObject::link(&dir, &staged[i]);
         let prepared: Vec<_> = if matches!(secondary, RecordIndex::State { .. }) {
             let started = std::time::Instant::now();
-            let (workers, links) = state_files(private.len(), |i| link(&private[i]));
+            let (workers, links) = process_files(private.len(), |i| link(&private[i]));
             let prepared: Vec<_> = links.into_iter().flatten().collect();
             if env::var_os("JATO_LOG").is_some() {
                 crate::command::log(

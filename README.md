@@ -6,6 +6,20 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Existing target files in 0.22.102
+
+A build script can read an existing file under `target` and then replace it, update it in place or append to it. Earlier versions could replay the old program and the old file even after the starting contents changed. Jato now declines to store that result. A script that creates a fresh file and then reads it can still be cached.
+
+Jato also checks when a test or build tool tried to remove a missing file. That result can change if the file appears, even if the program later writes and removes a temporary file at the same name. An earlier deletion no longer authorizes replay to remove a new file. During retry cleanup Jato opens directories from the target down and skips paths through a parent component or a child directory symlink. The configured target can itself be a symlink.
+
+An unchanged build could also replay a file through a directory that had become a symlink since it was recorded. Jato checks the directories below the target when recording and restoring files. It leaves a changed directory link or a replacement file link to Cargo. A parent component in a target output also prevents reuse.
+
+Keep targets and caches. This update changes which build, compiler, script and test records are eligible. Expect misses the first time. Repeat any check that depended on the prior contents of a rewritten file or the result of removing a file. Use an independent target with the intended starting files. If a script wrote through a parent path or a directory symlink during a retry, or a restore ran after an output directory became a symlink, check the affected external files against a known good copy. Updating Jato cannot recover missing files.
+
+## Understanding a second Cargo pass in 0.22.102
+
+If Cargo leaves out a file that it had to remake or a script that it had to run, Jato prints the name before discarding the starting build. Both `jato why` and `jato why --target-dir DIR` keep that explanation. In the first pass, `verify_ms` covers the checks, `undo_ms` covers cleanup, `undo_files` counts files removed and `undo_workers` includes the caller. Jato still asks Cargo to rebuild when verification fails.
+
 ## Warm launches and test passes in 0.22.101
 
 A warm focused test or program can skip asking Cargo for its host when there is no runner to select. Only launches that need Cargo’s binary paths query its version. Configured runners still go through Cargo.

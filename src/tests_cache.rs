@@ -880,21 +880,29 @@ fn record_test(
                     format!("it left {} on disk", path.display()),
                 ));
             }
-            if access.updated && !access.created && !inside_created_dir(path) {
+            if (access.kind != Kind::Absent
+                || access.link.is_some()
+                || access.updated && !access.created)
+                && !inside_created_dir(path)
+            {
                 return Err((
                     "test_side_effect",
                     format!("it modified {}", path.display()),
                 ));
             }
-            continue;
+            if !access.tried_removal {
+                continue;
+            }
         }
-        if access.removed {
-            if !access.created && access.kind != Kind::Absent && !inside_created_dir(path) {
+        // A failed unlink is an observation. A later create and remove can
+        // hide that observation without leaving anything on disk.
+        if access.removed && (access.kind != Kind::Absent || access.link.is_some()) {
+            if !inside_created_dir(path) {
                 return Err(("test_side_effect", format!("it removed {}", path.display())));
             }
             continue;
         }
-        if access.created {
+        if access.created && !access.tried_removal {
             continue;
         }
         if now.is_err() && inside_created_dir(path) {

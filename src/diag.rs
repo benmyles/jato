@@ -1455,8 +1455,10 @@ pub(crate) fn observed_plan_guards(
                 continue;
             }
             if input.path.components().any(|c| c.as_os_str() == ".git")
-                && (!matches!(input.state, State::Absent | State::Dir(None))
-                    || input.link.is_some())
+                && (!matches!(
+                    input.state,
+                    State::Absent | State::AbsentAtRemoval | State::Dir(None)
+                ) || input.link.is_some())
             {
                 return None;
             }
@@ -1473,7 +1475,7 @@ pub(crate) fn observed_plan_guards(
                 files.push(guard);
             }
             let (check, digest) = match input.state {
-                State::Absent => (GuardCheck::Observed, None),
+                State::Absent | State::AbsentAtRemoval => (GuardCheck::Observed, None),
                 State::Dir(None) => (GuardCheck::Directory, Some([0; 32])),
                 State::Dir(Some(names)) => (GuardCheck::Observed, Some(names)),
                 State::Program(hash, mode) => (GuardCheck::Program, Some(guarded_file(hash, mode))),

@@ -131,7 +131,9 @@ os.execvp(sys.argv[1], sys.argv[1:])
     cmd_env = dict(env, CARGO_TARGET_DIR=str(p / "target"), JATO_TEST_DOUBT="forced", JATO_LOG=str(base/"doubt.log"))
     subprocess.run([jato, "check", "--lib"], cwd=other, env=cmd_env, check=True, capture_output=True)
     retry_log = (base / "doubt.log").read_text()
-    assert retry_log.count("Cargo did not make or run forced again") == 1, retry_log
+    assert retry_log.count("Cargo did not remake forced.") == 1, retry_log
+    assert retry_log.count("so Cargo runs once more") == 1, retry_log
+    assert "undo_files=" in retry_log and "undo_ms=" in retry_log, retry_log
     assert old_locks and all(f.stat().st_ino == ino for f, ino in old_locks.items()), old_locks
 
 

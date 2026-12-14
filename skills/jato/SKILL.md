@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+On upgrade to 0.22.102, keep targets and caches. Expect initial misses for builds, compiler units, scripts and tests. Recheck verdicts that depended on a rewritten file or the success of a removal with the intended starting files in an independent target. Check external outputs if a script wrote through a parent path or a directory symlink under the target during an earlier retry, or if a directory below the target became a symlink before a restore. Both `why` reports name skipped outputs and scripts. `undo_ms` measures retry cleanup.
+
 On upgrade to 0.22.101, keep targets and caches. Test passes refresh once. Repeat a test if its result may depend on shell, compiler wrapper, jobserver or library path settings that changed between runs.
 
 On upgrade to 0.22.100, keep the target and cache. Repeat a focused test, run or diagnostic if it depended on a newly read shell value or a variable exported by Cargo or a build script. A first run may refresh the compiler plan. For settings inherited from parent configuration or Cargo home, allow Cargo fallback.
