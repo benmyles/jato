@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+With 0.22.116 a build script that runs Cargo inside the observed target can report a nested fingerprint recheck. This is part of the same build. Leave both targets in place. The script should declare every input that requires Cargo to run it again.
+
 With 0.22.115, follow a missing plan on `jato diag --no-fallback` with one ordinary `jato diag` of the same scope. On a populated target it can now learn missing packages even if plain Cargo already checked them. Keep the target and the cache. A second failure still needs its reason from `jato diag --json` or `jato why`.
 
 With 0.22.114, a low open-file limit alone no longer requires moving an external target or raising the limit to get cache hits. If a build still reports a bad file descriptor, include the soft limit from `ulimit -Sn` and whether the target is outside the checkout.

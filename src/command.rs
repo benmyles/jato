@@ -61,7 +61,7 @@ pub(crate) fn poll_until(
 /// in the target list. Retire that list whenever whole records change.
 macro_rules! whole_build_version {
     () => {
-        "v31"
+        "v32"
     };
 }
 
@@ -124,9 +124,9 @@ pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato test result v16"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v32 arm64 open flags"
+    "jato whole test build v33 arm64 open flags"
 } else {
-    "jato whole test build v32"
+    "jato whole test build v33"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -2788,15 +2788,51 @@ fn in_profile(rel: &Path) -> bool {
 }
 
 pub(crate) fn profile_marker(path: &Path, target: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(rel) = path.strip_prefix(target) else {
+    path.strip_prefix(target)
+        .is_ok_and(|rel| in_profile(rel) && plain_marker(path, target, rel))
+}
+
+/// A nested build can use an arbitrary path as a Cargo configuration
+/// file, including a name shaped like a fingerprint. Check for a binary
+/// dep-info prefix on the very file below the observed target.
+pub(crate) fn nested_marker(path: &Path, target: &Path) -> bool {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if !path.strip_prefix(target).is_ok_and(cargo_dep_marker) {
+        return false;
+    }
+    let Ok(dir) = crate::target_cleanup::Target::open(target)
+        .and_then(|root| root.directory(path.parent().unwrap()))
+    else {
         return false;
     };
+    let Ok(mut file) = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.anchored().join(path.file_name().unwrap()))
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    // Old records start with a little-endian count and a path
+    // discriminator. Checksum records start with a version and 0xff.
+    let mut prefix = [0; 5];
+    meta.is_file()
+        && meta.permissions().mode() & 0o111 == 0
+        && meta.len() >= 8
+        && file.read_exact(&mut prefix).is_ok()
+        && (prefix[4] == 0xff
+            || (prefix.contains(&0)
+                && u64::from(u32::from_le_bytes(prefix[..4].try_into().unwrap())) <= meta.len()))
+}
+
+fn plain_marker(path: &Path, target: &Path, rel: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     // A link in the configured target is legitimate. Links in the
     // profile could make this another unit's marker.
-    in_profile(rel)
-        && fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 == 0)
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 == 0)
         && crate::target_cleanup::check_parents(Some(target), std::iter::once(rel)).is_ok()
 }
 

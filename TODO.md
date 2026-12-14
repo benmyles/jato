@@ -5,6 +5,8 @@
 - [x] Keep Cargo’s check-time binary values for integration tests, including a first use after a source edit and a check after a linked test build.
 - [x] Compare direct checks and Cargo on edited examples, benches, custom targets and harness-free checks. Keep compiler warnings consistent.
 - [x] Release sweep preview locks even when a concurrent fork retains a descriptor.
+- [x] Recheck a populated child target after a backdated edit, with script caching enabled and disabled. Distinguish nested Cargo looking up a Rust source from the script examining it.
+- [ ] Measure how many nested Cargo units can reuse an independently verified child build after a script reruns. Include mixed profiles and a target outside the observed tree.
 - [x] Recover a missing diagnostic plan when Cargo considers an existing check fresh, including after an upgrade. Keep the rebuild scoped to the missing check.
 - [ ] Measure the cost of learning missing targets in a package containing many integration tests. Count repeat fallbacks after widening the selection.
 - [x] Exercise a cold build with fewer descriptors than the fixed observation and external target descriptors, plus a warm restore and an edit.

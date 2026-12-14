@@ -3862,6 +3862,182 @@ fn a_script_output_identical_to_a_stale_compilation_is_not_a_cargo_copy() {
 }
 
 #[test]
+fn nested_cargo_distinguishes_target_discovery_from_a_build_script_read() {
+    if !observes() {
+        return;
+    }
+    for (probe, derived) in [
+        ("0_u64", false),
+        (r#"std::fs::metadata("src/main.rs").unwrap().len()"#, true),
+        (
+            r#"std::fs::read("src/main.rs").unwrap().len() as u64"#,
+            true,
+        ),
+    ] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner']\n",
+        );
+        write(
+            p.root.join("inner/Cargo.toml"),
+            "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(p.root.join("inner/src/main.rs"), "fn main() {}");
+        write(
+            p.root.join("build.rs"),
+            &r#"
+fn main() {
+    let status = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--locked", "-p", "inner", "--target-dir", "target/inside"])
+        .status().unwrap();
+    assert!(status.success());
+    let size = PROBE;
+    println!("cargo:rustc-env=NUMBER={size}");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=inner/src/main.rs");
+}
+"#
+            .replace("PROBE", probe),
+        );
+        let main = p.root.join("src/main.rs");
+        for text in ["initial", "longer text"] {
+            write(
+                &main,
+                &format!(
+                    r#"fn main() {{ print!("{} {{}}", env!("NUMBER")); }}"#,
+                    text
+                ),
+            );
+            let out = success(
+                p.command()
+                    .env("JATO_LOG", "debug")
+                    .env("JATO_CACHE_SCRIPTS", "1")
+                    .args(["build", "-p", "app"]),
+            );
+            let size = if derived {
+                fs::metadata(&main).unwrap().len()
+            } else {
+                0
+            };
+            let got = success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+            assert_eq!(got, format!("{text} {size}").as_bytes());
+            if text == "initial" {
+                assert_eq!(p.count("build_stored"), 1, "{:?}", decisions(&out, "cargo"));
+            } else {
+                let why = decisions(&out, "cargo");
+                // Rechecking a script leaves out its compiler too. Both
+                // restore paths report the compiler count, only one lists
+                // the number of scripts separately.
+                let count = if derived { "2 of its " } else { "1 of its " };
+                assert!(why.iter().any(|d| d.contains(count)), "{why:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_cargo_can_read_text_with_a_fingerprint_name() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['child']\n",
+    );
+    write(
+        p.root.join("child/Cargo.toml"),
+        "[package]\nname='child'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("child/src/lib.rs"),
+        r#"pub fn value() -> &'static str { env!("CHILD_SETTING") }"#,
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    let config = "target/debug/build/child/1111111111111111/fingerprint/dep-lib-child";
+    let contents = "[env]\nCHILD_SETTING='present'\n";
+    write(p.root.join(config), contents);
+    write(
+        p.root.join("build.rs"),
+        &r#"
+fn main() {
+    let s = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--locked", "-p", "child", "--target-dir", "target/inner",
+               "--config", "CONFIG_FILE"]).status().unwrap();
+    assert!(s.success());
+}
+"#
+        .replace("CONFIG_FILE", config),
+    );
+    success(p.command().args(["build", "-p", "app"]));
+    assert_eq!(fs::read_to_string(p.root.join(config)).unwrap(), contents);
+}
+
+#[test]
+fn nested_cargo_rechecks_a_backdated_edit_in_a_populated_child_target() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner']\n",
+        );
+        write(
+            p.root.join("inner/Cargo.toml"),
+            "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        let child = p.root.join("inner/src/main.rs");
+        write(&child, r#"fn main() { println!("first"); }"#);
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() { print!("{}", env!("CARRIED")); }"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"
+use std::process::Command;
+fn main() {
+    let target = std::path::Path::new("target/nested");
+    let mut child = Command::new(std::env::var_os("CARGO").unwrap());
+    child.args(["build","--locked","--release","-p","inner","--target-dir"]).arg(target);
+    child.env_remove("CARGO_TARGET_DIR");
+    assert!(child.status().unwrap().success());
+    let result = Command::new(target.join("release/inner")).output().unwrap();
+    assert!(result.status.success());
+    println!("cargo:rustc-env=CARRIED={}",String::from_utf8(result.stdout).unwrap().trim());
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=inner/src/main.rs");
+}
+"#,
+        );
+        // The outer build runs for the first time. Its build script
+        // finds a child target built before the source was replaced.
+        success(p.command_with(env!("CARGO").as_ref(), &p.root).args([
+            "build",
+            "--release",
+            "-p",
+            "inner",
+            "--target-dir",
+            "target/nested",
+        ]));
+        write(&child, r#"fn main() { println!("other"); }"#);
+        make_old(&child);
+        for _ in 0..2 {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .args(["build", "-p", "app"]),
+            );
+            let out = success(&mut Command::new(p.root.join("target/debug/app")));
+            assert_eq!(out.stdout, b"other", "scripts={scripts}");
+        }
+    }
+}
+
+#[test]
 fn a_build_whose_script_starts_a_cargo_inside_the_target_is_put_back_where_it_was_made() {
     if !observes() {
         return;

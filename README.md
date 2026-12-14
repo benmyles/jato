@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Builds inside build scripts in 0.22.116
+
+A build script can use Cargo to build a second program and embed it in the first. When that Cargo runs inside the observed target tree, Jato asks it to revisit existing unit fingerprints. This covers a source restored with a timestamp older than the embedded program. The trace reports `rechecking nested Cargo fingerprints during selection`. Only the Cargo process sees a missing marker during its check. The file stays available to other readers. Text configuration files in that directory keep their ordinary meaning.
+
+An edit to the outer crate need not restart that nested build just because Cargo checked that the outer source file existed. A script that reads the file or examines its size still depends on it. Previously verified whole builds can skip the nested command entirely. The first build after upgrading may need to refresh the records for these decisions.
+
 ## Missing diagnostic plans in 0.22.115
 
 A target that passed `cargo check` may still lack the compiler invocation that `jato diag` needs. Cargo can report the package as fresh without starting a compiler. On a normal fallback Jato now asks Cargo to revisit the missing packages during selection, so the next edit can use direct diagnostics. The target report records how many packages Jato requested.

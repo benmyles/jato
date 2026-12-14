@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.116
+
+A script embedded an old program after a child source was restored with an earlier timestamp. Ask the actual nested Cargo process to recheck existing unit fingerprints while it selects the build. A script examining an outer source still reruns when it changes. Cargo probing for that source during target discovery no longer gives the script that dependency. Cargo still reads a text configuration file whose path resembles a binary fingerprint.
+
+Compared 12 edits in each of three private Git checkouts on Btrfs, Linux 7.3.4, EPYC 9354 with 64 threads, one-minute load 64–86, nightly-2026-11-14 and two Cargo jobs. Alternated order and ran the test binary after each dev build. The outer library embedded a release ARM64 musl executable. With script caching on, treating a nested Cargo probe separately reduced the number of compilations left out from five of 22 to one. Median elapsed time was 611 ms before and 392 ms after the change with unoptimized Jato binaries. Plain Cargo took 128 ms.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 338 unit tests, 364 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.115
 
 Plain Cargo had already checked a package. A later diagnostic kept asking Cargo to check it, and Cargo considered it fresh each time. During the first fallback, let Cargo observe a missing dep-info marker for requested packages whose plans are absent. Keep earlier observations for other packages and give ordinary checkout verification precedence. No markers are deleted by the request.

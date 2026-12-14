@@ -5,11 +5,11 @@
 //! process. Reading where a symbolic link points is not reported: programs
 //! do that for every part of every path they tidy, and the links that
 //! matter are found again from the paths that were used. Calls continue
-//! normally except when a test or Clippy build asks Cargo to recheck a
-//! freshness record. Then only Cargo's read-only open sees ENOENT. The
-//! observer keeps that read for the final verification. It includes what proc
-//! macros, linkers, assemblers and build scripts open, which rustc's dep-info
-//! never mentions.
+//! normally except when Cargo needs to recheck a freshness record, for
+//! example in a nested build or to learn a missing diagnostic plan. Only
+//! Cargo's read-only open sees ENOENT. The observer records that read as
+//! well. It includes what proc macros, linkers, assemblers and build scripts
+//! open, which rustc's dep-info never mentions.
 use crate::scan::Digest;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -1388,13 +1388,15 @@ mod imp {
         /// Whether that thread runs another program than the command's
         /// own.
         others: bool,
+        /// A Cargo executable reached inside a build script's scope.
+        script_cargo: bool,
         /// The program, of those told apart, in whose doing that thread
         /// runs: its number, or none.
         under: u16,
         /// The program the call being looked at is about to start.
         starting: Option<PathBuf>,
-        /// Only valid for the current kernel report, reset for each call.
-        missing_marker: bool,
+        /// Read of a pre-existing marker by the current system call.
+        marker_read: Option<PathBuf>,
     }
 
     /// The command line of the program a thread belongs to, for telling
@@ -1654,6 +1656,16 @@ mod imp {
                 }
                 return;
             }
+            // Cargo also discovers the outer package's targets when it
+            // runs under a build script. Record the existence probe as
+            // Cargo's, just as without a separate script scope. The script
+            // record keeps the input. A read or any probe by another program
+            // still makes its contents a condition of the enclosing script.
+            let others = self.others
+                && !(self.script_cargo
+                    && matches!(how, Use::Probe)
+                    && path.extension() == Some(OsStr::new("rs"))
+                    && self.config.roots.split(path).0 == crate::roots::WORK);
             // Look at the name only after mapping the target and skipping
             // ignored paths. A failed conditional write is a probe. Reuse
             // this lstat for the first observation instead of looking twice.
@@ -1710,7 +1722,7 @@ mod imp {
                         None,
                         self.caller,
                         self.now,
-                        self.others,
+                        others,
                         self.under,
                     );
                     return;
@@ -1726,7 +1738,7 @@ mod imp {
                     listing,
                     self.caller,
                     self.now,
-                    self.others,
+                    others,
                     self.under,
                 );
                 return;
@@ -1809,7 +1821,7 @@ mod imp {
                 listing,
                 self.caller,
                 self.now,
-                self.others,
+                others,
                 self.under,
             );
             self.report.paths.insert(path.to_path_buf(), access);
@@ -1968,26 +1980,15 @@ mod imp {
                 Some(path) => {
                     let reading = matches!(how, Use::Read);
                     self.touch_ref(&path, how);
-                    if let Some(recheck) = &self.config.recheck
-                        && !self.others
-                        && reading
+                    if reading
                         && path
                             .file_name()
                             .is_some_and(|name| name.as_bytes().starts_with(b"dep-"))
                         && self.report.paths.get(&path).is_some_and(|a| {
-                            a.kind == Kind::File
-                                && a.own_read
-                                && !a.written
-                                && !a.removed
-                                && a.link.is_none()
+                            a.kind == Kind::File && !a.written && !a.removed && a.link.is_none()
                         })
-                        && self
-                            .config
-                            .programs_in
-                            .as_ref()
-                            .is_some_and(|target| recheck.needed(&path, target))
                     {
-                        self.missing_marker = true;
+                        self.marker_read = Some(path);
                     }
                 }
                 None => self.lost(tid, "a path could not be resolved"),
@@ -2404,6 +2405,7 @@ mod imp {
         whole: Tracker,
         supervisor: Option<Vec<u8>>,
         early_rechecks: u64,
+        nested_rechecks: u64,
         scopes: HashMap<u32, (ScopeKind, Tracker)>,
         /// The scope each thread's reports belong to, and when that was
         /// last worked out.
@@ -2600,7 +2602,7 @@ mod imp {
             report.incomplete.is_some() || report.network || !report.sockets.is_empty()
         }
 
-        fn record_call(&mut self, data: &Data, tid: u32) {
+        fn record_call(&mut self, data: &Data, tid: u32) -> bool {
             if self.skip_test_event() {
                 // The kernel filter stays installed. A test requesting its own
                 // listener still needs the runner's existing direct-run fallback.
@@ -2610,7 +2612,7 @@ mod imp {
                 {
                     self.whole.report.incomplete = Some(NEEDS_LISTENER.to_owned());
                 }
-                return;
+                return false;
             }
             self.events += 1;
             let now = self.events;
@@ -2635,7 +2637,10 @@ mod imp {
                     | nr::OPENAT2 => true,
                     _ => false,
                 };
-            let own = (scope.is_none() || check_cargo) && self.own_program(tid);
+            let script = scope.is_some_and(|root| {
+                matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
+            });
+            let own = (scope.is_none() || check_cargo || script) && self.own_program(tid);
             let cargo = check_cargo && own;
             let others = scope.is_some() || !own;
             let under = match scope {
@@ -2648,6 +2653,7 @@ mod imp {
             };
             tracker.now = now;
             tracker.others = others;
+            tracker.script_cargo = script && own;
             tracker.under = under;
             tracker.starting = None;
             // Recording must never keep the command from continuing.
@@ -2661,6 +2667,7 @@ mod imp {
             if recorded.is_err() {
                 tracker.incomplete("the observer failed");
             }
+            let marker = tracker.marker_read.take();
             let starting = tracker.starting.take();
             if matches!(data.nr as u32, nr::EXECVE | nr::EXECVEAT) {
                 // The command's own program starting another.
@@ -2685,6 +2692,74 @@ mod imp {
                 }
                 self.becomes_another(tid);
             }
+            matches!(data.nr as u32, nr::OPEN | nr::OPENAT)
+                && marker.is_some_and(|path| self.recheck_marker(tid, scope, &path))
+        }
+
+        /// Only a real Cargo opening a unit's freshness record can be
+        /// asked to reconsider it. A build script and its other tools
+        /// may read that very same file as ordinary data.
+        fn recheck_marker(&mut self, tid: u32, scope: Option<u32>, path: &Path) -> bool {
+            let Some(leader) = self.leader else {
+                return false;
+            };
+            let config = &self.whole.config;
+            let Some(target) = &config.programs_in else {
+                return false;
+            };
+            let clippy_child = matches!(
+                config.recheck,
+                Some(
+                    Recheck::Clippy(_)
+                        | Recheck::ClippyUnits(_)
+                        | Recheck::Plans { clippy: true, .. }
+                )
+            ) && ids(tid)
+                .is_some_and(|(pid, parent)| pid == tid && parent == leader);
+            let primary = scope.is_none() && (tid == leader || clippy_child);
+            if primary {
+                if !self
+                    .whole
+                    .report
+                    .paths
+                    .get(path)
+                    .is_some_and(|a| a.own_read)
+                    || !config
+                        .recheck
+                        .as_ref()
+                        .is_some_and(|recheck| recheck.needed(path, target))
+                {
+                    return false;
+                }
+            } else {
+                // An inner Cargo has a separate target and may inherit a
+                // fresh marker even on the outer build's first invocation.
+                // Verify the executable identity again on the blocked call.
+                if !crate::command::nested_marker(path, target)
+                    || !running(tid)
+                        .is_some_and(|exe| running(leader) == Some(exe) || self.been.contains(&exe))
+                {
+                    return false;
+                }
+                let scripted = match scope {
+                    Some(root) => matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _))),
+                    None => self.under_program(tid) != 0,
+                };
+                if !scripted {
+                    return false;
+                }
+            }
+            if !std::fs::read_link(format!("/proc/{tid}/exe"))
+                .is_ok_and(|p| p.file_name().is_some_and(|name| name == "cargo"))
+            {
+                return false;
+            }
+            if primary {
+                self.early_rechecks += 1;
+            } else {
+                self.nested_rechecks += 1;
+            }
+            true
         }
 
         /// Take in every note that has arrived. A program writes its note
@@ -2786,8 +2861,14 @@ mod imp {
                 Some(None) if others => self.under_program(process),
                 _ => 0,
             };
+            let script_cargo = note[2] == abi::ASKED
+                && scope.flatten().is_some_and(|root| {
+                    matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
+                })
+                && self.own_program(process);
             let record = |tracker: &mut Tracker| {
                 tracker.caller = process;
+                tracker.script_cargo = script_cargo;
                 tracker.now = now;
                 tracker.others = others;
                 tracker.under = under;
@@ -3001,30 +3082,9 @@ mod imp {
         if let Some(state) = state {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             state.take_notes();
-            state.whole.missing_marker = false;
-            state.record_call(&notif.data, notif.pid);
-            // Let Cargo handle a missing dep-info record itself. Only the
-            // original Cargo or cargo-clippy's Cargo child sees it for an
-            // observed read of an existing, unverified marker. Keep the read
-            // in the report so an unchanged marker still triggers the normal
-            // verification pass. No file is removed on this path.
-            if state.whole.missing_marker
-                && (state.leader == Some(notif.pid)
-                    || (matches!(
-                        state.whole.config.recheck,
-                        Some(
-                            Recheck::Clippy(_)
-                                | Recheck::ClippyUnits(_)
-                                | Recheck::Plans { clippy: true, .. }
-                        )
-                    ) && ids(notif.pid).is_some_and(|(pid, parent)| {
-                        pid == notif.pid && Some(parent) == state.leader
-                    })))
-                && matches!(notif.data.nr as u32, nr::OPEN | nr::OPENAT)
-                && std::fs::read_link(format!("/proc/{}/exe", notif.pid))
-                    .is_ok_and(|p| p.file_name().is_some_and(|name| name == "cargo"))
-            {
-                state.early_rechecks += 1;
+            // Keep the read in the observation. Only the calling Cargo
+            // sees a missing marker. No file is removed by the supervisor.
+            if state.record_call(&notif.data, notif.pid) {
                 resp.flags = 0;
                 resp.error = -libc::ENOENT;
             }
@@ -3057,9 +3117,10 @@ mod imp {
                         caller: 0,
                         now: 0,
                         others: true,
+                        script_cargo: false,
                         under: 0,
                         starting: None,
-                        missing_marker: false,
+                        marker_read: None,
                     },
                 ),
             );
@@ -3082,9 +3143,10 @@ mod imp {
                         caller: 0,
                         now: 0,
                         others: true,
+                        script_cargo: false,
                         under: 0,
                         starting: None,
-                        missing_marker: false,
+                        marker_read: None,
                     },
                 ),
             );
@@ -3238,7 +3300,7 @@ mod imp {
                     writing.as_raw_fd()
                 };
                 let inode = fs::File::from(writing.try_clone()?).metadata()?.ino();
-                let recheck = if config.recheck.is_some() {
+                let recheck = if config.recheck.is_some() || config.programs_in.is_some() {
                     ":recheck"
                 } else {
                     ""
@@ -3315,6 +3377,7 @@ mod imp {
         let watching_test = config.test_event_limit.is_some();
         let state = Arc::new(Mutex::new(State {
             early_rechecks: 0,
+            nested_rechecks: 0,
             supervisor: supervisor.map(|s| s.as_bytes().to_vec()),
             whole: Tracker {
                 report: Report::default(),
@@ -3323,9 +3386,10 @@ mod imp {
                 caller: 0,
                 now: 0,
                 others: false,
+                script_cargo: false,
                 under: 0,
                 starting: None,
-                missing_marker: false,
+                marker_read: None,
             },
             scopes: HashMap::new(),
             owner: HashMap::new(),
@@ -3435,6 +3499,14 @@ mod imp {
             // Whatever is still running finds nobody listening, and has
             // its calls reported again.
             state.notes = None;
+            if state.nested_rechecks > 0 {
+                let message = format!(
+                    "rechecking nested Cargo fingerprints during selection (reads={})",
+                    state.nested_rechecks
+                );
+                crate::why::build_event("cargo", &message);
+                crate::command::log("cargo", message);
+            }
             if state.early_rechecks > 0 {
                 let message = format!(
                     "rechecking Cargo fingerprints during selection (reads={})",

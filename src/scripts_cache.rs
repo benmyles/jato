@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v15 arm64 open flags"
+    "jato build script v16 arm64 open flags"
 } else {
-    "jato build script v15"
+    "jato build script v16"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
