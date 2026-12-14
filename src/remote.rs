@@ -252,8 +252,9 @@ impl Remote {
             return Ok(());
         }
         // Upload missing objects in parallel (up to 8 concurrent workers).
-        let missing: Vec<Digest> = digests.to_vec();
+        let missing = digests;
         if !missing.is_empty() {
+            let objects = &crate::target_cleanup::Directory::in_cache(local_dir, "objects")?;
             let threads = std::thread::available_parallelism()
                 .map_or(4, |n| n.get())
                 .clamp(1, 8)
@@ -268,7 +269,7 @@ impl Remote {
                             if err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                                 return;
                             }
-                            if let Err(e) = self.push_object(local_dir, d) {
+                            if let Err(e) = self.push_object(local_dir, objects, d) {
                                 *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                                 return;
                             }
@@ -293,17 +294,26 @@ impl Remote {
         Ok(())
     }
 
-    fn push_object(&self, local_dir: &Path, digest: &Digest) -> Result<()> {
+    fn push_object(
+        &self,
+        local_dir: &Path,
+        objects: &crate::target_cleanup::Directory,
+        digest: &Digest,
+    ) -> Result<()> {
         let hex = blake3::Hash::from(*digest).to_hex();
         let rel = format!("v1/objects/{}/{hex}.zst", &hex[..2]);
         if self.exists(&rel)? {
             return Ok(());
         }
         let packed_path = crate::cas::object_path(local_dir, digest, true);
-        let mut compressed = if packed_path.is_file() {
-            File::open(packed_path)?
+        let mut compressed = if packed_path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let src = objects.read_object(&packed_path)?;
+            anyhow::ensure!(src.metadata()?.is_file(), "expected a packed object file");
+            src
         } else {
-            let mut src = File::open(crate::cas::object_path(local_dir, digest, false))?;
+            let mut src =
+                objects.read_object(&crate::cas::object_path(local_dir, digest, false))?;
+            anyhow::ensure!(src.metadata()?.is_file(), "expected a raw object file");
             let mut staged = tempfile::tempfile_in(local_dir)?;
             zstd::stream::copy_encode(&mut src, &mut staged, 3)?;
             staged.rewind()?;

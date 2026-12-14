@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+On upgrade to 0.22.106, keep existing caches and targets. To move the cache, set `JATO_CACHE_DIR` or link the cache root. Jato requires real `objects`, `locks` and shard directories. If a cache has links inside it, use a separate cache and preserve the linked files.
+
 On upgrade to 0.22.105, keep existing caches and targets. Large restores use fewer path allocations. For timing comparisons, record the storage mode, files restored, preparation and writing times from `jato why --target-dir DIR`.
 
 On upgrade to 0.22.104, keep existing targets and caches. Build, compiler, script and test records need new observations. Repeat any verdict that depended on missing temporary files, exclusive creation or socket availability. If a build script branches on a preexisting directory under `OUT_DIR` and writes inside it, verify the result in a fresh target. Internet listeners and datagram sockets run live. Use `JATO_CACHE_TESTS=0` to force every selected test binary to run.

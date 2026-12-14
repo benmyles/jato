@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.106
+
+In private cache fixtures, replacing an internal directory with a link redirected both capacity eviction and stray cleanup. A linked binary object also passed a whole-build restore when its bytes matched. A single-object restore left a data file at mode 0600 when the caller requested 0700. Open cache directories without following their links. Keep the configured root usable through a link. Check the permissions and the type of each object we read.
+
+Group retired object names by shard within each verified batch. Hold one shard at a time and keep the existing limit on deferred closes. Keep the staging bucket open until its last temporary file is gone. Use a held directory for the early hard link and the writer’s rename. On rollback, compare the installed file’s device and inode before removing its name. Open the direct-test directory before a full reset and the analyzer log directory before pruning old logs.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 297 unit tests, 328 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-14 · Jato 0.22.105
 
 Format the full BLAKE3 digest on the stack and reserve the final path once. Reuse the same formatter for diagnostics, direct tests and remote objects. In a large restore, keep a slot per distinct digest, fill those slots in parallel and move each path on its last use. Checked both object layouts, a non-UTF-8 cache name and all 513 files of a Cargo build with repeated contents.

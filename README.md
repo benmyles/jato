@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Cache directories in 0.22.106
+
+The configured cache path can still be a symbolic link. Keep `objects`, `locks` and the directories under `objects` as real directories. Jato refuses to open a cache with a link in place of either top-level directory. A link in place of a stored file cannot satisfy a restore. If a shard has become a link, leave its destination intact and point `JATO_CACHE_DIR` at a healthy cache.
+
+Jato keeps staging directories open while it needs the temporary files. A rename during staging can no longer redirect their cleanup. Capacity eviction opens one directory at a time for each group of files in a batch. Restoring a single file with matching bytes also checks its permissions.
+
 ## Large restores in 0.22.105
 
 Jato looks up each distinct object once when restoring a large build. It now allocates less memory for the paths and reuses the lookup slot for each copy of a file. Every destination keeps its own path and permissions. The existing cache format and verification settings carry over.

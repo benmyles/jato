@@ -1,7 +1,7 @@
 //! Check where outputs go and remove only names below the locked target. A path in the observer
 //! report is how a process spelled it, including any symlinks and "..".
 //! Keep the directory open between checking its name and unlinking a child.
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -61,12 +61,13 @@ pub(crate) struct Target<'a> {
     fd: File,
 }
 
+/// A target or cache directory held open for one scan or batch of removals.
 pub(crate) struct Directory(File);
 
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "not a child of the Cargo target",
+        "invalid child path for directory cleanup",
     )
 }
 
@@ -87,22 +88,8 @@ impl<'a> Target<'a> {
             let Component::Normal(name) = part else {
                 return Err(invalid());
             };
-            let name = CString::new(name.as_bytes())?;
             let parent = child.as_ref().unwrap_or(&self.fd);
-            // SAFETY: parent stays open and name is a single NUL-terminated
-            // component. O_DIRECTORY rejects symlinks even with O_PATH.
-            let fd = unsafe {
-                libc::openat(
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: openat returned a fresh, owned file descriptor.
-            child = Some(unsafe { File::from_raw_fd(fd) });
+            child = Some(open_at(parent, name, DIRECTORY)?);
         }
         Ok(Directory(match child {
             Some(fd) => fd,
@@ -121,7 +108,127 @@ impl<'a> Target<'a> {
     }
 }
 
+fn open_at(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
+    if Path::new(name).file_name() != Some(name) {
+        return Err(invalid());
+    }
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: parent stays open and name is a single NUL-terminated component.
+    // O_DIRECTORY rejects symlinks even with O_PATH. Neither call creates files.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a fresh, owned file descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 impl Directory {
+    /// The configured cache itself can be a symlink. No child can.
+    pub(crate) fn in_cache(root: &Path, name: &str) -> io::Result<Self> {
+        let name = OsStr::new(name);
+        if Path::new(name).file_name() != Some(name) {
+            return Err(invalid());
+        }
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(DIRECTORY | libc::O_NOFOLLOW)
+            .open(root.join(name))
+            .map(Self)
+    }
+
+    pub(crate) fn child(&self, name: &str) -> io::Result<Self> {
+        open_at(&self.0, OsStr::new(name), DIRECTORY).map(Self)
+    }
+
+    /// Read an object below one digest shard, using the same rule as
+    /// removal. Keep a FIFO or a replaced directory from stalling a build.
+    pub(crate) fn read_object(&self, path: &Path) -> io::Result<File> {
+        let parent = path.parent().ok_or_else(invalid)?;
+        let shard = parent.file_name().ok_or_else(invalid)?;
+        let leaf = path.file_name().ok_or_else(invalid)?;
+        let flags = libc::O_RDONLY | libc::O_NONBLOCK;
+        #[cfg(target_os = "linux")]
+        {
+            // Resolve both components in one lookup. Only the cache's
+            // generated two hex digits and the file name are relative.
+            let rel = path
+                .strip_prefix(parent.parent().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            let name = CString::new(rel.as_os_str().as_bytes())?;
+            const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+            const RESOLVE_BENEATH: u64 = 0x08;
+            let how = [
+                (flags | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+                0,
+                RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+            ];
+            // SAFETY: name is NUL terminated, the directory is open and
+            // the three u64 fields are open_how's flags, mode and resolve.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    self.0.as_raw_fd(),
+                    name.as_ptr(),
+                    how.as_ptr(),
+                    std::mem::size_of_val(&how),
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: openat2 returned a fresh owned descriptor.
+                return Ok(unsafe { File::from_raw_fd(fd as i32) });
+            }
+            let error = io::Error::last_os_error();
+            if !matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EINVAL)
+            ) {
+                return Err(error);
+            }
+        }
+        // Older kernels and filtered processes use two protected opens.
+        let dir = open_at(&self.0, shard, DIRECTORY)?;
+        open_at(&dir, leaf, flags)
+    }
+
+    pub(crate) fn child_or_create(&self, name: &str) -> io::Result<Self> {
+        match self.child(name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            other => return other,
+        }
+        // child validated a single path component. A concurrent create
+        // still has to pass the second no-follow open.
+        match std::fs::create_dir(self.anchored().join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => (),
+        }
+        self.child(name)
+    }
+
+    /// Hold this directory until the last use of the returned path.
+    pub(crate) fn anchored(&self) -> std::path::PathBuf {
+        #[cfg(target_os = "linux")]
+        let base = "/proc/self/fd";
+        #[cfg(not(target_os = "linux"))]
+        let base = "/dev/fd";
+        std::path::PathBuf::from(format!("{base}/{}", self.0.as_raw_fd()))
+    }
+
+    pub(crate) fn entries(&self) -> io::Result<std::fs::ReadDir> {
+        std::fs::read_dir(self.anchored())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pin_file(&self, path: &Path) -> io::Result<File> {
+        open_at(&self.0, path.file_name().ok_or_else(invalid)?, libc::O_PATH)
+    }
+
     pub(crate) fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.unlink(path, 0)
     }

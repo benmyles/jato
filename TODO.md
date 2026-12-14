@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Hold cache directories open for object publication, reads, capacity eviction and stray cleanup. Exercise moved staging buckets, rollback after replacement and links in the cache, including the analyzer logs and direct-test directory.
+- [x] Check the requested mode before reusing matching bytes from a single-object restore.
+- [ ] Compare writer hold time by number of files and distinct shards retired, with concurrent readers and a low descriptor limit.
+
 - [x] Group repeated object digests by lookup slot and format each raw or packed path in one allocation. Exercise a large restore with unique and repeated files.
 - [ ] Measure object lookup separately from writing and publishing on large real workspaces under storage contention.
 

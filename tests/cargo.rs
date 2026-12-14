@@ -7234,6 +7234,41 @@ fn a_large_restore_keeps_all_paths_for_repeated_objects() {
 }
 
 #[test]
+fn a_link_in_place_of_an_object_is_a_miss_even_when_its_bytes_match() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(&["build", "-q"]);
+    let binary = p.root.join("target/debug/app");
+    let digest = blake3::hash(&fs::read(&binary).unwrap()).to_hex();
+    let base = p
+        .temp
+        .path()
+        .join("cache/objects")
+        .join(&digest[..2])
+        .join(&digest[2..]);
+    let object = if base.is_file() {
+        base
+    } else {
+        base.with_extension("zst")
+    };
+    let saved = p.temp.path().join("saved");
+    fs::rename(&object, &saved).unwrap();
+    let before = saved.metadata().unwrap().modified().unwrap();
+    std::os::unix::fs::symlink(&saved, &object).unwrap();
+    let hits = p.count("build_hit");
+    p.clean();
+    p.run(&["build", "-q"]);
+    assert_eq!(p.count("build_hit"), hits);
+    assert_eq!(success(&mut Command::new(&binary)).stdout, b"one:none\n");
+    assert_eq!(saved.metadata().unwrap().modified().unwrap(), before);
+    p.clean();
+    p.run(&["build", "-q"]);
+    assert_eq!(p.count("build_hit"), hits + 1);
+}
+
+#[test]
 fn a_damaged_or_missing_object_is_compiled_again() {
     if !observes() {
         return;

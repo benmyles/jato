@@ -1140,8 +1140,10 @@ fn lock_abandoned_ra_target(
 /// Sweep stale `backend-*.log` files in `<cache>/rust-analyzer/`, keeping the
 /// 12 newest and anything modified in the last hour.
 pub(crate) fn sweep_ra_logs_at(cache_dir: &Path, now: SystemTime) -> u64 {
-    let dir = cache_dir.join("rust-analyzer");
-    let Ok(entries) = fs::read_dir(&dir) else {
+    let Ok(dir) = crate::target_cleanup::Directory::in_cache(cache_dir, "rust-analyzer") else {
+        return 0;
+    };
+    let Ok(entries) = dir.entries() else {
         return 0;
     };
     let mut logs: Vec<(SystemTime, PathBuf)> = Vec::new();
@@ -1168,7 +1170,7 @@ pub(crate) fn sweep_ra_logs_at(cache_dir: &Path, now: SystemTime) -> u64 {
         if now.duration_since(mtime).unwrap_or_default() < grace {
             continue;
         }
-        if fs::remove_file(&path).is_ok() {
+        if dir.remove_file(&path).is_ok() {
             removed += 1;
         }
     }

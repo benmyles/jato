@@ -11,10 +11,12 @@
 //!   `targets` (>7 d), and `aux` cap (4096), plus automatic page recycling in
 //!   `libmdbx` without `VACUUM` or manual GC.
 
+#[cfg(test)]
 use crate::cas::object_path;
 use crate::mdbx::{Dbi, Env, Geometry, RoTxn, RwTxn};
 use crate::ofd_lock::OfdLock;
 use crate::scan::Digest;
+use crate::target_cleanup::Directory;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fs;
@@ -1277,9 +1279,8 @@ struct DeferredClose {
 
 impl DeferredClose {
     #[cfg(target_os = "linux")]
-    fn pin(&mut self, path: &Path) {
+    fn pin(&mut self, dir: &Directory, path: &Path) {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
 
         // One capacity batch can evict 64 entries, and even one entry
         // can drop millions of objects. Cap pins per writer and stop at
@@ -1298,20 +1299,16 @@ impl DeferredClose {
         if self.files.len() >= max_pins {
             return;
         }
-        match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-            .open(path)
-        {
+        match dir.pin_file(path) {
             Ok(file) if file.as_raw_fd() < ceiling => self.files.push(file),
             _ => self.pin_limits = Some((0, 0)),
         }
     }
 
-    fn unlink(&mut self, path: &Path) {
+    fn unlink(&mut self, dir: &Directory, path: &Path) {
         #[cfg(target_os = "linux")]
-        self.pin(path);
-        let _ = fs::remove_file(path);
+        self.pin(dir, path);
+        let _ = dir.remove_file(path);
     }
 }
 
@@ -1348,13 +1345,30 @@ impl PendingUnlinks {
     }
 
     fn unlink(mut self, deferred: &mut DeferredClose) -> u64 {
-        let mut unlink = |records: &[[u8; 33]]| {
-            for record in records {
-                let (digest, packed) = record.split_first_chunk::<32>().unwrap();
-                deferred.unlink(&object_path(&self.dir, digest, packed[0] != 0));
+        let Ok(objects) = Directory::in_cache(&self.dir, "objects") else {
+            return 0;
+        };
+        let mut unlink = |records: &mut [[u8; 33]]| {
+            // Amortize openat across each shard, holding at most one shard
+            // descriptor. Sort only after verifying the spill checksum.
+            records.sort_unstable_by_key(|record| record[0]);
+            for group in records.chunk_by(|a, b| a[0] == b[0]) {
+                let Ok(shard) = objects.child(&format!("{:02x}", group[0][0])) else {
+                    continue;
+                };
+                for record in group {
+                    let (digest, packed) = record.split_first_chunk::<32>().unwrap();
+                    let hex = blake3::Hash::from(*digest).to_hex();
+                    let name = &hex[2..];
+                    if packed[0] == 0 {
+                        deferred.unlink(&shard, Path::new(name));
+                    } else {
+                        deferred.unlink(&shard, Path::new(&format!("{name}.zst")));
+                    }
+                }
             }
         };
-        unlink(&self.records);
+        unlink(&mut self.records);
         let mut attempts = self.records.len() as u64;
         if let Some(mut file) = self.spill
             && file.rewind().is_ok()
@@ -1366,7 +1380,7 @@ impl PendingUnlinks {
                 if file.read_exact(bytes).is_err() || blake3::hash(bytes).as_bytes() != &checksum {
                     break;
                 }
-                unlink(&self.records);
+                unlink(&mut self.records);
                 attempts += UNLINK_BATCH as u64;
             }
         }
@@ -2313,10 +2327,14 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("object");
+        let opened = crate::target_cleanup::Target::open(dir.path())
+            .unwrap()
+            .directory(dir.path())
+            .unwrap();
         let mut deferred = DeferredClose::default();
         for _ in 0..80 {
             fs::write(&path, b"old").unwrap();
-            deferred.unlink(&path);
+            deferred.unlink(&opened, &path);
             assert!(!path.exists());
         }
         assert_eq!(
@@ -2333,6 +2351,43 @@ mod tests {
         }
         drop(deferred);
         assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn capacity_unlinks_skip_linked_shards_and_keep_normal_shards_working() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let external = dir.path().join("external");
+        fs::create_dir_all(cache.join("objects/02")).unwrap();
+        fs::create_dir_all(external.join("01")).unwrap();
+        symlink(external.join("01"), cache.join("objects/01")).unwrap();
+        let alias = dir.path().join("configured-link");
+        symlink(&cache, &alias).unwrap();
+        for packed in [false, true] {
+            let mut files = PendingUnlinks {
+                dir: alias.clone(),
+                ..Default::default()
+            };
+            let normal = object_path(&cache, &[2; 32], packed);
+            let linked = object_path(&cache, &[1; 32], packed);
+            fs::write(&normal, b"discard").unwrap();
+            fs::write(&linked, b"keep").unwrap();
+            files.push(&[1; 32], packed).unwrap();
+            files.push(&[2; 32], packed).unwrap();
+            files.unlink(&mut DeferredClose::default());
+            assert!(!normal.exists());
+            assert_eq!(fs::read(&linked).unwrap(), b"keep");
+        }
+        fs::rename(cache.join("objects"), cache.join("old")).unwrap();
+        symlink(&external, cache.join("objects")).unwrap();
+        let mut files = PendingUnlinks {
+            dir: alias,
+            ..Default::default()
+        };
+        files.push(&[1; 32], false).unwrap();
+        files.unlink(&mut DeferredClose::default());
+        assert!(object_path(&cache, &[1; 32], false).exists());
     }
 
     #[test]

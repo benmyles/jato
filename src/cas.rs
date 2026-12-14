@@ -17,6 +17,7 @@ use crate::roots::Roots;
 use crate::scan::{self, Digest};
 use crate::stamps::StampCache;
 use crate::storage;
+use crate::target_cleanup::Directory;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -324,6 +325,30 @@ pub(crate) fn process_files<T: Send>(
     })
 }
 
+/// Resolve only the final cache name under a held, non-link shard.
+/// Neither the pre-publication link nor the writer's fallback rename
+/// may follow a shard that has become a symlink.
+fn in_object_shard<T>(
+    objects: &Directory,
+    path: &Path,
+    create: bool,
+    f: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid object path");
+    let shard = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    let name = path.file_name().ok_or_else(invalid)?;
+    let dir = if create {
+        objects.child_or_create(shard)?
+    } else {
+        objects.child(shard)?
+    };
+    f(&dir.anchored().join(name))
+}
+
 /// An immutable staging file may be linked into a vacant digest path
 /// without blocking other writers. Keep its private name until the caller
 /// drops Staged, so a sweep or eviction cannot take away the only copy.
@@ -335,7 +360,7 @@ struct PreparedObject {
 }
 
 impl PreparedObject {
-    fn link(dir: &Path, output: &Staged) -> Option<Self> {
+    fn link(objects: &Directory, dir: &Path, output: &Staged) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         let temp = output.temp.as_ref()?;
         let path = object_path(dir, &output.digest, output.packed);
@@ -345,11 +370,7 @@ impl PreparedObject {
         }
         // A collision, unsupported hard links, or any other error leaves
         // the ordinary locked rename available.
-        let parent = path.parent()?;
-        if !parent.is_dir() {
-            let _ = fs::create_dir(parent);
-        }
-        fs::hard_link(temp, &path).ok()?;
+        in_object_shard(objects, &path, true, |dest| fs::hard_link(temp, dest)).ok()?;
         Some(Self {
             digest: output.digest,
             packed: output.packed,
@@ -377,35 +398,55 @@ impl PreparedObject {
         {
             return Ok(false);
         }
-        if !fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.identity) {
+        if !guard
+            .objects
+            .read_object(&self.path)
+            .and_then(|file| file.metadata())
+            .is_ok_and(|m| (m.dev(), m.ino()) == self.identity)
+        {
             return Ok(false);
         }
         if indexed.is_some() {
-            let _ = fs::remove_file(self.path);
+            let _ = in_object_shard(guard.objects, &self.path, false, |path| {
+                fs::remove_file(path)
+            });
             return Ok(false);
         }
-        guard.track(self.path);
+        guard.track(self.path, self.identity);
         Ok(true)
     }
 }
 
 /// Remove newly moved object files if a commit transaction rolls back before
 /// publishing them in `libmdbx`, preventing orphaned files under `objects/`.
-struct CommitGuard {
-    moved: Vec<PathBuf>,
+struct CommitGuard<'a> {
+    objects: &'a Directory,
+    moved: Vec<(PathBuf, (u64, u64))>,
     committed: bool,
 }
 
-impl CommitGuard {
-    fn new() -> Self {
+impl<'a> CommitGuard<'a> {
+    fn new(objects: &'a Directory) -> Self {
         Self {
+            objects,
             moved: Vec::new(),
             committed: false,
         }
     }
 
-    fn track(&mut self, path: PathBuf) {
-        self.moved.push(path);
+    fn track(&mut self, path: PathBuf, identity: (u64, u64)) {
+        self.moved.push((path, identity));
+    }
+
+    fn install(&mut self, source: &Path, path: PathBuf) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(source)?;
+        if !meta.is_file() {
+            return Err(io::Error::other("missing staged object"));
+        }
+        in_object_shard(self.objects, &path, true, |dest| fs::rename(source, dest))?;
+        self.track(path, (meta.dev(), meta.ino()));
+        Ok(())
     }
 
     fn commit(mut self) {
@@ -413,11 +454,18 @@ impl CommitGuard {
     }
 }
 
-impl Drop for CommitGuard {
+impl Drop for CommitGuard<'_> {
     fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
         if !self.committed {
-            for path in &self.moved {
-                let _ = fs::remove_file(path);
+            for (path, identity) in &self.moved {
+                let _ = in_object_shard(self.objects, path, false, |dest| {
+                    let m = fs::symlink_metadata(dest)?;
+                    if (m.dev(), m.ino()) == *identity {
+                        fs::remove_file(dest)?;
+                    }
+                    Ok(())
+                });
             }
         }
     }
@@ -618,6 +666,8 @@ pub struct Staged {
     /// For each root spelling asked about, whether these bytes name it.
     pub names: Vec<bool>,
     temp: Option<PathBuf>,
+    // The worker shares this handle across all its staged files.
+    temp_dir: Option<Arc<Directory>>,
     packed: bool,
     stored: u64,
 }
@@ -634,8 +684,9 @@ fn staging_file(dir: &Path, prefix: &str) -> io::Result<(File, PathBuf)> {
 }
 
 impl Staged {
-    fn create_temp(&mut self, dir: &Path, scratch: &mut StageScratch<'_>) -> io::Result<File> {
-        let (file, path) = staging_file(scratch.staging_dir(dir)?, "tmp-unit-")?;
+    fn create_temp(&mut self, scratch: &mut StageScratch<'_>) -> io::Result<File> {
+        let (file, path) = staging_file(scratch.staging_dir()?, "tmp-unit-")?;
+        self.temp_dir = scratch.staging.as_ref().map(|(dir, _)| Arc::clone(dir));
         self.temp = Some(path);
         Ok(file)
     }
@@ -965,6 +1016,7 @@ pub struct Store {
     tables: Tables,
     stamps: StampCache,
     pub dir: PathBuf,
+    objects: Arc<Directory>,
     env_limit: Option<u64>,
     env_memory: Option<u64>,
     /// Whether restored bytes are read back and compared with their digest.
@@ -1137,6 +1189,7 @@ struct Work<'a> {
 }
 
 struct How<'a> {
+    objects: &'a Directory,
     verify: bool,
     clone: bool,
     roots: &'a Roots,
@@ -1169,31 +1222,29 @@ impl RestoreScratch {
 /// Reusable per-worker buffers and zstd encoder for `stage_file` / `stage_many`.
 struct StageScratch<'a> {
     batch: Option<&'a Mutex<HashSet<Digest>>>,
-    staging: Option<PathBuf>,
+    staging: Option<(Arc<Directory>, PathBuf)>,
+    objects: &'a Directory,
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
     enc: zstd::stream::raw::Encoder<'static>,
 }
 
-impl StageScratch<'_> {
+impl<'a> StageScratch<'a> {
     // A single busy directory serializes creates and unlinks across all
     // builders. Pick a bucket per worker, independent of PID namespaces.
     // Keep private names out of the digest shards, even at zero GC grace.
-    fn staging_dir(&mut self, dir: &Path) -> io::Result<&Path> {
+    fn staging_dir(&mut self) -> io::Result<&Path> {
         use std::collections::hash_map::RandomState;
         use std::hash::BuildHasher;
         if self.staging.is_none() {
             let shard = RandomState::new().hash_one(()) as u8;
-            let path = staging_shard(dir, shard);
-            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
-                && let Err(e) = fs::create_dir(&path)
-                && !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
-            {
-                return Err(e);
-            }
-            self.staging = Some(path);
+            let directory = self
+                .objects
+                .child_or_create(&format!("stage-{shard:02x}"))?;
+            let path = directory.anchored();
+            self.staging = Some((Arc::new(directory), path));
         }
-        Ok(self.staging.as_deref().unwrap())
+        Ok(&self.staging.as_ref().unwrap().1)
     }
 
     // All workers publish together. Only one needs a private copy of a
@@ -1207,8 +1258,9 @@ impl StageScratch<'_> {
         })
     }
 
-    fn new() -> io::Result<Self> {
+    fn new(objects: &'a Directory) -> io::Result<Self> {
         Ok(Self {
+            objects,
             batch: None,
             staging: None,
             in_buf: vec![0u8; 256 * 1024],
@@ -1267,11 +1319,23 @@ fn place(
             Err(anyhow::anyhow!("output without a file name")),
         );
     }
-    let mut source = match File::open(&source) {
+    let mut source = match how.objects.read_object(&source) {
         Ok(source) => source,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return (None, None, Ok(Some(false))),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR | libc::ENXIO | libc::ENODEV)
+            ) =>
+        {
+            return (None, None, Ok(Some(false)));
+        }
         Err(e) => return (None, None, Err(e.into())),
     };
+    match source.metadata() {
+        Ok(meta) if meta.is_file() && (packed || meta.len() == output.size) => (),
+        Ok(_) => return (None, None, Ok(Some(false))),
+        Err(e) => return (None, None, Err(e.into())),
+    }
     let is_direct = direct.is_some();
     let want_mode = output.mode & 0o777;
     let parent = direct.as_deref().unwrap_or(dest).parent().unwrap();
@@ -1404,10 +1468,6 @@ fn place(
                 return Ok(None);
             }
         } else {
-            // An object's length is part of its identity.
-            if source.metadata()?.len() != output.size {
-                return Ok(None);
-            }
             let cloned = how.clone && clone_file(&source, &out).is_ok();
             if cloned {
                 if how.verify {
@@ -1553,25 +1613,47 @@ fn read_for_inspection(source: impl Read, size: u64, file: &Path) -> Result<Vec<
     Ok(bytes)
 }
 
-/// Update `path`'s mtime to `NOW` (leaving atime untouched) so an inline stray
-/// sweep never unlinks an existing object file that a concurrent `stage_file`
-/// just chose to reuse before `commit()`.
+fn refresh_times() -> [libc::timespec; 2] {
+    [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        },
+    ]
+}
+
+/// Update the time of a private diagnostic file without following a
+/// replacement link or changing the access time.
 pub(crate) fn touch_path_now(path: &Path) {
     if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
-        let times = [
-            libc::timespec {
-                tv_sec: 0,
-                tv_nsec: libc::UTIME_OMIT,
-            },
-            libc::timespec {
-                tv_sec: 0,
-                tv_nsec: libc::UTIME_NOW,
-            },
-        ];
         unsafe {
-            libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0);
+            libc::utimensat(
+                libc::AT_FDCWD,
+                cpath.as_ptr(),
+                refresh_times().as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            );
         }
     }
+}
+
+/// Keep a reused object out of the stray sweep until the writer can
+/// claim it. Refresh only the regular file we opened in the store.
+fn reuse_object(objects: &Directory, path: &Path, expected: Option<u64>) -> Option<u64> {
+    let file = objects.read_object(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || expected.is_some_and(|size| size != meta.len()) {
+        return None;
+    }
+    // SAFETY: the file is still open and the array contains both times.
+    if unsafe { libc::futimens(file.as_raw_fd(), refresh_times().as_ptr()) } != 0 {
+        return None;
+    }
+    Some(meta.len())
 }
 
 /// Copy one output into the cache directory `dir` and learn its digest and
@@ -1605,6 +1687,7 @@ fn stage_file(
         encoding: Encoding::Raw,
         names: vec![false; needles.len()],
         temp: None,
+        temp_dir: None,
         packed: false,
         stored: before.size,
     };
@@ -1656,10 +1739,11 @@ fn stage_file(
             };
             staged.digest = *blake3::hash(&stored).as_bytes();
             let existing = object_path(dir, &staged.digest, false);
-            if !force_temp && existing.is_file() {
-                touch_path_now(&existing);
-            } else if scratch.claim(staged.digest) {
-                let mut out = staged.create_temp(dir, scratch)?;
+            if (force_temp
+                || reuse_object(scratch.objects, &existing, Some(stored.len() as u64)).is_none())
+                && scratch.claim(staged.digest)
+            {
+                let mut out = staged.create_temp(scratch)?;
                 out.write_all(&stored)?;
                 out.set_permissions(fs::Permissions::from_mode(0o444))?;
             }
@@ -1704,12 +1788,8 @@ fn stage_file(
             .into_iter()
             .find_map(|packed| {
                 let path = object_path(dir, digest, packed);
-                let meta = fs::symlink_metadata(&path).ok()?;
-                if !meta.is_file() || (!packed && meta.len() != before.size) {
-                    return None;
-                }
-                touch_path_now(&path);
-                Some((packed, meta.len()))
+                let size = reuse_object(scratch.objects, &path, (!packed).then_some(before.size))?;
+                Some((packed, size))
             })
     };
     if !force_temp && let Some((digest, names)) = checked.as_mut() {
@@ -1730,7 +1810,7 @@ fn stage_file(
         use std::io::Seek;
         source.rewind()?;
     }
-    let mut out = staged.create_temp(dir, scratch)?;
+    let mut out = staged.create_temp(scratch)?;
     let cloned = clone && clone_file(&source, &out).is_ok();
     let (digest, length, names) = if let Some(bytes) = &buffered {
         let (expected, names) = checked.take().expect("inspected binary");
@@ -1843,6 +1923,8 @@ impl Store {
                 .mode(0o700)
                 .create(dir.join(sub))?;
         }
+        let objects = Directory::in_cache(&dir, "objects")?;
+        Directory::in_cache(&dir, "locks")?;
         #[cfg(target_os = "linux")]
         let scratch_lease = crate::scratch::lease(&dir)?;
         let (env, tables) = index::open_index(&dir)?;
@@ -1859,6 +1941,7 @@ impl Store {
             tables,
             stamps,
             dir,
+            objects: Arc::new(objects),
             env_limit: None,
             env_memory: None,
             verify,
@@ -2257,6 +2340,7 @@ impl Store {
         if let Ok(meta) = fs::symlink_metadata(dest)
             && meta.is_file()
             && meta.len() == size
+            && meta.permissions().mode() & 0o777 == mode & 0o777
         {
             let stamp = Stamp::of(&meta);
             if self.stamps.get(&stamp) == Some(*digest) {
@@ -2271,7 +2355,10 @@ impl Store {
         };
         let Some((source, packed)) = order.into_iter().find_map(|p| {
             let path = object_path(&self.dir, digest, p);
-            fs::symlink_metadata(&path).ok().map(|_| (path, p))
+            fs::symlink_metadata(&path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|_| (path, p))
         }) else {
             return Ok(false);
         };
@@ -2296,6 +2383,7 @@ impl Store {
         };
         let roots = Roots::default();
         let how = How {
+            objects: &self.objects,
             verify: self.verify,
             clone: self.clone,
             roots: &roots,
@@ -2492,8 +2580,12 @@ impl Store {
                     continue;
                 }
                 let have_local = self.has_object(&out.digest)
-                    && (object_path(&dir, &out.digest, false).is_file()
-                        || object_path(&dir, &out.digest, true).is_file());
+                    && [false, true].into_iter().any(|packed| {
+                        self.objects
+                            .read_object(&object_path(&dir, &out.digest, packed))
+                            .and_then(|f| f.metadata())
+                            .is_ok_and(|m| m.is_file())
+                    });
                 if !have_local {
                     let keep_packed =
                         prefer_packed && out.encoding == Encoding::Raw && out.size >= CLONE_FLOOR;
@@ -2516,8 +2608,8 @@ impl Store {
                         .chunks(each)
                         .map(|chunk| {
                             let remote = &remote;
-                            let dir = &dir;
                             let failed = &failed;
+                            let object_dir = self.objects.anchored();
                             scope.spawn(move || {
                                 let mut got = Vec::with_capacity(chunk.len());
                                 for &(digest, expected_size, keep_packed) in chunk {
@@ -2526,7 +2618,7 @@ impl Store {
                                     }
                                     match remote.fetch_object_to(
                                         &digest,
-                                        &dir.join("objects"),
+                                        &object_dir,
                                         expected_size,
                                         keep_packed,
                                     ) {
@@ -2629,21 +2721,15 @@ impl Store {
         let metadata = ENTRY_OVERHEAD + (manifest_bytes.len() + detail.len()) as u64;
         let mut charge = metadata;
         let mut inserted = index::NewObjects::default();
-        let mut guard = CommitGuard::new();
+        let mut guard = CommitGuard::new(&self.objects);
         for (digest, tmp, size, stored, packed) in fetched.drain(..) {
             if !wg.tx.exists(self.tables.objects, &digest)? {
                 let path = object_path(&dir, &digest, packed);
-                let moved = fs::create_dir(path.parent().unwrap())
-                    .or_else(|e| match e.kind() {
-                        io::ErrorKind::AlreadyExists => Ok(()),
-                        _ => Err(e),
-                    })
-                    .and_then(|()| fs::rename(&tmp, &path));
+                let moved = guard.install(&tmp, path);
                 if let Err(e) = moved {
                     let _ = fs::remove_file(&tmp);
                     return Err(e.into());
                 }
-                guard.track(path);
                 inserted.insert(&mut wg.tx, &self.tables, &digest, size, stored, packed)?;
                 charge += stored;
             } else {
@@ -3656,7 +3742,8 @@ impl Store {
                 for packed in order {
                     let p = object_path(dir, digest, packed);
                     match fs::symlink_metadata(&p) {
-                        Ok(_) => return Ok(Some((p, packed))),
+                        Ok(meta) if meta.is_file() => return Ok(Some((p, packed))),
+                        Ok(_) => continue,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e),
                     }
@@ -3900,7 +3987,9 @@ impl Store {
                 let _ = fs::create_dir_all(dir);
             }
         }
+        let objects = Arc::clone(&self.objects);
         let how = How {
+            objects: &objects,
             verify: self.verify,
             clone: self.clone,
             roots,
@@ -4392,7 +4481,10 @@ impl Store {
             };
             let found = order.into_iter().find_map(|packed| {
                 let p = object_path(&self.dir, &file.digest, packed);
-                fs::symlink_metadata(&p).ok().map(|_| (p, packed))
+                fs::symlink_metadata(&p)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|_| (p, packed))
             });
             let (source, packed) = found?;
             works.push(Work {
@@ -4405,6 +4497,7 @@ impl Store {
             });
         }
         let how = How {
+            objects: &self.objects,
             verify: self.verify,
             clone: self.clone,
             roots,
@@ -4686,7 +4779,7 @@ impl Store {
     #[cfg(test)]
     pub fn stage(&mut self, file: &Path, roots: &Roots) -> Result<Staged> {
         let hot = self.use_hot_tier();
-        let mut scratch = StageScratch::new()?;
+        let mut scratch = StageScratch::new(&self.objects)?;
         let (staged, learned) = stage_file(
             &self.dir,
             self.clone,
@@ -4775,9 +4868,10 @@ impl Store {
         // of a digest at commit, regardless of completion order.
         let batch = (!force_temp && files.len() > 1).then(|| Mutex::new(HashSet::new()));
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let objects = &self.objects;
         let work = || -> Vec<(usize, Done)> {
             let mut done = Vec::new();
-            let mut scratch = match StageScratch::new() {
+            let mut scratch = match StageScratch::new(objects) {
                 Ok(s) => s,
                 Err(e) => {
                     let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4946,7 +5040,8 @@ impl Store {
                 }
             }
         }
-        let link = |&i: &usize| PreparedObject::link(&dir, &staged[i]);
+        let objects = &self.objects;
+        let link = |&i: &usize| PreparedObject::link(objects, &dir, &staged[i]);
         let prepared: Vec<_> = if matches!(secondary, RecordIndex::State { .. }) {
             let started = std::time::Instant::now();
             let (workers, links) = process_files(private.len(), |i| link(&private[i]));
@@ -5073,7 +5168,7 @@ impl Store {
         // The writer queue can outlast the entire eviction protection
         // interval. Start the entry's age only once we can publish it.
         let time = now();
-        let mut guard = CommitGuard::new();
+        let mut guard = CommitGuard::new(&self.objects);
         let mut placed = HashSet::with_capacity(prepared.len());
         for object in prepared {
             let digest = object.digest;
@@ -5132,7 +5227,13 @@ impl Store {
                 continue;
             };
             let output = &staged[i];
-            if !output.has_temp() && !object_path(&dir, digest, output.packed).is_file() {
+            if !output.has_temp()
+                && !self
+                    .objects
+                    .read_object(&object_path(&dir, digest, output.packed))
+                    .and_then(|f| f.metadata())
+                    .is_ok_and(|m| m.is_file() && m.len() == output.stored)
+            {
                 missing.push(*digest);
             } else {
                 // Eviction since the read snapshot can change the charge.
@@ -5165,13 +5266,11 @@ impl Store {
                 && let Some(temp) = output.temp.take()
             {
                 let path = object_path(&dir, &output.digest, output.packed);
-                let moved = fs::create_dir_all(path.parent().unwrap())
-                    .and_then(|()| fs::rename(&temp, &path));
+                let moved = guard.install(&temp, path);
                 if let Err(e) = moved {
                     let _ = fs::remove_file(&temp);
                     return Err(e.into());
                 }
-                guard.track(path);
             }
             inserted.insert(
                 &mut wg.tx,
@@ -5477,8 +5576,10 @@ impl Store {
             crate::diag::OVERLAYS.prune(&dir, None);
             crate::direct_test::overlays().prune(&dir, None);
         }
-        if limit == 0 {
-            let _ = fs::remove_dir_all(dir.join("direct-test/shared"));
+        if limit == 0
+            && let Ok(pool) = Directory::in_cache(&dir, "direct-test")
+        {
+            let _ = fs::remove_dir_all(pool.anchored().join("shared"));
         }
         Ok(PruneReport {
             evicted,
@@ -5875,6 +5976,7 @@ fn temp_pid_dead(name: &str) -> bool {
         .is_some_and(|pid| !crate::sweep::pid_alive(pid))
 }
 
+#[cfg(test)]
 fn staging_shard(dir: &Path, shard: u8) -> PathBuf {
     dir.join("objects").join(format!("stage-{shard:02x}"))
 }
@@ -5882,16 +5984,17 @@ fn staging_shard(dir: &Path, shard: u8) -> PathBuf {
 // Private names have no PID. Keep the same two-hour crash grace as
 // unsharded staging, independent of the grace for unindexed objects.
 fn sweep_staging_shard(dir: &Path, shard: u8) {
-    let path = staging_shard(dir, shard);
-    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+    let Ok(staging) = Directory::in_cache(dir, "objects")
+        .and_then(|objects| objects.child(&format!("stage-{shard:02x}")))
+    else {
         return;
-    }
+    };
     let now = SystemTime::now();
-    for file in fs::read_dir(path).into_iter().flatten().flatten() {
+    for file in staging.entries().into_iter().flatten().flatten() {
         if file.file_name().as_bytes().starts_with(b"tmp-unit-")
             && entry_older_than(&file, 7200, now)
         {
-            let _ = fs::remove_file(file.path());
+            let _ = staging.remove_file(&file.path());
         }
     }
 }
@@ -5904,18 +6007,17 @@ fn sweep_temp_objects(dir: &Path, grace_secs: Option<u64>) {
     // A publisher can still be staging even with zero orphan grace.
     // Keep the age fallback for stale names with a reused PID.
     let any_age = 7200;
-    for entry in fs::read_dir(dir.join("objects"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let Ok(objects) = Directory::in_cache(dir, "objects") else {
+        return;
+    };
+    for entry in objects.entries().into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if (name.starts_with("tmp-") || name.starts_with("remote-"))
             && (entry_older_than(&entry, any_age, now)
                 || (entry_older_than(&entry, dead_age, now) && temp_pid_dead(&name)))
         {
-            let _ = fs::remove_file(entry.path());
+            let _ = objects.remove_file(&entry.path());
         }
     }
 }
@@ -5928,11 +6030,10 @@ fn sweep_legacy_locks(dir: &Path, min_age_secs: Option<u64>, max_removals: Optio
     let now = SystemTime::now();
     let mut removed = 0usize;
     let mut remaining = false;
-    for entry in fs::read_dir(dir.join("locks"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let Ok(locks) = Directory::in_cache(dir, "locks") else {
+        return true;
+    };
+    for entry in locks.entries().into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         // Keep active OFD pool files (`*.lock`) and `jobs/`.
@@ -5966,7 +6067,7 @@ fn sweep_legacy_locks(dir: &Path, min_age_secs: Option<u64>, max_removals: Optio
             || (name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             if entry_older_than(&entry, age, now) {
-                let _ = fs::remove_file(entry.path());
+                let _ = locks.remove_file(&entry.path());
                 removed += 1;
             } else {
                 remaining = true;
@@ -5991,6 +6092,8 @@ fn shard_digest(shard: u32, file: &fs::DirEntry) -> Option<Digest> {
 }
 
 struct Stray {
+    // One shared handle per shard, at most four per inline sweep.
+    directory: Arc<Directory>,
     file: fs::DirEntry,
     digest: Option<Digest>,
 }
@@ -6008,7 +6111,7 @@ impl Stray {
             return Ok(());
         }
         if entry_older_than(&self.file, grace, SystemTime::now()) {
-            let _ = fs::remove_file(self.file.path());
+            let _ = self.directory.remove_file(&self.file.path());
         }
         Ok(())
     }
@@ -6070,10 +6173,15 @@ impl InlineSweep {
         let read = store.env.begin_ro()?;
         let now = SystemTime::now();
         let mut candidates = Vec::new();
+        let Ok(objects) = Directory::in_cache(&store.dir, "objects") else {
+            return Ok(candidates);
+        };
         for offset in 0..self.count {
             let shard = (self.start + offset) % 256;
-            let path = store.dir.join("objects").join(format!("{shard:02x}"));
-            for file in fs::read_dir(path).into_iter().flatten().flatten() {
+            let Ok(directory) = objects.child(&format!("{shard:02x}")).map(Arc::new) else {
+                continue;
+            };
+            for file in directory.entries().into_iter().flatten().flatten() {
                 let digest = shard_digest(shard, &file);
                 if let Some(digest) = digest
                     && read.exists(store.tables.objects, &digest)?
@@ -6081,7 +6189,11 @@ impl InlineSweep {
                     continue;
                 }
                 if entry_older_than(&file, self.grace, now) {
-                    candidates.push(Stray { file, digest });
+                    candidates.push(Stray {
+                        directory: Arc::clone(&directory),
+                        file,
+                        digest,
+                    });
                     if candidates.len() == 64 {
                         return Ok(candidates);
                     }
@@ -6142,12 +6254,22 @@ fn sweep_strays(rw: &crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Path) -> Res
     let grace = stray_grace_secs().min(60);
     let _ = sweep_legacy_locks(dir, Some(0), None);
     sweep_temp_objects(dir, Some(grace));
+    let Ok(objects) = Directory::in_cache(dir, "objects") else {
+        return Ok(());
+    };
     for shard in 0..256 {
         sweep_staging_shard(dir, shard as u8);
-        let path = dir.join("objects").join(format!("{shard:02x}"));
-        for file in fs::read_dir(path).into_iter().flatten().flatten() {
+        let Ok(directory) = objects.child(&format!("{shard:02x}")).map(Arc::new) else {
+            continue;
+        };
+        for file in directory.entries().into_iter().flatten().flatten() {
             let digest = shard_digest(shard, &file);
-            Stray { file, digest }.remove_if_still_stray(rw, tables, grace)?;
+            Stray {
+                directory: Arc::clone(&directory),
+                file,
+                digest,
+            }
+            .remove_if_still_stray(rw, tables, grace)?;
         }
     }
     Ok(())
@@ -6432,7 +6554,9 @@ mod tests {
 
     fn restore_damaged(encoding: Encoding, packed: bool, size: u64, data: &[u8]) -> (usize, u64) {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("object");
+        let source = object_path(dir.path(), &[7; 32], packed);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let objects = Directory::in_cache(dir.path(), "objects").unwrap();
         fs::write(&source, data).unwrap();
         let output = crate::manifest::Output {
             root: crate::roots::ABSOLUTE,
@@ -6451,6 +6575,7 @@ mod tests {
             packed,
         };
         let how = How {
+            objects: &objects,
             verify: true,
             clone: false,
             roots: &Roots::default(),
@@ -6463,8 +6588,52 @@ mod tests {
         assert!(!output.path.exists());
         (
             scratch.in_buf.len(),
-            temp.unwrap().metadata().unwrap().len(),
+            temp.map_or(0, |file| file.metadata().unwrap().len()),
         )
+    }
+
+    #[test]
+    fn materialized_objects_keep_mode_and_ignore_links_and_special_files() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let store = Store::at(cache.clone()).unwrap();
+        let bytes = b"contents";
+        let digest = *blake3::hash(bytes).as_bytes();
+        let object = object_path(&cache, &digest, false);
+        let shard = object.parent().unwrap();
+        fs::create_dir_all(shard).unwrap();
+        let out = dir.path().join("out");
+        let put = |mode| {
+            store
+                .materialize_raw_object(&digest, bytes.len() as u64, mode, &out)
+                .unwrap()
+        };
+        fs::write(&object, bytes).unwrap();
+        assert!(put(0o600));
+        assert!(put(0o700));
+        assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        fs::remove_file(&out).unwrap();
+
+        let archive = dir.path().join("archived");
+        fs::rename(shard, &archive).unwrap();
+        symlink(&archive, shard).unwrap();
+        assert!(!put(0o700));
+        fs::remove_file(shard).unwrap();
+        fs::create_dir(shard).unwrap();
+        let archived = archive.join(object.file_name().unwrap());
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        File::open(&archived).unwrap().set_modified(old).unwrap();
+        let mtime = archived.metadata().unwrap().modified().unwrap();
+        symlink(&archived, &object).unwrap();
+        touch_path_now(&object);
+        assert_eq!(archived.metadata().unwrap().modified().unwrap(), mtime);
+        assert!(!put(0o700));
+        fs::remove_file(&object).unwrap();
+        fs::create_dir(&object).unwrap();
+        assert!(!put(0o700));
+        assert!(!out.exists());
+        assert_eq!(fs::read(archived).unwrap(), bytes);
     }
 
     #[test]
@@ -7725,6 +7894,162 @@ mod tests {
     }
 
     #[test]
+    fn cache_maintenance_does_not_prune_a_linked_test_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone()).unwrap();
+        let outside = dir.path().join("elsewhere");
+        fs::create_dir_all(outside.join("shared")).unwrap();
+        let data = outside.join("shared/existing");
+        fs::write(&data, b"keep").unwrap();
+        let folder = cache.join("direct-test");
+        std::os::unix::fs::symlink(&outside, &folder).unwrap();
+        store.prune(Some(0)).unwrap();
+        assert_eq!(fs::read(&data).unwrap(), b"keep");
+        fs::remove_file(&folder).unwrap();
+        fs::create_dir_all(folder.join("shared")).unwrap();
+        fs::write(folder.join("shared/old"), b"remove").unwrap();
+        store.prune(Some(0)).unwrap();
+        assert!(!folder.join("shared").exists());
+    }
+
+    #[test]
+    fn cache_maintenance_does_not_prune_linked_analyzer_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let outside = dir.path().join("elsewhere");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for i in 0..14 {
+            let file = File::create(outside.join(format!("backend-{i}.log"))).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        }
+        let logs = cache.join("rust-analyzer");
+        std::os::unix::fs::symlink(&outside, &logs).unwrap();
+        let sweep = || crate::sweep::sweep_ra_logs_at(&cache, SystemTime::now());
+        assert_eq!(sweep(), 0);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 14);
+        fs::remove_file(&logs).unwrap();
+        fs::rename(&outside, &logs).unwrap();
+        assert_eq!(sweep(), 2);
+    }
+
+    #[test]
+    fn publication_does_not_follow_a_replaced_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let source = dir.path().join("file");
+        fs::write(&source, b"complete").unwrap();
+        let roots = Roots::default();
+        let file = store.stage(&source, &roots).unwrap();
+        let object = object_path(&store.dir, &file.digest, file.packed);
+        let shard = object.parent().unwrap();
+        let outside = dir.path().join("other");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, shard).unwrap();
+        let victim = outside.join(object.file_name().unwrap());
+        assert!(PreparedObject::link(&store.objects, &store.dir, &file).is_none());
+        assert!(!victim.exists());
+        fs::write(&victim, b"original").unwrap();
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::ABSOLUTE,
+                path: source.clone(),
+                digest: file.digest,
+                size: file.size,
+                mode: file.mode,
+                encoding: file.encoding,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        let recipe = [19; 32];
+        let result = store.commit("compiler", &recipe, &manifest, &detail, 1, &mut [file]);
+        assert_eq!(fs::read(&victim).unwrap(), b"original");
+        assert!(result.is_err() || result.unwrap().is_none());
+        assert!(store.candidates(&recipe).unwrap().is_empty());
+        fs::remove_file(shard).unwrap();
+        let file = store.stage(&source, &roots).unwrap();
+        assert!(
+            store
+                .commit("compiler", &recipe, &manifest, &detail, 1, &mut [file])
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(fs::read(object).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn publication_does_not_refresh_objects_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let source = dir.path().join("unit");
+        for size in [9, 512 * 1024] {
+            let bytes = vec![5; size];
+            fs::write(&source, &bytes).unwrap();
+            let digest = *blake3::hash(&bytes).as_bytes();
+            let object = object_path(&store.dir, &digest, false);
+            let outside = dir.path().join(format!("other-{size}"));
+            fs::create_dir(&outside).unwrap();
+            let shard = object.parent().unwrap();
+            std::os::unix::fs::symlink(&outside, shard).unwrap();
+            let victim = outside.join(object.file_name().unwrap());
+            fs::write(&victim, bytes).unwrap();
+            File::open(&victim)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            let staged = store.stage(&source, &Roots::default()).unwrap();
+            assert_eq!(staged.digest, digest);
+            assert_eq!(
+                fs::metadata(victim).unwrap().modified().unwrap(),
+                SystemTime::UNIX_EPOCH
+            );
+            assert!(staged.has_temp());
+            fs::remove_file(shard).unwrap();
+        }
+    }
+
+    #[test]
+    fn publication_rollback_preserves_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("cache")).unwrap();
+        let object = object_path(&store.dir, &[6; 32], false);
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        let mut guard = CommitGuard::new(&store.objects);
+        let source = dir.path().join("mine");
+        fs::write(&source, b"mine").unwrap();
+        guard.install(&source, object.clone()).unwrap();
+        fs::rename(&object, &source).unwrap();
+        fs::write(&object, b"replacement").unwrap();
+        drop(guard);
+        assert_eq!(fs::read(object).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn publication_discards_temps_in_the_original_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let source = dir.path().join("unit");
+        fs::write(&source, b"complete").unwrap();
+        let staged = store.stage(&source, &Roots::default()).unwrap();
+        let path = staged.temp.as_ref().unwrap();
+        let original = fs::canonicalize(path.parent().unwrap()).unwrap();
+        let name = path.file_name().unwrap().to_owned();
+        let moved = dir.path().join("moved");
+        fs::rename(&original, &moved).unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &original).unwrap();
+        let victim = outside.join(&name);
+        fs::write(&victim, b"keep").unwrap();
+        drop(staged);
+        assert_eq!(fs::read(victim).unwrap(), b"keep");
+        assert!(!moved.join(name).exists());
+    }
+
+    #[test]
     fn prepared_links_survive_racing_adoption_and_check_inode_before_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
@@ -7736,10 +8061,10 @@ mod tests {
         // A busy writer need not delay placement. The path is usable only
         // after a writer has installed the corresponding index row.
         let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
-        let prepared = PreparedObject::link(&store.dir, &staged).unwrap();
+        let prepared = PreparedObject::link(&store.objects, &store.dir, &staged).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"complete");
         assert!(!wg.tx.exists(store.tables.objects, &staged.digest).unwrap());
-        assert!(PreparedObject::link(&store.dir, &staged).is_none());
+        assert!(PreparedObject::link(&store.objects, &store.dir, &staged).is_none());
         index::NewObjects::default()
             .insert(
                 &mut wg.tx,
@@ -7753,7 +8078,7 @@ mod tests {
         wg.commit_synced(&store.env, &store.stamps).unwrap();
 
         let wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
-        let mut guard = CommitGuard::new();
+        let mut guard = CommitGuard::new(&store.objects);
         assert!(!prepared.claim(&wg.tx, &store.tables, &mut guard).unwrap());
         drop(guard);
         drop(wg);
@@ -7762,12 +8087,12 @@ mod tests {
 
         fs::write(&source, b"another").unwrap();
         let staged = store.stage(&source, &roots).unwrap();
-        let prepared = PreparedObject::link(&store.dir, &staged).unwrap();
+        let prepared = PreparedObject::link(&store.objects, &store.dir, &staged).unwrap();
         let path = prepared.path.clone();
         let wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"replacement").unwrap();
-        let mut guard = CommitGuard::new();
+        let mut guard = CommitGuard::new(&store.objects);
         assert!(!prepared.claim(&wg.tx, &store.tables, &mut guard).unwrap());
         drop(guard);
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
@@ -7830,6 +8155,77 @@ mod tests {
     }
 
     #[test]
+    fn rotating_and_full_sweeps_stay_in_the_opened_cache_shards() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let root = dir.path().join("configured-link");
+        fs::create_dir(&cache).unwrap();
+        symlink(&cache, &root).unwrap();
+        let store = Store::at(root.clone()).unwrap();
+        let sweep = InlineSweep {
+            start: 0,
+            count: 1,
+            grace: 0,
+            legacy_pending: false,
+        };
+        let shard = cache.join("objects/00");
+        let external = dir.path().join("external");
+        fs::create_dir(&external).unwrap();
+        fs::create_dir(&shard).unwrap();
+        fs::write(shard.join("stray"), b"old").unwrap();
+        fs::write(external.join("stray"), b"keep").unwrap();
+        let found = sweep.candidates(&store).unwrap();
+        assert_eq!(found.len(), 1);
+
+        // Change the path between the read snapshot and the writer.
+        fs::rename(&shard, cache.join("objects/retired")).unwrap();
+        symlink(&external, &shard).unwrap();
+        let wg = WriteGuard::begin(&store.env, &root, "test").unwrap();
+        found[0]
+            .remove_if_still_stray(&wg.tx, &store.tables, 0)
+            .unwrap();
+        assert_eq!(fs::read(external.join("stray")).unwrap(), b"keep");
+        assert!(sweep.candidates(&store).unwrap().is_empty());
+        let old = SystemTime::now() - Duration::from_secs(86_400);
+        let other = external.join("old");
+        File::create(&other).unwrap().set_modified(old).unwrap();
+        sweep_strays(&wg.tx, &store.tables, &root).unwrap();
+        assert!(other.exists());
+        drop(wg);
+        fs::remove_file(&shard).unwrap();
+        fs::create_dir(&shard).unwrap();
+        fs::write(shard.join("new-stray"), b"remove").unwrap();
+        sweep.run(&store).unwrap();
+        assert!(!shard.join("new-stray").exists());
+    }
+
+    #[test]
+    fn maintenance_skips_linked_object_and_lock_directories() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let external = dir.path().join("external");
+        fs::create_dir(&cache).unwrap();
+        fs::create_dir_all(external.join("stage-00")).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(86_400);
+        for name in ["tmp-old", "stage-00/tmp-unit-old", "mark-old"] {
+            File::create(external.join(name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        symlink(&external, cache.join("objects")).unwrap();
+        symlink(&external, cache.join("locks")).unwrap();
+        sweep_temp_objects(&cache, Some(0));
+        sweep_staging_shard(&cache, 0);
+        sweep_legacy_locks(&cache, Some(0), None);
+        for name in ["tmp-old", "stage-00/tmp-unit-old", "mark-old"] {
+            assert!(external.join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
     fn private_staging_rotates_with_the_object_sweep() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("cache")).unwrap();
@@ -7837,7 +8233,7 @@ mod tests {
         fs::write(&input, b"output").unwrap();
         let live = store.stage(&input, &Roots::default()).unwrap();
         let path = live.temp.as_ref().unwrap();
-        let bucket = path.parent().unwrap();
+        let bucket = fs::canonicalize(path.parent().unwrap()).unwrap();
         let name = bucket.file_name().unwrap().to_str().unwrap();
         let shard = u8::from_str_radix(name.strip_prefix("stage-").unwrap(), 16).unwrap();
         assert_eq!(bucket, staging_shard(&store.dir, shard));
@@ -7859,7 +8255,7 @@ mod tests {
         assert!(!stale.exists());
         assert!(unrelated.exists());
         assert_eq!(fs::read(path).unwrap(), b"output");
-        let path = path.clone();
+        let path = bucket.join(path.file_name().unwrap());
         drop(live);
         assert!(!path.exists());
     }
@@ -9232,7 +9628,8 @@ mod tests {
             work: Some(crate::roots::Root::at("/work".into())),
             target: None,
         };
-        let mut scratch = StageScratch::new().unwrap();
+        let objects = Directory::in_cache(dir, "objects").unwrap();
+        let mut scratch = StageScratch::new(&objects).unwrap();
         // The short path and the precheck must agree with streaming.
         for size in [16, 32 * 1024, 2 * 1024 * 1024] {
             let mut bytes = vec![0; size];
@@ -9282,12 +9679,13 @@ mod tests {
             work: Some(crate::roots::Root::at("/work".into())),
             target: None,
         };
-        let mut scratch = StageScratch::new().unwrap();
+        let objects = Directory::in_cache(dir, "objects").unwrap();
+        let mut scratch = StageScratch::new(&objects).unwrap();
         let mut watch = Inotify::init().unwrap();
         watch
             .watches()
             .add(
-                scratch.staging_dir(dir).unwrap(),
+                scratch.staging_dir().unwrap(),
                 WatchMask::CREATE | WatchMask::DELETE,
             )
             .unwrap();
