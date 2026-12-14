@@ -18852,6 +18852,102 @@ fn direct_edits_see_new_reads_of_exported_compiler_variables() {
 }
 
 #[test]
+fn diag_does_not_borrow_a_linked_tests_binary_paths() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='bin-case'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    let src = p.root.join("tests/cli.rs");
+    write(&src, "#[test] fn run() {}");
+    p.run(&["test", "--no-run", "--all-targets"]);
+    // The first use of an executable in an edit still needs check's
+    // compiler environment. Never guess it from the linked test path.
+    write(
+        &src,
+        r#"#[test] fn run() { let _ = env!("CARGO_BIN_EXE_bin-case"); }"#,
+    );
+    let args = ["diag", "--json", "--all-targets", "-p", "bin-case"];
+    let before = output_retry_etxtbsy(p.command().args(args).arg("--no-fallback"));
+    assert_eq!(before.status.code(), Some(2), "{before:?}");
+    success(
+        p.command()
+            .args(args)
+            .env("CARGO_BIN_EXE_bin-case", "caller"),
+    );
+    success(
+        p.command()
+            .args(args)
+            .arg("--no-fallback")
+            .env_remove("CARGO_BIN_EXE_bin-case"),
+    );
+}
+
+#[test]
+fn diag_keeps_cargos_integration_test_binary_environment() {
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy
+            && !Path::new(env!("CARGO"))
+                .with_file_name("clippy-driver")
+                .exists()
+        {
+            continue;
+        }
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='bin-case'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(p.root.join("src/main.rs"), "fn main() {}");
+        let src = p.root.join("tests/cli.rs");
+        let check = |direct: bool, expected| {
+            let mut cmd = p.command();
+            cmd.arg("diag").env_remove("CARGO_BIN_EXE_bin-case");
+            if clippy {
+                cmd.args(["--clippy", "--no-deps"]);
+            }
+            if direct {
+                cmd.arg("--no-fallback");
+            }
+            let out = output_retry_etxtbsy(cmd.args(["-p", "bin-case", "--all-targets", "--json"]));
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(expected), "{report}");
+            if direct {
+                assert!(
+                    report["mode"].as_str().unwrap().contains("direct"),
+                    "{report}"
+                );
+            }
+        };
+        // Cargo can supply a placeholder instead of a path for check-only
+        // compilations. Both env! and option_env! must see its value.
+        write(
+            &src,
+            r#"#[test] fn run() { let _ = env!("CARGO_BIN_EXE_bin-case"); }"#,
+        );
+        check(false, 0);
+        check(true, 0);
+        write(
+            &src,
+            r#"const _: () = assert!(option_env!("CARGO_BIN_EXE_bin-case").is_some());"#,
+        );
+        check(true, 0);
+        write(
+            &src,
+            r#"const _: () = assert!(option_env!("CARGO_BIN_EXE_bin-case").is_none());"#,
+        );
+        check(true, 1);
+    }
+}
+
+#[test]
 fn direct_edits_use_current_caller_values_for_compiler_like_names() {
     if !observes() {
         return;

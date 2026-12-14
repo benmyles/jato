@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+With 0.22.111, repeat integration test diagnostics that depend on `CARGO_BIN_EXE_*`. If you only built the tests, let `jato diag -p PACKAGE --all-targets` or its `--clippy` counterpart capture Cargo’s check environment once. A check can see a placeholder instead of an executable path. Keep the existing target and cache.
+
 Jato 0.22.110 speeds up recovery of diagnostic plans on compiler cache hits. Keep existing targets and caches. If a file check exits 2 with `--no-fallback`, the check is incomplete. Use the normal check for that edit and record the reason in `jato why` before another command replaces it.
 
 On upgrade to 0.22.109, repeat checks that depended on a script or its compiler inspecting a file before the script or compiler replaced or removed it. Use a separate fresh target for that check. Keep the cache. Temporary compiler probes in a new private directory can now be reused safely.

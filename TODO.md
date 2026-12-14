@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Keep Cargo’s check-time binary values for integration tests, including a first use after a source edit and a check after a linked test build.
+- [ ] Measure repeated diagnostics on benches and custom test harnesses after a package check. Verify target coverage against Cargo.
+- [ ] Exercise a cold build with fewer descriptors than the fixed observation and external target descriptors, plus a warm restore and an edit.
 - [x] Reuse the variant scan for diagnostic plan recovery and trimming. Check dependencies in short read transactions and test metadata, environment, alias and index mismatches.
 - [ ] Measure plan recording and direct diagnostics separately on a large workspace with many worktrees. Compare repeated source edits with a change of package selection.
 - [ ] Exercise raw and compressed copies of the same object after interrupted publication and repair shared objects after a verified read failure.

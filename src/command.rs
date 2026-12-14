@@ -98,6 +98,8 @@ pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
 // Other compiler and whole-build records keep their existing meaning.
 pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 15;
+// Check-only integration binaries can have non-path compiler values.
+pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 16;
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
 /// Direct diagnostics must track newly included files even in directories

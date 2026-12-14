@@ -47,7 +47,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Old plans could omit a caller variable read for the first time on an edit.
 const CHECK_PLAN_VERSION: u32 = crate::command::SUPPLIED_ENV_EPOCH;
-use crate::command::{DIAG_OVERRIDE_EPOCH, DIAG_RESULT_EPOCH};
+use crate::command::{DIAG_INTEGRATION_EPOCH, DIAG_OVERRIDE_EPOCH, DIAG_RESULT_EPOCH};
+
+// Cargo sets CARGO_TARGET_TMPDIR for integration tests and benches,
+// even when it passes placeholders instead of paths for their binaries.
+// Older plans already kept that marker but could omit the binaries.
+fn plan_version(env: &[(Vec<u8>, Vec<u8>)], overrides: &[Vec<u8>]) -> u32 {
+    if env.iter().any(|(k, _)| k == b"CARGO_TARGET_TMPDIR") {
+        DIAG_INTEGRATION_EPOCH
+    } else if overrides.is_empty() {
+        CHECK_PLAN_VERSION
+    } else {
+        DIAG_OVERRIDE_EPOCH
+    }
+}
 
 fn cargo_build_env() -> Digest {
     let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_ENV_EPOCH);
@@ -542,7 +555,7 @@ impl CheckPlan {
         for k in &self.env_defaults {
             push_bytes(&mut buf, k);
         }
-        if self.version == DIAG_OVERRIDE_EPOCH {
+        if matches!(self.version, DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH) {
             buf.extend_from_slice(&(self.required_overrides.len() as u32).to_le_bytes());
             for key in &self.required_overrides {
                 push_bytes(&mut buf, key);
@@ -587,7 +600,10 @@ impl CheckPlan {
         }
 
         let version = u32_v(&mut cur)?;
-        if !matches!(version, CHECK_PLAN_VERSION | DIAG_OVERRIDE_EPOCH) {
+        if !matches!(
+            version,
+            CHECK_PLAN_VERSION | DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH
+        ) {
             return None;
         }
         let recorded_at_secs = u64_v(&mut cur)?;
@@ -729,7 +745,7 @@ impl CheckPlan {
             env_defaults.push(bytes_v(&mut cur)?);
         }
         let mut required_overrides = Vec::new();
-        if version == DIAG_OVERRIDE_EPOCH {
+        if matches!(version, DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH) {
             for _ in 0..u32_v(&mut cur)? {
                 required_overrides.push(bytes_v(&mut cur)?);
             }
@@ -793,11 +809,7 @@ impl CheckPlan {
         } else {
             serde_json::from_slice(raw).ok()?
         };
-        let expected = if plan.required_overrides.is_empty() {
-            CHECK_PLAN_VERSION
-        } else {
-            DIAG_OVERRIDE_EPOCH
-        };
+        let expected = plan_version(&plan.env, &plan.required_overrides);
         (plan.version == expected && hit.is_none_or(|h| h.can_enrich_from(&plan))).then_some(plan)
     }
 
@@ -2086,6 +2098,12 @@ pub fn prepare_unit_plan(
     // Collect filtered environment variables with roots marked.
     let watched_env_keys: HashSet<&[u8]> = manifest.env.iter().map(|(k, _)| k.as_slice()).collect();
     let mut env_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let integration = job
+        .request
+        .env
+        .contains_key(OsStr::new("CARGO_TARGET_TMPDIR"));
+    let mut inherited_bins = Vec::new();
+    let is_metadata_only = saw_emit && !emits_non_meta;
     let mut out_dir_rel: Option<PathBuf> = None;
     for (k, v) in &job.request.env {
         let kb = k.as_bytes();
@@ -2105,7 +2123,22 @@ pub fn prepare_unit_plan(
                 return;
             }
         }
-        if !crate::overlay::plan_variable(kb, v, &job.roots, watched_env_keys.contains(kb)) {
+        if integration && kb.starts_with(b"CARGO_BIN_EXE_") {
+            // A linked test can be given a real path where check passes
+            // a placeholder. Its separate BuildPlan is still useful for
+            // tests, but only a check can supply this diagnostic plan.
+            if !is_metadata_only {
+                return;
+            }
+            // Keep the exact compiler value, including a check-only
+            // placeholder. If the caller supplied the same bytes there
+            // is no way to distinguish its export from Cargo's. Require
+            // it to stay the same before reusing this plan.
+            if env::var_os(k).as_deref() == Some(v) {
+                inherited_bins.push((kb.to_vec(), Some(v.as_bytes().to_vec())));
+                continue;
+            }
+        } else if !crate::overlay::plan_variable(kb, v, &job.roots, watched_env_keys.contains(kb)) {
             continue;
         }
         env_pairs.push((kb.to_vec(), job.roots.mark(v.as_bytes()).into_owned()));
@@ -2284,6 +2317,7 @@ pub fn prepare_unit_plan(
     };
     let mut watched_env =
         crate::overlay::watched_env(manifest, &bs_meta.rustc_env_keys, script_env);
+    watched_env.extend(inherited_bins);
     let mut required_overrides = Vec::new();
     let Some(env_defaults) = crate::overlay::supplied_env(
         &canon_work,
@@ -2297,7 +2331,6 @@ pub fn prepare_unit_plan(
         return;
     };
 
-    let is_metadata_only = saw_emit && !emits_non_meta;
     let captured_inc_mark = if is_metadata_only {
         capture_unit_inc_mark(job, report, &crate_name)
     } else {
@@ -2305,11 +2338,7 @@ pub fn prepare_unit_plan(
     };
 
     let mut plan = CheckPlan {
-        version: if required_overrides.is_empty() {
-            CHECK_PLAN_VERSION
-        } else {
-            DIAG_OVERRIDE_EPOCH
-        },
+        version: plan_version(&env_pairs, &required_overrides),
         recorded_at_secs: now_secs(),
         is_clippy,
         package_name,
@@ -9818,6 +9847,28 @@ mod tests {
             captured_inc_mark: Some(*b"12345678"),
             pinned: false,
             marker: Default::default(),
+        }
+    }
+
+    #[test]
+    fn check_plan_rejects_older_integration_environments_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        for version in [CHECK_PLAN_VERSION, DIAG_OVERRIDE_EPOCH] {
+            let mut plan = example_plan(tmp.path());
+            plan.version = version;
+            if version == DIAG_OVERRIDE_EPOCH {
+                plan.required_overrides.push(b"LOCAL_SETTING".to_vec());
+            }
+            assert!(CheckPlan::decode(&plan.encode().unwrap()).is_some());
+            plan.env
+                .push((b"CARGO_TARGET_TMPDIR".to_vec(), b"tmp".to_vec()));
+            assert!(CheckPlan::decode(&plan.encode().unwrap()).is_none());
+            plan.version = plan_version(&plan.env, &plan.required_overrides);
+            plan.env
+                .push((b"CARGO_BIN_EXE_tool".to_vec(), b"placeholder:tool".to_vec()));
+            let decoded = CheckPlan::decode(&plan.encode().unwrap()).unwrap();
+            assert_eq!(decoded.env, plan.env);
+            assert_eq!(decoded.required_overrides, plan.required_overrides);
         }
     }
 

@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Integration test diagnostics in 0.22.111
+
+Repeat any integration test diagnostic that depended on `CARGO_BIN_EXE_*`, including `option_env!`. Earlier direct checks could report a missing variable or accept code Cargo rejected. A check can receive a placeholder where a test build receives the executable’s path. Jato now keeps Cargo’s actual check value for both rustc and Clippy. After a test build or an upgrade, allow Cargo to run once if the check needs a new plan. Keep the target and cache.
+
 ## Faster diagnostic plan recovery in 0.22.110
 
 Keep your existing cache and targets. When Jato restores a compiler result, it can recover the dependency list for `jato diag` from a previous compilation of the same artifact. It now reads each candidate once, skips unrelated metadata early and checks groups of up to 256 dependency records at a time. File checks run outside those index reads.

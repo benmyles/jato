@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.111
+
+A direct check dropped Cargo’s `CARGO_BIN_EXE_*` placeholders. On stable and the pinned nightly, `env!` then failed and an assertion that `option_env!` was absent passed incorrectly. A linked test could also supply a real path to a later check. Record Cargo’s check environment, guard caller collisions, and retire older integration plans without expiring unrelated library plans. Tested against Cargo check and Clippy with targets inside and outside a Git workspace.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 324 unit tests, 353 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.110
 
 Compiler hits searched the same diagnostic plans twice to recover observations and trim old variants. Reuse one scan, reject unrelated artifact headers before allocating lists and check up to 256 object rows per read. The full index key, compiler mode, Cargo environment and target spelling still have to match. Tested with and without an explicit incremental setting.
