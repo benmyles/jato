@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Finish a queued group before continuing a pending capacity trim. Exercise different budgets, a hard limit, shared files, replacement and aborts.
+- [x] Compare matching Rust and Go edits in private Git projects. Time the first build, unchanged commands, a type error and repair, then program and library edits.
+- [ ] Follow the shared writer over a full eviction interval. Compare contention, retries, total commits and time spent in sync with a similar interval before the change.
+- [ ] Reduce the time from a library edit to running the dependent program. Measure compiler observation, linking, object storage and publishing separately.
+
 - [x] Keep both primary and dependency Clippy plans and apply current lint options and package markers to the selected graph. Compare edited and unchanged dependencies with a clean Cargo target.
 - [x] Keep diagnostics from a rebuilt dependency across repeats and filter changes. Check verdict caching both on and off.
 - [ ] Measure how often a direct check changes dependency lint settings. Separate the time to lint newly included packages from the time to replay unchanged diagnostics.

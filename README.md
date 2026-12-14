@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Compilers waiting for cache space in 0.22.130
+
+When several compilers in one build are waiting to store results, they can now share a commit even while Jato is making room for future builds. Jato still stops adding results when the cache goes over budget or a file is due for removal. A worker whose group could not commit can use its own files to try again.
+
+[Compare edit loops](bench/README.md#rust-and-go-edit-loops) with `bench/loop.py`. It runs paired Rust and Go projects, checks their output and reports separate timings for unchanged commands, edits and diagnostic errors.
+
 ## Clippy settings and repeat warnings in 0.22.129
 
 If you relied on a direct Clippy check after changing `--no-deps`, `-A` or `-D`, repeat it with your intended flags. A dependency could keep the earlier setting. Exporting `CARGO_PRIMARY_PACKAGE` between two `--no-deps` checks could also change which crates Clippy lints. This could hide a denied lint or report an error for a lint you had allowed. A full `jato clippy` check with the required flags remains valid.

@@ -459,6 +459,14 @@ impl<'env> WriteGuard<'env> {
         self.timing.removals = Some((variants, capacity));
     }
 
+    /// The last variant trim can already have files pending unlink.
+    /// Attach capacity cleanup to the same commit without replacing it.
+    pub fn record_group_eviction(&mut self, evicted: Removals) {
+        let (_, capacity) = self.timing.removals.as_mut().expect("new group entry");
+        assert!(capacity.entries == 0 && capacity.files.is_none() && !capacity.pending);
+        *capacity = evicted;
+    }
+
     pub fn commit_synced(self, env: &Env, stamps: &crate::stamps::StampCache) -> Result<()> {
         self.finish(env, stamps, false, || {})
     }

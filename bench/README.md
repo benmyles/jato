@@ -1,5 +1,13 @@
 # Jato benchmarks
 
+## Rust and Go edit loops
+
+Use `python3 bench/loop.py --jato /path/to/jato --go /path/to/go --runs 6` to compare a Rust development build with a Go build on the same machine. The script creates two small Git projects under `--scratch` or the system temporary directory. Each has a main program, one test and 12 local libraries by default. Both builds use private caches, two jobs and no third-party dependencies. Use `--libs` and `--jobs` to vary the shape of the project and the concurrency.
+
+The JSON report includes first commands in a new project, medians for unchanged repeats, a type error and its repair, a further edit to the program and a change to one library. It alternates which tool goes first on successive repetitions. Each pair runs in sequence. The script checks the output of each built program, the expected compiler error and the test result. The build timer ends before the output check.
+
+Rust uses the standard library supplied with the compiler. Preparing Go's standard library and test tools takes a separate, reported step. The diagnostic comparison uses `jato diag --json` and `go build`, which includes linking when the Go code is valid. The next edit changes the program again before timing `run`. For edits made while a watcher is running, use `bench/feedback.py`.
+
 ## Concurrent builds
 
 Run `python3 bench/concurrent.py --project /path/to/project --verify program --tools jato jato-unlimited --builds 4 --runs 2 --post-cargo`. Each group starts with a private empty cache shared by all four builds. Each checkout gets a distinct compiler setting. The two modes use Jato's default compiler limit and `JATO_JOBS=0`, respectively. Add `--jato-max-size 16MiB` to limit each private cache. Check `evicted` to see whether it actually filled. A budget smaller than twice the size of an entry can cause Jato to skip storing it.

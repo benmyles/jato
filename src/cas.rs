@@ -374,7 +374,11 @@ impl Publication {
 type JoinedWrite = Box<
     dyn FnOnce(&Store, &mut WriteGuard<'_>, &mut CommitGuard<'_>) -> Result<Publication> + Send,
 >;
-type JoinUnit = (JoinedWrite, std::sync::mpsc::Sender<Publication>);
+struct JoinUnit {
+    limit: u64,
+    apply: JoinedWrite,
+    reply: std::sync::mpsc::Sender<Publication>,
+}
 
 impl Submission<'_> {
     fn batch_size(&self) -> Option<usize> {
@@ -5838,7 +5842,11 @@ impl Store {
             match Batch::enroll(&shared.waiting_units, &self.env, bytes, || {
                 let (reply, rx) = std::sync::mpsc::channel();
                 completion = Some(rx);
-                (item.offer(), reply)
+                JoinUnit {
+                    limit: item.entry.limit,
+                    apply: item.offer(),
+                    reply,
+                }
             }) {
                 None => {
                     if let Ok(result) = completion.unwrap().recv() {
@@ -5901,27 +5909,52 @@ impl Store {
         others: Vec<JoinUnit>,
     ) -> Result<Publication> {
         let mut guard = CommitGuard::new(&self.objects);
-        let first = self.insert_submission(&mut wg, &mut guard, leader)?;
+        let limit = leader.entry.limit;
+        let mut first = self.insert_submission(&mut wg, &mut guard, leader)?;
         if matches!(first, Publication::Declined(_)) {
             return Ok(first);
         }
-        let mut force = first.force();
         let mut replies = Vec::new();
-        for (apply, reply) in others {
+        for queued in others {
             // Once this transaction retired an object, another publication
             // could need the very name pending unlink at commit. Let the
             // remaining workers retry after this writer has closed.
-            if force || !wg.can_append() {
+            // Stop at the first hard capacity breach. Even then we only
+            // need to recover headroom once for the whole transaction.
+            if queued.limit != limit
+                || !wg.can_append()
+                || index::usage_rw(&wg.tx, &self.tables)? > limit
+            {
                 break;
             }
             wg.begin_next_publication();
-            let result = apply(self, &mut wg, &mut guard)?;
+            let result = (queued.apply)(self, &mut wg, &mut guard)?;
             ensure!(
                 !matches!(result, Publication::Declined(_)),
                 "queued item lost an object or exceeded the budget"
             );
-            force = result.force();
-            replies.push((reply, result));
+            replies.push((queued.reply, result));
+        }
+        // Delaying the capacity trim lets every entry claim its objects
+        // before we schedule any eviction unlinks. If all entries already
+        // existed, a refresh alone does not start maintenance.
+        let mut force = false;
+        if let Some(Publication::New { sweep, .. }) = std::iter::once(&mut first)
+            .chain(replies.iter_mut().map(|(_, result)| result))
+            .find(|p| matches!(p, Publication::New { .. }))
+        {
+            let evicted = evict_with_headroom(
+                &mut wg,
+                &self.tables,
+                &self.dir,
+                limit,
+                limit - limit / 10,
+                true,
+                now(),
+            )?;
+            *sweep = InlineSweep::reserve(&mut wg.tx, &self.tables, evicted.entries > 0);
+            force = evicted.force_sync;
+            wg.record_group_eviction(evicted);
         }
         wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
         for (reply, result) in replies {
@@ -6307,10 +6340,16 @@ impl Store {
         )?;
         let reasked_1h =
             index::take_evicted_key_within(&mut wg.tx, &self.tables, &key, time, 3_600_000_000)?;
-        let evicted =
-            evict_with_headroom(wg, &self.tables, dir, limit, limit - limit / 10, true, time)?;
+        // Offered files belong to a group whose writer handles capacity
+        // and reserves the periodic sweep after the last insertion.
+        let grouped = matches!(files, Files::Offered(_));
+        let evicted = if grouped {
+            index::Removals::default()
+        } else {
+            evict_with_headroom(wg, &self.tables, dir, limit, limit - limit / 10, true, time)?
+        };
         index::expire_old_ran(&mut wg.tx, &self.tables, time - index::RAN_MAX_AGE_US, 64)?;
-        let sweep = if self.standalone_probe && evicted.entries == 0 {
+        let sweep = if grouped || self.standalone_probe && evicted.entries == 0 {
             // Leave the periodic stray scan due for a storing build.
             None
         } else {
@@ -9781,17 +9820,78 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn waiting_publishers_share_the_commit_and_keep_each_private_file_on_abort() {
-        for (count, fail, retire) in [
-            (6usize, false, false),
-            (6, true, false),
-            (18, false, false),
-            (6, false, true),
+        #[derive(PartialEq, Debug)]
+        enum Case {
+            Normal,
+            Abort,
+            Replace,
+            Pending,
+            HardLimit,
+            ChangedBudget,
+        }
+        use Case::*;
+        for (count, case) in [
+            (6usize, Normal),
+            (6, Abort),
+            (18, Normal),
+            (6, Replace),
+            (6, Pending),
+            (6, HardLimit),
+            (6, ChangedBudget),
         ] {
+            let retire = case == Replace;
+            let fail = case == Abort;
+            let split = matches!(case, HardLimit | ChangedBudget);
             let root = tempfile::tempdir().unwrap();
             let cache = root.path().join("index");
             let mut store = Store::at(cache.clone()).unwrap();
             let shared = Arc::new(SharedStamps::new());
             store.set_shared_stamps(shared.clone());
+            let mut before = 0;
+            if matches!(case, Pending | HardLimit) {
+                // Exercise both a pending trim below the hard ceiling and
+                // a first new entry that immediately crosses the ceiling.
+                let n = 2049u64;
+                let cost = ENTRY_OVERHEAD + 8;
+                let limit = if case == Pending {
+                    (n - 1) * cost
+                } else {
+                    n * cost + 1
+                };
+                store.set_budget(Some(limit)).unwrap();
+                let mut seed = WriteGuard::begin(&store.env, &cache, "seed").unwrap();
+                for k in 0..n {
+                    let key = *blake3::hash(&k.to_le_bytes()).as_bytes();
+                    index::insert_entry(
+                        &mut seed.tx,
+                        &store.tables,
+                        &key,
+                        &key,
+                        k as i64,
+                        1,
+                        &[],
+                        &k.to_le_bytes(),
+                    )
+                    .unwrap();
+                }
+                index::add_counter(&mut seed.tx, &store.tables, b"bytes", (n * cost) as i64)
+                    .unwrap();
+                let batch = evict_with_headroom(
+                    &mut seed,
+                    &store.tables,
+                    &cache,
+                    limit,
+                    limit - limit / 10,
+                    false,
+                    now(),
+                )
+                .unwrap();
+                assert_eq!(batch.pending, case == Pending);
+                before = batch.entries;
+                assert_eq!(before > 0, case == Pending);
+                seed.record_removals(Default::default(), batch);
+                seed.commit_synced(&store.env, &store.stamps).unwrap();
+            }
             let detail = crate::command::encode_detail(0, b"", b"");
             let prepare = |store: &mut Store, id: usize| {
                 let path = root.path().join(format!("file-{id}"));
@@ -9827,6 +9927,9 @@ mod tests {
                 let gate = crate::ofd_lock::OfdLock::lock(&cache, "index-writer", 0).unwrap();
                 for id in 0..count {
                     let mut worker = store.for_worker();
+                    if case == ChangedBudget {
+                        worker.env_limit = Some(4 * 1024 * 1024 + id as u64);
+                    }
                     let (record, mut staged) = prepare(&mut worker, id);
                     let detail = &detail;
                     let file = &staged[0];
@@ -9906,15 +10009,17 @@ mod tests {
                 count - 1
             } else if retire {
                 count + 1
+            } else if split {
+                count
             } else {
                 count.div_ceil(16)
             };
-            assert_eq!(writers["publish"].writes, expected as u64);
+            assert_eq!(writers["publish"].writes, expected as u64, "{case:?}");
             let counters: BTreeMap<_, _> = store.stamps.read_counters().into_iter().collect();
             let joined = if fail || retire { 0 } else { count - expected };
             let retries = if fail {
                 count
-            } else if retire {
+            } else if retire || split {
                 count - 1
             } else {
                 0
@@ -9930,6 +10035,14 @@ mod tests {
             let report = crate::report(&store.stats(false).unwrap());
             assert!(report.contains(&format!("Grouped    {joined} publications joined another writer's commit, {retries} retried separately")), "{report}");
             let ro = store.env.begin_ro().unwrap();
+            if case == Pending {
+                let retired = index::get_counter_ro(&ro, &store.tables, b"evicted").unwrap();
+                assert_eq!(retired as u64, before * 2);
+            }
+            if matches!(case, Pending | HardLimit) {
+                let bytes = index::get_counter_ro(&ro, &store.tables, b"bytes").unwrap();
+                assert!(bytes as u64 <= store.budget().unwrap());
+            }
             for (i, (recipe, key, digest, packed, invalid)) in wanted.into_iter().enumerate() {
                 assert_eq!(store.entry_still_present(&key), !invalid);
                 assert_eq!(object_path(&cache, &digest, packed).is_file(), !invalid);

@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.130
+
+An unfinished trim made six waiting publishers take six commits even below the limit. Complete one bounded group before continuing the trim. Stop adding entries as soon as the budget changes, usage exceeds the limit or files are due for retirement. The regression now verifies one commit for all six and checks the split and rollback cases.
+
+On x86_64 Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs, load 97–140, compared Rust 1.100.1 debug builds with debug symbols and incremental compilation off. Eight workers each submitted 32 files of 16 KiB into a private index seeded with 8,192 small entries. Three alternating pairs per storage mode (auto and packed) verified every result. With the writer held for 50 ms at the start of each round, retries fell from 160 to 5 and commits from 420 to 298. Total time fell from 62.9 to 30.9 s, including a 28.6 s drop in sync time. With a 4 ms hold retries fell from 94 to 15 and time rose from 38.0 to 38.4 s. Without the hold retries fell from 73 to 2 and time rose from 43.9 to 47.2 s.
+
+Ran six alternating pairs of identical program and library edits with optimized Jato 0.22.127, rustc 1.100.1 dev and Go 1.27.5 on the same machine at load 112–139. Each Git project used 12 local libraries and two jobs. Median unchanged runs took 24 and 389 ms respectively. After a program edit runs took 823 and 336 ms. After a library edit builds took 2,864 and 548 ms. Verified program answers, expected errors and test results. Go standard library preparation took 25.9 s separately.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 361 unit tests, 407 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.129
 
 Changing dependency lint settings under direct Clippy caused ten false passes and two false errors in a two-package fixture on 0.22.126. Apply the current settings before looking up either metadata or diagnostics. Keep separate primary and dependency plans for a library with the same artifact name, using only the selected one for its consumers. The candidate matched clean Cargo in all 17 comparable cases. One extra case already failed before the edit. The full Cargo-backed checks agreed with Cargo on the original version too. In a separate case, exporting `CARGO_PRIMARY_PACKAGE` between two `--no-deps` calls silently skipped a denied lint. Recheck the dependency when that marker appears or disappears, even when only Clippy reads it.
