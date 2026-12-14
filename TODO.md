@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [x] Restrict Clippy's secondary lookup to the missing rustc artifacts. Exercise two libraries of the same name, a patched dependency, a live metadata rescue and a missing lockfile.
+- [x] Reject a diagnostic plan whose dependency stem disagrees with the filename. Cover binary and legacy records.
+- [x] Reuse source stamps from attribute checks within one lookup. Check symlinks, exact path spellings, edits between commands and unsaved buffers.
+- [ ] Measure direct checks on large workspaces after upgrade. Separate initial plan loading, secondary selection, compiler time and fallback reasons.
+- [ ] Find out when a nested Cargo build can keep a verified script output that was absent during a probe. Exercise a cross target under the main target, Cargo's profile locks, a changed header and an independently running child build.
+
 - [x] Share the index writer among small publications already waiting in a build. Exercise successful and failed transactions, shared files, plans, script records, replacement of old objects and a full group.
 - [x] Skip busy admission locks when sampling permit usage. Leave live tickets alone and keep the other queue's counts available.
 - [x] Avoid opening every ticket for a compiler that is still waiting for a full pool to release a place. Check priority, starvation and compiler death.

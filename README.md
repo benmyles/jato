@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Faster dependency checks in 0.22.127
+
+When Clippy uses a local dependency compiled by rustc, `jato diag --clippy --no-deps` checks the ordinary compiler records for the exact artifacts it needs. It still checks the dependencies of those artifacts and keeps the requested packages under Clippy. An inconsistent artifact name disqualifies a record.
+
+When checking source files on disk, Jato can use the file stamp from its permission check to look up the content digest. Unsaved editor buffers still take precedence. Existing cache entries and target directories can stay in place.
+
 ## Sharing the cache writer in 0.22.126
 
 When several compilers in one build are ready to publish, they can share a cache index commit. The first publisher proceeds immediately. Other workers can join only while it waits for the writer, up to 16 publications and 1 MiB of encoded metadata in total. Whole builds and saved incremental sessions still publish individually.

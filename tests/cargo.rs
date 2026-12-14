@@ -26124,7 +26124,7 @@ fn diag_clippy_no_deps_rechecks_an_edited_patch_compiled_by_rustc() {
     let p = Project::new();
     write(
         p.root.join("Cargo.toml"),
-        "[workspace]\nresolver='2'\nmembers=['client']\nexclude=['vendor']\n[patch.crates-io]\nwidget={path='vendor/widget'}\n",
+        "[workspace]\nresolver='2'\nmembers=['client','other']\nexclude=['vendor']\n[patch.crates-io]\nwidget={path='vendor/widget'}\n",
     );
     write(
         p.root.join("client/Cargo.toml"),
@@ -26133,6 +26133,16 @@ fn diag_clippy_no_deps_rechecks_an_edited_patch_compiled_by_rustc() {
     write(
         p.root.join("vendor/widget/Cargo.toml"),
         "[package]\nname='widget'\nversion='0.7.0'\nedition='2021'\n[lib]\nname='custom_gfx'\n",
+    );
+    // An ordinary check also records a different crate with the same
+    // library name. Only the artifact the client used can supply its API.
+    write(
+        p.root.join("other/Cargo.toml"),
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n[lib]\nname='custom_gfx'\n",
+    );
+    write(
+        p.root.join("other/src/lib.rs"),
+        "pub struct Surface;\nimpl Surface { pub fn state(&self) -> usize { 9 } }\n",
     );
     let app = p.root.join("client/src/lib.rs");
     let dep = p.root.join("vendor/widget/src/lib.rs");
@@ -26172,7 +26182,7 @@ fn diag_clippy_no_deps_rechecks_an_edited_patch_compiled_by_rustc() {
         "pub fn count() -> usize { custom_gfx::Surface.state() }\n",
     );
     success(command().args(["test", "-p", "client"]));
-    success(command().args(["check", "--all-targets", "-p", "client"]));
+    success(command().args(["check", "--all-targets", "--workspace"]));
     diag(0);
     // Both a stale diagnostic and a stale successful verdict are unsafe.
     write(&dep, before);

@@ -282,6 +282,15 @@ struct CheckPlan {
     marker: crate::overlay::PackageMarker,
 }
 
+/// Negative filters only. A retained record still needs complete decoding,
+/// a matching index key and the usual guards.
+#[derive(Clone, Copy)]
+enum PlanInterest<'a> {
+    All,
+    Enrich(&'a CheckPlan),
+    Upstream(&'a HashSet<String>),
+}
+
 impl CheckPlan {
     // A harness-free benchmark or test is compiled without --test.
     // Cargo omits the normal --crate-type and supplies --cfg test.
@@ -604,7 +613,7 @@ impl CheckPlan {
         Ok(comp.compress(&buf)?)
     }
 
-    fn decode_bin(raw: &[u8], hit: Option<&Self>) -> Option<Self> {
+    fn decode_bin(raw: &[u8], interest: PlanInterest<'_>) -> Option<Self> {
         let mut cur = raw.strip_prefix(CHECK_PLAN_BIN_MAGIC)?;
         fn take<'a>(c: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             if c.len() < n {
@@ -663,16 +672,18 @@ impl CheckPlan {
             1 => Some(digest_v(&mut cur)?),
             _ => return None,
         };
-        // An older variant for another artifact cannot supply a hit's
-        // dependencies. Discard it before allocating the variable-length
-        // argument, source, environment and dependency lists. A positive
-        // match must still pass full decoding and index validation.
-        if hit.is_some_and(|plan| {
-            plan.is_metadata_only != is_metadata_only
-                || plan.produced_rmeta_digest != produced_rmeta_digest
-                || plan.produced_stem != produced_stem
-        }) {
-            return None;
+        // Skip the vectors of arguments, sources and dependencies for
+        // unrelated variants before allocating them.
+        match interest {
+            PlanInterest::Enrich(plan)
+                if plan.is_metadata_only != is_metadata_only
+                    || plan.produced_rmeta_digest != produced_rmeta_digest
+                    || plan.produced_stem != produced_stem =>
+            {
+                return None;
+            }
+            PlanInterest::Upstream(stems) if !stems.contains(&produced_stem) => return None,
+            _ => (),
         }
         let profile_deps_rel = path_v(&mut cur)?;
         let program = path_v(&mut cur)?;
@@ -843,28 +854,61 @@ impl CheckPlan {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let raw = crate::wire::decompress_record(bytes, 16 << 20).ok()?;
-        Self::decode_raw(&raw, None)
+        Self::decode_raw(&raw, PlanInterest::All)
     }
 
-    fn decode_raw(raw: &[u8], hit: Option<&Self>) -> Option<Self> {
+    fn decode_raw(raw: &[u8], interest: PlanInterest<'_>) -> Option<Self> {
         let plan: Self = if raw.starts_with(CHECK_PLAN_BIN_MAGIC) {
-            Self::decode_bin(raw, hit)?
+            Self::decode_bin(raw, interest)?
         } else {
             serde_json::from_slice(raw).ok()?
         };
+        // Metadata rescue finds a record by its live file and digest.
+        // Only the stem of that same file may participate in dependency
+        // selection. Check this on both the binary and legacy paths.
+        let suffix = if plan.target_kind == "proc-macro" {
+            ".so"
+        } else {
+            ".rmeta"
+        };
+        if plan.produced_stem.is_empty()
+            || plan.produced_stem.contains('/')
+            || plan.produced_rmeta_name.strip_suffix(suffix) != Some(&plan.produced_stem)
+        {
+            return None;
+        }
         let expected = plan_version(&plan.env, &plan.required_overrides, &plan.args);
-        (plan.version == expected && hit.is_none_or(|h| h.can_enrich_from(&plan))).then_some(plan)
+        let matches = match interest {
+            PlanInterest::All => true,
+            PlanInterest::Enrich(hit) => hit.can_enrich_from(&plan),
+            PlanInterest::Upstream(wanted) => wanted.contains(&plan.produced_stem),
+        };
+        (plan.version == expected && matches).then_some(plan)
     }
 
     // A well-formed record found under a prefix can still belong to a
     // different target, compiler mode or set of structural inputs.
     fn decode_indexed(bytes: &[u8], key: &[u8], root: &Path) -> Option<Self> {
-        let raw = crate::wire::decompress_record(bytes, 16 << 20).ok()?;
-        Self::decode_indexed_raw(&raw, key, root, None)
+        Self::candidate(bytes, key, root, PlanInterest::All)
     }
 
-    fn decode_indexed_raw(raw: &[u8], key: &[u8], root: &Path, hit: Option<&Self>) -> Option<Self> {
-        let plan = Self::decode_raw(raw, hit)?;
+    fn candidate(
+        bytes: &[u8],
+        key: &[u8],
+        root: &Path,
+        interest: PlanInterest<'_>,
+    ) -> Option<Self> {
+        let raw = crate::wire::decompress_record(bytes, 16 << 20).ok()?;
+        Self::decode_indexed_raw(&raw, key, root, interest)
+    }
+
+    fn decode_indexed_raw(
+        raw: &[u8],
+        key: &[u8],
+        root: &Path,
+        interest: PlanInterest<'_>,
+    ) -> Option<Self> {
+        let plan = Self::decode_raw(raw, interest)?;
         let id = plan.plan_key_hash();
         let matches = match *key.first()? {
             SCOPE_WORKSPACE_V2 => key == plan_ws_key_v2(root, plan.is_clippy, &id),
@@ -1326,7 +1370,8 @@ fn prepare_check_plan(
             let replacing = key.as_slice() == repo_key;
             let raw = crate::wire::decompress_record(&bytes, 16 << 20).unwrap_or_default();
             if (replacing || recover_variants)
-                && let Some(prev) = CheckPlan::decode_indexed_raw(&raw, &key, &git_dir, Some(&plan))
+                && let Some(prev) =
+                    CheckPlan::decode_indexed_raw(&raw, &key, &git_dir, PlanInterest::Enrich(&plan))
             {
                 candidates.push(prev);
             }
@@ -1723,6 +1768,15 @@ impl GuardFile {
         path: &Path,
         stamps: &crate::stamps::StampCache,
     ) -> io::Result<Option<Digest>> {
+        self.current_and_source(path, stamps, None)
+    }
+
+    fn current_and_source(
+        &self,
+        path: &Path,
+        stamps: &crate::stamps::StampCache,
+        sources: Option<&mut SourceDigests>,
+    ) -> io::Result<Option<Digest>> {
         let meta = match self.check {
             GuardCheck::Link => {
                 return fs::read_link(path)
@@ -1735,6 +1789,17 @@ impl GuardFile {
             let link = fs::read_link(path)?;
             let digest = self.referent(path, fs::metadata(path), stamps)?;
             return Ok(Self::with_link(digest, Some(link.as_os_str().as_bytes())));
+        }
+        // Attribute guards on ordinary source files already obtained
+        // the exact stamp a second metadata call would provide. Keep
+        // only cached bytes here. A cache miss still needs the usual
+        // race-checked read, if this plan survives the other guards.
+        if let Some(cache) = sources
+            && let Ok(file) = &meta
+            && file.is_file()
+            && let Some(digest) = stamps.get(&Stamp::of(file))
+        {
+            cache.insert(self.rel_path.as_os_str().to_owned(), Some(digest));
         }
         self.referent(path, meta, stamps)
     }
@@ -1987,7 +2052,7 @@ pub fn adopt_plans_after_whole_build_restore(
     let now = now_secs();
     let stamps = store.stamps();
     let empty_bufs = BTreeMap::new();
-    let mut src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
+    let mut src_cache = SourceDigests::new();
     let mut best: HashMap<(bool, [u8; 16]), CheckPlan> = HashMap::new();
     let mut shared = SharedGuards::default();
     // O(1) point lookup per restored `.rmeta` via `SCOPE_REPO_BY_RMETA` —
@@ -5265,8 +5330,15 @@ impl PlanLookup {
             })
     }
 
-    fn decode(&mut self, blob: &[u8], key: &[u8], root: &Path, now: u64) -> Option<CheckPlan> {
-        let Some(plan) = CheckPlan::decode_indexed(blob, key, root) else {
+    fn decode(
+        &mut self,
+        blob: &[u8],
+        key: &[u8],
+        root: &Path,
+        now: u64,
+        interest: PlanInterest<'_>,
+    ) -> Option<CheckPlan> {
+        let Some(plan) = CheckPlan::candidate(blob, key, root, interest) else {
             self.rejected += 1;
             return None;
         };
@@ -5302,6 +5374,24 @@ fn lookup_workspace_plans(
     want_clippy: bool,
     editor_buffers: &BTreeMap<PathBuf, String>,
 ) -> (Vec<LoadedPlan>, PlanLookup) {
+    lookup_candidates(
+        store,
+        workspace_root,
+        effective_target,
+        want_clippy,
+        editor_buffers,
+        None,
+    )
+}
+
+fn lookup_candidates(
+    store: &Store,
+    workspace_root: &Path,
+    effective_target: &Path,
+    want_clippy: bool,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+    stems: Option<&HashSet<String>>,
+) -> (Vec<LoadedPlan>, PlanLookup) {
     let now = now_secs();
     let stamps = store.stamps();
     let git_dir = crate::ra::git_common_dir(workspace_root);
@@ -5318,10 +5408,13 @@ fn lookup_workspace_plans(
         ..PlanLookup::default()
     };
     let mut local_records = HashSet::new();
-    let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut has_obj_cache: HashMap<Digest, bool> = HashMap::new();
     let mut best: HashMap<([u8; 16], String, Option<Digest>), LoadedPlan> = HashMap::new();
-    let mut shared = SharedGuards::default();
+    let mut shared = SharedGuards {
+        // Editor buffers take precedence over every file on disk.
+        cache_source_stamps: editor_buffers.is_empty(),
+        ..SharedGuards::default()
+    };
     // Rank while decoding so that the next variant can reuse the space
     // occupied by a losing plan and its transitive dependencies.
     let mut metadata = LiveMetadata::default();
@@ -5352,7 +5445,7 @@ fn lookup_workspace_plans(
                 workspace_root,
                 stamps,
                 editor_buffers,
-                &mut live_src_cache,
+                &mut shared.sources,
             );
         let keep_digest_slot = guards_valid
             && sources_match
@@ -5411,6 +5504,7 @@ fn lookup_workspace_plans(
             }
         }
     };
+    let interest = stems.map_or(PlanInterest::All, PlanInterest::Upstream);
     let local = lookup.entries(
         store,
         &plan_ws_prefix_v2(workspace_root, want_clippy),
@@ -5418,7 +5512,7 @@ fn lookup_workspace_plans(
     );
     lookup.local = local.len();
     for (key, blob) in local.into_iter().flatten() {
-        if let Some(plan) = lookup.decode(&blob, &key, workspace_root, now) {
+        if let Some(plan) = lookup.decode(&blob, &key, workspace_root, now, interest) {
             // A compiler writes one encoded record under both keys. A
             // local copy wins every tie, except that a relocated copy
             // may pass the guard for a missing gitignored Cargo.lock.
@@ -5448,7 +5542,7 @@ fn lookup_workspace_plans(
         };
         lookup.repo = blobs.len();
         for (key, blob) in blobs.into_iter().flatten() {
-            if let Some(plan) = lookup.decode(&blob, &key, git_dir, now) {
+            if let Some(plan) = lookup.decode(&blob, &key, git_dir, now, interest) {
                 if workspace_root.join(&plan.crate_root).is_file()
                     && workspace_root.join(&plan.package_manifest).is_file()
                 {
@@ -5503,6 +5597,8 @@ pub(crate) fn watched_env_valid(watched: &WatchedEnv, compiler_env: &[(Vec<u8>, 
 /// across all of them. Keep each kind separate within this root.
 #[derive(Default)]
 pub(crate) struct SharedGuards {
+    cache_source_stamps: bool,
+    sources: SourceDigests,
     cargo_env: Option<Digest>,
     compiler: Option<(OsString, Option<[u64; 4]>)>,
     contents: HashMap<OsString, Option<Digest>>,
@@ -5615,7 +5711,16 @@ impl SharedGuards {
         if let Some(&actual) = values.get(name) {
             return Ok(actual);
         }
-        let actual = guard.current(&root.join(&guard.rel_path), stamps)?;
+        let copy_source = self.cache_source_stamps
+            && guard.check == GuardCheck::Attributes
+            && count < Self::MAX_NAMES
+            && name == guard.rel_path.as_os_str()
+            && name.len() <= Self::MAX_NAME_BYTES - self.name_bytes;
+        let actual = guard.current_and_source(
+            &root.join(&guard.rel_path),
+            stamps,
+            copy_source.then_some(&mut self.sources),
+        )?;
         // Bound both the table and the path storage. Oversize loads still
         // check each uncached guard, and retain hits up to the bound.
         if count < Self::MAX_NAMES && name.len() <= Self::MAX_NAME_BYTES - self.name_bytes {
@@ -5976,19 +6081,21 @@ fn refresh_fresh_plans(
     store.flush_fresh_plans(&mut pending);
 }
 
+type SourceDigests = HashMap<OsString, Option<Digest>>;
+
 fn plan_sources_changed_cached(
     plan: &CheckPlan,
     workspace_root: &Path,
     stamps: &crate::stamps::StampCache,
     editor_buffers: &BTreeMap<PathBuf, String>,
-    cache: &mut HashMap<PathBuf, Option<Digest>>,
+    cache: &mut SourceDigests,
 ) -> bool {
     for src in &plan.sources {
-        let cur = if let Some(&hit) = cache.get(&src.rel_path) {
+        let cur = if let Some(&hit) = cache.get(src.rel_path.as_os_str()) {
             hit
         } else {
             let d = live_file_digest(workspace_root, &src.rel_path, stamps, editor_buffers);
-            cache.insert(src.rel_path.clone(), d);
+            cache.insert(src.rel_path.as_os_str().to_owned(), d);
             d
         };
         if cur != Some(src.digest) {
@@ -6769,12 +6876,13 @@ fn try_direct_diag(
             }
         }
         if !wanted.is_empty() {
-            let upstream = load_workspace_plans(
+            let (upstream, _) = lookup_candidates(
                 store,
                 workspace_root,
                 &effective_target,
                 false,
                 editor_buffers,
+                Some(&wanted),
             );
             loaded.extend(upstream.into_iter().filter(|p| {
                 !p.plan.test_profile()
@@ -10588,6 +10696,47 @@ mod tests {
     }
 
     #[test]
+    fn upstream_plans_filter_by_artifact_and_check_the_complete_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let plan = example_plan(ws);
+        let wanted = HashSet::from([plan.produced_stem.clone()]);
+        let lookup = |bytes: &[u8], key: &[u8]| {
+            CheckPlan::candidate(bytes, key, ws, PlanInterest::Upstream(&wanted))
+        };
+        for (kind, ext, suffix) in [
+            ("lib", "rmeta", ""),
+            ("lib", "rmeta", "4"),
+            ("proc-macro", "so", ""),
+            ("proc-macro", "so", "4"),
+        ] {
+            let mut candidate = plan.clone();
+            candidate.target_kind = kind.to_owned();
+            candidate.produced_stem.push_str(suffix);
+            candidate.produced_rmeta_name = format!("{}.{ext}", candidate.produced_stem);
+            let key = plan_ws_key_v2(ws, false, &candidate.plan_key_hash());
+            let mut inconsistent = candidate.clone();
+            inconsistent.produced_rmeta_name.push('0');
+            assert!(CheckPlan::decode(&inconsistent.encode().unwrap()).is_none());
+            let legacy = serde_json::to_vec(&inconsistent).unwrap();
+            assert!(CheckPlan::decode(&zstd::bulk::compress(&legacy, 1).unwrap()).is_none());
+            let bin = candidate.encode().unwrap();
+            let raw = serde_json::to_vec(&candidate).unwrap();
+            let json = zstd::bulk::compress(&raw, 1).unwrap();
+            for blob in [&bin, &json] {
+                assert!(CheckPlan::decode_indexed(blob, &key, ws).is_some());
+                assert_eq!(lookup(blob, &key).is_some(), suffix.is_empty());
+                let mut wrong = key;
+                wrong[49] ^= 1;
+                assert!(lookup(blob, &wrong).is_none());
+                let mut raw = crate::wire::decompress_record(blob, 16 << 20).unwrap();
+                raw.pop();
+                assert!(lookup(&zstd::bulk::compress(&raw, 1).unwrap(), &key).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn check_plan_rejects_older_integration_environments_only() {
         let tmp = tempfile::tempdir().unwrap();
         for version in [CHECK_PLAN_VERSION, DIAG_OVERRIDE_EPOCH] {
@@ -10707,7 +10856,7 @@ mod tests {
             let matching = |key: &[u8], hit: &CheckPlan| {
                 let raw = crate::wire::decompress_record(&bytes, 16 << 20).unwrap();
                 assert_eq!(CheckPlan::recorded_at_raw(&raw), previous.recorded_at_secs);
-                CheckPlan::decode_indexed_raw(&raw, key, ws, Some(hit))
+                CheckPlan::decode_indexed_raw(&raw, key, ws, PlanInterest::Enrich(hit))
             };
             let source = matching(&key, &hit).unwrap();
             assert_eq!(source.captured_inc_mark, previous.captured_inc_mark);
@@ -11156,6 +11305,78 @@ mod tests {
             let program = resolve_program_path(OsStr::new(spelling), tmp.path(), &env);
             assert_eq!(Command::new(program).output().unwrap().stdout, b"rustc\n");
         }
+    }
+
+    #[test]
+    fn guarded_sources_use_exact_paths_and_honor_unsaved_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = Store::at(root.join("store")).unwrap();
+        let stamps = store.stamps();
+        let mut plan = example_plan(&root);
+        if let Some(value) = env::var_os("CARGO_INCREMENTAL") {
+            plan.env
+                .push((b"CARGO_INCREMENTAL".to_vec(), value.as_bytes().to_vec()));
+        }
+        plan.program = std::env::current_exe().unwrap();
+        plan.rustc_stamp = program_stamp(&plan.program).unwrap();
+        let source = root.join(&plan.crate_root);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "first").unwrap();
+        let digest = digest_file_fast(&source, stamps).unwrap();
+        plan.sources[0].digest = digest;
+        let mut guard = GuardFile {
+            rel_path: plan.crate_root.clone(),
+            check: GuardCheck::Attributes,
+            digest: None,
+        };
+        guard.digest = guard.current(&source, stamps).unwrap();
+        plan.guard_files.push(guard.clone());
+        let mut shared = SharedGuards {
+            cache_source_stamps: true,
+            ..SharedGuards::default()
+        };
+        assert_eq!(shared.current(&guard, &root, stamps).unwrap(), guard.digest);
+        assert_eq!(
+            shared.sources.get(plan.crate_root.as_os_str()),
+            Some(&Some(digest))
+        );
+        let mut missing = plan.clone();
+        missing.sources[0].rel_path.push("");
+        assert!(plan_sources_changed_cached(
+            &missing,
+            &root,
+            stamps,
+            &BTreeMap::new(),
+            &mut shared.sources
+        ));
+        assert!(!plan_sources_changed_cached(
+            &plan,
+            &root,
+            stamps,
+            &BTreeMap::new(),
+            &mut shared.sources
+        ));
+        std::os::unix::fs::symlink(&source, root.join("alias.rs")).unwrap();
+        guard.rel_path = "alias.rs".into();
+        assert!(shared.current(&guard, &root, stamps).unwrap().is_some());
+        assert!(!shared.sources.contains_key(OsStr::new("alias.rs")));
+
+        store_check_plan(&store, &root, &plan);
+        let matches = |buffers| {
+            let loaded = load_workspace_plans(&store, &root, &root.join("target"), false, &buffers);
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].guard_failure, None);
+            loaded[0].sources_match
+        };
+        assert!(matches(BTreeMap::new()));
+        assert!(!matches(BTreeMap::from([(
+            source.clone(),
+            "unsaved".into()
+        )])));
+        fs::write(&source, "second").unwrap();
+        assert!(!matches(BTreeMap::new()));
+        assert!(matches(BTreeMap::from([(source, "first".into())])));
     }
 
     #[test]
@@ -11806,6 +12027,14 @@ mod tests {
             !seen.iter().any(|p| p.plan.crate_name == "foreign"),
             "metadata rescue must match the live artifact path"
         );
+        foreign.profile_deps_rel = plan.profile_deps_rel.clone();
+        foreign.produced_stem.push('b');
+        store.put_check_plans(&[(&key, &foreign.encode().unwrap())]);
+        let seen = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
+        assert!(
+            !seen.iter().any(|p| p.plan.crate_name == "foreign"),
+            "the artifact name and stem must identify the same dependency"
+        );
         store.put_check_plans(&[(&key, &plan.encode().unwrap())]);
         let rescued = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
         assert!(
@@ -11815,6 +12044,24 @@ mod tests {
             "SCOPE_REPO_BY_RMETA must rescue evicted live `.rmeta` plan in O(1)"
         );
 
+        // Clippy can need only one of many ordinary rustc artifacts.
+        // Its filtered lookup must still rescue the matching live variant.
+        let filtered = |stem: &str| {
+            lookup_candidates(
+                &store,
+                &ws,
+                &target,
+                false,
+                &empty_bufs,
+                Some(&HashSet::from([stem.to_owned()])),
+            )
+            .0
+        };
+        assert!(filtered("libother").is_empty());
+        let selected = filtered(&plan.produced_stem);
+        assert_eq!(selected.len(), rescued.len());
+        assert!(selected.iter().any(|p| p.live_rmeta_matches));
+
         // Identical repository and workspace records compete again when
         // the lockfile goes missing. Only the repository copy may match.
         store_check_plan(&store, &ws, &plan);
@@ -11823,6 +12070,13 @@ mod tests {
         assert!(!local[0].relocated && local[0].guard_failure.is_none());
         fs::remove_file(ws.join("Cargo.lock")).unwrap();
         let fallback = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
+        let selected = filtered(&plan.produced_stem);
+        assert_eq!(selected.len(), fallback.len());
+        assert!(
+            selected
+                .iter()
+                .any(|p| p.relocated && p.guard_failure.is_none())
+        );
         assert!(
             fallback
                 .iter()

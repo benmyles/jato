@@ -32,6 +32,8 @@ Keep one target per active checkout, including any project `[build] target-dir` 
 
 ## Read a diagnostic result
 
+If a direct Clippy check disagrees with the full run, record whether a local dependency was patched or renamed and whether another package uses the same library name. Keep the selected package names and target flags with the report.
+
 `jato diag` uses recorded compiler commands in an isolated overlay. No filenames selects edited Rust files known to Git. Pass explicit paths for file coverage. `-p PKG` and `--workspace` select libraries and binaries by default. Use `--all-targets` for tests, examples and benches. Keep workspace scope separate from a file selection.
 
 - For quick feedback use `jato diag --no-fallback --errors-only FILE...`. Exit 2 means the check is incomplete. Follow it once with `jato diag FILE...` or the corresponding Cargo-backed command. A missing CheckPlan means Jato lacks a verified compiler invocation for the requested scope.
