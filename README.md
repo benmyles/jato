@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Large restores in 0.22.105
+
+Jato looks up each distinct object once when restoring a large build. It now allocates less memory for the paths and reuses the lookup slot for each copy of a file. Every destination keeps its own path and permissions. The existing cache format and verification settings carry over.
+
 ## Temporary files and socket availability in 0.22.104
 
 When a test, compiler or build script checks a missing file and then creates and removes it, that first lookup still matters. Jato checks the name again before reuse. It also distinguishes an exclusive create from a write that can replace an existing file. A file with identical contents can still change the result of an exclusive create.

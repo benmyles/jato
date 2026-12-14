@@ -7184,6 +7184,56 @@ fn compilations_finishing_together_in_one_build_are_all_stored() {
 }
 
 #[test]
+fn a_large_restore_keeps_all_paths_for_repeated_objects() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            for i in 0..513 {
+                let data = if i % 7 == 0 { 42 } else { i };
+                std::fs::write(dir.join(format!("leaf-{i:03}")), data.to_string()).unwrap();
+            }
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/leaf-511"))); }"#,
+    );
+    p.run(&["build"]);
+    let target = p.root.join("target");
+    let dir = ignore::WalkBuilder::new(&target)
+        .standard_filters(false)
+        .build()
+        .flatten()
+        .find(|e| e.file_name() == "leaf-000")
+        .unwrap()
+        .into_path()
+        .parent()
+        .unwrap()
+        .to_owned();
+    p.clean();
+    let hits = p.count("build_hit");
+    p.run(&["build"]);
+    assert_eq!(p.count("build_hit"), hits + 1);
+    for i in 0..513 {
+        let want = if i % 7 == 0 { 42 } else { i };
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("leaf-{i:03}"))).unwrap(),
+            want.to_string()
+        );
+    }
+    assert_eq!(
+        success(&mut Command::new(target.join("debug/app"))).stdout,
+        b"42"
+    );
+}
+
+#[test]
 fn a_damaged_or_missing_object_is_compiled_again() {
     if !observes() {
         return;

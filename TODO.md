@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Group repeated object digests by lookup slot and format each raw or packed path in one allocation. Exercise a large restore with unique and repeated files.
+- [ ] Measure object lookup separately from writing and publishing on large real workspaces under storage contention.
+
 - [x] Keep failed write opens, exclusive creation and missing temporary paths in compiler, script and test records. Check an identical preexisting target file separately.
 - [x] Preserve prior directory existence when a script writes inside it. Check both directions on a clean target and carry the condition across Cargo selections.
 - [x] Recheck self-bound Unix stream socket names before replay. Detect listeners and unconnected datagrams. Test delivery to a service named like a Jato supervisor.

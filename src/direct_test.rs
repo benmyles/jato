@@ -2966,15 +2966,6 @@ fn build_unit_fingerprint(
     Some(*h.finalize().as_bytes())
 }
 
-fn fp_hex(fp: &Digest) -> String {
-    let mut s = String::with_capacity(64);
-    for b in fp {
-        use std::fmt::Write;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
 struct ReusedUnit {
     primary_path: PathBuf,
     rmeta_path: Option<PathBuf>,
@@ -4749,8 +4740,8 @@ pub fn try_run_direct_test(
             if let Some(fp) = pre_fp {
                 let stem_out = overlay_deps.join(&plan.produced_stem);
                 let local_unit = overlay_cache.join(&plan.produced_stem);
-                let hex = fp_hex(&fp);
-                let shared_unit = shared_root.join(&hex[..2]).join(&hex);
+                let hex = blake3::Hash::from(fp).to_hex();
+                let shared_unit = shared_root.join(&hex[..2]).join(hex.as_str());
                 let reused = try_reuse_cached_unit(
                     &local_unit,
                     fp,
@@ -5299,8 +5290,8 @@ pub fn try_run_direct_test(
         });
         if let Some(fp) = fp {
             let local_unit = overlay_cache.join(&plan.produced_stem);
-            let hex = fp_hex(&fp);
-            let shared_unit = shared_root.join(&hex[..2]).join(&hex);
+            let hex = blake3::Hash::from(fp).to_hex();
+            let shared_unit = shared_root.join(&hex[..2]).join(hex.as_str());
             let _ = save_cached_unit(
                 &local_unit,
                 fp,

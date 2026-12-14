@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.105
+
+Format the full BLAKE3 digest on the stack and reserve the final path once. Reuse the same formatter for diagnostics, direct tests and remote objects. In a large restore, keep a slot per distinct digest, fill those slots in parallel and move each path on its last use. Checked both object layouts, a non-UTF-8 cache name and all 513 files of a Cargo build with repeated contents.
+
+On x86_64 Linux 7.3.4, Btrfs, 64 logical EPYC 9354 CPUs and Rust 1.100.1, alternated 16 pairs of optimized loops over 65,536 raw and packed object paths at load 72. The median fell from 60.45 to 4.64 ms. A separate allocation count fell from five to one per path. In a private Git project whose build script wrote 2,048 files of 16 KiB, eight alternating pairs with new targets and cloned caches gave mixed results at load 92–124. Median automatic restore time went from 747 to 391 ms and packed from 827 to 1,245 ms. Each build ran its program and verified a whole hit. Filesystem waits varied considerably.
+
+Repeated that dev build with two Cargo jobs and incremental compilation disabled, keeping each cache and clearing the target between runs. At load 70–73, 16 alternating pairs per layout gave median preparation of 6 ms on 0.22.104 and 4 ms on 0.22.105 in both layouts. Median wall time went from 172 to 144 ms in automatic mode and 144 to 131 ms in packed mode. The new version finished first in nine and ten pairs respectively. User CPU time fell in both layouts and system CPU time rose slightly.
+
+Inspected a private upgrade from 0.22.74 to 0.22.104. The two metadata compilations made different temporary `rmeta` directories under the same output directory. Recording their absence changed the input keys and correctly left the exact eviction repeat count at zero.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 287 unit tests, 327 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-14 · Jato 0.22.104
 
 A test, procedural macro or build script can check a missing file, use the name and remove it. Earlier records dropped the first observation. In private Cargo projects with separate caches and targets, exclusive creation, directory creation, links and no-replace moves produced 12 stale successes in 20 cases. A further 21 of 28 checks of probes and failed opens failed on a prototype that handled exclusive creation alone. After preserving both observations, all 48 matched plain Cargo. The observer skips ignored paths before checking conditional writes and reuses the first metadata lookup.

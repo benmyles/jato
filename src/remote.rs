@@ -136,7 +136,7 @@ impl Remote {
 
     /// Fetch the list of candidate entry keys recorded for `recipe` (newest first).
     pub fn recipe_keys(&self, recipe: &Digest) -> Result<Vec<Digest>> {
-        let hex = hex_of(recipe);
+        let hex = blake3::Hash::from(*recipe).to_hex();
         let rel = format!("v1/recipes/{}/{hex}", &hex[..2]);
         let Some(bytes) = self.get_bytes(&rel, MAX_HTTP_RECIPE_BYTES)? else {
             return Ok(Vec::new());
@@ -158,7 +158,7 @@ impl Remote {
 
     /// Fetch and decompress a remote entry (`manifest` + `detail` + `cost_ms`).
     pub fn fetch_entry(&self, key: &Digest) -> Result<Option<RemoteEntry>> {
-        let hex = hex_of(key);
+        let hex = blake3::Hash::from(*key).to_hex();
         let rel = format!("v1/entries/{}/{hex}.zst", &hex[..2]);
         let Some(compressed) = self.get_bytes(&rel, MAX_HTTP_ENTRY_BYTES)? else {
             return Ok(None);
@@ -185,7 +185,7 @@ impl Remote {
         expected_size: u64,
         keep_packed: bool,
     ) -> Result<Option<(PathBuf, u64, u64, bool)>> {
-        let hex = hex_of(digest);
+        let hex = blake3::Hash::from(*digest).to_hex();
         let rel = format!("v1/objects/{}/{hex}.zst", &hex[..2]);
         let Some(mut reader) = self.open_stream(&rel)? else {
             return Ok(None);
@@ -281,7 +281,7 @@ impl Remote {
             }
         }
         // Upload the entry frame (zstd-compressed).
-        let key_hex = hex_of(key);
+        let key_hex = blake3::Hash::from(*key).to_hex();
         let entry_rel = format!("v1/entries/{}/{key_hex}.zst", &key_hex[..2]);
         if !self.exists(&entry_rel)? {
             let frame = encode_entry_frame(cost_ms, manifest_bytes, detail)?;
@@ -294,7 +294,7 @@ impl Remote {
     }
 
     fn push_object(&self, local_dir: &Path, digest: &Digest) -> Result<()> {
-        let hex = hex_of(digest);
+        let hex = blake3::Hash::from(*digest).to_hex();
         let rel = format!("v1/objects/{}/{hex}.zst", &hex[..2]);
         if self.exists(&rel)? {
             return Ok(());
@@ -314,8 +314,8 @@ impl Remote {
     }
 
     fn record_recipe_key(&self, recipe: &Digest, key: &Digest) -> Result<()> {
-        let hex = hex_of(recipe);
-        let key_hex = hex_of(key);
+        let hex = blake3::Hash::from(*recipe).to_hex();
+        let key_hex = blake3::Hash::from(*key).to_hex();
         let rel = format!("v1/recipes/{}/{hex}", &hex[..2]);
         match &self.backend {
             Backend::File(root) => {
@@ -419,10 +419,6 @@ impl Remote {
             } => http_put(host, *port, prefix, rel, token.as_deref(), reader, len),
         }
     }
-}
-
-fn hex_of(d: &Digest) -> String {
-    blake3::Hash::from(*d).to_hex().to_string()
 }
 
 fn parse_hex_digest(s: &str) -> Option<Digest> {
@@ -788,7 +784,7 @@ mod tests {
         let remote = Remote::parse(tmp.path().to_str().unwrap()).unwrap();
         let bytes = b"compiled object";
         let digest = *blake3::hash(bytes).as_bytes();
-        let hex = hex_of(&digest);
+        let hex = blake3::Hash::from(digest).to_hex();
         let rel = format!("v1/objects/{}/{hex}.zst", &hex[..2]);
         let compressed = zstd::encode_all(bytes.as_slice(), 1).unwrap();
         remote.put_bytes(&rel, &compressed).unwrap();

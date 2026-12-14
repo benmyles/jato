@@ -3880,15 +3880,6 @@ fn diag_unit_fingerprint(
     Some(*h.finalize().as_bytes())
 }
 
-fn diag_fp_hex(fp: &Digest) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(64);
-    for b in fp {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
 fn try_reuse_cached_rmeta(
     meta_path: &Path,
     rmeta_src: &Path,
@@ -4031,7 +4022,7 @@ fn save_cached_rmeta(
     //    buffers), also publish into `<cache>/diag/shared/` so sibling worktrees
     //    at the same upstream content reflink it in <1 ms!
     if portable {
-        let hex = diag_fp_hex(&fp);
+        let hex = blake3::Hash::from(fp).to_hex();
         let shard = shared_root.join(&hex[..2]);
         let shared_rmeta = shard.join(format!("{hex}.rmeta"));
         let shared_meta = shard.join(format!("{hex}.meta"));
@@ -4156,7 +4147,7 @@ fn save_cached_verdict(
         && !scan::names_path(raw_stderr, work_bytes)
         && !scan::names_path(raw_stderr, target_bytes);
     if portable {
-        let hex = diag_fp_hex(&fp);
+        let hex = blake3::Hash::from(fp).to_hex();
         let shard = shared_root.join(&hex[..2]);
         let shared_verdict = shard.join(format!("{hex}.verdict"));
         // Refresh a damaged record or one whose extra sources changed.
@@ -7196,7 +7187,7 @@ fn try_direct_diag(
                         if editor_overlay.is_some() {
                             return None;
                         }
-                        let hex = diag_fp_hex(&fp);
+                        let hex = blake3::Hash::from(fp).to_hex();
                         let shard = shared_rmeta_root.join(&hex[..2]);
                         try_reuse_cached_rmeta(
                             &shard.join(format!("{hex}.meta")),
@@ -7234,7 +7225,7 @@ fn try_direct_diag(
                         if editor_overlay.is_some() {
                             return None;
                         }
-                        let hex = diag_fp_hex(&fp);
+                        let hex = blake3::Hash::from(fp).to_hex();
                         let shard = shared_rmeta_root.join(&hex[..2]);
                         try_reuse_cached_verdict(
                             &shard.join(format!("{hex}.verdict")),
@@ -7276,7 +7267,7 @@ fn try_direct_diag(
                                 if editor_overlay.is_some() {
                                     return None;
                                 }
-                                let hex = diag_fp_hex(&fp);
+                                let hex = blake3::Hash::from(fp).to_hex();
                                 let shard = shared_rmeta_root.join(&hex[..2]);
                                 try_reuse_cached_rmeta(
                                     &shard.join(format!("{hex}.meta")),
@@ -9549,7 +9540,7 @@ mod tests {
         let store = Store::open_at(root.join("store")).unwrap();
         let shared = root.join("shared");
         let fp = [42; 32];
-        let hex = diag_fp_hex(&fp);
+        let hex = blake3::Hash::from(fp).to_hex();
         let file = shared.join(&hex[..2]).join(format!("{hex}.rmeta"));
         let sidecar = file.with_extension("meta");
         let dest = root.join("restored/lib.rmeta");

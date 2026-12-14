@@ -1088,24 +1088,19 @@ fn stage_copy(
     Ok(temp)
 }
 
-fn hex(digest: &Digest) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
 pub(crate) fn object_path(dir: &Path, digest: &Digest, packed: bool) -> PathBuf {
-    let name = hex(digest);
-    let mut path = dir.join("objects");
-    path.push(&name[..2]);
-    path.push(if packed {
-        format!("{}.zst", &name[2..])
-    } else {
-        name[2..].to_owned()
-    });
+    let hex = blake3::Hash::from(*digest).to_hex();
+    // Two digits name the shard. The rest name the file. Reserve both
+    // separators and the optional extension before copying the cache root.
+    let mut path =
+        PathBuf::with_capacity(dir.as_os_str().len() + b"/objects//.zst".len() + hex.len());
+    path.push(dir);
+    path.push("objects");
+    path.push(&hex[..2]);
+    path.push(&hex[2..]);
+    if packed {
+        path.as_mut_os_string().push(".zst");
+    }
     path
 }
 
@@ -3670,62 +3665,76 @@ impl Store {
             };
         let mut sources: Vec<Work<'_>> = Vec::with_capacity(todo.len());
         if tree && todo.len() >= 256 {
-            let mut unique_digests: Vec<(Digest, bool)> = Vec::with_capacity(todo.len());
-            let mut seen_digests: HashMap<Digest, usize> = HashMap::with_capacity(todo.len());
-            for &i in &todo {
-                let out = &manifest.outputs[i];
-                let may_pack = out.encoding == Encoding::Raw && out.size >= CLONE_FLOOR;
-                seen_digests.entry(out.digest).or_insert_with(|| {
-                    let idx = unique_digests.len();
-                    unique_digests.push((out.digest, may_pack));
-                    idx
-                });
+            // Remember the slot of each output once. Fill distinct slots
+            // in place and move each path out on its last use. In a large
+            // build most objects occur just once.
+            struct Object<'a> {
+                digest: &'a Digest,
+                may_pack: bool,
+                last: usize,
+                found: Option<(PathBuf, bool)>,
             }
-            type FoundObj = (Digest, Option<(PathBuf, bool)>);
+            let mut unique = Vec::with_capacity(todo.len());
+            let mut slots = Vec::with_capacity(todo.len());
+            {
+                let mut seen = HashMap::with_capacity(todo.len());
+                for &i in &todo {
+                    let out = &manifest.outputs[i];
+                    let slot = *seen.entry(&out.digest).or_insert_with(|| {
+                        let slot = unique.len();
+                        unique.push(Object {
+                            digest: &out.digest,
+                            may_pack: out.encoding == Encoding::Raw && out.size >= CLONE_FLOOR,
+                            last: i,
+                            found: None,
+                        });
+                        slot
+                    });
+                    unique[slot].last = i;
+                    slots.push(slot);
+                }
+            }
             let dir = &self.dir;
-            let threads = most.clamp(2, 24).min(unique_digests.len());
-            let each = unique_digests.len().div_ceil(threads);
-            let found_lanes: Vec<io::Result<Vec<FoundObj>>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = unique_digests
-                    .chunks(each)
+            let threads = most.clamp(2, 24).min(unique.len());
+            let each = unique.len().div_ceil(threads);
+            let complete = std::thread::scope(|scope| -> io::Result<bool> {
+                let handles: Vec<_> = unique
+                    .chunks_mut(each)
                     .map(|chunk| {
-                        scope.spawn(move || {
-                            let mut out = Vec::with_capacity(chunk.len());
-                            for &(digest, may_pack) in chunk {
-                                out.push((digest, find_obj(dir, &digest, may_pack)?));
+                        scope.spawn(move || -> io::Result<bool> {
+                            for object in chunk {
+                                object.found = find_obj(dir, object.digest, object.may_pack)?;
+                                if object.found.is_none() {
+                                    return Ok(false);
+                                }
                             }
-                            Ok(out)
+                            Ok(true)
                         })
                     })
                     .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err(io::Error::other("object lookup failed")))
-                    })
-                    .collect()
-            });
-            let mut located: HashMap<Digest, (PathBuf, bool)> =
-                HashMap::with_capacity(unique_digests.len());
-            for lane in found_lanes {
-                for (digest, found) in lane? {
-                    match found {
-                        Some(pair) => {
-                            located.insert(digest, pair);
-                        }
-                        None => {
-                            if self.entry_still_present(&candidate.key) {
-                                *damaged = true;
-                            }
-                            return Ok(None);
-                        }
-                    }
+                let mut complete = true;
+                for handle in handles {
+                    complete &= handle
+                        .join()
+                        .map_err(|_| io::Error::other("object lookup failed"))??;
                 }
+                Ok(complete)
+            })?;
+            if !complete {
+                if self.entry_still_present(&candidate.key) {
+                    *damaged = true;
+                }
+                return Ok(None);
             }
-            for &i in &todo {
+            for (&i, slot) in todo.iter().zip(slots) {
                 let out = &manifest.outputs[i];
-                let (source, packed) = located[&out.digest].clone();
+                let object = &mut unique[slot];
+                let (source, packed) = if object.last == i {
+                    object.found.take()
+                } else {
+                    object.found.clone()
+                }
+                .expect("every object located before placement");
                 sources.push(Work {
                     at: i,
                     output: out,
@@ -6238,6 +6247,28 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_names_keep_all_digest_bytes_and_the_literal_cache_root() {
+        use std::os::unix::ffi::OsStrExt;
+        let digest = std::array::from_fn(|i| (i * 17 + 3) as u8);
+        let expected = "objects/03/1425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112";
+        assert_eq!(
+            blake3::Hash::from(digest).to_string(),
+            expected[8..].replace('/', "")
+        );
+        for root in [b"".as_slice(), b"/", b"a b/", b"/cache/\xff.root", b"rel//"] {
+            let dir = Path::new(std::ffi::OsStr::from_bytes(root));
+            assert_eq!(
+                object_path(dir, &digest, false).as_os_str(),
+                dir.join(expected).as_os_str()
+            );
+            assert_eq!(
+                object_path(dir, &digest, true).as_os_str(),
+                dir.join(format!("{expected}.zst")).as_os_str()
+            );
+        }
+    }
 
     #[test]
     fn concurrent_ranked_state_publishers_respect_the_recipe_limit() {
