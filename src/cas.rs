@@ -866,7 +866,7 @@ pub enum RecordIndex<'a> {
         env_tag: Digest,
         kind: u8,
         selected: Option<&'a TestSelection>,
-        exec: Option<&'a PlanWrite>,
+        exec: Option<&'a [u8]>,
         only_there: Option<&'a str>,
     },
     State {
@@ -3406,6 +3406,42 @@ impl Store {
         self.env.recent_txnid()
     }
 
+    /// The restore started with no target. Another process may have
+    /// created one while we verified or staged the objects. Check it as
+    /// an occupied target before creating any output or replacing a link.
+    fn lock_new_target(
+        &mut self,
+        manifest: &Manifest,
+        roots: &Roots,
+        profiles: &crate::target_lock::Profiles,
+        leave: Option<&[bool]>,
+    ) -> Result<Option<crate::target_lock::CargoLocks>> {
+        let Some(target) = roots.path(crate::roots::TARGET) else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return Ok(None),
+        }
+        let locks = profiles.lock(target)?;
+        let files = || {
+            manifest
+                .outputs
+                .iter()
+                .filter(|out| out.root == crate::roots::TARGET)
+                .map(|out| out.path.as_path())
+        };
+        if crate::target_cleanup::check_parents(Some(target), files()).is_err()
+            || files().any(|rel| target.join(rel).is_symlink())
+            || !manifest.removals_hold(roots)
+            || !manifest.target_holds(roots, self, leave)
+        {
+            return Ok(None);
+        }
+        Ok(Some(locks))
+    }
+
     /// Write a result's files where they belong here and return what the
     /// command printed. None if an object is gone or damaged, or the result
     /// names a root this command lacks; nothing is left behind in that case
@@ -3806,16 +3842,22 @@ impl Store {
         } else {
             None
         };
-        if target_missing && let (Some(profiles), Some(target)) = (&profiles, target_root) {
-            let dir = staging_target.as_deref().unwrap_or(target);
-            cargo_locks = match profiles.lock(dir) {
-                Ok(locks) => locks,
-                Err(e) => {
-                    if let Some(stage) = &staging_target {
+        if target_missing && let Some(profiles) = &profiles {
+            cargo_locks = if let Some(stage) = &staging_target {
+                match profiles.lock(stage) {
+                    Ok(locks) => locks,
+                    Err(e) => {
                         let _ = fs::remove_dir_all(stage);
+                        return Err(e.into());
                     }
-                    return Err(e.into());
                 }
+            } else {
+                let Some(locks) =
+                    self.lock_new_target(manifest, roots, profiles, leave.as_deref())?
+                else {
+                    return Ok(None);
+                };
+                locks
             };
         }
         if let Some(staging_dir) = &staging_target {
@@ -4040,19 +4082,17 @@ impl Store {
             && let Err(e) = fs::rename(staging_dir, target)
         {
             if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) {
-                if let Some(profiles) = &profiles {
-                    cargo_locks = match profiles.lock(target) {
-                        Ok(locks) => locks,
-                        Err(e) => {
+                let profiles = profiles
+                    .as_ref()
+                    .expect("only tree restores stage a target");
+                cargo_locks =
+                    match self.lock_new_target(manifest, roots, profiles, leave.as_deref()) {
+                        Ok(Some(locks)) => locks,
+                        result => {
                             give_up(&staged, &staging_target);
-                            return Err(e.into());
+                            return result.map(|_| None);
                         }
                     };
-                }
-                if !manifest.target_holds(roots, self, leave.as_deref()) {
-                    give_up(&staged, &staging_target);
-                    return Ok(None);
-                }
                 let mut fallback_ok = true;
                 for &at in &todo {
                     let out = &manifest.outputs[at];
@@ -4933,6 +4973,12 @@ impl Store {
             }
             _ => None,
         };
+        let launch = match secondary {
+            RecordIndex::Build {
+                exec: Some(bytes), ..
+            } => Some(crate::direct_exec::seal(&key, record, bytes)),
+            _ => None,
+        };
         let write_secondary = |tx: &mut crate::mdbx::RwTxn<'_>| match secondary {
             RecordIndex::Plans(plans) => self.write_plans(tx, plans),
             #[cfg(target_os = "linux")]
@@ -4968,7 +5014,6 @@ impl Store {
             RecordIndex::Build {
                 env_tag,
                 kind,
-                exec,
                 only_there,
                 ..
             } => {
@@ -4989,8 +5034,13 @@ impl Store {
                         kind,
                         now(),
                     )?;
-                    if let Some(plan) = exec {
-                        self.write_plans(tx, std::slice::from_ref(plan))?;
+                    let launch_key = crate::direct_exec::exec_key(&key);
+                    if let Some(value) = &launch {
+                        tx.put(self.tables.check_plans, &launch_key, value)?;
+                    } else {
+                        // Republishing without a launch must retire any
+                        // earlier capture, even if the binary is unchanged.
+                        tx.del(self.tables.check_plans, &launch_key)?;
                     }
                     if let Some((kind, payload)) = &markers {
                         index::aux_put(tx, &self.tables, *kind, &key, now() / 1_000_000, payload)?;
@@ -6602,6 +6652,57 @@ mod tests {
     }
 
     #[test]
+    fn a_target_created_during_staging_must_be_checked_before_publishing_files() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let target = dir.path().join("target");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let roots = Roots {
+            work: crate::roots::Root::new(&work),
+            target: crate::roots::Root::new(&target),
+        };
+        let mut manifest = Manifest::default();
+        manifest.outputs.push(crate::manifest::Output {
+            root: crate::roots::TARGET,
+            path: PathBuf::from("debug/generated/result"),
+            digest: [0; 32],
+            size: 1,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        });
+        manifest
+            .removed
+            .push((crate::roots::TARGET, PathBuf::from("obsolete")));
+        let profiles = crate::target_lock::Profiles::manifest(&manifest);
+        let mut valid = || {
+            store
+                .lock_new_target(&manifest, &roots, &profiles, None)
+                .unwrap()
+                .is_some()
+        };
+        fs::write(work.join("result"), b"original").unwrap();
+        symlink(&work, &target).unwrap();
+        assert!(!valid());
+        fs::remove_file(&target).unwrap();
+        let parent = target.join("debug/generated");
+        fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        symlink(&work, &parent).unwrap();
+        assert!(!valid());
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        symlink(work.join("result"), parent.join("result")).unwrap();
+        assert!(!valid());
+        fs::remove_file(parent.join("result")).unwrap();
+        fs::write(target.join("obsolete"), b"new").unwrap();
+        assert!(!valid());
+        fs::remove_file(target.join("obsolete")).unwrap();
+        assert!(valid());
+        assert_eq!(fs::read(work.join("result")).unwrap(), b"original");
+    }
+
+    #[test]
     fn restore_deduplicates_identical_large_target_outputs_with_hardlinks() {
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
@@ -6806,7 +6907,8 @@ mod tests {
                        staged: &mut [Staged],
                        env_tag,
                        bits: &[u8],
-                       only_there: Option<&str>| {
+                       only_there: Option<&str>,
+                       exec: Option<&[u8]>| {
             let CommitOutcome::Stored(key) = store
                 .commit_with_missing(
                     "whole build",
@@ -6819,7 +6921,7 @@ mod tests {
                         env_tag,
                         kind: 1,
                         selected: Some(&TestSelection::Bits(bits.to_vec())),
-                        exec: None,
+                        exec,
                         only_there,
                     },
                 )
@@ -6841,6 +6943,12 @@ mod tests {
             [5u8; 32],
             &[1],
             Some("prior target"),
+            Some(b"launch"),
+        );
+        let launch_key = crate::direct_exec::exec_key(&key);
+        assert_eq!(
+            store.get_check_plan(&launch_key),
+            Some(crate::direct_exec::seal(&key, &manifest, b"launch"))
         );
         let stats = store.stats(false).unwrap();
         assert!(stats.unrecorded.is_none());
@@ -6864,7 +6972,8 @@ mod tests {
         assert_eq!(stats.only_there.unwrap().1, "prior target");
 
         let before = writes();
-        assert_eq!(publish(&mut store, &mut [], env_tag, &[0], None), key);
+        assert_eq!(publish(&mut store, &mut [], env_tag, &[0], None, None), key);
+        assert!(store.get_check_plan(&launch_key).is_none());
         assert_eq!(
             writes() - before,
             1,
@@ -6880,6 +6989,11 @@ mod tests {
         );
         assert_eq!(store.whole_builds(&env_tag, &[9u8; 32]).unwrap().len(), 1);
 
+        assert_eq!(
+            publish(&mut store, &mut [], env_tag, &[0], None, Some(b"fresh")),
+            key
+        );
+        let fresh = crate::direct_exec::seal(&key, &manifest, b"fresh");
         // Neither a failed capacity trim nor a failed variant replacement
         // may unlink the files of a record that survives the abort.
         let object = object_path(&cache, &digest, staged[0].packed);
@@ -6902,11 +7016,13 @@ mod tests {
             assert!(!wg.tx.exists(store.tables.entries, &key).unwrap());
             drop(wg);
             assert!(store.entry_still_present(&key));
+            assert_eq!(store.get_check_plan(&launch_key).as_ref(), Some(&fresh));
             assert_eq!(fs::read(&object).unwrap(), bytes);
         }
 
         // Retiring the entry must also remove its `builds` row and object.
         store.retire(&key);
+        assert!(store.get_check_plan(&launch_key).is_none());
         assert_eq!(store.whole_builds(&env_tag, &[9u8; 32]).unwrap().len(), 0);
         assert!(!store.has_object(&digest));
         assert!(!object.exists());

@@ -7,11 +7,12 @@
 //! `[env]`, and `LD_LIBRARY_PATH`). Executing an unambiguous target directly
 //! eliminates the second Cargo invocation (and runs `jato test` directly
 //! through `tests_cache`), saving 150–400 ms per invocation on large workspaces.
-use crate::cas::{PlanWrite, Store};
+use crate::cas::Store;
 use crate::command::{Job, log, own_environment};
 use crate::manifest::{Env, Manifest};
 use crate::observe::Report;
 use crate::roots::{self, Roots};
+use crate::scan::Digest;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -64,10 +65,14 @@ pub struct ExecTarget {
     pub required_overrides: Vec<Vec<u8>>,
     /// Dynamic library search directories (marked with build `Roots`).
     pub lib_dirs: Vec<Vec<u8>>,
+    /// The rustup proxy adds this only if it is missing from the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_lib: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct StoredExec {
+    settings: Option<Digest>,
     targets: Vec<ExecTarget>,
     stderr_executables: Vec<(String, PathBuf)>,
 }
@@ -76,6 +81,7 @@ struct StoredExec {
 /// current workspace and target directory.
 #[derive(Clone, Debug)]
 pub struct ReadyExec {
+    settings: Option<Digest>,
     pub roots: Roots,
     pub targets: Vec<ExecTarget>,
     /// `(label, target_or_work_relative_path)` parsed from Cargo's `stderr`
@@ -83,19 +89,57 @@ pub struct ReadyExec {
     pub stderr_executables: Vec<(String, PathBuf)>,
 }
 
-fn exec_key(manifest: &Manifest) -> [u8; 33] {
-    let mut h = blake3::Hasher::new_derive_key(crate::command::EXEC_ENV_EPOCH);
-    h.update(&manifest.detail);
-    for out in &manifest.outputs {
-        if out.root == roots::TARGET && (out.mode & 0o111) != 0 {
-            h.update(out.path.as_os_str().as_bytes());
-            h.update(&out.digest);
-        }
+fn cargo_settings() -> Option<Digest> {
+    Some(crate::overlay::direct_config(&env::current_dir().ok()?)?.digest)
+}
+
+impl ReadyExec {
+    pub(crate) fn same_settings(&self) -> bool {
+        self.settings.is_some() && self.settings == cargo_settings()
     }
+}
+
+/// Cargo can change a runtime-only setting without changing a byte
+/// of the binary or the build diagnostics. Each *verified build* needs
+/// its own launch record.
+pub(crate) fn exec_key(build: &Digest) -> [u8; 33] {
     let mut key = [0u8; 33];
     key[0] = SCOPE_EXEC;
-    key[1..].copy_from_slice(h.finalize().as_bytes());
+    key[1..].copy_from_slice(&blake3::derive_key(crate::command::EXEC_ENV_EPOCH, build));
     key
+}
+
+/// The build key covers its recipe and inputs. Bind the launch to the
+/// outputs too, so replacement under the same key cannot mix generations.
+fn exec_stamp(build: &Digest, manifest: &Manifest, encoded: &[u8]) -> Digest {
+    let mut h = blake3::Hasher::new_keyed(build);
+    h.update(crate::command::EXEC_ENV_EPOCH.as_bytes());
+    h.update(&manifest.detail);
+    h.update(&(encoded.len() as u64).to_le_bytes());
+    h.update(encoded);
+    for out in &manifest.outputs {
+        if out.root == roots::TARGET && (out.mode & 0o111) != 0 {
+            let path = out.path.as_os_str().as_bytes();
+            h.update(&(path.len() as u64).to_le_bytes());
+            h.update(path);
+            h.update(&out.digest);
+            h.update(&out.mode.to_le_bytes());
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+pub(crate) fn seal(build: &Digest, manifest: &Manifest, encoded: &[u8]) -> Vec<u8> {
+    let stamp = exec_stamp(build, manifest, encoded);
+    [encoded, stamp.as_slice()].concat()
+}
+
+fn open(manifest: &Manifest, data: &[u8]) -> Option<StoredExec> {
+    let (encoded, stamp) = data.split_at(data.len().checked_sub(32)?);
+    if exec_stamp(&manifest.verified_key?, manifest, encoded) != stamp {
+        return None;
+    }
+    decode_stored(encoded)
 }
 
 impl StoredExec {
@@ -131,29 +175,27 @@ fn decode_stored(bytes: &[u8]) -> Option<StoredExec> {
 }
 
 /// Prepare the execution metadata before taking the build's index writer.
-pub fn prepare(manifest: &Manifest, ready: &ReadyExec) -> Option<PlanWrite> {
+pub fn prepare(ready: &ReadyExec) -> Option<Vec<u8>> {
     if ready.targets.is_empty() && ready.stderr_executables.is_empty() {
         return None;
     }
     let stored = StoredExec {
+        settings: ready.settings,
         targets: ready.targets.clone(),
         stderr_executables: ready.stderr_executables.clone(),
     };
-    Some(PlanWrite {
-        keys: vec![exec_key(manifest).to_vec()],
-        encoded: encode_stored(&stored)?,
-        deletes: Vec::new(),
-    })
+    encode_stored(&stored)
 }
 
 pub fn load(store: &Store, manifest: &Manifest, roots: &Roots, stderr: &[u8]) -> Option<ReadyExec> {
-    let key = exec_key(manifest);
+    let key = exec_key(&manifest.verified_key?);
     let raw = store.get_check_plan(&key)?;
-    let mut stored = decode_stored(&raw)?;
+    let mut stored = open(manifest, &raw)?;
     if stored.stderr_executables.is_empty() && !stderr.is_empty() {
         stored.stderr_executables = parse_stderr_executables(stderr);
     }
     Some(ReadyExec {
+        settings: stored.settings,
         roots: roots.clone(),
         targets: stored.targets,
         stderr_executables: stored.stderr_executables,
@@ -473,101 +515,17 @@ fn capture_target(
         .collect();
     extra_env.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Build dynamic library search dirs matching Cargo's LD_LIBRARY_PATH order:
-    // <profile>/deps, <profile>, -L native/all dirs, <sysroot>/lib/rustlib/<host>/lib,
-    // and rustc's LD_LIBRARY_PATH entries.
-    let mut raw_lib_dirs: Vec<PathBuf> = Vec::new();
-    let prof = profile_prefix(&exe_rel);
-    if !prof.as_os_str().is_empty() {
-        raw_lib_dirs.push(target_dir.join(&prof).join("deps"));
-        raw_lib_dirs.push(target_dir.join(&prof));
-    }
-    // Extract `-L native=...`, `-L all=...`, `-L framework=...`, or bare `-L ...`
-    let mut i = 0;
-    while i < job.request.args.len() {
-        let Some(arg) = job.request.args[i].to_str() else {
-            i += 1;
-            continue;
-        };
-        let val = if arg == "-L" {
-            let next = job.request.args.get(i + 1).and_then(|v| v.to_str());
-            i += 2;
-            next
-        } else if let Some(rest) = arg.strip_prefix("-L") {
-            i += 1;
-            (!rest.is_empty()).then_some(rest)
-        } else {
-            i += 1;
-            None
-        };
-        if let Some(val) = val {
-            let dir = match val.split_once('=') {
-                Some(("dependency" | "crate", _)) => None,
-                Some((_, d)) => Some(d),
-                None => Some(val),
-            };
-            if let Some(d) = dir {
-                raw_lib_dirs.push(job.request.cwd.join(d));
-            }
-        }
-    }
-    // Cargo places `<sysroot>/lib/rustlib/<host>/lib` right after target/native
-    // search dirs and BEFORE any inherited `LD_LIBRARY_PATH` entries. Never bake
-    // inherited `LD_LIBRARY_PATH` dirs ahead of `rustlib`, or nested Cargo runs
-    // (and `tests_cache` loader-equivalence checks) will see reversed ordering.
-    let mut sysroot_libs: Vec<PathBuf> = Vec::new();
-    #[cfg(target_os = "linux")]
-    {
-        let resolved = crate::diag::resolve_program_path(
-            &job.request.program,
-            &job.request.cwd,
-            &job.request.env,
-        );
-        if let Some(toolchain_lib) = resolved
-            .parent()
-            .and_then(Path::parent)
-            .map(|p| p.join("lib"))
-        {
-            sysroot_libs.push(toolchain_lib);
-        }
-    }
-    if let (Some(rh), Some(rt)) = (
-        job.request.env.get(OsStr::new("RUSTUP_HOME")),
-        job.request.env.get(OsStr::new("RUSTUP_TOOLCHAIN")),
-    ) {
-        sysroot_libs.push(Path::new(rh).join("toolchains").join(rt).join("lib"));
-    }
-    if let Some(ld) = job.request.env.get(OsStr::new("LD_LIBRARY_PATH")) {
-        for dir in env::split_paths(ld) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            if dir.components().any(|c| c.as_os_str() == "rustlib") && dir.is_dir() {
-                raw_lib_dirs.push(dir);
-            } else {
-                sysroot_libs.push(dir);
-            }
-        }
-    }
-    for lib_root in sysroot_libs {
-        if let Ok(entries) = fs::read_dir(lib_root.join("rustlib")) {
-            for entry in entries.flatten() {
-                let lib = entry.path().join("lib");
-                if lib.is_dir() {
-                    raw_lib_dirs.push(lib);
-                }
-            }
-        }
-    }
-    let mut seen_dirs = HashSet::new();
-    let mut lib_dirs = Vec::new();
-    for dir in raw_lib_dirs {
-        let marked = build_roots.mark(dir.as_os_str().as_bytes()).into_owned();
-        if seen_dirs.insert(marked.clone()) {
-            lib_dirs.push(marked);
-        }
-    }
-
+    let profile = target_dir.join(profile_prefix(&exe_rel));
+    let rustlib = observed_rustlib(job, manifest)?;
+    let proxy_lib = proxy_library(
+        &job.request.env,
+        match source_env {
+            TargetEnv::Build(parent) => Some(parent),
+            TargetEnv::Plan(_) => None,
+        },
+        build_roots,
+    )?;
+    let lib_dirs = launch_dirs(job, &profile, &exe_rel, &rustlib, build_roots)?;
     let cargo_exe = job
         .request
         .env
@@ -588,7 +546,205 @@ fn capture_target(
         env_defaults,
         required_overrides,
         lib_dirs,
+        proxy_lib,
     })
+}
+
+/// Use the standard library the compiler actually opened. Enumerating
+/// rustlib under PATH or the caller's library directories can add other
+/// architectures and even libraries from an unrelated toolchain.
+fn observed_rustlib(job: &Job, manifest: &Manifest) -> Option<PathBuf> {
+    let mut found = None;
+    for input in &manifest.inputs {
+        let Some(name) = input.path.file_name() else {
+            continue;
+        };
+        if !name.as_bytes().starts_with(b"libcore-")
+            || !matches!(
+                input.path.extension().map(OsStrExt::as_bytes),
+                Some(b"rlib" | b"rmeta")
+            )
+            || !input.state.is_file()
+        {
+            continue;
+        }
+        let path = job.roots.join(input.root, &input.path)?;
+        let dir = path.parent()?;
+        if !dir.ends_with("lib") || !dir.parent()?.parent()?.ends_with("rustlib") {
+            continue;
+        }
+        if found.as_deref().is_some_and(|prior| prior != dir) {
+            return None;
+        }
+        found.get_or_insert_with(|| dir.to_owned());
+    }
+    found
+}
+
+/// Rustup modifies the inherited search path before Cargo starts. A
+/// direct invocation of the same Cargo binary does not.
+pub(crate) fn proxy_library(
+    child: &Env,
+    parent: Option<&Env>,
+    roots: &Roots,
+) -> Option<Option<Vec<u8>>> {
+    let count = OsStr::new("RUST_RECURSION_COUNT");
+    let inherited;
+    let outer = if let Some(parent) = parent {
+        parent.get(count)
+    } else {
+        inherited = env::var_os(count);
+        inherited.as_ref()
+    };
+    if child.get(count) == outer || !child.contains_key(OsStr::new("RUSTUP_TOOLCHAIN")) {
+        return Some(None);
+    }
+    let cargo = Path::new(child.get(OsStr::new("CARGO"))?);
+    let lib = cargo.parent()?.parent()?.join("lib");
+    let ld = child.get(OsStr::new("LD_LIBRARY_PATH"))?;
+    if !lib.is_absolute() || !env::split_paths(ld).any(|p| p == lib) {
+        return None;
+    }
+    Some(Some(roots.mark(lib.as_os_str().as_bytes()).into_owned()))
+}
+
+/// Cargo exports link searches requested by a build script. User flags
+/// and compiler dependency directories are build-only, even when they
+/// happen to name a directory in this same profile.
+fn script_searches(out: &Path) -> Option<HashSet<Vec<u8>>> {
+    let buf = crate::diag::build_script_stdout(out)?;
+    let mut searches = HashSet::new();
+    for line in buf.split(|&c| c == b'\n') {
+        let line = line.trim_ascii();
+        let Some(message) = line
+            .strip_prefix(b"cargo::")
+            .or_else(|| line.strip_prefix(b"cargo:"))
+        else {
+            continue;
+        };
+        if let Some(value) = message.strip_prefix(b"rustc-link-search=") {
+            searches.insert(value.to_vec());
+        } else if let Some(flags) = message.strip_prefix(b"rustc-flags=") {
+            let mut words = flags
+                .split(|c| c.is_ascii_whitespace())
+                .filter(|s| !s.is_empty());
+            while let Some(word) = words.next() {
+                if word == b"-L" {
+                    searches.insert(words.next()?.to_vec());
+                }
+            }
+        }
+    }
+    Some(searches)
+}
+
+fn script_out<'a>(path: &'a Path, profile: &Path) -> Option<&'a Path> {
+    let dir = profile.join("build");
+    let mut rest = path.strip_prefix(&dir).ok()?.components();
+    rest.next()?;
+    if rest.next()?.as_os_str() != "out" && rest.next()?.as_os_str() != "out" {
+        return None;
+    }
+    path.ancestors().find(|p| {
+        p.ends_with("out")
+            && p.strip_prefix(&dir)
+                .is_ok_and(|rel| rel.components().count() <= 3)
+    })
+}
+
+fn launch_dirs(
+    job: &Job,
+    profile: &Path,
+    exe_rel: &Path,
+    rustlib: &Path,
+    roots: &Roots,
+) -> Option<Vec<Vec<u8>>> {
+    let deps = profile.join("deps");
+    let legacy = exe_rel.parent()?.ends_with("deps") || exe_rel.parent()?.ends_with("examples");
+    let mut paths = std::collections::BTreeSet::new();
+    let mut scripts = HashMap::new();
+    let mut args = job.request.args.iter();
+    while let Some(arg) = args.next() {
+        if arg != "-L" {
+            continue;
+        }
+        let value = args.next()?.as_bytes();
+        let (kind, path) = match value.iter().position(|&b| b == b'=') {
+            Some(i)
+                if matches!(
+                    &value[..i],
+                    b"dependency" | b"native" | b"all" | b"crate" | b"framework"
+                ) =>
+            {
+                (&value[..i], &value[i + 1..])
+            }
+            _ => (&b""[..], value),
+        };
+        let path = Path::new(OsStr::from_bytes(path));
+        if !path.starts_with(profile) {
+            continue;
+        }
+        if kind == b"dependency" && path == deps && legacy {
+            continue;
+        }
+        let out = script_out(path, profile)?;
+        let searches = scripts.entry(out).or_insert_with(|| script_searches(out));
+        if searches
+            .as_ref()
+            .is_some_and(|values| values.contains(value))
+        {
+            // Cargo sorts and deduplicates full directives, including
+            // their kind. Different kinds can contribute the same path.
+            paths.insert((value, path));
+        } else if kind != b"dependency" || path != out || searches.is_some() {
+            // The script may have emitted a path outside its own output
+            // directory, or the flag may have come from Cargo config.
+            return None;
+        }
+    }
+    let mark = |p: &Path| roots.mark(p.as_os_str().as_bytes()).into_owned();
+    let mut dirs: Vec<_> = paths.into_iter().map(|(_, p)| mark(p)).collect();
+    if legacy {
+        dirs.push(mark(&deps));
+    }
+    dirs.push(mark(profile));
+    dirs.push(mark(rustlib));
+    Some(dirs)
+}
+
+/// An inherited empty value and no value differ for standalone Cargo.
+/// Rustup treats both as an empty list, and supplies its own directory
+/// only if the caller did not already name it.
+fn proxy_adds(lib: &Path, caller: Option<&OsString>) -> bool {
+    !caller.is_some_and(|ld| env::split_paths(ld).any(|p| p == lib))
+}
+
+pub(crate) fn observed_launch_dirs(
+    run: &Env,
+    parent: &Env,
+    roots: &Roots,
+    proxy: Option<&[u8]>,
+) -> Option<Vec<Vec<u8>>> {
+    let ld = OsStr::new("LD_LIBRARY_PATH");
+    let mut entries: Vec<_> = env::split_paths(run.get(ld)?).collect();
+    let inherited = parent.get(ld);
+    if let Some(value) = inherited.filter(|v| proxy.is_none() || !v.is_empty()) {
+        let suffix: Vec<_> = env::split_paths(value).collect();
+        let len = entries.strip_suffix(suffix.as_slice())?.len();
+        entries.truncate(len);
+    }
+    if let Some(marked) = proxy {
+        let lib = PathBuf::from(OsString::from_vec(roots.unmark(marked)?.into_owned()));
+        if proxy_adds(&lib, inherited) && entries.pop()? != lib {
+            return None;
+        }
+    }
+    Some(
+        entries
+            .into_iter()
+            .map(|p| roots.mark(p.as_os_str().as_bytes()).into_owned())
+            .collect(),
+    )
 }
 
 /// Merge newly compiled targets with any surviving targets from an earlier
@@ -610,7 +766,13 @@ pub fn finalize(
     let mut merged: Vec<ExecTarget> = Vec::new();
     if let Some(prev) = prior {
         for t in prev.targets {
-            if target_dir.join(&t.exe_rel).is_file() {
+            let path = target_dir.join(&t.exe_rel);
+            if !report
+                .paths
+                .get(&path)
+                .is_some_and(|a| a.written || a.created || a.removed)
+                && path.is_file()
+            {
                 merged.push(t);
             }
         }
@@ -655,6 +817,7 @@ pub fn finalize(
         return None;
     }
     Some(ReadyExec {
+        settings: cargo_settings(),
         roots: build_roots.clone(),
         targets: merged,
         stderr_executables,
@@ -964,21 +1127,27 @@ pub(crate) fn build_runtime_env(target: &ExecTarget, roots: &Roots) -> Option<En
         }
         env_map.insert(key, OsString::from_vec(unmarked.into_owned()));
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    for marked_dir in &target.lib_dirs {
-        if let Some(unmarked) = roots.unmark(marked_dir) {
-            let p = PathBuf::from(OsString::from_vec(unmarked.into_owned()));
-            if p.is_dir() && seen.insert(p.clone()) {
-                dirs.push(p);
-            }
+    let unmark = |path: &[u8]| {
+        Some(PathBuf::from(OsString::from_vec(
+            roots.unmark(path)?.into_owned(),
+        )))
+    };
+    let mut dirs: Vec<_> = target
+        .lib_dirs
+        .iter()
+        .map(|d| unmark(d))
+        .collect::<Option<_>>()?;
+    let inherited = env_map.get(OsStr::new("LD_LIBRARY_PATH"));
+    if let Some(proxy) = target.proxy_lib.as_deref() {
+        let lib = unmark(proxy)?;
+        if proxy_adds(&lib, inherited) {
+            dirs.push(lib);
         }
     }
-    // Cargo appends the caller's search path verbatim. Even an empty
-    // component or a second copy of an earlier directory is observable.
+    // Cargo preserves the search path even if a directory is missing.
     if !dirs.is_empty() {
         let mut joined = env::join_paths(&dirs).ok()?;
-        if let Some(existing) = env_map.get(OsStr::new("LD_LIBRARY_PATH")) {
+        if let Some(existing) = inherited.filter(|v| target.proxy_lib.is_none() || !v.is_empty()) {
             joined.push(":");
             joined.push(existing);
         }
@@ -1477,6 +1646,26 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_launch_requires_the_verified_build_and_the_original_record() {
+        let mut manifest = Manifest::default();
+        let key = [1; 32];
+        let encoded = encode_stored(&StoredExec::default()).unwrap();
+        let mut sealed = seal(&key, &manifest, &encoded);
+        assert!(open(&manifest, &sealed).is_none());
+        manifest.verified_key = Some(key);
+        assert!(open(&manifest, &sealed).is_some());
+        manifest.verified_key = Some([2; 32]);
+        assert!(open(&manifest, &sealed).is_none());
+        manifest.verified_key = Some(key);
+        manifest.detail[0] ^= 1;
+        assert!(open(&manifest, &sealed).is_none());
+        manifest.detail[0] ^= 1;
+        sealed[5] ^= 1;
+        assert!(open(&manifest, &sealed).is_none());
+        assert!(open(&manifest, &sealed[..15]).is_none());
+    }
 
     #[test]
     fn parses_cargo_stderr_executable_lines_with_and_without_ansi() {

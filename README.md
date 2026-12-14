@@ -6,6 +6,16 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Launching the right environment in 0.22.103
+
+Two builds can produce identical programs and still need different values at run time. For example, a program that reads `CARGO_PKG_DESCRIPTION` when it starts sees a metadata edit without a change to its binary. Earlier versions could reuse another build's values. Jato now saves the launch environment with the verified build that supplied it and discards the two together. If Cargo replans the build or reruns a script, Jato needs fresh evidence before launching the executable directly.
+
+For native libraries, Jato checks the paths the build scripts supplied, keeps Cargo's ordering and preserves duplicate and empty entries in the caller's `LD_LIBRARY_PATH`. Ambiguous launches go through Cargo. A compiler search flag alone does not add a runtime directory.
+
+Keep the cache and a dedicated target per checkout. Recheck any run or test whose result depended on package metadata, Cargo environment defaults, script exports or dynamic library search paths that differed between builds. Whole builds and direct launches refresh on first use.
+
+Do not move, retire or replace a target during use. If a target appeared while Jato was staging a restore, a directory link in the new tree could redirect writes outside it. Jato now locks and checks that tree before it publishes files. If this happened on an earlier release, compare the affected external files with a known good copy.
+
 ## Existing target files in 0.22.102
 
 A build script can read an existing file under `target` and then replace it, update it in place or append to it. Earlier versions could replay the old program and the old file even after the starting contents changed. Jato now declines to store that result. A script that creates a fresh file and then reads it can still be cached.

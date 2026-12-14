@@ -1314,6 +1314,16 @@ pub(crate) struct BuildScriptMeta {
     pub(crate) rerun_if_changed: Vec<PathBuf>,
 }
 
+pub(crate) fn build_script_stdout(out: &Path) -> Option<Vec<u8>> {
+    let parent = out.parent()?;
+    let file = File::open(parent.join("run/stdout"))
+        .or_else(|_| File::open(parent.join("output")))
+        .ok()?;
+    let mut buf = Vec::new();
+    file.take((4 << 20) + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() <= 4 << 20).then_some(buf)
+}
+
 /// Inspect Cargo's build-script stdout file (`<target>/<out_dir>/../run/stdout`
 /// in modern Cargo build-dir layout, or `<target>/<out_dir>/../output` in legacy
 /// layout) to distinguish `cargo:rustc-env=` variables (injected by Cargo from
@@ -1322,18 +1332,9 @@ pub(crate) struct BuildScriptMeta {
 /// `rustc-flags` or generates `OUT_DIR` files read by `rustc`.
 pub(crate) fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -> BuildScriptMeta {
     let mut meta = BuildScriptMeta::default();
-    let Some(parent) = target_dir.join(out_dir_rel).parent().map(Path::to_path_buf) else {
+    let Some(buf) = build_script_stdout(&target_dir.join(out_dir_rel)) else {
         return meta;
     };
-    let Ok(file) =
-        File::open(parent.join("run/stdout")).or_else(|_| File::open(parent.join("output")))
-    else {
-        return meta;
-    };
-    let mut buf = Vec::new();
-    if file.take((4 << 20) + 1).read_to_end(&mut buf).is_err() || buf.len() > 4 << 20 {
-        return meta;
-    }
     meta.stdout_digest = Some(*blake3::hash(&buf).as_bytes());
     for raw_line in buf.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);

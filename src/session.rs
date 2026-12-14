@@ -2776,9 +2776,9 @@ fn supervise(
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let in_place_edit = start.as_ref().is_some_and(|s| s.in_place);
-    let prior_exec = start
+    let mut prior_exec = start
         .as_ref()
-        .and_then(|s| crate::direct_exec::load(&store, &s.manifest, &job.roots, &[]));
+        .and_then(|s| s.prior_launch(&store, &job.roots));
     let server = Arc::new(Server {
         mode: Mode::Watched {
             scopes: session.scopes(),
@@ -2978,7 +2978,15 @@ fn supervise(
     // Flush all pooled compiler stores before recording the whole build so
     // their learned stamps and counters are committed and visible.
     after.flush_stores(&server);
-    parts.ready_exec = if ran.success {
+    // Compiler scopes have their own write reports. A new executable
+    // may lack a launch record, for example if its native paths became
+    // ambiguous. Its predecessor can no longer supply the runtime values.
+    if parts.unusable.is_some() {
+        prior_exec = None;
+    } else if let Some(prior) = &mut prior_exec {
+        prior.targets.retain(|t| !parts.wrote_target(&t.exe_rel));
+    }
+    parts.ready_exec = if ran.success && !overlapped {
         crate::direct_exec::finalize(
             &job.roots,
             prior_exec,

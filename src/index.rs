@@ -1216,6 +1216,9 @@ fn remove_entry(
     // newer rows labels the producer. It is never a reference, even
     // for older readers which also walk only complete digests.
     let (digests, tag) = outputs_blob.as_chunks::<32>();
+    if tag == [crate::stamps::producer_code("whole build")] {
+        rw.del(tables.check_plans, &crate::direct_exec::exec_key(key))?;
+    }
     for chunk in digests {
         if links.remove(chunk).is_some() {
             continue;

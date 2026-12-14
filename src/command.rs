@@ -61,7 +61,7 @@ pub(crate) fn poll_until(
 /// in the target list. Retire that list whenever whole records change.
 macro_rules! whole_build_version {
     () => {
-        "v27"
+        "v28"
     };
 }
 
@@ -85,10 +85,10 @@ pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v4
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v6";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v7";
 // The compiler's private environment is not the runtime environment.
-// Prior execution records omitted some explicitly supplied values.
-pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v2";
+// Bind each launch to its verified build and its loader environment.
+pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v3";
 pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 10;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
@@ -104,7 +104,10 @@ pub(crate) const DIAG_RESULT_EPOCH: u32 = 5;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v2";
 // Only records requiring current overrides use these formats.
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 11;
+// Execution records include the observed toolchain library directory
+// and distinguish a rustup launch from a standalone Cargo.
+pub(crate) const TEST_PLAN_EPOCH: u32 = 12;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 13;
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 // A passing test can depend on an unsuccessful removal. Older records
@@ -115,9 +118,9 @@ pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato test result v14"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v28 arm64 open flags"
+    "jato whole test build v29 arm64 open flags"
 } else {
-    "jato whole test build v28"
+    "jato whole test build v29"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -1753,7 +1756,7 @@ fn search(
     Ok(None)
 }
 
-fn is_shared_lib_output(path: &Path) -> bool {
+pub(crate) fn is_shared_lib_output(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return false;
     };
@@ -1808,6 +1811,9 @@ pub fn verify_live_run<T>(
         let Some((detail_bytes, cost_ms)) = store.detail(candidate) else {
             continue;
         };
+        if blake3::hash(&detail_bytes).as_bytes() != &manifest.detail {
+            continue;
+        }
         let Some((code, _stdout, stderr_marked)) = decode_detail(&detail_bytes) else {
             continue;
         };
@@ -2357,6 +2363,10 @@ impl Parts {
             }
         }
         replaced
+    }
+
+    pub fn wrote_target(&self, rel: &Path) -> bool {
+        self.outputs.contains_key(&(roots::TARGET, rel.to_owned()))
     }
 
     pub fn target_outputs(&self) -> impl Iterator<Item = &Path> {
@@ -3014,6 +3024,32 @@ fn inherited_marker(manifest: &Manifest, same_test: bool) -> Option<&Path> {
 }
 
 impl Start {
+    /// A replan can change the runtime values Cargo supplies even
+    /// when rustc does not run (for example a new package description).
+    pub fn prior_launch(
+        &self,
+        store: &Store,
+        roots: &Roots,
+    ) -> Option<crate::direct_exec::ReadyExec> {
+        if !self.replanned.is_empty() || !self.rerun.is_empty() {
+            return None;
+        }
+        // A command in a subdirectory can share the placed binary and
+        // the observed package environment of a matching earlier command.
+        // New Cargo settings or an unverified file make that ambiguous.
+        let mut prior = crate::direct_exec::load(store, &self.manifest, roots, &[])?;
+        if self.other && !prior.same_settings() {
+            return None;
+        }
+        prior.targets.retain(|t| {
+            self.manifest
+                .outputs
+                .binary_search_by(|o| (o.root, &o.path).cmp(&(roots::TARGET, &t.exe_rel)))
+                .is_ok_and(|i| self.placed[i])
+        });
+        Some(prior)
+    }
+
     /// A verified starting build can only vouch for its actual outputs
     /// that are in place. Use the same paths before and after selection.
     fn placed_markers(&self) -> impl Iterator<Item = &Path> {
@@ -7675,12 +7711,12 @@ fn record(
         };
         exec = parts
             .and_then(|p| p.ready_exec.as_ref())
-            .and_then(|ready| crate::direct_exec::prepare(&manifest, ready));
+            .and_then(crate::direct_exec::prepare);
         RecordIndex::Build {
             env_tag,
             kind,
             selected: selected.as_ref(),
-            exec: exec.as_ref(),
+            exec: exec.as_deref(),
             only_there: requirements.only_there.as_deref(),
         }
     } else {

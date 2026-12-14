@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Bind launch settings to a verified build when executable bytes and diagnostics match across different builds. Exercise republishing, rollback and eviction.
+- [x] Recheck a target that appears during a restore before publishing staged files.
+- [ ] Measure how often a direct launch falls back after a Cargo replan. Reuse only when both package metadata and script exports are verified.
+
 - [x] Check the parent directories of target outputs before recording or replay. Preserve a link installed after the build and the external file it names.
 - [ ] Measure the cost of parent checks on a large no-write hit and a partial restore. Preserve the same checks for configured targets that are themselves links.
 - [x] Keep retry cleanup inside the selected target even when a script writes through a parent path or a directory symlink. Check both log files after a forced retry.
@@ -17,7 +21,8 @@
 
 - [x] Check literal shell, wrapper, loader and job settings before replaying a test. Preserve duplicate and empty search path entries. Verify direct execution and both supervised launch modes.
 - [x] Skip Cargo host and version queries when a direct launch has no runner or binary path to resolve.
-- [ ] Match the toolchain and native library paths Cargo adds for both proxy and standalone Cargo. Measure warm and cold launches on larger projects with custom runners.
+- [x] Match the toolchain and native library paths Cargo adds for both proxy and standalone Cargo.
+- [ ] Measure warm and cold launches on larger projects with custom runners.
 
 - [x] Pass new caller values into edited direct compilations even under tool prefixes. Preserve workspace defaults, forced values and script exports at runtime and invalidate incompatible plans.
 - [ ] Measure fallback frequency for parent and Cargo home settings. Reuse observed exports only when all configuration sources, precedence and caller overrides are verified.

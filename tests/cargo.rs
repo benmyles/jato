@@ -10017,6 +10017,195 @@ fn check_tail() {
 }
 
 #[test]
+fn identical_programs_launch_with_their_own_build_environment() {
+    if !observes() {
+        return;
+    }
+    for source in ["description", "config", "script"] {
+        let p = Project::whole();
+        let install = |value: &str| {
+            let desc = if source == "description" {
+                value
+            } else {
+                "fixed"
+            };
+            write(
+                p.root.join("Cargo.toml"),
+                &format!(
+                    "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\ndescription='{desc}'\n"
+                ),
+            );
+            if source == "config" {
+                write(
+                    p.root.join(".cargo/config.toml"),
+                    &format!("[env]\nFIXTURE_FLAVOR='{value}'\n"),
+                );
+            }
+            if source == "script" {
+                write(p.root.join("value"), value);
+            }
+        };
+        install("blue");
+        if source == "script" {
+            write(
+                p.root.join("build.rs"),
+                r#"fn main(){
+                println!("cargo:rerun-if-changed=value");
+                println!("cargo:rustc-env=FIXTURE_FLAVOR={}",std::fs::read_to_string("value").unwrap());
+            }"#,
+            );
+        }
+        let var = if source == "description" {
+            "CARGO_PKG_DESCRIPTION"
+        } else {
+            "FIXTURE_FLAVOR"
+        };
+        let show = format!(r#"println!("observed={{}}",std::env::var("{var}").unwrap());"#);
+        write(p.root.join("src/main.rs"), &format!("fn main(){{{show}}}"));
+        write(
+            p.root.join("tests/live.rs"),
+            &format!("#[test]fn live(){{{show}}}"),
+        );
+        success(
+            p.command_with(Path::new(env!("CARGO")), &p.root)
+                .arg("generate-lockfile"),
+        );
+        for args in [
+            &["run", "-q"][..],
+            &["test", "-q", "--test", "live", "--", "--nocapture"],
+        ] {
+            let hits = p.count("build_hit");
+            for (i, value) in ["blue", "red", "blue", "red"].into_iter().enumerate() {
+                install(value);
+                let result = success(
+                    p.command()
+                        .env_remove("FIXTURE_FLAVOR")
+                        .env("JATO_CACHE_TESTS", "0")
+                        .env("JATO_DIRECT_TEST", "0")
+                        .env("CARGO_INCREMENTAL", "0")
+                        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+                        .args(args),
+                );
+                let stdout = String::from_utf8(result.stdout).unwrap();
+                assert!(
+                    stdout.contains(&format!("observed={value}")),
+                    "{source} {args:?} #{i} {stdout}"
+                );
+                fs::rename(
+                    p.root.join("target"),
+                    p.temp.path().join(format!("{}-{i}", args[0])),
+                )
+                .unwrap();
+            }
+            assert!(
+                p.count("build_hit") > hits,
+                "no replay for {source} {args:?}: {}",
+                p.stats()
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_launches_match_cargos_native_and_toolchain_search_paths() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+        println!("cargo:rerun-if-changed=build.rs");
+        let out=std::env::var("OUT_DIR").unwrap();
+        std::fs::create_dir_all(format!("{out}/z")).unwrap();
+        for entry in ["z","absent","z"] {
+            println!("cargo:rustc-link-search=native={out}/{entry}");
+        }
+        println!("cargo:rustc-link-search={out}/raw");
+        println!("cargo:rustc-flags=-L native={out}/extra");
+        println!("cargo:rustc-link-search=dependency={out}/dep");
+        println!("cargo:rustc-link-search=all={out}/duplicate");
+        println!("cargo:rustc-link-search=native={out}/duplicate");
+        println!("cargo:rustc-link-search=native={}",std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    }"#,
+    );
+    let show = r#"println!("libsearch={}",std::env::var("LD_LIBRARY_PATH").unwrap());"#;
+    write(p.root.join("src/main.rs"), &format!("fn main(){{{show}}}"));
+    write(
+        p.root.join("tests/path.rs"),
+        &format!("#[test]fn path(){{{show}}}"),
+    );
+    let fake = p.temp.path().join("inherited");
+    fs::create_dir_all(fake.join("rustlib/unrelated/lib")).unwrap();
+    let launch = |args: &[&str], plain: bool| {
+        let mut cmd = if plain {
+            p.command_with(Path::new(env!("CARGO")), &p.root)
+        } else {
+            p.command()
+        };
+        let root = p.root.join(if plain { "plain" } else { "target" });
+        let out = success(
+            cmd.env("CARGO_TARGET_DIR", &root)
+                .env("JATO_CACHE_TESTS", "0")
+                .env(
+                    "LD_LIBRARY_PATH",
+                    format!("{}::{}:", fake.display(), fake.display()),
+                )
+                .args(args),
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("libsearch="))
+            .expect("printed loader path")
+            .replace(root.to_str().unwrap(), "TARGET")
+    };
+    for args in [
+        &["run", "-q"][..],
+        &["test", "--test", "path", "--", "--nocapture"],
+    ] {
+        let cargo = launch(args, true);
+        assert!(!cargo.contains("unrelated"), "{cargo}");
+        for _ in 0..2 {
+            assert_eq!(launch(args, false), cargo, "{args:?}");
+        }
+    }
+    assert!(p.count("direct_exec") >= 1, "{}", p.stats());
+}
+
+#[test]
+fn rustflags_never_add_runtime_search_paths() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",std::env::var("LD_LIBRARY_PATH").unwrap_or_default());}"#,
+    );
+    let flag = p.root.join("target/debug/user");
+    let flags = format!("-L native={}", flag.display());
+    let launch = |program: &Path| {
+        success(
+            p.command_with(program, &p.root)
+                .env("RUSTFLAGS", &flags)
+                .args(["run", "-q"]),
+        )
+        .stdout
+    };
+    let cargo = launch(Path::new(env!("CARGO")));
+    assert!(!String::from_utf8_lossy(&cargo).contains("/debug/user"));
+    fs::rename(p.root.join("target"), p.temp.path().join("reference")).unwrap();
+    for _ in 0..2 {
+        let actual = launch(Path::new(env!("CARGO_BIN_EXE_jato")));
+        assert_eq!(
+            String::from_utf8(actual).unwrap(),
+            String::from_utf8_lossy(&cargo)
+        );
+    }
+}
+
+#[test]
 fn live_test_library_paths_keep_duplicate_and_empty_entries() {
     if !observes() {
         return;

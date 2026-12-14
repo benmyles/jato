@@ -72,7 +72,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 // A direct compilation uses the current caller and explicit package exports.
-const BUILD_PLAN_VERSION: u32 = crate::command::SUPPLIED_ENV_EPOCH;
+const BUILD_PLAN_VERSION: u32 = crate::command::TEST_PLAN_EPOCH;
 const BINDING_VERSION: u32 = 4;
 const UNIT_CACHE_VERSION: u32 = 6;
 const SUMMARY_LIMIT: usize = 64 << 10;
@@ -1968,31 +1968,13 @@ pub fn prepare_binding_from_observed(
     }
     extra_env.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let parent_ld: Vec<PathBuf> = parent_env
-        .get(OsStr::new("LD_LIBRARY_PATH"))
-        .map(|ld| {
-            env::split_paths(ld)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut seen_dirs = HashSet::new();
-    let mut lib_dirs = Vec::new();
-    if let Some(ld) = run_env.get(OsStr::new("LD_LIBRARY_PATH")) {
-        let run_ld: Vec<PathBuf> = env::split_paths(ld)
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect();
-        // Strip only the exact inherited suffix Cargo appended so any
-        // `<sysroot>/lib/rustlib/<host>/lib` directory Cargo prepended stays
-        // ahead of inherited `LD_LIBRARY_PATH` entries.
-        let prefix = run_ld.strip_suffix(parent_ld.as_slice()).unwrap_or(&run_ld);
-        for dir in prefix {
-            let marked = reloc_roots.mark(dir.as_os_str().as_bytes()).into_owned();
-            if seen_dirs.insert(marked.clone()) {
-                lib_dirs.push(marked);
-            }
-        }
-    }
+    let proxy_lib = crate::direct_exec::proxy_library(run_env, Some(parent_env), &reloc_roots)?;
+    let lib_dirs = crate::direct_exec::observed_launch_dirs(
+        run_env,
+        parent_env,
+        &reloc_roots,
+        proxy_lib.as_deref(),
+    )?;
 
     let target_name = match &parsed.selector {
         TestSelector::Integration(n) | TestSelector::Bin(n) | TestSelector::Example(n) => n.clone(),
@@ -2020,6 +2002,7 @@ pub fn prepare_binding_from_observed(
         env_defaults: Vec::new(),
         required_overrides: Vec::new(),
         lib_dirs,
+        proxy_lib,
     };
     prepare_binding(&Store::open().ok()?, &parsed, &canon_work, stem, target)
 }
@@ -5858,6 +5841,7 @@ mod tests {
                 env_defaults: Vec::new(),
                 required_overrides: Vec::new(),
                 lib_dirs: Vec::new(),
+                proxy_lib: None,
             },
         };
         let b_enc = binding.encode().expect("encode DirectTestBinding");

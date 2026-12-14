@@ -327,6 +327,10 @@ pub struct Manifest {
     /// `is_build_manifest()` still recognizes whole-build manifests during
     /// `holds()` before `decode_tail()` runs.
     pub(crate) unparsed_build_tail: bool,
+    /// Original recipe and conditions, authenticated on load. Launch
+    /// records are bound to these, even for byte-identical executables.
+    /// This is never an input to serialization or a substitute for holds.
+    pub(crate) verified_key: Option<Digest>,
 }
 
 /// How an output's stored bytes relate to what is written on restore.
@@ -579,6 +583,7 @@ impl Manifest {
         let (mut m, cond_end, out_end) = Self::decode_core_from_raw(&raw)?;
         let key = m.key_from_conditions(recipe, &raw[..cond_end]);
         ensure!(key == *expected, "manifest key mismatch");
+        m.verified_key = Some(key);
         m.decode_tail(&raw[out_end..])?;
         Ok(m)
     }
@@ -607,6 +612,7 @@ impl Manifest {
         let (mut m, cond_end, out_end) = Self::decode_core_from_raw(&raw)?;
         let key = m.key_from_conditions(recipe, &raw[..cond_end]);
         ensure!(key == *expected, "manifest key mismatch");
+        m.verified_key = Some(key);
         let tail = raw[out_end..].to_vec();
         m.unparsed_build_tail = tail.iter().any(|&b| b != 0);
         Ok(ReuseDecode::Core(Box::new(m), tail))
@@ -2715,6 +2721,7 @@ mod tests {
             strays: vec![2],
             ours: vec![0],
             unparsed_build_tail: false,
+            verified_key: None,
         };
         m.normalize();
         let decoded = Manifest::decode(&m.encode().unwrap()).unwrap();
@@ -2722,10 +2729,9 @@ mod tests {
         let recipe = [1; 32];
         let (key, encoded) = m.encode_with_key(&recipe).unwrap();
         assert_eq!(key, m.key(&recipe));
-        assert_eq!(
-            Manifest::decode_verified(&encoded, &recipe, &key).unwrap(),
-            m
-        );
+        let mut verified = Manifest::decode_verified(&encoded, &recipe, &key).unwrap();
+        assert_eq!(verified.verified_key.take(), Some(key));
+        assert_eq!(verified, m);
         assert!(Manifest::decode_verified(&encoded, &[2; 32], &key).is_err());
         assert!(Manifest::decode_verified(&encoded, &recipe, &[9; 32]).is_err());
         assert_ne!(key, m.key(&[2; 32]));
@@ -3004,12 +3010,16 @@ mod tests {
                 assert_eq!(core.inputs.len(), m.inputs.len());
                 assert_eq!(core.outputs, m.outputs);
                 core.decode_tail(&tail).unwrap();
+                assert_eq!(core.verified_key.take(), Some(key));
                 assert_eq!(*core, m);
             }
             ReuseDecode::PinnedOut(why, _) => panic!("unexpected PinnedOut: {why}"),
         }
 
         let wrong_key = [99u8; 32];
+        assert!(
+            Manifest::decode_for_reuse(&stored, &recipe, &wrong_key, Some(&same_roots)).is_err()
+        );
         assert!(
             Manifest::decode_for_reuse(&stored, &recipe, &wrong_key, Some(&other_roots)).is_err()
         );

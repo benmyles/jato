@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.103
+
+A package description, a Cargo environment default and a build script export each changed the value a program read at launch without changing the executable. Run and integration test projects all returned stale values. Bind the captured launch to the verified build key, diagnostics and executable outputs. Store and retire it in the same transaction. Drop prior captures after a replan or script rerun. A command from a subdirectory can keep a verified placed program under matching settings. In six private Git projects, the prototype matched Cargo for 60 launches across repeated changes and returns to earlier values, both keeping and retiring the target.
+
+Cargo and rustup supply different parts of the library search path. Check native paths against script output, distinguish compiler flags from runtime directories and preserve the caller's search list. Test both standalone Cargo and the rustup proxy with duplicate and empty entries, compiler search flags, external directories and multiple script directives.
+
+A second checkout tree appeared at a missing target during restore. An inotify fixture installed a directory symlink before publication and an external file changed. Recheck the occupied tree under profile locks, including its parents, output links, removal conditions and existing target inputs. The same fixture now keeps the external file intact.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 285 unit tests, 318 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.102
 
 A script that opened a target file without first probing its path could read and overwrite that file, yet the whole build treated it like Cargo comparing its own metadata. In six build and test cases the original value or appended bytes survived a target replacement. Restrict that exception to Cargo and invalidate both old whole-build recipes and their local history. All 30 target replacement cases across upgrades from 0.22.69 and 0.22.101 and a new cache matched Cargo. So did 18 in-place build, test and run checks.
