@@ -16,7 +16,9 @@ A successful first Cargo pass could leave an expected output missing or a script
 
 Before adding the directory checks, forced one retry per edit in a private Git project, dev profile without incremental compilation or debug info. Checked the program after every pass. Four alternating pairs with 1,536 generated files on Btrfs, 64 logical CPUs, EPYC 9354, load 125–138, gave median combined check and cleanup times of 6.65 s before and 5.94 s after deduplication. With 1,024 files and load 94–96, four more pairs gave median cleanup of 140 ms serial and 110 ms with helpers, with individual times from 39 ms to 2.12 s. These are separate runs under varying contention.
 
-Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 282 unit tests, 315 Cargo tests and 40 fresh mount checks.
+Rust 1.89 caught a difference in how Cargo replaces a build script. It reads the old executable, removes it, links the new one and starts the script. The script's first access to the new file made Jato attribute the earlier read to a child. Keep the order of the replacement and the first child access, including observations reported after the link. A child reading the old file still rules out reuse.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 283 unit tests, 315 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts with its full rustup toolchain name. With the short name forced into the environment, plain Cargo itself omitted .rustc_info.json.
 
 ## 2026-12-13 · Jato 0.22.101
 

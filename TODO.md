@@ -6,6 +6,7 @@
 - [ ] Measure the cost of parent checks on a large no-write hit and a partial restore. Preserve the same checks for configured targets that are themselves links.
 - [x] Keep retry cleanup inside the selected target even when a script writes through a parent path or a directory symlink. Check both log files after a forced retry.
 - [x] Keep the result of a failed removal as an input. Never replay a deletion on a replacement file.
+- [x] Recognize Cargo 1.89 replacing a build script before executing it. Keep earlier reads by a script or another tool visible.
 - [ ] Compare the cost of walking target directories from an open descriptor with the time spent removing files on a busy build server. Check both shallow and deeply nested outputs.
 
 - [x] Distinguish Cargo comparing its own metadata from build tools reading or updating an existing file under the target. Cover replacement, in-place changes and appends in builds and tests.

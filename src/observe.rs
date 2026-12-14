@@ -127,6 +127,9 @@ pub struct Access {
     /// The result of unlink can matter even when it failed, or when
     /// the program subsequently created a file at the same path.
     pub tried_removal: bool,
+    /// Only the command itself saw the old file, removed it and fully
+    /// replaced it before handing it on to anything it started.
+    pub replaced_alone: bool,
     /// Nothing was there at first, and later something was that the
     /// command read without having written it.
     pub appeared: bool,
@@ -182,6 +185,7 @@ impl Access {
         let saw_own_removal =
             whole.removed && !whole.created && later.kind == Kind::Absent && !later.appeared;
         if !own {
+            whole.replaced_alone = false;
             whole.read |= later.read;
             whole.tried_removal |= later.tried_removal;
             if !saw_own_removal {
@@ -229,6 +233,8 @@ impl Report {
     /// which ran in the doing of the program numbered `under`, or of none.
     pub fn absorb(&mut self, part: Report, under: u16) {
         for (path, mut access) in part.paths {
+            // A replacement in a child is never the parent's own.
+            access.replaced_alone = false;
             if under == 0 {
                 access.stray = true;
             } else {
@@ -342,7 +348,7 @@ impl Report {
                 Kind::Absent => 3,
             };
             w.0.push(kind_byte);
-            let mut flags: u16 = 0;
+            let mut flags: u32 = 0;
             if a.read {
                 flags |= 1 << 0;
             }
@@ -390,6 +396,9 @@ impl Report {
             }
             if a.tried_removal {
                 flags |= 1 << 15;
+            }
+            if a.replaced_alone {
+                flags |= 1 << 16;
             }
             w.number(u64::from(flags));
             if let Some(s) = a.stamp {
@@ -467,7 +476,7 @@ impl Report {
                 3 => Kind::Absent,
                 _ => anyhow::bail!("invalid access kind"),
             };
-            let flags = r.number()? as u16;
+            let flags = r.number()? as u32;
             let stamp = if flags & (1 << 13) != 0 {
                 Some(Stamp {
                     dev: r.number()?,
@@ -538,6 +547,7 @@ impl Report {
                     own_read: flags & (1 << 11) != 0,
                     own_wrote: flags & (1 << 12) != 0,
                     tried_removal: flags & (1 << 15) != 0,
+                    replaced_alone: flags & (1 << 16) != 0,
                     first,
                     made,
                 },
@@ -1639,6 +1649,7 @@ mod imp {
                 own_read: false,
                 own_wrote: false,
                 tried_removal: false,
+                replaced_alone: false,
                 first: self.now,
                 made: 0,
             };
@@ -1714,6 +1725,15 @@ mod imp {
                 }
                 Use::Read | Use::Probe | Use::List | Use::Execute => (),
                 Use::Write { replace, read } => {
+                    access.replaced_alone = replace
+                        && access.removed
+                        && access.tried_removal
+                        && !access.written
+                        && !access.others
+                        && !access.stray
+                        && access.by.is_empty()
+                        && !access.executed
+                        && !access.appeared;
                     access.written = true;
                     if !access.created {
                         if replace || fs::symlink_metadata(path).is_err() {
@@ -2217,6 +2237,59 @@ mod imp {
                 .and_then(|value| value.trim().parse::<u32>().ok())
         };
         Some((field(b"Tgid:")?, field(b"PPid:")?))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cargo_replacing_a_script_before_launch_keeps_earlier_readers_apart() {
+        let path = Path::new("target/debug/build/leaf-hash/build-script-build");
+        let pid = std::process::id();
+        let mut initial = super::tests::seen(1, true);
+        Tracker::apply_use(&mut initial, path, Use::Read, None, pid, 1, false, 0);
+        for (reader, writer) in [(false, false), (true, false), (false, true)] {
+            let mut a = initial.clone();
+            Tracker::apply_use(
+                &mut a,
+                path,
+                Use::Probe,
+                None,
+                pid,
+                2,
+                reader,
+                u16::from(reader),
+            );
+            Tracker::apply_use(
+                &mut a,
+                path,
+                Use::Remove { by_cargo: true },
+                None,
+                pid,
+                3,
+                false,
+                0,
+            );
+            Tracker::apply_use(
+                &mut a,
+                path,
+                Use::Write {
+                    replace: true,
+                    read: false,
+                },
+                None,
+                pid,
+                4,
+                writer,
+                u16::from(writer),
+            );
+            Tracker::apply_use(&mut a, path, Use::Execute, None, pid, 5, true, 1);
+            assert_eq!(a.replaced_alone, !reader && !writer);
+            assert!(a.others && a.read && a.executed && a.tried_removal);
+            // A child report may only arrive after Cargo's writes.
+            a.absorb(super::tests::seen(5, true));
+            assert_eq!(a.replaced_alone, !reader && !writer);
+            a.absorb(super::tests::seen(2, true));
+            assert!(!a.replaced_alone);
+        }
     }
 
     #[cfg(test)]
@@ -3254,7 +3327,7 @@ mod tests {
     use super::*;
 
     /// A path first used at `first`, found as a file or not there.
-    fn seen(first: u64, there: bool) -> Access {
+    pub(super) fn seen(first: u64, there: bool) -> Access {
         Access {
             kind: if there { Kind::File } else { Kind::Absent },
             stamp: None,
@@ -3280,6 +3353,7 @@ mod tests {
             own_read: false,
             own_wrote: false,
             tried_removal: false,
+            replaced_alone: false,
             first,
             made: 0,
         }
@@ -3446,6 +3520,7 @@ mod tests {
                 own_read: true,
                 own_wrote: false,
                 tried_removal: false,
+                replaced_alone: true,
                 first: 10,
                 made: 20,
             },
@@ -3473,6 +3548,7 @@ mod tests {
         assert_eq!(a.links, b.links);
         assert_eq!(a.mode, b.mode);
         assert_eq!(a.link, b.link);
+        assert_eq!(a.replaced_alone, b.replaced_alone);
         assert_eq!(a.listing, b.listing);
         assert_eq!(a.origin, b.origin);
         assert_eq!(a.writer, b.writer);

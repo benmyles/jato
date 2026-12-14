@@ -6047,9 +6047,22 @@ fn record(
         }
         let own_metadata = job.scope == Scope::Build
             && root == roots::TARGET
-            && !access.others
             && !access.stray
-            && access.by.is_empty();
+            && ((!access.others && access.by.is_empty())
+                // Cargo 1.89 compares and replaces its build script's
+                // hard link, then executes the new file. Its script has
+                // only seen the replacement. A child that saw the old
+                // executable, or replaced it itself, is not exempt.
+                || (access.replaced_alone
+                    && access.own_wrote
+                    && access.wrote == 0
+                    && access.kind == Kind::File
+                    && access.link.is_none()
+                    && access.executed
+                    && rel.ends_with("build-script-build")
+                    && access.by.iter().all(|id| {
+                        report.programs.get(usize::from(*id).wrapping_sub(1)) == Some(path)
+                    })));
         let removal = access.tried_removal
             && !own_metadata
             && !artifacts.contains(access.origin.as_ref().unwrap_or(path));
