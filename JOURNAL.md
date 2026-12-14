@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.114
+
+A 128-file soft limit produced EBADF during observation and broke an external target. The shim accepts a socket number, so it can inherit the original socket when 217 is out of range. The directory shortcut also checks whether 219 is available. Checked cold builds, repeats and edits at limits from 64 to 512 inside and outside a Git checkout, including kernel-only observation.
+
+Compared 12 alternating edit pairs per limit on Btrfs, AMD EPYC 9354 (64 threads), Linux 7.3.4, rustc 1.100.1. The Git fixture had 32 modules and 1,024 functions. Built one integration test at a time in the test profile with incremental off, then ran the binary. With 128 descriptors and load 92–102, median plain Cargo and observed wall times were 307 and 658 ms, CPU 328 and 418 ms. At 512 and load 102–123 they were 519 and 1,089 ms, CPU 314 and 422 ms. Both limits still show a cost on small edits. The load differed between limits.
+
+The first 0.22.112 Rust 1.89 CI run exposed a missing Clippy installation. CI now installs Clippy on both toolchains. Two diagnostic comparisons also passed with an isolated 1.89 Cargo without Clippy. All comparisons that need Clippy check for the matching tools.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 338 unit tests, 359 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.113
 
 In a private cache, a stray raw file could mask an indexed compressed object. Truncating an object shared by two Cargo commands also caused repeated misses after recompilation. Follow the committed encoding, verify unindexed diagnostic data, guard repairs by file identity and preserve counts across local and remote replacement. Repeated publication of the same command also repairs a damaged copy.

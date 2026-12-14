@@ -3198,13 +3198,21 @@ mod imp {
             .and_then(|library| Some((library, pair(libc::SOCK_DGRAM).ok()?)));
         let (reading, writing) = match notes {
             Some((library, (reading, writing))) => {
+                // A shell may limit the process to fewer than 218 open
+                // descriptors. The shim already accepts the socket number,
+                // so in that case pass the socket on its original number.
+                let fd = if crate::command::descriptor_fits(NOTES_FD) {
+                    NOTES_FD
+                } else {
+                    writing.as_raw_fd()
+                };
                 let inode = fs::File::from(writing.try_clone()?).metadata()?.ino();
                 let recheck = if config.recheck.is_some() {
                     ":recheck"
                 } else {
                     ""
                 };
-                cmd.env(abi::SOCKET, format!("{NOTES_FD}:{inode}{recheck}"));
+                cmd.env(abi::SOCKET, format!("{fd}:{inode}{recheck}"));
                 // Ahead of whatever else the command loads that way.
                 let given = cmd
                     .get_envs()
@@ -3235,7 +3243,7 @@ mod imp {
                 } else {
                     cmd.env_remove(abi::STATE_DIR);
                 }
-                (Some(reading), Some(writing))
+                (Some(reading), Some((writing, fd)))
             }
             None => {
                 cmd.env_remove(abi::STATE_DIR);
@@ -3246,7 +3254,9 @@ mod imp {
             Some((mp, real)) => Some(crate::mount::Plan::new(real, mp)?),
             None => None,
         };
-        let notes_to = writing.as_ref().map(AsRawFd::as_raw_fd);
+        let notes_to = writing
+            .as_ref()
+            .map(|(socket, fd)| (socket.as_raw_fd(), *fd));
         unsafe {
             cmd.pre_exec(move || {
                 // Enter private target mount namespace before installing the
@@ -3255,10 +3265,8 @@ mod imp {
                     plan.enter()?;
                 }
                 // The copy stays open in the command and all it starts.
-                if let Some(socket) = notes_to
-                    && libc::dup2(socket, NOTES_FD) < 0
-                {
-                    return Err(io::Error::last_os_error());
+                if let Some((socket, fd)) = notes_to {
+                    crate::command::inherit_descriptor(socket, fd)?;
                 }
                 let prog = Program {
                     len: insns.len() as u16,

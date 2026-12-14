@@ -2356,6 +2356,15 @@ fn a_build_is_put_back_after_the_checkout_that_made_it_is_gone() {
 }
 
 /// Whether git is installed.
+// A minimal toolchain may lack Clippy. Falling through to a different
+// installation on PATH would test the wrong compiler.
+fn has_matching_clippy() -> bool {
+    let cargo = Path::new(env!("CARGO"));
+    ["cargo-clippy", "clippy-driver"]
+        .iter()
+        .all(|tool| cargo.with_file_name(tool).is_file())
+}
+
 fn has_git() -> bool {
     Command::new("git")
         .arg("--version")
@@ -2674,10 +2683,7 @@ fn a_build_cargo_makes_for_one_of_its_subcommands_is_cargo_s_own() {
     // like any other, and what it starts as compilers are its own.
     // Only with the toolchain's own clippy: another toolchain's, found
     // along PATH, would compile with another compiler.
-    if !Path::new(env!("CARGO"))
-        .with_file_name("clippy-driver")
-        .exists()
-    {
+    if !has_matching_clippy() {
         return;
     }
     let p = Project::whole();
@@ -5121,6 +5127,47 @@ fn cargo_is_given_its_tokens_by_name_unless_something_says_how_many() {
 }
 
 /// A build has more files than a process may hold open at once.
+#[test]
+fn a_low_descriptor_limit_allows_recording_reuse_and_edits() {
+    if !observes() {
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+    let p = Project::whole();
+    let target = p.temp.path().join("outside");
+    let run = |limit: libc::rlim_t| {
+        let mut cmd = p.command();
+        cmd.env("CARGO_TARGET_DIR", &target)
+            .env("JATO_MOUNT", "0")
+            .args(["build", "-q"]);
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut current: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut current) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                current.rlim_cur = current.rlim_cur.min(limit);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const current) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        success(&mut cmd);
+        success(&mut Command::new(target.join("debug/app"))).stdout
+    };
+    // Prime the probe of a compiler that can keep a target descriptor.
+    // Changing the limit must not change Cargo's behavior.
+    assert_eq!(run(512), b"one:none\n");
+    write(p.root.join("leaf/src/text file"), "edited");
+    assert_eq!(run(128), b"edited:none\n");
+    let stored = p.count("build_stored");
+    assert!(stored >= 2, "{}", p.stats());
+    let hits = p.count("build_hit");
+    assert_eq!(run(128), b"edited:none\n");
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+}
+
 #[test]
 fn a_build_of_more_files_than_may_be_open_at_once_is_put_back() {
     use std::os::unix::process::CommandExt;
@@ -18727,11 +18774,7 @@ exec '@rustc@' "$@"
 
 #[test]
 fn diag_clippy_retry_leaves_the_cargo_incremental_directory_alone() {
-    if !observes()
-        || !Path::new(env!("CARGO"))
-            .with_file_name("clippy-driver")
-            .exists()
-    {
+    if !observes() || !has_matching_clippy() {
         return;
     }
     let p = Project::whole();
@@ -18975,11 +19018,7 @@ fn diag_keeps_cargos_integration_test_binary_environment() {
         return;
     }
     for clippy in [false, true] {
-        if clippy
-            && !Path::new(env!("CARGO"))
-                .with_file_name("clippy-driver")
-                .exists()
-        {
+        if clippy && !has_matching_clippy() {
             continue;
         }
         let p = Project::whole();
@@ -22609,6 +22648,9 @@ fn diag_preserves_cargos_unused_extern_reporting_without_hiding_source_warnings(
         return;
     }
     for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
         let p = Project::whole();
         write(
             p.root.join("Cargo.toml"),
@@ -24000,11 +24042,7 @@ fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
 
 #[test]
 fn diag_clippy_no_deps_lints_the_primary_crate_after_an_edit() {
-    if !observes()
-        || !Path::new(env!("CARGO"))
-            .with_file_name("clippy-driver")
-            .exists()
-    {
+    if !observes() || !has_matching_clippy() {
         return;
     }
     let p = Project::new();
@@ -24043,11 +24081,7 @@ fn diag_clippy_no_deps_lints_the_primary_crate_after_an_edit() {
 
 #[test]
 fn diag_clippy_does_not_lint_a_primary_crate_with_a_no_deps_dependency_plan() {
-    if !observes()
-        || !Path::new(env!("CARGO"))
-            .with_file_name("clippy-driver")
-            .exists()
-    {
+    if !observes() || !has_matching_clippy() {
         return;
     }
     let p = Project::new();
@@ -24103,11 +24137,7 @@ fn diag_clippy_does_not_lint_a_primary_crate_with_a_no_deps_dependency_plan() {
 
 #[test]
 fn clippy_no_deps_can_repeat_a_build_but_must_lint_a_newly_selected_package() {
-    if !observes()
-        || !Path::new(env!("CARGO"))
-            .with_file_name("clippy-driver")
-            .exists()
-    {
+    if !observes() || !has_matching_clippy() {
         return;
     }
     let p = Project::whole();
@@ -24136,11 +24166,7 @@ fn clippy_no_deps_can_repeat_a_build_but_must_lint_a_newly_selected_package() {
 
 #[test]
 fn diag_clippy_uses_current_lint_levels_even_after_cached_allow() {
-    if !observes()
-        || !Path::new(env!("CARGO"))
-            .with_file_name("clippy-driver")
-            .exists()
-    {
+    if !observes() || !has_matching_clippy() {
         return;
     }
     let p = Project::new();
@@ -24191,11 +24217,7 @@ fn diag_clippy_uses_current_lint_levels_even_after_cached_allow() {
 
 #[test]
 fn diag_clippy_forwards_no_deps_and_deny_warnings() {
-    if !observes()
-        || !Path::new(env!("CARGO"))
-            .with_file_name("clippy-driver")
-            .exists()
-    {
+    if !observes() || !has_matching_clippy() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();

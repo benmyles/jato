@@ -292,9 +292,36 @@ pub struct Request {
     pub spare: bool,
 }
 
-/// Whether descriptor `HELD_FD` is unused in this process.
+/// F_GETFD also reports EBADF for a number outside the soft limit.
+/// That number cannot be the destination of a dup2 in the child.
+pub(crate) fn descriptor_fits(fd: i32) -> bool {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: getrlimit initializes the whole value on success.
+    unsafe {
+        libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) == 0
+            && (fd as libc::rlim_t) < limit.assume_init().rlim_cur
+    }
+}
+
 pub fn descriptor_spare() -> bool {
-    unsafe { libc::fcntl(HELD_FD, libc::F_GETFD) == -1 }
+    descriptor_fits(HELD_FD) && unsafe { libc::fcntl(HELD_FD, libc::F_GETFD) == -1 }
+}
+
+/// Pass a descriptor through exec, including when the original already
+/// has the right number. dup2(fd, fd) would leave FD_CLOEXEC set.
+pub(crate) fn inherit_descriptor(from: i32, to: i32) -> io::Result<()> {
+    // SAFETY: only called in pre_exec, with the descriptor still open.
+    let rc = unsafe {
+        if from == to {
+            libc::fcntl(from, libc::F_SETFD, 0)
+        } else {
+            libc::dup2(from, to)
+        }
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl Request {
@@ -536,13 +563,7 @@ pub fn hold(cmd: &mut Command, dir: &Path) -> io::Result<()> {
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
         .open(dir)?;
     unsafe {
-        cmd.pre_exec(move || {
-            // The copy stays open in the program that is started.
-            if libc::dup2(dir.as_raw_fd(), HELD_FD) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        cmd.pre_exec(move || inherit_descriptor(dir.as_raw_fd(), HELD_FD));
     }
     Ok(())
 }

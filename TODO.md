@@ -6,7 +6,8 @@
 - [x] Compare direct checks and Cargo on edited examples, benches, custom targets and harness-free checks. Keep compiler warnings consistent.
 - [x] Release sweep preview locks even when a concurrent fork retains a descriptor.
 - [ ] Recover a missing diagnostic plan when Cargo considers an existing check fresh, including after an upgrade. Keep the rebuild scoped to the missing check.
-- [ ] Exercise a cold build with fewer descriptors than the fixed observation and external target descriptors, plus a warm restore and an edit.
+- [x] Exercise a cold build with fewer descriptors than the fixed observation and external target descriptors, plus a warm restore and an edit.
+- [ ] Profile observation overhead on small linked edits at low and ordinary file limits. Separate compiler time, supervisor work and process launch.
 - [x] Reuse the variant scan for diagnostic plan recovery and trimming. Check dependencies in short read transactions and test metadata, environment, alias and index mismatches.
 - [ ] Measure plan recording and direct diagnostics separately on a large workspace with many worktrees. Compare repeated source edits with a change of package selection.
 - [x] Exercise conflicting raw and compressed copies, remote refills, shared objects and failed diagnostic restores after interrupted publication.

@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Low file limits in 0.22.114
+
+A process with a soft limit of 128 open files used to lose build observation. With a target outside the workspace a compiler could also fail to start. Jato now passes the observation socket on an available descriptor and uses the ordinary target path when its preferred directory descriptor is out of range. You can keep your shell limits.
+
 ## Cache object repair in 0.22.113
 
 A cache can hold raw and compressed copies of one file after an interrupted publication. Restores, saved compiler state and remote uploads now follow the format committed in the index. If a file disappears, is truncated or fails verification, a later compilation or verified download can repair the shared copy for all its users. You can keep your cache.

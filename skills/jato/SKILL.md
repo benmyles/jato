@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+With 0.22.114, a low open-file limit alone no longer requires moving an external target or raising the limit to get cache hits. If a build still reports a bad file descriptor, include the soft limit from `ulimit -Sn` and whether the target is outside the checkout.
+
 With 0.22.113, leave the shared cache in place when a damaged object causes a miss. Jato can repair it during publication. If an older restore produced unexpected bytes, verify the affected check with an empty private cache and target.
 
 With 0.22.112, repeat direct diagnostics you relied on for tested examples, benchmark configurations or harness-free targets. Use `jato diag -p PACKAGE --all-targets` for both ordinary and test modes. Cargo may need to refresh a plan to preserve its unused-dependency reporting.
