@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Concurrent builds in 0.22.117
+
+Compiler and build script workers in one invocation share the cache directory handles and the lock that protects a private cache from retirement. Each worker still records its own pending changes. This leaves more file descriptors available for parallel builds, especially under a low open-file limit.
+
 ## Builds inside build scripts in 0.22.116
 
 A build script can use Cargo to build a second program and embed it in the first. When that Cargo runs inside the observed target tree, Jato asks it to revisit existing unit fingerprints. This covers a source restored with a timestamp older than the embedded program. The trace reports `rechecking nested Cargo fingerprints during selection`. Only the Cargo process sees a missing marker during its check. The file stays available to other readers. Text configuration files in that directory keep their ordinary meaning.

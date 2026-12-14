@@ -1066,7 +1066,7 @@ pub struct Store {
     noted: Vec<Digest>,
     remote: Option<crate::remote::Remote>,
     #[cfg(target_os = "linux")]
-    scratch_lease: Option<crate::scratch::Lease>,
+    scratch_lease: Option<Arc<crate::scratch::Lease>>,
 }
 
 /// Whether an error says the index file itself cannot be trusted.
@@ -2106,8 +2106,34 @@ impl Store {
             noted: Vec::new(),
             remote: None,
             #[cfg(target_os = "linux")]
-            scratch_lease,
+            scratch_lease: scratch_lease.map(Arc::new),
         })
+    }
+
+    /// Each compiler and build script has private pending updates. Keep
+    /// the same open object directory and index handles for the entire
+    /// build, including workers that outlive the Cargo process.
+    pub(crate) fn for_worker(&self) -> Self {
+        Self {
+            env: self.env.clone(),
+            tables: self.tables,
+            stamps: self.stamps.clone(),
+            dir: self.dir.clone(),
+            objects: self.objects.clone(),
+            env_limit: self.env_limit,
+            env_memory: self.env_memory,
+            verify: self.verify,
+            clone: self.clone,
+            force_packed: self.force_packed,
+            standalone_probe: false,
+            shared: self.shared.clone(),
+            counts: BTreeMap::new(),
+            used: Vec::new(),
+            noted: Vec::new(),
+            remote: self.remote.clone(),
+            #[cfg(target_os = "linux")]
+            scratch_lease: self.scratch_lease.clone(),
+        }
     }
 
     /// This store belongs to a single wrapper process. A supervised
@@ -6071,7 +6097,9 @@ impl Drop for Store {
             self.flush();
         }
         #[cfg(target_os = "linux")]
-        if let Some(lease) = &self.scratch_lease {
+        // Remembering totals tries to upgrade the file lock. Only the
+        // last user of this open file description may do so.
+        if let Some(lease) = self.scratch_lease.take().and_then(Arc::into_inner) {
             lease.remember(&self.env, &self.tables);
         }
     }
@@ -6727,6 +6755,44 @@ mod tests {
             fs::write(&source, b"changed").unwrap();
             assert_eq!(fs::read(&dest).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn worker_stores_share_handles_without_copying_pending_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut parent = Store::at(tmp.path().join("cache")).unwrap();
+        let shared = Arc::new(SharedStamps::new());
+        parent.set_shared_stamps(shared.clone());
+        parent.force_packed = true;
+        parent.clone = false;
+        parent.verify = true;
+        parent.env_limit = Some(123456);
+        parent.env_memory = Some(4096);
+        parent.used.push([1; 32]);
+        parent.noted.push([2; 32]);
+        parent.counts.insert("one".into(), 1);
+        let mut worker = parent.for_worker();
+        assert!(worker.used.is_empty() && worker.noted.is_empty() && worker.counts.is_empty());
+        assert!(Arc::ptr_eq(&parent.objects, &worker.objects));
+        assert!(Arc::ptr_eq(worker.shared_stamps().unwrap(), &shared));
+        assert!(worker.verify && worker.force_packed && !worker.clone);
+        assert_eq!(worker.env_limit, parent.env_limit);
+        assert_eq!(worker.env_memory, parent.env_memory);
+        worker.used.push([3; 32]);
+        assert_eq!(parent.used, [[1; 32]]);
+        parent.used.clear();
+        parent.noted.clear();
+        parent.counts.clear();
+        worker.used.clear();
+        drop(parent);
+        worker.put_aux(index::AUX_KIND_MARK, b"worker-test", b"saved");
+        assert_eq!(
+            worker
+                .get_aux(index::AUX_KIND_MARK, b"worker-test")
+                .unwrap()
+                .1,
+            b"saved"
+        );
     }
 
     #[test]

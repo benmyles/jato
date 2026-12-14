@@ -366,7 +366,7 @@ struct Server {
     /// The process Cargo was started in.
     cargo: u32,
     stores: Mutex<Vec<Store>>,
-    shared_stamps: Arc<SharedStamps>,
+    template: Store,
     stop: AtomicBool,
     /// Requests still being served, some past the point where their
     /// compiler was told it is done.
@@ -417,16 +417,9 @@ impl Server {
         self.recorders.1.notify_all();
     }
 
-    fn store(&self) -> Result<Store> {
+    fn store(&self) -> Store {
         let spare = self.stores.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        match spare {
-            Some(store) => Ok(store),
-            None => {
-                let mut store = Store::open()?;
-                store.set_shared_stamps(self.shared_stamps.clone());
-                Ok(store)
-            }
-        }
+        spare.unwrap_or_else(|| self.template.for_worker())
     }
 
     fn return_store(&self, store: Store) {
@@ -589,13 +582,7 @@ impl Server {
             env,
         };
         let label = crate::scripts_cache::script_label(&req);
-        let mut store = match self.store() {
-            Ok(store) => store,
-            Err(e) => {
-                log(&label, format_args!("no cache: {e:#}"));
-                return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
-            }
-        };
+        let mut store = self.store();
         let script_roots =
             crate::scripts_cache::script_roots(&req, self.roots.path(crate::roots::TARGET));
         let Some(binary_digest) = std::fs::metadata(&req.binary).ok().and_then(|meta| {
@@ -804,14 +791,7 @@ impl Server {
         } else {
             Job::unit(request, self.roots.path(crate::roots::TARGET))
         };
-        let mut store = match self.store() {
-            Ok(store) => store,
-            Err(e) => {
-                log(job.name(), format_args!("no cache: {e:#}"));
-                self.unusable("a compiler ran without the cache");
-                return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
-            }
-        };
+        let mut store = self.store();
         // Cargo opens RUSTC_WRAPPER again for each compiler. An install can
         // replace it while this supervisor is still running. Only ask our
         // own executable to set up a namespace the observer can recognize.
@@ -2265,8 +2245,7 @@ fn supervise_unwatched(
     };
     let pid = child.id();
     let cargo_exe = observe::running(pid);
-    let shared_stamps = Arc::new(SharedStamps::new());
-    store.set_shared_stamps(shared_stamps.clone());
+    store.set_shared_stamps(Arc::new(SharedStamps::new()));
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let server = Arc::new(Server {
@@ -2277,7 +2256,7 @@ fn supervise_unwatched(
         roots: job.roots.clone(),
         cargo: pid,
         stores: Mutex::new(Vec::new()),
-        shared_stamps,
+        template: store.for_worker(),
         stop: AtomicBool::new(false),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
         script_children: Mutex::new(std::collections::HashMap::new()),
@@ -2839,8 +2818,7 @@ fn supervise_once(
     // here would hide its closing.
     let child_err = child.stderr.take();
     drop(cmd);
-    let shared_stamps = Arc::new(SharedStamps::new());
-    store.set_shared_stamps(shared_stamps.clone());
+    store.set_shared_stamps(Arc::new(SharedStamps::new()));
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let in_place_edit = start.as_ref().is_some_and(|s| s.in_place);
@@ -2856,7 +2834,7 @@ fn supervise_once(
         roots: job.roots.clone(),
         cargo: child.id(),
         stores: Mutex::new(Vec::new()),
-        shared_stamps,
+        template: store.for_worker(),
         stop: AtomicBool::new(false),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
         script_children: Mutex::new(std::collections::HashMap::new()),

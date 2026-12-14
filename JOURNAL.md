@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.117
+
+The supervisor reopened the object directory and scratch lock for each worker. Reuse the open handles, table identifiers and cache settings. Every worker starts with its own empty counters and pending updates. Only the last user of the scratch lease can upgrade the file lock to save usage totals.
+
+Paused six real Cargo build scripts together in an isolated six-package workspace under a 128-descriptor limit on x86_64 Linux. With whole builds and observation notes each on or off, the number of open handles to the object directory dropped from 13 to one in all four pairs. The same held for the scratch lock.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 339 unit tests, 364 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.116
 
 A script embedded an old program after a child source was restored with an earlier timestamp. Ask the actual nested Cargo process to recheck existing unit fingerprints while it selects the build. A script examining an outer source still reruns when it changes. Cargo probing for that source during target discovery no longer gives the script that dependency. Cargo still reads a text configuration file whose path resembles a binary fingerprint.
