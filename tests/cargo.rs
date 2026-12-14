@@ -3124,9 +3124,119 @@ fn main() {
             write(p.root.join("source"), "two");
             run("result=two:true:false");
             run("result=two:true:false");
+            write(p.root.join("source"), "three");
+            run("result=three:true:false");
             p.clean();
-            run("result=two:false:true");
+            run("result=three:false:true");
         }
+    }
+}
+
+#[test]
+fn a_test_after_a_build_only_pass_keeps_a_custom_scripts_generated_headers() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\nbuild='builder/main.rs'\n",
+        );
+        write(
+            p.root.join("builder/main.rs"),
+            r#"fn main() {
+                let root = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                let header = root.join("include/openssl/err.h");
+                let present = header.exists();
+                std::fs::create_dir_all(header.parent().unwrap()).unwrap();
+                std::fs::write(header, "contents").unwrap();
+                println!("cargo:rerun-if-changed=builder/main.rs");
+                println!("cargo:rerun-if-changed=knob");
+                println!("cargo:rustc-env=STATE={}:{present}", std::fs::read_to_string("knob").unwrap());
+            }"#,
+        );
+        write(p.root.join("src/main.rs"), "fn main() {}");
+        write(
+            p.root.join("tests/evals.rs"),
+            r#"
+            #[test] fn show() {
+                println!("generated={}", env!("STATE"));
+            }
+        "#,
+        );
+        let log = p.temp.path().join("custom.log");
+        let command = |args: &[&str]| {
+            success(
+                p.command()
+                    .env("JATO_DIRECT_EXEC", "0")
+                    .env("JATO_DIRECT_TEST", "0")
+                    .env("JATO_CACHE_TESTS", "0")
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", &log)
+                    .arg("test")
+                    .args(args),
+            )
+        };
+        let live = ["-p", "app", "--test", "evals", "--", "--nocapture"];
+        write(p.root.join("knob"), "first");
+        command(&["-q", "-p", "app", "--test", "evals", "--no-run"]);
+        let first = command(&live);
+        let trace = fs::read_to_string(&log).unwrap();
+        assert!(
+            String::from_utf8_lossy(&first.stdout).contains("generated=first:false"),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("leaving its generated files for Cargo"),
+            "{trace}"
+        );
+        write(
+            p.root.join("tests/evals.rs"),
+            r#"
+            #[test] fn show() {
+                println!("edited={}", env!("STATE"));
+            }
+        "#,
+        );
+        let edited = command(&live);
+        let trace = fs::read_to_string(&log).unwrap();
+        assert!(
+            String::from_utf8_lossy(&edited.stdout).contains("edited=first:false"),
+            "{trace}"
+        );
+        write(p.root.join("knob"), "second");
+        let second = command(&live);
+        assert!(
+            String::from_utf8_lossy(&second.stdout).contains("edited=second:true"),
+            "{second:?}"
+        );
+        // The previous script saw and then replaced the header. Its
+        // input now exists, so removing it before rerunning would
+        // alternate the answer on each edit.
+        for value in ["third", "fourth"] {
+            write(p.root.join("knob"), value);
+            let next = command(&live);
+            assert!(
+                String::from_utf8_lossy(&next.stdout).contains(&format!("edited={value}:true")),
+                "{next:?}"
+            );
+        }
+        let header = ignore::WalkBuilder::new(p.root.join("target"))
+            .standard_filters(false)
+            .build()
+            .flatten()
+            .find(|e| e.path().ends_with("include/openssl/err.h"))
+            .unwrap()
+            .into_path();
+        fs::remove_file(&header).unwrap();
+        write(p.root.join("knob"), "missing");
+        let missing = command(&live);
+        assert!(
+            String::from_utf8_lossy(&missing.stdout).contains("edited=missing:false"),
+            "{missing:?}"
+        );
+        assert_eq!(fs::read_to_string(header).unwrap(), "contents");
     }
 }
 
@@ -4214,6 +4324,74 @@ fn hard_links_seen_by_scripts_and_macros_are_compilation_inputs() {
     check(b"1:2");
     fs::remove_file(&b).unwrap();
     check(b"1:1");
+}
+
+#[test]
+fn directory_permissions_and_link_names_are_build_and_test_inputs() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let dir = p.root.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o755);
+    let link = p.root.join("choice");
+    symlink("first", &link).unwrap();
+    let run = |args: &[&str]| {
+        output_retry_etxtbsy(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_CACHE_TESTS", "1")
+                .args(args),
+        )
+    };
+    let source = r#"use std::os::unix::fs::PermissionsExt;
+fn status() -> String {
+    let mode = std::fs::metadata("folder").unwrap().permissions().mode() & 0o777;
+    format!("{mode:o} {}", std::fs::read_link("choice").unwrap().display())
+}"#;
+    write(
+        p.root.join("src/lib.rs"),
+        &format!("{source}\n#[test] fn probe() {{assert_eq!(status(),\"755 first\");}}"),
+    );
+    let test = || run(&["test", "--lib"]);
+    assert!(test().status.success());
+    let hits = p.count("test_hit");
+    assert!(test().status.success());
+    assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+    mode(0o750);
+    assert_eq!(test().status.code(), Some(101));
+    mode(0o755);
+    fs::remove_file(&link).unwrap();
+    symlink("second", &link).unwrap();
+    assert_eq!(test().status.code(), Some(101));
+    assert_eq!(p.count("test_hit"), hits + 1);
+
+    write(
+        p.root.join("build.rs"),
+        &format!("{source}\nfn main() {{println!(\"cargo:rustc-env=STATUS={{}}\",status());}}"),
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("STATUS"));}"#,
+    );
+    let build = |expected: &[u8]| {
+        p.clean();
+        let result = run(&["run", "-q"]);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, expected);
+    };
+    build(b"755 second");
+    let hits = p.count("build_hit");
+    build(b"755 second");
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    mode(0o750);
+    build(b"750 second");
+    fs::remove_file(&link).unwrap();
+    symlink("first", &link).unwrap();
+    build(b"750 first");
 }
 
 #[test]
@@ -20510,14 +20688,27 @@ fn another_check_selection_rechecks_a_missing_generated_input() {
     if !observes() {
         return;
     }
+    for name in ["build.rs", "builder/main.rs", "builder/check-flags.rs"] {
+        check_missing_generated_input(name);
+    }
+}
+
+fn check_missing_generated_input(name: &str) {
     let p = Project::whole();
+    let manifest = p.root.join("Cargo.toml");
+    let toml = fs::read_to_string(&manifest).unwrap();
     write(
-        p.root.join("build.rs"),
-        r#"fn main() {
+        &manifest,
+        &toml.replace("[package]", &format!("[package]\nbuild='{name}'")),
+    );
+    write(
+        p.root.join(name),
+        &r#"fn main() {
         println!("cargo:rerun-if-changed=build.rs");
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         std::fs::write(out.join("number.rs"), "const X: u8 = 42;").unwrap();
-    }"#,
+    }"#
+        .replace("build.rs", name),
     );
     write(
         p.root.join("src/main.rs"),
@@ -21264,6 +21455,12 @@ fn direct_diagnostics_repair_unusable_shared_metadata_and_verdicts() {
         check(&path)
     };
     assert_eq!(check(&p.root), (0, 0));
+    // A compiler that eagerly enumerates -L directories would otherwise
+    // depend on every unrelated package in the profile. Both crates
+    // above were just compiled in the private overlay.
+    let unrelated = p.root.join("target/debug/deps/unrelated.d");
+    write(&unrelated, "another package\n");
+    assert_eq!(check(&p.root), (1, 1));
     assert_eq!(sibling("reuse"), (1, 1));
     let shared = p.temp.path().join("cache/diag/shared");
     for path in files_of(&shared) {
@@ -25301,6 +25498,338 @@ fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
     );
     assert!(!victim.exists());
     assert_eq!(p.count("test_side_effect"), se_before + 1, "{}", p.stats());
+}
+
+#[test]
+fn direct_diagnostics_verify_the_compiled_macro_before_loading_it() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_macros(&p.root);
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+    );
+    fs::remove_file(p.root.join("src/main.rs")).unwrap();
+    let source = p.root.join("src/lib.rs");
+    let code = p.root.join("macros/src/lib.rs");
+    write(&source, "pub const VALUE:u32 = macros::read!(original);");
+    write(
+        &code,
+        r#"use proc_macro::TokenStream;
+#[proc_macro] pub fn read(_:TokenStream)->TokenStream { "1".parse().unwrap() }"#,
+    );
+    git(&p.root, &["init", "-q"]);
+    let older = p.temp.path().join("older");
+    success(
+        p.command()
+            .env("JATO_DISABLE", "1")
+            .env("CARGO_TARGET_DIR", &older)
+            .args(["cargo", "check", "-p", "app"]),
+    );
+    let library = |dir: &Path| {
+        files_of(dir)
+            .into_iter()
+            .find(|f| {
+                f.extension().is_some_and(|e| e == "so")
+                    && f.file_name()
+                        .unwrap()
+                        .as_encoded_bytes()
+                        .starts_with(b"libmacros-")
+            })
+            .map(|name| dir.join(name))
+            .unwrap()
+    };
+    write(
+        &code,
+        r##"use proc_macro::TokenStream;
+#[proc_macro] pub fn read(t:TokenStream)->TokenStream {
+    if t.to_string() == "changed" { r#"compile_error!("current macro rejects token")"#.parse().unwrap() }
+    else { "1".parse().unwrap() }
+}"##,
+    );
+    p.run(&["check", "-p", "app"]);
+    p.run(&["diag", "--no-fallback", "-p", "app"]);
+
+    // Simulate restoring just the shared library from an older target.
+    // Leave Cargo's fingerprint and every macro source untouched.
+    let installed = library(&p.root.join("target"));
+    let replacement = p.temp.path().join("previous.so");
+    fs::copy(library(&older), &replacement).unwrap();
+    assert_ne!(
+        fs::read(&installed).unwrap(),
+        fs::read(&replacement).unwrap()
+    );
+    fs::rename(&replacement, &installed).unwrap();
+    write(&source, "pub const VALUE:u32 = macros::read!(changed);");
+    let out = output_retry_etxtbsy(p.command().args(["diag", "--json", "-p", "app"]));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("current macro rejects token"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn direct_commands_repeat_new_macro_effects() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_macros(&p.root);
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+    );
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let marker = p.temp.path().join("called");
+    write(
+        p.root.join("macros/src/lib.rs"),
+        &r#"use proc_macro::TokenStream;
+#[proc_macro] pub fn effect(t:TokenStream) -> TokenStream {
+    match t.to_string().as_str() {
+        "write" => std::fs::write(MARKER, "called").unwrap(),
+        "send" => {
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"x", "ADDR").unwrap();
+        }
+        _ => {}
+    }
+    "1".parse().unwrap()
+}"#
+        .replace("MARKER", &format!("{marker:?}"))
+        .replace("ADDR", &receiver.local_addr().unwrap().to_string()),
+    );
+    let source = |action| {
+        write(
+            p.root.join("src/lib.rs"),
+            &format!("pub const VALUE:usize = macros::effect!({action});"),
+        )
+    };
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_PRIMARY_PACKAGE")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_DIRECT_EXEC", "1");
+        cmd
+    };
+    fs::remove_file(p.root.join("src/main.rs")).unwrap();
+    source("none");
+    git(&p.root, &["init", "-q"]);
+    success(command().args(["check", "-p", "app"]));
+    let diag = ["diag", "--no-fallback", "-p", "app"];
+    let test = ["test", "-p", "app", "--lib"];
+    success(command().args(diag));
+    success(command().args(test));
+    for action in ["write", "send"] {
+        source(action);
+        for args in [diag, diag, test, test] {
+            success(command().args(args));
+            if action == "write" {
+                assert_eq!(fs::read(&marker).unwrap(), b"called");
+                fs::remove_file(&marker).unwrap();
+            } else {
+                let mut buffer = [0; 1];
+                assert_eq!(receiver.recv(&mut buffer).unwrap(), 1);
+                assert_eq!(buffer, *b"x");
+                while receiver.recv(&mut buffer).is_ok() {}
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_commands_follow_macro_inputs_added_by_an_edit() {
+    check_direct_macro_inputs(false);
+}
+
+#[test]
+fn direct_commands_follow_macro_inputs_added_by_a_dependency_edit() {
+    check_direct_macro_inputs(true);
+}
+
+fn check_direct_macro_inputs(dependency: bool) {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_macros(&p.root);
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['app','leaf','macros']\n",
+    );
+    let leaf = "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n";
+    write(p.root.join("leaf/Cargo.toml"), leaf);
+    write(
+        p.root.join("app/Cargo.toml"),
+        &format!(
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{}",
+            if dependency {
+                "leaf={path='../leaf'}"
+            } else {
+                "macros={path='../macros'}"
+            }
+        ),
+    );
+    let dir = if dependency {
+        p.root.join("fixture")
+    } else {
+        p.temp.path().join("external")
+    };
+    fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let original = dir.join("original");
+    write(&original, "1");
+    let input = dir.join("value");
+    write(&input, "1");
+    fs::create_dir_all(dir.join("names")).unwrap();
+    let view = dir.join("view");
+    write(view.join("file"), "");
+    let names = dir.join("names");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |mode| fs::set_permissions(&names, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o755);
+    write(
+        p.root.join("macros/src/lib.rs"),
+        &r##"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn read(t:TokenStream) -> TokenStream {
+    let path = std::path::Path::new(DIR);
+    let first = t.to_string() == "original";
+    let file = path.join(if first { "original" } else { "value" });
+    if file.is_symlink() || (!first && path.join("missing").is_symlink()) {
+        return r#"compile_error!("new link")"#.parse().unwrap();
+    }
+    use std::os::unix::fs::PermissionsExt;
+    if !first && std::fs::metadata(path.join("names")).unwrap().permissions().mode() & 7 == 0 {
+        return r#"compile_error!("directory mode")"#.parse().unwrap();
+    }
+    let view = path.join("view/file");
+    if !first && view.canonicalize().unwrap() != view {
+        return r#"compile_error!("canonical path")"#.parse().unwrap();
+    }
+    if !first && (path.join("missing").exists()
+        || std::fs::read_dir(path.join("names")).unwrap().next().is_some()) {
+        return r#"compile_error!("unexpected name")"#.parse().unwrap();
+    }
+    std::fs::read_to_string(file).unwrap().parse().unwrap()
+}"##
+        .replace("DIR", &format!("{dir:?}")),
+    );
+    let source = |token: &str| {
+        let read = format!("macros::read!({token})");
+        let value = if dependency {
+            write(
+                p.root.join("leaf/src/lib.rs"),
+                &format!("pub fn value() -> u32 {{ {read} }}"),
+            );
+            "leaf::value()"
+        } else {
+            &read
+        };
+        write(
+            p.root.join("app/src/lib.rs"),
+            &format!(
+                "pub fn call()->u32 {{ {value} }}\n#[test]fn check() {{ assert_eq!(call(),1); }}"
+            ),
+        );
+    };
+    source("original");
+    git(&p.root, &["init", "-q"]);
+    let command = || {
+        let mut c = p.command();
+        c.env_remove("CARGO_PRIMARY_PACKAGE")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_EXEC", "1")
+            .env("JATO_DIRECT_TEST", "1");
+        c
+    };
+    let diag = ["diag", "--json", "--no-fallback", "-p", "app"];
+    let test = ["test", "-p", "app", "--lib"];
+    success(command().args(["check", "-p", "app"]));
+    success(command().args(diag));
+    success(command().args(test));
+
+    // Cargo never saw these macro inputs and rustc does not list them
+    // in dep-info. Only the compiler running in the overlay sees them.
+    source("edited");
+    success(command().args(diag));
+    success(command().args(test));
+    let hits = p.count("direct_test_unit_hit");
+    let verdicts = p.count("diag_verdict_hit");
+    success(command().args(diag));
+    success(command().args(test));
+    assert!(p.count("direct_test_unit_hit") > hits, "{}", p.stats());
+    if !dependency {
+        assert!(p.count("diag_verdict_hit") > verdicts, "{}", p.stats());
+    }
+    let reject = |reason: &str| {
+        let check = output_retry_etxtbsy(command().args(diag));
+        let red = output_retry_etxtbsy(command().args(test));
+        assert_eq!(check.status.code(), Some(1), "{check:?}");
+        assert!(
+            String::from_utf8_lossy(&check.stdout).contains(reason),
+            "{check:?}"
+        );
+        assert_eq!(red.status.code(), Some(101), "{red:?}");
+        assert!(
+            String::from_utf8_lossy(&red.stderr).contains(reason),
+            "{red:?}"
+        );
+    };
+    use std::os::unix::fs::symlink;
+    mode(0o750);
+    reject("directory mode");
+    mode(0o755);
+    fs::rename(&view, dir.join("moved")).unwrap();
+    symlink("moved", &view).unwrap();
+    reject("canonical path");
+    fs::remove_file(&view).unwrap();
+    fs::rename(dir.join("moved"), &view).unwrap();
+
+    // A link is observable even if its referent has identical bytes,
+    // or if the same lookup through that name still fails.
+    if dependency {
+        fs::rename(&input, dir.join("same")).unwrap();
+        symlink("same", &input).unwrap();
+    } else {
+        symlink("dangling", dir.join("missing")).unwrap();
+    }
+    reject("new link");
+    if dependency {
+        fs::remove_file(&input).unwrap();
+    } else {
+        fs::remove_file(dir.join("missing")).unwrap();
+    }
+    write(&input, r#"compile_error!("macro input changed")"#);
+    make_old(&input);
+    reject("macro input changed");
+    write(&input, "1");
+    write(
+        dir.join(if dependency { "names/added" } else { "missing" }),
+        "",
+    );
+    reject("unexpected name");
+
+    // A link introduced at a path seen in the original Cargo run
+    // must also invalidate the plan for the clean, unedited source.
+    source("original");
+    fs::rename(&original, dir.join("first")).unwrap();
+    symlink("first", &original).unwrap();
+    let check = output_retry_etxtbsy(command().args(["diag", "--json", "-p", "app"]));
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    assert!(
+        String::from_utf8_lossy(&check.stdout).contains("new link"),
+        "{check:?}"
+    );
+    let red = output_retry_etxtbsy(command().args(test));
+    assert_eq!(red.status.code(), Some(101), "{red:?}");
+    assert!(
+        String::from_utf8_lossy(&red.stderr).contains("new link"),
+        "{red:?}"
+    );
 }
 
 #[test]

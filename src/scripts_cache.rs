@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v18 arm64 open flags"
+    "jato build script v19 arm64 open flags"
 } else {
-    "jato build script v18"
+    "jato build script v19"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -352,7 +352,7 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
 /// it. A compiler plan needs the script's original inputs even when its only
 /// output was a rustc-env directive. Eviction simply makes Cargo run again.
 fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v4");
+    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v5");
     field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
     field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
     Some(*hash.finalize().as_bytes())
@@ -664,7 +664,7 @@ pub fn record(
                 && access.written
                 && in_out_dir(&abs)
             {
-                if matches!(input.state, State::Dir(None))
+                if matches!(input.state, State::Dir(None, _))
                     && window.in_scratch_dir(access)
                     && fs::symlink_metadata(&abs)
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -721,6 +721,9 @@ pub fn record(
     let homes: Vec<PathBuf> = [roots::WORK, roots::TARGET]
         .iter()
         .filter_map(|root| roots.path(*root).map(Path::to_owned))
+        // realpath walks to our own executable as well. Its ancestors
+        // must not turn into workspace-relative prerequisites.
+        .chain(crate::roots::own_jato_paths().iter().cloned())
         .collect();
     let leads_to = |path: &Path| {
         homes
@@ -870,7 +873,7 @@ pub fn record(
                 if let Some(names) = &access.listing {
                     listings.insert(place.clone(), names.clone());
                 }
-                State::Dir(None)
+                State::observed_directory(access)
             }
             Kind::File => {
                 if path == Path::new("/etc/ld.so.cache") {
@@ -970,11 +973,7 @@ pub fn record(
                 root,
                 path: rel.to_owned(),
                 link: Some(roots.mark_os(target.as_os_str()).into_owned()),
-                state: if dir.is_dir() {
-                    State::Dir(None)
-                } else {
-                    State::Absent
-                },
+                state: State::directory_link(&dir),
             });
         }
     }
@@ -1028,7 +1027,7 @@ pub fn record(
             .filter(|i| {
                 i.root == roots::ABSOLUTE
                     && around.beside(&i.path)
-                    && !around.named(&i.path)
+                    && !i.reached_by_name(&around)
                     && !around.kept(&i.path)
             })
             .map(|i| i.workspace_twin(work, &around))
@@ -1049,15 +1048,15 @@ pub fn record(
     }
     for input in &mut manifest.inputs {
         let place = (input.root, input.path.clone());
-        if let (State::Dir(_), Some(mut entries)) = (&input.state, listings.remove(&place)) {
+        if let (State::Dir(_, dir), Some(mut entries)) = (&input.state, listings.remove(&place)) {
             let own_direct = dir_own.get(&(place.0, place.1.as_path()));
             entries.retain(|entry| {
                 !own_direct.is_some_and(|set| set.contains(entry.name.as_os_str()))
             });
-            if !input
-                .state
-                .merge(&State::Dir(Some(observe::listing_digest(entries))))
-            {
+            if !input.state.merge(&State::directory(
+                Some(observe::listing_digest(entries)),
+                dir.mode,
+            )) {
                 return Err(format!(
                     "nested tool observed different entries at {}",
                     input.path.display()

@@ -140,7 +140,9 @@ impl WorkspaceDiscovery {
             {
                 return None;
             }
-            if let Some(link) = access.link {
+            if access.kind == Kind::File
+                && let Some(link) = &access.link
+            {
                 snapshot.guards.push(GuardFile {
                     rel_path: relative.to_owned(),
                     check: GuardCheck::Link,
@@ -159,10 +161,9 @@ impl WorkspaceDiscovery {
                     snapshot.probes.push(relative.to_owned());
                     continue;
                 }
-                Kind::Dir => match access.listing {
-                    Some(names) => (GuardCheck::Observed, Some(observe::listing_digest(names))),
-                    None => (GuardCheck::Directory, Some([0; 32])),
-                },
+                Kind::Dir => {
+                    GuardFile::directory(access.listing.map(observe::listing_digest), access.mode)
+                }
                 Kind::Absent => (GuardCheck::Observed, None),
                 Kind::Other => return None,
             };
@@ -177,11 +178,16 @@ impl WorkspaceDiscovery {
                 remaining -= size;
                 snapshot.declarations.insert(parent.to_owned(), declared);
             }
-            snapshot.guards.push(GuardFile {
-                rel_path: relative.to_owned(),
-                check,
-                digest,
-            });
+            // Manifest declarations use the raw digest. Other
+            // observations include link and referent together.
+            let link = if check == GuardCheck::Contents {
+                None
+            } else {
+                access.link.as_ref().map(|p| p.as_os_str().as_bytes())
+            };
+            snapshot
+                .guards
+                .push(GuardFile::observation(relative, check, digest, link));
         }
         snapshot.guards.sort_unstable_by(|a, b| {
             (&a.rel_path, a.check as u8).cmp(&(&b.rel_path, b.check as u8))

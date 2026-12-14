@@ -949,6 +949,56 @@ impl Pool {
     }
 }
 
+/// File accesses from an invocation outside Cargo's supervisor.
+pub(crate) struct CompilerReads<'a> {
+    cache: &'a Path,
+    session: Option<crate::observe::Session>,
+}
+
+impl<'a> CompilerReads<'a> {
+    pub fn new(cache: &'a Path) -> Self {
+        Self {
+            cache,
+            session: None,
+        }
+    }
+
+    pub fn spawn(&mut self, cmd: &mut Command) -> io::Result<std::process::Child> {
+        use crate::observe;
+        if !observe::available() {
+            return cmd.spawn();
+        }
+        let mut ignore = vec![self.cache.to_path_buf()];
+        ignore.extend(crate::roots::own_jato_paths().iter().cloned());
+        let cfg = observe::Config {
+            predecessors: None,
+            recheck: None,
+            roots: Roots::default(),
+            test_event_limit: None,
+            fast: observe::fast_library(self.cache),
+            ignore,
+            unlisted: Vec::new(),
+            state: None,
+            programs_in: None,
+            mount: None,
+        };
+        let (child, session) = observe::spawn(cmd, cfg)?;
+        self.session = Some(session);
+        Ok(child)
+    }
+    pub fn finish(&mut self) -> Option<crate::observe::Report> {
+        self.session.take().map(crate::observe::Session::finish)
+    }
+}
+
+impl Drop for CompilerReads<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.finish();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

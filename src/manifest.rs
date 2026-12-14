@@ -18,14 +18,32 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+/// A readlink during path resolution still guards this directory
+/// against replacement. It did not look up a library in its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Directory {
+    pub mode: u16,
+    link_only: bool,
+}
+
+impl Directory {
+    fn new(mode: u16) -> Self {
+        Self {
+            mode,
+            link_only: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Absent,
     /// A script probe, unlink or exclusive create observed a free name.
     /// An identical output would change the answer to that operation.
     RequiresAbsence,
-    /// A directory, and the digest of its entry names if they were read.
-    Dir(Option<Digest>),
+    /// Directory permissions and, when listed, a digest of its entries.
+    /// u16::MAX identifies an older record, readable only for eviction.
+    Dir(Option<Digest>, Directory),
     /// Digest, permission bits and hard-link count. A count of zero
     /// denotes an old record read only for eviction.
     File(Digest, u16, u64),
@@ -47,8 +65,19 @@ impl State {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         Ok(match r.byte()? {
             0 => State::Absent,
-            1 => State::Dir(None),
-            2 => State::Dir(Some(r.digest()?)),
+            1 => State::directory(None, u16::MAX),
+            2 => State::directory(Some(r.digest()?), u16::MAX),
+            tag @ 11..=13 => {
+                let mode = u16::try_from(r.number()?)?;
+                ensure!(mode <= 0o7777, "invalid directory permissions");
+                State::Dir(
+                    (tag == 12).then(|| r.digest()).transpose()?,
+                    Directory {
+                        mode,
+                        link_only: tag == 13,
+                    },
+                )
+            }
             3 => State::File(r.digest()?, u16::MAX, 0),
             4 => State::Replaced,
             7 => State::RequiresAbsence,
@@ -73,6 +102,27 @@ impl State {
             }
             _ => bail!("unknown manifest state"),
         })
+    }
+
+    pub fn directory(names: Option<Digest>, mode: u16) -> Self {
+        Self::Dir(names, Directory::new(mode))
+    }
+
+    pub fn observed_directory(access: &crate::observe::Access) -> Self {
+        Self::Dir(
+            None,
+            Directory {
+                mode: access.mode,
+                link_only: access.link_only,
+            },
+        )
+    }
+
+    pub fn directory_link(dir: &Path) -> Self {
+        match fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => Self::directory(None, crate::observe::file_mode(&meta)),
+            _ => Self::Absent,
+        }
     }
 
     pub fn absent(&self) -> bool {
@@ -211,7 +261,10 @@ impl State {
                 *self = Self::RequiresAbsence;
                 true
             }
-            (Self::Dir(left), Self::Dir(right)) if left.is_none() || right.is_none() => {
+            (Self::Dir(left, x), Self::Dir(right, y))
+                if x.mode == y.mode && (left.is_none() || right.is_none()) =>
+            {
+                x.link_only &= y.link_only;
                 *left = left.or(*right);
                 true
             }
@@ -247,9 +300,27 @@ impl Input {
     /// cannot discharge a condition on the parent before a script ran.
     pub fn script_condition(&self) -> bool {
         self.state == State::RequiresAbsence
-            || (matches!(self.state, State::Dir(_))
+            || (matches!(self.state, State::Dir(..))
                 && self.root == crate::roots::TARGET
                 && Manifest::is_build_script_out_path(&self.path))
+    }
+
+    /// Canonicalization of a named tool directory also probes each
+    /// component along the way. Keep the absolute input in either case.
+    pub fn reached_by_name(&self, around: &Surroundings) -> bool {
+        around.named(&self.path)
+            || (self.link.is_none()
+                && matches!(
+                    self.state,
+                    State::Dir(
+                        None,
+                        Directory {
+                            link_only: true,
+                            ..
+                        }
+                    )
+                )
+                && around.leads_to_named(&self.path))
     }
 
     /// Keep the absolute observation and also check its workspace-relative
@@ -260,7 +331,7 @@ impl Input {
         let path = Surroundings::from_inside(up, rest);
         let directory_parent = rest.as_os_str().is_empty()
             && self.link.is_some()
-            && matches!(self.state, State::Dir(_))
+            && matches!(self.state, State::Dir(..))
             && fs::canonicalize(work.join(&path))
                 .ok()
                 .is_some_and(|actual| {
@@ -564,10 +635,22 @@ impl Manifest {
             w.optional(input.link.as_deref());
             match &input.state {
                 State::Absent => w.0.push(0),
-                State::Dir(None) => w.0.push(1),
-                State::Dir(Some(names)) => {
-                    w.0.push(2);
-                    w.0.extend_from_slice(names)
+                State::Dir(names, dir) => {
+                    if dir.mode == u16::MAX {
+                        w.0.push(if names.is_some() { 2 } else { 1 });
+                    } else {
+                        w.0.push(if names.is_some() {
+                            12
+                        } else if dir.link_only {
+                            13
+                        } else {
+                            11
+                        });
+                        w.number(u64::from(dir.mode));
+                    }
+                    if let Some(names) = names {
+                        w.0.extend_from_slice(names);
+                    }
                 }
                 // Keep the original encoding of older records so they
                 // can still be decoded and evicted under their own key.
@@ -1464,7 +1547,7 @@ impl Manifest {
         let mut by_dir = OutputNames::new();
         let mut listed = [false; 256];
         for input in &self.inputs {
-            if matches!(input.state, State::Dir(Some(_))) {
+            if matches!(input.state, State::Dir(Some(_), _)) {
                 listed[usize::from(input.root)] = true;
                 by_dir
                     .entry((input.root, input.path.as_path()))
@@ -1808,6 +1891,39 @@ impl Manifest {
             && crate::roots::is_own_jato_path(joined)
     }
 
+    /// A build script may inspect a file it then replaces. If the
+    /// script must run again, leave that live input where it was.
+    /// Its new result cannot inherit the omitted output.
+    pub(crate) fn script_rerun_inputs(&self, leave: &[bool]) -> HashSet<usize> {
+        let mut keep = HashSet::new();
+        for script in &self.scripts {
+            if !leave[script.program as usize] {
+                continue;
+            }
+            let read: HashSet<&Path> = script
+                .inputs
+                .iter()
+                .filter_map(|&index| {
+                    let input = &self.inputs[index as usize];
+                    (input.root == crate::roots::TARGET
+                        && Self::is_build_script_out_path(&input.path))
+                    .then_some(input.path.as_path())
+                })
+                .collect();
+            if !read.is_empty() {
+                for &i in &script.outputs {
+                    let i = i as usize;
+                    let o = &self.outputs[i];
+                    if leave[i] && o.root == crate::roots::TARGET && read.contains(o.path.as_path())
+                    {
+                        keep.insert(i);
+                    }
+                }
+            }
+        }
+        keep
+    }
+
     pub(crate) fn output_at(&self, root: u8, path: &Path) -> Option<&Output> {
         if let Ok(idx) = self
             .outputs
@@ -1945,11 +2061,15 @@ impl Manifest {
                 push_seen(seen);
                 other(format!("{} is gone", path.display()))
             }
-            (State::Dir(None), Kind::Dir) => {
+            (State::Dir(_, dir), Kind::Dir) if seen.mode != dir.mode => {
+                push_seen(seen);
+                other(format!("{} changed permissions", path.display()))
+            }
+            (State::Dir(None, _), Kind::Dir) => {
                 push_seen(seen);
                 Ok(())
             }
-            (State::Dir(Some(recorded)), Kind::Dir) => {
+            (State::Dir(Some(recorded), _), Kind::Dir) => {
                 push_seen(seen);
                 let own = dir_own.get(&(input.root, input.path.as_path()));
                 let target_child = roots
@@ -2233,7 +2353,7 @@ impl Manifest {
         let name = input.path.file_name();
         name.is_some_and(|name| name == "Cargo.toml" || name == "Cargo.lock")
             || difference.entries
-            || matches!(input.state, State::Dir(_))
+            || matches!(input.state, State::Dir(..))
     }
 
     /// What `position` among the inputs is called here.
@@ -2393,6 +2513,21 @@ impl Manifest {
             let Some(parent) = here.roots.join(input.root, parent) else {
                 continue;
             };
+            // Resolving the output path may pass through a directory
+            // directly under a loader search directory. Keep validating
+            // that path, but readlink alone is no library lookup.
+            if matches!(
+                input.state,
+                State::Dir(
+                    None,
+                    Directory {
+                        link_only: true,
+                        ..
+                    }
+                )
+            ) {
+                continue;
+            }
             let listed = was.contains(&parent);
             if listed && !input.state.absent() && !now.contains(&parent) {
                 return Err(changed(format!(
@@ -2464,8 +2599,11 @@ impl Manifest {
                 other(format!("{} now exists", path.display()))
             }
             (_, Kind::Absent) => other(format!("{} is gone", path.display())),
-            (State::Dir(None), Kind::Dir) => Ok(()),
-            (State::Dir(Some(recorded)), Kind::Dir) => {
+            (State::Dir(_, dir), Kind::Dir) if seen.mode != dir.mode => {
+                other(format!("{} changed permissions", path.display()))
+            }
+            (State::Dir(None, _), Kind::Dir) => Ok(()),
+            (State::Dir(Some(recorded), _), Kind::Dir) => {
                 let outputs = self
                     .outputs
                     .iter()
@@ -2607,7 +2745,7 @@ mod tests {
                 root: WORK,
                 path: path.into(),
                 link: None,
-                state: State::Dir(Some(listing_digest(names))),
+                state: State::directory(Some(listing_digest(names)), 0o755),
             });
         }
         let own = manifest.index_dir_own();
@@ -2645,7 +2783,7 @@ mod tests {
             root: crate::roots::ABSOLUTE,
             path: link.clone(),
             link: Some(registry.as_os_str().as_encoded_bytes().to_vec()),
-            state: State::Dir(None),
+            state: State::directory_link(&link),
         };
         let twin = absolute.workspace_twin(&work, &around);
         assert_eq!(twin.path, Path::new("../.."));
@@ -2850,6 +2988,46 @@ mod tests {
         .collect();
         let here = Here::new(&elsewhere, &env, &[], None, false);
         assert_eq!(m.libraries_found_alike(Some(&marked), &here), Ok(()));
+
+        // realpath on a compiler output tried readlink on debug/build.
+        // An open or lookup in that directory's parent still counts.
+        let mut traversal = Manifest {
+            inputs: vec![Input {
+                root: TARGET,
+                path: "debug/build".into(),
+                link: None,
+                state: State::Dir(
+                    None,
+                    Directory {
+                        mode: 0o755,
+                        link_only: true,
+                    },
+                ),
+            }],
+            ..Manifest::default()
+        };
+        let env = [(
+            OsStr::from_bytes(LIBRARY_PATH).to_owned(),
+            tools_s.to_string().into(),
+        )]
+        .into_iter()
+        .collect();
+        let here = Here::new(&roots, &env, &[], None, false);
+        assert!(
+            traversal
+                .libraries_found_alike(Some(&marked), &here)
+                .is_ok()
+        );
+        assert!(
+            traversal.inputs[0]
+                .state
+                .merge(&State::directory(None, 0o755))
+        );
+        assert!(
+            traversal
+                .libraries_found_alike(Some(&marked), &here)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2893,7 +3071,19 @@ mod tests {
                     root: 0,
                     path: "/usr/lib/x".into(),
                     link: Some(b"y".to_vec()),
-                    state: State::Dir(Some([9; 32])),
+                    state: State::directory(Some([9; 32]), 0o750),
+                },
+                Input {
+                    root: 2,
+                    path: "debug/build".into(),
+                    link: None,
+                    state: State::Dir(
+                        None,
+                        Directory {
+                            mode: 0o755,
+                            link_only: true,
+                        },
+                    ),
                 },
                 Input {
                     root: 2,

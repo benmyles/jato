@@ -350,6 +350,12 @@ impl Surroundings {
         self.named.iter().any(|dir| path.starts_with(dir))
     }
 
+    /// A component visited only by readlink on the way to an absolute
+    /// directory in the environment (for example RUSTUP_HOME).
+    pub fn leads_to_named(&self, path: &Path) -> bool {
+        self.named.iter().any(|dir| dir.starts_with(path))
+    }
+
     /// Whether `path` is one of the places in the home directory where
     /// programs keep a person's settings and their own files: a name
     /// there that begins with a dot, as git's `.gitconfig` is and
@@ -816,6 +822,10 @@ mod surroundings {
         assert!(here.named(Path::new("/nowhere/user/.cargo/registry/index")));
         assert!(here.named(Path::new("/nowhere/user/src/tools/bin/protoc")));
         assert!(here.named(Path::new("/usr/bin/cc")));
+        let tools = Path::new("/nowhere/user/src/tools");
+        assert!(!here.named(tools));
+        assert!(here.leads_to_named(tools));
+        assert!(!here.leads_to_named(&tools.join("other")));
         // A home directory the workspace is in names nothing in particular.
         assert!(!here.named(Path::new("/nowhere/user/notes.txt")));
 

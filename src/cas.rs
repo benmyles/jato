@@ -4116,6 +4116,10 @@ impl Store {
             return Ok(None);
         }
         preserved_programs.extend(live_tests);
+        let script_inputs = leave
+            .as_deref()
+            .map(|left| manifest.script_rerun_inputs(left))
+            .unwrap_or_default();
         // Find every object before writing anything. Use only the name
         // the writer committed, regardless of this reader's storage policy.
         let Some(packed) =
@@ -4499,6 +4503,7 @@ impl Store {
                 // What is left out is taken out of the target directory, for
                 // Cargo to find missing. A file anywhere else is the person's.
                 if left(i)
+                    && !script_inputs.contains(&i)
                     && !preserved_programs.contains(&i)
                     && manifest.outputs[i].root == crate::roots::TARGET
                     && crate::split_debug::unit_name(&manifest.outputs[i].path).is_none()

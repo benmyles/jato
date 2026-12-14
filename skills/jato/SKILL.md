@@ -41,13 +41,17 @@ Keep one target per active checkout, including any project `[build] target-dir` 
 
 ## Reuse and upgrades
 
+If a build script checks whether its own generated header or another output already exists, repeat checks that depended on that answer on 0.22.123 or earlier. Jato could remove the file before the script inspected it.
+
+On 0.22.124, repeat any direct diagnostics or focused tests that passed on an earlier version after an edit redirected a procedural macro to a new file and that file changed. Disabling test replay alone did not protect against an outdated executable. Also repeat affected checks after a symlink or directory permission change observed by a macro, script or test. For an independent comparison, use plain Cargo with a fresh target directory.
+
+If you restored or copied compiled outputs between builds, repeat earlier direct diagnostics that loaded a local procedural macro. Jato now verifies the macro library against the compiler’s recorded output. Keep existing targets and caches when upgrading. Compiler, build-script, whole-build and test records refresh on first use. Measure that first run separately from later edits.
+
 On 0.22.123, repeat any direct diagnostic or focused test that passed on an older version after a file included by absolute path outside the checkout changed. Include files used by dependencies and paths from `env!`. Disabling test result caching alone did not prevent reuse of an older executable.
 
 Also repeat a diagnostic that reported `no recorded CheckPlan` on an older version after dependency sources were restored with older file times. When learning a plan in an existing target, Jato now rechecks the selected packages and any unverified dependencies.
 
-Through 0.22.123, verify with plain Cargo in a fresh target if an edit redirects a procedural macro to a different input and that input then changes, or if a macro observes a path that became a symlink. A cached direct check or focused test can miss either change.
-
-Keep existing targets and compiler results while direct plans, whole builds and script records refresh. If `jato why` says a tool such as `zig cc` changed its own index after reading it, let the build finish normally. An unchanged index opened for update can now be verified. Leave the tool’s cache intact.
+If `jato why` says a tool such as `zig cc` changed its own index after reading it, let the build finish normally. An unchanged index opened for update can now be verified. Leave the tool’s cache intact.
 
 On 0.22.122, repeat any direct checks and focused tests that passed on an older version after a path dependency changed its library name or removed its library. Include local registry patches and overrides in Cargo configuration. Keep the cache and targets. Cargo may run once to refresh the plans.
 

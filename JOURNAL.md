@@ -1,5 +1,27 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.124
+
+A direct edit redirected a procedural macro to a new input. The next edit changed only that input, and an old verdict and test executable still passed. Observe the direct compiler on each miss, check the recorded inputs on reuse and decline to save incomplete observations and outside effects. Cover the selected crate and a dependency, including new files, directory listings, symlinks, writes and a network operation.
+
+Observe readlink and readlinkat during path resolution. Keep the link name and the referent’s contents and permissions, including directory modes. A compiler resolving its output directory can probe a path in the loader’s search list without looking up a library. Preserve that distinction so a C object still moves between a check and a build. Track generated parent directories even when the build created their children explicitly.
+
+The Linux listener rejected the address of the wakeup flag with EINVAL. Passing the flag by value succeeded. Check the request with a real child and retain the normal wakeup policy where the kernel lacks this option.
+
+Repeated tests exposed two more problems. An unchanged procedural macro could trigger a Cargo fallback when Jato captured its plan a second later than its consumer. Conversely, restoring an older shared library into a target with current sources let a diagnostic pass with an obsolete macro. Record the actual shared library and compare digests for both live and restored dependencies. Rebuild unverified dependencies. A custom Rustup home beside a checkout also turned a path component into a spurious relative input. Keep its absolute check and distinguish directory traversal from searching upward for Cargo settings.
+
+Rust 1.89 enumerated the original dependency directory even when the entire local dependency chain was available in the diagnostic overlay. Search the verified overlay alone in that case. The loader can still probe the directory on its way to rustc’s driver. Keep the failed file lookup and allow the directory to be absent in the new worktree only for that initial probe. A second lookup remains an input.
+
+Switching from a build-only test to a live run repeated the native build of aws-lc-sys 0.47.0. Cargo named its marker after the custom script main.rs. Match the unique marker that Cargo wrote in the same package and profile, including names with hyphens. Exercise a generated header, changes to a script input, and a missing output.
+
+Measured the direct compiler changes on a shared 64-thread EPYC 9354, Fedora Linux 7.3.4, Btrfs and rustc 1.100.1. Alternate the previous release and the new code in separate Git trees, targets and caches, with one patched path dependency among 256 workspace members. Seven rounds in the default dev profile at load 49–52 gave median edit and repeat times of 46 and 19 ms before, 59 and 21 ms after for direct diagnostics. Focused library tests with pass caching off took 139 and 32 ms before, 180 and 31 ms after. The extra observation costs time on edits.
+
+For a 32-module library and an integration test, alternated the two versions with plain Cargo for eight warm edits at load 53–54. With one job, dev debug info and incremental compilation off, the median test build took 177 ms in Cargo, 240 ms under 0.22.123 and 291 ms with the new code. Ran the built test after each edit. In a separate two-package aws-lc-sys test on the pinned nightly with incremental dev builds and line tables, the first live tests after prebuild took 152 and 217 ms across two worktrees at load 48–51. A subsequent Rust edit still repeated the native build in the first worktree at this point.
+
+A script that probes a header before replacing it made two failures visible in the test output. A Rust-only edit repeated the script and changed the initial answer. Changing the script’s own input on consecutive runs then alternated that answer as partial restores removed the header. Reuse only the latest verified live script on a compiler-only test edit. Keep the original absence requirements for future restores. Both in-place edits and partial restores now leave inputs the script replaces for the script itself to examine. An extra iteration of the run test caught an empty directory being pruned after its data was removed. Preserve observed directories until the script runs too. With script caching on and off, the first ten live tests in each private sequence agreed with plain Cargo. Deleting the header by hand forced Jato to regenerate it. Changing the declared input at deletion also tests the script’s answer after the file disappears.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 354 unit tests, 398 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.123
 
 Direct compiler plans omitted absolute inputs outside the checkout. After adding a compile error to an included file, a focused test ran the old executable and direct diagnostics accepted a dependency. A fresh Cargo build failed. Verify the external observations with the plan, including contents, permissions, link counts, directory listings and missing files. Retire earlier direct plans and verdicts while keeping compiler results.

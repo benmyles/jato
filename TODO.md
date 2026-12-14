@@ -3,7 +3,16 @@
 ## Unreleased
 
 - [x] Recheck unverified dependencies when learning a diagnostic plan from a populated target. Exercise an upgrade and a backdated edit after plain Cargo.
-- [ ] Observe inputs introduced during direct compilation. Change a file read by a procedural macro after an edit redirects it to a new path, then check diagnostics and the focused test against clean Cargo.
+- [x] Observe inputs introduced during direct compilation. Change a file read by a procedural macro after an edit redirects it to a new path, then check diagnostics and the focused test against clean Cargo.
+- [x] Check new macro effects, symlinks and directory permissions in direct, whole-build and passing test records. Distinguish traversing an output directory from looking for a shared library.
+- [x] Pass the synchronous wakeup flag by value and check the result on a real Linux listener.
+- [x] Verify a local procedural macro by its shared library digest. Replace the file with an older valid library in an otherwise current target. Check an unchanged macro recaptured after its consumer.
+- [x] Keep the absolute checks on directories along the path to a named toolchain without tying those probes to the checkout’s location.
+- [x] Keep verified workspace metadata reusable on Rust 1.89 when an unrelated output appears or another worktree lacks the original dependency directory.
+- [x] Match generated-file checks to Cargo’s actual run marker for a custom build script. Check that switching from a build-only test to a live run retains generated headers.
+- [x] Keep generated headers and observed directories through a Rust-only edit and several changes to a script input. Compare the script’s answers with plain Cargo, and force a new run after deleting the header.
+- [ ] Reproduce a split debug companion missing after a checkout change and measure the cost of repeating the Cargo pass.
+- [ ] Measure how often compilers repeat path resolution along the same prefixes. Reduce observation cost without overlooking a symlink or a missing component.
 
 - [x] Recheck direct tests and diagnostics when a dependency includes a file by absolute path outside the checkout. Verify an edit with test replay disabled.
 - [ ] Measure the cost of checking compiler inputs shared by many packages, including toolchain libraries, before and after switching the toolchain.

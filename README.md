@@ -6,6 +6,18 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Procedural macro inputs in 0.22.124
+
+If an edit made a procedural macro read a new file and you later changed that file, repeat any affected direct diagnostics and focused tests from earlier versions. Jato could reuse the first edit’s result even with `JATO_CACHE_TESTS=0`. Also repeat affected builds and tests if a macro, build script or test relies on the destination of a symlink or a directory’s permissions.
+
+If a target was restored or copied between builds, repeat any earlier direct diagnostic that loaded a local procedural macro. Jato now verifies the compiled macro library by digest. A library from another revision could previously pass the check based on when the plans were captured.
+
+Repeat affected checks if a build script uses the presence of a previously generated file to decide its result. Earlier versions could rerun the script on a Rust-only test edit, or remove the file just before the script checked it. Jato now matches the exact run marker Cargo wrote for a custom script, verifies the generated files on a live test edit and preserves the script’s own inputs on a rerun.
+
+Direct compilers now record the files and directories they examine after an edit. Jato checks those observations before reusing diagnostics, dependency metadata or an executable. A compiler that writes outside its outputs, uses the network or cannot be fully observed runs again. Builds and tests also check symbolic links encountered during path resolution and the permissions of observed directories.
+
+Keep the cache and existing targets. The first commands after upgrading refresh compiler, build-script, whole-build and test records. For an independent check of a previous result, run the same Cargo command with a fresh target directory.
+
 ## External inputs and build scripts in 0.22.123
 
 If a direct diagnostic or focused test passed after you changed a file included by absolute path outside the checkout, repeat it after upgrading. Earlier versions could reuse a dependency or executable from before that edit, even with test result caching disabled. This includes paths supplied by `include!(env!("TEMPLATE"))`.

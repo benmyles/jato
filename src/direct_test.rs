@@ -41,11 +41,11 @@
 use crate::cas::Store;
 use crate::command::{Job, Scope, is_clippy_program, log};
 use crate::diag::{
-    GuardCheck, GuardFile, artifact_crate_name, capture_unit_inc_mark, digest_file_fast,
-    digest_stamped_file, discover_local_repo_crates, extract_target_rel_from_search_arg,
-    finalize_staged_inc_session, newest_completed_session, now_secs, observed_plan_guards,
-    parse_build_script_output, parse_depfile_sources, profile_dir_of, program_stamp,
-    resolve_program_path, resolve_target_dir, write_atomic_bytes,
+    CompilerInputs, GuardCheck, GuardFile, artifact_crate_name, capture_unit_inc_mark,
+    digest_file_fast, digest_stamped_file, discover_local_repo_crates,
+    extract_target_rel_from_search_arg, finalize_staged_inc_session, newest_completed_session,
+    now_secs, observed_plan_guards, parse_build_script_output, parse_depfile_sources,
+    profile_dir_of, program_stamp, resolve_program_path, resolve_target_dir, write_atomic_bytes,
 };
 use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
 use crate::discovery::WorkspaceDiscovery;
@@ -74,7 +74,7 @@ use std::time::{Duration, SystemTime};
 // A direct compilation uses the current caller and explicit package exports.
 const BUILD_PLAN_VERSION: u32 = crate::command::TEST_PLAN_EPOCH;
 const BINDING_VERSION: u32 = 4;
-const UNIT_CACHE_VERSION: u32 = 6;
+const UNIT_CACHE_VERSION: u32 = 7;
 const SUMMARY_LIMIT: usize = 64 << 10;
 const LEGACY_BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
 const BINDING_MAGIC: &[u8; 4] = b"JTB1";
@@ -682,6 +682,7 @@ impl DirectTestBinding {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedBuildUnitMeta {
+    observed: CompilerInputs,
     version: u32,
     fingerprint: Digest,
     location: Option<Digest>,
@@ -3001,6 +3002,9 @@ fn try_reuse_cached_unit(
         || meta
             .location
             .is_some_and(|loc| loc != crate::overlay::location(workspace_root, effective_target))
+        || !meta
+            .observed
+            .holds(workspace_root, effective_target, stamps, None)
     {
         return None;
     }
@@ -3064,6 +3068,7 @@ fn save_cached_unit(
     primary_path: &Path,
     rmeta_path: Option<&Path>,
     depfile: &Path,
+    observed: &CompilerInputs,
     stderr: &[u8],
     workspace_root: &Path,
     effective_target: &Path,
@@ -3115,6 +3120,7 @@ fn save_cached_unit(
         crate::cas::clone_or_copy_file(rp, &tmp_path.join(rname)).ok()?;
     }
     let meta = CachedBuildUnitMeta {
+        observed: observed.clone(),
         version: UNIT_CACHE_VERSION,
         fingerprint: fp,
         location: deps
@@ -3411,15 +3417,20 @@ fn rewrite_build_extern_arg(
     unm
 }
 
-fn capture_rustc(mut cmd: Command, cwd: &Path) -> Result<(i32, bool, Vec<u8>)> {
+fn capture_rustc(
+    mut cmd: Command,
+    cwd: &Path,
+    compiler: &mut crate::overlay::CompilerReads<'_>,
+) -> Result<(i32, bool, Vec<u8>)> {
     let mut stderr = tempfile::tempfile()?;
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr.try_clone()?);
-    let status = cmd
-        .status()
-        .context(crate::overlay::CompilerStart("starting direct rustc"))?;
+    let status = compiler
+        .spawn(&mut cmd)
+        .context(crate::overlay::CompilerStart("starting direct rustc"))?
+        .wait()?;
     stderr.rewind()?;
     let mut err_bytes = Vec::new();
     stderr.read_to_end(&mut err_bytes)?;
@@ -3433,15 +3444,18 @@ fn capture_rustc(mut cmd: Command, cwd: &Path) -> Result<(i32, bool, Vec<u8>)> {
 fn capture_rustc_pipelined(
     mut cmd: Command,
     cwd: &Path,
+    compiler: &mut crate::overlay::CompilerReads<'_>,
     mut on_metadata: impl FnMut(&Path),
 ) -> Result<(i32, bool, Vec<u8>)> {
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context(crate::overlay::CompilerStart(
-        "starting pipelined direct rustc",
-    ))?;
+    let mut child = compiler
+        .spawn(&mut cmd)
+        .context(crate::overlay::CompilerStart(
+            "starting pipelined direct rustc",
+        ))?;
     let mut err_bytes = Vec::new();
     let mut notified = false;
     if let Some(stderr) = child.stderr.take() {
@@ -4713,6 +4727,7 @@ pub fn try_run_direct_test(
     }
 
     struct CompileResult {
+        observed: Option<CompilerInputs>,
         idx: usize,
         code: i32,
         success: bool,
@@ -5141,11 +5156,18 @@ pub fn try_run_direct_test(
                     sched_cv.notify_all();
                 };
 
+                let mut compiler = crate::overlay::CompilerReads::new(&cache_dir_ref);
                 let (mut code, mut success, mut stderr) = if want_pipe_json {
-                    capture_rustc_pipelined(build_cmd(true, true)?, &run_cwd, notify_metadata)?
+                    capture_rustc_pipelined(
+                        build_cmd(true, true)?,
+                        &run_cwd,
+                        &mut compiler,
+                        notify_metadata,
+                    )?
                 } else {
-                    capture_rustc(build_cmd(true, false)?, &run_cwd)?
+                    capture_rustc(build_cmd(true, false)?, &run_cwd, &mut compiler)?
                 };
+                let mut report = compiler.finish();
                 let mut fb = if success {
                     BuildRustcFallback::None
                 } else {
@@ -5157,10 +5179,16 @@ pub fn try_run_direct_test(
                         let _ = fs::remove_dir_all(overlay_inc.join(dname));
                     }
                     let retry = if want_pipe_json {
-                        capture_rustc_pipelined(build_cmd(false, true)?, &run_cwd, notify_metadata)?
+                        capture_rustc_pipelined(
+                            build_cmd(false, true)?,
+                            &run_cwd,
+                            &mut compiler,
+                            notify_metadata,
+                        )?
                     } else {
-                        capture_rustc(build_cmd(false, false)?, &run_cwd)?
+                        capture_rustc(build_cmd(false, false)?, &run_cwd, &mut compiler)?
                     };
+                    report = compiler.finish();
                     code = retry.0;
                     success = retry.1;
                     stderr = retry.2;
@@ -5192,7 +5220,18 @@ pub fn try_run_direct_test(
                     };
                 let depfile =
                     stem_out.join(format!("{}{}.d", plan.crate_name, plan.extra_filename));
+                let observed = report.and_then(|r| {
+                    CompilerInputs::collect(
+                        r,
+                        None,
+                        &plan.guard_files,
+                        &workspace_root,
+                        &effective_target,
+                        &stamps,
+                    )
+                });
                 Ok(CompileResult {
+                    observed,
                     idx,
                     code,
                     success,
@@ -5403,7 +5442,7 @@ pub fn try_run_direct_test(
                 &bin_ov,
             )
         });
-        if let Some(fp) = fp {
+        if let (Some(fp), Some(observed)) = (fp, &item.observed) {
             let local_unit = overlay_cache.join(&plan.produced_stem);
             let hex = blake3::Hash::from(fp).to_hex();
             let shared_unit = shared_root.join(&hex[..2]).join(hex.as_str());
@@ -5413,6 +5452,7 @@ pub fn try_run_direct_test(
                 &item.primary_path,
                 item.rmeta_path.as_deref(),
                 &item.depfile,
+                observed,
                 &item.stderr,
                 &workspace_root,
                 &effective_target,
@@ -5444,6 +5484,7 @@ pub fn try_run_direct_test(
                     &item.primary_path,
                     item.rmeta_path.as_deref(),
                     &item.depfile,
+                    observed,
                     &item.stderr,
                     &workspace_root,
                     &effective_target,
@@ -6123,10 +6164,15 @@ mod tests {
         let mut cmd = Command::new(&script);
         cmd.arg(&rmeta).arg(&gate);
         let mut callback_seen = None;
-        let (code, ok, stderr) = capture_rustc_pipelined(cmd, dir.path(), |p| {
-            callback_seen = Some(p.to_path_buf());
-            let _ = fs::write(&gate, b"go");
-        })
+        let (code, ok, stderr) = capture_rustc_pipelined(
+            cmd,
+            dir.path(),
+            &mut crate::overlay::CompilerReads::new(dir.path()),
+            |p| {
+                callback_seen = Some(p.to_path_buf());
+                let _ = fs::write(&gate, b"go");
+            },
+        )
         .unwrap();
 
         assert_eq!(code, 0);

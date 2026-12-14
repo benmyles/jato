@@ -903,6 +903,9 @@ fn record_test(
     let homes: Vec<PathBuf> = [roots::WORK, roots::TARGET]
         .iter()
         .filter_map(|root| roots.path(*root).map(Path::to_owned))
+        // realpath walks to our own executable as well. Its ancestors
+        // must not turn into workspace-relative prerequisites.
+        .chain(crate::roots::own_jato_paths().iter().cloned())
         .collect();
     let leads_to = |path: &Path| {
         homes
@@ -981,7 +984,7 @@ fn record_test(
                     .listing
                     .as_ref()
                     .map(|names| observe::listing_digest(names.clone()));
-                State::Dir(listed)
+                State::directory(listed, access.mode)
             }
             Kind::File => {
                 if path == Path::new("/etc/ld.so.cache") {
@@ -1058,11 +1061,7 @@ fn record_test(
             root,
             path: rel.to_owned(),
             link: Some(roots.mark_os(target.as_os_str()).into_owned()),
-            state: if dir.is_dir() {
-                State::Dir(None)
-            } else {
-                State::Absent
-            },
+            state: State::directory_link(&dir),
         });
     }
     // Record PATH lookups.

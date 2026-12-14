@@ -169,7 +169,7 @@ struct TargetDep {
     mode: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub(crate) enum GuardCheck {
     #[default]
@@ -185,7 +185,7 @@ pub(crate) enum GuardCheck {
     Update,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct GuardFile {
     #[serde(default)]
     pub(crate) check: GuardCheck,
@@ -216,12 +216,12 @@ struct CheckPlan {
     test_harness: bool,
     crate_root: PathBuf,
     extra_filename: String,
-    /// `TARGET`-relative path of the primary `.rmeta` this target emits when run
-    /// with `--emit=dep-info,metadata` (e.g. `debug/deps/libfoo-abc.rmeta`).
+    /// Primary metadata filename, relative to profile_deps_rel.
+    /// For a procedural macro this is the shared library rustc loads.
     produced_rmeta_name: String,
     /// File stem of produced artifact without extension (e.g. `libfoo-abc`).
     produced_stem: String,
-    /// Raw BLAKE3 digest of the `.rmeta` emitted when this plan was captured,
+    /// Raw BLAKE3 digest of that output as captured from the compiler,
     /// used to verify that downstream crates read matching upstream metadata.
     #[serde(default)]
     produced_rmeta_digest: Option<Digest>,
@@ -1512,17 +1512,242 @@ fn guarded_file(digest: Digest, mode: u16, links: u64) -> Digest {
     *hash.finalize().as_bytes()
 }
 
+/// A direct compiler can expand a macro which reads a new file without
+/// ever mentioning it in dep-info. Carry its observations with the result,
+/// independently of the Cargo plan and of the source coverage list.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct CompilerInputs {
+    files: Vec<GuardFile>,
+    target: Vec<GuardFile>,
+    location: Option<Digest>,
+    #[serde(default)]
+    loader_probe: Option<PathBuf>,
+}
+
+impl CompilerInputs {
+    pub(crate) fn collect(
+        report: Report,
+        profile_search: Option<&Path>,
+        plan_guards: &[GuardFile],
+        work: &Path,
+        target: &Path,
+        stamps: &crate::stamps::StampCache,
+    ) -> Option<Self> {
+        use crate::observe::Kind;
+        if report.incomplete.is_some()
+            || report.network
+            || !report.sockets.is_empty()
+            || !report.bound_sockets.is_empty()
+            || report.survivors
+            || report.paths.is_empty()
+            || report.paths.len() > 32768
+        {
+            return None;
+        }
+        let mut inputs = Self::default();
+        if let Some(rel) = profile_search
+            && report.driver_search_only(&target.join(rel))
+        {
+            inputs.loader_probe = Some(rel.to_path_buf());
+        }
+        let mut bytes = 0usize;
+        // The plan guards are already verified and hashed into the
+        // fingerprint. Keep only additional observations in the sidecar.
+        let known: HashSet<_> = plan_guards.iter().collect();
+        let env = [
+            "HOME",
+            "LD_LIBRARY_PATH",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+            "PATH",
+        ]
+        .into_iter()
+        .filter_map(|k| env::var_os(k).map(|v| (OsString::from(k), v)))
+        .collect();
+        let surroundings = roots::Surroundings::of(work, &env);
+        for (path, a) in report.paths {
+            bytes += path.as_os_str().len();
+            if bytes > 4 << 20 || !path.is_absolute() || a.appeared {
+                return None;
+            }
+            // Linker scratch files created and removed in the same
+            // invocation are still checked for absence.
+            if (a.written || a.removed) && (a.kind != Kind::Absent || !a.created || !a.removed) {
+                return None;
+            }
+            // realpath probes each parent on its way to the file.
+            // Neither an ordinary directory containing the workspace
+            // nor one containing the target is an input.
+            if a.kind == Kind::Dir
+                && a.listing.is_none()
+                && a.link.is_none()
+                && (work.starts_with(&path)
+                    || target.starts_with(&path)
+                    || roots::own_jato_paths().iter().any(|p| p.starts_with(&path)))
+            {
+                continue;
+            }
+            let (files, name) = if let Ok(rel) = path.strip_prefix(target) {
+                (&mut inputs.target, rel)
+            } else if let Ok(rel) = path.strip_prefix(work) {
+                (&mut inputs.files, rel)
+            } else {
+                if surroundings.beside(&path)
+                    && !surroundings.kept(&path)
+                    && !surroundings.named(&path)
+                    && !(a.kind == Kind::Dir
+                        && a.link_only
+                        && a.link.is_none()
+                        && surroundings.leads_to_named(&path))
+                {
+                    inputs.location = Some(crate::overlay::location(work, target));
+                }
+                (&mut inputs.files, path.as_path())
+            };
+            let (check, digest) = match a.kind {
+                Kind::Absent => (GuardCheck::Observed, None),
+                Kind::Dir => {
+                    GuardFile::directory(a.listing.map(crate::observe::listing_digest), a.mode)
+                }
+                Kind::File => {
+                    let raw = digest_stamped_file(&path, a.stamp?, stamps)?;
+                    let check = if a.executed {
+                        GuardCheck::Program
+                    } else {
+                        GuardCheck::ObservedFile
+                    };
+                    (check, Some(guarded_file(raw, a.mode, a.links)))
+                }
+                Kind::Other => return None,
+            };
+            files.push(GuardFile::observation(
+                name,
+                check,
+                digest,
+                a.link.as_ref().map(|p| p.as_os_str().as_bytes()),
+            ));
+        }
+        if !inputs.holds(work, target, stamps, None) {
+            return None;
+        }
+        inputs.files.retain(|g| !known.contains(g));
+        Some(inputs)
+    }
+
+    pub(crate) fn holds(
+        &self,
+        work: &Path,
+        target: &Path,
+        stamps: &crate::stamps::StampCache,
+        editor: Option<&BTreeMap<PathBuf, String>>,
+    ) -> bool {
+        if self
+            .location
+            .is_some_and(|d| d != crate::overlay::location(work, target))
+        {
+            return false;
+        }
+        for (guards, base) in [(&self.files, work), (&self.target, target)] {
+            for g in guards {
+                let path = base.join(&g.rel_path);
+                if base == target
+                    && g.check == GuardCheck::Directory
+                    && self.loader_probe.as_ref() == Some(&g.rel_path)
+                    && editor.is_none_or(|bufs| !bufs.contains_key(&path))
+                    && matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                if editor.is_some_and(|bufs| bufs.contains_key(&path))
+                    || !g
+                        .current(&path, stamps)
+                        .is_ok_and(|digest| digest == g.digest)
+                {
+                    crate::command::log(
+                        "direct-input",
+                        format_args!("changed {:?} {}", g.check, path.display()),
+                    );
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Structural guards retain the names the compiler enumerated, including
 /// the empty set, and probes whose success would change macro expansion.
 impl GuardFile {
+    // A macro can inspect a name with symlink_metadata before following
+    // it. Distinguish a link to unchanged bytes, and even a dangling link,
+    // from an ordinary file or a missing name.
+    pub(crate) fn observation(
+        path: &Path,
+        check: GuardCheck,
+        digest: Option<Digest>,
+        link: Option<&[u8]>,
+    ) -> Self {
+        Self {
+            rel_path: path.to_owned(),
+            check,
+            digest: Self::with_link(digest, link),
+        }
+    }
+
+    pub(crate) fn directory(names: Option<Digest>, mode: u16) -> (GuardCheck, Option<Digest>) {
+        let check = if names.is_some() {
+            GuardCheck::Observed
+        } else {
+            GuardCheck::Directory
+        };
+        (
+            check,
+            Some(guarded_file(names.unwrap_or_default(), mode, 0)),
+        )
+    }
+
+    fn with_link(digest: Option<Digest>, link: Option<&[u8]>) -> Option<Digest> {
+        let Some(link) = link else {
+            return digest;
+        };
+        let mut h = blake3::Hasher::new_derive_key("jato direct observed symlink v1");
+        crate::command::field(&mut h, link);
+        if let Some(digest) = digest {
+            h.update(&digest);
+        }
+        Some(*h.finalize().as_bytes())
+    }
+
     pub(crate) fn current(
         &self,
         path: &Path,
         stamps: &crate::stamps::StampCache,
     ) -> io::Result<Option<Digest>> {
+        let meta = match self.check {
+            GuardCheck::Link => {
+                return fs::read_link(path)
+                    .map(|p| Some(*blake3::hash(p.as_os_str().as_bytes()).as_bytes()));
+            }
+            GuardCheck::Contents => fs::metadata(path),
+            _ => fs::symlink_metadata(path),
+        };
+        if meta.as_ref().is_ok_and(|m| m.is_symlink()) {
+            let link = fs::read_link(path)?;
+            let digest = self.referent(path, fs::metadata(path), stamps)?;
+            return Ok(Self::with_link(digest, Some(link.as_os_str().as_bytes())));
+        }
+        self.referent(path, meta, stamps)
+    }
+
+    fn referent(
+        &self,
+        path: &Path,
+        meta: io::Result<fs::Metadata>,
+        stamps: &crate::stamps::StampCache,
+    ) -> io::Result<Option<Digest>> {
         match self.check {
             GuardCheck::Attributes => {
-                let meta = fs::metadata(path)?;
+                let meta = meta?;
                 return Ok(meta.is_file().then(|| {
                     guarded_file(
                         [0; 32],
@@ -1531,11 +1756,15 @@ impl GuardFile {
                     )
                 }));
             }
-            GuardCheck::Directory => return Ok(path.is_dir().then_some([0; 32])),
-            GuardCheck::Link => {
-                return fs::read_link(path)
-                    .map(|p| Some(*blake3::hash(p.as_os_str().as_bytes()).as_bytes()));
+            GuardCheck::Directory => {
+                let meta = meta?;
+                return Ok(if meta.is_dir() {
+                    Self::directory(None, crate::observe::file_mode(&meta)).1
+                } else {
+                    None
+                });
             }
+            GuardCheck::Link => unreachable!(),
             GuardCheck::Program if !crate::manifest::executable(path) => {
                 return Err(io::Error::other("program is not executable"));
             }
@@ -1548,8 +1777,11 @@ impl GuardFile {
             | GuardCheck::Program
             | GuardCheck::ObservedFile => (),
         }
-        match fs::metadata(path) {
-            Ok(meta) if meta.is_dir() => crate::manifest::list(path, &[]).map(Some),
+        match meta {
+            Ok(meta) if meta.is_dir() => {
+                let names = crate::manifest::list(path, &[])?;
+                Ok(Self::directory(Some(names), crate::observe::file_mode(&meta)).1)
+            }
             Ok(meta) if meta.is_file() => digest_stamped_file(path, Stamp::of(&meta), stamps)
                 .map(|digest| {
                     Some(
@@ -1621,27 +1853,15 @@ pub(crate) fn observed_plan_guards(
             if input.path.components().any(|c| c.as_os_str() == ".git")
                 && (!matches!(
                     input.state,
-                    State::Absent | State::RequiresAbsence | State::Dir(None)
+                    State::Absent | State::RequiresAbsence | State::Dir(None, _)
                 ) || input.link.is_some())
             {
                 return None;
             }
             let path = work.join(&input.path);
-            if let Some(link) = &input.link {
-                let guard = GuardFile {
-                    rel_path: input.path.clone(),
-                    check: GuardCheck::Link,
-                    digest: Some(*blake3::hash(link).as_bytes()),
-                };
-                if guard.current(&path, store.stamps()).ok()? != guard.digest {
-                    return None;
-                }
-                files.push(guard);
-            }
             let (check, digest) = match input.state {
                 State::Absent | State::RequiresAbsence => (GuardCheck::Observed, None),
-                State::Dir(None) => (GuardCheck::Directory, Some([0; 32])),
-                State::Dir(Some(names)) => (GuardCheck::Observed, Some(names)),
+                State::Dir(names, dir) => GuardFile::directory(names, dir.mode),
                 State::Program(hash, mode, links) => {
                     (GuardCheck::Program, Some(guarded_file(hash, mode, links)))
                 }
@@ -1660,12 +1880,8 @@ pub(crate) fn observed_plan_guards(
                 ),
                 _ => continue,
             };
-            let guard = GuardFile {
-                rel_path: input.path.clone(),
-                check,
-                digest,
-            };
-            if guard.current(&path, store.stamps()).ok()? != digest {
+            let guard = GuardFile::observation(&input.path, check, digest, input.link.as_deref());
+            if guard.current(&path, store.stamps()).ok()? != guard.digest {
                 return None;
             }
             files.push(guard);
@@ -2127,61 +2343,88 @@ pub fn prepare_unit_plan(
     }
     .to_owned();
 
-    // Determine produced `.rmeta` filename and stem from observed outputs (or synthesize).
-    let (produced_stem, produced_rmeta_name) = manifest
-        .outputs
-        .iter()
-        .filter(|o| o.root == roots::TARGET)
-        .find_map(|o| {
-            let ext = o.path.extension()?.to_str()?;
-            if matches!(ext, "rmeta" | "rlib") {
-                let stem = o.path.file_stem()?.to_str()?.to_owned();
-                let rmeta = format!("{stem}.rmeta");
-                Some((stem, rmeta))
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| {
-            let prefix = if target_kind == "lib" || target_kind == "proc-macro" {
-                "lib"
-            } else {
-                ""
-            };
-            let stem = format!("{prefix}{crate_name}{extra_filename}");
-            let rmeta = format!("{stem}.rmeta");
-            (stem, rmeta)
-        });
-
-    let profile_deps_rel = job
-        .facts
-        .hint
-        .as_deref()
-        .and_then(|h| {
-            let (r, rel) = job.roots.split(h);
-            (r == roots::TARGET).then(|| rel.to_path_buf())
-        })
-        .unwrap_or_else(|| PathBuf::from("debug/deps"));
-
     let stamps = store.stamps();
     let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    let produced_rmeta_digest = manifest
-        .outputs
-        .iter()
-        .filter(|o| o.root == roots::TARGET)
-        .find_map(|o| {
-            (o.path.extension() == Some(OsStr::new("rmeta"))
-                && o.encoding == crate::manifest::Encoding::Raw)
-                .then_some(o.digest)
-        })
-        .or_else(|| {
-            digest_file_fast(
-                &canon_target
-                    .join(&profile_deps_rel)
-                    .join(&produced_rmeta_name),
-                stamps,
+    let (produced_stem, produced_rmeta_name, profile_deps_rel, produced_rmeta_digest) =
+        if target_kind == "proc-macro" {
+            // A macro is loaded from its shared library. The direct
+            // consumer must see those exact bytes even when a newer
+            // capture of the same macro finished after its consumer.
+            let mut libraries = manifest.outputs.iter().filter(|o| {
+                o.root == roots::TARGET
+                    && o.path.extension() == Some(OsStr::new("so"))
+                    && o.encoding == crate::manifest::Encoding::Raw
+            });
+            let (Some(output), None) = (libraries.next(), libraries.next()) else {
+                return;
+            };
+            let path = &output.path;
+            let (Some(stem), Some(file), Some(dir)) = (
+                path.file_stem().and_then(OsStr::to_str),
+                path.file_name().and_then(OsStr::to_str),
+                path.parent(),
+            ) else {
+                return;
+            };
+            (
+                stem.to_owned(),
+                file.to_owned(),
+                dir.to_owned(),
+                Some(output.digest),
             )
-        });
+        } else {
+            // Determine produced `.rmeta` filename and stem from observed outputs (or synthesize).
+            let (produced_stem, produced_rmeta_name) = manifest
+                .outputs
+                .iter()
+                .filter(|o| o.root == roots::TARGET)
+                .find_map(|o| {
+                    let ext = o.path.extension()?.to_str()?;
+                    if matches!(ext, "rmeta" | "rlib") {
+                        let stem = o.path.file_stem()?.to_str()?.to_owned();
+                        let rmeta = format!("{stem}.rmeta");
+                        Some((stem, rmeta))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let prefix = if target_kind == "lib" || target_kind == "proc-macro" {
+                        "lib"
+                    } else {
+                        ""
+                    };
+                    let stem = format!("{prefix}{crate_name}{extra_filename}");
+                    let rmeta = format!("{stem}.rmeta");
+                    (stem, rmeta)
+                });
+
+            let profile_deps_rel = job
+                .facts
+                .hint
+                .as_deref()
+                .and_then(|h| {
+                    let (r, rel) = job.roots.split(h);
+                    (r == roots::TARGET).then(|| rel.to_path_buf())
+                })
+                .unwrap_or_else(|| PathBuf::from("debug/deps"));
+
+            let produced_rmeta_digest = manifest
+                .outputs
+                .iter()
+                .filter(|o| o.root == roots::TARGET)
+                .find_map(|o| {
+                    (o.path.extension() == Some(OsStr::new("rmeta"))
+                        && o.encoding == crate::manifest::Encoding::Raw)
+                        .then_some(o.digest)
+                });
+            (
+                produced_stem,
+                produced_rmeta_name,
+                profile_deps_rel,
+                produced_rmeta_digest,
+            )
+        };
 
     let cwd_rel = fs::canonicalize(&job.request.cwd)
         .unwrap_or_else(|_| job.request.cwd.clone())
@@ -3900,6 +4143,7 @@ fn seed_overlay_inc_for_crate(
 
 #[derive(Serialize, Deserialize)]
 struct DiagRmetaMeta {
+    observed: CompilerInputs,
     version: u32,
     fingerprint: Digest,
     location: Option<Digest>,
@@ -4082,6 +4326,12 @@ fn try_reuse_cached_rmeta(
         || meta
             .location
             .is_some_and(|loc| loc != crate::overlay::location(workspace_root, effective_target))
+        || !meta.observed.holds(
+            workspace_root,
+            effective_target,
+            store.stamps(),
+            Some(editor_buffers),
+        )
     {
         return None;
     }
@@ -4162,6 +4412,7 @@ fn save_cached_rmeta(
     workspace_root: &Path,
     effective_target: &Path,
     sources: Option<&[(PathBuf, Digest)]>,
+    observed: Option<&CompilerInputs>,
     stamps: &crate::stamps::StampCache,
     allow_shared: bool,
 ) -> Option<Digest> {
@@ -4171,7 +4422,7 @@ fn save_cached_rmeta(
         scan::digest_file(rmeta_path, &[work_bytes, target_bytes]).ok()?;
     stamps.put(&rmeta_stamp, rmeta_digest);
 
-    let Some(sources) = sources else {
+    let (Some(sources), Some(observed)) = (sources, observed) else {
         return Some(rmeta_digest);
     };
     let known: HashSet<&Path> = plan.sources.iter().map(|s| s.rel_path.as_path()).collect();
@@ -4184,6 +4435,7 @@ fn save_cached_rmeta(
     let portable = allow_shared && !deps.location_dependent && !names[0] && !names[1];
 
     let meta = DiagRmetaMeta {
+        observed: observed.clone(),
         version: DIAG_RESULT_EPOCH,
         fingerprint: fp,
         location: deps
@@ -4224,6 +4476,7 @@ fn save_cached_rmeta(
 
 #[derive(Serialize, Deserialize)]
 struct DiagVerdict {
+    observed: CompilerInputs,
     version: u32,
     fingerprint: Digest,
     location: Option<Digest>,
@@ -4259,6 +4512,12 @@ fn try_reuse_cached_verdict(
             .location
             .is_some_and(|loc| loc != crate::overlay::location(workspace_root, effective_target))
         || verdict.dep_sources.is_empty()
+        || !verdict.observed.holds(
+            workspace_root,
+            effective_target,
+            stamps,
+            Some(editor_buffers),
+        )
     {
         return None;
     }
@@ -4299,9 +4558,11 @@ fn save_cached_verdict(
     workspace_root: &Path,
     effective_target: &Path,
     dep_sources: Vec<(PathBuf, Digest)>,
+    observed: CompilerInputs,
     allow_shared: bool,
 ) {
     let verdict = DiagVerdict {
+        observed,
         version: DIAG_RESULT_EPOCH,
         fingerprint: fp,
         location: deps
@@ -6266,9 +6527,18 @@ fn wait_for_diagnostic(
 }
 
 fn capture_command_with_budget(
+    cmd: Command,
+    cwd: &Path,
+    budget: &DiagBudget,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    capture_observed(cmd, cwd, budget, None)
+}
+
+fn capture_observed(
     mut cmd: Command,
     cwd: &Path,
     budget: &DiagBudget,
+    compiler: Option<&mut crate::overlay::CompilerReads<'_>>,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -6277,7 +6547,11 @@ fn capture_command_with_budget(
         .process_group(0)
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
-    let mut child = cmd.spawn().context(crate::overlay::CompilerStart(
+    let mut child = match compiler {
+        Some(c) => c.spawn(&mut cmd),
+        None => cmd.spawn(),
+    }
+    .context(crate::overlay::CompilerStart(
         "starting compiler for diagnostics",
     ))?;
     let completion = crate::command::child_exit_fd(&child);
@@ -7118,27 +7392,6 @@ fn try_direct_diag(
                 }
                 for rel in rels {
                     let live_path = effective_target.join(rel);
-                    if up.target_kind == "proc-macro" {
-                        if let Some(live_d) = digest_file_fast(&live_path, stamps)
-                            && up.recorded_at_secs <= plans[dep_idx].recorded_at_secs
-                        {
-                            live_refs.push((rel.to_path_buf(), live_d));
-                        } else if !live_path.is_file()
-                            && let Some(d) = plans[dep_idx]
-                                .target_deps
-                                .iter()
-                                .find(|d| d.rel_path == rel)
-                            && store.has_object(&d.digest)
-                            && up.recorded_at_secs <= plans[dep_idx].recorded_at_secs
-                        {
-                            // Clean non-pinned proc-macro `.so` in cold worktree:
-                            // authorize its exact verified CAS object explicitly.
-                            expected_ws_rmeta.insert(rel.to_path_buf(), (d.digest, d.size, d.mode));
-                        } else {
-                            needs_rebuild = true;
-                        }
-                        continue;
-                    }
                     match up.produced_rmeta_digest {
                         Some(expected_digest) => {
                             let live_verified = if rel.extension() == Some(OsStr::new("rlib")) {
@@ -7188,17 +7441,8 @@ fn try_direct_diag(
                                 }
                             }
                         }
-                        None => {
-                            if loaded[idx].relocated || loaded[dep_idx].relocated {
-                                needs_rebuild = true;
-                            } else if let Some(live_d) = digest_file_fast(&live_path, stamps)
-                                && up.recorded_at_secs <= plans[dep_idx].recorded_at_secs
-                            {
-                                live_refs.push((rel.to_path_buf(), live_d));
-                            } else {
-                                needs_rebuild = true;
-                            }
-                        }
+                        // File age cannot establish which compilation wrote it.
+                        None => needs_rebuild = true,
                     }
                 }
             }
@@ -7456,6 +7700,7 @@ fn try_direct_diag(
     }
     let mut plan_up_stems: HashMap<usize, BTreeSet<String>> = HashMap::new();
     let mut plan_mat_dirs: HashMap<usize, BTreeSet<PathBuf>> = HashMap::new();
+    let mut isolated = HashSet::new();
     for &idx in &to_run {
         let mut visited: HashSet<usize> = HashSet::new();
         let mut stack = vec![idx];
@@ -7503,6 +7748,25 @@ fn try_direct_diag(
             if let Some(ups) = direct_up.get(&cur) {
                 stack.extend(ups.iter().copied());
             }
+        }
+        // An all-local chain built entirely in this overlay needs only
+        // the verified per-stem lookup directories above. Older compilers
+        // eagerly enumerate every -L directory, even for a leaf with no
+        // dependencies. Searching the original directory as well would
+        // make unrelated builds inputs and break reuse in an empty target.
+        if visited.iter().all(|&cur| {
+            let p = plans[cur];
+            p.externs.iter().all(|e| stems.contains(&e.stem))
+                && p.target_deps.iter().all(|dep| {
+                    artifact_crate_name(&dep.rel_path).is_some_and(|(stem, _)| stems.contains(stem))
+                })
+                && p.args
+                    .iter()
+                    .filter(|a| a.as_slice() == b"--extern" || a.starts_with(b"--extern="))
+                    .count()
+                    == p.externs.len()
+        }) {
+            isolated.insert(idx);
         }
         plan_up_stems.insert(idx, stems);
         plan_mat_dirs.insert(idx, mdirs);
@@ -7786,6 +8050,7 @@ fn try_direct_diag(
         }
 
         struct WaveItemResult {
+            observed: Option<CompilerInputs>,
             idx: usize,
             success: bool,
             raw_stderr: Vec<u8>,
@@ -7875,8 +8140,27 @@ fn try_direct_diag(
                 cmd.arg(map);
             }
 
+            let mut omit_profile = isolated.contains(&idx)
+                && plan.profile_deps_rel.ends_with("deps")
+                && plan_up_stems[&idx]
+                    .iter()
+                    .all(|s| produced_rmeta.contains_key(s));
             while a_idx < plan.args.len() {
                 let raw_arg = &plan.args[a_idx];
+                // Drop only Cargo's own profile search. Keep native,
+                // user-supplied and cross-target paths unchanged.
+                if omit_profile
+                    && raw_arg == b"-L"
+                    && let Some(value) = plan.args.get(a_idx + 1)
+                    && value.starts_with(b"dependency=")
+                    && extract_target_rel_from_search_arg(value, &reloc_roots, &effective_target)
+                        .as_ref()
+                        == Some(&plan.profile_deps_rel)
+                {
+                    omit_profile = false;
+                    a_idx += 2;
+                    continue;
+                }
                 // Handle `--extern <name>=<path>` rewriting for rebuilt or materialized crates.
                 if raw_arg == b"--extern"
                     && let Some(val_bytes) = plan.args.get(a_idx + 1)
@@ -7955,7 +8239,17 @@ fn try_direct_diag(
                 workspace_root.join(&plan.cwd)
             };
             let compiling = Instant::now();
-            let captured = capture_command_with_budget(cmd, &run_cwd, budget);
+            let mut compiler = crate::overlay::CompilerReads::new(cache_dir_ref);
+            let profile_search = (isolated.contains(&idx)
+                && cmd
+                    .get_envs()
+                    .find_map(|(key, value)| {
+                        (key == "LD_LIBRARY_PATH").then(|| env::split_paths(value?).next())?
+                    })
+                    .is_some_and(|first| first == effective_target.join(&plan.profile_deps_rel)))
+            .then_some(plan.profile_deps_rel.as_path());
+            let captured = capture_observed(cmd, &run_cwd, budget, Some(&mut compiler));
+            let report = compiler.finish();
             drop(permit);
             crate::command::log(
                 "diag",
@@ -7991,7 +8285,18 @@ fn try_direct_diag(
             let dep_stem = format!("{}{}", plan.crate_name, plan.extra_filename);
             let depfile = stem_out_dir.join(format!("{dep_stem}.d"));
             let rmeta_path = stem_out_dir.join(&plan.produced_rmeta_name);
+            let observed = report.and_then(|r| {
+                CompilerInputs::collect(
+                    r,
+                    profile_search,
+                    &plan.guard_files,
+                    workspace_root,
+                    &effective_target,
+                    stamps,
+                )
+            });
             Ok(WaveItemResult {
+                observed,
                 idx,
                 success: status.success(),
                 raw_stderr: stderr,
@@ -8167,6 +8472,7 @@ fn try_direct_diag(
                             workspace_root,
                             &effective_target,
                             sources.as_deref(),
+                            item.observed.as_ref(),
                             stamps,
                             editor_overlay.is_none(),
                         )
@@ -8178,7 +8484,9 @@ fn try_direct_diag(
                     }
                 }
             }
-            if verdict_cache_enabled && let (Some(fp), Some(sources)) = (fp, sources) {
+            if verdict_cache_enabled
+                && let (Some(fp), Some(sources), Some(observed)) = (fp, sources, item.observed)
+            {
                 save_cached_verdict(
                     plan,
                     fp,
@@ -8190,6 +8498,7 @@ fn try_direct_diag(
                     workspace_root,
                     &effective_target,
                     sources,
+                    observed,
                     editor_overlay.is_none(),
                 );
             }
@@ -10124,6 +10433,7 @@ mod tests {
         let dest = root.join("restored/lib.rmeta");
         let digest = *blake3::hash(b"first").as_bytes();
         let meta = DiagRmetaMeta {
+            observed: CompilerInputs::default(),
             version: DIAG_RESULT_EPOCH,
             fingerprint: fp,
             location: None,
@@ -10905,7 +11215,11 @@ mod tests {
         assert_eq!(cache.current(&guard, root, stamps).unwrap(), Some(listing));
         assert_eq!(cache.observed.len(), 1);
         guard.check = GuardCheck::Directory;
-        assert_eq!(cache.current(&guard, root, stamps).unwrap(), Some([0; 32]));
+        let mode = crate::observe::file_mode(&fs::metadata(&inputs).unwrap());
+        assert_eq!(
+            cache.current(&guard, root, stamps).unwrap(),
+            GuardFile::directory(None, mode).1
+        );
         guard.rel_path = "alias".into();
         guard.check = GuardCheck::Link;
         assert!(cache.current(&guard, root, stamps).is_err());
@@ -10915,13 +11229,17 @@ mod tests {
         let link = cache.current(&guard, root, stamps).unwrap().unwrap();
         assert_eq!(cache.links.len(), 1);
         guard.check = GuardCheck::Observed;
-        assert_eq!(cache.current(&guard, root, stamps).unwrap(), Some(listing));
+        let linked = cache.current(&guard, root, stamps).unwrap();
+        assert_ne!(linked, Some(listing));
+        assert_eq!(linked, GuardFile::with_link(Some(listing), Some(b"inputs")));
 
         fs::write(inputs.join("new"), b"changed").unwrap();
         fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink("missing", &alias).unwrap();
         let mut next = SharedGuards::default();
-        assert_eq!(next.current(&guard, root, stamps).unwrap(), None);
+        let dangling = next.current(&guard, root, stamps).unwrap();
+        assert_ne!(dangling, None);
+        assert_eq!(dangling, GuardFile::with_link(None, Some(b"missing")));
         guard.check = GuardCheck::Link;
         assert_ne!(next.current(&guard, root, stamps).unwrap(), Some(link));
         guard.check = GuardCheck::Observed;

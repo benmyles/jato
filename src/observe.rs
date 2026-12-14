@@ -112,6 +112,12 @@ pub struct Access {
     pub read: bool,
     /// Examined with stat, access or readlink before the command wrote it.
     pub probed: bool,
+    /// Every observation was a readlink, including failed calls along
+    /// the components of an absolute name during canonicalization.
+    pub link_only: bool,
+    /// A second lookup at any time, including when the path was first
+    /// examined by the dynamic loader before the compiler started.
+    pub repeated: bool,
     /// Names and entry types at the first enumeration, excluding own writes.
     pub listing: Option<Vec<ListedEntry>>,
     pub executed: bool,
@@ -298,6 +304,8 @@ impl Access {
                 whole.made = later.made;
             }
         }
+        whole.link_only &= later.link_only;
+        whole.repeated = true;
         whole.executed |= later.executed;
         whole.written |= later.written;
         // Whether it is there now says which of the two acted last.
@@ -413,6 +421,44 @@ pub struct Report {
 }
 
 impl Report {
+    /// The loader can stat Cargo's search directory once, after an unsuccessful
+    /// lookup there and before opening the compiler's own driver elsewhere.
+    /// Keep every file probe, including the failed lookup. Only this directory
+    /// check may also match a checkout in which the directory is absent.
+    pub(crate) fn driver_search_only(&self, dir: &Path) -> bool {
+        let Some(d) = self.paths.get(dir) else {
+            return false;
+        };
+        if d.kind != Kind::Dir
+            || d.repeated
+            || d.link.is_some()
+            || !d.probed
+            || d.read
+            || d.others
+            || d.listing.is_some()
+            || d.link_only
+        {
+            return false;
+        }
+        self.paths.iter().any(|(path, loaded)| {
+            let Some(name) = path.file_name() else {
+                return false;
+            };
+            name.as_bytes().starts_with(b"librustc_driver-")
+                && name.as_bytes().ends_with(b".so")
+                && loaded.kind == Kind::File
+                && loaded.read
+                && !loaded.others
+                && loaded.first > d.first
+                && self.paths.get(&dir.join(name)).is_some_and(|miss| {
+                    miss.kind == Kind::Absent
+                        && miss.link.is_none()
+                        && !miss.others
+                        && miss.first < d.first
+                })
+        })
+    }
+
     /// Serialize this report to `w` for forwarding from a compiler wrapper to
     /// an unwatched build supervisor.
     pub fn encode(&self, w: &mut crate::wire::Writer) {
@@ -511,6 +557,12 @@ impl Report {
             }
             if a.linked_to_state {
                 flags |= 1 << 18;
+            }
+            if a.link_only {
+                flags |= 1 << 19;
+            }
+            if a.repeated {
+                flags |= 1 << 20;
             }
             w.number(u64::from(flags));
             if let Some(s) = a.stamp {
@@ -642,6 +694,8 @@ impl Report {
                     link,
                     read: flags & (1 << 0) != 0,
                     probed: flags & (1 << 1) != 0,
+                    link_only: flags & (1 << 19) != 0,
+                    repeated: flags & (1 << 20) != 0,
                     listing,
                     executed: flags & (1 << 2) != 0,
                     written: flags & (1 << 3) != 0,
@@ -896,6 +950,7 @@ mod imp {
         pub const LINK: u32 = 86;
         pub const UNLINK: u32 = 87;
         pub const SYMLINK: u32 = 88;
+        pub const READLINK: u32 = 89;
         pub const MKNOD: u32 = 133;
         pub const PIVOT_ROOT: u32 = 155;
         pub const CHROOT: u32 = 161;
@@ -909,6 +964,7 @@ mod imp {
         pub const RENAMEAT: u32 = 264;
         pub const LINKAT: u32 = 265;
         pub const SYMLINKAT: u32 = 266;
+        pub const READLINKAT: u32 = 267;
         pub const FACCESSAT: u32 = 269;
         pub const UNSHARE: u32 = 272;
         pub const NAME_TO_HANDLE_AT: u32 = 303;
@@ -925,7 +981,7 @@ mod imp {
         /// Calls that only this architecture's table has.
         pub const LEGACY: &[u32] = &[
             OPEN, STAT, LSTAT, ACCESS, GETDENTS, RENAME, MKDIR, RMDIR, CREAT, LINK, UNLINK,
-            SYMLINK, MKNOD,
+            SYMLINK, READLINK, MKNOD,
         ];
     }
     #[cfg(target_arch = "aarch64")]
@@ -944,6 +1000,7 @@ mod imp {
         pub const UNLINK: u32 = u32::MAX - 10;
         pub const SYMLINK: u32 = u32::MAX - 11;
         pub const MKNOD: u32 = u32::MAX - 12;
+        pub const READLINK: u32 = u32::MAX - 13;
         pub const MKNODAT: u32 = 33;
         pub const MKDIRAT: u32 = 34;
         pub const UNLINKAT: u32 = 35;
@@ -957,6 +1014,7 @@ mod imp {
         pub const CHROOT: u32 = 51;
         pub const OPENAT: u32 = 56;
         pub const GETDENTS64: u32 = 61;
+        pub const READLINKAT: u32 = 78;
         pub const NEWFSTATAT: u32 = 79;
         pub const UNSHARE: u32 = 97;
         pub const BIND: u32 = 200;
@@ -989,6 +1047,9 @@ mod imp {
         assert!(abi::O_DIRECTORY == libc::O_DIRECTORY);
         assert!(abi::O_TMPFILE == libc::O_TMPFILE);
         assert!(nr::BIND as i64 == libc::SYS_bind as i64);
+        assert!(nr::READLINKAT as i64 == libc::SYS_readlinkat as i64);
+        #[cfg(target_arch = "x86_64")]
+        assert!(nr::READLINK as i64 == libc::SYS_readlink as i64);
         assert!(nr::MKNODAT as i64 == libc::SYS_mknodat as i64);
         #[cfg(target_arch = "x86_64")]
         assert!(nr::MKNOD as i64 == libc::SYS_mknod as i64);
@@ -1005,7 +1066,50 @@ mod imp {
     const IOCTL_RECV: libc::c_ulong = 0xc050_2100;
     const IOCTL_SEND: libc::c_ulong = 0xc018_2101;
     const IOCTL_SET_FLAGS: libc::c_ulong = 0x4008_2104;
-    const FD_SYNC_WAKE_UP: u64 = 1;
+    const FD_SYNC_WAKE_UP: libc::c_ulong = 1;
+
+    /// This request consumes the flag word itself, even though its
+    /// ioctl number is encoded with _IOW. A pointer gets EINVAL.
+    fn request_sync_wake(listener: RawFd) -> bool {
+        unsafe { libc::ioctl(listener, IOCTL_SET_FLAGS as _, FD_SYNC_WAKE_UP) == 0 }
+    }
+
+    #[test]
+    fn the_listener_accepts_the_synchronous_wakeup_request() {
+        if !available() {
+            return;
+        }
+        // Ask for a listener in a short-lived child. No call needs
+        // servicing, so this test does not depend on thread timing.
+        let (ours, theirs) = pair(libc::SOCK_SEQPACKET).unwrap();
+        let fd = theirs.as_raw_fd();
+        let mut cmd = Command::new("/bin/true");
+        unsafe {
+            cmd.pre_exec(move || {
+                let allow = Insn {
+                    code: RET,
+                    jt: 0,
+                    jf: 0,
+                    k: RET_ALLOW,
+                };
+                install(
+                    fd,
+                    &Program {
+                        len: 1,
+                        filter: &allow,
+                    },
+                )
+            });
+        }
+        assert!(cmd.status().unwrap().success());
+        drop(theirs);
+        let listener = receive_listener(&ours).unwrap();
+        // Older kernels do not support changing the listener flags.
+        let fd = listener.as_raw_fd();
+        if unsafe { libc::ioctl(fd, IOCTL_SET_FLAGS as _, 0 as libc::c_ulong) } == 0 {
+            assert!(request_sync_wake(fd), "{}", io::Error::last_os_error());
+        }
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -1067,6 +1171,7 @@ mod imp {
         nr::RENAMEAT2,
         nr::LINKAT,
         nr::SYMLINKAT,
+        nr::READLINKAT,
         nr::MKDIRAT,
         nr::MKNODAT,
         nr::UNLINKAT,
@@ -1388,6 +1493,7 @@ mod imp {
     enum Use {
         Read,
         Probe,
+        ReadLink,
         List,
         Execute,
         Write { mode: WriteMode, read: bool },
@@ -1767,6 +1873,7 @@ mod imp {
             // and probes need no further metadata calls.
             let mut need_listing = false;
             if let Some(access) = self.report.paths.get_mut(path) {
+                access.repeated = true;
                 if matches!(how, Use::List)
                     && access.listing.is_none()
                     && !access.created
@@ -1863,6 +1970,8 @@ mod imp {
                 link,
                 read: false,
                 probed: false,
+                link_only: matches!(how, Use::ReadLink),
+                repeated: false,
                 listing: None,
                 executed: false,
                 written: false,
@@ -1918,6 +2027,7 @@ mod imp {
             others: bool,
             under: u16,
         ) {
+            access.link_only &= matches!(how, Use::ReadLink);
             access.others |= others;
             access.listed_by_others |= others && matches!(how, Use::List);
             if others {
@@ -1942,7 +2052,7 @@ mod imp {
                 // called `remove_file`) only sees ENOENT from that removal, not
                 // what was on disk before the command started — unless an
                 // external writer recreated the path in between.
-                Use::Probe | Use::Read | Use::Execute if access.removed => {
+                Use::Probe | Use::ReadLink | Use::Read | Use::Execute if access.removed => {
                     if fs::symlink_metadata(path).is_ok() {
                         access.probed = true;
                         access.appeared = true;
@@ -1953,7 +2063,7 @@ mod imp {
                     access.appeared |= fs::symlink_metadata(path).is_ok();
                 }
                 Use::Read if !access.created => access.read = true,
-                Use::Probe if !access.created => access.probed = true,
+                Use::Probe | Use::ReadLink if !access.created => access.probed = true,
                 Use::List if !access.created => {
                     access.probed = true;
                     if listing.is_some() {
@@ -1964,7 +2074,7 @@ mod imp {
                     access.read = true;
                     access.executed = true;
                 }
-                Use::Read | Use::Probe | Use::List | Use::Execute => (),
+                Use::Read | Use::Probe | Use::ReadLink | Use::List | Use::Execute => (),
                 Use::Write { mode, read } => {
                     let replace = matches!(mode, WriteMode::Replace | WriteMode::New { .. });
                     let exclusive = matches!(mode, WriteMode::New { by_cargo: false });
@@ -2049,6 +2159,27 @@ mod imp {
                     ));
                     None
                 }
+            }
+        }
+
+        fn readlink(&mut self, tid: u32, dirfd: i32, name: u64) {
+            let Some(name) = self.string(tid, name) else {
+                return;
+            };
+            // readlink on the descriptor name itself does not follow
+            // it. In particular a pipe has no filesystem path. A name
+            // below the descriptor still resolves through it as usual.
+            if name == b"/proc/self/cwd"
+                || name
+                    .strip_prefix(b"/proc/self/fd/")
+                    .is_some_and(|fd| !fd.is_empty() && fd.iter().all(u8::is_ascii_digit))
+            {
+                return;
+            }
+            if let Some(path) = self.resolve(tid, dirfd, &name) {
+                self.touch_ref(&path, Use::ReadLink);
+            } else {
+                self.lost(tid, "a symbolic link path could not be resolved");
             }
         }
 
@@ -2189,6 +2320,8 @@ mod imp {
                     };
                     self.open(tid, a[0] as i32, a[1], flags, cargo)
                 }
+                nr::READLINK => self.readlink(tid, CWD, a[0]),
+                nr::READLINKAT => self.readlink(tid, a[0] as i32, a[1]),
                 nr::STAT | nr::LSTAT | nr::ACCESS => self.at(tid, CWD, a[0], Use::Probe),
                 nr::NEWFSTATAT | nr::STATX | nr::FACCESSAT | nr::FACCESSAT2 => {
                     self.at(tid, a[0] as i32, a[1], Use::Probe)
@@ -3554,8 +3687,8 @@ mod imp {
                     }
                 };
                 drop(ours);
-                let mut flags = FD_SYNC_WAKE_UP;
-                unsafe { libc::ioctl(listener.as_raw_fd(), IOCTL_SET_FLAGS as _, &raw mut flags) };
+                // An older kernel can still answer with its default wakeup policy.
+                request_sync_wake(listener.as_raw_fd());
                 answer_promptly();
                 let fd = listener.as_raw_fd();
                 loop {
@@ -3831,6 +3964,8 @@ mod tests {
             link: None,
             read: false,
             probed: false,
+            link_only: false,
+            repeated: false,
             listing: None,
             executed: false,
             written: false,
@@ -3958,6 +4093,28 @@ mod tests {
     }
 
     #[test]
+    fn a_second_profile_probe_is_an_input_even_if_the_driver_search_was_first() {
+        let mut rep = Report::default();
+        let dir = Path::new("/project/target/debug/deps");
+        let name = "librustc_driver-12345678.so";
+        rep.paths.insert(dir.join(name), seen(1, false));
+        let mut profile = seen(2, true);
+        profile.kind = Kind::Dir;
+        profile.probed = true;
+        rep.paths.insert(dir.to_owned(), profile);
+        let loaded = Path::new("/compiler/lib").join(name);
+        let mut driver = seen(3, true);
+        driver.read = true;
+        rep.paths.insert(loaded.clone(), driver);
+        assert!(rep.driver_search_only(dir));
+        rep.paths.get_mut(&loaded).unwrap().first = 1;
+        assert!(!rep.driver_search_only(dir));
+        rep.paths.get_mut(&loaded).unwrap().first = 3;
+        rep.paths.get_mut(dir).unwrap().repeated = true;
+        assert!(!rep.driver_search_only(dir));
+    }
+
+    #[test]
     fn report_wire_round_trip() {
         let mut rep = Report {
             network: true,
@@ -3991,6 +4148,8 @@ mod tests {
                 link: Some(PathBuf::from("real.rs")),
                 read: true,
                 probed: true,
+                link_only: true,
+                repeated: true,
                 listing: Some(vec![
                     ListedEntry {
                         name: "a".into(),
@@ -4049,12 +4208,14 @@ mod tests {
         assert_eq!(a.link, b.link);
         assert_eq!(a.exclusive_create, b.exclusive_create);
         assert_eq!(a.replaced_alone, b.replaced_alone);
+        assert_eq!(a.link_only, b.link_only);
         assert_eq!(a.listing, b.listing);
         assert_eq!(a.origin, b.origin);
         assert_eq!(a.writer, b.writer);
         assert_eq!(a.by, b.by);
         assert_eq!(a.wrote, b.wrote);
         assert_eq!((a.first, a.made), (b.first, b.made));
+        assert_eq!(a.repeated, b.repeated);
         assert_eq!(
             (
                 a.read, a.probed, a.executed, a.written, a.created, a.updated, a.removed,
