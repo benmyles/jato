@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.132
+
+Capture both plan families at each restored compiler and write them together in bounded groups. Drain them before returning even on a failed build. Parallel tests can share the pending writer queue and combine recency updates. Simulating two writes with identical fresh stamps exposed reuse of the first digest. Both the in-process and mapped caches now skip these stamps on Linux before 6.13. A separate check is needed for filesystems with coarse clocks on newer kernels.
+
+On x86_64 Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs, used Rust 1.100.1 and optimized binaries without LTO. Six alternating pairs of two-job checks in Git worktrees restored all 19 compiler units with whole builds off. At load 107–122, median plan writes fell from 19 to 2. At load 122–131, with each private writer held for 25 ms and released for 2 ms in a loop, median index wait fell from 219 to 27 ms. Both versions reported the next type error.
+
+In eight alternating pairs at load 123–134, eight test programs finishing together behind a held writer used one publication instead of eight. Median command time was 225 and 232 ms. All nine repeats hit eight tests each with zero index writes.
+
+Kept serial removal and the existing 64-handle limit. Tested private batches on the same machine, debug binaries without debug symbols, 4 KiB objects with both storage suffixes. Across six alternating pairs at load 119–134, four workers reduced median time for 4,096 removals from 2,393 to 185 ms. At load 70–90 across eight pairs the median rose from 224 to 671 ms and CPU from 163 to 390 ms. With one worker at load 86–90, increasing the handle limit to 1,024 raised median time including closes from 256 to 933 ms across eight pairs.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 369 unit tests, 411 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.131
 
 Reproduced a passing check, Clippy run and focused test after removing a method behind a registry re-export. The compiler could follow the old dependency back into Cargo’s target even after the local library was rebuilt separately. Keep the observed dependency when the object store lacks its file, check the compiler’s actual reads before using a verdict, and verify the test fallback even with whole builds disabled. A mixed project with an unrelated registry dependency kept both edits direct in each mode.

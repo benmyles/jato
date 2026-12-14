@@ -283,7 +283,7 @@ Environment
                       differ; have Cargo carry out the whole of it
   JATO_RECORD_EDITS=0 Skip whole-build recording for edits in built targets
   JATO_SEED=0         Never seed an empty target from another command's build
-  JATO_ASYNC_RECORD=0 Wait for compiler output staging before waking Cargo
+  JATO_ASYNC_RECORD=0 Stage compiler outputs and refresh plans before waking Cargo
   JATO_JOBSERVER=0    Leave Cargo to make its own jobserver pipe (1 forces
                       a named FIFO without checking make's version)
   JATO_TOOLS=0        Leave the C compilers and assemblers that build scripts

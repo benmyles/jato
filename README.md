@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Shared index writes in 0.22.132
+
+When Cargo restores several compilers in a new worktree, Jato now groups their diagnostic plans into one index write for up to 16 units and 1 MiB. It inspects each compiler’s files before replying and finishes the writes even if a later compilation fails. Set `JATO_ASYNC_RECORD=0` to publish each refresh before returning to Cargo.
+
+Test programs finishing together can share a cache writer. Each still has its own result and input checks. On Linux before 6.13, workers also skip caching fresh digests for 50 ms to guard against two edits in one clock tick.
+
 ## Re-exported libraries and repeated diagnostics in 0.22.131
 
 After you edit a local library that a registry dependency re-exports, direct diagnostics and focused tests can encounter the previous library in Cargo’s target directory. Jato now checks the files the compiler actually opened, including a dependency a new line of code uses for the first time. If Jato cannot verify that library, Cargo rechecks it before reporting a result. With `jato diag --no-fallback`, exit 2 means the check is incomplete. Repeat any earlier direct verdict that depended on this kind of edit.

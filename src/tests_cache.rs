@@ -1433,7 +1433,7 @@ struct Pool {
     queue: Mutex<PoolState>,
     ready: Condvar,
     done: Condvar,
-    stores: Mutex<Vec<Store>>,
+    stores: Mutex<TestStores>,
     runner_var: String,
     fail_fast: bool,
     aborted: AtomicBool,
@@ -1445,19 +1445,43 @@ struct PoolState {
     closed: bool,
 }
 
-impl Pool {
-    fn open_store(&self) -> Result<Store> {
-        if let Some(store) = self.stores.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+/// Each worker needs its own bookkeeping. Give them the same handles
+/// and waiting writer queue for the lifetime of this test command.
+#[derive(Default)]
+struct TestStores {
+    template: Option<Store>,
+    idle: Vec<Store>,
+}
+
+impl TestStores {
+    fn get(&mut self, open: impl FnOnce() -> Result<Store>) -> Result<Store> {
+        if let Some(store) = self.idle.pop() {
             return Ok(store);
         }
-        Store::open()
+        if let Some(template) = &self.template {
+            return Ok(template.for_worker());
+        }
+        let mut store = open()?;
+        store.set_shared_stamps(Arc::new(crate::cas::SharedStamps::new()));
+        self.template = Some(store.for_worker());
+        Ok(store)
     }
+}
 
-    fn return_store(&self, mut store: Store) {
-        store.flush();
+impl Pool {
+    fn open_store(&self) -> Result<Store> {
         self.stores
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .get(Store::open)
+    }
+
+    fn return_store(&self, mut store: Store) {
+        store.flush_test_updates_if_needed();
+        self.stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .idle
             .push(store);
     }
 
@@ -1872,7 +1896,7 @@ pub fn run(
         }),
         ready: Condvar::new(),
         done: Condvar::new(),
-        stores: Mutex::new(Vec::new()),
+        stores: Mutex::new(TestStores::default()),
         runner_var,
         fail_fast,
         aborted: AtomicBool::new(false),
@@ -2005,11 +2029,9 @@ pub fn run(
     for h in handles {
         let _ = h.join();
     }
-    // Flush pooled stores so stats are visible immediately.
-    pool.stores
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    let mut stores = std::mem::take(&mut *pool.stores.lock().unwrap_or_else(|e| e.into_inner()));
+    Store::flush_pool(&mut stores.idle);
+    drop(stores);
 
     if failure_code.is_none() || !fail_fast {
         io::stderr().write_all(&after)?;
@@ -2027,6 +2049,27 @@ mod tests {
 
     fn words(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parallel_test_workers_share_one_store_and_retry_a_failed_open() {
+        let root = tempfile::tempdir().unwrap();
+        let mut stores = TestStores::default();
+        assert!(stores.get(|| anyhow::bail!("first open failed")).is_err());
+        let first = stores.get(|| Store::at(root.path().join("cache"))).unwrap();
+        let disabled = || -> Result<Store> { panic!("reopened cache for a worker") };
+        let second = stores.get(disabled).unwrap();
+        assert!(Arc::ptr_eq(
+            first.shared_stamps().unwrap(),
+            second.shared_stamps().unwrap()
+        ));
+        stores.idle.push(first);
+        let third = stores.get(disabled).unwrap();
+        assert!(stores.idle.is_empty());
+        assert!(Arc::ptr_eq(
+            second.shared_stamps().unwrap(),
+            third.shared_stamps().unwrap()
+        ));
     }
 
     #[test]

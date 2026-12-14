@@ -295,6 +295,47 @@ pub(crate) struct Churn {
     pub evicted_bytes: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COARSE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a write to a file is certain to change its stamp. Linux 6.13
+/// gives a file a fresh fine-grained change time whenever the previous one
+/// has been looked at; before that, two writes in one clock tick can share
+/// a time.
+pub(crate) fn fine_grained_times() -> bool {
+    #[cfg(test)]
+    if COARSE_TEST.get() {
+        return false;
+    }
+    static FINE: OnceLock<bool> = OnceLock::new();
+    *FINE.get_or_init(|| {
+        let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+        if !cfg!(target_os = "linux") || unsafe { libc::uname(&raw mut uts) } != 0 {
+            return false;
+        }
+        let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
+        let mut parts = release
+            .split(['.', '-'])
+            .map(|p| p.parse::<u32>().unwrap_or(0));
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (6, 13)
+    })
+}
+
+/// A fresh file on a coarse clock can change again with the same
+/// stamp. This applies to shared memory and to a single Cargo invocation.
+#[inline]
+pub(crate) fn stamp_at_rest(stamp: Stamp) -> bool {
+    fine_grained_times() || {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        now as i128 - stamp.mtime.max(stamp.ctime) as i128 >= 50_000_000
+    }
+}
+
 /// Construct a collision-free virtual `Stamp` key from a 256-bit raw object
 /// digest for caching `raw_digest -> session-independent rlib_digest`.
 #[inline]
@@ -679,6 +720,15 @@ impl StampCache {
     /// Insert or update `(stamp, digest)` in its 8-way bucket, evicting the
     /// least-recently-seen way inline if the bucket is full. Never blocks.
     pub fn put(&self, stamp: &Stamp, digest: Digest) {
+        // The time fields of a derived key hold digest bytes. A tagged
+        // rlib stamp still names a physical inode and has real times.
+        if !matches!(
+            stamp.dev,
+            RLIB_RAW_MAP_DEV | BUILD_LOCATION_DEV | SWEEP_DEV | PLACED_DEV | MARKED_OUTPUT_DEV
+        ) && !stamp_at_rest(*stamp)
+        {
+            return;
+        }
         let bucket = self.bucket(stamp.dev, stamp.ino);
         let now_sec = now_secs_u32();
         let words = digest_to_words(&digest);

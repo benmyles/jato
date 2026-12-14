@@ -1452,18 +1452,35 @@ fn prepare_unit_plans(
     [check, build]
 }
 
-/// Look for a recorded result that holds here and put its files in place.
-/// For a whole build, `tree` leaves files that already hold the right bytes
-/// and writes the others on several threads.
-pub fn reuse(
+/// Restore one unit and prepare its plans while all of its files are
+/// still in place. Only the index writes may wait for other hits.
+pub fn reuse_unit(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    tree: bool,
+    pending: Option<&crate::cas::HitPlans>,
 ) -> Result<Option<(Outcome, Manifest)>> {
-    reuse_cached(job, store, recipe, tree, None)
+    let found = reuse_cached(job, store, recipe, false, None)?;
+    #[cfg(target_os = "linux")]
+    if let Some((_, manifest)) = &found
+        && job.scope == Scope::Unit
+        && !job.tool
+    {
+        let plans = prepare_unit_plans(job, store, manifest, None, recipe);
+        if let Some(queue) = pending {
+            queue.add(store, plans);
+        } else {
+            store.refresh_unit_plans(plans);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pending;
+    Ok(found)
 }
 
+/// Look for a recorded result that holds here and put its files in place.
+/// For a whole build, `tree` leaves files that already hold the right bytes
+/// and writes the others on several threads.
 pub fn reuse_cached(
     job: &Job,
     store: &mut Store,
@@ -1729,13 +1746,6 @@ fn search(
         store.count(job.counter("hit"), 1);
         store.count("saved_ms", restored.cost_ms);
         store.count("restored_bytes", restored.bytes);
-        if job.scope == Scope::Unit && !job.tool {
-            #[cfg(target_os = "linux")]
-            {
-                let plans = prepare_unit_plans(job, store, &manifest, None, recipe);
-                store.refresh_unit_plans(plans);
-            }
-        }
         if tree {
             #[cfg(target_os = "linux")]
             crate::diag::adopt_plans_after_whole_build_restore(job, store, &manifest, None);
@@ -9717,7 +9727,7 @@ fn collect_coalesce_files(
 /// in upstream `--extern` artifacts, submodule `.rs` files, `Cargo.toml`, or
 /// `OUT_DIR` generated files) run in parallel instead of serializing single-file.
 ///
-/// Purely a concurrency hint (cache soundness is still enforced by `reuse()`
+/// Purely a concurrency hint (cache soundness is still enforced by `reuse_unit()`
 /// checking every observed input). Returns `None` to skip locking when
 /// `JATO_COALESCE=0` or a workspace crate exceeds the fast-walk file cap.
 fn coalesce_key(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Digest> {
@@ -9902,6 +9912,7 @@ pub fn before_running(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
+    pending: Option<&crate::cas::HitPlans>,
 ) -> (
     Option<crate::ofd_lock::OfdLock>,
     Option<(Outcome, Manifest)>,
@@ -9925,7 +9936,7 @@ pub fn before_running(
             .candidates(recipe)
             .is_ok_and(|c| c.iter().any(|x| !before_keys.contains(&x.key)));
     if waited || new_candidate {
-        match reuse(job, store, recipe, false) {
+        match reuse_unit(job, store, recipe, pending) {
             Ok(Some(found)) => {
                 store.count("coalesced", 1);
                 return (lock, Some(found));
@@ -10297,7 +10308,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         io::stderr().write_all(&outcome.stderr)?;
         Ok(outcome.code)
     };
-    match reuse(&job, &mut store, &recipe, false) {
+    match reuse_unit(&job, &mut store, &recipe, None) {
         Ok(Some((outcome, _))) => return print(outcome),
         Ok(None) => (),
         Err(e) => log(job.name(), format_args!("lookup failed: {e:#}")),
@@ -10318,7 +10329,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         drop(store);
         return passthrough(original(program, args));
     }
-    let lock = match before_running(&job, &mut store, &recipe) {
+    let lock = match before_running(&job, &mut store, &recipe, None) {
         (_, Some((outcome, _))) => return print(outcome),
         (lock, None) => lock,
     };

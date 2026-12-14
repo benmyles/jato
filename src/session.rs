@@ -367,6 +367,7 @@ struct Server {
     /// The process Cargo was started in.
     cargo: u32,
     stores: Mutex<Vec<Store>>,
+    hit_plans: crate::cas::HitPlans,
     template: Store,
     stop: AtomicBool,
     /// Requests still being served, some past the point where their
@@ -847,7 +848,11 @@ impl Server {
             w.bytes(&outcome.stderr);
             wire::send(&mut stream, &w.0)
         };
-        let mut found = match command::reuse(&job, &mut store, &recipe, false) {
+        let pending = (cargo
+            && job.facts.compiles()
+            && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0"))
+        .then_some(&self.hit_plans);
+        let mut found = match command::reuse_unit(&job, &mut store, &recipe, pending) {
             Ok(found) => found,
             Err(e) => {
                 log(job.name(), format_args!("lookup failed: {e:#}"));
@@ -856,7 +861,7 @@ impl Server {
         };
         let mut lock = None;
         if found.is_none() {
-            (lock, found) = command::before_running(&job, &mut store, &recipe);
+            (lock, found) = command::before_running(&job, &mut store, &recipe, pending);
         }
         if let Some((outcome, manifest)) = found {
             self.used_unit(&job, &manifest, cargo, under, enclosing_script, before);
@@ -2292,6 +2297,7 @@ fn supervise_unwatched(
         roots: job.roots.clone(),
         cargo: pid,
         stores: Mutex::new(Vec::new()),
+        hit_plans: crate::cas::HitPlans::default(),
         template: store.for_worker(),
         stop: AtomicBool::new(false),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
@@ -2311,6 +2317,8 @@ fn supervise_unwatched(
     accept
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
+    #[cfg(target_os = "linux")]
+    server.hit_plans.flush(&server.template);
     after.mark("join_recorders");
     after.flush_stores(&server);
     after.finish(target_lock, &mut store);
@@ -2859,6 +2867,7 @@ fn supervise_once(
         roots: job.roots.clone(),
         cargo: child.id(),
         stores: Mutex::new(Vec::new()),
+        hit_plans: crate::cas::HitPlans::default(),
         template: store.for_worker(),
         stop: AtomicBool::new(false),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
@@ -2908,6 +2917,8 @@ fn supervise_once(
     accept
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
+    #[cfg(target_os = "linux")]
+    server.hit_plans.flush(&server.template);
     after.mark("join_recorders");
     let report = session.finish();
     after.mark("observer");

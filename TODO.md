@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- [x] Group diagnostic plan writes after restored compilers. Bound memory per Cargo command and test both a failing last unit and synchronous recording.
+- [x] Let parallel test programs share pending publications and recency writes. Check open failures, counters and the per-worker limit.
+- [ ] Check filesystem support before relying on multigrain timestamps on Linux 6.13 or later.
+- [x] Check both file digest caches on Linux before 6.13. Exercise small files, large inputs, tagged archives and derived keys.
+- [x] Compare parallel deletion and higher deferred close limits on Btrfs. Keep the existing limits after measuring both CPU and elapsed costs.
+- [ ] Measure how much of a busy writer’s hold is due to objects from just one retiring entry. Look for lower-cost ways to retire large compiler states.
+
 - [x] Check direct diagnostics and tests through a registry crate that re-exports a patched library. Cover missing and same-name plans, backdated changes, first use after an edit and unrelated registry dependencies.
 - [x] Compare repeated check and Clippy diagnostics across many crates. Reuse matching file checks within one request and bound the temporary cache.
 - [ ] Measure how often an opaque dependency still requires Cargo after changing a patch. Distinguish compiler probes from the metadata rustc needed without weakening the check.

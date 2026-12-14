@@ -353,6 +353,94 @@ fn recording_field(line: &str, name: &str) -> u64 {
 }
 
 #[test]
+fn restored_compiler_plans_are_ready_for_the_next_diagnostic() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let init = |root: &Path| {
+        populate(root);
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf']\n[dependencies]\nleaf={path='leaf'}\n",
+        );
+    };
+    init(&p.root);
+    // With one compiler at a time, neither the paired write nor the two
+    // synchronous writes can be explained by simultaneous publishers.
+    let check = ["check", "--workspace", "-j1"];
+    success(
+        p.command()
+            .env("CARGO_TARGET_DIR", p.temp.path().join("seed-target"))
+            .args(check),
+    );
+    for asynchronous in [true, false] {
+        let copy = p.temp.path().join(format!("copy-{asynchronous}"));
+        init(&copy);
+        let target = p.temp.path().join(format!("target-{asynchronous}"));
+        let log = copy.with_extension("log");
+        let cmd = || {
+            let mut c = p.command_in(&copy);
+            c.env("CARGO_TARGET_DIR", &target);
+            if !asynchronous {
+                c.env("JATO_ASYNC_RECORD", "0");
+            }
+            c
+        };
+        success(cmd().env("JATO_LOG", &log).args(check));
+        let text = fs::read_to_string(log).unwrap();
+        assert_eq!(
+            text.matches("[index-writer] operation=check_plans ")
+                .count(),
+            if asynchronous { 1 } else { 2 },
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("refreshed hit plans for 2 units in one write"),
+            asynchronous,
+            "{text}"
+        );
+        let diag = ["diag", "--json", "--no-fallback", "-p", "app"];
+        success(cmd().args(diag));
+        write(
+            copy.join("leaf/src/value.rs"),
+            "pub fn value() -> i32 { false }",
+        );
+        let edited = cmd().args(diag).output().unwrap();
+        assert_eq!(edited.status.code(), Some(1), "{edited:?}");
+        assert!(
+            String::from_utf8_lossy(&edited.stdout).contains("E0308"),
+            "{edited:?}"
+        );
+    }
+
+    // A later compilation failure must not strand the restored leaf's plan.
+    let copy = p.temp.path().join("broken");
+    init(&copy);
+    write(copy.join("src/main.rs"), "fn main() { let _: bool = 1; }");
+    let log = copy.with_extension("log");
+    let target = p.temp.path().join("broken-target");
+    let cmd = || {
+        let mut c = p.command_in(&copy);
+        c.env("CARGO_TARGET_DIR", &target);
+        c
+    };
+    let broken = cmd().env("JATO_LOG", &log).args(check).output().unwrap();
+    assert!(!broken.status.success());
+    assert!(
+        String::from_utf8_lossy(&broken.stderr).contains("E0308"),
+        "{broken:?}"
+    );
+    let trace = fs::read_to_string(log).unwrap();
+    assert!(trace.contains("[leaf] hit"), "{trace}");
+    assert!(
+        trace.contains("refreshed hit plans for 1 unit in one write"),
+        "{trace}"
+    );
+    success(cmd().args(["diag", "--json", "--no-fallback", "-p", "leaf"]));
+}
+
+#[test]
 fn first_git_restore_with_current_plans_needs_no_migration_writer() {
     if !observes() || !has_git() {
         return;

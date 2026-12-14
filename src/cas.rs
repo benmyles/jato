@@ -15,7 +15,7 @@ use crate::mdbx::Env;
 use crate::observe::Stamp;
 use crate::roots::Roots;
 use crate::scan::{self, Digest};
-use crate::stamps::StampCache;
+use crate::stamps::{StampCache, stamp_at_rest};
 use crate::storage;
 use crate::target_cleanup::Directory;
 use anyhow::{Context, Result, bail, ensure};
@@ -68,6 +68,9 @@ impl SharedStamps {
     }
 
     pub fn put(&self, stamp: Stamp, digest: Digest) {
+        if !stamp_at_rest(stamp) {
+            return;
+        }
         let mut guard = self.map.write().unwrap_or_else(|e| e.into_inner());
         guard.insert((stamp.dev, stamp.ino), (stamp, digest));
     }
@@ -79,6 +82,12 @@ impl SharedStamps {
         stamp: &Stamp,
         compute: impl FnOnce() -> io::Result<CheckDigest>,
     ) -> io::Result<CheckDigest> {
+        // A peer could never use the answer during the same clock tick.
+        // Don't serialize large-file reads on a digest we cannot share.
+        if !stamp_at_rest(*stamp) {
+            let (digest, _, bytes) = compute()?;
+            return Ok((digest, None, bytes));
+        }
         if let Some(d) = self.get(stamp) {
             return Ok((d, None, 0));
         }
@@ -748,26 +757,6 @@ fn default_budget(dir: &Path) -> u64 {
     (total / 10).clamp(10 * GIB, 100 * GIB)
 }
 
-/// Whether a write to a file is certain to change its stamp. Linux 6.13
-/// gives a file a fresh fine-grained change time whenever the previous one
-/// has been looked at; before that, two writes in one clock tick can share
-/// a time.
-fn fine_grained_times() -> bool {
-    use std::sync::OnceLock;
-    static FINE: OnceLock<bool> = OnceLock::new();
-    *FINE.get_or_init(|| {
-        let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
-        if !cfg!(target_os = "linux") || unsafe { libc::uname(&raw mut uts) } != 0 {
-            return false;
-        }
-        let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
-        let mut parts = release
-            .split(['.', '-'])
-            .map(|p| p.parse::<u32>().unwrap_or(0));
-        (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (6, 13)
-    })
-}
-
 #[derive(Serialize)]
 pub struct TargetIncremental {
     pub path: String,
@@ -1010,9 +999,96 @@ impl PlanWrite {
     }
 }
 
-/// A script lookup is a prerequisite for planning its consumers. A
-/// clear or refresh can share a waiting writer, but must finish before
-/// returning to Cargo, just like a compiler's plan updates.
+/// Owned by a single Cargo invocation. Only encoded plans of restored
+/// Cargo units can wait. All file observations and restoration finish
+/// before the compiler gets its reply.
+#[derive(Default)]
+pub(crate) struct HitPlans {
+    #[cfg(target_os = "linux")]
+    pending: Mutex<Option<Batch<[PlanWrite; 2]>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl HitPlans {
+    pub fn add(&self, store: &Store, plans: [PlanWrite; 2]) {
+        if plans
+            .iter()
+            .all(|p| p.keys.is_empty() && p.deletes.is_empty())
+        {
+            return;
+        }
+        let size = PlanWrite::size(&plans);
+        if size > PlanBatch::MAX_BYTES {
+            return store.refresh_unit_plans(plans);
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending
+            .as_ref()
+            .is_some_and(|q| !q.env.same_index(&store.env))
+        {
+            drop(pending);
+            return store.refresh_unit_plans(plans);
+        }
+        // The vector includes the first unit as well as all followers.
+        let full = if pending.as_ref().is_some_and(|q| {
+            q.joined.len() > PlanBatch::MAX_JOINED || size > PlanBatch::MAX_BYTES - q.bytes
+        }) {
+            pending.take()
+        } else {
+            None
+        };
+        let batch = pending.get_or_insert_with(|| Batch {
+            env: store.env.clone(),
+            bytes: 0,
+            joined: Vec::new(),
+        });
+        batch.joined.push(plans);
+        batch.bytes += size;
+        drop(pending);
+        if let Some(batch) = full {
+            Self::publish(store, batch);
+        }
+    }
+
+    pub fn flush(&self, store: &Store) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending
+            .as_ref()
+            .is_some_and(|q| q.env.same_index(&store.env))
+        {
+            let batch = pending.take().unwrap();
+            drop(pending);
+            Self::publish(store, batch);
+        }
+    }
+
+    fn publish(store: &Store, batch: Batch<[PlanWrite; 2]>) {
+        let count = batch.joined.len();
+        match store.try_put_unit_plans(batch.joined.as_flattened()) {
+            Ok(()) => crate::command::log(
+                "diag-rec",
+                format_args!(
+                    "refreshed hit plans for {count} unit{} in one write",
+                    if count == 1 { "" } else { "s" }
+                ),
+            ),
+            Err(err) => {
+                crate::command::log("diag-rec", format_args!("hit plan refresh failed: {err:#}"));
+                // An invalid plan must not keep other units from
+                // publishing. Keep each compiler's two families atomic.
+                if count > 1 {
+                    for plans in batch.joined {
+                        store.put_unit_plans(&plans);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Script inputs are needed by later compilers in this same invocation.
+/// Keep their updates and invalidations synchronous. A standalone or
+/// nested compiler can also share a waiting writer.
 #[cfg(target_os = "linux")]
 enum PlanRefresh {
     Unit([PlanWrite; 2]),
@@ -2797,12 +2873,7 @@ impl Store {
                     }
                     if let Ok(meta) = fs::metadata(dest) {
                         let stamp = Stamp::of(&meta);
-                        if fine_grained_times()
-                            || (now() as i128 * 1000 - stamp.mtime.max(stamp.ctime) as i128)
-                                >= 50_000_000
-                        {
-                            self.stamps.put(&stamp, *digest);
-                        }
+                        self.stamps.put(&stamp, *digest);
                     }
                     return Ok(true);
                 }
@@ -3375,10 +3446,6 @@ impl Store {
     /// Record that a file in this state has these contents directly into the
     /// shared lock-free mmap cache (immediately visible to all processes).
     pub fn remember(&mut self, stamp: Stamp, digest: Digest) {
-        // A write in the same clock tick can leave the stamp unchanged.
-        if !stamp_at_rest(stamp) {
-            return;
-        }
         if let Some(shared) = &self.shared {
             shared.put(stamp, digest);
         }
@@ -3684,11 +3751,6 @@ pub(crate) fn after_update(_: &StampCache, _: &Path, _: Stamp) -> Option<Digest>
     None
 }
 
-fn stamp_at_rest(stamp: Stamp) -> bool {
-    fine_grained_times()
-        || (now() as i128 * 1000 - stamp.mtime.max(stamp.ctime) as i128) >= 50_000_000
-}
-
 /// Both serial recording and parallel verification must use exactly the
 /// same placement rules. Only the raw digest belongs to the inode stamp.
 fn digest_small_placed(
@@ -3733,11 +3795,9 @@ fn digest_small_placed(
         raw
     };
     stamps.put(&key(&raw), placed);
-    if stamp_at_rest(stamp) {
-        stamps.put(&stamp, raw);
-        if let Some(sh) = shared {
-            sh.put(stamp, raw);
-        }
+    stamps.put(&stamp, raw);
+    if let Some(sh) = shared {
+        sh.put(stamp, raw);
     }
     Ok((placed, Some((stamp, raw)), stamp.size))
 }
@@ -3804,11 +3864,7 @@ pub fn digest_for_check(
         if let Some(sh) = shared {
             sh.put(s, d);
         }
-        if fine_grained_times()
-            || (now() as i128 * 1000 - s.mtime.max(s.ctime) as i128) >= 50_000_000
-        {
-            stamps.put(&s, d);
-        }
+        stamps.put(&s, d);
     };
     if in_target {
         if path.extension() == Some(std::ffi::OsStr::new("rlib")) && stamp.dev & RLIB_STAMP_BIT == 0
@@ -6443,6 +6499,16 @@ impl Store {
         !self.counts.is_empty() || !self.noted.is_empty()
     }
 
+    /// Parallel test binaries can share recency writes at the end of
+    /// the run. Bound the pending updates per worker, and still commit
+    /// run markers and required counters before taking another request.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn flush_test_updates_if_needed(&mut self) {
+        if self.requires_commit() || self.pending_updates() >= 64 {
+            self.flush();
+        }
+    }
+
     pub fn flush(&mut self) {
         Self::flush_pool(std::slice::from_mut(self));
     }
@@ -6901,11 +6967,7 @@ pub(crate) fn holds_readonly(
         if !stamp.same_contents(&read) {
             return Err(io::Error::other("file changed while it was read"));
         }
-        if fine_grained_times()
-            || (now() as i128 * 1000 - read.mtime.max(read.ctime) as i128) >= 50_000_000
-        {
-            stamps.put(&read, digest);
-        }
+        stamps.put(&read, digest);
         Ok((digest, Some((read, digest)), stamp.size))
     };
     let res = match shared {
@@ -7454,6 +7516,51 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stamps::{COARSE_TEST, fine_grained_times};
+
+    #[test]
+    fn a_second_write_in_one_tick_cannot_reuse_the_first_digest() {
+        // Two equal-length writes yielding identical file metadata.
+        // A future timestamp keeps the test independent of clock speed.
+        COARSE_TEST.set(true);
+        let dir = tempfile::tempdir().unwrap();
+        let stamps = StampCache::open(dir.path()).unwrap();
+        let shared = SharedStamps::new();
+        for size in [1024, 1024 * 1024] {
+            let stamp = Stamp {
+                dev: 1,
+                ino: size,
+                size,
+                ctime: i64::MAX,
+                ..Default::default()
+            };
+            for digest in [[1; 32], [2; 32]] {
+                let got = shared
+                    .get_or_hash(&stamp, || Ok((digest, Some((stamp, digest)), size)))
+                    .unwrap();
+                assert_eq!(got.0, digest);
+            }
+            stamps.put(&stamp, [1; 32]);
+            assert!(stamps.get(&stamp).is_none());
+            // Tagged rlib entries also describe a physical file.
+            let tagged = Stamp {
+                dev: stamp.dev | RLIB_STAMP_BIT,
+                ..stamp
+            };
+            stamps.put(&tagged, [1; 32]);
+            assert!(stamps.get(&tagged).is_none());
+            let old = Stamp { ctime: 1, ..stamp };
+            shared.put(old, [3; 32]);
+            stamps.put(&old, [3; 32]);
+            assert_eq!(shared.get(&old), Some([3; 32]));
+            assert_eq!(stamps.get(&old), Some([3; 32]));
+        }
+        // A digest key's time fields are arbitrary bits, not file times.
+        let derived = crate::stamps::rlib_by_raw_key(&[127; 32]);
+        stamps.put(&derived, [4; 32]);
+        assert_eq!(stamps.get(&derived), Some([4; 32]));
+        COARSE_TEST.set(false);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -9741,6 +9848,30 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn parallel_test_workers_keep_recency_bounded_and_flush_run_markers() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("cache")).unwrap();
+        let mut workers = [store.for_worker(), store.for_worker()];
+        for worker in &mut workers {
+            worker.used = vec![[1; 32]; 63];
+            worker.flush_test_updates_if_needed();
+            assert_eq!(worker.pending_updates(), 63);
+        }
+        let stats = Store::flush_pool(&mut workers);
+        assert_eq!(stats.batches, 1);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(store.stamps.index_writers()["hit_usage"].writes, 1);
+        workers[0].used = vec![[1; 32]; 64];
+        workers[0].flush_test_updates_if_needed();
+        assert_eq!(workers[0].pending_updates(), 0);
+        workers[1].noted.push([2; 32]);
+        workers[1].flush_test_updates_if_needed();
+        assert_eq!(workers[1].pending_updates(), 0);
+        assert_eq!(store.stamps.index_writers()["bookkeeping"].writes, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn plan_batches_respect_cache_identity_and_limits() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::at(root.path().join("cache")).unwrap();
@@ -9780,6 +9911,93 @@ mod tests {
                 .push((plans.clone(), std::sync::mpsc::channel().0));
         }
         assert!(!batch.accepts(&peer.env, bytes));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restored_plans_drain_at_the_count_and_byte_limits_and_at_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("cache")).unwrap();
+        let peer = Store::at(store.dir.clone()).unwrap();
+        let other = Store::at(root.path().join("other")).unwrap();
+        let writes = || store.stamps.index_writers()["check_plans"].writes;
+        let hits = HitPlans::default();
+        let plans = |id: u8, size: usize| {
+            [
+                PlanWrite {
+                    keys: vec![vec![id]],
+                    encoded: vec![id; size],
+                    ..Default::default()
+                },
+                PlanWrite::default(),
+            ]
+        };
+        hits.add(&store, Default::default());
+        hits.flush(&store);
+        for id in 0..16 {
+            hits.add(&store, plans(id, 1));
+        }
+        assert_eq!(writes(), 0);
+        hits.add(&other, plans(90, 1));
+        hits.flush(&other);
+        assert_eq!(other.get_check_plan(&[90]), Some(vec![90]));
+        assert_eq!(writes(), 0);
+        hits.add(&peer, plans(16, 1));
+        assert_eq!(writes(), 1);
+        assert!(store.get_check_plan(&[16]).is_none());
+        for id in 0..16 {
+            assert_eq!(store.get_check_plan(&[id]), Some(vec![id]));
+        }
+        hits.add(&store, plans(17, PlanBatch::MAX_BYTES - 1));
+        assert_eq!(writes(), 2);
+        assert_eq!(store.get_check_plan(&[16]), Some(vec![16]));
+        hits.add(&store, plans(18, PlanBatch::MAX_BYTES));
+        assert_eq!(writes(), 3);
+        assert_eq!(
+            store.get_check_plan(&[18]).unwrap().len(),
+            PlanBatch::MAX_BYTES
+        );
+        assert!(store.get_check_plan(&[17]).is_none());
+        hits.flush(&peer);
+        hits.flush(&store);
+        assert_eq!(
+            store.get_check_plan(&[17]).unwrap().len(),
+            PlanBatch::MAX_BYTES - 1
+        );
+        assert_eq!(writes(), 4);
+        assert!(store.get_check_plan(&[90]).is_none());
+        assert!(other.get_check_plan(&[16]).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restored_plan_retry_keeps_both_families_of_each_unit_atomic() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("cache")).unwrap();
+        let hits = HitPlans::default();
+        for id in 0..3 {
+            hits.add(
+                &store,
+                [
+                    PlanWrite {
+                        keys: vec![vec![id]],
+                        encoded: vec![id],
+                        ..Default::default()
+                    },
+                    PlanWrite {
+                        keys: vec![vec![id; if id == 1 { 65536 } else { 2 }]],
+                        encoded: vec![id, id],
+                        ..Default::default()
+                    },
+                ],
+            );
+        }
+        hits.flush(&store);
+        for id in [0, 2] {
+            assert_eq!(store.get_check_plan(&[id]), Some(vec![id]));
+            assert_eq!(store.get_check_plan(&[id, id]), Some(vec![id, id]));
+        }
+        assert!(store.get_check_plan(&[1]).is_none());
     }
 
     #[cfg(target_os = "linux")]
