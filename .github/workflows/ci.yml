@@ -15,7 +15,7 @@ jobs:
         if: matrix.rust == 'stable'
         run: python3 tests/install_skill.py
       - name: Install toolchain
-        run: rustup toolchain install ${{ matrix.rust }} --profile minimal
+        run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
       - name: Check concurrent builds and benchmark edits
         if: matrix.rust == 'stable'
         run: |
@@ -24,7 +24,7 @@ jobs:
       - name: Check formatting and lints
         if: matrix.rust == 'stable'
         run: |
-          rustup component add rustfmt clippy --toolchain stable
+          rustup component add rustfmt --toolchain stable
           cargo +stable fmt --check
           cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Test
