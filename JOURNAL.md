@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.115
+
+Plain Cargo had already checked a package. A later diagnostic kept asking Cargo to check it, and Cargo considered it fresh each time. During the first fallback, let Cargo observe a missing dep-info marker for requested packages whose plans are absent. Keep earlier observations for other packages and give ordinary checkout verification precedence. No markers are deleted by the request.
+
+Widened a selection from one package to a workspace and verified the other artifacts by inode and modification time. On stable and the pinned nightly, ordinary and Clippy checks learned plans across changes of private temporary directories. All twelve unchanged repeats ran directly. Both controls reading TMPDIR in the source required Cargo after a change. Every deliberate type error failed.
+
+Widened a focused integration test to a 28-target package and a 56-target workspace in a separate Git fixture on the pinned nightly. After plain Cargo populated the target, each wider scope needed one learning pass for both check and Clippy. Each repeat ran directly. Both caught E0308 in the edited test at all three scopes.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 338 unit tests, 361 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.114
 
 A 128-file soft limit produced EBADF during observation and broke an external target. The shim accepts a socket number, so it can inherit the original socket when 217 is out of range. The directory shortcut also checks whether 219 is available. Checked cold builds, repeats and edits at limits from 64 to 512 inside and outside a Git checkout, including kernel-only observation.

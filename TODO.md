@@ -5,7 +5,8 @@
 - [x] Keep Cargo’s check-time binary values for integration tests, including a first use after a source edit and a check after a linked test build.
 - [x] Compare direct checks and Cargo on edited examples, benches, custom targets and harness-free checks. Keep compiler warnings consistent.
 - [x] Release sweep preview locks even when a concurrent fork retains a descriptor.
-- [ ] Recover a missing diagnostic plan when Cargo considers an existing check fresh, including after an upgrade. Keep the rebuild scoped to the missing check.
+- [x] Recover a missing diagnostic plan when Cargo considers an existing check fresh, including after an upgrade. Keep the rebuild scoped to the missing check.
+- [ ] Measure the cost of learning missing targets in a package containing many integration tests. Count repeat fallbacks after widening the selection.
 - [x] Exercise a cold build with fewer descriptors than the fixed observation and external target descriptors, plus a warm restore and an edit.
 - [ ] Profile observation overhead on small linked edits at low and ordinary file limits. Separate compiler time, supervisor work and process launch.
 - [x] Reuse the variant scan for diagnostic plan recovery and trimming. Check dependencies in short read transactions and test metadata, environment, alias and index mismatches.

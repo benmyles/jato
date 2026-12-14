@@ -1918,6 +1918,18 @@ fn run() -> Result<i32> {
         }
     }
     #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "__diag-learn")
+        && let Some(names) = args.get(1).and_then(|s| s.to_str())
+        && args.get(2).is_some_and(|s| s == "__diag-cargo")
+        && matches!(
+            args.get(4).and_then(|s| s.to_str()),
+            Some("check" | "clippy")
+        )
+    {
+        session::request_plan_observations(names);
+        args = &args[2..];
+    }
+    #[cfg(target_os = "linux")]
     if args.first().is_some_and(|a| a == "__diag-cargo")
         && let Some(decision) = args.get(1).and_then(|s| s.to_str())
         && matches!(

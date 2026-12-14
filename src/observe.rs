@@ -665,6 +665,10 @@ pub enum Recheck {
     Units(HashSet<PathBuf>),
     ClippyUnits(HashSet<PathBuf>),
     Clippy(HashSet<PathBuf>),
+    Plans {
+        names: &'static HashSet<String>,
+        clippy: bool,
+    },
 }
 
 #[derive(Default, Clone)]
@@ -2526,6 +2530,22 @@ mod imp {
         );
     }
 
+    fn plan_package(relative: &Path) -> Option<&str> {
+        let leaf = relative.file_name()?.to_str()?.strip_prefix("dep-")?;
+        if !["lib-", "bin-", "test-", "example-", "bench-"]
+            .iter()
+            .any(|kind| leaf.starts_with(kind))
+        {
+            return None;
+        }
+        let dir = relative.parent()?;
+        if dir.file_name()? == "fingerprint" {
+            return dir.parent()?.parent()?.file_name()?.to_str();
+        }
+        let (pkg, _) = dir.file_name()?.to_str()?.rsplit_once('-')?;
+        Some(pkg)
+    }
+
     impl Recheck {
         fn needed(&self, path: &Path, target: &Path) -> bool {
             let Ok(rel) = path.strip_prefix(target) else {
@@ -2533,6 +2553,13 @@ mod imp {
             };
             let verified = match self {
                 Self::Units(paths) | Self::ClippyUnits(paths) | Self::Clippy(paths) => paths,
+                // A check already fresh to Cargo will not start a compiler
+                // to teach a new plan. Request one for these packages only.
+                // The name is an invalidation hint, never proof of a hit.
+                Self::Plans { names, .. } => {
+                    return plan_package(rel).is_some_and(|name| names.contains(name))
+                        && crate::command::profile_marker(path, target);
+                }
             };
             if verified.contains(rel) || !crate::command::profile_marker(path, target) {
                 return false;
@@ -2985,7 +3012,11 @@ mod imp {
                 && (state.leader == Some(notif.pid)
                     || (matches!(
                         state.whole.config.recheck,
-                        Some(Recheck::Clippy(_) | Recheck::ClippyUnits(_))
+                        Some(
+                            Recheck::Clippy(_)
+                                | Recheck::ClippyUnits(_)
+                                | Recheck::Plans { clippy: true, .. }
+                        )
                     ) && ids(notif.pid).is_some_and(|(pid, parent)| {
                         pid == notif.pid && Some(parent) == state.leader
                     })))

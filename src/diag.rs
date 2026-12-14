@@ -4627,7 +4627,24 @@ struct GuardMismatch {
     kind: String,
 }
 
+// Only Cargo knows which units are selected. These names can ask it
+// to revisit a fresh check, never establish that a plan is reusable.
+enum PlanRecovery {
+    Selected,
+    Only(BTreeSet<String>),
+}
+
+impl PlanRecovery {
+    fn names<'a>(&'a self, selected: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        match self {
+            Self::Selected => selected.collect(),
+            Self::Only(missing) => selected.filter(|name| missing.contains(*name)).collect(),
+        }
+    }
+}
+
 struct DiagFallback {
+    recovery: Option<PlanRecovery>,
     reason: &'static str,
     upstream_crate: Option<String>,
     missing_dependency: Option<PathBuf>,
@@ -4657,6 +4674,7 @@ impl DiagFallback {
     fn new(reason: &'static str) -> Self {
         Self {
             reason,
+            recovery: None,
             upstream_crate: None,
             missing_dependency: None,
             guard: None,
@@ -4713,6 +4731,13 @@ impl DiagFallback {
 impl DirectOutcome {
     fn fallback(reason: &'static str) -> Self {
         Self::Fallback(DiagFallback::new(reason))
+    }
+
+    fn missing_plans(reason: &'static str, names: impl IntoIterator<Item = String>) -> Self {
+        Self::Fallback(DiagFallback {
+            recovery: Some(PlanRecovery::Only(names.into_iter().collect())),
+            ..DiagFallback::new(reason)
+        })
     }
 
     fn unverified_upstream(name: Option<&str>) -> Self {
@@ -6298,6 +6323,7 @@ fn try_direct_diag(
     if loaded.is_empty() {
         return Ok(DirectOutcome::Fallback(DiagFallback {
             plan_lookup: Some(Box::new(lookup)),
+            recovery: Some(PlanRecovery::Selected),
             ..DiagFallback::new("no recorded CheckPlan")
         }));
     }
@@ -6528,16 +6554,23 @@ fn try_direct_diag(
             }
         }
         if !needed.is_empty() {
-            if wanted.iter().any(|&pkg| {
-                meta.pkg_default_targets[pkg]
+            let mut reason = "missing test-harness CheckPlan";
+            let mut missing = BTreeSet::new();
+            for pkg in wanted {
+                if meta.pkg_default_targets[pkg]
                     .iter()
                     .any(|label| needed.contains(label))
-            }) {
-                return Ok(DirectOutcome::fallback(
-                    "missing CheckPlan for requested package",
-                ));
+                {
+                    reason = "missing CheckPlan for requested package";
+                    missing.insert(pkg.to_owned());
+                } else if meta.pkg_non_default_targets[pkg]
+                    .iter()
+                    .any(|label| needed.contains(label))
+                {
+                    missing.insert(pkg.to_owned());
+                }
             }
-            return Ok(DirectOutcome::fallback("missing test-harness CheckPlan"));
+            return Ok(DirectOutcome::missing_plans(reason, missing));
         }
     } else {
         for file in target_files {
@@ -6568,7 +6601,10 @@ fn try_direct_diag(
                     })
                     .collect();
                 if owner_pkg_plans.is_empty() {
-                    return Ok(DirectOutcome::fallback("unmapped file or new target"));
+                    return Ok(DirectOutcome::Fallback(DiagFallback {
+                        recovery: Some(PlanRecovery::Selected),
+                        ..DiagFallback::new("unmapped file or new target")
+                    }));
                 }
                 matched = owner_pkg_plans;
             }
@@ -6598,7 +6634,10 @@ fn try_direct_diag(
                         && cand.package_name == p.package_name
                         && cand.crate_root == p.crate_root
                 }) else {
-                    return Ok(DirectOutcome::fallback("missing test-harness CheckPlan"));
+                    return Ok(DirectOutcome::missing_plans(
+                        "missing test-harness CheckPlan",
+                        [p.package_name.clone()],
+                    ));
                 };
                 siblings.push(sibling);
             }
@@ -6631,8 +6670,13 @@ fn try_direct_diag(
     };
 
     if selected.iter().any(|&idx| !plans[idx].supports_primary()) {
-        return Ok(DirectOutcome::fallback(
+        return Ok(DirectOutcome::missing_plans(
             "missing primary package Clippy plan",
+            selected
+                .iter()
+                .map(|&idx| plans[idx])
+                .filter(|p| !p.supports_primary())
+                .map(|p| p.package_name.clone()),
         ));
     }
 
@@ -8792,6 +8836,7 @@ fn run_cargo_once(
     want_no_deps: bool,
     extra_args: &[OsString],
     selection: &[OsString],
+    missing_plans: &[&str],
     all_targets: bool,
     manifest_path: Option<&Path>,
     filter_files: &[PathBuf],
@@ -8804,6 +8849,16 @@ fn run_cargo_once(
     let run = |scratch: Option<&Path>| {
         budget.check_before_step()?;
         let mut cmd = Command::new(&exe);
+        // Request extra observations only on the first pass. This is
+        // private to the supervisor and never reaches Cargo or rustc.
+        if !missing_plans.is_empty()
+            && scratch.is_none()
+            && editor_overlay.is_none()
+            && let Ok(names) = serde_json::to_string(missing_plans)
+            && names.len() <= 16 * 1024
+        {
+            cmd.arg("__diag-learn").arg(names);
+        }
         crate::why::pass_diagnostic(&mut cmd);
         if let Some(parent) = scratch {
             cmd.arg("__diag-retry").arg(parent);
@@ -9025,6 +9080,7 @@ fn run_cargo_diag(
     full_scope: bool,
     want_all_targets: bool,
     force_all_targets: bool,
+    recovery: Option<&PlanRecovery>,
     want_clippy: bool,
     want_no_deps: bool,
     extra_args: &[OsString],
@@ -9072,11 +9128,12 @@ fn run_cargo_diag(
         // The package selection controls what Cargo checks. When a caller
         // also names files, check coverage against the artifacts Cargo
         // actually emits, just as for an implicit package selection.
-        let inventory = if target_files.is_empty() {
-            None
-        } else {
-            file_inventory().ok()
-        };
+        let inventory =
+            if target_files.is_empty() && !(recovery.is_some() && explicit_packages.is_empty()) {
+                None
+            } else {
+                file_inventory().ok()
+            };
         let mut scope = inventory
             .as_ref()
             .map(|inv| CargoCheckScope::from_inventory(inv, target_files));
@@ -9085,6 +9142,17 @@ fn run_cargo_diag(
             || force_all_targets
             || files_need_all
             || scope.as_ref().is_some_and(|s| s.tested_example);
+        let missing = recovery.map_or_else(Vec::new, |recovery| {
+            if explicit_packages.is_empty() {
+                recovery.names(
+                    inventory
+                        .iter()
+                        .flat_map(|inv| inv.packages.iter().map(|pkg| pkg.name.as_str())),
+                )
+            } else {
+                recovery.names(requested_pkgs.iter().map(String::as_str))
+            }
+        });
         let mut res = run_cargo_once(
             store,
             workspace_root,
@@ -9093,6 +9161,7 @@ fn run_cargo_diag(
             want_no_deps,
             extra_args,
             &selection,
+            &missing,
             use_all_targets,
             manifest_path,
             target_files,
@@ -9214,6 +9283,9 @@ fn run_cargo_diag(
             } else {
                 scope.initial_check_args(target_files, &pkg_selection, editor_buffers)
             };
+            let missing = recovery.map_or_else(Vec::new, |recovery| {
+                recovery.names(requested_pkgs.iter().map(String::as_str))
+            });
             let first_res = run_cargo_once(
                 store,
                 workspace_root,
@@ -9222,6 +9294,7 @@ fn run_cargo_diag(
                 want_no_deps,
                 extra_args,
                 &first_sel,
+                &missing,
                 first_all,
                 manifest_path,
                 target_files,
@@ -9257,6 +9330,7 @@ fn run_cargo_diag(
                         want_no_deps,
                         extra_args,
                         &pkg_selection,
+                        &missing,
                         true,
                         manifest_path,
                         target_files,
@@ -9570,6 +9644,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             force_check || workspace_all,
             all_targets,
             force_all_targets,
+            pending_fallback.as_ref().and_then(|f| f.recovery.as_ref()),
             want_clippy,
             want_no_deps,
             &extra_args,

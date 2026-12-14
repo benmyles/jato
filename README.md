@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Missing diagnostic plans in 0.22.115
+
+A target that passed `cargo check` may still lack the compiler invocation that `jato diag` needs. Cargo can report the package as fresh without starting a compiler. On a normal fallback Jato now asks Cargo to revisit the missing packages during selection, so the next edit can use direct diagnostics. The target report records how many packages Jato requested.
+
+`--no-fallback` still returns 2 when it lacks a plan. Run the same diagnostic once without that option. `JATO_EARLY_RECHECK=0` disables this request. If a source macro reads a changed environment variable or a recorded dependency no longer matches, Jato still needs Cargo.
+
 ## Low file limits in 0.22.114
 
 A process with a soft limit of 128 open files used to lose build observation. With a target outside the workspace a compiler could also fail to start. Jato now passes the observation socket on an available descriptor and uses the ordinary target path when its preferred directory descriptor is out of range. You can keep your shell limits.

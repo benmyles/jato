@@ -1670,6 +1670,26 @@ impl Prepared {
     }
 }
 
+// Only the supervisor of a diagnostic fallback receives this request.
+static LEARN: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub(crate) fn request_plan_observations(names: &str) {
+    if names.len() <= 16 * 1024
+        && let Ok(packages) = serde_json::from_str::<std::collections::HashSet<String>>(names)
+        && !packages.is_empty()
+        && std::env::var_os("JATO_EARLY_RECHECK").is_none_or(|v| v != "0")
+    {
+        let _ = LEARN.set(packages);
+    }
+}
+
+fn learn_plans(target: Option<&LockedTarget>) -> bool {
+    LEARN.get().is_some()
+        && target
+            .is_some_and(|lock| !lock.unmarked && !command::target_dir_is_empty(&lock.canonical))
+}
+
 fn prepare(cmd: &Command, name: &str) -> Result<Option<Prepared>> {
     if std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0") {
         return Ok(None);
@@ -1976,7 +1996,10 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         return command::passthrough(cmd);
     };
     let target_lock = lock_target(&mut prepared, name, begun)?;
-    if disabled || target_lock.as_ref().is_some_and(|t| t.unmarked) {
+    if disabled
+        || target_lock.as_ref().is_some_and(|t| t.unmarked)
+        || learn_plans(target_lock.as_ref())
+    {
         return match supervise(cmd, prepared, name, begun, true, None, target_lock.as_ref())? {
             Supervised::Ran(code, _) => Ok(code),
             Supervised::Unwatched(cmd) => {
@@ -2672,7 +2695,9 @@ fn supervise_once(
     } = prepared;
     let terminal_out = io::stderr().is_terminal();
     let escaped = target_lock.is_some_and(|t| t.unmarked);
-    let record_build = !escaped && !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
+    let learning = learn_plans(target_lock);
+    let record_build =
+        !learning && !escaped && !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
     if record_build {
         store.count(job.counter("miss"), 1);
     }
@@ -2759,6 +2784,15 @@ fn supervise_once(
             Some(observe::Recheck::Clippy(command::clippy_guards(
                 start.as_ref(),
             )))
+        } else if learning && let Some(names) = LEARN.get() {
+            crate::why::build_event(
+                name,
+                &format!("learning diagnostic plans for {} package(s)", names.len()),
+            );
+            Some(observe::Recheck::Plans {
+                names,
+                clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
+            })
         } else if early {
             Some(observe::Recheck::Units(command::selection_guards(
                 start.as_ref(),

@@ -22683,6 +22683,193 @@ fn diag_preserves_cargos_unused_extern_reporting_without_hiding_source_warnings(
 }
 
 #[test]
+fn diag_observes_fresh_file_checks_across_private_temp_directories() {
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let p = Project::whole();
+        let source = "unit/src/lib.rs";
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['unit']\nresolver='2'\n",
+        );
+        write(
+            p.root.join("unit/Cargo.toml"),
+            "[package]\nname='new-unit'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(p.root.join(source), "pub fn value() -> u8 { 7 }");
+        write(
+            p.root.join(".cargo/config.toml"),
+            "[env]\nTMPDIR={value='scratch',relative=true}\n",
+        );
+        let temp = |name: &str| {
+            let path = p.temp.path().join(name);
+            fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let mut plain = p.command_with(env!("CARGO").as_ref(), &p.root);
+        plain.env("TMPDIR", temp("before"));
+        if clippy {
+            plain.args(["clippy", "--no-deps"]);
+        } else {
+            plain.arg("check");
+        }
+        success(&mut plain);
+        let check = |name: &str, direct: bool, code: i32| {
+            let mut cmd = p.command();
+            cmd.env("TMPDIR", temp(name))
+                .args(["diag", "--json", source]);
+            if clippy {
+                cmd.args(["--clippy", "--no-deps"]);
+            }
+            if direct {
+                cmd.arg("--no-fallback");
+            }
+            let out = output_retry_etxtbsy(&mut cmd);
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(code), "{report}");
+            report
+        };
+        let cold = check("first", false, 0);
+        assert_eq!(cold["fallback_reason"], "no recorded CheckPlan", "{cold}");
+        let warm = check("again", true, 0);
+        assert_eq!(
+            warm["mode"],
+            if clippy {
+                "clippy-direct"
+            } else {
+                "rustc-direct"
+            },
+            "{warm}"
+        );
+        write(p.root.join(source), r#"pub fn value() -> u8 { "bad" }"#);
+        let bad = check("edit", true, 1);
+        assert!(bad.to_string().contains("E0308"), "{bad}");
+
+        // A program that actually reads the setting needs a new decision.
+        write(
+            p.root.join(source),
+            r#"pub const INPUT: &str = env!("TMPDIR");"#,
+        );
+        let mut observed = p.command();
+        observed
+            .env("TMPDIR", temp("read"))
+            .args(["diag", "--json", "--check", "-p", "new-unit"]);
+        if clippy {
+            observed.args(["--clippy", "--no-deps"]);
+        }
+        success(&mut observed);
+        let moved = check("changed", true, 2);
+        assert!(
+            moved.to_string().contains("watched environment changed"),
+            "{moved}"
+        );
+    }
+}
+
+#[test]
+fn diag_learns_missing_plans_from_a_fresh_plain_cargo_target_once() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['chosen','other']\nresolver='2'\n",
+    );
+    for pkg in ["chosen", "other"] {
+        write(
+            p.root.join(format!("{pkg}/Cargo.toml")),
+            &format!("[package]\nname='{pkg}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(
+            p.root.join(format!("{pkg}/src/lib.rs")),
+            "pub fn value() -> u32 { 1 }",
+        );
+    }
+    write(
+        p.root.join("chosen/tests/cli.rs"),
+        "#[test] fn it_works() { assert_eq!(chosen::value(), 1); }",
+    );
+    success(p.command_with(env!("CARGO").as_ref(), &p.root).args([
+        "check",
+        "--workspace",
+        "--all-targets",
+    ]));
+    // Preserve the already checked artifacts of an unrelated package.
+    let target = p.root.join("target");
+    let artifacts = |prefix: &str| {
+        files_of(&target)
+            .into_iter()
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+            .map(|p| {
+                let m = fs::metadata(target.join(&p)).unwrap();
+                (
+                    p,
+                    (
+                        std::os::unix::fs::MetadataExt::ino(&m),
+                        m.modified().unwrap(),
+                    ),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let saved = artifacts("libother-");
+    assert!(!saved.is_empty());
+    let args = ["diag", "--json", "-p", "chosen", "--all-targets"];
+    let first = success(p.command().args(args));
+    let cold: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(cold["fallback_reason"], "no recorded CheckPlan", "{cold}");
+    let again = success(p.command().args(args).arg("--no-fallback"));
+    let warm: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(warm["mode"], "rustc-direct", "{warm}");
+    assert_eq!(artifacts("libother-"), saved);
+    // Only the additional package needs a compiler observation when
+    // widening the selection. Keep the earlier artifacts in place.
+    let before = artifacts("libchosen-");
+    assert!(!before.is_empty());
+    let workspace = ["diag", "--json", "--workspace", "--all-targets"];
+    let wider = success(p.command().args(workspace));
+    let report: Value = serde_json::from_slice(&wider.stdout).unwrap();
+    assert_eq!(
+        report["fallback_reason"], "missing CheckPlan for requested package",
+        "{report}"
+    );
+    let why = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    assert!(
+        why.contains("learning diagnostic plans for 1 package"),
+        "{why}"
+    );
+    assert_eq!(artifacts("libchosen-"), before);
+    let warmed = success(p.command().args(workspace).arg("--no-fallback"));
+    let report: Value = serde_json::from_slice(&warmed.stdout).unwrap();
+    assert_eq!(report["mode"], "rustc-direct", "{report}");
+    let saved = artifacts("libother-");
+    write(
+        p.root.join("chosen/src/lib.rs"),
+        r#"pub fn value() -> u32 { "edited" }"#,
+    );
+    let out = output_retry_etxtbsy(p.command().args([
+        "diag",
+        "--json",
+        "--no-fallback",
+        "chosen/src/lib.rs",
+    ]));
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("E0308"));
+    assert_eq!(artifacts("libother-"), saved);
+}
+
+#[test]
 fn diag_all_targets_respects_benchmark_modes_absent_from_cargo_metadata() {
     if !observes() {
         return;
