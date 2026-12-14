@@ -582,6 +582,45 @@ pub struct ObjectRow {
 }
 
 impl ObjectRow {
+    pub fn lookup(rw: &RwTxn<'_>, tables: &Tables, digest: &Digest) -> Result<Option<Self>> {
+        rw.get(tables.objects, digest)?
+            .map(|bytes| Self::decode(bytes).context("invalid object row"))
+            .transpose()
+    }
+
+    /// A new verified copy can have a different physical representation.
+    /// Neither the logical bytes nor any existing references change.
+    pub fn refill(
+        self,
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        digest: &Digest,
+        size: u64,
+        stored: u64,
+        packed: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            size == self.size && (packed || stored == size),
+            "inconsistent object size"
+        );
+        let updated = Self {
+            stored,
+            packed,
+            ..self
+        };
+        if packed != self.packed || stored != self.stored {
+            let old = i64::try_from(self.stored)?;
+            let new = i64::try_from(stored)?;
+            let raw = if packed { 0 } else { new };
+            let was_raw = if self.packed { 0 } else { old };
+            rw.put(tables.objects, digest, &updated.encode())?;
+            add_counter(rw, tables, b"bytes", new - old)?;
+            add_counter(rw, tables, b"_stored_bytes", new - old)?;
+            add_counter(rw, tables, b"_raw_bytes", raw - was_raw)?;
+        }
+        Ok(updated)
+    }
+
     pub fn encode(&self) -> [u8; 25] {
         let mut out = [0u8; 25];
         out[0..8].copy_from_slice(&self.size.to_le_bytes());
@@ -592,7 +631,7 @@ impl ObjectRow {
     }
 
     pub fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() != 25 {
+        if raw.len() != 25 || raw[24] > 1 {
             return None;
         }
         Some(Self {
@@ -1017,15 +1056,10 @@ pub struct NewObjects {
 impl NewObjects {
     /// Keep the rows the local missing-object check already read. No
     /// other writer can change them between this check and linking.
-    pub fn check(&mut self, rw: &RwTxn<'_>, tables: &Tables, digest: &Digest) -> Result<bool> {
-        let Some(bytes) = rw.get(tables.objects, digest)? else {
-            return Ok(false);
-        };
+    pub fn retain(&mut self, digest: &Digest, row: ObjectRow) {
         if self.existing.len() < MAX_PENDING_LINKS {
-            let row = ObjectRow::decode(bytes).context("invalid object row")?;
             self.existing.push((*digest, row));
         }
-        Ok(true)
     }
 
     pub fn insert(

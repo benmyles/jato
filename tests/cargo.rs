@@ -8190,6 +8190,88 @@ fn a_link_in_place_of_an_object_is_a_miss_even_when_its_bytes_match() {
 }
 
 #[test]
+fn repairing_a_shared_object_restores_both_cargo_commands() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join("shared.out"), [202u8; 17951]).unwrap();
+        }"#,
+    );
+    p.run(&["cargo", "generate-lockfile", "--offline"]);
+    let target = p.root.join("target");
+    let data = vec![202u8; 17951];
+    let digest = blake3::hash(&data).to_hex();
+    let object = p
+        .temp
+        .path()
+        .join("cache/objects")
+        .join(&digest[..2])
+        .join(&digest[2..]);
+    let run = |cmd: &str, storage: &str, hit: bool| {
+        if target.exists() {
+            fs::remove_dir_all(&target).unwrap();
+        }
+        let before = p.count("build_hit");
+        success(
+            p.command()
+                .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_PROFILE_DEV_DEBUG", "0")
+                .env("JATO_CACHE_SCRIPTS", "0")
+                // The two whole builds must own independent references.
+                .env("JATO_SEED", "0")
+                .env("JATO_STORAGE", storage)
+                .env("JATO_MEMORY", "64MiB")
+                .env("JATO_VERIFY", "1")
+                .args([cmd, "--locked", "-q"]),
+        );
+        assert_eq!(
+            p.count("build_hit") - before,
+            u64::from(hit),
+            "{cmd} {storage}"
+        );
+        let generated = files_of(&target)
+            .into_iter()
+            .find(|f| f.ends_with("shared.out"))
+            .unwrap();
+        assert!(fs::read(target.join(generated)).unwrap() == data);
+        if cmd == "build" {
+            assert_eq!(
+                success(&mut Command::new(target.join("debug/app"))).stdout,
+                b"one:none
+"
+            );
+        }
+    };
+    for hit in [false, true] {
+        run("build", "auto", hit);
+        run("check", "auto", hit);
+    }
+    for n in [data.len() / 2, data.len()] {
+        fs::remove_file(&object).unwrap();
+        fs::write(&object, vec![203; n]).unwrap();
+        run("build", "auto", false);
+        run("build", "auto", true);
+        run("check", "auto", true);
+    }
+
+    // Refill a missing raw copy with packed bytes and vice versa.
+    fs::remove_file(&object).unwrap();
+    run("build", "packed", false);
+    run("build", "packed", true);
+    run("check", "auto", true);
+    fs::remove_file(object.with_extension("zst")).unwrap();
+    run("check", "auto", false);
+    run("check", "auto", true);
+    run("build", "packed", true);
+}
+
+#[test]
 fn a_damaged_or_missing_object_is_compiled_again() {
     if !observes() {
         return;

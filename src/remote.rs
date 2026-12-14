@@ -47,6 +47,16 @@ pub struct Remote {
     pub readonly: bool,
 }
 
+/// Own the verified temporary name until adoption. A short fetch, a
+/// rejected batch or a failed transaction drops every remaining name.
+pub(crate) struct FetchedObject {
+    pub digest: Digest,
+    pub path: tempfile::TempPath,
+    pub size: u64,
+    pub stored: u64,
+    pub packed: bool,
+}
+
 /// Decoded remote entry payload ready for verification and adoption.
 pub struct RemoteEntry {
     pub cost_ms: u64,
@@ -177,14 +187,13 @@ impl Remote {
     /// Fetch a remote object (stored zstd-compressed at `v1/objects/<aa>/<hex>.zst`),
     /// stream-decompress into a private file in `dir`, verify its decompressed BLAKE3 digest equals
     /// `digest`, and optionally keep it compressed if `keep_packed` is true.
-    /// Returns `(path, size, stored_bytes, packed)` on success.
-    pub fn fetch_object_to(
+    pub(crate) fn fetch_object_to(
         &self,
         digest: &Digest,
         dir: &Path,
         expected_size: u64,
         keep_packed: bool,
-    ) -> Result<Option<(PathBuf, u64, u64, bool)>> {
+    ) -> Result<Option<FetchedObject>> {
         let hex = blake3::Hash::from(*digest).to_hex();
         let rel = format!("v1/objects/{}/{hex}.zst", &hex[..2]);
         let Some(mut reader) = self.open_stream(&rel)? else {
@@ -232,8 +241,16 @@ impl Remote {
             size == expected_size && hasher.finalize().as_bytes() == digest,
             "remote object {hex} failed size or BLAKE3 verification"
         );
-        let path = dest_file.into_temp_path().keep()?;
-        Ok(Some((path, size, packed_size.unwrap_or(size), keep_packed)))
+        dest_file
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o444))?;
+        Ok(Some(FetchedObject {
+            digest: *digest,
+            path: dest_file.into_temp_path(),
+            size,
+            stored: packed_size.unwrap_or(size),
+            packed: keep_packed,
+        }))
     }
 
     /// Push an entry and its missing objects to the remote cache.
@@ -246,13 +263,13 @@ impl Remote {
         manifest_bytes: &[u8],
         detail: &[u8],
         cost_ms: u64,
-        digests: &[Digest],
+        files: &[(&Digest, bool)],
     ) -> Result<()> {
         if self.readonly {
             return Ok(());
         }
         // Upload missing objects in parallel (up to 8 concurrent workers).
-        let missing = digests;
+        let missing = files;
         if !missing.is_empty() {
             let objects = &crate::target_cleanup::Directory::in_cache(local_dir, "objects")?;
             let threads = std::thread::available_parallelism()
@@ -265,11 +282,11 @@ impl Remote {
                 for chunk in missing.chunks(each) {
                     let err = &err;
                     scope.spawn(move || {
-                        for d in chunk {
+                        for &(d, packed) in chunk {
                             if err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                                 return;
                             }
-                            if let Err(e) = self.push_object(local_dir, objects, d) {
+                            if let Err(e) = self.push_object(local_dir, objects, d, packed) {
                                 *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                                 return;
                             }
@@ -299,15 +316,15 @@ impl Remote {
         local_dir: &Path,
         objects: &crate::target_cleanup::Directory,
         digest: &Digest,
+        packed: bool,
     ) -> Result<()> {
         let hex = blake3::Hash::from(*digest).to_hex();
         let rel = format!("v1/objects/{}/{hex}.zst", &hex[..2]);
         if self.exists(&rel)? {
             return Ok(());
         }
-        let packed_path = crate::cas::object_path(local_dir, digest, true);
-        let mut compressed = if packed_path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            let src = objects.read_object(&packed_path)?;
+        let mut compressed = if packed {
+            let src = objects.read_object(&crate::cas::object_path(local_dir, digest, true))?;
             anyhow::ensure!(src.metadata()?.is_file(), "expected a packed object file");
             src
         } else {
@@ -808,13 +825,16 @@ mod tests {
                     .is_err()
             );
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-            let (dest, size, stored, mode) = remote
+            let fetched = remote
                 .fetch_object_to(&digest, &dir, length, packed)
                 .unwrap()
                 .unwrap();
-            assert_eq!((size, mode), (length, packed));
-            assert_eq!(stored, fs::metadata(&dest).unwrap().len());
-            let actual = fs::read(&dest).unwrap();
+            assert_eq!((fetched.size, fetched.packed), (length, packed));
+            assert_eq!(fetched.digest, digest);
+            let metadata = fs::metadata(&fetched.path).unwrap();
+            assert_eq!(fetched.stored, metadata.len());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o444);
+            let actual = fs::read(&fetched.path).unwrap();
             assert_eq!(
                 if packed {
                     zstd::decode_all(&actual[..]).unwrap()
@@ -823,7 +843,8 @@ mod tests {
                 },
                 bytes
             );
-            fs::remove_file(dest).unwrap();
+            drop(fetched);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         }
     }
 

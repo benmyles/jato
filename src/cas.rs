@@ -360,18 +360,38 @@ struct PreparedObject {
 }
 
 impl PreparedObject {
-    fn link(objects: &Directory, dir: &Path, output: &Staged) -> Option<Self> {
+    fn link(objects: &Directory, dir: &Path, output: &Staged) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
-        let temp = output.temp.as_ref()?;
+        let temp = output
+            .temp
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing staged object"))?;
         let path = object_path(dir, &output.digest, output.packed);
-        let meta = fs::symlink_metadata(temp).ok()?;
+        let meta = fs::symlink_metadata(temp)?;
         if !meta.is_file() {
-            return None;
+            return Err(io::Error::other("missing staged object"));
         }
         // A collision, unsupported hard links, or any other error leaves
         // the ordinary locked rename available.
-        in_object_shard(objects, &path, true, |dest| fs::hard_link(temp, dest)).ok()?;
-        Some(Self {
+        in_object_shard(objects, &path, true, |dest| {
+            if let Err(e) = fs::hard_link(temp, dest) {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    // A truncated file can still have a live index row.
+                    // Only a matching length can take the normal collision
+                    // path. Recheck any doubt under the writer before refill.
+                    let existing = fs::symlink_metadata(dest)?;
+                    if !existing.is_file() || existing.len() != output.stored {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "object requires a size check",
+                        ));
+                    }
+                }
+                return Err(e);
+            }
+            Ok(())
+        })?;
+        Ok(Self {
             digest: output.digest,
             packed: output.packed,
             path,
@@ -445,6 +465,19 @@ impl<'a> CommitGuard<'a> {
             return Err(io::Error::other("missing staged object"));
         }
         in_object_shard(self.objects, &path, true, |dest| fs::rename(source, dest))?;
+        self.track(path, (meta.dev(), meta.ino()));
+        Ok(())
+    }
+
+    fn install_remote(&mut self, source: tempfile::TempPath, path: PathBuf) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&source)?;
+        if !meta.is_file() {
+            return Err(io::Error::other("missing remote object"));
+        }
+        in_object_shard(self.objects, &path, true, |dest| {
+            source.persist(dest).map_err(|e| e.error)
+        })?;
         self.track(path, (meta.dev(), meta.ino()));
         Ok(())
     }
@@ -1188,8 +1221,16 @@ struct Work<'a> {
     packed: bool,
 }
 
+struct RejectedObject {
+    digest: Digest,
+    size: u64,
+    packed: bool,
+    stamp: Stamp,
+}
+
 struct How<'a> {
     objects: &'a Directory,
+    rejected: Mutex<Vec<RejectedObject>>,
     verify: bool,
     clone: bool,
     roots: &'a Roots,
@@ -1197,6 +1238,58 @@ struct How<'a> {
     time: Option<libc::timespec>,
     /// Process umask, to skip redundant `fchmod` on freshly created files.
     umask: u32,
+}
+
+impl How<'_> {
+    // Only failed size, decoding and digest checks qualify. Missing
+    // roots or a failed write tell us nothing about the stored bytes.
+    fn reject(&self, output: &crate::manifest::Output, packed: bool, stamp: Stamp) {
+        self.rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(RejectedObject {
+                digest: output.digest,
+                size: output.size,
+                packed,
+                stamp,
+            });
+    }
+
+    // Forgetting one entry does not remove an object shared with other
+    // commands. Vacate just the failed copy so a subsequent publication
+    // can refill it. Keep the row and its references. Never remove a
+    // concurrent replacement or an object from an inconsistent manifest.
+    fn discard_rejected(&self, store: &Store) {
+        let rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        if rejected.is_empty() || store.standalone_probe {
+            return;
+        }
+        let Ok(wg) = WriteGuard::begin(&store.env, &store.dir, "repair") else {
+            return;
+        };
+        for bad in rejected.iter() {
+            let Some(row) = wg
+                .tx
+                .get(store.tables.objects, &bad.digest)
+                .ok()
+                .flatten()
+                .and_then(index::ObjectRow::decode)
+            else {
+                continue;
+            };
+            if row.packed != bad.packed || row.size != bad.size {
+                continue;
+            }
+            let path = object_path(&store.dir, &bad.digest, bad.packed);
+            let _ = in_object_shard(self.objects, &path, false, |path| {
+                let meta = fs::symlink_metadata(path)?;
+                if meta.is_file() && Stamp::of(&meta) == bad.stamp {
+                    fs::remove_file(path)?;
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
 /// Reusable per-worker buffers and zstd decoders so restoring thousands of
@@ -1223,7 +1316,7 @@ impl RestoreScratch {
 struct StageScratch<'a> {
     batch: Option<&'a Mutex<HashSet<Digest>>>,
     staging: Option<(Arc<Directory>, PathBuf)>,
-    objects: &'a Directory,
+    store: &'a Store,
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
     enc: zstd::stream::raw::Encoder<'static>,
@@ -1239,6 +1332,7 @@ impl<'a> StageScratch<'a> {
         if self.staging.is_none() {
             let shard = RandomState::new().hash_one(()) as u8;
             let directory = self
+                .store
                 .objects
                 .child_or_create(&format!("stage-{shard:02x}"))?;
             let path = directory.anchored();
@@ -1258,9 +1352,9 @@ impl<'a> StageScratch<'a> {
         })
     }
 
-    fn new(objects: &'a Directory) -> io::Result<Self> {
+    fn new(store: &'a Store) -> io::Result<Self> {
         Ok(Self {
-            objects,
+            store,
             batch: None,
             staging: None,
             in_buf: vec![0u8; 256 * 1024],
@@ -1331,10 +1425,14 @@ fn place(
         }
         Err(e) => return (None, None, Err(e.into())),
     };
-    match source.metadata() {
-        Ok(meta) if meta.is_file() && (packed || meta.len() == output.size) => (),
+    let observed = match source.metadata() {
+        Ok(meta) if meta.is_file() => meta,
         Ok(_) => return (None, None, Ok(Some(false))),
         Err(e) => return (None, None, Err(e.into())),
+    };
+    if !packed && observed.len() != output.size {
+        how.reject(output, packed, Stamp::of(&observed));
+        return (None, None, Ok(Some(false)));
     }
     let is_direct = direct.is_some();
     let want_mode = output.mode & 0o777;
@@ -1534,7 +1632,10 @@ fn place(
     let staging = (!is_direct).then_some(target_path);
     match written {
         Ok(Some(stamp)) => (staging, stamp, Ok(Some(true))),
-        Ok(None) => (staging, None, Ok(Some(false))),
+        Ok(None) => {
+            how.reject(output, packed, Stamp::of(&observed));
+            (staging, None, Ok(Some(false)))
+        }
         Err(e) if e.to_string() == "__jato_missing_root__" => (staging, None, Ok(None)),
         Err(e) => (staging, None, Err(e)),
     }
@@ -1641,29 +1742,83 @@ pub(crate) fn touch_path_now(path: &Path) {
     }
 }
 
-/// Keep a reused object out of the stray sweep until the writer can
-/// claim it. Refresh only the regular file we opened in the store.
-fn reuse_object(objects: &Directory, path: &Path, expected: Option<u64>) -> Option<u64> {
-    let file = objects.read_object(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || expected.is_some_and(|size| size != meta.len()) {
-        return None;
+impl Store {
+    // A private link may exist before publication, or survive a crash or
+    // a replaced index. Only the committed row chooses the representation.
+    fn object_row(&self, digest: &Digest) -> Result<Option<index::ObjectRow>> {
+        self.env
+            .begin_ro()?
+            .get(self.tables.objects, digest)?
+            .map(|bytes| index::ObjectRow::decode(bytes).context("invalid object row"))
+            .transpose()
     }
-    // SAFETY: the file is still open and the array contains both times.
-    if unsafe { libc::futimens(file.as_raw_fd(), refresh_times().as_ptr()) } != 0 {
-        return None;
+
+    /// Called under the writer when a verified replacement is available.
+    /// A valid existing encoding wins even if the current storage preference
+    /// differs. A link or a transient I/O failure is never proof of damage.
+    fn needs_refill(&self, digest: &Digest, row: &index::ObjectRow) -> Result<bool> {
+        let path = object_path(&self.dir, digest, row.packed);
+        match self.objects.read_object(&path).and_then(|f| f.metadata()) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "unexpected object type");
+                Ok(meta.len() != row.stored)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e.into()),
+        }
     }
-    Some(meta.len())
+
+    /// Resolve in short snapshots. Never pin a transaction while probing
+    /// the filesystem, copying, decompressing, or waiting for a remote.
+    fn packed_objects<'a>(
+        &self,
+        digests: impl Iterator<Item = &'a Digest>,
+    ) -> Result<Option<Vec<bool>>> {
+        let mut digests = digests.peekable();
+        let mut packed = Vec::with_capacity(digests.size_hint().0);
+        while digests.peek().is_some() {
+            let ro = self.env.begin_ro()?;
+            for digest in digests.by_ref().take(256) {
+                let Some(bytes) = ro.get(self.tables.objects, digest)? else {
+                    return Ok(None);
+                };
+                packed.push(
+                    index::ObjectRow::decode(bytes)
+                        .context("invalid object row")?
+                        .packed,
+                );
+            }
+        }
+        Ok(Some(packed))
+    }
+
+    /// Keep a reused object out of the stray sweep until the writer can
+    /// claim it. Refresh only the regular file we opened in the store.
+    fn reuse_object(&self, digest: &Digest, size: u64) -> Option<index::ObjectRow> {
+        let row = self.object_row(digest).ok()??;
+        if row.size != size {
+            return None;
+        }
+        let path = object_path(&self.dir, digest, row.packed);
+        let file = self.objects.read_object(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || row.stored != meta.len() {
+            return None;
+        }
+        // SAFETY: the file is still open and the array contains both times.
+        if unsafe { libc::futimens(file.as_raw_fd(), refresh_times().as_ptr()) } != 0 {
+            return None;
+        }
+        Some(row)
+    }
 }
 
-/// Copy one output into the cache directory `dir` and learn its digest and
+/// Copy one output into the cache and learn its digest and
 /// which of `roots`' spellings its bytes name; `clone` says whether to try
 /// sharing its extents, `hot` says whether to store uncompressed in the hot
 /// memory tier when cloning is unavailable, and `one_pass` skips the pre-check
 /// read when the file is freshly generated and unlikely to be cached already.
-#[allow(clippy::too_many_arguments)]
 fn stage_file(
-    dir: &Path,
     clone: bool,
     hot: bool,
     one_pass: bool,
@@ -1738,17 +1893,18 @@ fn stage_file(
                 (Encoding::Raw, (&bytes[..]).into())
             };
             staged.digest = *blake3::hash(&stored).as_bytes();
-            let existing = object_path(dir, &staged.digest, false);
-            if (force_temp
-                || reuse_object(scratch.objects, &existing, Some(stored.len() as u64)).is_none())
-                && scratch.claim(staged.digest)
+            staged.size = stored.len() as u64;
+            staged.stored = staged.size;
+            if !force_temp
+                && let Some(row) = scratch.store.reuse_object(&staged.digest, staged.size)
             {
+                staged.packed = row.packed;
+                staged.stored = row.stored;
+            } else if scratch.claim(staged.digest) {
                 let mut out = staged.create_temp(scratch)?;
                 out.write_all(&stored)?;
                 out.set_permissions(fs::Permissions::from_mode(0o444))?;
             }
-            staged.size = stored.len() as u64;
-            staged.stored = stored.len() as u64;
             staged.encoding = encoding;
             staged.names = if encoding.is_marked() {
                 vec![false; needles.len()]
@@ -1782,15 +1938,11 @@ fn stage_file(
         ensure!(length == before.size, "{} changed size", file.display());
         checked = Some((digest, names));
     }
+    let store = scratch.store;
     let existing = |digest: &Digest| {
-        let packed_first = !clone && !hot;
-        [packed_first, !packed_first]
-            .into_iter()
-            .find_map(|packed| {
-                let path = object_path(dir, digest, packed);
-                let size = reuse_object(scratch.objects, &path, (!packed).then_some(before.size))?;
-                Some((packed, size))
-            })
+        store
+            .reuse_object(digest, before.size)
+            .map(|row| (row.packed, row.stored))
     };
     if !force_temp && let Some((digest, names)) = checked.as_mut() {
         let ready = existing(digest);
@@ -2347,20 +2499,14 @@ impl Store {
                 return Ok(true);
             }
         }
-        let prefer_packed = !self.clone && !self.use_hot_tier();
-        let order = if prefer_packed {
-            [true, false]
-        } else {
-            [false, true]
-        };
-        let Some((source, packed)) = order.into_iter().find_map(|p| {
-            let path = object_path(&self.dir, digest, p);
-            fs::symlink_metadata(&path)
-                .ok()
-                .filter(|m| m.is_file())
-                .map(|_| (path, p))
-        }) else {
-            return Ok(false);
+        let indexed = self.object_row(digest)?;
+        let encodings: &[bool] = match &indexed {
+            Some(row) if row.size == size => std::slice::from_ref(&row.packed),
+            Some(_) => return Ok(false),
+            // A diagnostic plan can outlive the last entry referring to
+            // an object. Neither name is authoritative in that case.
+            // Try both, verifying even on a checksumming volume.
+            None => &[false, true],
         };
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -2373,53 +2519,57 @@ impl Store {
             mode: mode & 0o777,
             encoding: Encoding::Raw,
         };
-        let work = Work {
-            at: 0,
-            output: &out_spec,
-            dest: &dest.to_path_buf(),
-            direct: None,
-            source,
-            packed,
-        };
         let roots = Roots::default();
         let how = How {
+            rejected: Mutex::default(),
             objects: &self.objects,
-            verify: self.verify,
+            verify: self.verify || indexed.is_none(),
             clone: self.clone,
             roots: &roots,
             time: None,
             umask: crate::command::umask(),
         };
         let mut scratch = RestoreScratch::new()?;
-        let (staging, _, verdict) = place(work, &how, &mut scratch);
-        match (staging, verdict) {
-            (Some(tmp), Ok(Some(true))) => {
-                fs::rename(&tmp, dest)?;
-                if let Ok(meta) = fs::metadata(dest) {
-                    let stamp = Stamp::of(&meta);
-                    if fine_grained_times()
-                        || (now() as i128 * 1000 - stamp.mtime.max(stamp.ctime) as i128)
-                            >= 50_000_000
-                    {
-                        self.stamps.put(&stamp, *digest);
+        for &packed in encodings {
+            let work = Work {
+                at: 0,
+                output: &out_spec,
+                dest: &out_spec.path,
+                direct: None,
+                source: object_path(&self.dir, digest, packed),
+                packed,
+            };
+            let (staging, _, verdict) = place(work, &how, &mut scratch);
+            match (staging, verdict) {
+                (Some(tmp), Ok(Some(true))) => {
+                    if let Err(error) = fs::rename(&tmp, dest) {
+                        let _ = fs::remove_file(tmp);
+                        return Err(error.into());
+                    }
+                    if let Ok(meta) = fs::metadata(dest) {
+                        let stamp = Stamp::of(&meta);
+                        if fine_grained_times()
+                            || (now() as i128 * 1000 - stamp.mtime.max(stamp.ctime) as i128)
+                                >= 50_000_000
+                        {
+                            self.stamps.put(&stamp, *digest);
+                        }
+                    }
+                    return Ok(true);
+                }
+                (None, Ok(Some(true))) => return Ok(true),
+                (staging, verdict) => {
+                    if let Some(tmp) = staging {
+                        let _ = fs::remove_file(tmp);
+                    }
+                    verdict?;
+                    if indexed.is_some() {
+                        how.discard_rejected(self);
                     }
                 }
-                Ok(true)
             }
-            (staging, Ok(Some(false))) | (staging, Ok(None)) => {
-                if let Some(tmp) = staging {
-                    let _ = fs::remove_file(tmp);
-                }
-                Ok(false)
-            }
-            (staging, Err(e)) => {
-                if let Some(tmp) = staging {
-                    let _ = fs::remove_file(tmp);
-                }
-                Err(e)
-            }
-            (None, Ok(Some(true))) => Ok(true),
         }
+        Ok(false)
     }
 
     pub fn target_sweep_due(&self, target: &Path, interval: Duration) -> bool {
@@ -2579,13 +2729,17 @@ impl Store {
                 if !seen.insert(out.digest) {
                     continue;
                 }
-                let have_local = self.has_object(&out.digest)
-                    && [false, true].into_iter().any(|packed| {
-                        self.objects
-                            .read_object(&object_path(&dir, &out.digest, packed))
+                let Ok(indexed) = self.object_row(&out.digest) else {
+                    return false;
+                };
+                let have_local = indexed.is_some_and(|row| {
+                    row.size == out.size
+                        && self
+                            .objects
+                            .read_object(&object_path(&dir, &out.digest, row.packed))
                             .and_then(|f| f.metadata())
-                            .is_ok_and(|m| m.is_file())
-                    });
+                            .is_ok_and(|m| m.is_file() && m.len() == row.stored)
+                });
                 if !have_local {
                     let keep_packed =
                         prefer_packed && out.encoding == Encoding::Raw && out.size >= CLONE_FLOOR;
@@ -2593,8 +2747,8 @@ impl Store {
                 }
             }
             // Fetch & verify missing objects in parallel into staging temp files.
-            type FetchedObj = (Digest, PathBuf, u64, u64, bool);
-            let fetched: Vec<FetchedObj> = if unique.is_empty() {
+            use crate::remote::FetchedObject;
+            let fetched: Vec<FetchedObject> = if unique.is_empty() {
                 Vec::new()
             } else {
                 let threads = std::thread::available_parallelism()
@@ -2603,7 +2757,7 @@ impl Store {
                     .min(unique.len());
                 let each = unique.len().div_ceil(threads);
                 let failed = std::sync::atomic::AtomicBool::new(false);
-                let lanes: Vec<Vec<FetchedObj>> = std::thread::scope(|scope| {
+                let lanes: Vec<Vec<FetchedObject>> = std::thread::scope(|scope| {
                     let handles: Vec<_> = unique
                         .chunks(each)
                         .map(|chunk| {
@@ -2622,9 +2776,7 @@ impl Store {
                                         expected_size,
                                         keep_packed,
                                     ) {
-                                        Ok(Some((tmp, size, stored, packed))) => {
-                                            got.push((digest, tmp, size, stored, packed));
-                                        }
+                                        Ok(Some(object)) => got.push(object),
                                         Ok(None) => {
                                             failed
                                                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2652,9 +2804,6 @@ impl Store {
                 });
                 let all: Vec<_> = lanes.into_iter().flatten().collect();
                 if failed.load(std::sync::atomic::Ordering::Relaxed) || all.len() != unique.len() {
-                    for (_, tmp, ..) in all {
-                        let _ = fs::remove_file(tmp);
-                    }
                     continue;
                 }
                 all
@@ -2686,14 +2835,14 @@ impl Store {
         manifest_bytes: &[u8],
         detail: &[u8],
         cost_ms: u64,
-        mut fetched: Vec<(Digest, PathBuf, u64, u64, bool)>,
+        fetched: Vec<crate::remote::FetchedObject>,
     ) -> Result<bool> {
         let limit = self.budget()?;
-        let new_bytes: u64 = fetched.iter().map(|(_, _, _, stored, _)| *stored).sum();
-        if new_bytes + (manifest_bytes.len() + detail.len()) as u64 > limit / 2 {
-            for (_, tmp, ..) in fetched {
-                let _ = fs::remove_file(tmp);
-            }
+        let total = fetched.iter().fold(
+            (manifest_bytes.len() + detail.len()) as u64,
+            |total, file| total.saturating_add(file.stored),
+        );
+        if total > limit / 2 {
             return Ok(false);
         }
         let dir = self.dir.clone();
@@ -2702,9 +2851,6 @@ impl Store {
         let mut wg = WriteGuard::begin(&self.env, &self.dir, "remote_publish")?;
         let time = now();
         if wg.tx.exists(self.tables.entries, key)? {
-            for (_, tmp, ..) in fetched {
-                let _ = fs::remove_file(tmp);
-            }
             wg.commit_synced(&self.env, &self.stamps)?;
             return Ok(true);
         }
@@ -2722,19 +2868,25 @@ impl Store {
         let mut charge = metadata;
         let mut inserted = index::NewObjects::default();
         let mut guard = CommitGuard::new(&self.objects);
-        for (digest, tmp, size, stored, packed) in fetched.drain(..) {
-            if !wg.tx.exists(self.tables.objects, &digest)? {
-                let path = object_path(&dir, &digest, packed);
-                let moved = guard.install(&tmp, path);
-                if let Err(e) = moved {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e.into());
+        for file in fetched {
+            let crate::remote::FetchedObject {
+                digest,
+                path,
+                size,
+                stored,
+                packed,
+            } = file;
+            if let Some(row) = index::ObjectRow::lookup(&wg.tx, &self.tables, &digest)? {
+                ensure!(row.size == size, "inconsistent remote object size");
+                if !self.needs_refill(&digest, &row)? {
+                    continue;
                 }
+                row.refill(&mut wg.tx, &self.tables, &digest, size, stored, packed)?;
+            } else {
                 inserted.insert(&mut wg.tx, &self.tables, &digest, size, stored, packed)?;
                 charge += stored;
-            } else {
-                let _ = fs::remove_file(&tmp);
             }
+            guard.install_remote(path, object_path(&dir, &digest, packed))?;
         }
         let Some(links) =
             inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked)?
@@ -3731,29 +3883,22 @@ impl Store {
             return Ok(None);
         }
         preserved_programs.extend(live_tests);
-        // Find every object before writing anything: a result that is not
-        // all there is found out before any of it is copied. Small and marked
-        // objects are never stored compressed, so skip probing `.zst` for them,
-        // deduplicate identical digests before stat'ing, and parallelize across
-        // threads for whole builds.
-        let prefer_packed = !self.clone && !self.use_hot_tier();
+        // Find every object before writing anything. Use only the name
+        // the writer committed, regardless of this reader's storage policy.
+        let Some(packed) =
+            self.packed_objects(todo.iter().map(|&i| &manifest.outputs[i].digest))?
+        else {
+            *damaged |= self.entry_still_present(&candidate.key);
+            return Ok(None);
+        };
         let find_obj =
-            |dir: &Path, digest: &Digest, may_pack: bool| -> io::Result<Option<(PathBuf, bool)>> {
-                let order = if prefer_packed && may_pack {
-                    [true, false]
-                } else {
-                    [false, true]
-                };
-                for packed in order {
-                    let p = object_path(dir, digest, packed);
-                    match fs::symlink_metadata(&p) {
-                        Ok(meta) if meta.is_file() => return Ok(Some((p, packed))),
-                        Ok(_) => continue,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e),
-                    }
+            |dir: &Path, digest: &Digest, packed: bool| -> io::Result<Option<(PathBuf, bool)>> {
+                let path = object_path(dir, digest, packed);
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => Ok(meta.is_file().then_some((path, packed))),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e),
                 }
-                Ok(None)
             };
         let mut sources: Vec<Work<'_>> = Vec::with_capacity(todo.len());
         if tree && todo.len() >= 256 {
@@ -3762,7 +3907,7 @@ impl Store {
             // build most objects occur just once.
             struct Object<'a> {
                 digest: &'a Digest,
-                may_pack: bool,
+                packed: bool,
                 last: usize,
                 found: Option<(PathBuf, bool)>,
             }
@@ -3770,13 +3915,13 @@ impl Store {
             let mut slots = Vec::with_capacity(todo.len());
             {
                 let mut seen = HashMap::with_capacity(todo.len());
-                for &i in &todo {
+                for (&i, &packed) in todo.iter().zip(&packed) {
                     let out = &manifest.outputs[i];
                     let slot = *seen.entry(&out.digest).or_insert_with(|| {
                         let slot = unique.len();
                         unique.push(Object {
                             digest: &out.digest,
-                            may_pack: out.encoding == Encoding::Raw && out.size >= CLONE_FLOOR,
+                            packed,
                             last: i,
                             found: None,
                         });
@@ -3795,7 +3940,7 @@ impl Store {
                     .map(|chunk| {
                         scope.spawn(move || -> io::Result<bool> {
                             for object in chunk {
-                                object.found = find_obj(dir, object.digest, object.may_pack)?;
+                                object.found = find_obj(dir, object.digest, object.packed)?;
                                 if object.found.is_none() {
                                     return Ok(false);
                                 }
@@ -3837,10 +3982,9 @@ impl Store {
                 });
             }
         } else {
-            for &i in &todo {
+            for (&i, packed) in todo.iter().zip(packed) {
                 let out = &manifest.outputs[i];
-                let may_pack = out.encoding == Encoding::Raw && out.size >= CLONE_FLOOR;
-                match find_obj(&self.dir, &out.digest, may_pack)? {
+                match find_obj(&self.dir, &out.digest, packed)? {
                     Some((source, packed)) => sources.push(Work {
                         at: i,
                         output: out,
@@ -3994,6 +4138,7 @@ impl Store {
         }
         let objects = Arc::clone(&self.objects);
         let how = How {
+            rejected: Mutex::default(),
             objects: &objects,
             verify: self.verify,
             clone: self.clone,
@@ -4108,6 +4253,7 @@ impl Store {
         };
         if !matches!(verdict, Ok(Some(true))) {
             give_up(&staged, &staging_target);
+            how.discard_rejected(self);
             if matches!(verdict, Ok(Some(false))) && self.entry_still_present(&candidate.key) {
                 *damaged = true;
             }
@@ -4162,6 +4308,7 @@ impl Store {
                     }
                     if !matches!(res, Ok(Some(true))) {
                         give_up(&staged, &staging_target);
+                        how.discard_rejected(self);
                         if matches!(res, Ok(Some(false)))
                             && self.entry_still_present(&candidate.key)
                         {
@@ -4371,6 +4518,7 @@ impl Store {
                             if let Some(st) = st {
                                 let _ = fs::remove_file(st);
                             }
+                            how.discard_rejected(self);
                             *damaged |= matches!(res, Ok(Some(false)));
                             return res.map(|_| None);
                         }
@@ -4467,9 +4615,11 @@ impl Store {
             .map(|o| Some(directory.join(o.path.file_name()?)))
             .collect::<Option<_>>()?;
         let mut cloned_bytes = 0_u64;
-        let prefer_packed = !self.clone && !self.use_hot_tier();
+        let packed = self
+            .packed_objects(saved.iter().map(|file| &file.digest))
+            .ok()??;
         let mut works: Vec<Work<'_>> = Vec::with_capacity(saved.len());
-        for (i, (file, dest)) in saved.iter().zip(&dests).enumerate() {
+        for (i, ((file, dest), packed)) in saved.iter().zip(&dests).zip(packed).enumerate() {
             if self.clone
                 && file.size >= 256 << 10
                 && file.path.extension().is_some_and(|e| e == "bin")
@@ -4479,19 +4629,7 @@ impl Store {
                 cloned_bytes = cloned_bytes.saturating_add(file.size);
                 continue;
             }
-            let order = if prefer_packed {
-                [true, false]
-            } else {
-                [false, true]
-            };
-            let found = order.into_iter().find_map(|packed| {
-                let p = object_path(&self.dir, &file.digest, packed);
-                fs::symlink_metadata(&p)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map(|_| (p, packed))
-            });
-            let (source, packed) = found?;
+            let source = object_path(&self.dir, &file.digest, packed);
             works.push(Work {
                 at: i,
                 output: file,
@@ -4502,6 +4640,7 @@ impl Store {
             });
         }
         let how = How {
+            rejected: Mutex::default(),
             objects: &self.objects,
             verify: self.verify,
             clone: self.clone,
@@ -4563,6 +4702,7 @@ impl Store {
         };
         let ok = results.iter().all(|(_, ok)| *ok);
         if !ok {
+            how.discard_rejected(self);
             for (files, _) in results {
                 for path in files {
                     let _ = fs::remove_file(path);
@@ -4810,17 +4950,9 @@ impl Store {
     #[cfg(test)]
     pub fn stage(&mut self, file: &Path, roots: &Roots) -> Result<Staged> {
         let hot = self.use_hot_tier();
-        let mut scratch = StageScratch::new(&self.objects)?;
-        let (staged, learned) = stage_file(
-            &self.dir,
-            self.clone,
-            hot,
-            true,
-            false,
-            file,
-            roots,
-            &mut scratch,
-        )?;
+        let mut scratch = StageScratch::new(self)?;
+        let (staged, learned) =
+            stage_file(self.clone, hot, true, false, file, roots, &mut scratch)?;
         if let Some((stamp, digest)) = learned {
             self.remember(stamp, digest);
         }
@@ -4893,16 +5025,15 @@ impl Store {
             .clamp(1, max_threads.max(1))
             .min(files.len() / 4 + 1)
             .min(fd_thread_cap());
-        let dir = self.dir.clone();
         // Recovery requests need an independent private copy at every
         // requested position. Regular staging prefers any private copy
         // of a digest at commit, regardless of completion order.
         let batch = (!force_temp && files.len() > 1).then(|| Mutex::new(HashSet::new()));
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let objects = &self.objects;
+        let store: &Store = self;
         let work = || -> Vec<(usize, Done)> {
             let mut done = Vec::new();
-            let mut scratch = match StageScratch::new(objects) {
+            let mut scratch = match StageScratch::new(store) {
                 Ok(s) => s,
                 Err(e) => {
                     let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4920,16 +5051,7 @@ impl Store {
                 };
                 done.push((
                     at,
-                    stage_file(
-                        &dir,
-                        clone,
-                        hot,
-                        one_pass,
-                        force_temp,
-                        file,
-                        roots,
-                        &mut scratch,
-                    ),
+                    stage_file(clone, hot, one_pass, force_temp, file, roots, &mut scratch),
                 ));
             }
         };
@@ -5072,7 +5194,19 @@ impl Store {
             }
         }
         let objects = &self.objects;
-        let link = |&i: &usize| PreparedObject::link(objects, &dir, &staged[i]);
+        // An existing file or a successful link accounts for this
+        // spelling. On filesystems without hardlinks also recheck
+        // missing objects in the ordinary rename path.
+        let recheck = std::sync::atomic::AtomicBool::new(false);
+        let link = |&i: &usize| match PreparedObject::link(objects, &dir, &staged[i]) {
+            Ok(link) => Some(link),
+            Err(e) => {
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    recheck.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                None
+            }
+        };
         let prepared: Vec<_> = if matches!(secondary, RecordIndex::State { .. }) {
             let started = std::time::Instant::now();
             let (workers, links) = process_files(private.len(), |i| link(&private[i]));
@@ -5208,8 +5342,92 @@ impl Store {
             }
         }
         wg.mark(|p| &mut p.claim);
-        if wg.tx.exists(self.tables.entries, &key)? {
-            drop(guard);
+        let existing = wg.tx.exists(self.tables.entries, &key)?;
+        // Decide which objects need index rows before consuming any
+        // temporary files. On a miss, roll back the prepared links and
+        // retain the temporary names for the retry.
+        let recheck = recheck.into_inner();
+        let mut insert = Vec::new();
+        let mut refills = Vec::new();
+        let mut missing = Vec::new();
+        let mut new_bytes = 0u64;
+        let mut inserted = index::NewObjects::default();
+        let mut check = |digest: &Digest| -> Result<()> {
+            // A successfully claimed link was absent from this very
+            // transaction. No object rows have been inserted since.
+            if !placed.contains(digest)
+                && let Some(mut row) = index::ObjectRow::lookup(&wg.tx, &self.tables, digest)?
+            {
+                // An intact row can still be shared by other commands
+                // after a failed restore removed its damaged file. A
+                // matching hard link already fills a vacant path. For
+                // other encodings install our verified copy below.
+                if let Some(&i) = unique.get(digest) {
+                    let out = &staged[i];
+                    if out.has_temp()
+                        && (recheck || row.packed != out.packed || row.stored != out.stored)
+                        && self.needs_refill(digest, &row)?
+                    {
+                        new_bytes = new_bytes.saturating_add(out.stored.saturating_sub(row.stored));
+                        row = row.refill(
+                            &mut wg.tx,
+                            &self.tables,
+                            digest,
+                            out.size,
+                            out.stored,
+                            out.packed,
+                        )?;
+                        refills.push(i);
+                    }
+                }
+                if !existing {
+                    inserted.retain(digest, row);
+                }
+                return Ok(());
+            }
+            ensure!(!existing, "missing object row for existing entry");
+            let Some(&i) = unique.get(digest) else {
+                missing.push(*digest);
+                return Ok(());
+            };
+            let output = &staged[i];
+            // No row remains for a file reused at staging. A file now
+            // bearing that name could belong to an uncommitted writer.
+            // Restage from the actual output outside this transaction.
+            if !output.has_temp() {
+                missing.push(*digest);
+            } else {
+                // Eviction since the read snapshot can change the charge.
+                new_bytes = new_bytes.saturating_add(output.stored);
+                insert.push(i);
+            }
+            Ok(())
+        };
+        if existing {
+            // A concurrent or repeated publication can be the first to
+            // supply a replacement. Repair those objects without adding
+            // references or revisiting the rest of the existing manifest.
+            for &i in private {
+                check(&staged[i].digest)?;
+            }
+        } else {
+            for digest in digests {
+                check(digest)?;
+            }
+        }
+        if !missing.is_empty() {
+            return Ok(CommitOutcome::Missing(missing));
+        }
+        if new_bytes > object_limit {
+            return Ok(CommitOutcome::TooLarge);
+        }
+        wg.mark(|p| &mut p.check);
+        for i in refills {
+            let out = &staged[i];
+            let temp = out.temp.as_ref().context("missing staged refill")?;
+            guard.install(temp, object_path(&dir, &out.digest, out.packed))?;
+        }
+        if existing {
             index::touch_entry(&mut wg.tx, &self.tables, &key, time)?;
             index::write_bookkeeping(
                 &mut wg.tx,
@@ -5234,51 +5452,12 @@ impl Store {
                 wg.record_removals(replaced, Default::default());
             }
             write_secondary(&mut wg.tx)?;
-            wg.commit_synced(&self.env, &self.stamps)?;
+            wg.finish(&self.env, &self.stamps, false, move || guard.commit())?;
             self.counts.clear();
             self.used.clear();
             self.noted.clear();
             return Ok(CommitOutcome::Stored(key));
         }
-        // Decide which objects need index rows before consuming any
-        // temporary files. On a miss, roll back the prepared links and
-        // retain the temporary names for the retry.
-        let mut insert = Vec::new();
-        let mut missing = Vec::new();
-        let mut new_bytes = 0u64;
-        let mut inserted = index::NewObjects::default();
-        for digest in digests {
-            // A successfully claimed link was absent from this very
-            // transaction. No object rows have been inserted since.
-            if !placed.contains(digest) && inserted.check(&wg.tx, &self.tables, digest)? {
-                continue;
-            }
-            let Some(&i) = unique.get(digest) else {
-                missing.push(*digest);
-                continue;
-            };
-            let output = &staged[i];
-            if !output.has_temp()
-                && !self
-                    .objects
-                    .read_object(&object_path(&dir, digest, output.packed))
-                    .and_then(|f| f.metadata())
-                    .is_ok_and(|m| m.is_file() && m.len() == output.stored)
-            {
-                missing.push(*digest);
-            } else {
-                // Eviction since the read snapshot can change the charge.
-                new_bytes = new_bytes.saturating_add(output.stored);
-                insert.push(i);
-            }
-        }
-        if !missing.is_empty() {
-            return Ok(CommitOutcome::Missing(missing));
-        }
-        if new_bytes > object_limit {
-            return Ok(CommitOutcome::TooLarge);
-        }
-        wg.mark(|p| &mut p.check);
         let entry_id = index::insert_entry(
             &mut wg.tx,
             &self.tables,
@@ -5412,7 +5591,14 @@ impl Store {
         if let Some(remote) = self.remote.clone()
             && !remote.readonly
         {
-            match remote.push_entry(&dir, recipe, &key, &manifest, detail, cost_ms, digests) {
+            let push = || {
+                let packed = self
+                    .packed_objects(digests.iter())?
+                    .context("objects evicted before upload")?;
+                let files: Vec<_> = digests.iter().zip(packed).collect();
+                remote.push_entry(&dir, recipe, &key, &manifest, detail, cost_ms, &files)
+            };
+            match push() {
                 Ok(()) => self.count("remote_push", 1),
                 Err(e) => crate::command::log("remote", format_args!("push failed: {e:#}")),
             }
@@ -6110,9 +6296,13 @@ fn sweep_legacy_locks(dir: &Path, min_age_secs: Option<u64>, max_removals: Optio
     remaining
 }
 
-fn shard_digest(shard: u32, file: &fs::DirEntry) -> Option<Digest> {
+fn shard_object(shard: u32, file: &fs::DirEntry) -> Option<(Digest, bool)> {
     let name = file.file_name();
-    let text = name.to_str()?.trim_end_matches(".zst");
+    let text = name.to_str()?;
+    let packed = text
+        .get(62..)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(".zst"));
+    let text = if packed { &text[..62] } else { text };
     if text.len() != 62 || !text.is_ascii() {
         return None;
     }
@@ -6121,14 +6311,28 @@ fn shard_digest(shard: u32, file: &fs::DirEntry) -> Option<Digest> {
     for (i, byte) in digest[1..].iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
     }
-    Some(digest)
+    Some((digest, packed))
+}
+
+// The other encoding can be a link left by an interrupted publisher.
+// Retain both when the index cannot say which one was committed.
+fn object_in_use<'a>(
+    object: Option<(Digest, bool)>,
+    get: impl FnOnce(&Digest) -> Result<Option<&'a [u8]>>,
+) -> Result<bool> {
+    let Some((digest, packed)) = object else {
+        return Ok(false);
+    };
+    Ok(get(&digest)?.is_some_and(|bytes| {
+        index::ObjectRow::decode(bytes).is_none_or(|row| row.packed == packed)
+    }))
 }
 
 struct Stray {
     // One shared handle per shard, at most four per inline sweep.
     directory: Arc<Directory>,
     file: fs::DirEntry,
-    digest: Option<Digest>,
+    object: Option<(Digest, bool)>,
 }
 
 impl Stray {
@@ -6138,9 +6342,7 @@ impl Stray {
         tables: &Tables,
         grace: u64,
     ) -> Result<()> {
-        if let Some(digest) = self.digest
-            && rw.exists(tables.objects, &digest)?
-        {
+        if object_in_use(self.object, |digest| rw.get(tables.objects, digest))? {
             return Ok(());
         }
         if entry_older_than(&self.file, grace, SystemTime::now()) {
@@ -6203,7 +6405,6 @@ impl InlineSweep {
     }
 
     fn candidates(&self, store: &Store) -> Result<Vec<Stray>> {
-        let read = store.env.begin_ro()?;
         let now = SystemTime::now();
         let mut candidates = Vec::new();
         let Ok(objects) = Directory::in_cache(&store.dir, "objects") else {
@@ -6214,21 +6415,39 @@ impl InlineSweep {
             let Ok(directory) = objects.child(&format!("{shard:02x}")).map(Arc::new) else {
                 continue;
             };
-            for file in directory.entries().into_iter().flatten().flatten() {
-                let digest = shard_digest(shard, &file);
-                if let Some(digest) = digest
-                    && read.exists(store.tables.objects, &digest)?
-                {
-                    continue;
+            let mut entries = directory.entries().into_iter().flatten().flatten();
+            let mut batch = Vec::with_capacity(256);
+            loop {
+                batch.extend(
+                    entries
+                        .by_ref()
+                        .take(256)
+                        .map(|file| (shard_object(shard, &file), Some(file))),
+                );
+                if batch.is_empty() {
+                    break;
                 }
-                if entry_older_than(&file, self.grace, now) {
-                    candidates.push(Stray {
-                        directory: Arc::clone(&directory),
-                        file,
-                        digest,
-                    });
-                    if candidates.len() == 64 {
-                        return Ok(candidates);
+                // Neither directory iteration nor slow metadata reads
+                // should keep pages pinned while other builders publish.
+                let read = store.env.begin_ro()?;
+                for (object, file) in &mut batch {
+                    if object_in_use(*object, |digest| read.get(store.tables.objects, digest))? {
+                        *file = None;
+                    }
+                }
+                drop(read);
+                for (object, file) in batch.drain(..) {
+                    if let Some(file) = file
+                        && entry_older_than(&file, self.grace, now)
+                    {
+                        candidates.push(Stray {
+                            directory: Arc::clone(&directory),
+                            file,
+                            object,
+                        });
+                        if candidates.len() == 64 {
+                            return Ok(candidates);
+                        }
                     }
                 }
             }
@@ -6296,11 +6515,10 @@ fn sweep_strays(rw: &crate::mdbx::RwTxn<'_>, tables: &Tables, dir: &Path) -> Res
             continue;
         };
         for file in directory.entries().into_iter().flatten().flatten() {
-            let digest = shard_digest(shard, &file);
             Stray {
                 directory: Arc::clone(&directory),
+                object: shard_object(shard, &file),
                 file,
-                digest,
             }
             .remove_if_still_stray(rw, tables, grace)?;
         }
@@ -6608,6 +6826,7 @@ mod tests {
             packed,
         };
         let how = How {
+            rejected: Mutex::default(),
             objects: &objects,
             verify: true,
             clone: false,
@@ -6687,6 +6906,450 @@ mod tests {
         let compressed = zstd::encode_all(&data[..], 1).unwrap();
         let (_, written) = restore_damaged(Encoding::Raw, true, size, &compressed);
         assert!(written <= size, "wrote {written} for {size}");
+    }
+
+    fn check_orphan_representation(packed: bool, before: bool, direct: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        store.clone = !packed;
+        store.force_packed = packed;
+        store.verify = false;
+        let roots = Roots::default();
+        let bytes = vec![0; 128 * 1024];
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let source = dir.path().join("source");
+        fs::write(&source, &bytes).unwrap();
+        let orphan = object_path(&store.dir, &digest, if before { packed } else { !packed });
+        let plant = || {
+            let wrong = vec![1; bytes.len()];
+            fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+            if orphan.extension().is_some_and(|ext| ext == "zst") {
+                fs::write(&orphan, zstd::encode_all(&wrong[..], 1).unwrap()).unwrap();
+            } else {
+                fs::write(&orphan, wrong).unwrap();
+            }
+        };
+        if before {
+            plant();
+        }
+        let mut staged = [store
+            .stage_many_inner(&[&source], &roots, false, !packed, false, false, 1)
+            .pop()
+            .unwrap()
+            .unwrap()];
+        assert_eq!(staged[0].digest, digest);
+        assert_eq!(staged[0].packed, packed);
+        let out = dir.path().join("out");
+        let mut manifest = Manifest::default();
+        manifest.outputs.push(crate::manifest::Output {
+            root: crate::roots::ABSOLUTE,
+            path: out.clone(),
+            digest,
+            size: staged[0].size,
+            mode: staged[0].mode,
+            encoding: Encoding::Raw,
+        });
+        let detail = crate::command::encode_detail(0, b"", b"");
+        manifest.detail = *blake3::hash(&detail).as_bytes();
+        let recipe = [9; 32];
+        store
+            .commit("compiler", &recipe, &manifest, &detail, 1, &mut staged)
+            .unwrap()
+            .unwrap();
+        if !before {
+            plant();
+            store.clone = packed;
+            store.force_packed = !packed;
+        }
+        if direct {
+            assert!(
+                store
+                    .materialize_raw_object(&digest, bytes.len() as u64, 0o644, &out)
+                    .unwrap()
+            );
+        } else {
+            let candidate = store.candidates(&recipe).unwrap().pop().unwrap();
+            let mut damaged = false;
+            let restored = store
+                .restore(
+                    &candidate,
+                    &mut manifest,
+                    &roots,
+                    Placing::default(),
+                    &mut damaged,
+                )
+                .unwrap();
+            assert!(!damaged && restored.is_some());
+        }
+        assert!(fs::read(&out).unwrap() == bytes);
+        let state = dir.path().join("session");
+        fs::create_dir(&state).unwrap();
+        assert!(
+            store
+                .stage_saved(&manifest.outputs, &roots, &state, None)
+                .is_some()
+        );
+        assert!(fs::read(state.join("out")).unwrap() == bytes);
+    }
+
+    #[test]
+    fn orphan_representation_does_not_shadow_a_packed_diagnostic_input() {
+        check_orphan_representation(true, false, true);
+    }
+
+    #[test]
+    fn orphan_representation_does_not_shadow_a_packed_restore() {
+        check_orphan_representation(true, false, false);
+    }
+
+    #[test]
+    fn orphan_representation_does_not_shadow_a_raw_restore() {
+        check_orphan_representation(false, false, false);
+    }
+
+    #[test]
+    fn orphan_representation_cannot_be_published_as_raw() {
+        check_orphan_representation(false, true, false);
+    }
+
+    #[test]
+    fn orphan_representation_cannot_be_published_as_packed() {
+        check_orphan_representation(true, true, false);
+    }
+
+    #[test]
+    fn orphan_representation_is_verified_before_unindexed_diagnostic_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        store.verify = false;
+        let digest = *blake3::hash(b"good").as_bytes();
+        let path = object_path(&store.dir, &digest, false);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let out = dir.path().join("out");
+        fs::write(&path, b"evil").unwrap();
+        assert!(
+            !store
+                .materialize_raw_object(&digest, 4, 0o600, &out)
+                .unwrap()
+        );
+        assert!(!out.exists());
+        let packed = object_path(&store.dir, &digest, true);
+        fs::write(&packed, zstd::encode_all(&b"good"[..], 1).unwrap()).unwrap();
+        assert!(
+            store
+                .materialize_raw_object(&digest, 4, 0o600, &out)
+                .unwrap()
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"good");
+        assert_eq!(fs::read(&path).unwrap(), b"evil");
+        fs::remove_file(&out).unwrap();
+        fs::remove_file(packed).unwrap();
+        fs::write(path, b"good").unwrap();
+        assert!(
+            store
+                .materialize_raw_object(&digest, 4, 0o600, &out)
+                .unwrap()
+        );
+        assert_eq!(fs::read(out).unwrap(), b"good");
+    }
+
+    #[test]
+    fn a_failed_diagnostic_rename_keeps_the_destination_and_no_staging_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::at(dir.path().join("cache"))?;
+        let digest = *blake3::hash(b"good").as_bytes();
+        let path = object_path(&store.dir, &digest, false);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, b"good")?;
+        let parent = dir.path().join("output");
+        let occupied = parent.join("keep");
+        fs::create_dir_all(&occupied)?;
+        assert!(
+            store
+                .materialize_raw_object(&digest, 4, 0o600, &occupied)
+                .is_err()
+        );
+        assert!(occupied.is_dir());
+        assert_eq!(fs::read_dir(parent)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn orphan_representation_is_not_uploaded_to_a_remote_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cache")).unwrap();
+        let remote = dir.path().join("remote");
+        store.remote = Some(crate::remote::Remote::parse(remote.to_str().unwrap()).unwrap());
+        let source = dir.path().join("src");
+        let bytes = b"the published bytes";
+        fs::write(&source, bytes).unwrap();
+        let mut staged = [store.stage(&source, &Roots::default()).unwrap()];
+        assert!(!staged[0].packed);
+        let digest = staged[0].digest;
+        let shadow = object_path(&store.dir, &digest, true);
+        fs::create_dir_all(shadow.parent().unwrap()).unwrap();
+        fs::write(
+            &shadow,
+            zstd::encode_all(&b"the abandoned bytes"[..], 1).unwrap(),
+        )
+        .unwrap();
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: "out".into(),
+                digest,
+                size: bytes.len() as u64,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        store
+            .commit("unit", &[42; 32], &manifest, &detail, 1, &mut staged)
+            .unwrap()
+            .unwrap();
+        let hex = blake3::Hash::from(digest).to_hex();
+        let sent = remote.join(format!("v1/objects/{}/{hex}.zst", &hex[..2]));
+        assert_eq!(zstd::decode_all(File::open(sent).unwrap()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_rejected_object_cannot_remove_a_replacement_or_trust_a_wrong_size() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::at(dir.path().join("cache"))?;
+        let good = b"original";
+        let digest = *blake3::hash(good).as_bytes();
+        let path = object_path(&store.dir, &digest, false);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, b"truncated or damaged")?;
+        let mut wg = WriteGuard::begin(&store.env, &store.dir, "test")?;
+        let size = good.len() as u64;
+        index::NewObjects::default().insert(
+            &mut wg.tx,
+            &store.tables,
+            &digest,
+            size,
+            size,
+            false,
+        )?;
+        wg.commit_synced(&store.env, &store.stamps)?;
+        let mut out = crate::manifest::Output {
+            root: crate::roots::TARGET,
+            path: "out".into(),
+            digest,
+            size,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        let roots = Roots::default();
+        let how = How {
+            objects: &store.objects,
+            rejected: Mutex::default(),
+            verify: true,
+            clone: false,
+            roots: &roots,
+            time: None,
+            umask: 0,
+        };
+        how.reject(&out, false, Stamp::of(&fs::metadata(&path)?));
+        let replacement = dir.path().join("repaired");
+        fs::write(&replacement, good)?;
+        fs::rename(&replacement, &path)?;
+        out.size += 1;
+        how.reject(&out, false, Stamp::of(&fs::metadata(&path)?));
+        how.discard_rejected(&store);
+        assert_eq!(fs::read(&path)?, good);
+        Ok(())
+    }
+
+    #[test]
+    fn publishing_another_command_replaces_a_truncated_shared_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let source = dir.path().join("src");
+        let bytes = vec![201; 2 * CLONE_FLOOR as usize];
+        fs::write(&source, &bytes)?;
+        let roots = Roots::default();
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: "out".into(),
+                digest,
+                size: bytes.len() as u64,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        for recipe in [24, 24, 25] {
+            // No failed restore between publications. Test both a repeated
+            // publication of the same entry and one for another command.
+            // Staging already declined to use a file of the wrong length.
+            let mut staged = [store
+                .stage_many_inner(&[&source], &roots, false, true, false, false, 1)
+                .pop()
+                .unwrap()?];
+            assert!(staged[0].has_temp());
+            store
+                .commit("unit", &[recipe; 32], &manifest, &detail, 1, &mut staged)?
+                .unwrap();
+            let row = store.object_row(&digest)?.unwrap();
+            let path = object_path(&store.dir, &digest, row.packed);
+            assert_eq!(fs::metadata(&path)?.len(), row.stored);
+            if recipe == 24 {
+                let truncated = dir.path().join("truncated");
+                fs::write(&truncated, b"x")?;
+                fs::rename(truncated, path)?;
+            }
+        }
+        assert_eq!(store.object_row(&digest)?.unwrap().refcount, 2);
+        let out = dir.path().join("out");
+        assert!(store.materialize_raw_object(&digest, bytes.len() as u64, 0o644, &out)?);
+        assert!(fs::read(out)? == bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn a_remote_refill_keeps_both_references_and_charges_one_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let remote = dir.path().join("remote");
+        store.remote = Some(crate::remote::Remote::parse(remote.to_str().unwrap())?);
+        let source = dir.path().join("src");
+        let bytes = vec![201; 2 * CLONE_FLOOR as usize];
+        fs::write(&source, &bytes)?;
+        let roots = Roots::default();
+        let mut staged = [store
+            .stage_many_inner(&[&source], &roots, false, true, false, false, 1)
+            .pop()
+            .unwrap()?];
+        assert!(!staged[0].packed);
+        let digest = staged[0].digest;
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let manifest = Manifest {
+            outputs: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: "out".into(),
+                digest,
+                size: bytes.len() as u64,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        let first = store
+            .commit("unit", &[24; 32], &manifest, &detail, 1, &mut staged)?
+            .unwrap();
+        let recipe = [25; 32];
+        let second = store
+            .commit("unit", &recipe, &manifest, &detail, 1, &mut [])?
+            .unwrap();
+        let initial = store.stats(false)?;
+        assert_eq!(initial.hot_bytes, bytes.len() as u64);
+        store.retire(&second);
+        fs::remove_file(object_path(&store.dir, &digest, false))?;
+
+        // The other entry still owns the raw row. The fetch supplies a
+        // compressed object and must not just discard it on seeing the row.
+        store.clone = false;
+        store.force_packed = true;
+        let env = crate::manifest::Env::new();
+        let mut here = crate::manifest::Here::new(&roots, &env, &[], None, false);
+        assert!(store.pull_remote(&recipe, &mut here, &roots, false));
+        let row = store.object_row(&digest)?.unwrap();
+        assert!(row.packed && row.refcount == 2);
+        let repaired = store.stats(false)?;
+        assert_eq!(repaired.hot_bytes, 0);
+        assert_eq!(repaired.object_stored_bytes, row.stored);
+        assert_eq!(
+            repaired.stored_bytes - row.stored,
+            initial.stored_bytes - initial.hot_bytes
+        );
+
+        store.retire(&first);
+        assert_eq!(store.object_row(&digest)?.unwrap().refcount, 1);
+        let out = dir.path().join("out");
+        assert!(store.materialize_raw_object(&digest, bytes.len() as u64, 0o644, &out)?);
+        assert!(fs::read(out)? == bytes);
+        store.retire(&second);
+        let empty = store.stats(false)?;
+        assert_eq!(
+            (
+                empty.stored_bytes,
+                empty.object_stored_bytes,
+                empty.hot_bytes
+            ),
+            (0, 0, 0)
+        );
+        assert!(store.object_row(&digest)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn orphan_representation_sweep_rechecks_encoding_age_and_new_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("cache")).unwrap();
+        let digest = [10; 32];
+        let raw = object_path(&store.dir, &digest, false);
+        let packed = object_path(&store.dir, &digest, true);
+        fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        let stale = |path: &Path| {
+            File::create(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap()
+        };
+        stale(&raw);
+        stale(&packed);
+        let index = |packed| {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+            index::NewObjects::default()
+                .insert(&mut wg.tx, &store.tables, &digest, 0, 0, packed)
+                .unwrap();
+            wg.commit_synced(&store.env, &store.stamps).unwrap();
+        };
+        index(true);
+        let sweep = InlineSweep {
+            start: 10,
+            count: 1,
+            grace: 60,
+            legacy_pending: false,
+        };
+        let files = sweep.candidates(&store).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file.file_name(), raw.file_name().unwrap());
+        index(false);
+        let wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+        files[0]
+            .remove_if_still_stray(&wg.tx, &store.tables, 60)
+            .unwrap();
+        drop(wg);
+        assert!(raw.exists());
+        touch_path_now(&packed);
+        assert!(sweep.candidates(&store).unwrap().is_empty());
+        stale(&packed);
+        sweep.run(&store).unwrap();
+        assert!(raw.exists() && !packed.exists());
+
+        stale(&packed);
+        let twice = packed.with_extension("zst.zst");
+        stale(&twice);
+        let mut wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+        wg.tx
+            .put(store.tables.objects, &digest, b"invalid")
+            .unwrap();
+        sweep_strays(&wg.tx, &store.tables, &store.dir).unwrap();
+        assert!(raw.exists() && packed.exists() && !twice.exists());
+        drop(wg);
+        let wg = WriteGuard::begin(&store.env, &store.dir, "test").unwrap();
+        sweep_strays(&wg.tx, &store.tables, &store.dir).unwrap();
+        assert!(raw.exists() && !packed.exists());
     }
 
     #[test]
@@ -8021,7 +8684,7 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, shard).unwrap();
         let victim = outside.join(object.file_name().unwrap());
-        assert!(PreparedObject::link(&store.objects, &store.dir, &file).is_none());
+        assert!(PreparedObject::link(&store.objects, &store.dir, &file).is_err());
         assert!(!victim.exists());
         fs::write(&victim, b"original").unwrap();
         let detail = crate::command::encode_detail(0, b"", b"");
@@ -8137,7 +8800,7 @@ mod tests {
         let prepared = PreparedObject::link(&store.objects, &store.dir, &staged).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"complete");
         assert!(!wg.tx.exists(store.tables.objects, &staged.digest).unwrap());
-        assert!(PreparedObject::link(&store.objects, &store.dir, &staged).is_none());
+        assert!(PreparedObject::link(&store.objects, &store.dir, &staged).is_err());
         index::NewObjects::default()
             .insert(
                 &mut wg.tx,
@@ -9701,21 +10364,21 @@ mod tests {
             work: Some(crate::roots::Root::at("/work".into())),
             target: None,
         };
-        let objects = Directory::in_cache(dir, "objects").unwrap();
-        let mut scratch = StageScratch::new(&objects).unwrap();
+        let store = Store::at(dir.to_owned()).unwrap();
+        let mut scratch = StageScratch::new(&store).unwrap();
         // The short path and the precheck must agree with streaming.
         for size in [16, 32 * 1024, 2 * 1024 * 1024] {
             let mut bytes = vec![0; size];
             bytes.extend_from_slice(b"/workcalled");
             fs::write(&src, &bytes).unwrap();
             let (staged, _) =
-                stage_file(dir, false, false, false, false, &src, &roots, &mut scratch).unwrap();
+                stage_file(false, false, false, false, &src, &roots, &mut scratch).unwrap();
             assert_eq!(staged.names, [true], "size={size}");
             assert_eq!(staged.digest, *blake3::hash(&bytes).as_bytes());
         }
         fs::write(&src, b"/work-old/file").unwrap();
         let (sibling, _) =
-            stage_file(dir, false, false, true, false, &src, &roots, &mut scratch).unwrap();
+            stage_file(false, false, true, false, &src, &roots, &mut scratch).unwrap();
         assert_eq!(sibling.names, [false]);
         assert_eq!(sibling.digest, *blake3::hash(b"/work-old/file").as_bytes());
         for suffix in ["-old", "/src", "called", ""] {
@@ -9725,7 +10388,7 @@ mod tests {
             fs::write(&src, &bytes).unwrap();
             for hot in [false, true] {
                 let (staged, _) =
-                    stage_file(dir, false, hot, true, false, &src, &roots, &mut scratch).unwrap();
+                    stage_file(false, hot, true, false, &src, &roots, &mut scratch).unwrap();
                 assert_eq!(staged.names, [true], "hot={hot}, suffix={suffix:?}");
                 assert_eq!(staged.digest, *blake3::hash(&bytes).as_bytes());
                 let stored = fs::read(staged.temp.as_ref().unwrap()).unwrap();
@@ -9752,8 +10415,8 @@ mod tests {
             work: Some(crate::roots::Root::at("/work".into())),
             target: None,
         };
-        let objects = Directory::in_cache(dir, "objects").unwrap();
-        let mut scratch = StageScratch::new(&objects).unwrap();
+        let store = Store::at(dir.to_owned()).unwrap();
+        let mut scratch = StageScratch::new(&store).unwrap();
         let mut watch = Inotify::init().unwrap();
         watch
             .watches()
@@ -9782,23 +10445,27 @@ mod tests {
                     bytes.clone()
                 };
                 fs::write(&path, &data).unwrap();
+                let mut wg = WriteGuard::begin(&store.env, dir, "test").unwrap();
+                index::NewObjects::default()
+                    .insert(
+                        &mut wg.tx,
+                        &store.tables,
+                        &digest,
+                        bytes.len() as u64,
+                        data.len() as u64,
+                        packed,
+                    )
+                    .unwrap();
+                wg.commit_synced(&store.env, &store.stamps).unwrap();
                 for (clone, hot) in [(false, false), (false, true), (true, false)] {
                     for one_pass in [false, true] {
                         if one_pass && size as u64 > TEXT_LIMIT {
                             continue;
                         }
                         let _ = events();
-                        let (staged, _) = stage_file(
-                            dir,
-                            clone,
-                            hot,
-                            one_pass,
-                            false,
-                            &src,
-                            &roots,
-                            &mut scratch,
-                        )
-                        .unwrap();
+                        let (staged, _) =
+                            stage_file(clone, hot, one_pass, false, &src, &roots, &mut scratch)
+                                .unwrap();
                         assert_eq!(
                             events(),
                             0,
@@ -9812,7 +10479,7 @@ mod tests {
                     }
                 }
                 let (retry, _) =
-                    stage_file(dir, false, false, true, true, &src, &roots, &mut scratch).unwrap();
+                    stage_file(false, false, true, true, &src, &roots, &mut scratch).unwrap();
                 assert!(retry.has_temp());
                 fs::remove_file(path).unwrap();
             }
@@ -10100,11 +10767,27 @@ mod tests {
             .commit("unit", &[1u8; 32], &manifest, &detail, 10, &mut staged1)
             .unwrap()
             .unwrap();
+        let mut reused = [store
+            .stage_many_with(&[&out_file], &roots, false)
+            .pop()
+            .unwrap()
+            .unwrap()];
+        assert!(!reused[0].has_temp());
         // Retire entry 1 so `digest` is evicted from `objects` (simulating a
         // concurrent capacity eviction while a whole build is finishing).
         store.retire(&k1);
         assert!(!store.has_object(&digest));
 
+        // A same-size unindexed replacement does not rescue a staged
+        // reference. The normal restage path must obtain the bytes again.
+        let path = object_path(&store.dir, &digest, reused[0].packed);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![17; reused[0].stored as usize]).unwrap();
+        assert!(matches!(
+            store.commit_with_missing("whole build", &[2;32], &manifest, &detail, 20,
+                &mut reused, RecordIndex::Plans(&[])).unwrap(),
+            CommitOutcome::Missing(ref missing) if missing == &[digest]
+        ));
         // Commit referencing `digest` with empty `staged` reports `Missing` cleanly.
         let mut staged2: Vec<Staged> = Vec::new();
         let plans = [PlanWrite {

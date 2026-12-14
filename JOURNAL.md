@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.113
+
+In a private cache, a stray raw file could mask an indexed compressed object. Truncating an object shared by two Cargo commands also caused repeated misses after recompilation. Follow the committed encoding, verify unindexed diagnostic data, guard repairs by file identity and preserve counts across local and remote replacement. Repeated publication of the same command also repairs a damaged copy.
+
+Compared the repair candidate with 0.22.111 in 24 alternating pairs per storage mode. A Git dev package generated 512 files on Btrfs, with Rust 1.100.1, two Cargo jobs, incremental off, 512 descriptors and 64 logical CPUs on EPYC 9354. Host load went from 129 to 104. Median warm CPU time went from 25.48 to 25.20 ms in auto and 24.86 to 23.90 ms in packed mode. Wall times moved in both directions under load.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 338 unit tests, 358 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.112
 
 A tested example hid an error and a harness-free binary could be checked in the wrong mode. Verified 36 combinations of target and manifest switches with Cargo check and Clippy on stable and nightly. Use the observed target inventory and its manifests for roles, benchmark participation and paired example checks. Preserve Cargo’s unused-extern reporting to avoid an extra warning.
