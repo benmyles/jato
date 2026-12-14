@@ -178,15 +178,19 @@ pub(crate) enum GuardCheck {
     Link,
     Observed,
     Program,
-    ScriptFile,
+    /// Contents, permissions and link count, including a build script’s files.
+    #[serde(alias = "ScriptFile")]
+    ObservedFile,
     Attributes,
+    Update,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct GuardFile {
     #[serde(default)]
     pub(crate) check: GuardCheck,
-    /// Workspace-relative path (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `build.rs`, ...).
+    /// A path relative to the workspace, or an absolute path for an
+    /// input outside it.
     pub(crate) rel_path: PathBuf,
     /// BLAKE3 digest when present, or `None` when absent at capture time.
     pub(crate) digest: Option<Digest>,
@@ -730,8 +734,9 @@ impl CheckPlan {
                 2 => GuardCheck::Link,
                 3 => GuardCheck::Observed,
                 4 => GuardCheck::Program,
-                5 => GuardCheck::ScriptFile,
+                5 => GuardCheck::ObservedFile,
                 6 => GuardCheck::Attributes,
+                7 => GuardCheck::Update,
                 _ => return None,
             };
             let rel_path = path_v(&mut cur)?;
@@ -1534,17 +1539,24 @@ impl GuardFile {
             GuardCheck::Program if !crate::manifest::executable(path) => {
                 return Err(io::Error::other("program is not executable"));
             }
+            GuardCheck::Update if !crate::manifest::updatable(path) => {
+                return Err(io::Error::other("cannot open script input for update"));
+            }
             GuardCheck::Contents
+            | GuardCheck::Update
             | GuardCheck::Observed
             | GuardCheck::Program
-            | GuardCheck::ScriptFile => (),
+            | GuardCheck::ObservedFile => (),
         }
         match fs::metadata(path) {
             Ok(meta) if meta.is_dir() => crate::manifest::list(path, &[]).map(Some),
             Ok(meta) if meta.is_file() => digest_stamped_file(path, Stamp::of(&meta), stamps)
                 .map(|digest| {
                     Some(
-                        if matches!(self.check, GuardCheck::Program | GuardCheck::ScriptFile) {
+                        if matches!(
+                            self.check,
+                            GuardCheck::Program | GuardCheck::ObservedFile | GuardCheck::Update
+                        ) {
                             guarded_file(
                                 digest,
                                 crate::observe::file_mode(&meta),
@@ -1600,9 +1612,10 @@ pub(crate) fn observed_plan_guards(
             if program && input.root == roots::TARGET {
                 return None;
             }
-            if input.root != roots::WORK
-                && !((is_script || program) && input.root == roots::ABSOLUTE)
-            {
+            // A dependency can read an absolute include or a procedural
+            // macro fixture outside the checkout. The recorded unit's
+            // workspace sources alone cannot prove it fresh.
+            if input.root != roots::WORK && input.root != roots::ABSOLUTE {
                 continue;
             }
             if input.path.components().any(|c| c.as_os_str() == ".git")
@@ -1632,8 +1645,11 @@ pub(crate) fn observed_plan_guards(
                 State::Program(hash, mode, links) => {
                     (GuardCheck::Program, Some(guarded_file(hash, mode, links)))
                 }
-                State::File(hash, mode, links) if is_script => (
-                    GuardCheck::ScriptFile,
+                State::Update(hash, mode, links) => {
+                    (GuardCheck::Update, Some(guarded_file(hash, mode, links)))
+                }
+                State::File(hash, mode, links) if is_script || input.root == roots::ABSOLUTE => (
+                    GuardCheck::ObservedFile,
                     Some(guarded_file(hash, mode, links)),
                 ),
                 // A macro may inspect a fixture's metadata. Source edits
@@ -5230,7 +5246,7 @@ pub(crate) struct SharedGuards {
     compiler: Option<(OsString, Option<[u64; 4]>)>,
     contents: HashMap<OsString, Option<Digest>>,
     observed: HashMap<OsString, Option<Digest>>,
-    script_files: HashMap<OsString, Option<Digest>>,
+    observed_files: HashMap<OsString, Option<Digest>>,
     attributes: HashMap<OsString, Option<Digest>>,
     directories: HashMap<OsString, Option<Digest>>,
     links: HashMap<OsString, Option<Digest>>,
@@ -5319,7 +5335,7 @@ impl SharedGuards {
     ) -> io::Result<Option<Digest>> {
         let name = self.key(root, guard.rel_path.as_os_str());
         let count = self.contents.len()
-            + self.script_files.len()
+            + self.observed_files.len()
             + self.attributes.len()
             + self.observed.len()
             + self.directories.len()
@@ -5327,9 +5343,11 @@ impl SharedGuards {
         let values = match guard.check {
             GuardCheck::Contents => &mut self.contents,
             GuardCheck::Observed => &mut self.observed,
-            GuardCheck::ScriptFile => &mut self.script_files,
+            GuardCheck::ObservedFile => &mut self.observed_files,
             GuardCheck::Attributes => &mut self.attributes,
-            GuardCheck::Program => return guard.current(&root.join(&guard.rel_path), stamps),
+            GuardCheck::Program | GuardCheck::Update => {
+                return guard.current(&root.join(&guard.rel_path), stamps);
+            }
             GuardCheck::Directory => &mut self.directories,
             GuardCheck::Link => &mut self.links,
         };

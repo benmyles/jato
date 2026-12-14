@@ -41,6 +41,14 @@ Keep one target per active checkout, including any project `[build] target-dir` 
 
 ## Reuse and upgrades
 
+On 0.22.123, repeat any direct diagnostic or focused test that passed on an older version after a file included by absolute path outside the checkout changed. Include files used by dependencies and paths from `env!`. Disabling test result caching alone did not prevent reuse of an older executable.
+
+Also repeat a diagnostic that reported `no recorded CheckPlan` on an older version after dependency sources were restored with older file times. When learning a plan in an existing target, Jato now rechecks the selected packages and any unverified dependencies.
+
+Through 0.22.123, verify with plain Cargo in a fresh target if an edit redirects a procedural macro to a different input and that input then changes, or if a macro observes a path that became a symlink. A cached direct check or focused test can miss either change.
+
+Keep existing targets and compiler results while direct plans, whole builds and script records refresh. If `jato why` says a tool such as `zig cc` changed its own index after reading it, let the build finish normally. An unchanged index opened for update can now be verified. Leave the tool’s cache intact.
+
 On 0.22.122, repeat any direct checks and focused tests that passed on an older version after a path dependency changed its library name or removed its library. Include local registry patches and overrides in Cargo configuration. Keep the cache and targets. Cargo may run once to refresh the plans.
 
 When upgrading from 0.22.120 to 0.22.121, keep the cache and targets. The next diagnostic refreshes Cargo’s target list. Later diagnostics verify the same manifests before reusing package declarations. Keep using the original command after a dependency moves.

@@ -3388,7 +3388,6 @@ impl Predecessors {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn capture(&self, roots: &Roots, path: &Path, stamp: Stamp) -> Option<Digest> {
-        use std::sync::atomic::Ordering::Relaxed;
         if stamp.size > 128 * 1024 || !stamp_at_rest(stamp) {
             return None;
         }
@@ -3399,25 +3398,92 @@ impl Predecessors {
         if let Some(digest) = self.stamps.get(&stamp) {
             return Some(digest);
         }
+        self.snapshot(stamp, 1, || {
+            crate::target_cleanup::Target::open(roots.path(root)?)
+                .and_then(|root| root.open_predecessor(path))
+                .ok()
+        })
+    }
+
+    /// An existing file opened for update can stay an input. Inspect it
+    /// while the tool is stopped, without following links or waiting for a
+    /// pipe. Cover the initial read and the script and build checks
+    /// with the same per-build budget.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_update(
+        &self,
+        roots: &Roots,
+        path: &Path,
+        stamp: Stamp,
+    ) -> Option<Digest> {
+        if stamp.size > 128 * 1024
+            || !stamp_at_rest(stamp)
+            || roots.split(path).0 == crate::roots::TARGET
+            || !path.is_absolute()
+        {
+            return None;
+        }
+        self.snapshot(stamp, 3, || open_for_snapshot(path))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn snapshot(
+        &self,
+        stamp: Stamp,
+        reads: usize,
+        open: impl FnOnce() -> Option<File>,
+    ) -> Option<Digest> {
+        use std::sync::atomic::Ordering::Relaxed;
         // Charge at least one page so even empty files count against
         // the open limit. An unavailable reservation is just a miss.
         let left = self.remaining.load(Relaxed);
-        let next = left.checked_sub((stamp.size as usize).max(4096))?;
+        let next = left.checked_sub(reads * (stamp.size as usize).max(4096))?;
         self.remaining
             .compare_exchange(left, next, Relaxed, Relaxed)
             .ok()?;
-        let file = crate::target_cleanup::Target::open(roots.path(root)?)
-            .and_then(|root| root.open_predecessor(path))
-            .ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || Stamp::of(&meta) != stamp {
-            return None;
-        }
-        let bytes = read_stamped_bytes(&file, stamp).ok()?;
-        self.stamps
-            .add_counter(crate::stamps::Counter::hashed_bytes as usize, stamp.size);
-        Some(*blake3::hash(&bytes).as_bytes())
+        hash_snapshot(&self.stamps, open()?, stamp)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn open_for_snapshot(path: &Path) -> Option<File> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    match openat2(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOATIME,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => Some(File::from(fd)),
+        Err(rustix::io::Errno::NOSYS) => crate::target_cleanup::Target::open(Path::new("/"))
+            .and_then(|root| root.open_predecessor(path))
+            .ok(),
+        Err(_) => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hash_snapshot(stamps: &StampCache, file: File, stamp: Stamp) -> Option<Digest> {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || Stamp::of(&meta) != stamp {
+        return None;
+    }
+    let bytes = read_stamped_bytes(&file, stamp).ok()?;
+    stamps.add_counter(crate::stamps::Counter::hashed_bytes as usize, stamp.size);
+    Some(*blake3::hash(&bytes).as_bytes())
+}
+
+/// The first read has reserved space for this one. Never accept a cached
+/// hash as confirmation that a possible writer left the file alone.
+#[cfg(target_os = "linux")]
+pub(crate) fn after_update(stamps: &StampCache, path: &Path, stamp: Stamp) -> Option<Digest> {
+    hash_snapshot(stamps, open_for_snapshot(path)?, stamp)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn after_update(_: &StampCache, _: &Path, _: Stamp) -> Option<Digest> {
+    None
 }
 
 fn stamp_at_rest(stamp: Stamp) -> bool {
@@ -7045,6 +7111,44 @@ mod tests {
         for p in ["linked-file", "linked-dir/header"] {
             assert!(dir.open_predecessor(&out.join(p)).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn update_snapshots_reserve_all_reads_and_never_follow_links() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let roots = Roots {
+            work: None,
+            target: Some(crate::roots::Root::at(target.clone())),
+        };
+        let store = Store::at(tmp.path().join("store")).unwrap();
+        let probes = Predecessors::new(store.stamps());
+        let worker = probes.clone();
+        let index = tmp.path().join("index");
+        let stamp = Stamp::default();
+        let big = Stamp {
+            size: 128 * 1024 + 1,
+            ..stamp
+        };
+        probes.remaining.store(12288, Relaxed);
+        assert_eq!(worker.capture_update(&roots, &index, big), None);
+        assert_eq!(
+            worker.capture_update(&roots, &target.join("previous"), stamp),
+            None
+        );
+        assert_eq!(probes.remaining.load(Relaxed), 12288);
+        assert_eq!(worker.capture_update(&roots, &index, stamp), None);
+        assert_eq!(probes.remaining.load(Relaxed), 0);
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("previous"), b"first").unwrap();
+        symlink(&target, &index).unwrap();
+        assert!(open_for_snapshot(&index.join("previous")).is_none());
+        let link = tmp.path().join("link");
+        symlink(target.join("previous"), &link).unwrap();
+        assert!(open_for_snapshot(&link).is_none());
     }
 
     #[test]

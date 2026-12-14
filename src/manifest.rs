@@ -32,6 +32,9 @@ pub enum State {
     /// An executed file needs its original bytes, even under TARGET.
     /// It must also still be executable by this account.
     Program(Digest, u16, u64),
+    /// A script's tool opened this file for reading and writing, but
+    /// left the same file untouched. It must still be writable.
+    Update(Digest, u16, u64),
     /// A build script examined a file before replacing it. A later build
     /// can keep the rest of the record if it makes Cargo run that script.
     Replaced,
@@ -49,7 +52,7 @@ impl State {
             3 => State::File(r.digest()?, u16::MAX, 0),
             4 => State::Replaced,
             7 => State::RequiresAbsence,
-            tag @ (5 | 6 | 8 | 9) => {
+            tag @ (5 | 6 | 8 | 9 | 10) => {
                 let mode = u16::try_from(r.number()?)?;
                 ensure!(mode <= 0o7777, "invalid input permissions");
                 let links = if tag >= 8 {
@@ -59,7 +62,10 @@ impl State {
                 } else {
                     0
                 };
-                if tag == 6 || tag == 9 {
+                if tag == 10 {
+                    ensure!(links == 1, "invalid update links");
+                    State::Update(r.digest()?, mode, links)
+                } else if tag == 6 || tag == 9 {
                     State::Program(r.digest()?, mode, links)
                 } else {
                     State::File(r.digest()?, mode, links)
@@ -127,7 +133,43 @@ impl State {
     }
 
     pub fn is_file(&self) -> bool {
-        matches!(self, Self::File(..) | Self::Program(..))
+        matches!(self, Self::File(..) | Self::Program(..) | Self::Update(..))
+    }
+
+    /// An index opened read-write can remain unchanged on a tool cache
+    /// hit. Keep the digest and permission check as inputs of the script.
+    pub(crate) fn unchanged_update(
+        report: &crate::observe::Report,
+        access: &crate::observe::Access,
+        path: &Path,
+        meta: &fs::Metadata,
+        store: &Store,
+    ) -> Option<Self> {
+        if !access.updated
+            || !access.read
+            || access.created
+            || access.removed
+            || access.appeared
+            || access.tried_removal
+            || access.exclusive_create
+            || access.executed
+            || access.own_wrote
+            || access.kind != Kind::File
+            || access.link.is_some()
+            || access.links != 1
+        {
+            return None;
+        }
+        let stamp = access.stamp?;
+        let &before = report.predecessors.get(&stamp)?;
+        (meta.is_file()
+            && Stamp::of(meta) == stamp
+            && crate::observe::file_mode(meta) == access.mode
+            && std::os::unix::fs::MetadataExt::nlink(meta) == 1
+            && updatable(path)
+            && crate::cas::after_update(store.stamps(), path, stamp) == Some(before)
+            && fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == stamp))
+        .then_some(Self::Update(before, access.mode, access.links))
     }
 
     /// An unreadable program can still run. Without its bytes we cannot
@@ -173,12 +215,19 @@ impl State {
                 *left = left.or(*right);
                 true
             }
-            // Cargo may read a program that another part executes.
-            (Self::File(a, x, l), Self::Program(b, y, r)) if a == b && x == y && l == r => {
+            // A read alone never cancels another part's requirement
+            // to execute the file or to open it for writing.
+            (Self::File(a, x, l), Self::Program(b, y, r) | Self::Update(b, y, r))
+                if a == b && x == y && l == r =>
+            {
                 *self = next.clone();
                 true
             }
-            (Self::Program(a, x, l), Self::File(b, y, r)) if a == b && x == y && l == r => true,
+            (Self::Program(a, x, l) | Self::Update(a, x, l), Self::File(b, y, r))
+                if a == b && x == y && l == r =>
+            {
+                true
+            }
             (left, right) => left == right,
         }
     }
@@ -528,10 +577,17 @@ impl Manifest {
                 }
                 State::Replaced => w.0.push(4),
                 State::RequiresAbsence => w.0.push(7),
-                State::File(digest, mode, links) | State::Program(digest, mode, links) => {
-                    let program = matches!(input.state, State::Program(..));
-                    let tag = if *links == 0 { 5 } else { 8 };
-                    w.0.push(tag + u8::from(program));
+                State::File(digest, mode, links)
+                | State::Program(digest, mode, links)
+                | State::Update(digest, mode, links) => {
+                    let tag = match input.state {
+                        State::Update(..) => 10,
+                        State::Program(..) if *links == 0 => 6,
+                        State::Program(..) => 9,
+                        _ if *links == 0 => 5,
+                        _ => 8,
+                    };
+                    w.0.push(tag);
                     w.number(u64::from(*mode));
                     if *links != 0 {
                         w.number(*links);
@@ -1006,8 +1062,16 @@ fn read_positions(r: &mut Reader, end: usize) -> Result<Vec<u32>> {
 
 /// The kernel checks effective credentials and mount flags at exec.
 pub(crate) fn executable(path: &Path) -> bool {
+    permitted(path, libc::X_OK)
+}
+
+pub(crate) fn updatable(path: &Path) -> bool {
+    permitted(path, libc::R_OK | libc::W_OK)
+}
+
+fn permitted(path: &Path, mode: libc::c_int) -> bool {
     std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|c| unsafe {
-        libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
+        libc::faccessat(libc::AT_FDCWD, c.as_ptr(), mode, libc::AT_EACCESS) == 0
     })
 }
 
@@ -1905,7 +1969,9 @@ impl Manifest {
                 }
             }
             (
-                State::File(recorded, mode, links) | State::Program(recorded, mode, links),
+                State::File(recorded, mode, links)
+                | State::Program(recorded, mode, links)
+                | State::Update(recorded, mode, links),
                 Kind::File,
             ) => {
                 if seen.links != *links {
@@ -1913,6 +1979,12 @@ impl Manifest {
                 }
                 if seen.mode != *mode {
                     return other(format!("the permissions of {} changed", path.display()));
+                }
+                if matches!(input.state, State::Update(..)) && !updatable(path) {
+                    return other(format!(
+                        "{} can no longer be opened for update",
+                        path.display()
+                    ));
                 }
                 let program = matches!(input.state, State::Program(..));
                 let digest = match seen.digest {
@@ -2409,7 +2481,9 @@ impl Manifest {
                 }
             }
             (
-                State::File(recorded, mode, links) | State::Program(recorded, mode, links),
+                State::File(recorded, mode, links)
+                | State::Program(recorded, mode, links)
+                | State::Update(recorded, mode, links),
                 Kind::File,
             ) => {
                 if seen.links != *links {
@@ -2417,6 +2491,12 @@ impl Manifest {
                 }
                 if seen.mode != *mode {
                     return other(format!("the permissions of {} changed", path.display()));
+                }
+                if matches!(input.state, State::Update(..)) && !updatable(&path) {
+                    return other(format!(
+                        "{} can no longer be opened for update",
+                        path.display()
+                    ));
                 }
                 let program = matches!(input.state, State::Program(..));
                 let digest = match seen.digest {
@@ -2786,6 +2866,20 @@ mod tests {
     }
 
     #[test]
+    fn opening_for_update_is_stronger_than_reading() {
+        let update = State::Update([7; 32], 0o644, 1);
+        let mut read = State::File([7; 32], 0o644, 1);
+        assert!(read.merge(&update));
+        assert_eq!(read, update);
+        assert!(read.merge(&State::File([7; 32], 0o644, 1)));
+        assert_eq!(read, update);
+        assert!(!read.merge(&State::File([7; 32], 0o644, 2)));
+        assert!(!read.merge(&State::File([7; 32], 0o600, 1)));
+        assert!(!read.merge(&State::File([9; 32], 0o644, 1)));
+        assert!(!read.merge(&State::Program([7; 32], 0o644, 1)));
+    }
+
+    #[test]
     fn a_manifest_survives_storage_and_its_key_ignores_what_it_wrote() {
         let mut m = Manifest {
             inputs: vec![
@@ -2806,6 +2900,12 @@ mod tests {
                     path: "debug/missing".into(),
                     link: None,
                     state: State::Absent,
+                },
+                Input {
+                    root: 0,
+                    path: "/private/tool-index".into(),
+                    link: None,
+                    state: State::Update([2; 32], 0o600, 1),
                 },
             ],
             env: vec![(b"B".to_vec(), None), (b"A".to_vec(), Some(b"1".to_vec()))],

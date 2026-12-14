@@ -59,11 +59,10 @@ pub(crate) fn poll_until(
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// Check prior script outputs and observed file link counts before replay.
-/// Direct plans capture the same metadata in their guards.
+/// Verify access permissions on inputs opened for reading and writing.
 macro_rules! whole_build_version {
     () => {
-        "v35"
+        "v36"
     };
 }
 
@@ -83,7 +82,7 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v6";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v7";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
@@ -91,32 +90,31 @@ pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v10
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
 pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v3";
-// Old direct plans could fold a configured target link into its
-// physical directory, including in literal build script values.
-pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 18;
+// A direct plan must include the observations of files outside the
+// checkout, including those read through an absolute include path.
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 22;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
 // Other compiler and whole-build records keep their existing meaning.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 19;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 23;
 // Check-only integration binaries can have non-path compiler values.
-pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 20;
+pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 24;
 // Keep Cargo’s unused dependency reporting mode with the compiler arguments.
-pub(crate) const DIAG_EXTERN_EPOCH: u32 = 21;
+pub(crate) const DIAG_EXTERN_EPOCH: u32 = 25;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v2";
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v3";
-/// Direct diagnostics must track newly included files even in directories
-/// skipped during source discovery. Invalidate only metadata and verdicts.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 5;
+/// Direct diagnostics can depend on another crate’s external inputs.
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 6;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v5";
-// Both kinds of linked compiler plan need path dependency guards.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 20;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 21;
+// Both kinds of linked plan must also guard absolute compiler inputs.
+pub(crate) const TEST_PLAN_EPOCH: u32 = 22;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 23;
 // Only bindings requiring live overrides use this format.
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 // Execution records include the observed toolchain library directory
@@ -131,10 +129,15 @@ pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "jato test result v17"
 };
+// Both kinds of whole build can contain a script's verified inputs.
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v35 arm64 open flags"
+    concat!(
+        "jato whole test build ",
+        whole_build_version!(),
+        " arm64 open flags"
+    )
 } else {
-    "jato whole test build v35"
+    concat!("jato whole test build ", whole_build_version!())
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -4881,6 +4884,18 @@ fn rest_on_over_stale(
 /// those files are put back with it, whether or not the other command was
 /// ever run there.
 pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
+    rest_on_target(job, store, Some(recipe))
+}
+
+/// A diagnostic learning pass must run Cargo even on the same recipe.
+/// It can keep earlier fingerprints only with a complete verified build
+/// in place. A partial match leaves the entire selection to Cargo.
+pub(crate) fn diagnostic_start(job: &Job, store: &mut Store) -> Option<Start> {
+    rest_on_target(job, store, None)
+}
+
+fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> Option<Start> {
+    let require_complete = other_than.is_none() || job.verify_target_units();
     if env::var_os("JATO_NEAR").is_some_and(|v| v == "0") {
         return None;
     }
@@ -4900,7 +4915,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
     let mut edited = Vec::new();
     let mut seen_recipes: HashSet<Digest> = HashSet::new();
     for (theirs, key) in recent.into_iter().rev() {
-        if theirs == *recipe || !seen_recipes.insert(theirs) {
+        if Some(&theirs) == other_than || !seen_recipes.insert(theirs) {
             continue;
         }
         if seen_recipes.len() > REST_ON_RECIPES {
@@ -4917,12 +4932,12 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         if manifest.parts.is_empty() {
             continue;
         }
-        if job.verify_target_units() && inherited_fingerprints(&manifest) {
+        if require_complete && inherited_fingerprints(&manifest) {
             continue;
         }
         let existing = existing_script_paths(job, store, &mut manifest);
         if manifest.holds(&mut here, store).is_err() {
-            if edited.len() < 4 {
+            if other_than.is_some() && edited.len() < 4 {
                 edited.push((theirs, entry));
             }
             continue;
@@ -4941,7 +4956,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
             })
             .collect();
         let there = placed.iter().filter(|placed| **placed).count();
-        if there * 2 < placed.len() || (job.verify_target_units() && there != placed.len()) {
+        if there * 2 < placed.len() || (require_complete && there != placed.len()) {
             continue;
         }
         // Prefer the up-to-date build in this target directory that covers the
@@ -6554,7 +6569,21 @@ fn record(
                 continue;
             }
         }
-        if access.written {
+        let update = if access.written
+            && !access.stray
+            && access.wrote != 0
+            && job.scope == Scope::Build
+            && root != roots::TARGET
+            && !prior_absence
+            && tool.is_none()
+            && !made.contains(&(root, rel.to_owned()))
+            && let Ok(meta) = &now
+        {
+            State::unchanged_update(report, access, path, meta, store)
+        } else {
+            None
+        };
+        if access.written && update.is_none() {
             if !prior_absence
                 && (conditional
                     || (access.wrote != 0
@@ -6821,7 +6850,9 @@ fn record(
                 if path == Path::new("/etc/ld.so.cache") {
                     continue;
                 }
-                if let Some(ready) = prep_digest {
+                if let Some(checked) = update {
+                    checked
+                } else if let Some(ready) = prep_digest {
                     State::File(ready?, access.mode, access.links)
                 } else {
                     let first = access.stamp.unwrap();

@@ -683,6 +683,7 @@ pub enum Recheck {
     Plans {
         names: &'static HashSet<String>,
         clippy: bool,
+        verified: HashSet<PathBuf>,
     },
 }
 
@@ -1654,8 +1655,20 @@ mod imp {
             path: &Path,
             access: &Access,
             how: &Use,
+            others: bool,
         ) {
-            if (matches!(how, Use::Remove { by_cargo: false })
+            // Only script activity can qualify. Cargo opens its own
+            // coordination files too and must not spend the read budget.
+            let update = others
+                && matches!(
+                    how,
+                    Use::Write {
+                        mode: WriteMode::Open | WriteMode::Existing,
+                        read: true
+                    }
+                );
+            if (update
+                || matches!(how, Use::Remove { by_cargo: false })
                 || (access.probed
                     && matches!(
                         how,
@@ -1672,7 +1685,11 @@ mod imp {
                 && access.link.is_none()
                 && let Some(files) = &config.predecessors
                 && let Some(stamp) = access.stamp
-                && let Some(digest) = files.capture(&config.roots, path, stamp)
+                && let Some(digest) = if update {
+                    files.capture_update(&config.roots, path, stamp)
+                } else {
+                    files.capture(&config.roots, path, stamp)
+                }
             {
                 saved.insert(stamp, digest);
             }
@@ -1767,6 +1784,7 @@ mod imp {
                         path,
                         access,
                         &how,
+                        others,
                     );
                     Self::apply_use(
                         access,
@@ -1874,6 +1892,7 @@ mod imp {
                 path,
                 &access,
                 &how,
+                others,
             );
             Self::apply_use(
                 &mut access,
@@ -2654,11 +2673,14 @@ mod imp {
             };
             let verified = match self {
                 Self::Units(paths) | Self::ClippyUnits(paths) | Self::Clippy(paths) => paths,
-                // A check already fresh to Cargo will not start a compiler
-                // to teach a new plan. Request one for these packages only.
-                // The name is an invalidation hint, never proof of a hit.
-                Self::Plans { names, .. } => {
-                    return plan_package(rel).is_some_and(|name| names.contains(name))
+                // Request an observation for missing plans even when
+                // their outputs are verified. A package name never
+                // vouches for any of the other fingerprints.
+                Self::Plans {
+                    names, verified, ..
+                } => {
+                    return (!verified.contains(rel)
+                        || plan_package(rel).is_some_and(|name| names.contains(name)))
                         && crate::command::profile_marker(path, target);
                 }
             };

@@ -3699,6 +3699,133 @@ fn retry_cleanup_never_follows_a_build_script_outside_the_target() {
 }
 
 #[test]
+fn a_script_can_read_an_existing_tool_index_opened_for_update() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        let index = p.temp.path().join("tool-index");
+        write(&index, "first");
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}",env!("SAW"));}"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,io::{Read,Seek,Write}};
+fn main() {
+    let name=env::var("INDEX_PATH").unwrap();
+    let operation=env::var("OPERATION").unwrap();
+    println!("cargo:rerun-if-changed={name}");
+    println!("cargo:rerun-if-env-changed=OPERATION");
+    let mut f=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&name).unwrap();
+    let mut text=String::new();
+    f.read_to_string(&mut text).unwrap();
+    match operation.as_str(){
+        "read"=>{},
+        "update"=>{f.rewind().unwrap(); f.write_all(b"after").unwrap();},
+        "replace"=>{fs::write(format!("{name}.new"),"after").unwrap();fs::rename(format!("{name}.new"),&name).unwrap();},
+        _=>unreachable!(),
+    }
+    println!("cargo:rustc-env=SAW={text}");
+}"#,
+        );
+        let run_mode = |op: &str, expected: &str, options: &[&str]| {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_SEED", "0")
+                    .env("INDEX_PATH", &index)
+                    .env("OPERATION", op)
+                    .arg("build")
+                    .args(options),
+            );
+            assert_eq!(
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+                expected.as_bytes()
+            );
+        };
+        let run = |op, expected| run_mode(op, expected, &[]);
+        run("read", "first");
+        assert_eq!(p.count("build_stored"), 1, "{scripts}");
+        if scripts == "1" {
+            assert_eq!(p.count("script_stored"), 1, "{}", p.stats());
+        }
+        p.clean();
+        run("read", "first");
+        assert_eq!(p.count("build_hit"), 1);
+        // Use the script's own condition independently of the whole build.
+        let hits = p.count("script_hit");
+        if scripts == "1" {
+            p.clean();
+            run_mode("read", "first", &["--message-format=json"]);
+            assert_eq!(p.count("script_hit"), hits + 1, "{}", p.stats());
+        }
+        let hits = p.count("script_hit");
+        let mtime = fs::metadata(&index).unwrap().modified().unwrap();
+        write(&index, "later");
+        fs::File::open(&index).unwrap().set_modified(mtime).unwrap();
+        p.clean();
+        run("read", "later");
+        assert_eq!(p.count("build_hit"), 1);
+        assert_eq!(p.count("script_hit"), hits);
+        let alias = p.temp.path().join("alias");
+        fs::hard_link(&index, &alias).unwrap();
+        let stored = p.count("build_stored");
+        p.clean();
+        run("read", "later");
+        assert_eq!(p.count("build_hit"), 1);
+        assert_eq!(p.count("build_stored"), stored, "hard-linked index");
+        fs::remove_file(alias).unwrap();
+        for action in ["update", "replace"] {
+            p.clean();
+            write(&index, "first");
+            let stored = p.count("build_stored");
+            run(action, "first");
+            assert_eq!(fs::read_to_string(&index).unwrap(), "after");
+            assert_eq!(p.count("build_stored"), stored, "{scripts} {action}");
+        }
+    }
+}
+
+#[test]
+fn diag_rechecks_an_unchanged_tool_index_opened_for_update() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    let index = p.root.join("tool-index");
+    write(&index, "first");
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{}", env!("SAW")); }"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"use std::io::Read;
+fn main() {
+    let mut f=std::fs::OpenOptions::new().read(true).write(true).open("tool-index").unwrap();
+    let mut text=String::new();
+    f.read_to_string(&mut text).unwrap();
+    println!("cargo:rerun-if-changed=tool-index");
+    println!("cargo:rustc-env=SAW={text}");
+}"#,
+    );
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "initial"]);
+    let diag = ["diag", "-p", "app", "--no-fallback", "--json"];
+    p.run(&["check", "-p", "app"]);
+    p.run(&diag);
+    let mtime = fs::metadata(&index).unwrap().modified().unwrap();
+    write(&index, "later");
+    fs::File::open(&index).unwrap().set_modified(mtime).unwrap();
+    let changed = p.command().args(diag).output().unwrap();
+    assert_eq!(changed.status.code(), Some(2), "{changed:?}");
+}
+
+#[test]
 fn a_target_file_read_or_updated_by_a_script_is_not_cargos_own_metadata() {
     if !observes() {
         return;
@@ -23689,6 +23816,38 @@ fn diag_observes_fresh_file_checks_across_private_temp_directories() {
 }
 
 #[test]
+fn diag_learning_a_missing_plan_rechecks_a_backdated_dependency() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let dep = p.root.join("leaf/src/lib.rs");
+    write(&dep, "pub fn value() -> i32 { 1 }");
+    success(
+        p.command_with(env!("CARGO").as_ref(), &p.root)
+            .args(["check", "-p", "app"]),
+    );
+
+    // Cargo can keep leaf fresh while learning only the selected app.
+    // An old file time is no evidence for the dependency or its callers.
+    write(&dep, r#"pub fn value() -> i32 { "changed" }"#);
+    make_old(&dep);
+    let diag = ["diag", "--json", "-p", "app"];
+    let red = output_retry_etxtbsy(p.command().args(diag));
+    let report: Value = serde_json::from_slice(&red.stdout).unwrap();
+    assert_eq!(
+        report["fallback_reason"], "no recorded CheckPlan",
+        "{report}"
+    );
+    assert_eq!(red.status.code(), Some(1), "{report}");
+    assert!(report.to_string().contains("E0308"), "{report}");
+    write(&dep, "pub fn value() -> i32 { 2 }");
+    make_old(&dep);
+    success(p.command().args(diag));
+    success(p.command().args(diag).arg("--no-fallback"));
+}
+
+#[test]
 fn diag_learns_missing_plans_from_a_fresh_plain_cargo_target_once() {
     if !observes() {
         return;
@@ -25142,6 +25301,72 @@ fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
     );
     assert!(!victim.exists());
     assert_eq!(p.count("test_side_effect"), se_before + 1, "{}", p.stats());
+}
+
+#[test]
+fn direct_commands_recheck_files_a_dependency_includes_from_outside() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let external = p.temp.path().join("external.rs");
+    write(&external, "pub fn value() -> u32 { 1 }");
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['client', 'widget']\n",
+    );
+    write(
+        p.root.join("widget/Cargo.toml"),
+        "[package]\nname='widget'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("widget/src/lib.rs"),
+        &format!("include!({external:?});"),
+    );
+    write(
+        p.root.join("client/Cargo.toml"),
+        "[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nwidget={path='../widget'}\n",
+    );
+    write(
+        p.root.join("client/src/lib.rs"),
+        "pub fn read() -> u32 { widget::value() }\n#[test] fn check(){assert_eq!(read(), 1);}",
+    );
+    git(&p.root, &["init", "-q"]);
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_PRIMARY_PACKAGE")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_EXEC", "1")
+            .env("JATO_DIRECT_TEST", "1");
+        cmd
+    };
+    let diag = ["diag", "--json", "-p", "client"];
+    let test = ["test", "--lib", "-p", "client"];
+    success(command().args(["check", "-p", "client"]));
+    success(command().args(diag).arg("--no-fallback"));
+    success(command().args(test));
+    let direct = p.count("direct_test_direct");
+    success(command().args(test));
+    assert_eq!(p.count("direct_test_direct"), direct + 1, "{}", p.stats());
+
+    // Only the source read by the dependency changes. The consuming
+    // package and all files under the workspace still match the plan.
+    write(
+        &external,
+        r#"compile_error!("external changed"); pub fn value() -> u32 { 1 }"#,
+    );
+    let check = output_retry_etxtbsy(command().args(diag));
+    let red = output_retry_etxtbsy(command().args(test));
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    assert!(
+        String::from_utf8_lossy(&check.stdout).contains("external changed"),
+        "{check:?}"
+    );
+    assert_eq!(red.status.code(), Some(101), "{red:?}");
+    assert!(
+        String::from_utf8_lossy(&red.stderr).contains("external changed"),
+        "{red:?}"
+    );
 }
 
 #[test]

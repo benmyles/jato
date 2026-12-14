@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v17 arm64 open flags"
+    "jato build script v18 arm64 open flags"
 } else {
-    "jato build script v17"
+    "jato build script v18"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -767,6 +767,21 @@ pub fn record(
             continue;
         }
         if access.written {
+            // Only accept an unchanged file. A script scope attributes
+            // its children to the script when the parent absorbs it.
+            if root != roots::TARGET
+                && !prior_absence.contains(&place)
+                && let Ok(meta) = &now
+                && let Some(state) = State::unchanged_update(report, access, path, meta, store)
+            {
+                manifest.inputs.push(Input {
+                    root,
+                    path: rel.to_owned(),
+                    link: None,
+                    state,
+                });
+                continue;
+            }
             if !prior_absence.contains(&place)
                 && (access.exclusive_create
                     || access.tried_removal

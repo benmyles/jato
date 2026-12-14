@@ -1982,7 +1982,22 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         || target_lock.as_ref().is_some_and(|t| t.unmarked)
         || learn_plans(target_lock.as_ref())
     {
-        return match supervise(cmd, prepared, name, begun, true, None, target_lock.as_ref())? {
+        // Do not replay the check whose compiler observations we need.
+        // Preserve already verified dependencies on a wider selection.
+        let start = if !disabled && learn_plans(target_lock.as_ref()) {
+            command::diagnostic_start(&prepared.job, &mut prepared.store)
+        } else {
+            None
+        };
+        return match supervise(
+            cmd,
+            prepared,
+            name,
+            begun,
+            true,
+            start,
+            target_lock.as_ref(),
+        )? {
             Supervised::Ran(code, _) => Ok(code),
             Supervised::Unwatched(cmd) => {
                 drop(target_lock);
@@ -2657,8 +2672,7 @@ fn supervise_once(
     let terminal_out = io::stderr().is_terminal();
     let escaped = target_lock.is_some_and(|t| t.unmarked);
     let learning = learn_plans(target_lock);
-    let record_build =
-        !learning && !escaped && !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
+    let record_build = !escaped && !std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
     if record_build {
         store.count(job.counter("miss"), 1);
     }
@@ -2700,7 +2714,7 @@ fn supervise_once(
             .filter_map(std::env::var_os)
             .filter_map(|said| crate::jobs::named_pipe(&said)),
     );
-    let verify_units = escaped || record_build || job.verify_target_units();
+    let verify_units = escaped || learning || record_build || job.verify_target_units();
     let verified_build = if job.test_build() {
         "test build"
     } else {
@@ -2733,7 +2747,17 @@ fn supervise_once(
         programs_in: cargo_target.map(Path::to_owned),
         mount: None,
         predecessors: Some(crate::cas::Predecessors::new(store.stamps())),
-        recheck: if can_recheck
+        recheck: if learning && let Some(names) = LEARN.get() {
+            crate::why::build_event(
+                name,
+                &format!("learning diagnostic plans for {} package(s)", names.len()),
+            );
+            Some(observe::Recheck::Plans {
+                names,
+                clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
+                verified: command::shared_guards(start.as_ref(), job.clippy_no_deps()),
+            })
+        } else if can_recheck
             && (escaped || job.mixed_target.is_some() || (early && !job.test_build()))
         {
             let paths = command::shared_guards(start.as_ref(), job.clippy_no_deps());
@@ -2746,15 +2770,6 @@ fn supervise_once(
             Some(observe::Recheck::Clippy(command::clippy_guards(
                 start.as_ref(),
             )))
-        } else if learning && let Some(names) = LEARN.get() {
-            crate::why::build_event(
-                name,
-                &format!("learning diagnostic plans for {} package(s)", names.len()),
-            );
-            Some(observe::Recheck::Plans {
-                names,
-                clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
-            })
         } else if early {
             Some(observe::Recheck::Units(command::selection_guards(
                 start.as_ref(),

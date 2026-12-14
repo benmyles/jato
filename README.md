@@ -6,6 +6,20 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## External inputs and build scripts in 0.22.123
+
+If a direct diagnostic or focused test passed after you changed a file included by absolute path outside the checkout, repeat it after upgrading. Earlier versions could reuse a dependency or executable from before that edit, even with test result caching disabled. This includes paths supplied by `include!(env!("TEMPLATE"))`.
+
+Jato now checks the external inputs observed during compilation before using a direct plan. When they change, Cargo takes over. With `jato diag --no-fallback`, exit 2 means the check needs Cargo.
+
+If you restored dependency sources with old timestamps into a checkout with a populated target, repeat any earlier diagnostic that learned a missing plan there. Jato now asks Cargo to recheck dependencies it cannot verify, even when their sources look older than the compiled files.
+
+Tools such as `zig cc` can open a cache index for reading and writing, then leave it untouched. Jato can now save that build when it verifies the same small file before and after the tool runs. It checks the file’s contents, mode, link count and read and write access again before reuse. A tool that changes an index it read still prevents the build from being saved.
+
+Keep the existing target directories and cache. Jato refreshes direct plans, whole builds and build scripts as you use them. Existing compiler results remain available.
+
+One case still needs a fresh Cargo target on this version. If a procedural macro starts reading a new file during a direct check or test, then only that file changes, the direct result can be stale. This can also happen when a macro inspects a path that became a symlink. Use a fresh target for a Cargo check or test before relying on either result.
+
 ## Local dependencies in 0.22.122
 
 If you renamed or removed a local dependency’s library target, repeat any direct diagnostics or focused tests you relied on before upgrading. For example, a dependency can keep its package name while changing `[lib].name`. Earlier versions could still accept a caller that used the old library name, even after Cargo rejected it.

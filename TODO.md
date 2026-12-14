@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- [x] Recheck unverified dependencies when learning a diagnostic plan from a populated target. Exercise an upgrade and a backdated edit after plain Cargo.
+- [ ] Observe inputs introduced during direct compilation. Change a file read by a procedural macro after an edit redirects it to a new path, then check diagnostics and the focused test against clean Cargo.
+
+- [x] Recheck direct tests and diagnostics when a dependency includes a file by absolute path outside the checkout. Verify an edit with test replay disabled.
+- [ ] Measure the cost of checking compiler inputs shared by many packages, including toolchain libraries, before and after switching the toolchain.
+
+- [x] Distinguish a tool opening an index for update from a tool changing it. Check both whole builds and script replay, including direct diagnostics, backdated changes and replacement of the file.
+- [ ] Measure repeat restores with Zig across target directories. Separate changes to the tool index from reads of an existing object that a linker replaces.
+
 - [x] Recheck a path dependency that keeps the same package name and changes its library name. Cover external, excluded and configured patches with direct diagnostics and focused tests.
 - [x] Verify a live external library before a direct test. Change its inputs, follow links to other manifests and check discovery through a workspace member pattern.
 - [ ] Measure how checking local dependency manifests scales when hundreds of workspace dependencies use paths. Keep repeated tests of tiny packages fast.

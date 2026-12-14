@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.123
+
+Direct compiler plans omitted absolute inputs outside the checkout. After adding a compile error to an included file, a focused test ran the old executable and direct diagnostics accepted a dependency. A fresh Cargo build failed. Verify the external observations with the plan, including contents, permissions, link counts, directory listings and missing files. Retire earlier direct plans and verdicts while keeping compiler results.
+
+The upgrade test found a second false pass. When Cargo already had a fresh target, learning a missing diagnostic plan requested new compilations only for the named packages. With an older timestamp on a changed dependency, Cargo kept the old metadata. Require proof for every fingerprint the learning pass uses and save the verified build for later selections. Eight backdated edits now agree with fresh Cargo checks and tests on both new targets and targets upgraded from 0.22.122.
+
+Zig can open its header index read-write on every compile. Compare the entire file’s digest, identity and metadata before and after use. Limit this to single-link regular files outside the target up to 128 KiB, charging all reads against the build’s 4 MiB snapshot budget. Require read and write access when reusing the record. Keep the same condition for direct diagnostics.
+
+One Git fixture invoked Zig 0.16 for aarch64 Linux musl from a build script. Each version ran 12 library test builds across two targets with three header changes, once with an empty tool cache and once with a warm one. The previous code saved 1 of 24 builds. The candidate saved 17. Six declines were actual updates and one involved replacement of an existing object. Every object contained the expected marker.
+
+In a separate 32-module Git fixture, eight alternating test edits per configuration rebuilt two units each. Median times for `test --no-run -j1` were 220.5 ms with plain Cargo, 324.5 ms with the previous observer and 319.5 ms with the candidate. Each configuration used a private target and cache, and every resulting test passed. Rust 1.100.1, Fedora Linux 7.3.4, Btrfs, 64 logical AMD EPYC 9354 processors, one-minute load 47 to 52.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 351 unit tests, 392 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.122
 
 Renaming a patched library could make its old crate name disappear from the local dependency list. A direct check could then trust the old metadata as if it came from the registry. Cargo rejected the same code. Keep the manifest at each declared path with the consumer, verify external manifests Cargo examined during discovery and repeat the rename in an excluded directory, a sibling and a configuration override.
