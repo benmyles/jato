@@ -164,6 +164,11 @@ pub fn pass_diagnostic(cmd: &mut Command) {
 }
 
 #[cfg(target_os = "linux")]
+pub fn is_diagnostic() -> bool {
+    DIAG_DECISION.get().is_some()
+}
+
+#[cfg(target_os = "linux")]
 pub fn join_diagnostic(decision: &str) {
     // Never open the replacement by name alone or start a new report
     // when the inherited token no longer matches.

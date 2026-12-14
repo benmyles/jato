@@ -3619,13 +3619,22 @@ impl Predecessors {
         open: impl FnOnce() -> Option<File>,
     ) -> Option<Digest> {
         use std::sync::atomic::Ordering::Relaxed;
-        // Charge at least one page so even empty files count against
-        // the open limit. An unavailable reservation is just a miss.
-        let left = self.remaining.load(Relaxed);
-        let next = left.checked_sub(reads * (stamp.size as usize).max(4096))?;
-        self.remaining
-            .compare_exchange(left, next, Relaxed, Relaxed)
-            .ok()?;
+        // Reserve every byte we may read, with a one-page minimum per
+        // attempted capture. This bounds the number of stopped opens
+        // even for empty files. A tiny index that the script and build
+        // both recheck need not consume three full pages.
+        let charge = (reads * stamp.size as usize).max(4096);
+        let mut left = self.remaining.load(Relaxed);
+        loop {
+            let next = left.checked_sub(charge)?;
+            match self
+                .remaining
+                .compare_exchange_weak(left, next, Relaxed, Relaxed)
+            {
+                Ok(_) => break,
+                Err(available) => left = available,
+            }
+        }
         hash_snapshot(&self.stamps, open()?, stamp)
     }
 }
@@ -7486,7 +7495,21 @@ mod tests {
         );
         assert_eq!(probes.remaining.load(Relaxed), 12288);
         assert_eq!(worker.capture_update(&roots, &index, stamp), None);
-        assert_eq!(probes.remaining.load(Relaxed), 0);
+        assert_eq!(probes.remaining.load(Relaxed), 8192);
+        let page = Stamp {
+            size: 4096,
+            ..stamp
+        };
+        assert_eq!(worker.capture_update(&roots, &index, page), None);
+        assert_eq!(probes.remaining.load(Relaxed), 8192);
+        let half = Stamp {
+            size: 2048,
+            ..stamp
+        };
+        assert_eq!(worker.capture_update(&roots, &index, half), None);
+        assert_eq!(probes.remaining.load(Relaxed), 2048);
+        assert_eq!(worker.capture_update(&roots, &index, stamp), None);
+        assert_eq!(probes.remaining.load(Relaxed), 2048);
         fs::create_dir(&target).unwrap();
         fs::write(target.join("previous"), b"first").unwrap();
         symlink(&target, &index).unwrap();

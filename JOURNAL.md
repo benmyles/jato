@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.128
+
+A backdated type error in an excluded dependency passed a Cargo diagnostic twice with whole builds disabled. A clean check failed with E0308. Verify fresh units on Cargo diagnostics, including when early rechecks are disabled. In an isolated Git workspace, dropping only the three chrono-tz 0.10.4 plan records left three consecutive Clippy fallbacks on a verified build. Asking about the library Cargo actually selected recovered it in one pass. After editing a caller, the candidate rechecked one fingerprint and the next two diagnostics ran directly. The regression covers two patched libraries and a renamed dependency.
+
+Bound snapshot attempts by charging at least one page per file and every potential byte read. Lock the existing inner Cargo profiles before keeping a nested script’s verified outputs. A header probe now gave the same results as plain Cargo on a repeat, after editing the outer program, after changing the header and with an empty target.
+
+Measured two alternating pairs of private Git workspaces on Linux x86_64 Btrfs, EPYC 9354, 64 logical CPUs, sampled load 67–104. Compared optimized Jato built with Rust 1.100.1, LTO off, 16 codegen units. Each release build used nightly-2026-11-14 and Zig 0.16.0 for 184 C files per musl target, x86_64 and AArch64 in parallel. All 368 prewarmed index files stayed unchanged. Verified all markers in the native program’s output and the Arm binary. First builds took 13.95 and 24.42 s before the change, 17.75 and 23.52 s after. Unchanged repeats took 18.03 and 14.27 s before and 0.13 and 0.35 s after. Both versions still run Cargo. A native header edit that reads and replaces an object can still prevent recording.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 360 unit tests, 404 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.127
 
 An inconsistent metadata record passed the live artifact lookup with a different dependency stem. Reproduced this with a synthetic record and fixed both binary and JSON decoding. During a Clippy check, skip unrelated ordinary compiler plans before looking up their files. Rank every matching variant as before. Reuse the stamp from a source file's attribute check within a single lookup when a digest is available. A linked file, a different path spelling and an unsaved editor buffer each have a separate check.

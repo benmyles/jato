@@ -251,6 +251,36 @@ impl ToolWindow {
 }
 
 impl Access {
+    /// Opening a file read-write need not change it. If the metadata
+    /// still matches, explain which evidence was missing.
+    pub(crate) fn read_write_decline(
+        &self,
+        writer: &str,
+        path: &Path,
+        now: &std::io::Result<std::fs::Metadata>,
+        report: &Report,
+    ) -> String {
+        if self.updated
+            && !self.created
+            && !self.removed
+            && let Some(stamp) = self.stamp
+            && now
+                .as_ref()
+                .is_ok_and(|m| m.is_file() && Stamp::of(m) == stamp)
+        {
+            let reason = if report.predecessors.contains_key(&stamp) {
+                "could not confirm the file stayed unchanged"
+            } else {
+                "no initial digest for comparison"
+            };
+            return format!(
+                "{writer} read {} and opened it for update ({reason})",
+                path.display()
+            );
+        }
+        format!("{writer} changed {}, which had been read", path.display())
+    }
+
     /// A script can create a file without probing it, then remove it.
     /// A hit must not leave an earlier file at that name.
     pub fn temporary_output(&self, now: &std::io::Result<std::fs::Metadata>) -> bool {
@@ -2813,7 +2843,12 @@ mod imp {
                     names, verified, ..
                 } => {
                     return (!verified.contains(rel)
-                        || plan_package(rel).is_some_and(|name| names.contains(name)))
+                        || plan_package(rel).is_some_and(|name| names.contains(name))
+                        // Library checks use the real crate name, including
+                        // an excluded, renamed or hyphenated path dependency.
+                        || rel.file_name().and_then(|n| n.to_str())
+                            .and_then(|n| n.strip_prefix("dep-lib-"))
+                            .is_some_and(|name| names.contains(name)))
                         && crate::command::profile_marker(path, target);
                 }
             };

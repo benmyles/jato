@@ -806,10 +806,7 @@ pub fn record(
                 });
             }
             if access.read {
-                return Err(format!(
-                    "it changed {}, which had been read",
-                    path.display()
-                ));
+                return Err(access.read_write_decline("it", path, &now, report));
             }
             if access.updated && !access.created && now.as_ref().is_ok_and(|m| !m.is_dir()) {
                 return Err(format!("it modified {}", path.display()));

@@ -3849,6 +3849,90 @@ fn retry_cleanup_never_follows_a_build_script_outside_the_target() {
 }
 
 #[test]
+fn a_large_native_build_verifies_every_small_index_opened_for_update() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let indexes = p.temp.path().join("indexes");
+    for i in 0..384 {
+        write(indexes.join(i.to_string()), "A");
+    }
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}",env!("TOTAL")); }"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,fs,io::{Read,Seek,Write},path::PathBuf};
+fn main() {
+    let dir = PathBuf::from(env::var_os("INDEXES").unwrap());
+    let mut total = 0;
+    for i in 0..384 {
+        let path = dir.join(i.to_string());
+        let mut index = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let mut byte = [0];
+        index.read_exact(&mut byte).unwrap();
+        total += u32::from(byte[0]);
+        if i == 383 && env::var_os("CHANGE_LAST_INDEX").is_some() {
+            index.rewind().unwrap();
+            index.write_all(b"Z").unwrap();
+        }
+    }
+    println!("cargo:rerun-if-env-changed=CHANGE_LAST_INDEX");
+    println!("cargo:rustc-env=TOTAL={total}");
+}"#,
+    );
+    let log = p.temp.path().join("index-check.log");
+    let run = |change, expected| {
+        write(&log, "");
+        let mut cmd = p.command();
+        cmd.env("JATO_LOG", &log)
+            .env("JATO_CACHE_SCRIPTS", "1")
+            .env("JATO_SEED", "0")
+            .env("INDEXES", &indexes)
+            .env_remove("CHANGE_LAST_INDEX")
+            .args(["build", "-p", "app"]);
+        if change {
+            cmd.env("CHANGE_LAST_INDEX", "1");
+        }
+        success(&mut cmd);
+        let out = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(out.stdout, format!("{expected}").as_bytes());
+    };
+    let base = 384 * 65;
+    run(false, base);
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    p.clean();
+    run(false, base);
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    let last = indexes.join("383");
+    write(&last, "B");
+    make_old(&last);
+    p.clean();
+    run(false, base + 1);
+    assert_eq!(p.count("build_hit"), 1);
+    let before = p.count("build_stored");
+    p.clean();
+    run(true, base + 1);
+    assert_eq!(fs::read(&last).unwrap(), b"Z");
+    assert_eq!(p.count("build_stored"), before);
+    // The bound on a single initial read stays in effect. With no
+    // initial digest, report the missing evidence.
+    fs::write(&last, vec![b'A'; 128 * 1024 + 1]).unwrap();
+    p.clean();
+    run(false, base);
+    assert_eq!(p.count("build_stored"), before);
+    let why = fs::read_to_string(log).unwrap();
+    assert!(
+        why.lines().any(|line| line.contains("[cargo] not stored:")
+            && line.contains("indexes/383")
+            && line.contains("no initial digest")),
+        "{why}"
+    );
+}
+
+#[test]
 fn a_script_can_read_an_existing_tool_index_opened_for_update() {
     if !observes() {
         return;
@@ -4822,6 +4906,104 @@ fn main() {
     );
     success(p.command().args(["build", "-p", "app"]));
     assert_eq!(fs::read_to_string(p.root.join(config)).unwrap(), contents);
+}
+
+#[test]
+fn a_nested_script_keeps_its_generated_header_only_in_the_verified_live_target() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner']\n",
+        );
+        write(
+            p.root.join("inner/Cargo.toml"),
+            "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        let header = p.root.join("inner/header");
+        write(&header, "one");
+        write(
+            p.root.join("inner/build.rs"),
+            r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("probe/name.h");
+    let existed = path.exists();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let name = fs::read_to_string("header").unwrap();
+    fs::write(&path, format!("{name}:{existed}")).unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=header");
+}"#,
+        );
+        write(
+            p.root.join("inner/src/main.rs"),
+            r#"fn main() { print!("{}",include_str!(concat!(env!("OUT_DIR"),"/probe/name.h"))); }"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,path::PathBuf,process::Command};
+fn main() {
+    let target = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("target/tools/native");
+    let status = Command::new(env::var_os("CARGO").unwrap())
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["build","--locked","--release","-p","inner","--target-dir"]).arg(&target)
+        .status().unwrap();
+    assert!(status.success());
+    let child = Command::new(target.join("release/inner")).output().unwrap();
+    assert!(child.status.success());
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(child.stdout).unwrap());
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=inner/header");
+}"#,
+        );
+        let main = p.root.join("src/main.rs");
+        write(&main, r#"fn main() { print!("{}",env!("CARRIED")); }"#);
+        let log = p.temp.path().join("nested.log");
+        let run = |expected: &[u8]| {
+            write(&log, "");
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", &log)
+                    .args(["build", "-p", "app"]),
+            );
+            let out = success(&mut Command::new(p.root.join("target/debug/app")));
+            assert_eq!(
+                out.stdout,
+                expected,
+                "scripts={scripts}\n{}",
+                fs::read_to_string(&log).unwrap()
+            );
+        };
+        run(b"one:false");
+        assert_eq!(
+            p.count("build_stored"),
+            1,
+            "{}",
+            fs::read_to_string(&log).unwrap()
+        );
+        let continued = p.count("build_continued");
+        run(b"one:false");
+        assert!(
+            p.count("build_continued") > continued,
+            "{}",
+            fs::read_to_string(&log).unwrap()
+        );
+        write(
+            &main,
+            r#"fn main() { print!("outer:{}",env!("CARRIED")); }"#,
+        );
+        run(b"outer:one:false");
+        write(&header, "two");
+        make_old(&header);
+        run(b"outer:two:true");
+        run(b"outer:two:true");
+        p.clean();
+        run(b"outer:two:false");
+    }
 }
 
 #[test]
@@ -19234,7 +19416,10 @@ fn diag_refreshes_fresh_workspace_plans_in_bounded_batches() {
     if !observes() || !has_git() {
         return;
     }
-    let p = Project::new();
+    // Only a verified starting build justifies keeping Cargo's fresh
+    // metadata after the workspace guard changes. Unit-only diagnostics
+    // have to check those fingerprints again.
+    let p = Project::whole();
     let work = p.temp.path().join("workspace");
     let manifest = "[workspace]\nresolver='2'\nmembers=['leaf*']\n";
     write(work.join("Cargo.toml"), manifest);
@@ -19250,7 +19435,7 @@ fn diag_refreshes_fresh_workspace_plans_in_bounded_batches() {
     git(&work, &["add", "."]);
     git(&work, &["commit", "-qm", "initial"]);
     let cmd = || p.command_in(&work);
-    success(cmd().args(["check", "--workspace", "-q"]));
+    success(cmd().args(["check", "--workspace", "--message-format=json"]));
     // A guard changed, but Cargo has no new compiler invocations. Each
     // verified rmeta still has to refresh the plan in this checkout.
     write(
@@ -25151,6 +25336,124 @@ fn bdd_connect() {
             && line.contains("it used the network")),
         "jato why must report unobserved run and reason:\n{why}"
     );
+}
+
+#[test]
+fn a_cargo_diagnostic_checks_fresh_dependencies_with_only_unit_records() {
+    if !observes() {
+        return;
+    }
+    for early in ["0", "1"] {
+        let p = Project::new();
+        let dep = p.root.join("leaf/src/lib.rs");
+        write(&dep, "pub fn value() -> i32 { 11 }");
+        success(
+            p.command_with(env!("CARGO").as_ref(), &p.root)
+                .args(["check", "-p", "app"]),
+        );
+        write(&dep, "pub fn value() -> i32 { false }");
+        make_old(&dep);
+        let result = output_retry_etxtbsy(
+            p.command()
+                .env("JATO_EARLY_RECHECK", early)
+                .args(["diag", "--check", "--json", "-p", "app"]),
+        );
+        let v: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{v}");
+        assert_eq!(v["compiler_check"], "failed", "{v}");
+        assert!(v.to_string().contains("E0308"), "{v}");
+        assert_eq!(p.count("build_stored"), 0);
+    }
+}
+
+#[test]
+fn diag_relearns_a_fresh_excluded_dependency_by_library_name() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    for clippy in [false, true] {
+        let p = Project::new();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['client','calendar']\nexclude=['vendor/zones', 'vendor/trace']\n[patch.crates-io]\nzone-table={path='vendor/zones'}\ntrace-tools={path='vendor/trace'}\n",
+        );
+        for name in ["client", "calendar"] {
+            write(
+                p.root.join(name).join("Cargo.toml"),
+                &format!(
+                    "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlocal={{ package='zone-table', version='0.10' }}\ntrace-tools='1'\n"
+                ),
+            );
+            write(
+                p.root.join(name).join("src/lib.rs"),
+                "pub fn value()->i32 { local::offset()+trace_tools::trace() }",
+            );
+        }
+        write(
+            p.root.join("vendor/trace/Cargo.toml"),
+            "[package]\nname='trace-tools'\nversion='1.0.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("vendor/trace/src/lib.rs"),
+            "pub fn trace()->i32 { 0 }",
+        );
+        let vendor = p.root.join("vendor/zones");
+        write(
+            vendor.join("Cargo.toml"),
+            "[package]\nname='zone-table'\nversion='0.10.4'\nedition='2021'\n[lib]\nname='chrono_tz'\n",
+        );
+        write(vendor.join("build.rs"), "fn main() {}");
+        let src = vendor.join("src/lib.rs");
+        write(&src, "pub fn offset()->i32 { 1 }");
+        let tool = if clippy { "clippy" } else { "check" };
+        success(
+            p.command_with(env!("CARGO").as_ref(), &p.root)
+                .args([tool, "-p", "calendar"]),
+        );
+        success(p.command().args([tool, "-p", "client"]));
+        let diag = || {
+            let mut cmd = p.command();
+            cmd.args(["diag", "--json", "client/src/lib.rs"]);
+            if clippy {
+                cmd.arg("--clippy");
+            }
+            cmd
+        };
+        let skipped = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        assert_eq!(skipped.status.code(), Some(2), "{skipped:?}");
+        let v: Value = serde_json::from_slice(&skipped.stdout).unwrap();
+        assert_eq!(v["upstream_crate"], "chrono_tz", "{v}");
+        assert_eq!(v["upstream_reason"], "direct_artifact", "{v}");
+        assert_eq!(v["upstream_count"], 2, "{v}");
+        if !clippy {
+            // Keeping the old timestamp must not let an invalid dependency pass.
+            write(&src, "pub fn offset()->i32 { false }");
+            make_old(&src);
+            for early in ["1", "0"] {
+                let out = output_retry_etxtbsy(diag().env("JATO_EARLY_RECHECK", early));
+                let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{v}");
+                assert_eq!(v["compiler_check"], "failed", "{v}");
+                assert!(v.to_string().contains("E0308"), "{v}");
+            }
+            write(&src, "pub fn offset()->i32 { 2 }");
+            make_old(&src);
+        }
+        let first = success(&mut diag());
+        let v: Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert_eq!(v["upstream_crate"], "chrono_tz", "{v}");
+        let next = success(diag().arg("--no-fallback"));
+        let v: Value = serde_json::from_slice(&next.stdout).unwrap();
+        assert_eq!(
+            v["source"],
+            if clippy {
+                "clippy-direct"
+            } else {
+                "rustc-direct"
+            },
+            "{v}"
+        );
+    }
 }
 
 #[test]

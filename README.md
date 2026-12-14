@@ -6,6 +6,14 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Missing library plans and native builds in 0.22.128
+
+If an earlier `jato diag` passed after you restored dependency sources with older timestamps and used `JATO_WHOLE_BUILDS=0`, repeat that check. Cargo could keep an old dependency when Jato lacked its compiler record. Jato now verifies Cargo’s freshness decisions on diagnostic fallbacks and `diag --check`, including in compiler-only mode.
+
+A warm target can have all the outputs it needs but lack a diagnostic plan for a library. On the next fallback Jato asks Cargo to revisit the affected libraries, including excluded path overrides. This also works for a renamed crate. Other verified dependencies can stay fresh. The normal package and feature selection still belongs to Cargo.
+
+Tools such as Zig can open hundreds of small index files for update without changing their contents. Jato can verify more of those files within the same 4 MiB read budget. For a nested Cargo build, a generated header that was missing during the first script probe can stay in place on a repeat of the same command. Jato checks the previous run and the retained files while holding the relevant Cargo profile locks. A changed index or a busy target still prevents that reuse.
+
 ## Faster dependency checks in 0.22.127
 
 When Clippy uses a local dependency compiled by rustc, `jato diag --clippy --no-deps` checks the ordinary compiler records for the exact artifacts it needs. It still checks the dependencies of those artifacts and keeps the requested packages under Clippy. An inconsistent artifact name disqualifies a record.
@@ -731,7 +739,7 @@ For a slow direct check, set `JATO_LOG` to a private absolute filename. The `[di
 
 When a direct check or test restores a missing generated file, Jato verifies the recorded inputs from that `OUT_DIR` in a private directory. A private mount shows rustc those files at Cargo’s original path. Both `OUT_DIR` and `cargo:rustc-env` keep their original values. This leaves the live target untouched. If the private view would hide a live file, the original directory does not exist yet, or mounts are unavailable (including with `JATO_MOUNT=0`), Jato asks Cargo to build. In a fresh worktree, tests that need generated files can therefore require Cargo on their first run. With `diag --no-fallback`, it reports why and exits 2.
 
-`missing upstream workspace CheckPlan` means Jato could not verify a workspace dependency for this check. An existing metadata file may describe an older revision. When Jato can identify the crate, the incomplete text report names it and JSON includes `upstream_crate` alongside the same `fallback_reason`, including when a Cargo fallback runs. To obtain a verdict and let Jato record the required compilation, repeat the same diagnostic command without `--no-fallback` when Cargo and its build scripts may run. A compatible verified plan from another worktree can also supply the dependency.
+`missing upstream workspace CheckPlan` means Jato could not verify a workspace dependency for this check. An existing metadata file may describe an older revision. When Jato can identify the crate, the incomplete text report names it and JSON includes `upstream_crate` alongside the same `fallback_reason`, including when a Cargo fallback runs. The `upstream_reason` field identifies the failing check. For missing library plans, `upstream_count` counts the distinct requested libraries. To obtain a verdict and let Jato record the required compilation, repeat the same diagnostic command without `--no-fallback` when Cargo and its build scripts may run. A compatible verified plan from another worktree can also supply the dependency.
 
 Jato 0.22.44 also names the package and target whose diagnostic plan failed verification. JSON includes `guard_package`, `guard_crate` and `guard_target_kind` alongside `guard_path`. The plan can belong to a dependency. A clean `Cargo.lock` can differ from the one that plan recorded, even after a successful build of another target.
 

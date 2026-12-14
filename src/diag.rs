@@ -5075,12 +5075,16 @@ struct GuardMismatch {
 enum PlanRecovery {
     Selected,
     Only(BTreeSet<String>),
+    // A dependency need not be in Cargo's primary package selection.
+    // Ask about its library fingerprint only when Cargo selects it.
+    Libraries(Vec<String>),
 }
 
 impl PlanRecovery {
     fn names<'a>(&'a self, selected: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         match self {
             Self::Selected => selected.collect(),
+            Self::Libraries(names) => names.iter().map(String::as_str).collect(),
             Self::Only(missing) => selected.filter(|name| missing.contains(*name)).collect(),
         }
     }
@@ -5090,6 +5094,7 @@ struct DiagFallback {
     recovery: Option<PlanRecovery>,
     reason: &'static str,
     upstream_crate: Option<String>,
+    upstream_reason: Option<&'static str>,
     missing_dependency: Option<PathBuf>,
     guard: Option<Box<GuardMismatch>>,
     compiler: Option<Box<CompilerFailure>>,
@@ -5119,6 +5124,7 @@ impl DiagFallback {
             reason,
             recovery: None,
             upstream_crate: None,
+            upstream_reason: None,
             missing_dependency: None,
             guard: None,
             compiler: None,
@@ -5135,6 +5141,12 @@ impl DiagFallback {
         }
         if let Some(name) = &self.upstream_crate {
             text.push_str(&format!(" upstream_crate={name}"));
+        }
+        if let Some(reason) = self.upstream_reason {
+            text.push_str(&format!(" upstream_reason={reason}"));
+        }
+        if let Some(PlanRecovery::Libraries(names)) = &self.recovery {
+            text.push_str(&format!(" upstream_count={}", names.len()));
         }
         if let Some(guard) = &self.guard {
             text.push_str(&format!(
@@ -5155,6 +5167,12 @@ impl DiagFallback {
         }
         if let Some(name) = &self.upstream_crate {
             payload["upstream_crate"] = json!(name);
+        }
+        if let Some(reason) = self.upstream_reason {
+            payload["upstream_reason"] = json!(reason);
+        }
+        if let Some(PlanRecovery::Libraries(names)) = &self.recovery {
+            payload["upstream_count"] = json!(names.len());
         }
         if let Some(guard) = &self.guard {
             payload["guard_path"] = json!(guard.path.to_string_lossy());
@@ -5183,9 +5201,14 @@ impl DirectOutcome {
         })
     }
 
-    fn unverified_upstream(name: Option<&str>) -> Self {
+    fn unverified_upstream(name: Option<&str>, reason: &'static str) -> Self {
         Self::Fallback(DiagFallback {
             upstream_crate: name.map(str::to_owned),
+            upstream_reason: Some(reason),
+            recovery: Some(match name {
+                None | Some("local path dependency") => PlanRecovery::Selected,
+                Some(lib) => PlanRecovery::Libraries(vec![lib.to_owned()]),
+            }),
             ..DiagFallback::new("missing upstream workspace CheckPlan")
         })
     }
@@ -7359,6 +7382,11 @@ fn try_direct_diag(
     let mut closure: BTreeSet<usize> = selected.clone();
     let mut rev_deps: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut walk: Vec<usize> = selected.iter().copied().collect();
+    // One Cargo selection can recover many absent dependency plans.
+    // Report a stable first cause. Deduplicate transitive
+    // checks shared by multiple consumers of the same local library.
+    let mut missing = BTreeMap::new();
+    let mut examined = HashSet::new();
     while let Some(idx) = walk.pop() {
         let mut seen_up: HashSet<usize> = HashSet::new();
         for ext in &plans[idx].externs {
@@ -7374,7 +7402,11 @@ fn try_direct_diag(
                 || artifact_crate_name(&ext.target_rel)
                     .is_some_and(|(_, name)| is_workspace_crate(name))
             {
-                return Ok(DirectOutcome::unverified_upstream(Some(&ext.name)));
+                // An extern alias can differ from both the package and
+                // the library name Cargo used in its freshness marker.
+                let lib = artifact_crate_name(&ext.target_rel)
+                    .map_or(ext.name.as_str(), |(_, name)| name);
+                missing.insert(lib, "direct_artifact");
             }
         }
         for dep in &plans[idx].target_deps {
@@ -7387,7 +7419,10 @@ fn try_direct_diag(
                     if closure.insert(up_idx) {
                         walk.push(up_idx);
                     }
-                } else if is_workspace_crate(cname) {
+                } else if is_workspace_crate(cname)
+                    && !missing.contains_key(cname)
+                    && examined.insert(cname)
+                {
                     // For a transitive `target_deps`-only crate (typically a
                     // vendored/patched crate behind a crates.io dep like
                     // `tracing -> vendor/tracing-core`), only fall back when
@@ -7404,11 +7439,22 @@ fn try_direct_diag(
                                 && plan_sources_changed(p, workspace_root, stamps, editor_buffers)
                         });
                     if cname_dirty {
-                        return Ok(DirectOutcome::unverified_upstream(Some(cname)));
+                        missing.insert(cname, "transitive_artifact");
                     }
                 }
             }
         }
+    }
+
+    if let Some((&name, &reason)) = missing.first_key_value() {
+        return Ok(DirectOutcome::Fallback(DiagFallback {
+            upstream_crate: Some(name.to_owned()),
+            upstream_reason: Some(reason),
+            recovery: Some(PlanRecovery::Libraries(
+                missing.into_keys().map(str::to_owned).collect(),
+            )),
+            ..DiagFallback::new("missing upstream workspace CheckPlan")
+        }));
     }
 
     if let Some(declared) = local_crates.get()
@@ -7420,7 +7466,10 @@ fn try_direct_diag(
             closure.iter().map(|&i| plans[i]),
         )
     {
-        return Ok(DirectOutcome::unverified_upstream(Some(&name)));
+        return Ok(DirectOutcome::unverified_upstream(
+            Some(&name),
+            "external_path",
+        ));
     }
 
     // Validate structural guards across the entire workspace closure (including
@@ -7660,6 +7709,7 @@ fn try_direct_diag(
                     store.count("unverified_ws_dep_fallback", 1);
                     return Ok(DirectOutcome::unverified_upstream(
                         artifact_crate_name(&dep.rel_path).map(|(_, name)| name),
+                        "unverified_artifact",
                     ));
                 } else {
                     let is_ws = artifact_crate_name(&dep.rel_path)
@@ -7681,6 +7731,7 @@ fn try_direct_diag(
                     store.count("unverified_ws_dep_fallback", 1);
                     return Ok(DirectOutcome::unverified_upstream(
                         artifact_crate_name(&mat_rel).map(|(_, name)| name),
+                        "conflicting_digests",
                     ));
                 }
                 continue;
@@ -7700,6 +7751,7 @@ fn try_direct_diag(
                 store.count("unverified_ws_dep_fallback", 1);
                 return Ok(DirectOutcome::unverified_upstream(
                     artifact_crate_name(&dep.rel_path).map(|(_, name)| name),
+                    "missing_live_artifact",
                 ));
             }
             // Cold worktree or missing dep: materialize directly from CAS via reflink!
@@ -10236,7 +10288,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     store.count(fallback_counter(fallback.reason), 1);
                     crate::command::log(
                         "diag",
-                        format_args!("Cargo fallback: {}", fallback.reason),
+                        format_args!("Cargo fallback: {}", fallback.summary()),
                     );
                     Some(fallback)
                 }

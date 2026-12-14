@@ -2,11 +2,17 @@
 
 ## Unreleased
 
+- [x] Recover missing library plans in a single Cargo fallback. Exercise excluded dependencies with different package names, aliases and library names and a backdated type error with whole builds disabled.
+- [x] Verify small read-write indexes within the observation budget. Change the last of 384 files and test the per-file limit.
+- [x] Keep original absence checks when continuing a nested build in its own target. Check both script modes, crossed host and target profiles, a busy or absent lock, a symlink and a changed input.
+- [ ] Measure library plan recovery on larger checkouts. Count the requested libraries, fingerprints rechecked, primary Clippy plans and direct checks on the following edit.
+- [ ] Investigate the next refusal after a native header edit. Distinguish real reads of an old object from probes of a name the tool replaces. Keep changed inputs out of the cache.
+- [ ] Compare index sync and commit times on a loaded filesystem after grouping writes. A writeback hint shifted stalls to individual commits on a private Btrfs fixture.
+
 - [x] Restrict Clippy's secondary lookup to the missing rustc artifacts. Exercise two libraries of the same name, a patched dependency, a live metadata rescue and a missing lockfile.
 - [x] Reject a diagnostic plan whose dependency stem disagrees with the filename. Cover binary and legacy records.
 - [x] Reuse source stamps from attribute checks within one lookup. Check symlinks, exact path spellings, edits between commands and unsaved buffers.
 - [ ] Measure direct checks on large workspaces after upgrade. Separate initial plan loading, secondary selection, compiler time and fallback reasons.
-- [ ] Find out when a nested Cargo build can keep a verified script output that was absent during a probe. Exercise a cross target under the main target, Cargo's profile locks, a changed header and an independently running child build.
 
 - [x] Share the index writer among small publications already waiting in a build. Exercise successful and failed transactions, shared files, plans, script records, replacement of old objects and a full group.
 - [x] Skip busy admission locks when sampling permit usage. Leave live tickets alone and keep the other queue's counts available.

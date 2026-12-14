@@ -2077,7 +2077,11 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             }
             // The unobserved path cannot tell that Cargo is about to
             // reuse an unlinted dependency as a primary package.
-            Err(reason) if job.clippy_no_deps() || !command::leave_to_cargo(reason) => {
+            Err(reason)
+                if job.clippy_no_deps()
+                    || crate::why::is_diagnostic()
+                    || !command::leave_to_cargo(reason) =>
+            {
                 crate::why::build_event(
                     name,
                     &format!("verifying the populated target ({reason})"),
@@ -2726,7 +2730,14 @@ fn supervise_once(
             .filter_map(std::env::var_os)
             .filter_map(|said| crate::jobs::named_pipe(&said)),
     );
-    let verify_units = escaped || learning || record_build || job.verify_target_units();
+    // A diagnostic fallback must verify even fresh Cargo inputs.
+    // A backdated change can otherwise pass whenever the observer
+    // has no whole-build record, including with early checks disabled.
+    let verify_units = escaped
+        || learning
+        || record_build
+        || job.verify_target_units()
+        || crate::why::is_diagnostic();
     let verified_build = if job.test_build() {
         "test build"
     } else {

@@ -145,6 +145,43 @@ impl Drop for CargoLocks {
     }
 }
 
+/// Inner Cargo targets can be several levels down in a project-specific
+/// directory. Their names come from observed files. Do not create anything
+/// there or follow a replaced directory while deciding whether to trust it.
+pub(crate) struct NestedProfiles {
+    profiles: BTreeSet<PathBuf>,
+    _locks: CargoLocks,
+}
+
+impl NestedProfiles {
+    pub(crate) fn lock(target: &Path, profiles: BTreeSet<PathBuf>) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let root = crate::target_cleanup::Target::open(target)?;
+        let mut held = CargoLocks::default();
+        for profile in &profiles {
+            let dir = root.directory(&target.join(profile))?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dir.anchored().join(".cargo-lock"))?;
+            let meta = lock.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(io::Error::other("invalid nested Cargo lock"));
+            }
+            lock.try_lock().map_err(io::Error::from)?;
+            held.0.push(lock);
+        }
+        Ok(Self {
+            profiles,
+            _locks: held,
+        })
+    }
+
+    pub(crate) fn contains(&self, profile: &Path) -> bool {
+        self.profiles.contains(profile)
+    }
+}
+
 impl Profiles {
     pub fn new<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
         Self(paths.filter_map(profile).map(Path::to_owned).collect())
@@ -219,6 +256,43 @@ impl Profiles {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn nested_profiles_only_lock_existing_regular_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let host = PathBuf::from("tools/inner/release");
+        let cross = PathBuf::from("tools/inner/triple/release");
+        let lock = || NestedProfiles::lock(&target, BTreeSet::from([host.clone(), cross.clone()]));
+        fs::create_dir_all(target.join(&host)).unwrap();
+        let a = target.join(&host).join(".cargo-lock");
+        let b = target.join(&cross).join(".cargo-lock");
+        assert!(lock().is_err());
+        assert!(!a.exists());
+        let host_lock = File::create_new(&a).unwrap();
+        assert!(lock().is_err());
+        assert!(!b.parent().unwrap().exists());
+        fs::create_dir_all(b.parent().unwrap()).unwrap();
+        let other = File::create_new(&b).unwrap();
+        other.try_lock().unwrap();
+        assert!(lock().is_err());
+        host_lock.try_lock().unwrap();
+        host_lock.unlock().unwrap();
+        other.unlock().unwrap();
+        let held = lock().unwrap();
+        assert!(held.contains(&host) && held.contains(&cross));
+        assert!(host_lock.try_lock().is_err() && other.try_lock().is_err());
+        drop(held);
+        fs::remove_file(&b).unwrap();
+        symlink(&a, &b).unwrap();
+        assert!(lock().is_err());
+        fs::remove_file(&b).unwrap();
+        let moved = temp.path().join("elsewhere");
+        fs::rename(b.parent().unwrap(), &moved).unwrap();
+        File::create_new(moved.join(".cargo-lock")).unwrap();
+        symlink(moved, b.parent().unwrap()).unwrap();
+        assert!(lock().is_err());
+    }
 
     #[test]
     fn a_mixed_target_stays_mixed_even_without_a_new_successful_build() {

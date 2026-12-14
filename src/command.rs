@@ -1874,7 +1874,7 @@ pub fn verify_live_run<T>(
             if manifest.decode_tail(&tail).is_err() {
                 continue;
             }
-            let existing = existing_script_paths(job, store, &mut manifest);
+            let existing = existing_script_paths(job, store, &mut manifest, None);
             if script_paths_stamp(&job.roots, &manifest, &existing) != Some(expected)
                 || manifest.holds(&mut here, store).is_err()
             {
@@ -2714,8 +2714,13 @@ fn script_outputs(manifest: &Manifest) -> HashSet<u32> {
 /// Match a generated file to Cargo's script run in either top-level
 /// layout. A nested Cargo inside OUT_DIR has no lock of its own here.
 fn script_run_dir(rel: &Path) -> Option<PathBuf> {
+    script_dir_at(rel, crate::target_lock::profile(rel)?)
+}
+
+/// The script directory is meaningful relative to a locked profile.
+/// A profile can be deeper when a build script invokes Cargo itself.
+fn script_dir_at(rel: &Path, profile: &Path) -> Option<PathBuf> {
     use std::path::Component::Normal;
-    let profile = crate::target_lock::profile(rel)?;
     let mut tail = rel
         .strip_prefix(profile)
         .ok()?
@@ -4123,13 +4128,66 @@ fn script_paths_stamp(roots: &Roots, manifest: &Manifest, existing: &[usize]) ->
     Some(*h.finalize().as_bytes())
 }
 
+/// Only consider deeper OUT_DIRs for a live continuation of this exact
+/// command. Lock every inner profile with observed compilation fingerprints,
+/// including host tools of a cross build. A busy or missing lock leaves
+/// their freshness entirely to Cargo.
+fn nested_script_locks(
+    job: &Job,
+    manifest: &Manifest,
+    reuse: Reuse,
+) -> std::result::Result<Option<crate::target_lock::NestedProfiles>, &'static str> {
+    use crate::target_lock::{NestedProfiles, profile};
+    if reuse == Reuse::Other
+        || !manifest.inputs.iter().any(|i| {
+            i.root == roots::TARGET
+                && i.state == State::RequiresAbsence
+                && profile(&i.path).is_none()
+                && i.path.components().any(|c| c.as_os_str() == "build")
+        })
+    {
+        return Ok(None);
+    }
+    let mut profiles = BTreeSet::new();
+    for output in &manifest.outputs {
+        if output.root == roots::TARGET
+            && let Some((dir, _)) = cargo_dep_unit(&output.path)
+            && profile(&output.path).is_none()
+            && dir.components().count() > 2
+        {
+            profiles.insert(dir.to_owned());
+            if profiles.len() > 32 {
+                return Err("left_to_cargo_locked");
+            }
+        }
+    }
+    if profiles.is_empty() {
+        return Ok(None);
+    }
+    let target = job.roots.path(roots::TARGET).ok_or("left_to_cargo_other")?;
+    NestedProfiles::lock(target, profiles)
+        .map(Some)
+        .map_err(|e| {
+            log(
+                job.name(),
+                format_args!("leaving a nested target to Cargo: {e}"),
+            );
+            "left_to_cargo_locked"
+        })
+}
+
 /// Cargo can keep a script's previous run in this target. Its generated
 /// headers and their parents now exist, even if the script required their
 /// absence. Only consider paths that script made, with its own run marker.
 /// Callers recheck exact output contents and modes and put the original
 /// conditions back before carrying the record forward. Never use this
 /// exception to restore a build.
-fn existing_script_paths(job: &Job, store: &mut Store, manifest: &mut Manifest) -> Vec<usize> {
+fn existing_script_paths(
+    job: &Job,
+    store: &mut Store,
+    manifest: &mut Manifest,
+    nested: Option<&crate::target_lock::NestedProfiles>,
+) -> Vec<usize> {
     let mut existing = Vec::new();
     let Some(target) = job.roots.path(roots::TARGET) else {
         return existing;
@@ -4148,7 +4206,20 @@ fn existing_script_paths(job: &Job, store: &mut Store, manifest: &mut Manifest) 
             {
                 continue;
             }
-            let Some(dir) = script_run_dir(&input.path) else {
+            let (dir, inner) = if let Some(dir) = script_run_dir(&input.path) {
+                (dir, false)
+            } else if let Some(profiles) = nested
+                && let Some(dir) = input.path.ancestors().skip(1).find_map(|p| {
+                    let parent = p.parent()?;
+                    if p.file_name()? == "build" && profiles.contains(parent) {
+                        script_dir_at(&input.path, parent)
+                    } else {
+                        None
+                    }
+                })
+            {
+                (dir, true)
+            } else {
                 continue;
             };
             let Some(Some(marker)) = markers
@@ -4182,6 +4253,18 @@ fn existing_script_paths(job: &Job, store: &mut Store, manifest: &mut Manifest) 
                 generated
             });
             if generated.get(input.path.as_path()) != Some(&meta.is_dir())
+                // The enclosing script can own both writes. When Cargo
+                // started a tracked child script, Cargo owns its marker
+                // and the child itself must belong to a locked profile.
+                || (inner && generated.get(marker.path.as_path()) != Some(&false) && !{
+                    let program = &manifest.outputs[script.program as usize];
+                    program.root == roots::TARGET && nested.is_some_and(|profiles| {
+                        program.path.ancestors().skip(1).any(|p| {
+                            p.file_name() == Some(OsStr::new("build"))
+                                && p.parent().is_some_and(|dir| profiles.contains(dir))
+                        })
+                    })
+                })
                 || !*checked
                     .entry(&marker.path)
                     .or_insert_with(|| store.holds(marker, &target.join(&marker.path), &job.roots))
@@ -4245,7 +4328,8 @@ fn continue_live_edit(
     here: &mut Here<'_>,
     reuse: Reuse,
 ) -> std::result::Result<Start, &'static str> {
-    let existing = existing_script_paths(job, store, manifest);
+    let nested = nested_script_locks(job, manifest, reuse)?;
+    let existing = existing_script_paths(job, store, manifest, nested.as_ref());
     if reuse == Reuse::LiveScript && existing.is_empty() {
         return Err("left_to_cargo_no_script_probe");
     }
@@ -4428,7 +4512,12 @@ fn continue_checked(
         }
     };
     timing.next("target_inputs");
-    if reuse == Reuse::LiveScript && !manifest.target_outputs_avoid_symlinks(target) {
+    if (reuse == Reuse::LiveScript
+        || existing
+            .iter()
+            .any(|&i| crate::target_lock::profile(&manifest.inputs[i].path).is_none()))
+        && !manifest.target_outputs_avoid_symlinks(target)
+    {
         store.end_read();
         return Err("left_to_cargo_diverged");
     }
@@ -5024,9 +5113,10 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
     rest_on_target(job, store, Some(recipe))
 }
 
-/// A diagnostic learning pass must run Cargo even on the same recipe.
-/// It can keep earlier fingerprints only with a complete verified build
-/// in place. A partial match leaves the entire selection to Cargo.
+/// Cargo must run even for the same selection when a diagnostic is
+/// missing a plan. Keep a fully verified build or an in-place edit
+/// whose remaining inputs and outputs all verified. Never trust a
+/// partial set of files left behind in a populated target.
 pub(crate) fn diagnostic_start(job: &Job, store: &mut Store) -> Option<Start> {
     rest_on_target(job, store, None)
 }
@@ -5072,9 +5162,11 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         if require_complete && inherited_fingerprints(&manifest) {
             continue;
         }
-        let existing = existing_script_paths(job, store, &mut manifest);
+        let existing = existing_script_paths(job, store, &mut manifest, None);
         if manifest.holds(&mut here, store).is_err() {
-            if other_than.is_some() && edited.len() < 4 {
+            if (other_than.is_some() || (!job.verify_target_units() && !job.clippy_no_deps()))
+                && edited.len() < 4
+            {
                 edited.push((theirs, entry));
             }
             continue;
@@ -6805,10 +6897,7 @@ fn record(
             }
             if access.read && !stale {
                 timing.tool_decline = crate::stamps::Counter::tool_declined_read;
-                return Err(format!(
-                    "{writer} changed {}, which had been read",
-                    path.display()
-                ));
+                return Err(access.read_write_decline(&writer, path, &now, report));
             }
             if access.updated && !stale && now.as_ref().is_ok_and(|m| !m.is_dir()) {
                 timing.tool_decline = crate::stamps::Counter::tool_declined_update;
