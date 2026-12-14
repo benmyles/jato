@@ -472,6 +472,39 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
             .max()
             .unwrap();
         assert_eq!(recording_field(peak, maximum), longest, "{peak}\n{log}");
+        let total: u64 = writers
+            .iter()
+            .map(|line| recording_field(line, field))
+            .sum();
+        assert_eq!(
+            recording_field(peak, &format!("total_{field}")),
+            total,
+            "{peak}\n{log}"
+        );
+    }
+    // The new breakdown and the existing counters cover the same
+    // commits in this private cache. Reading stats adds no writes.
+    let stats = p.stats();
+    let groups = stats["index_writers"].as_object().unwrap();
+    assert!(groups["publish"]["writes"].as_u64().unwrap() > 0);
+    for field in [
+        "writes",
+        "wait_us",
+        "held_us",
+        "commit_us",
+        "syncs",
+        "sync_us",
+        "unlink_us",
+    ] {
+        let total: u64 = groups
+            .values()
+            .map(|row| row[field].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            stats["counters"][format!("index_{field}")],
+            total,
+            "{field}"
+        );
     }
     let parts: u64 = [
         "begin_us=",
@@ -3036,6 +3069,315 @@ fn binding_a_udp_port_without_connecting_is_still_network_use() {
 }
 
 #[test]
+fn a_live_script_keeps_its_probes_for_a_warm_test_and_a_real_rerun() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        for subcommand in ["test", "run"] {
+            let p = Project::whole();
+            write(
+                p.root.join("build.rs"),
+                r#"use std::{env, fs, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let file = out.join("flag");
+    let dir = out.join("probe");
+    let existed = file.exists();
+    let created = fs::create_dir(&dir).is_ok();
+    fs::write(&file, "file").unwrap();
+    fs::write(dir.join("data"), "data").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=source");
+    println!("cargo:rustc-env=OBSERVED={}:{existed}:{created}",fs::read_to_string("source").unwrap());
+}"#,
+            );
+            write(
+                p.root.join("src/main.rs"),
+                r#"fn main(){println!("result={}",env!("OBSERVED"));}
+#[test] fn report(){main();}"#,
+            );
+            let log = p.temp.path().join("live.log");
+            let run = |expected: &str| {
+                let mut command = p.command();
+                command
+                    .env("JATO_DIRECT_EXEC", "0")
+                    .env("JATO_DIRECT_TEST", "0")
+                    .env("JATO_CACHE_TESTS", "0")
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", &log)
+                    .args([subcommand, "-q", "-p", "app", "--bin", "app"]);
+                if subcommand == "test" {
+                    command.args(["--", "--nocapture"]);
+                }
+                let output = success(&mut command);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    stdout.contains(expected),
+                    "{subcommand} scripts={scripts} expected {expected}, got {stdout}\n{}",
+                    fs::read_to_string(&log).unwrap()
+                );
+            };
+            write(p.root.join("source"), "one");
+            run("result=one:false:true");
+            run("result=one:false:true");
+            write(p.root.join("source"), "two");
+            run("result=two:true:false");
+            run("result=two:true:false");
+            p.clean();
+            run("result=two:false:true");
+        }
+    }
+}
+
+#[test]
+fn a_wrapper_change_can_refresh_cargos_output_without_rerunning_a_retained_script() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let wrapper = p.temp.path().join("jato");
+    fs::copy(env!("CARGO_BIN_EXE_jato"), &wrapper).unwrap();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let dir = out.join("generated");
+            let created = std::fs::create_dir(&dir).is_ok();
+            std::fs::write(dir.join("file"), "payload").unwrap();
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=CREATED={created}");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",env!("CREATED"));}"#,
+    );
+    let log = p.temp.path().join("launch.log");
+    let original = Path::new(env!("CARGO_BIN_EXE_jato"));
+    for bin in [original, &wrapper, &wrapper, original, original] {
+        // Cargo can change .rustc_info.json when the wrapper moves,
+        // even when the rest of this build is already in place.
+        let run = success(
+            p.command_with(bin, &p.root)
+                .env("JATO_LOG", &log)
+                .args(["run", "-q"]),
+        );
+        assert_eq!(
+            run.stdout,
+            b"true\n",
+            "{}",
+            fs::read_to_string(&log).unwrap()
+        );
+    }
+    let trace = fs::read_to_string(log).unwrap();
+    assert!(!trace.contains("missing object row"), "{trace}");
+}
+
+#[test]
+fn restoring_matching_generated_files_keeps_their_writes_independent() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+    let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    for name in ["left", "right"] {
+        std::fs::write(dir.join(name), vec![7; 131072]).unwrap();
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() {
+    let dir = std::path::PathBuf::from(env!("OUT_DIR"));
+    std::fs::write(dir.join("left"), b"x").unwrap();
+    assert_eq!(std::fs::read(dir.join("right")).unwrap(), vec![7; 131072]);
+}"#,
+        );
+        let build = || {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .args(["build", "-q"]),
+            );
+        };
+        let check = || {
+            success(&mut Command::new(p.root.join("target/debug/app")));
+        };
+        build();
+        check();
+        let hits = p.count("build_hit");
+        p.clean();
+        build();
+        assert_eq!(p.count("build_hit"), hits + 1);
+        check();
+    }
+}
+
+#[test]
+fn a_script_linking_two_paths_must_leave_both_names_on_the_same_file() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+    let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(dir.join("left"), b"payload").unwrap();
+    std::fs::hard_link(dir.join("left"), dir.join("right")).unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() {
+    let dir = std::path::PathBuf::from(env!("OUT_DIR"));
+    std::fs::write(dir.join("left"), b"x").unwrap();
+    assert_eq!(std::fs::read(dir.join("right")).unwrap(), b"x");
+}"#,
+        );
+        for _ in 0..2 {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .args(["build", "-q"]),
+            );
+            success(&mut Command::new(p.root.join("target/debug/app")));
+            p.clean();
+        }
+    }
+}
+
+#[test]
+fn a_script_removing_a_previous_output_still_observes_its_other_links() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, path::PathBuf, os::unix::fs::MetadataExt};
+fn main() {
+    let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("flag");
+    let links = fs::metadata(&file).map_or(0, |m| m.nlink());
+    let _ = fs::remove_file(&file);
+    fs::write(&file, "payload").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=STEP");
+    println!("cargo:rustc-env=SEEN={}:{}",env::var("STEP").unwrap(),links);
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}|{}",env!("OUT_DIR"),env!("SEEN"));}"#,
+        );
+        let target = p.root.join("target");
+        let run = |step| {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("STEP", step)
+                    .arg("build"),
+            );
+            let result = success(&mut Command::new(target.join("debug/app")));
+            let (out, seen) = std::str::from_utf8(&result.stdout)
+                .unwrap()
+                .split_once('|')
+                .unwrap();
+            (PathBuf::from(out), seen.to_owned())
+        };
+        assert_eq!(run("start").1, "start:0");
+        let (out, one) = run("again");
+        assert_eq!(one, "again:1");
+        let prior = p.temp.path().join("prior");
+        fs::rename(&target, &prior).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        if prior.join("debug/app.d").is_file() {
+            fs::copy(prior.join("debug/app.d"), target.join("debug/app.d")).unwrap();
+        }
+        // Everything the previous run saw is here, including the same
+        // bytes and permissions. One other name changes its answer.
+        let file = out.join("flag");
+        fs::write(&file, "payload").unwrap();
+        fs::hard_link(&file, p.temp.path().join("other")).unwrap();
+        assert_eq!(run("again").1, "again:2", "script cache {scripts}");
+    }
+}
+
+#[test]
+fn a_borrowed_build_retains_the_file_a_script_removed_and_recreated() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["1", "0"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+                let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                let file=out.join("flag");
+                let removed=std::fs::remove_file(&file).is_ok();
+                std::fs::write(&file, "payload").unwrap();
+                println!("cargo:rerun-if-changed=build.rs");
+                println!("cargo:rerun-if-env-changed=STEP");
+                println!("cargo:rustc-env=SEEN={}:{}",std::env::var("STEP").unwrap(),removed);
+            }"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}",env!("SEEN"));}"#,
+        );
+        let target = p.root.join("target");
+        let run = |step, args: &[&str]| {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("STEP", step)
+                    .args(args),
+            );
+            success(&mut Command::new(target.join("debug/app"))).stdout
+        };
+        let plain = ["build"];
+        let other = ["build", "-p", "app"];
+        assert_eq!(run("start", &plain), b"start:false");
+        assert_eq!(run("again", &plain), b"again:true");
+        let stored = p.count("build_stored");
+        assert_eq!(run("again", &other), b"again:true");
+        assert_eq!(p.count("build_stored"), stored + 1);
+        // Let Cargo keep its script run through a different selection.
+        // That selection still depends on the old file even though its
+        // replacement has exactly the same name and contents.
+        let old = p.temp.path().join("old");
+        fs::rename(&target, &old).unwrap();
+        // Some Cargo versions also examined a pre-existing dep-info file.
+        // Supply it so that an unrelated miss cannot hide the stale hit.
+        if old.join("debug/app.d").is_file() {
+            fs::create_dir_all(target.join("debug")).unwrap();
+            fs::copy(old.join("debug/app.d"), target.join("debug/app.d")).unwrap();
+        }
+        let hits = p.count("build_hit");
+        assert_eq!(
+            run("again", &other),
+            b"again:false",
+            "script cache {scripts}"
+        );
+        assert_eq!(p.count("build_hit"), hits);
+    }
+}
+
+#[test]
 fn a_borrowed_build_retains_exclusive_script_directory_conditions() {
     if !observes() {
         return;
@@ -3589,6 +3931,162 @@ fn cached_tests_need_permission_to_execute_their_helpers() {
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(run().status.success());
     assert_eq!(p.count("test_hit"), 2, "{}", p.stats());
+}
+
+#[test]
+fn a_cached_test_checks_the_link_count_even_when_the_bytes_match() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let file = p.root.join("fixture");
+    let alias = p.temp.path().join("alias");
+    let another = p.temp.path().join("another");
+    write(&file, "same");
+    fs::hard_link(&file, &alias).unwrap();
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[test] fn links() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata("fixture").unwrap().nlink(),2);
+    }"#,
+    );
+    let run = || {
+        p.command()
+            .env("JATO_CACHE_TESTS", "1")
+            .args(["test", "--lib"])
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    let hits = p.count("test_hit");
+    assert!(run().status.success());
+    assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+    fs::hard_link(&file, &another).unwrap();
+    assert_eq!(run().status.code(), Some(101));
+    fs::remove_file(&another).unwrap();
+    fs::remove_file(&alias).unwrap();
+    assert_eq!(run().status.code(), Some(101));
+    assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+}
+
+#[test]
+fn restored_metadata_preserves_the_private_link_observed_by_its_consumer() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let target = p.root.join("target");
+    let check = |whole| {
+        success(
+            p.command()
+                .env("CARGO_INCREMENTAL", "1")
+                .env("JATO_STATE_MIN_MS", "9999999")
+                .env("JATO_WHOLE_BUILDS", whole)
+                .arg("check"),
+        );
+    };
+    check("1");
+    let metadata = files_of(&target)
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("libleaf-")
+                && p.extension().is_some_and(|e| e == "rmeta")
+        })
+        .unwrap();
+    let observed = fs::metadata(target.join(&metadata)).unwrap().nlink();
+    p.clean();
+    let hits = p.count("build_hit");
+    check("1");
+    assert_eq!(p.count("build_hit"), hits + 1);
+    assert_eq!(
+        fs::metadata(target.join(&metadata)).unwrap().nlink(),
+        observed
+    );
+    p.clean();
+    let (hits, misses) = p.during(|| check("0"));
+    assert_eq!((hits, misses), (2, 0));
+    assert_eq!(
+        fs::metadata(target.join(&metadata)).unwrap().nlink(),
+        observed
+    );
+    let aliases = target.join("debug/incremental/.jato.metadata");
+    if observed == 2 && aliases.is_dir() {
+        let old = fs::metadata(target.join(&metadata)).unwrap().ino();
+        write(p.root.join("leaf/src/text file"), "two");
+        check("0");
+        assert!(
+            fs::read_dir(aliases)
+                .unwrap()
+                .all(|e| e.unwrap().metadata().unwrap().ino() != old)
+        );
+    }
+}
+
+#[test]
+fn hard_links_seen_by_scripts_and_macros_are_compilation_inputs() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nprobe={path='probe'}\n",
+    );
+    write(
+        p.root.join("probe/Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        p.root.join("probe/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+    use std::os::unix::fs::MetadataExt;
+    #[proc_macro] pub fn count(_: TokenStream) -> TokenStream {
+        std::fs::metadata("other").unwrap().nlink().to_string().parse().unwrap()
+    }"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"use std::os::unix::fs::MetadataExt;
+    fn main(){
+        println!("cargo:rerun-if-changed=fixture");
+        println!("cargo:rustc-env=OBSERVED={}",std::fs::metadata("fixture").unwrap().nlink());
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}:{}", env!("OBSERVED"),probe::count!());}"#,
+    );
+    let first = p.root.join("fixture");
+    let second = p.root.join("other");
+    let a = p.temp.path().join("a");
+    let b = p.temp.path().join("b");
+    write(&first, "same");
+    write(&second, "same");
+    let check = |expected: &[u8]| {
+        success(p.command().env("JATO_CACHE_SCRIPTS", "1").arg("build"));
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            expected
+        );
+        p.clean();
+    };
+    check(b"1:1");
+    let hits = p.count("build_hit");
+    check(b"1:1");
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    fs::hard_link(&first, &a).unwrap();
+    check(b"2:1");
+    fs::hard_link(&second, &b).unwrap();
+    check(b"2:2");
+    fs::remove_file(&a).unwrap();
+    check(b"1:2");
+    fs::remove_file(&b).unwrap();
+    check(b"1:1");
 }
 
 #[test]
@@ -6206,6 +6704,79 @@ fn what_a_build_script_compiled_for_a_check_is_there_for_a_build() {
 }
 
 #[test]
+fn many_uncacheable_native_tools_share_their_explanation_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    // Whole builds supervise the wrappers in one process. Without
+    // supervision each standalone wrapper writes its own explanation.
+    let p = Project::whole();
+    let tools = p.temp.path().join("tools");
+    let tool = tools.join("yasm");
+    // Every invocation changes something it read and must be declined.
+    write(
+        &tool,
+        "#!/bin/sh\nset -eu\nread n < \"$1\"\necho $((n + 1)) > \"$1\"\n",
+    );
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+        fn main() {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            let mut sum = 0;
+            for i in 0..40 {
+                let file = out.join(format!("probe-{i}.o"));
+                fs::write(&file, format!("{i}\n")).unwrap();
+                assert!(Command::new("yasm").arg(&file).status().unwrap().success());
+                sum += fs::read_to_string(&file).unwrap().trim().parse::<i32>().unwrap();
+            }
+            println!("cargo:rustc-env=SUM={sum}");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}", env!("SUM")); }"#,
+    );
+    let log = p.temp.path().join("tools.log");
+    success(
+        p.command()
+            .env("PATH", &path)
+            .env("JATO_LOG", &log)
+            .env("JATO_CACHE_SCRIPTS", "0")
+            .args(["build", "-j1"]),
+    );
+    assert_eq!(
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+        b"820"
+    );
+    let trace = fs::read_to_string(log).unwrap();
+    let stats = p.stats();
+    let count = |k: &str| stats["counters"][k].as_u64().unwrap_or_default();
+    assert_eq!(count("tool_uncacheable"), 40, "{trace}");
+    assert_eq!(count("tool_declined_read"), 40, "{trace}");
+    assert_eq!(count("tool_declined_other"), 0, "{trace}");
+    assert_eq!(
+        stats["index_writers"]["reason"]["writes"],
+        trace.matches("[index-writer] operation=reason ").count() as u64
+    );
+    assert_eq!(count("tool_stored"), 0, "{trace}");
+    assert!(
+        count("index_reason_batched") + count("index_reason_busy") >= 40,
+        "{trace}"
+    );
+    assert!(
+        trace.matches("[index-writer] operation=reason ").count() < 40,
+        "{trace}"
+    );
+}
+
+#[test]
 fn a_tool_whose_result_cannot_be_kept_is_part_of_the_build_all_the_same() {
     use std::os::unix::fs::PermissionsExt;
     if !observes() {
@@ -6562,6 +7133,101 @@ fn main() {
         assert_eq!(p.count("script_hit"), hits);
         p.clean();
         assert_eq!(run().1, first);
+    }
+}
+
+#[test]
+fn a_script_can_guard_a_header_and_object_probed_before_writing() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(p.root.join("tiny.s"), ".byte 7\n");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main() {
+    let path=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("flag_check");
+    let bytes=fs::metadata(&path).map_or(0,|m|m.len());
+    let header=path.with_file_name("rust_wrapper.h");
+    use std::os::unix::fs::MetadataExt;
+    let size=fs::metadata(&header).map_or(0,|m|m.len()*m.nlink());
+    fs::write(&header, "text").unwrap();
+    assert!(Command::new("as").arg("-o").arg(&path).arg("tiny.s")
+        .status().unwrap().success());
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=tiny.s");
+    println!("cargo:rerun-if-env-changed=PROBE_STEP");
+    println!("cargo:rustc-env=SEEN={}:{}:{}",env::var("PROBE_STEP").unwrap(),bytes,size);
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}|{}",env!("OUT_DIR"),env!("SEEN"));}"#,
+        );
+        let run = |step| {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("PROBE_STEP", step)
+                    .args(["build", "-q"]),
+            );
+            let line = success(&mut Command::new(p.root.join("target/debug/app")));
+            let (out, seen) = std::str::from_utf8(&line.stdout)
+                .unwrap()
+                .trim()
+                .split_once('|')
+                .unwrap();
+            (PathBuf::from(out), seen.to_owned())
+        };
+        let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+        let (out, first) = run("first");
+        assert_eq!(first, "first:0:0");
+        assert_eq!(p.count("build_stored"), 1, "{}", why());
+        let obj = out.join("flag_check");
+        let bytes = fs::read(&obj).unwrap();
+        // Keep the stamped file but remove Cargo's fingerprint and the
+        // selection history. The next build must run the script.
+        let saved = p.temp.path().join("retained");
+        fs::rename(&out, &saved).unwrap();
+        p.clean();
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::rename(&saved, &out).unwrap();
+        let expected = format!("second:{}:4", bytes.len());
+        assert_eq!(run("second").1, expected, "{}", why());
+        assert_eq!(p.count("build_stored"), 2, "{}", why());
+        let hits = p.count("build_hit");
+        assert_eq!(run("second").1, expected);
+        assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+        p.clean();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(&obj, &bytes).unwrap();
+        let header = out.join("rust_wrapper.h");
+        write(&header, "text");
+        fs::hard_link(&header, p.temp.path().join("other-link")).unwrap();
+        assert_eq!(
+            run("second").1,
+            format!("second:{}:8", bytes.len()),
+            "a multiply linked header cannot be replayed as a single file: {}",
+            why()
+        );
+        p.clean();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(&obj, &bytes).unwrap();
+        write(&header, "prior");
+        assert_eq!(
+            run("second").1,
+            format!("second:{}:5", bytes.len()),
+            "{}",
+            why()
+        );
+        p.clean();
+        write(&obj, "old");
+        assert_eq!(run("second").1, "second:3:0", "{}", why());
+        assert_eq!(fs::read(&obj).unwrap(), bytes);
+        p.clean();
+        assert_eq!(run("second").1, "second:0:0", "{}", why());
     }
 }
 
@@ -7085,7 +7751,14 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
     let run = |root: &Path| String::from_utf8(success(command(root).args(["run", "-q"])).stdout);
     let sessions = |root: &Path| {
         fs::read_dir(root.join("target/debug/incremental"))
-            .map(|crates| crates.flatten().count())
+            .map(|crates| {
+                crates
+                    .map(|entry| entry.unwrap())
+                    // Only the private metadata link can be restored
+                    // without giving the compiler an incremental session.
+                    .filter(|entry| entry.file_name() != ".jato.metadata")
+                    .count()
+            })
             .unwrap_or(0)
     };
     success(command(&p.root).args(["build"]));
@@ -24472,6 +25145,166 @@ fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
 }
 
 #[test]
+fn direct_commands_verify_a_patched_dependency_outside_the_workspace() {
+    check_external_dependency(ExternalDependency::ManifestPatch);
+}
+
+#[test]
+fn direct_commands_verify_a_patch_in_inherited_cargo_config() {
+    check_external_dependency(ExternalDependency::ParentPatch);
+}
+
+#[test]
+fn direct_commands_verify_a_path_dependency_of_a_member_selected_by_glob() {
+    check_external_dependency(ExternalDependency::MemberGlob);
+}
+
+enum ExternalDependency {
+    ManifestPatch,
+    ParentPatch,
+    MemberGlob,
+}
+
+fn check_external_dependency(source: ExternalDependency) {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::whole();
+    let mut manifest = String::from("[workspace]\nresolver='2'\n");
+    let (member, dependency) = match source {
+        ExternalDependency::ManifestPatch => {
+            manifest.push_str(
+                "members=['client']\n[patch.crates-io]\nwidget={path='../vendor/widget'}\n",
+            );
+            ("client", "'0.7'")
+        }
+        ExternalDependency::ParentPatch => {
+            manifest.push_str("members=['client']\n");
+            write(
+                p.temp.path().join(".cargo/config.toml"),
+                "[patch.crates-io]\nwidget={path='vendor/widget'}\n",
+            );
+            ("client", "'0.7'")
+        }
+        ExternalDependency::MemberGlob => {
+            manifest.push_str("members=['nested/[bc]lient']\n");
+            ("nested/client", "{path='../../../vendor/widget'}")
+        }
+    };
+    write(p.root.join("Cargo.toml"), &manifest);
+    write(
+        p.root.join(member).join("Cargo.toml"),
+        &format!(
+            "[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nwidget={dependency}\n"
+        ),
+    );
+    write(
+        p.temp.path().join("vendor/widget/Cargo.toml"),
+        "[package]\nname='widget'\nversion='0.7.0'\nedition='2021'\n[lib]\nname='gfx'\n",
+    );
+    let dep = p.temp.path().join("vendor/widget/src/lib.rs");
+    write(&dep, "pub fn value() -> i32 { 11 }\n");
+    write(
+        p.root.join(member).join("src/lib.rs"),
+        "pub fn read() -> i32 { gfx::value() }\n#[test] fn check(){assert_eq!(read(),11);}\n",
+    );
+    git(&p.root, &["init", "-q"]);
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_PRIMARY_PACKAGE")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_EXEC", "1")
+            .env("JATO_DIRECT_TEST", "1");
+        cmd
+    };
+    let diag = ["diag", "--clippy", "--no-deps", "--json", "-p", "client"];
+    let test = ["test", "--lib", "-p", "client"];
+    success(command().args(["clippy", "--no-deps", "-p", "client"]));
+    let out = success(command().args(diag).arg("--no-fallback"));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["mode"], "clippy-direct", "{report}");
+    success(command().args(test));
+    success(command().args(test));
+    write(&dep, "pub fn value() -> i32 { 22 }\n");
+    let red = output_retry_etxtbsy(command().args(test));
+    assert_eq!(red.status.code(), Some(101), "{red:?}");
+    assert!(
+        String::from_utf8_lossy(&red.stdout).contains("22"),
+        "{red:?}"
+    );
+    write(&dep, "pub fn other() -> i32 { 22 }\n");
+    let out = output_retry_etxtbsy(command().args(diag));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert!(report.to_string().contains("E0425"), "{report}");
+}
+
+#[test]
+fn diag_clippy_no_deps_rechecks_an_edited_patch_compiled_by_rustc() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['client']\nexclude=['vendor']\n[patch.crates-io]\nwidget={path='vendor/widget'}\n",
+    );
+    write(
+        p.root.join("client/Cargo.toml"),
+        "[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nwidget='0.7'\n",
+    );
+    write(
+        p.root.join("vendor/widget/Cargo.toml"),
+        "[package]\nname='widget'\nversion='0.7.0'\nedition='2021'\n[lib]\nname='custom_gfx'\n",
+    );
+    let app = p.root.join("client/src/lib.rs");
+    let dep = p.root.join("vendor/widget/src/lib.rs");
+    let before = "pub struct Surface;\n";
+    let after = "pub struct Surface;\nimpl Surface { pub fn state(&self) -> usize { 1 } }\n";
+    write(&app, "pub fn count() -> usize { 1 }\n");
+    write(&dep, before);
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env_remove("CARGO_PRIMARY_PACKAGE");
+        cmd
+    };
+    let diag = |code| {
+        let out = output_retry_etxtbsy(command().args([
+            "diag",
+            "--clippy",
+            "--no-deps",
+            "--no-fallback",
+            "--json",
+            "-p",
+            "client",
+        ]));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{report}");
+        assert_eq!(report["mode"], "clippy-direct", "{report}");
+        if code == 1 {
+            assert!(report.to_string().contains("E0599"), "{report}");
+        }
+    };
+    success(command().args(["clippy", "--no-deps", "-p", "client"]));
+    diag(0);
+    // A check can update the ordinary rustc plan while the older Clippy
+    // plan still names the first version of its non-member dependency.
+    write(&dep, after);
+    write(
+        &app,
+        "pub fn count() -> usize { custom_gfx::Surface.state() }\n",
+    );
+    success(command().args(["test", "-p", "client"]));
+    success(command().args(["check", "--all-targets", "-p", "client"]));
+    diag(0);
+    // Both a stale diagnostic and a stale successful verdict are unsafe.
+    write(&dep, before);
+    diag(1);
+    write(&dep, after);
+    diag(0);
+}
+
+#[test]
 fn diag_clippy_no_deps_lints_the_primary_crate_after_an_edit() {
     if !observes() || !has_matching_clippy() {
         return;
@@ -25743,6 +26576,118 @@ fn start_from_cached_keeps_fresher_target_build_over_stale_near_across_flag_vari
                 && v["executable"].is_string()),
         "expected compiler-artifact executable in reverse JSON query"
     );
+}
+
+#[test]
+fn a_live_run_keeps_a_generated_header_only_after_cargo_accepts_it() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let header = out.join("wrapper.h");
+            let existed = header.exists();
+            if !existed {
+                std::fs::write(&header, "generated").unwrap();
+            }
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=EXISTED={existed}");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+            let header = std::fs::read_to_string(concat!(env!("OUT_DIR"), "/wrapper.h"));
+            println!("{} {}",env!("EXISTED"),header.unwrap_or_default());
+        }"#,
+    );
+    let log = p.temp.path().join("header.log");
+    let run = |expected: &[u8]| {
+        fs::write(&log, "").unwrap();
+        let reply = success(p.command().env("JATO_LOG", &log).args(["run", "-q"]));
+        let trace = fs::read_to_string(&log).unwrap();
+        assert_eq!(reply.stdout, expected, "{trace}");
+        trace.contains("verified live binary")
+    };
+    assert!(!run(b"false generated\n"));
+    // The file exists because this script created it. Cargo can keep the
+    // previous execution without changing the result of the condition.
+    assert!(!run(b"false generated\n"));
+    assert!(run(b"false generated\n"));
+    let target = p.root.join("target");
+    let header = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|p| p.ends_with("wrapper.h"))
+            .unwrap(),
+    );
+    // A fresh target, even one with a byte-identical file, has no marker.
+    p.clean();
+    write(&header, "generated");
+    assert!(!run(b"true generated\n"));
+    p.clean();
+    write(&header, "user header");
+    assert!(!run(b"true user header\n"));
+    p.clean();
+    assert!(!run(b"false generated\n"));
+}
+
+#[test]
+fn a_live_run_can_keep_the_directories_that_cargo_kept_in_this_target() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let dir = out.join("data");
+            let created = std::fs::create_dir(&dir).is_ok();
+            std::fs::create_dir_all(dir.join("nested")).unwrap();
+            std::fs::write(dir.join("nested/message"), "ready").unwrap();
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=CREATED={created}");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+            let msg = std::fs::read_to_string(concat!(env!("OUT_DIR"), "/data/nested/message"));
+            println!("{} {}",env!("CREATED"),msg.unwrap_or_default());
+        }"#,
+    );
+    let log = p.temp.path().join("scripted.log");
+    let launch = |expected: &[u8]| {
+        fs::write(&log, "").unwrap();
+        let out = success(p.command().env("JATO_LOG", &log).args(["run", "-q"]));
+        let trace = fs::read_to_string(&log).unwrap();
+        assert_eq!(out.stdout, expected, "{trace}");
+        trace.contains("verified live binary")
+    };
+    assert!(!launch(b"true ready\n"));
+    // First let Cargo decide whether to keep the script with its directories present.
+    assert!(!launch(b"true ready\n"));
+    assert!(launch(b"true ready\n"));
+    let target = p.root.join("target");
+    let data = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|f| f.ends_with("data/nested/message"))
+            .unwrap(),
+    );
+    // The live check cannot supply the missing file by trusting the marker.
+    fs::remove_file(&data).unwrap();
+    assert!(!launch(b"false ready\n"));
+    p.clean();
+    // A new target with the same file lacks the script's run marker.
+    write(&data, "ready");
+    assert!(!launch(b"false ready\n"));
+    p.clean();
+    assert!(!launch(b"true ready\n"));
 }
 
 #[test]

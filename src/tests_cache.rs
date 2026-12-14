@@ -716,7 +716,7 @@ fn lookup_test(
                 {
                     Ok(m) => m,
                     _ => {
-                        forget.push(candidate.key);
+                        forget.push(candidate.rejected(None));
                         continue;
                     }
                 };
@@ -734,7 +734,7 @@ fn lookup_test(
                 )?;
                 let Some(restored) = restored else {
                     if damaged {
-                        forget.push(candidate.key);
+                        forget.push(candidate.rejected(Some(manifest.detail)));
                     }
                     continue;
                 };
@@ -759,7 +759,7 @@ fn lookup_test(
             Ok(())
         })?;
         for key in forget {
-            store.forget(&key);
+            store.forget(key);
         }
         if matched.is_none()
             && let Some(why) = mismatch

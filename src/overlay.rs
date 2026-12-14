@@ -234,6 +234,21 @@ pub(crate) const PRIMARY: &[u8] = b"CARGO_PRIMARY_PACKAGE";
 pub(crate) struct CargoConfig {
     pub target_dir: bool,
     pub digest: Digest,
+    // Configured replacements need the same source checks as path
+    // dependencies declared by the workspace itself.
+    pub local_paths: Vec<PathBuf>,
+}
+
+pub(crate) fn patch_paths(base: &Path, config: &toml::Table, paths: &mut Vec<PathBuf>) {
+    if let Some(patches) = config.get("patch").and_then(toml::Value::as_table) {
+        for registry in patches.values().filter_map(toml::Value::as_table) {
+            for package in registry.values() {
+                if let Some(path) = package.get("path").and_then(toml::Value::as_str) {
+                    paths.push(base.join(path));
+                }
+            }
+        }
+    }
 }
 
 /// A configured primary marker can reach a dependency even when the
@@ -268,6 +283,13 @@ pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
                 || (!settings.is_empty() && root.as_ref()?.join(".cargo") != dir)
             {
                 return None;
+            }
+        }
+        let base = dir.parent().unwrap_or(cwd);
+        patch_paths(base, &config, &mut flags.local_paths);
+        if let Some(paths) = config.get("paths") {
+            for value in paths.as_array()? {
+                flags.local_paths.push(base.join(value.as_str()?));
             }
         }
         let path = dir.join(name);

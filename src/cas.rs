@@ -634,6 +634,7 @@ pub struct Stats {
     pub objects: u64,
     pub remembered_files: u64,
     pub counters: BTreeMap<String, u64>,
+    pub index_writers: BTreeMap<&'static str, crate::stamps::WriterStats>,
     pub churn: BTreeMap<&'static str, crate::stamps::Churn>,
     /// Why the latest build that ran under watch was not recorded as a
     /// whole, and how many seconds ago that was.
@@ -686,6 +687,26 @@ fn clones(dir: &Path) -> bool {
 pub struct Candidate {
     pub key: Digest,
     pub used: i64,
+    pub(crate) id: u64,
+}
+
+/// A failed lookup describes the generation seen by that reader. The
+/// result key alone survives replacement, and a metadata refresh can
+/// even keep the same object list and entry id.
+pub(crate) struct Rejected {
+    key: Digest,
+    id: u64,
+    detail: Option<Digest>,
+}
+
+impl Candidate {
+    pub(crate) fn rejected(&self, detail: Option<Digest>) -> Rejected {
+        Rejected {
+            key: self.key,
+            id: self.id,
+            detail,
+        }
+    }
 }
 
 /// One output of a command, copied into the cache directory but not yet
@@ -1044,7 +1065,18 @@ impl<'a> TargetUsage<'a> {
     }
 }
 
+/// The command report is current immediately. Only the optional hint
+/// for a later miss on the same recipe waits for the worker pool.
+struct UnitReason {
+    recipe: Digest,
+    at: i64,
+    why: String,
+}
+
+const MAX_UNIT_REASONS: usize = 32;
+
 pub struct Store {
+    unit_reasons: Option<Vec<UnitReason>>,
     env: Env,
     tables: Tables,
     stamps: StampCache,
@@ -2089,6 +2121,7 @@ impl Store {
         #[allow(clippy::unnecessary_cast)]
         let verify = filesystem(&dir).is_none_or(|info| info.f_type as i64 != BTRFS);
         Ok(Self {
+            unit_reasons: None,
             env,
             tables,
             stamps,
@@ -2115,6 +2148,7 @@ impl Store {
     /// build, including workers that outlive the Cargo process.
     pub(crate) fn for_worker(&self) -> Self {
         Self {
+            unit_reasons: Some(Vec::new()),
             env: self.env.clone(),
             tables: self.tables,
             stamps: self.stamps.clone(),
@@ -3334,6 +3368,58 @@ fn read_stamped_bytes(file: &File, stamp: Stamp) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Preserve the stamp of a small generated file at the last point where
+/// its bytes are still accessible. The script is stopped on the syscall
+/// that would overwrite or unlink it. Limit extra reads across all script
+/// and compiler scopes of a single build, including failed attempts.
+#[derive(Clone)]
+pub(crate) struct Predecessors {
+    stamps: StampCache,
+    remaining: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Predecessors {
+    pub(crate) fn new(stamps: &StampCache) -> Self {
+        Self {
+            stamps: stamps.clone(),
+            remaining: Arc::new(std::sync::atomic::AtomicUsize::new(4 << 20)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture(&self, roots: &Roots, path: &Path, stamp: Stamp) -> Option<Digest> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if stamp.size > 128 * 1024 || !stamp_at_rest(stamp) {
+            return None;
+        }
+        let (root, rel) = roots.split(path);
+        if root != crate::roots::TARGET || !Manifest::is_build_script_out_path(rel) {
+            return None;
+        }
+        if let Some(digest) = self.stamps.get(&stamp) {
+            return Some(digest);
+        }
+        // Charge at least one page so even empty files count against
+        // the open limit. An unavailable reservation is just a miss.
+        let left = self.remaining.load(Relaxed);
+        let next = left.checked_sub((stamp.size as usize).max(4096))?;
+        self.remaining
+            .compare_exchange(left, next, Relaxed, Relaxed)
+            .ok()?;
+        let file = crate::target_cleanup::Target::open(roots.path(root)?)
+            .and_then(|root| root.open_predecessor(path))
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || Stamp::of(&meta) != stamp {
+            return None;
+        }
+        let bytes = read_stamped_bytes(&file, stamp).ok()?;
+        self.stamps
+            .add_counter(crate::stamps::Counter::hashed_bytes as usize, stamp.size);
+        Some(*blake3::hash(&bytes).as_bytes())
+    }
+}
+
 fn stamp_at_rest(stamp: Stamp) -> bool {
     fine_grained_times()
         || (now() as i128 * 1000 - stamp.mtime.max(stamp.ctime) as i128) >= 50_000_000
@@ -3575,7 +3661,8 @@ impl Store {
             if v.len() == 40 {
                 let key: Digest = v[0..32].try_into().unwrap();
                 let used = i64::from_le_bytes(v[32..40].try_into().unwrap());
-                out.push(Candidate { key, used });
+                let id = u64::from_be_bytes(k[40..48].try_into().unwrap());
+                out.push(Candidate { key, used, id });
             }
             item = cur.next()?;
         }
@@ -3640,6 +3727,68 @@ impl Store {
                 .add_counter(crate::stamps::Counter::index_reason_busy as usize, 1);
         }
         Ok(writer)
+    }
+
+    /// Hundreds of C probes from one build can each encounter a reason
+    /// not to store their result. Keep the explanation in the command log
+    /// and amortize the cache-wide hint. Test backoff and whole-build notes
+    /// remain immediate.
+    pub fn remember_unit_reason(&mut self, recipe: &Digest, why: &str) {
+        let Some(batch) = &mut self.unit_reasons else {
+            return self.remember_reason(recipe, why);
+        };
+        batch.push(UnitReason {
+            recipe: *recipe,
+            at: now(),
+            why: crate::why::bounded(why, 512).to_owned(),
+        });
+        if batch.len() == MAX_UNIT_REASONS {
+            // Only the optional explanations are full. Never wait to
+            // flush unrelated run markers here.
+            let committed = (|| -> Result<bool> {
+                let Some(mut wg) = WriteGuard::try_begin(&self.env, &self.dir, "reason")? else {
+                    return Ok(false);
+                };
+                self.write_unit_reasons(&mut wg.tx)?;
+                wg.commit_synced(&self.env, &self.stamps)?;
+                Ok(true)
+            })();
+            self.finish_unit_reasons(committed.unwrap_or(false));
+        }
+    }
+
+    fn unit_reason_count(&self) -> usize {
+        self.unit_reasons.as_ref().map_or(0, Vec::len)
+    }
+
+    fn write_unit_reasons(&self, tx: &mut crate::mdbx::RwTxn<'_>) -> Result<()> {
+        if let Some(batch) = &self.unit_reasons {
+            for reason in batch {
+                index::put_pending_reason(
+                    tx,
+                    &self.tables,
+                    &reason.recipe,
+                    reason.at,
+                    &reason.why,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_unit_reasons(&mut self, committed: bool) {
+        if let Some(batch) = &mut self.unit_reasons
+            && !batch.is_empty()
+        {
+            let counter = if committed {
+                crate::stamps::Counter::index_reason_batched
+            } else {
+                crate::stamps::Counter::index_reason_busy
+            };
+            self.stamps
+                .add_counter(counter as usize, batch.len() as u64);
+            batch.clear();
+        }
     }
 
     pub fn remember_reason(&self, recipe: &Digest, why: &str) {
@@ -4063,6 +4212,8 @@ impl Store {
             let mut unique: Vec<Work<'_>> = Vec::with_capacity(sources.len());
             for work in sources {
                 if work.output.root == crate::roots::TARGET
+                    && !work.output.needs_single_link()
+                    && !work.output.has_state_link()
                     && work.output.encoding == Encoding::Raw
                     && work.output.size >= 64 * 1024
                 {
@@ -4549,6 +4700,23 @@ impl Store {
                 }
             }
         }
+        // Restore a measured second name without populating rustc's own
+        // sessions. If the filesystem cannot do so the downstream consumer
+        // sees the changed link count and runs normally.
+        if remap_out.is_none()
+            && let Some(root) = target_root
+        {
+            for (at, known_stamp) in &mut known {
+                let out = &manifest.outputs[*at];
+                if out.has_state_link()
+                    && let Some(profile) = out.metadata_profile()
+                    && let Some(previous) = *known_stamp
+                    && let Ok(stamp) = link_metadata(root, profile, &out.path, previous)
+                {
+                    *known_stamp = Some(stamp);
+                }
+            }
+        }
         let mut retouch = Duration::ZERO;
         let mut retouch_files = 0;
         if tree && !todo.is_empty() && (!target_missing || time.is_none()) {
@@ -4761,6 +4929,7 @@ impl Store {
                         Candidate {
                             key,
                             used: entry_row.used,
+                            id: entry_row.id,
                         },
                         kind,
                         outputs,
@@ -4781,6 +4950,7 @@ impl Store {
             .map(|row| Candidate {
                 key: *key,
                 used: row.used,
+                id: row.id,
             }))
     }
 
@@ -4848,10 +5018,14 @@ impl Store {
 
     /// Whether the file at `dest` already is this output.
     pub fn holds(&mut self, output: &crate::manifest::Output, dest: &Path, roots: &Roots) -> bool {
+        use std::os::unix::fs::MetadataExt;
         let Ok(meta) = fs::symlink_metadata(dest) else {
             return false;
         };
-        if !meta.is_file() || meta.permissions().mode() & 0o777 != output.mode & 0o777 {
+        if !meta.is_file()
+            || meta.permissions().mode() & 0o777 != output.mode & 0o777
+            || (output.needs_single_link() && meta.nlink() != 1)
+        {
             return false;
         }
         if output.encoding.is_marked() {
@@ -4943,22 +5117,68 @@ impl Store {
         self.used.push(*key);
     }
 
-    /// Drop a result whose objects turned out to be missing or damaged.
-    pub fn forget(&mut self, key: &Digest) {
-        self.count("damaged", 1);
-        self.retire(key);
+    /// A concurrent publisher can replace an entry between the lookup
+    /// and the first missing file. Never delete the replacement. Only
+    /// failed readers pay for decoding the current record again.
+    pub(crate) fn forget(&mut self, rejected: Rejected) {
+        if let Ok(true) = self.retire_inner(&rejected.key, Some(&rejected)) {
+            self.count("damaged", 1);
+        }
     }
 
-    /// Take a record out of the cache, with the files nothing else uses.
+    #[cfg(test)]
     pub fn retire(&mut self, key: &Digest) {
-        let dir = self.dir.clone();
-        let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir, "retire")?;
-            let removed = index::Removals::retire(&mut wg.tx, &self.tables, &dir, key)?;
-            wg.record_removals(removed, Default::default());
-            wg.commit_synced(&self.env, &self.stamps)?;
-            Ok(())
-        })();
+        self.retire_inner(key, None).unwrap();
+    }
+
+    fn retire_inner(&self, key: &Digest, rejected: Option<&Rejected>) -> Result<bool> {
+        let current = if let Some(earlier) = rejected {
+            let (recipe, raw) = {
+                let ro = self.env.begin_ro()?;
+                let Some(row) = ro
+                    .get(self.tables.entries, key)?
+                    .and_then(index::EntryRow::decode)
+                else {
+                    return Ok(false);
+                };
+                if row.id != earlier.id {
+                    return Ok(false);
+                }
+                (
+                    row.recipe,
+                    ro.get(self.tables.entry_manifest, key)?.map(<[u8]>::to_vec),
+                )
+            };
+            let detail = raw.as_deref().and_then(|bytes| {
+                Manifest::decode_verified(bytes, &recipe, key)
+                    .ok()
+                    .map(|record| record.detail)
+            });
+            if earlier.detail != detail {
+                return Ok(false);
+            }
+            raw
+        } else {
+            None
+        };
+        // Decoding stays outside the writer. Recheck both the generation
+        // and the exact bytes under the same transaction as removal.
+        let mut wg = WriteGuard::begin(&self.env, &self.dir, "retire")?;
+        if let Some(earlier) = rejected
+            && (wg
+                .tx
+                .get(self.tables.entries, key)?
+                .and_then(index::EntryRow::decode)
+                .is_none_or(|row| row.id != earlier.id)
+                || wg.tx.get(self.tables.entry_manifest, key)? != current.as_deref())
+        {
+            return Ok(false);
+        }
+        let removed = index::Removals::retire(&mut wg.tx, &self.tables, &self.dir, key)?;
+        let retired = removed.entries > 0;
+        wg.record_removals(removed, Default::default());
+        wg.commit_synced(&self.env, &self.stamps)?;
+        Ok(retired)
     }
 
     // ---- publication ------------------------------------------------------
@@ -5329,6 +5549,12 @@ impl Store {
                         // earlier capture, even if the binary is unchanged.
                         tx.del(self.tables.check_plans, &launch_key)?;
                     }
+                    index::clear_other_selection(
+                        tx,
+                        &self.tables,
+                        &key,
+                        markers.as_ref().map(|(kind, _)| *kind),
+                    )?;
                     if let Some((kind, payload)) = &markers {
                         index::aux_put(tx, &self.tables, *kind, &key, now() / 1_000_000, payload)?;
                     }
@@ -5352,6 +5578,11 @@ impl Store {
         // interval. Start the entry's age only once we can publish it.
         let time = now();
         let mut guard = CommitGuard::new(&self.objects);
+        // A newly supplied path may repair the very object a failing
+        // reader is about to retire. Give a repair a fresh entry ID even
+        // if every byte of the recorded result is unchanged.
+        let recheck = recheck.into_inner();
+        let supplied = recheck || !prepared.is_empty();
         let mut placed = HashSet::with_capacity(prepared.len());
         for object in prepared {
             let digest = object.digest;
@@ -5360,11 +5591,36 @@ impl Store {
             }
         }
         wg.mark(|p| &mut p.claim);
-        let existing = wg.tx.exists(self.tables.entries, &key)?;
+        // A key covers the observations, not the files this invocation
+        // wrote. Cargo can refresh .rustc_info.json under the same key.
+        // If just the metadata changed, leave the object references alone.
+        // A change that could exceed the budget still goes through eviction.
+        let prior = wg
+            .tx
+            .get(self.tables.entries, &key)?
+            .and_then(index::EntryRow::decode);
+        let previous = prior.is_some();
+        let exact =
+            previous && wg.tx.get(self.tables.entry_manifest, &key)? == Some(manifest.as_slice());
+        let existing = !supplied
+            && (exact
+                || if let Some(row) = prior {
+                    let growth = metadata_bytes.saturating_sub(row.meta_len);
+                    (growth == 0
+                        || (growth <= 4096
+                            && index::get_counter_rw(&wg.tx, &self.tables, b"bytes")?.max(0)
+                                as u64
+                                <= limit.saturating_sub(growth)))
+                        && wg
+                            .tx
+                            .get(self.tables.entry_outputs, &row.id.to_be_bytes())?
+                            == Some(linked.as_slice())
+                } else {
+                    false
+                });
         // Decide which objects need index rows before consuming any
         // temporary files. On a miss, roll back the prepared links and
         // retain the temporary names for the retry.
-        let recheck = recheck.into_inner();
         let mut insert = Vec::new();
         let mut refills = Vec::new();
         let mut missing = Vec::new();
@@ -5446,7 +5702,33 @@ impl Store {
             guard.install(temp, object_path(&dir, &out.digest, out.packed))?;
         }
         if existing {
-            index::touch_entry(&mut wg.tx, &self.tables, &key, time)?;
+            // Coalesce bursts at the head of one recipe. Avoid dirtying
+            // both order indexes for each duplicate while preserving
+            // subsecond order between distinct variants.
+            let recent = if let Some(row) = prior
+                && (0..1_000_000).contains(&time.saturating_sub(row.used))
+            {
+                let mut cursor = wg.tx.scan(self.tables.entries_by_recipe)?;
+                cursor
+                    .set_range(recipe)?
+                    .is_some_and(|(_, value)| value.get(..32) == Some(&key))
+            } else {
+                false
+            };
+            if !recent {
+                index::touch_entry(&mut wg.tx, &self.tables, &key, time)?;
+            }
+            if !exact {
+                index::refresh_record(
+                    &mut wg.tx,
+                    &self.tables,
+                    &key,
+                    &manifest,
+                    detail,
+                    cost_ms,
+                    record.is_build_manifest(),
+                )?;
+            }
             index::write_bookkeeping(
                 &mut wg.tx,
                 &self.tables,
@@ -5476,16 +5758,7 @@ impl Store {
             self.noted.clear();
             return Ok(CommitOutcome::Stored(key));
         }
-        let entry_id = index::insert_entry(
-            &mut wg.tx,
-            &self.tables,
-            &key,
-            recipe,
-            time,
-            cost_ms,
-            &manifest,
-            detail,
-        )?;
+        let entry_id = index::next_entry_id(&mut wg.tx, &self.tables)?;
         let metadata = ENTRY_OVERHEAD + metadata_bytes;
         let mut charge = metadata;
         for i in insert {
@@ -5511,11 +5784,25 @@ impl Store {
             charge += output.stored;
         }
         wg.mark(|p| &mut p.insert);
-        let Some(links) =
+        let Some(mut links) =
             inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked)?
         else {
             anyhow::bail!("an output was evicted while it was being recorded");
         };
+        if previous {
+            links.retire_previous(&mut wg.tx, &self.tables, &dir, &key, &inserted)?;
+        }
+        index::write_entry(
+            &mut wg.tx,
+            &self.tables,
+            entry_id,
+            &key,
+            recipe,
+            time,
+            cost_ms,
+            &manifest,
+            detail,
+        )?;
         wg.mark(|p| &mut p.link);
         let entry_stored_bytes = links.stored;
         let lru_bytes = if record.is_build_manifest() {
@@ -5663,6 +5950,7 @@ impl Store {
                 &self.noted,
                 time,
             )?;
+            self.write_unit_reasons(&mut wg.tx)?;
             if let Some((key, usage)) = usage {
                 index::record_target(
                     &mut wg.tx,
@@ -5681,6 +5969,7 @@ impl Store {
         // Never retry an optional update in Drop. Doing so would silently
         // queue for the very writer we stepped around.
         if !required || result.is_ok() {
+            self.finish_unit_reasons(matches!(result, Ok(false)));
             self.counts.clear();
             self.noted.clear();
             self.used.clear();
@@ -5692,7 +5981,7 @@ impl Store {
     }
 
     fn pending_updates(&self) -> usize {
-        self.counts.len() + self.used.len() + self.noted.len()
+        self.counts.len() + self.used.len() + self.noted.len() + self.unit_reason_count()
     }
 
     fn requires_commit(&self) -> bool {
@@ -5744,20 +6033,26 @@ impl Store {
         let writer = if stores.iter().any(Self::requires_commit) {
             WriteGuard::begin(&first.env, &first.dir, "bookkeeping").map(Some)
         } else {
-            WriteGuard::try_begin(&first.env, &first.dir, "hit_usage")
+            let operation = if stores.iter().all(|s| s.used.is_empty()) {
+                "reason"
+            } else {
+                "hit_usage"
+            };
+            WriteGuard::try_begin(&first.env, &first.dir, operation)
         };
         stats.wait += requested.elapsed();
         let Some(mut wg) = writer? else {
-            // Only recency was pending. Do not try for the writer again
-            // when the compiler stores close immediately after the batch.
+            // Do not retry optional work when the stores close.
+            stats.skipped += usize::from(stores.iter().any(|s| !s.used.is_empty()));
             for store in stores {
+                store.finish_unit_reasons(false);
                 store.used.clear();
             }
-            stats.skipped += 1;
             return Ok(());
         };
         let time = now();
         for store in stores.iter() {
+            store.write_unit_reasons(&mut wg.tx)?;
             index::write_bookkeeping(
                 &mut wg.tx,
                 &first.tables,
@@ -5769,6 +6064,7 @@ impl Store {
         }
         wg.commit_synced(&first.env, &first.stamps)?;
         for store in stores {
+            store.finish_unit_reasons(true);
             store.counts.clear();
             store.used.clear();
             store.noted.clear();
@@ -6037,6 +6333,7 @@ impl Store {
             objects,
             remembered_files,
             counters,
+            index_writers: self.stamps.index_writers(),
             churn: self.stamps.churn(),
             unrecorded,
             only_there,
@@ -6108,6 +6405,7 @@ pub(crate) fn holds_readonly(
     stamps: &StampCache,
     shared: Option<&SharedStamps>,
 ) -> (bool, Option<(Stamp, Digest)>, u64) {
+    use std::os::unix::fs::MetadataExt;
     let owned_meta;
     let meta = match pre_meta {
         Some(m) => m,
@@ -6119,7 +6417,10 @@ pub(crate) fn holds_readonly(
             Err(_) => return (false, None, 0),
         },
     };
-    if !meta.is_file() || meta.permissions().mode() & 0o777 != output.mode & 0o777 {
+    if !meta.is_file()
+        || meta.permissions().mode() & 0o777 != output.mode & 0o777
+        || (output.needs_single_link() && meta.nlink() != 1)
+    {
         return (false, None, 0);
     }
     if output.encoding.is_marked() {
@@ -6213,6 +6514,60 @@ fn temp_pid_dead(name: &str) -> bool {
     rest.and_then(|s| s.split('-').next())
         .and_then(|p| p.parse::<u32>().ok())
         .is_some_and(|pid| !crate::sweep::pid_alive(pid))
+}
+
+const META_ALIASES: &str = ".jato.metadata";
+
+/// A real compiler replaced a restored artifact. Release the old backing
+/// file only after it has lost the other name. No session is ever opened.
+pub(crate) fn drop_metadata_link(root: &Path, profile: &Path, rel: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let target = crate::target_cleanup::Target::open(root)?;
+    let aliases = target.directory(&root.join(profile).join("incremental").join(META_ALIASES))?;
+    let key = blake3::hash(rel.as_os_str().as_bytes()).to_hex();
+    let meta = fs::symlink_metadata(aliases.anchored().join(key.as_str()))?;
+    if meta.is_file() && meta.nlink() == 1 {
+        aliases.remove_file(Path::new(key.as_str()))?;
+    }
+    Ok(())
+}
+
+/// Use one private name per target-relative metadata output. It follows
+/// Cargo's clean and is never part of a compiler session. Resolve both
+/// sides below held directories, including on a reused target.
+fn link_metadata(root: &Path, profile: &Path, rel: &Path, verified: Stamp) -> io::Result<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let target = crate::target_cleanup::Target::open(root)?;
+    let dir = target.directory(&root.join(rel.parent().unwrap()))?;
+    let source = dir.anchored().join(rel.file_name().unwrap());
+    let meta = fs::symlink_metadata(&source)?;
+    if !meta.is_file() || meta.nlink() != 1 || Stamp::of(&meta) != verified {
+        return Err(io::Error::other("unexpected restored metadata"));
+    }
+    let aliases = target
+        .directory(&root.join(profile))?
+        .child_or_create("incremental")?
+        .child_or_create(META_ALIASES)?;
+    let key = blake3::hash(rel.as_os_str().as_bytes());
+    let name = aliases.anchored().join(key.to_hex().as_str());
+    match fs::hard_link(&source, &name) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let old = fs::symlink_metadata(&name)?;
+            if !old.is_file() || old.nlink() != 1 {
+                return Err(e);
+            }
+            let tmp = tempfile::Builder::new()
+                .prefix(".new-")
+                .make_in(aliases.anchored(), |p| fs::hard_link(&source, p))?;
+            fs::rename(tmp.path(), &name)?;
+        }
+        result => result?,
+    }
+    let linked = fs::symlink_metadata(&source)?;
+    if !Stamp::of(&meta).same_contents(&Stamp::of(&linked)) || linked.nlink() != 2 {
+        return Err(io::Error::other("metadata changed during restore"));
+    }
+    Ok(Stamp::of(&linked))
 }
 
 #[cfg(test)]
@@ -6641,6 +6996,57 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn script_probe_reads_are_bounded_per_build_and_stay_below_the_target() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let out = target.join("debug/build/pkg/hash/out");
+        fs::create_dir_all(&out).unwrap();
+        let roots = Roots {
+            work: None,
+            target: Some(crate::roots::Root::at(target.clone())),
+        };
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let probes = Predecessors::new(store.stamps());
+        let worker = probes.clone();
+        let small = out.join("empty");
+        let stamp = Stamp::default();
+        let big = Stamp {
+            size: 128 * 1024 + 1,
+            ..stamp
+        };
+        assert_eq!(worker.capture(&roots, &small, big), None);
+        assert_eq!(
+            worker.capture(&roots, &target.join("metadata"), stamp),
+            None
+        );
+        assert_eq!(
+            worker.capture(&roots, &tmp.path().join("elsewhere"), stamp),
+            None
+        );
+        assert_eq!(probes.remaining.load(Relaxed), 4 << 20);
+
+        // Each failed open spends its share too. A stale or missing
+        // file cannot let many scripts exceed the shared read budget.
+        probes.remaining.store(4096, Relaxed);
+        assert_eq!(worker.capture(&roots, &small, stamp), None);
+        assert_eq!(probes.remaining.load(Relaxed), 0);
+        assert_eq!(probes.capture(&roots, &small, stamp), None);
+
+        let external = tmp.path().join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("header"), b"elsewhere").unwrap();
+        symlink(&external, out.join("linked-dir")).unwrap();
+        symlink(external.join("header"), out.join("linked-file")).unwrap();
+        let dir = crate::target_cleanup::Target::open(&target).unwrap();
+        for p in ["linked-file", "linked-dir/header"] {
+            assert!(dir.open_predecessor(&out.join(p)).is_err());
+        }
+    }
+
     #[test]
     fn object_names_keep_all_digest_bytes_and_the_literal_cache_root() {
         use std::os::unix::ffi::OsStrExt;
@@ -6785,6 +7191,38 @@ mod tests {
                 .1,
             b"saved"
         );
+    }
+
+    #[test]
+    fn metadata_backing_never_follows_redirected_directories_or_a_replaced_artifact() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("target");
+        let outside = tmp.path().join("personal");
+        let profile = Path::new("debug");
+        let rel = Path::new("debug/deps/libdep-abc.rmeta");
+        let file = root.join(rel);
+        let state = root.join("debug/incremental");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(&file, b"first").unwrap();
+        let stamp = || Stamp::of(&fs::metadata(&file).unwrap());
+        let old = stamp();
+        fs::write(&file, b"second").unwrap();
+        assert!(link_metadata(&root, profile, rel, old).is_err());
+        symlink(&outside, &state).unwrap();
+        assert!(link_metadata(&root, profile, rel, stamp()).is_err());
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        symlink(&outside, state.join(META_ALIASES)).unwrap();
+        let name = blake3::hash(rel.as_os_str().as_bytes()).to_hex();
+        let other = outside.join(name.as_str());
+        fs::write(&other, b"unrelated").unwrap();
+        assert!(link_metadata(&root, profile, rel, stamp()).is_err());
+        assert!(drop_metadata_link(&root, profile, rel).is_err());
+        assert_eq!(fs::metadata(&file).unwrap().nlink(), 1);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert_eq!(fs::read(other).unwrap(), b"unrelated");
     }
 
     #[test]
@@ -7219,6 +7657,254 @@ mod tests {
         how.reject(&out, false, Stamp::of(&fs::metadata(&path)?));
         how.discard_rejected(&store);
         assert_eq!(fs::read(&path)?, good);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_of_a_replaced_result_cannot_retire_the_new_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let mut store = Store::at(cache.clone())?;
+        let roots = Roots::default();
+        let recipe = [87; 32];
+        let publish = |store: &mut Store, bytes: &[u8], message: &[u8]| -> Result<Digest> {
+            let src = dir.path().join("source");
+            fs::write(&src, bytes)?;
+            let mut staged = [store.stage(&src, &roots)?];
+            let detail = crate::command::encode_detail(0, message, b"");
+            let manifest = Manifest {
+                outputs: vec![crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path: dir.path().join("dest"),
+                    digest: staged[0].digest,
+                    size: staged[0].size,
+                    mode: staged[0].mode,
+                    encoding: staged[0].encoding,
+                }],
+                detail: *blake3::hash(&detail).as_bytes(),
+                ..Default::default()
+            };
+            Ok(store
+                .commit("unit", &recipe, &manifest, &detail, 1, &mut staged)?
+                .unwrap())
+        };
+        let key = publish(&mut store, b"first", b"a")?;
+        let mut peer = Store::at(cache)?;
+        // Stop after decoding, then let another publisher replace either
+        // the linked file or just the captured output. Resume the restore.
+        for (bytes, message) in [(b"after", b"a"), (b"after", b"b")] {
+            let candidate = store.candidates(&recipe)?.remove(0);
+            let mut old =
+                Manifest::decode_verified(&store.record(&candidate).unwrap(), &recipe, &key)?;
+            assert_eq!(publish(&mut peer, bytes, message)?, key);
+            let mut damaged = false;
+            assert!(
+                store
+                    .restore(
+                        &candidate,
+                        &mut old,
+                        &roots,
+                        Placing::default(),
+                        &mut damaged
+                    )?
+                    .is_none()
+            );
+            if damaged {
+                store.forget(candidate.rejected(Some(old.detail)));
+            }
+            let live = store
+                .entry(&key)?
+                .expect("a stale reader removed the replacement");
+            let saved = Manifest::decode_verified(&store.record(&live).unwrap(), &recipe, &key)?;
+            assert_eq!(saved.outputs[0].digest, *blake3::hash(bytes).as_bytes());
+            assert_eq!(
+                store.detail(&live).unwrap().0,
+                crate::command::encode_detail(0, message, b"")
+            );
+        }
+        assert_eq!(
+            store
+                .stats(false)?
+                .counters
+                .get("damaged")
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        // Genuine damage to the generation we just read is still retired.
+        let current = store.entry(&key)?.unwrap();
+        let mut saved = Manifest::decode_verified(&store.record(&current).unwrap(), &recipe, &key)?;
+        let digest = saved.outputs[0].digest;
+        let row = store.object_row(&digest)?.unwrap();
+        fs::remove_file(object_path(&store.dir, &digest, row.packed))?;
+        let mut damaged = false;
+        assert!(
+            store
+                .restore(
+                    &current,
+                    &mut saved,
+                    &roots,
+                    Placing::default(),
+                    &mut damaged
+                )?
+                .is_none()
+        );
+        assert!(damaged);
+        // A matching publication can refill a missing object under the
+        // same key even if its captured diagnostics are unchanged.
+        assert_eq!(publish(&mut peer, b"after", b"b")?, key);
+        assert!(object_path(&store.dir, &digest, row.packed).is_file());
+        store.forget(current.rejected(Some(saved.detail)));
+        let repaired = store
+            .entry(&key)?
+            .expect("a stale reader removed an identical repair");
+        assert_eq!(
+            store
+                .stats(false)?
+                .counters
+                .get("damaged")
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        fs::remove_file(object_path(&store.dir, &digest, row.packed))?;
+        let mut damaged = false;
+        assert!(
+            store
+                .restore(
+                    &repaired,
+                    &mut saved,
+                    &roots,
+                    Placing::default(),
+                    &mut damaged
+                )?
+                .is_none()
+        );
+        assert!(damaged);
+        store.forget(repaired.rejected(Some(saved.detail)));
+        assert!(store.entry(&key)?.is_none());
+        assert_eq!(store.stats(false)?.counters.get("damaged"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn republishing_a_variant_promotes_it_and_accounts_for_its_changed_detail() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let recipe = [44; 32];
+        let publish = |store: &mut Store, input: u8, length: usize| -> Result<Digest> {
+            let detail = crate::command::encode_detail(0, &vec![input; length], b"");
+            let manifest = Manifest {
+                env: vec![(b"MODE".to_vec(), Some(vec![input]))],
+                detail: *blake3::hash(&detail).as_bytes(),
+                ..Default::default()
+            };
+            let key = store
+                .commit("unit", &recipe, &manifest, &detail, length as u64, &mut [])?
+                .unwrap();
+            let entries = store.candidates(&recipe)?;
+            assert_eq!(entries[0].key, key);
+            assert_eq!(store.detail(&entries[0]).unwrap(), (detail, length as u64));
+            let ro = store.env.begin_ro()?;
+            let mut charged = 0;
+            for entry in entries {
+                let saved = ro.get(store.tables.entry_manifest, &entry.key)?.unwrap();
+                let detail = ro.get(store.tables.entry_detail, &entry.key)?.unwrap();
+                charged += ENTRY_OVERHEAD + (saved.len() + detail.len()) as u64;
+            }
+            assert_eq!(
+                index::get_counter_ro(&ro, &store.tables, b"bytes")?,
+                charged as i64
+            );
+            Ok(key)
+        };
+        let first = publish(&mut store, b'a', 24)?;
+        let second = publish(&mut store, b'b', 48)?;
+        assert_ne!(first, second);
+        // Both in-place changes and full replacements make this the newest variant.
+        for size in [24, 1024, 64, 16384, 3] {
+            assert_eq!(publish(&mut store, b'a', size)?, first);
+        }
+        assert_eq!(publish(&mut store, b'b', 81)?, second);
+        Ok(())
+    }
+
+    #[test]
+    fn the_same_conditions_can_publish_new_files_and_detail_atomically() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let roots = Roots::default();
+        let recipe = [42; 32];
+        let digest = |data: &[u8]| *blake3::hash(data).as_bytes();
+        let common = b"shared by both generations";
+        let before = b"old";
+        let after = b"new";
+        let publish =
+            |store: &mut Store, recipe: Digest, data: &[u8], message: &[u8]| -> Result<Digest> {
+                let mut outputs = Vec::new();
+                let mut staged = Vec::new();
+                for (path, bytes) in [
+                    ("shared", common.as_slice()),
+                    ("updated", data),
+                    ("copy", data),
+                ] {
+                    let file = dir.path().join(path);
+                    fs::write(&file, bytes)?;
+                    staged.push(
+                        store
+                            .stage_many_inner(&[&file], &roots, false, true, false, false, 1)
+                            .pop()
+                            .unwrap()?,
+                    );
+                    outputs.push(crate::manifest::Output {
+                        root: crate::roots::TARGET,
+                        path: path.into(),
+                        digest: digest(bytes),
+                        size: bytes.len() as u64,
+                        mode: 0o644,
+                        encoding: Encoding::Raw,
+                    });
+                }
+                let detail = crate::command::encode_detail(0, message, b"");
+                let record = Manifest {
+                    outputs,
+                    detail: digest(&detail),
+                    ..Default::default()
+                };
+                let key = store
+                    .commit("unit", &recipe, &record, &detail, 1, &mut staged)?
+                    .unwrap();
+                let candidates = store.candidates(&recipe)?;
+                assert_eq!(candidates.len(), 1);
+                let raw = store.record(&candidates[0]).unwrap();
+                let saved = Manifest::decode_verified(&raw, &recipe, &key)?;
+                assert_eq!(saved.outputs, record.outputs);
+                assert_eq!(store.detail(&candidates[0]).unwrap().0, detail);
+                Ok(key)
+            };
+        let key = publish(&mut store, recipe, before, b"before")?;
+        let old = digest(before);
+        let old_path = object_path(&store.dir, &old, store.object_row(&old)?.unwrap().packed);
+        assert_eq!(publish(&mut store, recipe, after, b"after")?, key);
+        assert!(!old_path.exists());
+        assert!(store.object_row(&old)?.is_none());
+        // The next replacement needs no new object. The files can all
+        // already be present under other keys.
+        let other = publish(&mut store, [43; 32], before, b"other")?;
+        assert_eq!(publish(&mut store, recipe, before, b"changed")?, key);
+        assert_eq!(publish(&mut store, recipe, before, b"new detail")?, key);
+        assert!(store.object_row(&digest(after))?.is_none());
+        for bytes in [before.as_slice(), common] {
+            assert_eq!(store.object_row(&digest(bytes))?.unwrap().refcount, 2);
+        }
+        store.retire(&key);
+        assert_eq!(store.object_row(&old)?.unwrap().refcount, 1);
+        store.retire(&other);
+        let stats = store.stats(false)?;
+        assert_eq!(
+            (stats.entries, stats.objects, stats.stored_bytes),
+            (0, 0, 0)
+        );
         Ok(())
     }
 
@@ -7925,8 +8611,10 @@ mod tests {
         assert_eq!(stats.unrecorded.unwrap().1, "input changed");
         assert_eq!(stats.only_there.unwrap().1, "prior target");
 
+        store.put_aux(index::AUX_KIND_TEST_FILES, &key, b"earlier selection");
         let before = writes();
         assert_eq!(publish(&mut store, &mut [], env_tag, &[0], None, None), key);
+        assert!(store.get_aux(index::AUX_KIND_TEST_FILES, &key).is_none());
         assert!(store.get_check_plan(&launch_key).is_none());
         assert_eq!(
             writes() - before,
@@ -8285,6 +8973,78 @@ mod tests {
         let released = holder.join().unwrap();
         let entry = store.entry(&key).unwrap().unwrap();
         assert!(entry.used >= released, "{} < {released}", entry.used);
+    }
+
+    #[test]
+    fn workers_share_a_reason_commit_and_leave_newer_explanations_alone() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let reader = Store::at(root.path().join("cache"))?;
+        let mut pool = [reader.for_worker(), reader.for_worker()];
+        let original = reader.data_version();
+        for index in 0..30u8 {
+            pool[usize::from(index % 2)]
+                .remember_unit_reason(&[index; 32], &format!("tool {index}"));
+        }
+        assert_eq!(reader.data_version(), original);
+        // A test hint shares a bucket with a pending compiler reason.
+        let mut later = [7; 32];
+        later[31] = 77;
+        reader.remember_reason(&later, "test backoff");
+        reader.remember_reason_with_note(&[8; 32], "newer whole build", Some("superseded"));
+        let before = reader.data_version();
+        let stats = Store::flush_pool(&mut pool);
+        assert_eq!((stats.pending, stats.batches, stats.failed), (2, 1, 0));
+        assert_eq!(reader.data_version(), before + 1);
+        assert_eq!(reader.last_reason(&later).unwrap().1, "test backoff");
+        assert!(reader.last_reason(&[7; 32]).is_none());
+        assert_eq!(reader.last_reason(&[8; 32]).unwrap().1, "newer whole build");
+        assert_eq!(reader.stats(false)?.unrecorded.unwrap().1, "superseded");
+        for i in [0, 1, 28, 29] {
+            assert_eq!(reader.last_reason(&[i; 32]).unwrap().1, format!("tool {i}"));
+        }
+        assert_eq!(Store::flush_pool(&mut pool).batches, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_hints_are_bounded_and_never_retry_a_busy_writer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("cache");
+        let reader = Store::at(dir.clone())?;
+        let mut worker = reader.for_worker();
+        let before = reader.data_version();
+        for _ in 0..MAX_UNIT_REASONS {
+            worker.remember_unit_reason(&[0; 32], "recorded");
+        }
+        assert_eq!(reader.data_version(), before + 1);
+        assert_eq!(reader.last_reason(&[0; 32]).unwrap().1, "recorded");
+        assert_eq!(worker.unit_reason_count(), 0);
+
+        let gate = crate::ofd_lock::OfdLock::lock(&dir, "index-writer", 0)?;
+        let (done, waiting) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let result = waiting.recv_timeout(Duration::from_secs(10));
+            drop(gate);
+            result
+        });
+        for _ in 0..=MAX_UNIT_REASONS {
+            worker.remember_unit_reason(&[1; 32], "writer busy");
+        }
+        let tail = worker.unit_reason_count();
+        worker.flush();
+        let after = worker.unit_reason_count();
+        let _ = done.send(());
+        holder.join().unwrap()?;
+        assert_eq!((tail, after), (1, 0));
+        drop(worker);
+        assert!(reader.last_reason(&[1; 32]).is_none());
+        assert!(
+            reader
+                .stamps
+                .read_counters()
+                .contains(&("index_reason_busy", MAX_UNIT_REASONS as u64 + 1))
+        );
+        Ok(())
     }
 
     #[test]
@@ -10139,6 +10899,7 @@ mod tests {
         let ghost = Candidate {
             key: big_key,
             used: old_ts,
+            id: 0,
         };
         let mut ghost_manifest = Manifest {
             outputs: vec![crate::manifest::Output {

@@ -133,6 +133,8 @@ pub struct Access {
     /// Only the command itself saw the old file, removed it and fully
     /// replaced it before handing it on to anything it started.
     pub replaced_alone: bool,
+    /// This output was linked into the compiler's private state.
+    pub linked_to_state: bool,
     /// Nothing was there at first, and later something was that the
     /// command read without having written it.
     pub appeared: bool,
@@ -327,6 +329,8 @@ impl Report {
     /// Take in the record of a part of the command that was kept apart,
     /// which ran in the doing of the program numbered `under`, or of none.
     pub fn absorb(&mut self, part: Report, under: u16) {
+        self.predecessors.extend(part.predecessors);
+        self.cargo_links.extend(part.cargo_links);
         for (path, mut access) in part.paths {
             // A replacement in a child is never the parent's own.
             access.replaced_alone = false;
@@ -372,6 +376,13 @@ impl Report {
 #[derive(Default, Debug)]
 pub struct Report {
     pub paths: HashMap<PathBuf, Access>,
+    /// The stamp cache retains only the latest digest for an inode. Keep
+    /// the earlier digest here until the whole build is recorded. Only
+    /// the supervisor captures these, never a wrapper sending a report.
+    pub(crate) predecessors: HashMap<Stamp, Digest>,
+    /// Cargo can publish a compiler output under a second name, even
+    /// when a script runs that Cargo. Only the live recorder uses these.
+    pub(crate) cargo_links: HashSet<PathBuf>,
     /// The command used a network address or opened a datagram socket.
     pub network: bool,
     /// Unix sockets the command connected to, and the command line of the
@@ -497,6 +508,9 @@ impl Report {
             }
             if a.exclusive_create {
                 flags |= 1 << 17;
+            }
+            if a.linked_to_state {
+                flags |= 1 << 18;
             }
             w.number(u64::from(flags));
             if let Some(s) = a.stamp {
@@ -647,6 +661,7 @@ impl Report {
                     tried_removal: flags & (1 << 15) != 0,
                     exclusive_create: flags & (1 << 17) != 0,
                     replaced_alone: flags & (1 << 16) != 0,
+                    linked_to_state: flags & (1 << 18) != 0,
                     first,
                     made,
                 },
@@ -673,6 +688,7 @@ pub enum Recheck {
 
 #[derive(Default, Clone)]
 pub struct Config {
+    pub(crate) predecessors: Option<crate::cas::Predecessors>,
     /// The set holds protected target-relative paths. None disables requests.
     pub recheck: Option<Recheck>,
     pub roots: crate::roots::Roots,
@@ -1632,6 +1648,36 @@ mod imp {
             self.touch_ref(&path, how);
         }
 
+        fn remember_predecessor(
+            config: &Config,
+            saved: &mut HashMap<Stamp, Digest>,
+            path: &Path,
+            access: &Access,
+            how: &Use,
+        ) {
+            if (matches!(how, Use::Remove { by_cargo: false })
+                || (access.probed
+                    && matches!(
+                        how,
+                        Use::Write {
+                            mode: WriteMode::Replace,
+                            ..
+                        }
+                    )))
+                && access.kind == Kind::File
+                && !access.read
+                && !access.written
+                && !access.removed
+                && access.links == 1
+                && access.link.is_none()
+                && let Some(files) = &config.predecessors
+                && let Some(stamp) = access.stamp
+                && let Some(digest) = files.capture(&config.roots, path, stamp)
+            {
+                saved.insert(stamp, digest);
+            }
+        }
+
         fn touch_ref(&mut self, path: &Path, how: Use) {
             let mapped = self.recorded_path(path);
             let path = mapped.as_deref().unwrap_or(path);
@@ -1715,6 +1761,13 @@ mod imp {
                     if matches!(how, Use::Execute) {
                         self.starting = Some(path.to_path_buf());
                     }
+                    Self::remember_predecessor(
+                        &self.config,
+                        &mut self.report.predecessors,
+                        path,
+                        access,
+                        &how,
+                    );
                     Self::apply_use(
                         access,
                         path,
@@ -1811,9 +1864,17 @@ mod imp {
                 tried_removal: false,
                 exclusive_create: false,
                 replaced_alone: false,
+                linked_to_state: false,
                 first: self.now,
                 made: 0,
             };
+            Self::remember_predecessor(
+                &self.config,
+                &mut self.report.predecessors,
+                path,
+                &access,
+                &how,
+            );
             Self::apply_use(
                 &mut access,
                 path,
@@ -1973,13 +2034,26 @@ mod imp {
         }
 
         fn at(&mut self, tid: u32, dirfd: i32, name: u64, how: Use) {
-            let Some(name) = self.string(tid, name) else {
-                return;
-            };
+            self.at_path(tid, dirfd, name, how, false);
+        }
+
+        fn at_path(
+            &mut self,
+            tid: u32,
+            dirfd: i32,
+            name: u64,
+            how: Use,
+            cargo_link: bool,
+        ) -> Option<PathBuf> {
+            let name = self.string(tid, name)?;
             match self.resolve(tid, dirfd, &name) {
                 Some(path) => {
                     let reading = matches!(how, Use::Read);
                     self.touch_ref(&path, how);
+                    if cargo_link && self.others {
+                        let placed = self.recorded_path(&path).unwrap_or_else(|| path.clone());
+                        self.report.cargo_links.insert(placed);
+                    }
                     if reading
                         && path
                             .file_name()
@@ -1988,10 +2062,41 @@ mod imp {
                             a.kind == Kind::File && !a.written && !a.removed && a.link.is_none()
                         })
                     {
-                        self.marker_read = Some(path);
+                        self.marker_read = Some(path.clone());
                     }
+                    Some(path)
                 }
-                None => self.lost(tid, "a path could not be resolved"),
+                None => {
+                    self.lost(tid, "a path could not be resolved");
+                    None
+                }
+            }
+        }
+
+        fn linked(&mut self, tid: u32, src: (i32, u64), dst: (i32, u64), cargo: bool) {
+            let source = self.at_path(tid, src.0, src.1, Use::Read, cargo);
+            let destination = self.at_path(
+                tid,
+                dst.0,
+                dst.1,
+                Use::Write {
+                    mode: WriteMode::New { by_cargo: cargo },
+                    read: false,
+                },
+                cargo,
+            );
+            if let (Some(dir), Some(src), Some(dst)) = (&self.config.state, source, destination)
+                && src.extension().is_some_and(|ext| ext == "rmeta")
+                && self
+                    .recorded_path(&dst)
+                    .as_deref()
+                    .unwrap_or(&dst)
+                    .starts_with(dir)
+            {
+                let path = self.recorded_path(&src).unwrap_or(src);
+                if let Some(a) = self.report.paths.get_mut(&path) {
+                    a.linked_to_state = true;
+                }
             }
         }
 
@@ -2099,14 +2204,8 @@ mod imp {
                     }
                     self.moved(tid, a[0] as i32, a[1], a[2] as i32, a[3], flags != 0)
                 }
-                nr::LINK => {
-                    self.at(tid, CWD, a[0], Use::Read);
-                    self.at(tid, CWD, a[1], new)
-                }
-                nr::LINKAT => {
-                    self.at(tid, a[0] as i32, a[1], Use::Read);
-                    self.at(tid, a[2] as i32, a[3], new)
-                }
+                nr::LINK => self.linked(tid, (CWD, a[0]), (CWD, a[1]), cargo),
+                nr::LINKAT => self.linked(tid, (a[0] as i32, a[1]), (a[2] as i32, a[3]), cargo),
                 nr::SYMLINK => self.at(tid, CWD, a[1], new),
                 nr::SYMLINKAT => self.at(tid, a[1] as i32, a[2], new),
                 nr::MKDIR => self.at(tid, CWD, a[0], new),
@@ -3106,6 +3205,10 @@ mod imp {
         /// from the rest of the command.
         pub fn begin(&self, root: u32, config: Config) {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut config = config;
+            config
+                .predecessors
+                .clone_from(&state.whole.config.predecessors);
             state.scopes.insert(
                 root,
                 (
@@ -3132,6 +3235,10 @@ mod imp {
         /// compiler/tool scopes underneath it.
         pub fn begin_script(&self, root: u32, config: Config, under: u16) {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut config = config;
+            config
+                .predecessors
+                .clone_from(&state.whole.config.predecessors);
             state.scopes.insert(
                 root,
                 (
@@ -3721,6 +3828,7 @@ mod tests {
             tried_removal: false,
             exclusive_create: false,
             replaced_alone: false,
+            linked_to_state: false,
             first,
             made: 0,
         }
@@ -3889,6 +3997,7 @@ mod tests {
                 tried_removal: false,
                 exclusive_create: true,
                 replaced_alone: true,
+                linked_to_state: true,
                 first: 10,
                 made: 20,
             },
@@ -4016,6 +4125,7 @@ os.rmdir(sess)
                 programs_in: None,
                 mount: None,
                 recheck: None,
+                predecessors: None,
             };
             let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
             assert!(child.wait().unwrap().success());

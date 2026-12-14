@@ -102,6 +102,18 @@ impl<'a> Target<'a> {
             .remove_file(path)
     }
 
+    /// Inspect a generated file without following a link below TARGET,
+    /// changing its access time or waiting on a pipe in its place.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_predecessor(&self, path: &Path) -> io::Result<File> {
+        let dir = self.directory(path.parent().ok_or_else(invalid)?)?;
+        open_at(
+            &dir.0,
+            path.file_name().ok_or_else(invalid)?,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOATIME,
+        )
+    }
+
     pub(crate) fn remove_dir(&self, path: &Path) -> io::Result<()> {
         self.directory(path.parent().ok_or_else(invalid)?)?
             .unlink(path, libc::AT_REMOVEDIR)

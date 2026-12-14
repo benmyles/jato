@@ -1280,7 +1280,7 @@ pub fn prepare_unit_plan(
                 .path
                 .components()
                 .any(|c| c.as_os_str() == OsStr::new(".git"))
-            && let State::File(digest, _) = inp.state
+            && let State::File(digest, _, _) = inp.state
         {
             sources_map.insert(inp.path.clone(), digest);
         }
@@ -3779,13 +3779,19 @@ pub fn try_run_direct_test(
 
     // 3. Walk transitive workspace DAG closure across `--extern`, `target_deps`,
     //    and `CARGO_BIN_EXE_*` binary dependencies (compile-time `env!()`).
-    let mut member_crates: Option<HashSet<String>> = None;
+    let mut member_crates = None;
     let mut is_workspace_crate = |name: &str| -> bool {
         if workspace_crates.contains(name) {
             return true;
         }
         member_crates
-            .get_or_insert_with(|| discover_local_repo_crates(&workspace_root))
+            .get_or_insert_with(|| {
+                discover_local_repo_crates(
+                    &workspace_root,
+                    &config.local_paths,
+                    bind.discovery.manifest_dirs(&workspace_root),
+                )
+            })
             .contains(name)
     };
     let mut closure: BTreeSet<usize> = selected.clone();
@@ -3807,7 +3813,10 @@ pub fn try_run_direct_test(
                 if closure.insert(up_idx) {
                     walk.push(up_idx);
                 }
-            } else if is_workspace_crate(&ext.name) {
+            } else if is_workspace_crate(&ext.name)
+                || artifact_crate_name(&ext.target_rel)
+                    .is_some_and(|(_, name)| is_workspace_crate(name))
+            {
                 fallback_log(
                     &mut store,
                     "dt_fb_upstream_plan",

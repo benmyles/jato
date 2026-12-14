@@ -138,6 +138,19 @@ impl WorkspaceDiscovery {
         (root_manifest && snapshot.holds(work, store)).then_some(snapshot)
     }
 
+    /// Use Cargo's actual workspace discovery even for recursive or
+    /// character-class member globs. Only a manifest Cargo read counts.
+    pub(crate) fn manifest_dirs(&self, work: &Path) -> impl Iterator<Item = PathBuf> {
+        self.guards.iter().filter_map(move |guard| {
+            if matches!(guard.check, GuardCheck::Contents)
+                && guard.rel_path.file_name() == Some(OsStr::new("Cargo.toml"))
+            {
+                return Some(work.join(guard.rel_path.parent()?));
+            }
+            None
+        })
+    }
+
     pub(crate) fn holds(&self, work: &Path, store: &Store) -> bool {
         let local = |path: &Path| {
             path.components()

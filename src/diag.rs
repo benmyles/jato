@@ -179,6 +179,7 @@ pub(crate) enum GuardCheck {
     Observed,
     Program,
     ScriptFile,
+    Attributes,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -730,6 +731,7 @@ impl CheckPlan {
                 3 => GuardCheck::Observed,
                 4 => GuardCheck::Program,
                 5 => GuardCheck::ScriptFile,
+                6 => GuardCheck::Attributes,
                 _ => return None,
             };
             let rel_path = path_v(&mut cur)?;
@@ -1497,10 +1499,11 @@ pub(crate) fn parse_build_script_output(target_dir: &Path, out_dir_rel: &Path) -
 
 pub(crate) type WatchedEnv = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
-fn guarded_file(digest: Digest, mode: u16) -> Digest {
+fn guarded_file(digest: Digest, mode: u16, links: u64) -> Digest {
     let mut hash = blake3::Hasher::new();
     hash.update(&digest);
     hash.update(&mode.to_le_bytes());
+    hash.update(&links.to_le_bytes());
     *hash.finalize().as_bytes()
 }
 
@@ -1513,6 +1516,16 @@ impl GuardFile {
         stamps: &crate::stamps::StampCache,
     ) -> io::Result<Option<Digest>> {
         match self.check {
+            GuardCheck::Attributes => {
+                let meta = fs::metadata(path)?;
+                return Ok(meta.is_file().then(|| {
+                    guarded_file(
+                        [0; 32],
+                        crate::observe::file_mode(&meta),
+                        std::os::unix::fs::MetadataExt::nlink(&meta),
+                    )
+                }));
+            }
             GuardCheck::Directory => return Ok(path.is_dir().then_some([0; 32])),
             GuardCheck::Link => {
                 return fs::read_link(path)
@@ -1532,7 +1545,11 @@ impl GuardFile {
                 .map(|digest| {
                     Some(
                         if matches!(self.check, GuardCheck::Program | GuardCheck::ScriptFile) {
-                            guarded_file(digest, crate::observe::file_mode(&meta))
+                            guarded_file(
+                                digest,
+                                crate::observe::file_mode(&meta),
+                                std::os::unix::fs::MetadataExt::nlink(&meta),
+                            )
                         } else {
                             digest
                         },
@@ -1612,10 +1629,19 @@ pub(crate) fn observed_plan_guards(
                 State::Absent | State::RequiresAbsence => (GuardCheck::Observed, None),
                 State::Dir(None) => (GuardCheck::Directory, Some([0; 32])),
                 State::Dir(Some(names)) => (GuardCheck::Observed, Some(names)),
-                State::Program(hash, mode) => (GuardCheck::Program, Some(guarded_file(hash, mode))),
-                State::File(hash, mode) if is_script => {
-                    (GuardCheck::ScriptFile, Some(guarded_file(hash, mode)))
+                State::Program(hash, mode, links) => {
+                    (GuardCheck::Program, Some(guarded_file(hash, mode, links)))
                 }
+                State::File(hash, mode, links) if is_script => (
+                    GuardCheck::ScriptFile,
+                    Some(guarded_file(hash, mode, links)),
+                ),
+                // A macro may inspect a fixture's metadata. Source edits
+                // alone must still be able to use this plan.
+                State::File(_, mode, links) => (
+                    GuardCheck::Attributes,
+                    Some(guarded_file([0; 32], mode, links)),
+                ),
                 _ => continue,
             };
             let guard = GuardFile {
@@ -2206,7 +2232,7 @@ pub fn prepare_unit_plan(
                 .path
                 .components()
                 .any(|c| c.as_os_str() == OsStr::new(".git"))
-            && let State::File(digest, _) = inp.state
+            && let State::File(digest, _, _) = inp.state
         {
             sources_map.insert(inp.path.clone(), digest);
         }
@@ -4370,237 +4396,188 @@ impl WorkspaceMetadata {
     }
 }
 
-/// Lazily discover local workspace crate names from `workspace_root/Cargo.toml`
-/// (and its `[workspace] members` manifests, including glob patterns) so that
-/// an upstream workspace crate whose `lib` `CheckPlan` is missing (for instance
-/// when its prior build ran unwatched under `JATO_BUSY` or was uncacheable) is
-/// never mistaken for an external third-party dependency.
-pub(crate) fn discover_workspace_member_crates(workspace_root: &Path) -> HashSet<String> {
-    discover_local_crates_inner(workspace_root, false)
+/// Recognize possible local dependencies for the missing-plan check.
+/// Cargo alone chooses the active packages. A name can force a fallback,
+/// but only a matching artifact and compiler record can prove a hit.
+#[derive(Default, Debug)]
+pub(crate) struct LocalCrates {
+    local: HashSet<String>,
+    external: HashMap<String, HashSet<PathBuf>>,
+    incomplete: bool,
 }
 
-/// Same as [`discover_workspace_member_crates`], plus crates living in
-/// `[workspace] exclude` directories inside `workspace_root` (such as vendored
-/// path dependencies like `vendor/pdf-inspector`, `vendor/chrono-tz`, or
-/// `[patch.crates-io]` crates).
-pub(crate) fn discover_local_repo_crates(workspace_root: &Path) -> HashSet<String> {
-    discover_local_crates_inner(workspace_root, true)
+impl LocalCrates {
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.incomplete || self.local.contains(name) || self.external.contains_key(name)
+    }
 }
 
-fn discover_local_crates_inner(workspace_root: &Path, include_excluded: bool) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let root_manifest = workspace_root.join("Cargo.toml");
-    let Ok(text) = fs::read_to_string(&root_manifest) else {
-        return out;
-    };
-    collect_manifest_crate_names(&text, &mut out);
-    let members = parse_toml_string_array(&text, "workspace", "members");
-    let excludes = parse_toml_string_array(&text, "workspace", "exclude");
-    let mut exclude_dirs: HashSet<PathBuf> = HashSet::new();
-    for pat in &excludes {
-        for dir in expand_workspace_member_pattern(workspace_root, pat) {
-            exclude_dirs.insert(dir);
-        }
-    }
-    for pat in &members {
-        for dir in expand_workspace_member_pattern(workspace_root, pat) {
-            if exclude_dirs.contains(&dir) {
-                continue;
-            }
-            if let Ok(m) = fs::read_to_string(dir.join("Cargo.toml")) {
-                collect_manifest_crate_names(&m, &mut out);
-            }
-        }
-    }
-    if include_excluded {
-        for dir in &exclude_dirs {
-            if let Ok(m) = fs::read_to_string(dir.join("Cargo.toml")) {
-                collect_manifest_crate_names(&m, &mut out);
-            }
-        }
+pub(crate) fn discover_local_repo_crates(
+    workspace_root: &Path,
+    configured: &[PathBuf],
+    members: impl Iterator<Item = PathBuf>,
+) -> LocalCrates {
+    let mut out = LocalCrates::default();
+    if discover_local_crates_inner(
+        workspace_root,
+        members.chain(configured.iter().cloned()).collect(),
+        &mut out,
+    )
+    .is_none()
+    {
+        out.incomplete = true;
     }
     out
 }
 
-fn collect_manifest_crate_names(manifest_text: &str, out: &mut HashSet<String>) {
-    let mut section = "";
-    for raw_line in manifest_text.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
+fn discover_local_crates_inner(
+    root: &Path,
+    mut paths: Vec<PathBuf>,
+    out: &mut LocalCrates,
+) -> Option<()> {
+    let root = root.canonicalize().ok()?;
+    paths.push(root.clone());
+    let mut known = HashSet::new();
+    while let Some(path) = paths.pop() {
+        let dir = path.canonicalize().ok()?;
+        if !known.insert(dir.clone()) {
             continue;
         }
-        if let Some(rest) = line.strip_prefix('[') {
-            let trimmed = rest.trim_start_matches('[');
-            if let Some(end) = trimmed.find(']') {
-                section = trimmed[..end].trim();
-            }
-            continue;
+        // A direct check is an optimization. Leave extremely large or
+        // unreadable declarations to Cargo instead of assuming a registry hit.
+        let file = dir.join("Cargo.toml");
+        let meta = fs::metadata(&file).ok()?;
+        if known.len() > 4096 || !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+            return None;
         }
-        if matches!(section, "package" | "lib")
-            && let Some((k, v)) = line.split_once('=')
-            && k.trim() == "name"
-            && let Some(val) = parse_toml_quoted_string(v.trim())
-        {
-            out.insert(val.replace('-', "_"));
-        }
-    }
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else if ch == '"' {
-            in_double = true;
-        } else if ch == '\'' {
-            in_single = true;
-        } else if ch == '#' {
-            return &line[..idx];
-        }
-    }
-    line
-}
-
-fn parse_toml_quoted_string(raw: &str) -> Option<&str> {
-    if let Some(rest) = raw.strip_prefix('"') {
-        rest.strip_suffix('"')
-    } else if let Some(rest) = raw.strip_prefix('\'') {
-        rest.strip_suffix('\'')
-    } else {
-        None
-    }
-}
-
-fn parse_toml_string_array(text: &str, want_section: &str, want_key: &str) -> Vec<String> {
-    let mut section = "";
-    let mut collecting = false;
-    let mut buf = String::new();
-    for raw_line in text.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if !collecting {
-            if let Some(rest) = line.strip_prefix('[') {
-                let trimmed = rest.trim_start_matches('[');
-                if let Some(end) = trimmed.find(']') {
-                    section = trimmed[..end].trim();
-                }
-                continue;
-            }
-            if section == want_section
-                && let Some((k, v)) = line.split_once('=')
-                && k.trim() == want_key
+        let manifest = fs::read_to_string(file).ok()?.parse::<toml::Table>().ok()?;
+        for key in ["package", "project", "lib"] {
+            if let Some(name) = manifest
+                .get(key)
+                .and_then(|pkg| pkg.get("name"))
+                .and_then(toml::Value::as_str)
             {
-                let v = v.trim();
-                if let Some(after) = v.strip_prefix('[') {
-                    if let Some(end) = after.find(']') {
-                        buf.push_str(&after[..end]);
-                        break;
-                    }
-                    buf.push_str(after);
-                    buf.push('\n');
-                    collecting = true;
+                let name = name.replace('-', "_");
+                if dir.starts_with(&root) {
+                    out.local.insert(name);
+                } else {
+                    out.external.entry(name).or_default().insert(dir.clone());
                 }
             }
-        } else if let Some(end) = line.find(']') {
-            buf.push_str(&line[..end]);
-            break;
-        } else {
-            buf.push_str(line);
-            buf.push('\n');
         }
+        // Cargo selected the members. An excluded vendor directory can
+        // still contain a patch or a path dependency of one of them.
+        local_dependency_paths(&dir, &manifest, &mut paths);
     }
-    let mut items = Vec::new();
-    for part in buf.split(',') {
-        let p = part.trim();
-        if let Some(s) = parse_toml_quoted_string(p)
-            && !s.is_empty()
-        {
-            items.push(s.to_owned());
-        }
-    }
-    items
+    Some(())
 }
 
-fn simple_glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_p: Option<usize> = None;
-    let mut star_t = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
-            pi += 1;
-            star_t = ti;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
+/// A path dependency outside WORK has its own plan namespace. Check
+/// that the observed metadata came from a compiler whose sources and
+/// guards still hold there. Never run its compiler in the caller's root.
+fn verify_external_plans<'a>(
+    store: &Store,
+    target: &Path,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+    declared: &LocalCrates,
+    selected: impl Iterator<Item = &'a CheckPlan>,
+) -> Result<(), String> {
+    if declared.incomplete {
+        return Err("local path dependency".to_owned());
+    }
+    if declared.external.is_empty() {
+        return Ok(());
+    }
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    let mut enqueue =
+        |plan: &CheckPlan, pending: &mut Vec<(String, PathBuf, Digest)>| -> Result<(), String> {
+            for ext in &plan.externs {
+                if let Some((_, name)) = artifact_crate_name(&ext.target_rel)
+                    && declared.external.contains_key(name)
+                    && !plan
+                        .target_deps
+                        .iter()
+                        .any(|d| d.rel_path == ext.target_rel)
+                {
+                    return Err(name.to_owned());
+                }
+            }
+            for dep in &plan.target_deps {
+                if let Some((_, name)) = artifact_crate_name(&dep.rel_path)
+                    && declared.external.contains_key(name)
+                    && seen.insert((dep.rel_path.clone(), dep.digest))
+                {
+                    pending.push((name.to_owned(), dep.rel_path.clone(), dep.digest));
+                }
+            }
+            Ok(())
+        };
+    for plan in selected {
+        enqueue(plan, &mut pending)?;
+    }
+    let mut external = HashMap::new();
+    while let Some((name, path, digest)) = pending.pop() {
+        let dirs = &declared.external[&name];
+        if dirs.len() != 1 {
+            return Err(name);
         }
+        let dir = dirs.iter().next().unwrap();
+        let candidates = external
+            .entry(dir)
+            .or_insert_with(|| load_workspace_plans(store, dir, target, false, editor_buffers));
+        let Some(proof) = candidates.iter().find(|p| {
+            !p.relocated
+                && p.sources_match
+                && p.plan.artifact_path() == path
+                && p.plan.produced_rmeta_digest == Some(digest)
+                && !p.plan.test_profile()
+                && p.plan.crate_name == name
+        }) else {
+            return Err(name);
+        };
+        enqueue(&proof.plan, &mut pending)?;
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    Ok(())
 }
 
-fn expand_workspace_member_pattern(workspace_root: &Path, pattern: &str) -> Vec<PathBuf> {
-    let segs: Vec<&str> = pattern
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let mut dirs = vec![workspace_root.to_path_buf()];
-    for seg in segs {
-        let mut next = Vec::new();
-        if seg.contains('*') || seg.contains('?') {
-            for base in dirs {
-                let Ok(entries) = fs::read_dir(&base) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str()
-                        && simple_glob_match(seg, name)
-                    {
-                        let path = entry.path();
-                        if path.is_dir() {
-                            next.push(path);
-                        }
-                    }
-                }
-            }
-        } else {
-            for base in dirs {
-                let path = base.join(seg);
-                if path.is_dir() {
-                    next.push(path);
+fn local_dependency_paths(dir: &Path, manifest: &toml::Table, paths: &mut Vec<PathBuf>) {
+    crate::overlay::patch_paths(dir, manifest, paths);
+    let mut group = |deps: &toml::Value| {
+        if let Some(deps) = deps.as_table() {
+            for dep in deps.values() {
+                if let Some(path) = dep.get("path").and_then(toml::Value::as_str) {
+                    paths.push(dir.join(path));
                 }
             }
         }
-        dirs = next;
+    };
+    if let Some(replacements) = manifest.get("replace") {
+        group(replacements);
     }
-    dirs
+    let mut section = |table: &toml::Table| {
+        for name in [
+            "dependencies",
+            "build-dependencies",
+            "dev-dependencies",
+            "build_dependencies",
+            "dev_dependencies",
+        ] {
+            if let Some(deps) = table.get(name) {
+                group(deps);
+            }
+        }
+    };
+    section(manifest);
+    if let Some(workspace) = manifest.get("workspace").and_then(toml::Value::as_table) {
+        section(workspace);
+    }
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        targets
+            .values()
+            .filter_map(toml::Value::as_table)
+            .for_each(section);
+    }
 }
 
 fn summarize_target_list(items: &[String]) -> String {
@@ -5130,6 +5107,7 @@ pub(crate) struct SharedGuards {
     contents: HashMap<OsString, Option<Digest>>,
     observed: HashMap<OsString, Option<Digest>>,
     script_files: HashMap<OsString, Option<Digest>>,
+    attributes: HashMap<OsString, Option<Digest>>,
     directories: HashMap<OsString, Option<Digest>>,
     links: HashMap<OsString, Option<Digest>>,
     returns_to_root: HashMap<OsString, bool>,
@@ -5218,6 +5196,7 @@ impl SharedGuards {
         let name = self.key(root, guard.rel_path.as_os_str());
         let count = self.contents.len()
             + self.script_files.len()
+            + self.attributes.len()
             + self.observed.len()
             + self.directories.len()
             + self.links.len();
@@ -5225,6 +5204,7 @@ impl SharedGuards {
             GuardCheck::Contents => &mut self.contents,
             GuardCheck::Observed => &mut self.observed,
             GuardCheck::ScriptFile => &mut self.script_files,
+            GuardCheck::Attributes => &mut self.attributes,
             GuardCheck::Program => return guard.current(&root.join(&guard.rel_path), stamps),
             GuardCheck::Directory => &mut self.directories,
             GuardCheck::Link => &mut self.links,
@@ -5317,7 +5297,7 @@ pub(crate) fn refresh_replanned_tests(
                 && input.path == lock
                 && input.link.is_none()
                 && m.read.binary_search(&i).is_ok()
-                && let State::File(d, _) = input.state
+                && let State::File(d, _, _) = input.state
             {
                 Some(d)
             } else {
@@ -6327,6 +6307,65 @@ fn try_direct_diag(
             ..DiagFallback::new("no recorded CheckPlan")
         }));
     }
+    // Existing plans witness individual compilations. Even a
+    // complete set of matching inputs for one target cannot say
+    // whether Cargo would have selected a sibling or a new member.
+    let Ok(meta) = inventory_result.unwrap_or_else(inventory) else {
+        return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
+    };
+    // Clippy runs rustc for non-member dependencies. Their plans can
+    // supply an exact upstream stem but must never satisfy a lint request.
+    let primaries = loaded.len();
+    let local_crates = std::cell::OnceCell::new();
+    let declared = || {
+        local_crates.get_or_init(|| {
+            discover_local_repo_crates(
+                workspace_root,
+                &cfg.local_paths,
+                meta.manifest_to_pkg
+                    .keys()
+                    .filter_map(|manifest| manifest.parent().map(Path::to_owned)),
+            )
+        })
+    };
+    if want_clippy {
+        let available: HashSet<_> = loaded
+            .iter()
+            .map(|p| p.plan.produced_stem.as_str())
+            .collect();
+        // Restrict this lookup to unresolved local artifacts. A normal
+        // registry dependency needs no second set of workspace plans.
+        let mut wanted = HashSet::new();
+        for plan in loaded.iter().map(|p| &p.plan) {
+            for rel in plan
+                .externs
+                .iter()
+                .map(|e| &e.target_rel)
+                .chain(plan.target_deps.iter().map(|d| &d.rel_path))
+            {
+                if let Some((stem, name)) = artifact_crate_name(rel)
+                    && !available.contains(stem)
+                    && declared().local.contains(name)
+                {
+                    wanted.insert(stem.to_owned());
+                }
+            }
+        }
+        if !wanted.is_empty() {
+            let upstream = load_workspace_plans(
+                store,
+                workspace_root,
+                &effective_target,
+                false,
+                editor_buffers,
+            );
+            loaded.extend(upstream.into_iter().filter(|p| {
+                !p.plan.test_profile()
+                    && matches!(p.plan.target_kind.as_str(), "lib" | "proc-macro")
+                    && wanted.contains(&p.plan.produced_stem)
+            }));
+        }
+    }
     // The ranked candidates already own all arguments, dependencies and sources.
     let plans: Vec<&CheckPlan> = loaded.iter().map(|l| &l.plan).collect();
 
@@ -6447,63 +6486,60 @@ fn try_direct_diag(
         overlay_cached: bool,
         recorded_at_secs: u64,
     }
-    let primary_indices = primary_targets(plans.iter().map(|p| p.target_id_hash()), |idx| {
-        let item = &loaded[idx];
-        let plan = &item.plan;
-        let dep_rels: HashSet<&Path> = plan
-            .target_deps
-            .iter()
-            .map(|d| d.rel_path.as_path())
-            .collect();
-        let mut all_externs_backed = true;
-        let mut target_present = 0u32;
-        for ext in &plan.externs {
-            let on_disk = target_file_present(&ext.target_rel);
-            if on_disk {
-                target_present = target_present.saturating_add(1);
-                continue;
+    let primary_indices = primary_targets(
+        plans[..primaries].iter().map(|p| p.target_id_hash()),
+        |idx| {
+            let item = &loaded[idx];
+            let plan = &item.plan;
+            let dep_rels: HashSet<&Path> = plan
+                .target_deps
+                .iter()
+                .map(|d| d.rel_path.as_path())
+                .collect();
+            let mut all_externs_backed = true;
+            let mut target_present = 0u32;
+            for ext in &plan.externs {
+                let on_disk = target_file_present(&ext.target_rel);
+                if on_disk {
+                    target_present = target_present.saturating_add(1);
+                    continue;
+                }
+                if by_stem.contains_key(&ext.stem)
+                    || dep_rels.contains(ext.target_rel.as_path())
+                    || (ext.target_rel.extension() == Some(OsStr::new("rlib"))
+                        && dep_rels.contains(ext.target_rel.with_extension("rmeta").as_path()))
+                {
+                    continue;
+                }
+                all_externs_backed = false;
             }
-            if by_stem.contains_key(&ext.stem)
-                || dep_rels.contains(ext.target_rel.as_path())
-                || (ext.target_rel.extension() == Some(OsStr::new("rlib"))
-                    && dep_rels.contains(ext.target_rel.with_extension("rmeta").as_path()))
-            {
-                continue;
+            let self_rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
+            let self_present = target_file_present(&self_rel);
+            let overlay_cached = overlay_cache_probe
+                .join(format!("{}.meta", plan.produced_stem))
+                .is_file();
+            PrimaryPlanRank {
+                guards_valid: item.guard_failure.is_none(),
+                supports_primary: plan.supports_primary(),
+                live_rmeta_matches: item.live_rmeta_matches,
+                all_externs_backed,
+                self_present,
+                sources_match: item.sources_match,
+                local: !item.relocated,
+                has_rmeta_digest: plan.produced_rmeta_digest.is_some(),
+                is_metadata_only: plan.is_metadata_only,
+                has_transitive_deps: plan.target_deps.len() > plan.externs.len(),
+                target_present,
+                overlay_cached,
+                recorded_at_secs: plan.recorded_at_secs,
             }
-            all_externs_backed = false;
-        }
-        let self_rel = plan.profile_deps_rel.join(&plan.produced_rmeta_name);
-        let self_present = target_file_present(&self_rel);
-        let overlay_cached = overlay_cache_probe
-            .join(format!("{}.meta", plan.produced_stem))
-            .is_file();
-        PrimaryPlanRank {
-            guards_valid: item.guard_failure.is_none(),
-            supports_primary: plan.supports_primary(),
-            live_rmeta_matches: item.live_rmeta_matches,
-            all_externs_backed,
-            self_present,
-            sources_match: item.sources_match,
-            local: !item.relocated,
-            has_rmeta_digest: plan.produced_rmeta_digest.is_some(),
-            is_metadata_only: plan.is_metadata_only,
-            has_transitive_deps: plan.target_deps.len() > plan.externs.len(),
-            target_present,
-            overlay_cached,
-            recorded_at_secs: plan.recorded_at_secs,
-        }
-    });
+        },
+    );
 
     // 1. Select initially requested plans. `-p PKG` and `--workspace` match
     //    `jato check` (lib + bin targets only) unless `--all-targets` is set.
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     let mut skipped_targets: BTreeSet<String> = BTreeSet::new();
-    // Existing plans witness individual compilations. Even a
-    // complete set of matching inputs for one target cannot say
-    // whether Cargo would have selected a sibling or a new member.
-    let Ok(meta) = inventory_result.unwrap_or_else(inventory) else {
-        return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
-    };
     if check_scope {
         let all_targets = all_targets
             || files_need_all_targets(workspace_root, target_files, editor_buffers)
@@ -6775,7 +6811,6 @@ fn try_direct_diag(
     //    diag NEVER compiles against stale metadata on disk or in CAS.
     let stamps = store.stamps();
     let mut workspace_crates = None;
-    let mut member_crates: Option<HashSet<String>> = None;
     let mut is_workspace_crate = |name: &str| -> bool {
         // Exact stems above need no name lookup. Check the live roots
         // only if an unresolved dependency needs classification.
@@ -6794,9 +6829,7 @@ fn try_direct_diag(
         if known.contains(name) {
             return true;
         }
-        member_crates
-            .get_or_insert_with(|| discover_workspace_member_crates(workspace_root))
-            .contains(name)
+        declared().local.contains(name)
     };
     let mut closure: BTreeSet<usize> = selected.clone();
     let mut rev_deps: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -6812,7 +6845,10 @@ fn try_direct_diag(
                 if closure.insert(up_idx) {
                     walk.push(up_idx);
                 }
-            } else if is_workspace_crate(&ext.name) {
+            } else if is_workspace_crate(&ext.name)
+                || artifact_crate_name(&ext.target_rel)
+                    .is_some_and(|(_, name)| is_workspace_crate(name))
+            {
                 return Ok(DirectOutcome::unverified_upstream(Some(&ext.name)));
             }
         }
@@ -6848,6 +6884,18 @@ fn try_direct_diag(
                 }
             }
         }
+    }
+
+    if let Some(declared) = local_crates.get()
+        && let Err(name) = verify_external_plans(
+            store,
+            &effective_target,
+            editor_buffers,
+            declared,
+            closure.iter().map(|&i| plans[i]),
+        )
+    {
+        return Ok(DirectOutcome::unverified_upstream(Some(&name)));
     }
 
     // Validate structural guards across the entire workspace closure (including
@@ -11349,14 +11397,32 @@ exclude = ["crates/skipped"]
         )
         .unwrap();
 
-        let found = discover_workspace_member_crates(ws);
+        for member in [
+            "crates/alpha-core",
+            "crates/beta",
+            "crates/skipped",
+            "extra",
+        ] {
+            fs::create_dir_all(ws.join(member).join("src")).unwrap();
+            fs::write(ws.join(member).join("src/lib.rs"), "").unwrap();
+        }
+        let budget = DiagBudget::new(Instant::now(), None, Duration::from_secs(60), "test");
+        let meta = workspace_metadata(ws, None, &budget).unwrap();
+        let dirs = || {
+            meta.manifest_to_pkg
+                .keys()
+                .map(|manifest| manifest.parent().unwrap().to_owned())
+        };
+        let found = discover_local_repo_crates(ws, &[], dirs());
+        assert!(!found.incomplete);
         assert!(found.contains("alpha_core"), "{found:?}");
         assert!(found.contains("alpha_custom"), "{found:?}");
         assert!(found.contains("beta_lib"), "{found:?}");
         assert!(found.contains("extra_app"), "{found:?}");
         assert!(!found.contains("skipped_lib"), "{found:?}");
 
-        let found_all = discover_local_repo_crates(ws);
+        let found_all = discover_local_repo_crates(ws, &[ws.join("crates/skipped")], dirs());
+        assert!(!found_all.incomplete);
         assert!(found_all.contains("alpha_core"), "{found_all:?}");
         assert!(found_all.contains("skipped_lib"), "{found_all:?}");
     }

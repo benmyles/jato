@@ -248,6 +248,7 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
                 unlisted,
                 state,
                 programs_in: None,
+                predecessors: None,
                 recheck: None,
                 mount: mounted.map(|(real, mp)| (mp.to_owned(), real.to_owned())),
             };
@@ -652,6 +653,7 @@ impl Server {
                     state: None,
                     programs_in: None,
                     mount: None,
+                    predecessors: None,
                     recheck: None,
                 };
                 scopes.begin_script(pid, obs, under);
@@ -2408,17 +2410,10 @@ pub fn try_run_fresh(
         }) {
             return Ok(None);
         }
-        let found = command::verify_live_run(
-            &job,
-            &mut store,
-            &recipe,
-            &mut seen,
-            |store, manifest, stderr| {
-                let ready = crate::direct_exec::load(store, manifest, &job.roots, stderr)?;
-                let resolved = crate::direct_exec::resolve_binary(args, at, &ready).ok()??;
-                Some((resolved.target.exe_rel.clone(), resolved))
-            },
-        )?;
+        let found = command::verify_live_run(&job, &mut store, &recipe, &mut seen, |ready| {
+            let resolved = crate::direct_exec::resolve_binary(args, at, ready).ok()??;
+            Some((resolved.target.exe_rel.clone(), resolved))
+        })?;
         if let Some((resolved, cost_ms)) = found {
             log(
                 "run",
@@ -2737,6 +2732,7 @@ fn supervise_once(
         // and everything it starts examines and writes.
         programs_in: cargo_target.map(Path::to_owned),
         mount: None,
+        predecessors: Some(crate::cas::Predecessors::new(store.stamps())),
         recheck: if can_recheck
             && (escaped || job.mixed_target.is_some() || (early && !job.test_build()))
         {

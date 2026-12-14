@@ -217,6 +217,14 @@ counters! {
     index_transferred,
     state_renewal_deferred,
     index_reason_busy,
+    index_reason_batched,
+    tool_declined_incomplete,
+    tool_declined_probe,
+    tool_declined_read,
+    tool_declined_update,
+    tool_declined_removed,
+    tool_declined_name,
+    tool_declined_other,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -376,6 +384,52 @@ struct Slot {
 
 const _: () = assert!(std::mem::size_of::<Slot>() == SLOT_BYTES);
 
+// One cache line per writer class after the previous counters. Class
+// numbers persist across upgrades. No paths, arguments or other input
+// values go in this table.
+const WRITERS: &[&str] = &[
+    "other",
+    "publish",
+    "check_plans",
+    "script_inputs",
+    "script_invalidate",
+    "compiler_probe",
+    "compiler_mark",
+    "aux",
+    "reason",
+    "hit_usage",
+    "bookkeeping",
+    "target_usage",
+    "prune",
+    "strays",
+    "remote_publish",
+    "repair",
+];
+
+#[derive(Default, serde::Serialize)]
+pub(crate) struct WriterStats {
+    pub writes: u64,
+    pub contended: u64,
+    pub wait_us: u64,
+    pub held_us: u64,
+    pub commit_us: u64,
+    pub syncs: u64,
+    pub sync_us: u64,
+    pub unlink_us: u64,
+}
+
+#[repr(C, align(64))]
+struct WriterCounters {
+    writes: AtomicU64,
+    contended: AtomicU64,
+    wait_us: AtomicU64,
+    held_us: AtomicU64,
+    commit_us: AtomicU64,
+    syncs: AtomicU64,
+    sync_us: AtomicU64,
+    unlink_us: AtomicU64,
+}
+
 #[repr(C)]
 struct Header {
     magic: AtomicU64,
@@ -386,9 +440,12 @@ struct Header {
     txns_since_sync: AtomicU64,
     /// Lock-free monotonic telemetry counters shared across all processes.
     counters: [AtomicU64; MAX_COUNTERS],
+    writers: [WriterCounters; WRITERS.len()],
 }
 
 const _: () = assert!(std::mem::offset_of!(Header, counters) == 32);
+const _: () = assert!(std::mem::offset_of!(Header, writers) == 2112);
+const _: () = assert!(std::mem::size_of::<WriterCounters>() == 64);
 const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
 
 type CacheRegKey = (u64, u64, String);
@@ -750,6 +807,51 @@ impl StampCache {
                         reasked_1h: read(1),
                         evicted: read(2),
                         evicted_bytes: read(3),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn note_writer(&self, operation: &str, sample: WriterStats) {
+        let idx = WRITERS
+            .iter()
+            .position(|name| *name == operation)
+            .unwrap_or(0);
+        let group = &self.header().writers[idx];
+        let add = |counter: &AtomicU64, value| {
+            if value != 0 {
+                counter.fetch_add(value, Ordering::Relaxed);
+            }
+        };
+        add(&group.writes, sample.writes);
+        add(&group.contended, sample.contended);
+        add(&group.wait_us, sample.wait_us);
+        add(&group.held_us, sample.held_us);
+        add(&group.commit_us, sample.commit_us);
+        add(&group.syncs, sample.syncs);
+        add(&group.sync_us, sample.sync_us);
+        add(&group.unlink_us, sample.unlink_us);
+    }
+
+    pub fn index_writers(&self) -> std::collections::BTreeMap<&'static str, WriterStats> {
+        WRITERS
+            .iter()
+            .copied()
+            .zip(&self.header().writers)
+            .map(|(name, group)| {
+                let read = |field: &AtomicU64| field.load(Ordering::Relaxed);
+                (
+                    name,
+                    WriterStats {
+                        writes: read(&group.writes),
+                        contended: read(&group.contended),
+                        wait_us: read(&group.wait_us),
+                        held_us: read(&group.held_us),
+                        commit_us: read(&group.commit_us),
+                        syncs: read(&group.syncs),
+                        sync_us: read(&group.sync_us),
+                        unlink_us: read(&group.unlink_us),
                     },
                 )
             })
@@ -1129,6 +1231,30 @@ mod tests {
         assert_eq!(counter_slot("index_transferred"), Some(146));
         assert_eq!(counter_slot("state_renewal_deferred"), Some(147));
         assert_eq!(counter_slot("index_reason_busy"), Some(148));
+        assert_eq!(counter_slot("index_reason_batched"), Some(149));
+        assert_eq!(counter_slot("tool_declined_incomplete"), Some(150));
+        assert_eq!(counter_slot("tool_declined_other"), Some(156));
+        assert_eq!(
+            &WRITERS[..16],
+            &[
+                "other",
+                "publish",
+                "check_plans",
+                "script_inputs",
+                "script_invalidate",
+                "compiler_probe",
+                "compiler_mark",
+                "aux",
+                "reason",
+                "hit_usage",
+                "bookkeeping",
+                "target_usage",
+                "prune",
+                "strays",
+                "remote_publish",
+                "repair"
+            ]
+        );
         for (index, name) in COUNTER_NAMES.iter().enumerate() {
             assert_eq!(counter_slot(name), Some(index));
         }

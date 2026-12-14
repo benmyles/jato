@@ -15,6 +15,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,26 +26,59 @@ pub enum State {
     RequiresAbsence,
     /// A directory, and the digest of its entry names if they were read.
     Dir(Option<Digest>),
-    /// Digest and permission bits of the observed regular file.
-    File(Digest, u16),
+    /// Digest, permission bits and hard-link count. A count of zero
+    /// denotes an old record read only for eviction.
+    File(Digest, u16, u64),
     /// An executed file needs its original bytes, even under TARGET.
     /// It must also still be executable by this account.
-    Program(Digest, u16),
+    Program(Digest, u16, u64),
     /// A build script examined a file before replacing it. A later build
     /// can keep the rest of the record if it makes Cargo run that script.
     Replaced,
 }
 
 impl State {
+    // The pin scan and full decode must agree on every condition,
+    // including the legacy encodings used when evicting old entries.
+    #[inline]
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(match r.byte()? {
+            0 => State::Absent,
+            1 => State::Dir(None),
+            2 => State::Dir(Some(r.digest()?)),
+            3 => State::File(r.digest()?, u16::MAX, 0),
+            4 => State::Replaced,
+            7 => State::RequiresAbsence,
+            tag @ (5 | 6 | 8 | 9) => {
+                let mode = u16::try_from(r.number()?)?;
+                ensure!(mode <= 0o7777, "invalid input permissions");
+                let links = if tag >= 8 {
+                    let n = r.number()?;
+                    ensure!(n > 0, "invalid link count");
+                    n
+                } else {
+                    0
+                };
+                if tag == 6 || tag == 9 {
+                    State::Program(r.digest()?, mode, links)
+                } else {
+                    State::File(r.digest()?, mode, links)
+                }
+            }
+            _ => bail!("unknown manifest state"),
+        })
+    }
+
     pub fn absent(&self) -> bool {
         matches!(self, Self::Absent | Self::RequiresAbsence)
     }
 
-    /// A script can remove a library and recreate it without reading
-    /// the old bytes. A known stamp lets us guard the predecessor even
-    /// though the name now holds a different file.
+    /// A script or an assembler can check a file before replacing it
+    /// without reading the old bytes. Keep the original digest and mode
+    /// only when we already know them for that exact file stamp.
     pub fn before_replacement(
         store: &mut Store,
+        report: &crate::observe::Report,
         root: u8,
         rel: &Path,
         access: &crate::observe::Access,
@@ -66,7 +100,14 @@ impl State {
                 },
             );
         }
-        if access.tried_removal
+        let probed = access.probed
+            && access.created
+            && access.first < access.made
+            && !access.exclusive_create
+            && !access.appeared
+            && access.origin.is_none();
+        if (access.tried_removal || probed)
+            && access.links == 1
             && !access.read
             && !access.updated
             && !access.executed
@@ -74,7 +115,13 @@ impl State {
             && root == crate::roots::TARGET
             && Manifest::is_build_script_out_path(rel)
         {
-            return Some(Self::File(store.recall(&access.stamp?)?, access.mode));
+            let stamp = access.stamp?;
+            let digest = report
+                .predecessors
+                .get(&stamp)
+                .copied()
+                .or_else(|| store.recall(&stamp))?;
+            return Some(Self::File(digest, access.mode, access.links));
         }
         None
     }
@@ -100,15 +147,15 @@ impl State {
             }
             store
                 .digest_known(path, stamp)
-                .map(|d| Self::Program(d, access.mode))
+                .map(|d| Self::Program(d, access.mode, access.links))
         } else if root == crate::roots::TARGET {
             store
                 .digest_placed(path, stamp, roots)
-                .map(|d| Self::File(d, access.mode))
+                .map(|d| Self::File(d, access.mode, access.links))
         } else {
             store
                 .digest_seen(path, stamp)
-                .map(|d| Self::File(d, access.mode))
+                .map(|d| Self::File(d, access.mode, access.links))
         }
     }
 
@@ -127,11 +174,11 @@ impl State {
                 true
             }
             // Cargo may read a program that another part executes.
-            (Self::File(a, x), Self::Program(b, y)) if a == b && x == y => {
+            (Self::File(a, x, l), Self::Program(b, y, r)) if a == b && x == y && l == r => {
                 *self = next.clone();
                 true
             }
-            (Self::Program(a, x), Self::File(b, y)) if a == b && x == y => true,
+            (Self::Program(a, x, l), Self::File(b, y, r)) if a == b && x == y && l == r => true,
             (left, right) => left == right,
         }
     }
@@ -390,9 +437,52 @@ pub struct Output {
     pub path: PathBuf,
     pub digest: Digest,
     pub size: u64,
+    /// Permission bits and the restoration flag below. Only the low
+    /// permission bits are ever applied to a filesystem object.
     pub mode: u32,
     /// Whether and how marks stand for the roots in the stored bytes.
     pub encoding: Encoding,
+}
+
+impl Output {
+    // A build script can produce two independent, byte-identical files.
+    // Preserve that distinction even on hits that skip the build tail.
+    // This bit does not participate in the shared object digest.
+    const SINGLE_LINK: u32 = 1 << 31;
+    // A second name in private incremental state is visible to later
+    // processes through metadata().nlink() on the public file.
+    const STATE_LINK: u32 = 1 << 30;
+
+    pub(crate) fn mark_state_link(&mut self) {
+        self.mode |= Self::STATE_LINK;
+    }
+
+    pub(crate) fn has_state_link(&self) -> bool {
+        self.mode & Self::STATE_LINK != 0 && !self.needs_single_link()
+    }
+
+    pub(crate) fn metadata_profile(&self) -> Option<&Path> {
+        if self.root != crate::roots::TARGET || self.path.extension()? != "rmeta" {
+            return None;
+        }
+        let dir = self.path.parent()?;
+        if dir.file_name()? == "deps" {
+            return dir.parent();
+        }
+        if dir.file_name()? != "out" {
+            return None;
+        }
+        let build = dir.parent()?.parent()?.parent()?;
+        (build.file_name()? == "build").then(|| build.parent())?
+    }
+
+    pub(crate) fn require_single_link(&mut self) {
+        self.mode |= Self::SINGLE_LINK;
+    }
+
+    pub(crate) fn needs_single_link(&self) -> bool {
+        self.mode & Self::SINGLE_LINK != 0
+    }
 }
 
 const MAX_MANIFEST: usize = 64 << 20;
@@ -432,19 +522,20 @@ impl Manifest {
                 }
                 // Keep the original encoding of older records so they
                 // can still be decoded and evicted under their own key.
-                State::File(digest, u16::MAX) => {
+                State::File(digest, u16::MAX, 0) => {
                     w.0.push(3);
                     w.0.extend_from_slice(digest);
                 }
                 State::Replaced => w.0.push(4),
                 State::RequiresAbsence => w.0.push(7),
-                State::File(digest, mode) | State::Program(digest, mode) => {
-                    w.0.push(if matches!(input.state, State::Program(..)) {
-                        6
-                    } else {
-                        5
-                    });
+                State::File(digest, mode, links) | State::Program(digest, mode, links) => {
+                    let program = matches!(input.state, State::Program(..));
+                    let tag = if *links == 0 { 5 } else { 8 };
+                    w.0.push(tag + u8::from(program));
                     w.number(u64::from(*mode));
+                    if *links != 0 {
+                        w.number(*links);
+                    }
                     w.0.extend_from_slice(digest);
                 }
             }
@@ -657,17 +748,7 @@ impl Manifest {
             ensure!(root <= crate::roots::TARGET, "unknown root");
             let _ = r.bytes()?;
             let _ = r.optional()?;
-            match r.byte()? {
-                0 | 1 | 4 | 7 => (),
-                2 | 3 => {
-                    let _ = r.digest()?;
-                }
-                5 | 6 => {
-                    ensure!(r.number()? <= 0o7777, "invalid input permissions");
-                    let _ = r.digest()?;
-                }
-                _ => bail!("unknown manifest state"),
-            }
+            let _ = State::decode(&mut r)?;
         }
         for _ in 0..r.count()? {
             let _ = r.bytes()?;
@@ -761,24 +842,7 @@ impl Manifest {
         for _ in 0..n_inputs {
             let (root, path) = r.path()?;
             let link = r.optional()?.map(<[u8]>::to_vec);
-            let state = match r.byte()? {
-                0 => State::Absent,
-                1 => State::Dir(None),
-                2 => State::Dir(Some(r.digest()?)),
-                3 => State::File(r.digest()?, u16::MAX),
-                4 => State::Replaced,
-                7 => State::RequiresAbsence,
-                tag @ (5 | 6) => {
-                    let mode = u16::try_from(r.number()?)?;
-                    ensure!(mode <= 0o7777, "invalid input permissions");
-                    if tag == 6 {
-                        State::Program(r.digest()?, mode)
-                    } else {
-                        State::File(r.digest()?, mode)
-                    }
-                }
-                _ => bail!("unknown manifest state"),
-            };
+            let state = State::decode(&mut r)?;
             m.inputs.push(Input {
                 root,
                 path,
@@ -995,8 +1059,22 @@ struct Seen {
     kind: Kind,
     stamp: Option<Stamp>,
     mode: u16,
+    links: u64,
     // A normalized read cannot vouch for the raw program at the same path.
     digest: Option<(bool, Digest)>,
+}
+
+impl Seen {
+    /// Replacing a path by rename cannot reproduce the effects of a
+    /// script that truncates a file through one of several names.
+    fn shared_script_file(&self, input: &Input, manifest: &Manifest) -> bool {
+        self.links > 1
+            && self.kind == Kind::File
+            && input.root == crate::roots::TARGET
+            // New Cargo versions put compiler metadata below build/…/out
+            // too. Check who wrote the output.
+            && manifest.output_at(input.root, &input.path).is_some_and(Output::needs_single_link)
+    }
 }
 
 impl<'a> Here<'a> {
@@ -1059,6 +1137,7 @@ impl<'a> Here<'a> {
                 kind: Kind::Absent,
                 stamp: None,
                 mode: 0,
+                links: 0,
                 digest: None,
             },
             Err(e) => return Err(e),
@@ -1071,6 +1150,7 @@ impl<'a> Here<'a> {
                         kind: kind_of(&meta),
                         stamp: Some(Stamp::of(&meta)),
                         mode: crate::observe::file_mode(&meta),
+                        links: meta.nlink(),
                         digest: None,
                     },
                     Err(e) if absent(&e) => Seen {
@@ -1078,6 +1158,7 @@ impl<'a> Here<'a> {
                         kind: Kind::Absent,
                         stamp: None,
                         mode: 0,
+                        links: 0,
                         digest: None,
                     },
                     Err(e) => return Err(e),
@@ -1088,6 +1169,7 @@ impl<'a> Here<'a> {
                 kind: kind_of(&meta),
                 stamp: Some(Stamp::of(&meta)),
                 mode: crate::observe::file_mode(&meta),
+                links: meta.nlink(),
                 digest: None,
             },
         };
@@ -1155,6 +1237,7 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
             kind: Kind::Absent,
             stamp: None,
             mode: 0,
+            links: 0,
             digest: None,
         }),
         Err(e) => Err(format!("{} cannot be examined: {e}", path.display())),
@@ -1168,6 +1251,7 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
                     kind: kind_of(&meta),
                     stamp: Some(Stamp::of(&meta)),
                     mode: crate::observe::file_mode(&meta),
+                    links: meta.nlink(),
                     digest: None,
                 }),
                 Err(e) if absent(&e) => Ok(Seen {
@@ -1175,6 +1259,7 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
                     kind: Kind::Absent,
                     stamp: None,
                     mode: 0,
+                    links: 0,
                     digest: None,
                 }),
                 Err(e) => Err(format!("{} cannot be examined: {e}", path.display())),
@@ -1185,6 +1270,7 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
             kind: kind_of(&meta),
             stamp: Some(Stamp::of(&meta)),
             mode: crate::observe::file_mode(&meta),
+            links: meta.nlink(),
             digest: None,
         }),
     }
@@ -1758,6 +1844,9 @@ impl Manifest {
             push_seen(seen);
             return other(format!("{} is a different link", path.display()));
         }
+        if seen.shared_script_file(input, self) {
+            return other(format!("{} has multiple hard links", path.display()));
+        }
         let changed = || format!("{} changed", path.display());
         match (&input.state, seen.kind) {
             (State::Replaced, _) => {
@@ -1815,7 +1904,13 @@ impl Manifest {
                     Err(e) => other(format!("{}: {e}", path.display())),
                 }
             }
-            (State::File(recorded, mode) | State::Program(recorded, mode), Kind::File) => {
+            (
+                State::File(recorded, mode, links) | State::Program(recorded, mode, links),
+                Kind::File,
+            ) => {
+                if seen.links != *links {
+                    return other(format!("the hard-link count of {} changed", path.display()));
+                }
                 if seen.mode != *mode {
                     return other(format!("the permissions of {} changed", path.display()));
                 }
@@ -2275,6 +2370,9 @@ impl Manifest {
         if seen.link != input.link {
             return other(format!("{} is a different link", path.display()));
         }
+        if seen.shared_script_file(input, self) {
+            return other(format!("{} has multiple hard links", path.display()));
+        }
         let changed = || format!("{} changed", path.display());
         match (&input.state, seen.kind) {
             (State::Replaced, _) => other(format!(
@@ -2310,7 +2408,13 @@ impl Manifest {
                     Err(e) => other(format!("{}: {e}", path.display())),
                 }
             }
-            (State::File(recorded, mode) | State::Program(recorded, mode), Kind::File) => {
+            (
+                State::File(recorded, mode, links) | State::Program(recorded, mode, links),
+                Kind::File,
+            ) => {
+                if seen.links != *links {
+                    return other(format!("the hard-link count of {} changed", path.display()));
+                }
                 if seen.mode != *mode {
                     return other(format!("the permissions of {} changed", path.display()));
                 }
@@ -2355,8 +2459,10 @@ impl Manifest {
         let path = here.roots.join(input.root, &input.path)?;
         let seen = here.seen.get(&path)?;
         match (seen.digest?, &input.state) {
-            ((true, digest), State::Program(..)) => Some(State::Program(digest, seen.mode)),
-            ((false, digest), State::File(..)) => Some(State::File(digest, seen.mode)),
+            ((true, digest), State::Program(..)) => {
+                Some(State::Program(digest, seen.mode, seen.links))
+            }
+            ((false, digest), State::File(..)) => Some(State::File(digest, seen.mode, seen.links)),
             _ => None,
         }
     }
@@ -2556,7 +2662,7 @@ mod tests {
         // As recorded by a compiler that a build script started in a
         // check: its own libraries, one of the system's, and a name it
         // looked for among its own in vain.
-        let found = State::File([0; 32], 0o755);
+        let found = State::File([0; 32], 0o755, 1);
         let m = Manifest {
             inputs: vec![
                 file(tools.join("libdriver.so"), found.clone()),
@@ -2668,14 +2774,15 @@ mod tests {
 
     #[test]
     fn reading_and_running_the_same_program_preserves_the_stronger_requirement() {
-        let program = State::Program([9; 32], 0o755);
-        let mut read = State::File([9; 32], 0o755);
+        let program = State::Program([9; 32], 0o755, 1);
+        let mut read = State::File([9; 32], 0o755, 1);
         assert!(read.merge(&program));
         assert_eq!(read, program);
-        assert!(read.merge(&State::File([9; 32], 0o755)));
+        assert!(read.merge(&State::File([9; 32], 0o755, 1)));
         assert_eq!(read, program);
-        assert!(!read.merge(&State::File([8; 32], 0o755)));
-        assert!(!State::File([8; 32], 0o755).merge(&program));
+        assert!(!read.merge(&State::File([8; 32], 0o755, 1)));
+        assert!(!read.merge(&State::File([9; 32], 0o755, 2)));
+        assert!(!State::File([8; 32], 0o755, 1).merge(&program));
     }
 
     #[test]
@@ -2686,7 +2793,7 @@ mod tests {
                     root: 1,
                     path: "src/lib.rs".into(),
                     link: None,
-                    state: State::File([7; 32], 0o755),
+                    state: State::File([7; 32], 0o755, 1),
                 },
                 Input {
                     root: 0,
@@ -2792,7 +2899,7 @@ mod tests {
             root: 1,
             path: path.into(),
             link: None,
-            state: State::File([1; 32], 0o755),
+            state: State::File([1; 32], 0o755, 1),
         };
         // Five inputs: the first is the build's own, the second is one
         // Cargo asked about and the first compiler read, the third only
@@ -2997,7 +3104,14 @@ mod tests {
                 root: WORK,
                 path: PathBuf::from(format!("crates/pkg{i}/src/lib.rs")),
                 link: None,
-                state: State::File([i as u8; 32], 0o755),
+                // Eviction still needs the exact bytes of pre-count records.
+                state: match i {
+                    0 => State::File([0; 32], u16::MAX, 0),
+                    1 => State::File([1; 32], 0o644, 0),
+                    2 => State::Program([2; 32], 0o755, 0),
+                    3 => State::Program([3; 32], 0o755, 1),
+                    _ => State::File([i as u8; 32], 0o644, u64::from(i)),
+                },
             });
         }
         m.pins.push((WORK, PathBuf::from("/checkout/one")));
@@ -3080,7 +3194,7 @@ mod tests {
                     root: crate::roots::ABSOLUTE,
                     path: own_exe,
                     link: None,
-                    state: State::File([0xaa; 32], 0o755),
+                    state: State::File([0xaa; 32], 0o755, 1),
                 },
                 // Clean build-script run probed `!flag_check.c.exists()` before creating it.
                 Input {

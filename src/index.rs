@@ -184,6 +184,8 @@ impl std::fmt::Display for WritePhases {
 #[derive(Default)]
 struct WriterPeaks {
     leases: u64,
+    total_wait_us: u128,
+    total_held_us: u128,
     wait: Duration,
     waiter: &'static str,
     held: Duration,
@@ -197,6 +199,8 @@ struct WriterPeaks {
 impl WriterPeaks {
     fn observe(&mut self, sample: &WriterTiming, wait: Duration, held: Duration) {
         self.leases += 1;
+        self.total_wait_us += wait.as_micros();
+        self.total_held_us += held.as_micros();
         if self.leases == 1 || wait > self.wait {
             self.wait = wait;
             self.waiter = sample.operation;
@@ -243,7 +247,7 @@ impl Drop for TargetWriters {
             crate::why::build_event(
                 "cargo",
                 &format!(
-                    "index leases={} max_wait_us={} waiter={} max_held_us={} holder={} {} commit_us={} sync_us={} unlink_us={}",
+                    "index leases={} max_wait_us={} waiter={} max_held_us={} holder={} {} commit_us={} sync_us={} unlink_us={} total_wait_us={} total_held_us={}",
                     peaks.leases,
                     peaks.wait.as_micros(),
                     peaks.waiter,
@@ -252,7 +256,9 @@ impl Drop for TargetWriters {
                     peaks.phases,
                     peaks.commit.as_micros(),
                     peaks.sync.as_micros(),
-                    peaks.unlink.as_micros()
+                    peaks.unlink.as_micros(),
+                    peaks.total_wait_us,
+                    peaks.total_held_us,
                 ),
             );
         }
@@ -514,6 +520,21 @@ impl<'env> WriteGuard<'env> {
                 micros(Counter::index_unlink_us, unlink);
                 micros(Counter::index_close_us, timing.close_time);
             }
+            stamps.note_writer(
+                timing.operation,
+                crate::stamps::WriterStats {
+                    writes: 1,
+                    contended: u64::from(timing.contended),
+                    wait_us: wait.as_micros() as u64,
+                    held_us: held.as_micros() as u64,
+                    commit_us: timing.commit.as_micros() as u64,
+                    syncs: u64::from(timing.sync_reason.is_some()),
+                    sync_us: timing.sync.as_micros() as u64,
+                    unlink_us: timing.removals.as_ref().map_or(0, |(variants, capacity)| {
+                        (variants.unlink_time + capacity.unlink_time).as_micros() as u64
+                    }),
+                },
+            );
             count(Counter::index_writes, 1);
             micros(Counter::index_wait_us, wait);
             micros(Counter::index_held_us, held);
@@ -838,6 +859,24 @@ pub fn next_entry_id(rw: &mut RwTxn<'_>, tables: &Tables) -> Result<u64> {
 
 // ---- entry / object / build mutations --------------------------------------
 
+/// A delayed compiler hint can share its two-byte bucket with a more
+/// recent eviction, a test backoff or another command's explanation.
+pub fn put_pending_reason(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    recipe: &Digest,
+    at: i64,
+    why: &str,
+) -> Result<()> {
+    if let Some(current) = rw.get(tables.reasons, &reason_bucket_key(recipe))?
+        && let Some(stamp) = current.get(32..40)
+        && i64::from_le_bytes(stamp.try_into().unwrap()) >= at
+    {
+        return Ok(());
+    }
+    put_reason(rw, tables, recipe, at, why)
+}
+
 pub fn put_reason(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
@@ -886,6 +925,51 @@ pub fn touch_entry(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, new_used: 
         &lru_idx_val(key, &row.recipe, row.cost_ms, stored_bytes),
     )?;
     rw.put(tables.entries, key, &row.encode())
+}
+
+/// Reuse the entry id, LRU positions and object references when all
+/// linked digests are identical. The metadata can change independently.
+pub(crate) fn refresh_record(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    key: &Digest,
+    manifest: &[u8],
+    detail: &[u8],
+    cost_ms: u64,
+    build: bool,
+) -> Result<()> {
+    let mut row = rw
+        .get(tables.entries, key)?
+        .and_then(EntryRow::decode)
+        .context("missing entry for metadata refresh")?;
+    rw.put(tables.entry_manifest, key, manifest)?;
+    rw.put(tables.entry_detail, key, detail)?;
+    let meta_len = (manifest.len() + detail.len()) as u64;
+    if meta_len == row.meta_len && cost_ms as i64 == row.cost_ms {
+        return Ok(());
+    }
+    let lru = lru_idx_key(row.used, row.id);
+    let bytes = if build {
+        ENTRY_OVERHEAD + meta_len
+    } else if let Some(value) = rw
+        .get(tables.entries_by_lru, &lru)?
+        .filter(|v| v.len() == 80)
+    {
+        u64::from_le_bytes(value[72..80].try_into().unwrap())
+    } else {
+        entry_stored_bytes(rw, tables, row.id)?
+    };
+    if row.meta_len != meta_len {
+        add_counter(rw, tables, b"bytes", meta_len as i64 - row.meta_len as i64)?;
+    }
+    row.meta_len = meta_len;
+    row.cost_ms = cost_ms as i64;
+    rw.put(tables.entries, key, &row.encode())?;
+    rw.put(
+        tables.entries_by_lru,
+        &lru,
+        &lru_idx_val(key, &row.recipe, row.cost_ms, bytes),
+    )
 }
 
 pub fn note_ran(rw: &mut RwTxn<'_>, tables: &Tables, key: &Digest, time: i64) -> Result<()> {
@@ -1039,6 +1123,7 @@ const MAX_PENDING_LINKS: usize = 32_768;
 pub struct PendingLinks {
     pub stored: u64,
     increments: Vec<(Digest, ObjectRow)>,
+    retired: Removals,
 }
 
 /// New digests for one entry. Both publishers deduplicate their inputs
@@ -1160,6 +1245,22 @@ pub fn insert_entry(
     detail: &[u8],
 ) -> Result<u64> {
     let id = next_entry_id(rw, tables)?;
+    write_entry(rw, tables, id, key, recipe, used, cost_ms, manifest, detail)?;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_entry(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    id: u64,
+    key: &Digest,
+    recipe: &Digest,
+    used: i64,
+    cost_ms: u64,
+    manifest: &[u8],
+    detail: &[u8],
+) -> Result<()> {
     let meta_len = (manifest.len() + detail.len()) as u64;
     let row = EntryRow {
         id,
@@ -1182,7 +1283,7 @@ pub fn insert_entry(
         &lru_idx_val(key, recipe, cost_ms as i64, 0),
     )?;
     add_counter(rw, tables, b"_entry_count", 1)?;
-    Ok(id)
+    Ok(())
 }
 
 /// Record the exact stored byte footprint on a newly inserted entry's LRU index
@@ -1213,14 +1314,14 @@ pub(crate) fn remove_entry_with(
     key: &Digest,
     orphan: impl FnMut(&Digest, &ObjectRow) -> Result<()>,
 ) -> Result<bool> {
-    remove_entry(rw, tables, key, &mut HashMap::new(), None, orphan)
+    remove_entry(rw, tables, key, |_| false, None, orphan)
 }
 
 fn remove_entry(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
     key: &Digest,
-    links: &mut HashMap<Digest, ObjectRow>,
+    mut transferred: impl FnMut(&Digest) -> bool,
     evictions: Option<&mut crate::stamps::Evictions>,
     mut orphan: impl FnMut(&Digest, &ObjectRow) -> Result<()>,
 ) -> Result<bool> {
@@ -1256,7 +1357,7 @@ fn remove_entry(
         rw.del(tables.check_plans, &crate::direct_exec::exec_key(key))?;
     }
     for chunk in digests {
-        if links.remove(chunk).is_some() {
+        if transferred(chunk) {
             continue;
         }
         let digest: Digest = *chunk;
@@ -1441,7 +1542,7 @@ impl Removals {
     pub fn retire(rw: &mut RwTxn<'_>, tables: &Tables, dir: &Path, key: &Digest) -> Result<Self> {
         let started = Instant::now();
         let mut removed = Self::default();
-        removed.remove(rw, tables, dir, key, &mut HashMap::new())?;
+        removed.remove(rw, tables, dir, key, |_| false)?;
         removed.elapsed = started.elapsed();
         Ok(removed)
     }
@@ -1452,13 +1553,13 @@ impl Removals {
         tables: &Tables,
         dir: &Path,
         key: &Digest,
-        links: &mut HashMap<Digest, ObjectRow>,
+        transferred: impl FnMut(&Digest) -> bool,
     ) -> Result<bool> {
         let removed = remove_entry(
             rw,
             tables,
             key,
-            links,
+            transferred,
             self.by_kind.as_deref_mut(),
             |digest, obj| {
                 let files = self.files.get_or_insert_with(|| {
@@ -1493,7 +1594,9 @@ impl Removals {
                     .and_then(EntryRow::decode)
                     .is_some_and(|row| &row.recipe == recipe)
             {
-                self.remove(rw, tables, dir, &old.key, links)?;
+                self.remove(rw, tables, dir, &old.key, |digest| {
+                    links.remove(digest).is_some()
+                })?;
             }
         }
         self.elapsed += started.elapsed();
@@ -1511,6 +1614,34 @@ impl Removals {
 }
 
 impl PendingLinks {
+    /// The same observations can produce new bytes. Link the incoming
+    /// objects first so a shared file never loses its last reference.
+    /// The old key still names the old entry until this operation returns.
+    pub(crate) fn retire_previous(
+        &mut self,
+        rw: &mut RwTxn<'_>,
+        tables: &Tables,
+        dir: &Path,
+        key: &Digest,
+        inserted: &NewObjects,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let pending = self.increments.len();
+        let mut transfers: HashMap<_, _> = self.increments.drain(..).collect();
+        anyhow::ensure!(
+            self.retired.remove(rw, tables, dir, key, |digest| {
+                // A missing row repaired in this transaction has only the
+                // incoming reference. Do not remove it with a stale link.
+                transfers.remove(digest).is_some() || inserted.sizes.contains_key(digest)
+            })?,
+            "cannot retire the previous entry"
+        );
+        self.retired.transferred = (pending - transfers.len()) as u64;
+        self.increments.extend(transfers);
+        self.retired.elapsed = start.elapsed();
+        Ok(())
+    }
+
     fn apply(
         rw: &mut RwTxn<'_>,
         tables: &Tables,
@@ -1536,7 +1667,7 @@ impl PendingLinks {
         replace: Option<(&Digest, &[crate::cas::Candidate])>,
     ) -> Result<Removals> {
         let started = Instant::now();
-        let mut result = Removals::default();
+        let mut result = self.retired;
         let mut surplus = Vec::new();
         {
             let mut seek = [0u8; 48];
@@ -1560,7 +1691,7 @@ impl PendingLinks {
         // The usual publication retires nothing. Keep that path as a
         // sequential walk over the checked rows, without hashing them.
         if surplus.is_empty() && replace.is_none() {
-            result.elapsed = started.elapsed();
+            result.elapsed += started.elapsed();
             if pending > 0 {
                 result.link_time = Self::apply(rw, tables, self.increments)?;
             }
@@ -1568,9 +1699,11 @@ impl PendingLinks {
         }
         let mut transfers: HashMap<_, _> = self.increments.into_iter().collect();
         for key in surplus {
-            result.remove(rw, tables, dir, &key, &mut transfers)?;
+            result.remove(rw, tables, dir, &key, |digest| {
+                transfers.remove(digest).is_some()
+            })?;
         }
-        result.elapsed = started.elapsed();
+        result.elapsed += started.elapsed();
         if let Some((published, earlier)) = replace
             && !earlier.is_empty()
             && rw.exists(tables.entries, published)?
@@ -1584,7 +1717,7 @@ impl PendingLinks {
                 &mut transfers,
             )?;
         }
-        result.transferred = (pending - transfers.len()) as u64;
+        result.transferred += (pending - transfers.len()) as u64;
         if !transfers.is_empty() {
             result.link_time = Self::apply(rw, tables, transfers)?;
         }
@@ -1727,7 +1860,7 @@ pub fn evict_entries(
                 now_us,
                 "a prior result was evicted for cache capacity",
             )?;
-            if result.remove(rw, tables, dir, &key, &mut HashMap::new())? {
+            if result.remove(rw, tables, dir, &key, |_| false)? {
                 put_evicted_key(rw, tables, &key, now_us)?;
                 removed_any = true;
             }
@@ -1878,6 +2011,25 @@ pub fn aux_get(ro: &RoTxn<'_>, tables: &Tables, kind: u8, key: &[u8]) -> Option<
     }
     let at = i64::from_le_bytes(raw[0..8].try_into().ok()?);
     Some((at, raw[8..].to_vec()))
+}
+
+/// A test selection uses one of two representations. An older list of
+/// files must not take precedence over a newer bit set for the same key.
+pub(crate) fn clear_other_selection(
+    rw: &mut RwTxn<'_>,
+    tables: &Tables,
+    key: &Digest,
+    keep: Option<u8>,
+) -> Result<()> {
+    let mut full = [0; 33];
+    full[1..].copy_from_slice(key);
+    for kind in [AUX_KIND_TEST_FILES, AUX_KIND_TEST_MARKERS] {
+        if keep != Some(kind) {
+            full[0] = kind;
+            rw.del(tables.aux, &full)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn aux_put(

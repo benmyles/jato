@@ -2,9 +2,31 @@
 
 ## Unreleased
 
+- [x] Match warm tests and launches when scripts probe files and directories they then create. Verify the same inputs again in a fresh target.
+- [x] Match a change to a regular file's link count across both input lookup paths, build scripts, procedural macros and passing tests. Keep older manifest encodings readable for eviction.
+- [x] Count index waits, holds, syncs and unlink time by operation, and classify native tools that could not be recorded without storing command details.
+- [x] Compare direct Clippy against Cargo after changing a non-member path override and its consumer together.
+- [x] Preserve metadata links observed inside rustc incremental state independently of saved session reuse. Release a private name when rustc replaces the file.
+- [x] Check a sibling dependency’s source and metadata before using a direct verdict. Repeat the failing focused test with result caching disabled.
+- [x] Verify local patches supplied in Cargo configuration, including overrides outside the workspace and a renamed library.
+- [x] Follow path dependencies of workspace members selected by Cargo using a character class in the pattern.
+- [ ] Measure the cost of checking declared dependencies on large workspaces and add verified direct test reuse for unchanged external packages.
+- [ ] Measure the cost of recording a link count on every observed regular file, including compiler outputs that Cargo hard-links after compilation.
+
 - [x] Keep Cargo’s check-time binary values for integration tests, including a first use after a source edit and a check after a linked test build.
 - [x] Compare direct checks and Cargo on edited examples, benches, custom targets and harness-free checks. Keep compiler warnings consistent.
 - [x] Release sweep preview locks even when a concurrent fork retains a descriptor.
+- [x] Keep a script’s file checks when a header or assembler probe replaces its output. Bound the reads, reject hard-linked outputs and check permissions.
+- [x] Keep independent generated files separate on restore. Check writes through both names, a deliberate hard link, a nested Cargo build and compiler metadata.
+- [ ] Measure the cost and benefit of recording the link relationships of script outputs when those names all lie inside the target.
+- [x] Verify live launches after Cargo keeps generated paths. Cover script markers, edits to runtime data, nested directories and alternate roots.
+- [x] Batch optional worker explanations. Retain command logs and preserve newer explanations.
+- [ ] Measure how often the per-build probe budget runs out on large native libraries.
+- [ ] Compare writer wait per commit and the number of skipped explanations during concurrent native builds.
+- [x] Replace outputs and diagnostics on repeated publication with identical conditions. Exercise a wrapper path change, shared files, new objects, changed diagnostics and stale test selections.
+- [x] Race a restore against replacement of the same entry. Check that an obsolete reader cannot retire the new result as damaged.
+- [x] Keep the original check on a replaced file across Cargo selections. Verify the executable in a fresh target with script caching enabled and disabled.
+- [ ] Measure how often native tool probes of existing generated files prevent recording a repeat build. Include an assembler and a header generator.
 - [x] Verify generated runtime data for live launches. Check arbitrary filenames, versioned shared libraries and concurrent use of the target by another package.
 - [ ] Measure live launch costs with thousands of generated outputs. Separate path validation, stamp lookup and rehashing.
 - [x] Recheck existing Cargo fingerprints on default build, run, check and Clippy misses after another builder has written the target. Cover backdated sources, switched caches and redirected script outputs.

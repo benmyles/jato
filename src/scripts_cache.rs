@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v16 arm64 open flags"
+    "jato build script v17 arm64 open flags"
 } else {
-    "jato build script v16"
+    "jato build script v17"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -352,7 +352,7 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
 /// it. A compiler plan needs the script's original inputs even when its only
 /// output was a rustc-env directive. Eviction simply makes Cargo run again.
 fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v3");
+    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v4");
     field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
     field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
     Some(*hash.finalize().as_bytes())
@@ -432,7 +432,7 @@ pub fn lookup(
                 let manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key) {
                     Ok(m) => m,
                     _ => {
-                        forget.push(candidate.key);
+                        forget.push(candidate.rejected(None));
                         continue;
                     }
                 };
@@ -467,7 +467,7 @@ pub fn lookup(
                 )?;
                 let Some(restored) = restored else {
                     if damaged {
-                        forget.push(candidate.key);
+                        forget.push(candidate.rejected(Some(manifest.detail)));
                     }
                     continue;
                 };
@@ -494,7 +494,7 @@ pub fn lookup(
             Ok(())
         })?;
         for key in forget {
-            store.forget(&key);
+            store.forget(key);
         }
         if let Some((outcome, manifest)) = &matched
             && let Some(out) = script_plan_key(req, roots)
@@ -776,7 +776,8 @@ pub fn record(
                         && access.first < access.made
                         && now.as_ref().is_ok_and(|m| m.is_file())))
             {
-                let Some(state) = State::before_replacement(store, root, rel, access) else {
+                let Some(state) = State::before_replacement(store, report, root, rel, access)
+                else {
                     return Err(format!("it examined {} before writing it", path.display()));
                 };
                 manifest.inputs.push(Input {
@@ -799,6 +800,9 @@ pub fn record(
                 Ok(meta) if meta.is_file() => {
                     if !in_out_dir(path) {
                         return Err(format!("it wrote {} outside OUT_DIR", path.display()));
+                    }
+                    if std::os::unix::fs::MetadataExt::nlink(meta) > 1 {
+                        return Err(format!("it left multiple hard links to {}", path.display()));
                     }
                     if output_set.insert(place) {
                         outputs.push((root, rel.to_owned(), path.clone()));
@@ -1079,14 +1083,16 @@ pub fn record(
                 manifest.pins.push(pin);
             }
         }
-        manifest.outputs.push(Output {
+        let mut output = Output {
             root: *root,
             path: rel.clone(),
             digest: out.digest,
             size: out.size,
             mode: out.mode,
             encoding: out.encoding,
-        });
+        };
+        output.require_single_link();
+        manifest.outputs.push(output);
         staged.push(out);
     }
 
@@ -1273,6 +1279,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
                 state: None,
                 programs_in: None,
                 mount: None,
+                predecessors: None,
                 recheck: None,
             };
             let (mut ran, mut report) = match run_script_piped(binary, rest, Some(config), true) {

@@ -72,6 +72,8 @@ pub struct ExecTarget {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct StoredExec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_paths: Option<Digest>,
     settings: Option<Digest>,
     targets: Vec<ExecTarget>,
     stderr_executables: Vec<(String, PathBuf)>,
@@ -117,8 +119,22 @@ fn exec_stamp(build: &Digest, manifest: &Manifest, encoded: &[u8]) -> Digest {
     h.update(&manifest.detail);
     h.update(&(encoded.len() as u64).to_le_bytes());
     h.update(encoded);
+    let applied = encoded.starts_with(crate::command::EXEC_APPLIED_EPOCH);
+    if applied {
+        h.update(&(manifest.removed.len() as u64).to_le_bytes());
+        for (root, rel) in &manifest.removed {
+            let bytes = rel.as_os_str().as_bytes();
+            h.update(&[*root]);
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        }
+    }
     for out in &manifest.outputs {
-        if out.root == roots::TARGET && (out.mode & 0o111) != 0 {
+        if applied || (out.root == roots::TARGET && (out.mode & 0o111) != 0) {
+            if applied {
+                h.update(&[out.root, out.encoding as u8]);
+                h.update(&out.size.to_le_bytes());
+            }
             let path = out.path.as_os_str().as_bytes();
             h.update(&(path.len() as u64).to_le_bytes());
             h.update(path);
@@ -144,7 +160,9 @@ fn open(manifest: &Manifest, data: &[u8]) -> Option<StoredExec> {
 
 impl StoredExec {
     fn magic(&self) -> &'static [u8; 4] {
-        if self
+        if self.applied_paths.is_some() {
+            crate::command::EXEC_APPLIED_EPOCH
+        } else if self
             .targets
             .iter()
             .any(|t| !t.required_overrides.is_empty())
@@ -168,18 +186,20 @@ fn encode_stored(stored: &StoredExec) -> Option<Vec<u8>> {
 fn decode_stored(bytes: &[u8]) -> Option<StoredExec> {
     let rest = bytes
         .strip_prefix(EXEC_MAGIC)
-        .or_else(|| bytes.strip_prefix(crate::command::EXEC_OVERRIDE_EPOCH))?;
+        .or_else(|| bytes.strip_prefix(crate::command::EXEC_OVERRIDE_EPOCH))
+        .or_else(|| bytes.strip_prefix(crate::command::EXEC_APPLIED_EPOCH))?;
     let raw = crate::wire::decompress_record(rest, 16 << 20).ok()?;
     let stored: StoredExec = serde_json::from_slice(&raw).ok()?;
     bytes.starts_with(stored.magic()).then_some(stored)
 }
 
 /// Prepare the execution metadata before taking the build's index writer.
-pub fn prepare(ready: &ReadyExec) -> Option<Vec<u8>> {
+pub fn prepare(ready: &ReadyExec, applied_paths: Option<Digest>) -> Option<Vec<u8>> {
     if ready.targets.is_empty() && ready.stderr_executables.is_empty() {
         return None;
     }
     let stored = StoredExec {
+        applied_paths,
         settings: ready.settings,
         targets: ready.targets.clone(),
         stderr_executables: ready.stderr_executables.clone(),
@@ -188,18 +208,31 @@ pub fn prepare(ready: &ReadyExec) -> Option<Vec<u8>> {
 }
 
 pub fn load(store: &Store, manifest: &Manifest, roots: &Roots, stderr: &[u8]) -> Option<ReadyExec> {
+    Some(load_with_paths(store, manifest, roots, stderr)?.0)
+}
+
+/// Keep the script conditions and the launch in one verified read.
+pub(crate) fn load_with_paths(
+    store: &Store,
+    manifest: &Manifest,
+    roots: &Roots,
+    stderr: &[u8],
+) -> Option<(ReadyExec, Option<Digest>)> {
     let key = exec_key(&manifest.verified_key?);
     let raw = store.get_check_plan(&key)?;
     let mut stored = open(manifest, &raw)?;
     if stored.stderr_executables.is_empty() && !stderr.is_empty() {
         stored.stderr_executables = parse_stderr_executables(stderr);
     }
-    Some(ReadyExec {
-        settings: stored.settings,
-        roots: roots.clone(),
-        targets: stored.targets,
-        stderr_executables: stored.stderr_executables,
-    })
+    Some((
+        ReadyExec {
+            settings: stored.settings,
+            roots: roots.clone(),
+            targets: stored.targets,
+            stderr_executables: stored.stderr_executables,
+        },
+        stored.applied_paths,
+    ))
 }
 
 /// Whether `args` passed `--crate-type bin` (or `--crate-type=bin`).
@@ -1665,6 +1698,41 @@ mod tests {
         sealed[5] ^= 1;
         assert!(open(&manifest, &sealed).is_none());
         assert!(open(&manifest, &sealed[..15]).is_none());
+    }
+
+    #[test]
+    fn a_script_path_witness_requires_the_same_data_files_and_removals() {
+        let key = [1; 32];
+        let mut manifest = Manifest {
+            verified_key: Some(key),
+            outputs: vec![crate::manifest::Output {
+                root: roots::TARGET,
+                path: "generated/item".into(),
+                digest: [3; 32],
+                size: 4,
+                mode: 0o644,
+                encoding: crate::manifest::Encoding::Raw,
+            }],
+            ..Default::default()
+        };
+        let record = StoredExec {
+            applied_paths: Some([5; 32]),
+            ..Default::default()
+        };
+        let encoded = encode_stored(&record).unwrap();
+        assert!(encoded.starts_with(crate::command::EXEC_APPLIED_EPOCH));
+        let sealed = seal(&key, &manifest, &encoded);
+        assert_eq!(
+            open(&manifest, &sealed).unwrap().applied_paths,
+            record.applied_paths
+        );
+        manifest.outputs[0].digest[0] ^= 1;
+        assert!(open(&manifest, &sealed).is_none());
+        manifest.outputs[0].digest[0] ^= 1;
+        manifest
+            .removed
+            .push((roots::TARGET, "generated/old".into()));
+        assert!(open(&manifest, &sealed).is_none());
     }
 
     #[test]

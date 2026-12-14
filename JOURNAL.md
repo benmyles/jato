@@ -1,5 +1,37 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.120
+
+Alternating between two copies of 0.22.119 in one Cargo project changed a program’s output from true to false. Cargo updated its compiler metadata. The index kept the earlier files under the same inputs, so Jato needlessly ran a script again in a directory the script had already created. Replace the files and captured output in one transaction. Transfer shared object references, clear obsolete selection hints and avoid rewriting unchanged references. A burst of duplicate publications for the latest variant shares its recency update within one second.
+
+An old reader that saw its files disappear could evict the replacement as damaged. Check the entry ID and diagnostic digest, then confirm the exact record in the removal transaction. A repair of a missing object gets a new entry ID even when the digest and diagnostics are identical. The test pauses a reader across both kinds of replacement and a repair, then removes the live object to verify that genuine damage is still reported.
+
+A second selection in the same target kept a script's run but dropped its check on an existing file that it removed and recreated. On 0.22.119 both observers then restored a program reporting “file existed” into a clean target. Keep the observation on retained files even if the replacement was byte-identical. Conflicting observations decline recording. Retire earlier whole builds, whole test builds and their starting selections together. Compiler records also change for the file metadata checks below.
+
+A real aws-lc-sys 0.47.0 build failed to record after an assembler or script examined an existing output. Keep its old digest before the first replacement. Limit additional reads to 128 KiB per file and 4 MiB per build. Repeating the build twice and the focused library test twice now hit. Checking the same bytes under a second hard link exposed a stale link count on 0.22.119. Both lookup paths now decline that file.
+
+A restore on 0.22.119 joined two independent 128 KiB script outputs and separated two names for one small file. Writing a single byte through one name changed the other file in the first case and left it unchanged in the second. Preserve independent script outputs on whole and script hits. Decline recording a script that leaves multiple names for a file. Track the links Cargo makes in a nested build and use the observed writer to distinguish compiler metadata in the same directory. A check based on directory names alone cost a nightly compiler hit.
+
+When Cargo kept a generated header, Jato could run the script again and change whether it reported creating the file. Bind a verified live launch to the generated paths Cargo accepted in place. Preserve the original conditions for a fresh target.
+
+In four alternating pairs of cloned Cargo projects, 48 self-modifying assembler probes caused 54 index writes before batching and 8 after. Every tool still ran and the executable verified their results. This used the dev profile, six Cargo jobs, whole-build and script caching off, on Linux 7.3 with Btrfs and 64 logical CPUs on AMD EPYC 9354 at load averages of 99 to 110.
+
+A real script checked whether its file existed and whether it created a directory. On the second test Jato reported an existing file while Cargo retained the first answer. A change to the script’s source input exposed the reverse in a warm run. Verify a complete same-target build under Cargo’s locks before letting Cargo keep the run. Leave the probed names as inputs when the script must run again. Twelve comparisons covered tests, runs, both script cache settings and three ways of probing an output.
+
+On 0.22.119 adding or removing a hard link to an unchanged fixture could replay a passing test or restore an outdated macro or build script result. Record the link count, check it on both lookup paths and keep it in direct plan guards. The quick pin scan and full decode now use the same reader. Old records remain decodable for eviction. Six isolated comparisons with Cargo changed the link count in both directions.
+
+Three compiler reuse tests caught the opposite case. A restored metadata file lost the second name rustc had linked into private state. Observe the link call and confirm the final count. Restore one private name per artifact outside rustc sessions. Drop it after recompilation. Tests cover full and unit restores, replacement, redirected directories and changed files.
+
+A Clippy check on 0.22.119 could pass after removing a method from a patched dependency. A focused test against a sibling patch still passed with test result caching disabled after changing 11 to 22. Reuse an ordinary rustc plan only as upstream input to Clippy. Follow declared path overrides and verify external metadata in its original plan namespace. Unverified tests go to Cargo. The reproducer now reports the failed assertion and missing method for a workspace member, a vendored patch under an excluded directory and a sibling patch.
+
+Moving the patch from the manifest to Cargo configuration still hid a removed function. Resolve local overrides from the directory Cargo uses for each configuration file. On 0.22.119 all four checks passed incorrectly. The fix caught the missing function with overrides from the checkout, a parent and Cargo home. The sibling case also caught the change from 11 to 22 in a focused test.
+
+A character class in a workspace member pattern also hid a sibling dependency. Use Cargo’s package inventory for diagnostics and the manifests it read during verified workspace discovery for focused tests. Retire the separate glob implementation. Count only actual crate directories when checking that a copied target gets its first rustc session on an edit.
+
+The longest writer wait and hold in a build can belong to different transactions. Accumulate per-operation counters in unused space in the stamp header, including time in sync and unlink. Count native tool declines at the decision site so reports do not need detailed logs.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 346 unit tests, 384 Cargo tests and 40 fresh mount checks. Rust 1.89 also passed the unit and Cargo suites. All four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.119
 
 On 0.22.107 and 0.22.118 a build script wrote data under OUT_DIR and directly under target. After changing or removing it, the next live launch printed the changed value or reported a missing file. A locked restore returned the right value. Check every recorded output and its parent paths before skipping that lock. The integration test covers both files and the shared library filenames previously covered by a suffix test. An unrelated check can still hold the target during a verified launch.

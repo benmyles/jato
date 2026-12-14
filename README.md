@@ -6,6 +6,30 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Repeated builds in 0.22.120
+
+Keep existing targets and the cache. The first invocation of each command may take longer as Jato records compiler, build script, test and whole-build inputs with hard-link counts. If a previous verdict depended on a fixture gaining or losing another name, repeat the check. Use a fresh target when the affected code runs at build time.
+
+If you edited a path dependency or a registry patch, repeat any earlier direct check that could have used its old metadata. This includes overrides in the workspace’s Cargo configuration, a parent directory or Cargo home. Repeat focused tests that relied on an edited sibling dependency outside the workspace. Disabling test result caching alone still allowed an earlier executable to run.
+
+Direct Clippy now checks the compiler record for an upstream dependency that Cargo gave to ordinary rustc. Only Clippy can satisfy the requested lint check. For dependencies outside the workspace, Jato verifies the metadata against the dependency’s own recorded sources or asks Cargo to check again. A focused test goes back to Cargo when it cannot verify an upstream build.
+
+When rustc links a metadata file into its private state, a restore can keep the same link count under `incremental/.jato.metadata`. Jato keeps one name per output independently of rustc’s incremental sessions. A later compiler run can release that name after replacing the metadata.
+
+A build script may ask whether it created a file or directory. A warm test now lets Cargo keep the previous script run when the script markers, recorded inputs, outputs and removals still match. A later `jato run` can start that verified program directly. If the script runs again, it can see its own earlier probes. A fresh target still has to satisfy the original conditions.
+
+Earlier versions could change the result when a script inspected an existing file in `OUT_DIR`, removed and recreated it, or branched on whether it had created a directory. Switching Cargo selections or alternating between copies of Jato could expose the problem. Verify affected output once in a fresh target. Jato checks the original bytes, permissions and link count of small headers and object files probed before replacement.
+
+A restore keeps independent files separate, even if a script wrote the same bytes to both. If the script deliberately created hard links, Cargo can run it again in a fresh target. Check programs that rely on either behavior once in a fresh target.
+
+Cargo can update `.rustc_info.json` when the path to its wrapper changes. If recorded inputs still match, Jato now replaces files and diagnostics together while preserving objects other records need. Workers group optional cache history updates for up to 32 uncacheable commands per transaction. The build log retains the explanation for each command.
+
+### Measuring cache contention
+
+Save `jato why --target-dir DIR` right after the command. The `index leases` line reports summed waiting and holding time in microseconds. Overlapping workers contribute separately. The longest wait and longest hold can describe different operations and neither identifies another process.
+
+Compare two `jato stats --json` snapshots. Subtract each operation's `index_writers` counters to see writes, contended acquisitions, total waiting and holding time, commit time, sync count and duration, and unlink time. These counters start at zero on upgrade. The `tool_declined_*` counters classify native commands that ran successfully but could not be stored. No paths or arguments are collected in these counters. `index_reason_batched` counts explanations grouped by workers, and `index_reason_busy` counts skipped updates.
+
 ## Generated runtime data in 0.22.119
 
 A program can read files produced by a build script even when its compiler never opened them. Earlier versions could launch a verified binary while a generated file was missing or contained different data. If you relied on `jato run` after changing or deleting generated files, rerun that command. Jato now verifies the recorded outputs before a live launch. It takes the normal target lock for a restore or a build if verification fails. An intact program can still start during an unrelated build.
