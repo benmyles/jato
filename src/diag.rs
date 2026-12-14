@@ -2383,6 +2383,11 @@ pub fn prepare_unit_plan(
     }
 
     let out = out_dir_rel.as_ref().map(|rel| canon_target.join(rel));
+    if !externs.is_empty()
+        && guard_local_dependencies(&canon_work, &mut guard_files, stamps).is_none()
+    {
+        return;
+    }
     let Some(script_env) = observed_plan_guards(
         &mut guard_files,
         &canon_work,
@@ -4407,6 +4412,14 @@ pub(crate) struct LocalCrates {
 }
 
 impl LocalCrates {
+    pub(crate) fn external_directory(&self, name: &str) -> Option<&Path> {
+        let dirs = self.external.get(name)?;
+        if self.incomplete || self.local.contains(name) || dirs.len() != 1 {
+            return None;
+        }
+        dirs.iter().next().map(PathBuf::as_path)
+    }
+
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.incomplete || self.local.contains(name) || self.external.contains_key(name)
     }
@@ -4591,11 +4604,9 @@ fn verify_external_plans<'a>(
     }
     let mut external = HashMap::new();
     while let Some((name, path, digest)) = pending.pop() {
-        let dirs = &declared.external[&name];
-        if dirs.len() != 1 {
+        let Some(dir) = declared.external_directory(&name) else {
             return Err(name);
-        }
-        let dir = dirs.iter().next().unwrap();
+        };
         let candidates = external
             .entry(dir)
             .or_insert_with(|| load_workspace_plans(store, dir, target, false, editor_buffers));
@@ -4612,6 +4623,46 @@ fn verify_external_plans<'a>(
         enqueue(&proof.plan, &mut pending)?;
     }
     Ok(())
+}
+
+// The package can stay put while its library changes name. Looking
+// for the old artifact stem in today's declarations alone could then
+// mistake yesterday's local dependency for a registry crate. Keep the
+// path as spelled, so a retargeted link checks the new manifest too.
+pub(crate) fn guard_local_dependencies(
+    work: &Path,
+    guards: &mut Vec<GuardFile>,
+    stamps: &crate::stamps::StampCache,
+) -> Option<()> {
+    // Compiler requests share their Cargo invocation's configuration.
+    static CONFIGURED: std::sync::OnceLock<Option<Vec<PathBuf>>> = std::sync::OnceLock::new();
+    let configured = CONFIGURED
+        .get_or_init(|| {
+            Some(crate::overlay::direct_config(&std::env::current_dir().ok()?)?.local_paths)
+        })
+        .as_ref()?;
+    let mut paths: BTreeSet<_> = configured.iter().cloned().collect();
+    for guard in guards.iter().filter(|g| {
+        g.check == GuardCheck::Contents && g.rel_path.file_name() == Some(OsStr::new("Cargo.toml"))
+    }) {
+        let manifest = work.join(&guard.rel_path);
+        let declared = Declarations::read(&manifest, Some(guard.digest?))?;
+        let dir = manifest.parent()?;
+        paths.extend(declared.paths.iter().map(|p| dir.join(p)));
+        if paths.len() > 4096 {
+            return None;
+        }
+    }
+    for path in paths {
+        let manifest = path.join("Cargo.toml");
+        let digest = digest_file_fast(&manifest, stamps)?;
+        guards.push(GuardFile {
+            rel_path: manifest.strip_prefix(work).unwrap_or(&manifest).to_owned(),
+            check: GuardCheck::Contents,
+            digest: Some(digest),
+        });
+    }
+    Some(())
 }
 
 fn local_dependency_paths(dir: &Path, manifest: &toml::Table, paths: &mut Vec<PathBuf>) {

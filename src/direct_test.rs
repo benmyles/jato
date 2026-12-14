@@ -469,7 +469,7 @@ struct DirectTestBinding {
 impl WorkspaceDiscovery {
     fn key(work: &Path) -> [u8; 33] {
         let mut key = [SCOPE_DISCOVERY; 33];
-        key[1..].copy_from_slice(&root_hash("jato workspace discovery v1", work));
+        key[1..].copy_from_slice(&root_hash(crate::command::DISCOVERY_EPOCH, work));
         key
     }
 
@@ -1419,6 +1419,11 @@ pub fn prepare_unit_plan(
     }
 
     let out = out_dir_rel.as_ref().map(|rel| canon_target.join(rel));
+    if !externs.is_empty()
+        && crate::diag::guard_local_dependencies(&canon_work, &mut guard_files, stamps).is_none()
+    {
+        return;
+    }
     let Some(script_env) = observed_plan_guards(
         &mut guard_files,
         &canon_work,
@@ -3146,6 +3151,76 @@ enum BuildRustcFallback {
     ExternOrLinker,
 }
 
+// A non-member dependency outside this root has its own compiler
+// namespace. Only use a leaf library whose *live* artifact, producer
+// and consumer all agree. Neither restore it from another checkout nor
+// try to compile that package from the consumer's working directory.
+fn verified_external_library(
+    store: &Store,
+    work: &Path,
+    target: &Path,
+    dir: &Path,
+    consumer: &BuildPlan,
+    dep: &TargetDep,
+) -> Option<()> {
+    let (stem, name) = artifact_crate_name(&dep.rel_path)?;
+    let headers = PlanHeader::list(store, &build_ws_prefix(dir))?;
+    let mut matches = headers
+        .iter()
+        .filter_map(|header| header.indexed(dir, store))
+        .filter(|r| r.summary.produced_stem == stem && r.summary.library);
+    let mut plan = matches.next()?.into_plan()?;
+    let manifest = dir.join("Cargo.toml");
+    let digest = package_digest(&plan)?;
+    if matches.next().is_some()
+        || plan.crate_name != name
+        || !is_pure_library(&plan)
+        || plan.package_manifest != Path::new("Cargo.toml")
+        || plan.out_dir_rel.is_some()
+        || !plan.externs.is_empty()
+        || !plan.target_deps.is_empty()
+        || now_secs().saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS
+        || plan.captured_target_dir != target
+        || consumer.captured_target_dir != target
+        || plan.target_alias != consumer.target_alias
+        || plan.marker == crate::overlay::PackageMarker::Legacy
+        || plan.marker.select(&mut plan.env, false)
+        || !consumer.guard_files.iter().any(|g| {
+            g.check == GuardCheck::Contents
+                && g.digest == Some(digest)
+                && g.rel_path.ends_with("Cargo.toml")
+                && work.join(&g.rel_path).canonicalize().ok().as_ref() == Some(&manifest)
+        })
+    {
+        return None;
+    }
+    let stamps = store.stamps();
+    if !plan_guards_valid(
+        &plan,
+        dir,
+        stamps,
+        false,
+        &mut crate::diag::SharedGuards::default(),
+    ) || plan.sources.is_empty()
+        || plan_sources_changed_cached(&plan, dir, stamps, &mut HashMap::new())
+    {
+        return None;
+    }
+    let primary = plan.primary_artifact_digest?;
+    if dep.rel_path != plan.primary_artifact_rel
+        || dep.digest != primary
+        || digest_file_fast(&target.join(&dep.rel_path), stamps)? != primary
+    {
+        return None;
+    }
+    if let Some(meta) = plan.produced_rmeta_rel
+        && digest_file_fast(&target.join(meta), stamps)? != plan.produced_rmeta_digest?
+    {
+        return None;
+    }
+    Some(())
+}
+
 fn is_unverified_workspace_dep(
     rel_path: &Path,
     by_stem: &HashMap<String, usize>,
@@ -3779,22 +3854,20 @@ pub fn try_run_direct_test(
 
     // 3. Walk transitive workspace DAG closure across `--extern`, `target_deps`,
     //    and `CARGO_BIN_EXE_*` binary dependencies (compile-time `env!()`).
-    let mut member_crates = None;
-    let mut is_workspace_crate = |name: &str| -> bool {
-        if workspace_crates.contains(name) {
-            return true;
-        }
-        member_crates
-            .get_or_insert_with(|| {
-                discover_local_repo_crates(
-                    &workspace_root,
-                    &config.local_paths,
-                    bind.discovery.manifest_dirs(&workspace_root),
-                    &bind.discovery.declarations,
-                )
-            })
-            .contains(name)
+    let member_crates = std::cell::OnceCell::new();
+    let declared = || {
+        member_crates.get_or_init(|| {
+            discover_local_repo_crates(
+                &workspace_root,
+                &config.local_paths,
+                bind.discovery.manifest_dirs(&workspace_root),
+                &bind.discovery.declarations,
+            )
+        })
     };
+    let mut is_workspace_crate =
+        |name: &str| workspace_crates.contains(name) || declared().contains(name);
+    let mut verified_external = HashMap::new();
     let mut closure: BTreeSet<usize> = selected.clone();
     let mut rev_deps: HashMap<usize, Vec<usize>> = HashMap::new();
     for &(_, _, bidx) in &bin_exe_deps {
@@ -3818,6 +3891,16 @@ pub fn try_run_direct_test(
                 || artifact_crate_name(&ext.target_rel)
                     .is_some_and(|(_, name)| is_workspace_crate(name))
             {
+                // The target_deps pass below verifies the actual bytes.
+                if let Some((_, name)) = artifact_crate_name(&ext.target_rel)
+                    && declared().external_directory(name).is_some()
+                    && plans[idx]
+                        .target_deps
+                        .iter()
+                        .any(|d| d.rel_path == ext.target_rel)
+                {
+                    continue;
+                }
                 fallback_log(
                     &mut store,
                     "dt_fb_upstream_plan",
@@ -3837,6 +3920,25 @@ pub fn try_run_direct_test(
                         walk.push(up_idx);
                     }
                 } else if is_workspace_crate(cname) {
+                    if !relocated[idx]
+                        && !workspace_crates.contains(cname)
+                        && let Some(dir) = declared().external_directory(cname)
+                        && verified_external
+                            .get(&dep.rel_path)
+                            .is_none_or(|d| *d == dep.digest)
+                        && verified_external_library(
+                            &store,
+                            &workspace_root,
+                            &effective_target,
+                            dir,
+                            &plans[idx],
+                            dep,
+                        )
+                        .is_some()
+                    {
+                        verified_external.insert(dep.rel_path.clone(), dep.digest);
+                        continue;
+                    }
                     store.count("unverified_ws_dep_fallback", 1);
                     fallback_log(
                         &mut store,
@@ -3872,7 +3974,7 @@ pub fn try_run_direct_test(
 
     // 4. Determine dirty crates using BLAKE3 digests (zero mtime reliance!).
     let mut dirty: BTreeSet<usize> = BTreeSet::new();
-    let mut verified_live_ws_deps: HashMap<PathBuf, Digest> = HashMap::new();
+    let mut verified_live_ws_deps = verified_external;
     let mut expected_cas_ws_deps: HashMap<PathBuf, (Digest, u64, u32, Option<Digest>)> =
         HashMap::new();
     let mut clean_resolved_digests: HashMap<PathBuf, Digest> = HashMap::new();

@@ -15,8 +15,19 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ExternalManifest {
+    path: PathBuf,
+    resolved: PathBuf,
+    digest: Digest,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct WorkspaceDiscovery {
+    /// Cargo can read a sibling package even for metadata --no-deps.
+    /// The observed absolute search belongs to this checkout only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external: Option<(PathBuf, Vec<ExternalManifest>)>,
     pub(crate) identity: Digest,
     guards: Vec<GuardFile>,
     probes: Vec<PathBuf>,
@@ -31,7 +42,7 @@ impl WorkspaceDiscovery {
         toolchain: Option<&str>,
         config: &crate::overlay::CargoConfig,
     ) -> Option<Digest> {
-        let mut hash = blake3::Hasher::new_derive_key("jato workspace discovery v1");
+        let mut hash = blake3::Hasher::new_derive_key(crate::command::DISCOVERY_EPOCH);
         let (program, _) = crate::cargo_program().ok()?;
         let search = ["PATH", crate::tools::DIRECTORY]
             .into_iter()
@@ -86,12 +97,37 @@ impl WorkspaceDiscovery {
         // can read any missing declarations when a plan actually needs them.
         let mut remaining = 4 << 20;
         for (path, access) in report.paths {
-            let Ok(relative) = path.strip_prefix(work) else {
-                if path.file_name() == Some(OsStr::new("Cargo.toml")) && access.read {
+            let relative = path.strip_prefix(work);
+            if path.file_name() == Some(OsStr::new("Cargo.toml"))
+                && access.read
+                && relative
+                    .as_ref()
+                    .ok()
+                    .is_none_or(|p| p.components().any(|c| c == std::path::Component::ParentDir))
+            {
+                if !path.is_absolute()
+                    || access.written
+                    || access.appeared
+                    || access.removed
+                    || access.kind != Kind::File
+                    || access.link.is_some()
+                {
                     return None;
                 }
+                let (_, files) = snapshot
+                    .external
+                    .get_or_insert_with(|| (work.to_owned(), Vec::new()));
+                if files.len() >= 4096 {
+                    return None;
+                }
+                files.push(ExternalManifest {
+                    resolved: path.canonicalize().ok()?,
+                    digest: digest_stamped_file(&path, access.stamp?, store.stamps())?,
+                    path,
+                });
                 continue;
-            };
+            }
+            let Ok(relative) = relative else { continue };
             if (relative.as_os_str().is_empty() && access.listing.is_none())
                 || relative.starts_with(".git")
             {
@@ -173,6 +209,19 @@ impl WorkspaceDiscovery {
                 .all(|part| matches!(part, std::path::Component::Normal(_)))
         };
         !self.guards.is_empty()
+            && self.external.as_ref().is_none_or(|(origin, files)| {
+                origin == work
+                    && files.iter().all(|file| {
+                        file.path.is_absolute()
+                            && file.path.ends_with("Cargo.toml")
+                            && file
+                                .path
+                                .canonicalize()
+                                .is_ok_and(|live| live == file.resolved)
+                            && crate::diag::digest_file_fast(&file.path, store.stamps())
+                                == Some(file.digest)
+                    })
+            })
             && self.guards.iter().all(|guard| {
                 if !local(&guard.rel_path) {
                     return false;

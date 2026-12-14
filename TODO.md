@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Recheck a path dependency that keeps the same package name and changes its library name. Cover external, excluded and configured patches with direct diagnostics and focused tests.
+- [x] Verify a live external library before a direct test. Change its inputs, follow links to other manifests and check discovery through a workspace member pattern.
+- [ ] Measure how checking local dependency manifests scales when hundreds of workspace dependencies use paths. Keep repeated tests of tiny packages fast.
+
 - [x] Reproduce conflicting answers to the Linux mount check across simultaneous compilers. Check a private directory name from another PID namespace and compare dependency files with a fresh build.
 - [x] Reuse only digest-verified package declarations and resolve member paths again on each query. Change the destination of a patch while the old package stays intact.
 - [x] Compare a focused Clippy edit and its unchanged repeat on workspaces with 1, 64 and 256 packages.

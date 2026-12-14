@@ -25164,7 +25164,25 @@ fn direct_commands_verify_a_path_dependency_of_a_member_selected_by_glob() {
     check_external_dependency(ExternalDependency::MemberGlob);
 }
 
+#[test]
+fn direct_commands_verify_a_renamed_external_library() {
+    check_external_dependency(ExternalDependency::RenamedLibrary);
+}
+
+#[test]
+fn direct_commands_verify_a_renamed_excluded_library() {
+    check_external_dependency(ExternalDependency::RenamedVendor);
+}
+
+#[test]
+fn direct_commands_verify_a_renamed_configured_patch() {
+    check_external_dependency(ExternalDependency::RenamedConfig);
+}
+
 enum ExternalDependency {
+    RenamedLibrary,
+    RenamedVendor,
+    RenamedConfig,
     ManifestPatch,
     UpdatedPatch,
     ParentPatch,
@@ -25178,13 +25196,21 @@ fn check_external_dependency(source: ExternalDependency) {
     let p = Project::whole();
     let mut manifest = String::from("[workspace]\nresolver='2'\n");
     let (member, dependency) = match source {
-        ExternalDependency::ManifestPatch | ExternalDependency::UpdatedPatch => {
+        ExternalDependency::RenamedVendor => {
+            manifest.push_str(
+                "members=['client']\nexclude=['vendor']\n[patch.crates-io]\nwidget={path='vendor/widget'}\n",
+            );
+            ("client", "'0.7'")
+        }
+        ExternalDependency::ManifestPatch
+        | ExternalDependency::UpdatedPatch
+        | ExternalDependency::RenamedLibrary => {
             manifest.push_str(
                 "members=['client']\n[patch.crates-io]\nwidget={path='../vendor/widget'}\n",
             );
             ("client", "'0.7'")
         }
-        ExternalDependency::ParentPatch => {
+        ExternalDependency::ParentPatch | ExternalDependency::RenamedConfig => {
             manifest.push_str("members=['client']\n");
             write(
                 p.temp.path().join(".cargo/config.toml"),
@@ -25204,11 +25230,18 @@ fn check_external_dependency(source: ExternalDependency) {
             "[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nwidget={dependency}\n"
         ),
     );
+    let vendor = if matches!(source, ExternalDependency::RenamedVendor) {
+        &p.root
+    } else {
+        p.temp.path()
+    }
+    .join("vendor/widget");
+    let widget = "[package]\nname='widget'\nversion='0.7.0'\nedition='2021'\n";
     write(
-        p.temp.path().join("vendor/widget/Cargo.toml"),
-        "[package]\nname='widget'\nversion='0.7.0'\nedition='2021'\n[lib]\nname='gfx'\n",
+        vendor.join("Cargo.toml"),
+        &format!("{widget}[lib]\nname='gfx'\n"),
     );
-    let dep = p.temp.path().join("vendor/widget/src/lib.rs");
+    let dep = vendor.join("src/lib.rs");
     write(&dep, "pub fn value() -> i32 { 11 }\n");
     write(
         p.root.join(member).join("src/lib.rs"),
@@ -25230,7 +25263,35 @@ fn check_external_dependency(source: ExternalDependency) {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["mode"], "clippy-direct", "{report}");
     success(command().args(test));
+    let direct = p.count("direct_test_direct");
     success(command().args(test));
+    assert_eq!(p.count("direct_test_direct"), direct + 1, "{}", p.stats());
+    if matches!(
+        source,
+        ExternalDependency::RenamedLibrary
+            | ExternalDependency::RenamedVendor
+            | ExternalDependency::RenamedConfig
+    ) {
+        // Neither the package name nor the consumer changed. Without a
+        // manifest guard yesterday's libgfx can look like a registry crate.
+        let changed = if matches!(source, ExternalDependency::RenamedConfig) {
+            widget.to_owned()
+        } else {
+            format!("{widget}[lib]\nname='drawing'\n")
+        };
+        write(vendor.join("Cargo.toml"), &changed);
+        let out = output_retry_etxtbsy(command().args(diag));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{report}");
+        assert!(report.to_string().contains("E0433"), "{report}");
+        let red = output_retry_etxtbsy(command().args(test));
+        assert_eq!(red.status.code(), Some(101), "{red:?}");
+        assert!(
+            String::from_utf8_lossy(&red.stderr).contains("E0433"),
+            "{red:?}"
+        );
+        return;
+    }
     let dep = if matches!(source, ExternalDependency::UpdatedPatch) {
         // The old package and sources still exist and still match.
         // Only the root manifest points to the new package.

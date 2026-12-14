@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.122
+
+Renaming a patched library could make its old crate name disappear from the local dependency list. A direct check could then trust the old metadata as if it came from the registry. Cargo rejected the same code. Keep the manifest at each declared path with the consumer, verify external manifests Cargo examined during discovery and repeat the rename in an excluded directory, a sibling and a configuration override.
+
+A focused test can now use a leaf library outside the workspace if a single matching compiler plan verifies its sources, manifest and live artifacts in the same target. Compare the optimized candidate with 0.22.121 in seven alternating pairs per size, testing one client of an unchanged external patch after edits and on immediate repeats. Both used separate Git checkouts, caches and targets, the test profile, two Cargo jobs and no test result replay. Median edit times on 1, 64 and 256 packages fell from 200, 235 and 405 ms to 135, 150 and 184 ms. Repeats took 19, 24 and 41 ms, previously 13, 26 and 46 ms. The host ran Rust 1.100.1 on 64 logical AMD EPYC 9354 processors with Btrfs. One-minute load at the start of each set ranged from 74.0 to 77.1.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 349 unit tests, 388 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.121
 
 An edited build and a fresh one could disagree on the path in a Rust dependency file. Concurrent compiler threads probed the same directory and removed it while another probe was still using it. Eight simultaneous queries disagreed in 16 of 16 trials. Share the result per cache and create a private probe directory. All 16 trials then agreed. All 427 files in a 41-package workspace matched a fresh build after each source, build script and manifest edit, after accounting for the two mount roots and Cargo's dependency order.

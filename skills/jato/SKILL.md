@@ -41,6 +41,8 @@ Keep one target per active checkout, including any project `[build] target-dir` 
 
 ## Reuse and upgrades
 
+On 0.22.122, repeat any direct checks and focused tests that passed on an older version after a path dependency changed its library name or removed its library. Include local registry patches and overrides in Cargo configuration. Keep the cache and targets. Cargo may run once to refresh the plans.
+
 When upgrading from 0.22.120 to 0.22.121, keep the cache and targets. The next diagnostic refreshes Cargo’s target list. Later diagnostics verify the same manifests before reusing package declarations. Keep using the original command after a dependency moves.
 
 On 0.22.120 keep existing caches and targets. The first commands can take longer as compiler, test, build-script and whole-build records refresh. Repeat affected verdicts if code inspected hard-link counts. Verify build-time results once in a fresh target if a script distinguished existing files from new ones, deliberately made hard links, or wrote identical files that must change independently.

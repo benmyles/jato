@@ -87,7 +87,7 @@ pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v6
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v9";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v10";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
 pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v3";
@@ -104,19 +104,23 @@ pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 19;
 pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 20;
 // Keep Cargo’s unused dependency reporting mode with the compiler arguments.
 pub(crate) const DIAG_EXTERN_EPOCH: u32 = 21;
+// Direct compiler plans include the manifest at each declared path
+// even when the dependency has changed its library name.
+pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v2";
 /// Include the caller's Cargo configuration search through Cargo home.
-pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
+pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v3";
 /// Direct diagnostics must track newly included files even in directories
 /// skipped during source discovery. Invalidate only metadata and verdicts.
 pub(crate) const DIAG_RESULT_EPOCH: u32 = 5;
 /// Observed Cargo membership and targets for direct diagnostics.
-pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v4";
-// Only records requiring current overrides use these formats.
+pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v5";
+// Both kinds of linked compiler plan need path dependency guards.
+pub(crate) const TEST_PLAN_EPOCH: u32 = 20;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 21;
+// Only bindings requiring live overrides use this format.
+pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 // Execution records include the observed toolchain library directory
 // and distinguish a rustup launch from a standalone Cargo.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 18;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 19;
-pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 /// A launch after Cargo observed a script's directories already in place.
 pub(crate) const EXEC_APPLIED_EPOCH: &[u8; 4] = b"JEX4";

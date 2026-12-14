@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Local dependencies in 0.22.122
+
+If you renamed or removed a local dependency’s library target, repeat any direct diagnostics or focused tests you relied on before upgrading. For example, a dependency can keep its package name while changing `[lib].name`. Earlier versions could still accept a caller that used the old library name, even after Cargo rejected it.
+
+Jato now checks the manifest at the declared path, including overrides in Cargo configuration. A focused test can also reuse an unchanged library outside the workspace when the recorded compilation, sources and current files in the original target agree. Jato asks Cargo to handle ambiguous matches and missing files. Keep your existing cache and targets.
+
 ## Workspace checks in 0.22.121
 
 The first `jato diag` refreshes Cargo’s list of workspace targets. Later checks can reuse package names and path declarations from manifests whose contents still match that list. Jato resolves their paths again on every check, including links and dependencies outside the checkout. A changed manifest sends the query back to Cargo for a fresh list.
