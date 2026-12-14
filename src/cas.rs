@@ -3689,15 +3689,7 @@ impl Store {
             _ => return Ok(None),
         }
         let locks = profiles.lock(target)?;
-        let files = || {
-            manifest
-                .outputs
-                .iter()
-                .filter(|out| out.root == crate::roots::TARGET)
-                .map(|out| out.path.as_path())
-        };
-        if crate::target_cleanup::check_parents(Some(target), files()).is_err()
-            || files().any(|rel| target.join(rel).is_symlink())
+        if !manifest.target_outputs_avoid_symlinks(target)
             || !manifest.removals_hold(roots)
             || !manifest.target_holds(roots, self, leave)
         {

@@ -1191,6 +1191,19 @@ fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
 }
 
 impl Manifest {
+    /// A build script may write outside its OUT_DIR. Do not force a
+    /// rerun or restore files after a link redirected any saved output.
+    pub(crate) fn target_outputs_avoid_symlinks(&self, target: &Path) -> bool {
+        let files = || {
+            self.outputs
+                .iter()
+                .filter(|out| out.root == crate::roots::TARGET)
+                .map(|out| out.path.as_path())
+        };
+        crate::target_cleanup::check_parents(Some(target), files()).is_ok()
+            && !files().any(|rel| target.join(rel).is_symlink())
+    }
+
     /// A previous deletion never authorizes removing a new file. Only
     /// replay it when the name is still absent, including dangling links.
     pub fn removals_hold(&self, roots: &Roots) -> bool {

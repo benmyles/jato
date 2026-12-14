@@ -2020,11 +2020,9 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         Ok(None) => (),
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
     }
-    // An edit in a target that is already built: Cargo runs unwatched and
-    // checks everything natively, while compiler wrappers talk to a
-    // lightweight supervisor sharing pooled stores, the lock-free mmap stamp
-    // cache with per-inode singleflight deduplication, and bounded background
-    // recording.
+    // On an edit, verify the files already in place before asking Cargo
+    // to recompile. An unverified target can contain another build's
+    // fingerprints even in the same workspace.
     if !job.verify_target_units()
         && command::mostly_built_cached(job, store, recipe, Some(&mut cache))
     {
@@ -2050,7 +2048,12 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             }
             // The unobserved path cannot tell that Cargo is about to
             // reuse an unlinted dependency as a primary package.
-            Err(_) if job.clippy_no_deps() => (),
+            Err(reason) if job.clippy_no_deps() || !command::leave_to_cargo(reason) => {
+                crate::why::build_event(
+                    name,
+                    &format!("verifying the populated target ({reason})"),
+                );
+            }
             Err(reason) => {
                 crate::why::build_event(
                     name,
@@ -2501,71 +2504,55 @@ pub fn ready(
         Ok(None) => (),
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
     }
-    if !job.verify_target_units()
+    let start = if !job.verify_target_units()
         && command::mostly_built_cached(job, store, recipe, Some(&mut cache))
     {
-        let continued = continue_build(job, store, recipe, &mut cache);
-        if let Ok(start) = continued {
-            let res = supervise(
-                cmd,
-                prepared,
-                name,
-                begun,
-                false,
-                Some(start),
-                target_lock.as_ref(),
-            );
-            let ready_exec = match res {
-                Ok(Supervised::Ran(0, exec)) => exec,
-                Ok(_) => None,
-                Err(e) => {
-                    log(
-                        name,
-                        format_args!("the build ahead of the command failed: {e:#}"),
-                    );
-                    None
-                }
-            };
-            if STOPPED.load(Ordering::Acquire) {
-                std::process::exit(130);
+        match continue_build(job, store, recipe, &mut cache) {
+            Ok(start) => Some(start),
+            Err(reason) if command::leave_to_cargo(reason) => {
+                crate::why::build_event(
+                    name,
+                    &format!("delegated the populated target to Cargo ({reason})"),
+                );
+                return Ok(ReadyOutcome::Ready(None));
             }
-            return Ok(ReadyOutcome::Ready(ready_exec));
+            Err(reason) => {
+                crate::why::build_event(
+                    name,
+                    &format!("verifying the populated target ({reason})"),
+                );
+                None
+            }
         }
-        if let Err(reason) = continued {
-            crate::why::build_event(
-                name,
-                &format!("delegated the populated target to Cargo ({reason})"),
-            );
-        }
-        return Ok(ReadyOutcome::Ready(None));
-    }
-    let verify_units = job.verify_target_units();
-    let outcome = match make(
-        cmd,
-        prepared,
-        name,
-        begun,
-        false,
-        Some(&mut cache),
-        target_lock.as_ref(),
-    ) {
-        Err(e) if verify_units => return Err(e),
-        Ok(Supervised::Doubted(_)) if verify_units => {
-            bail!("Cargo could not verify the prepared artifacts")
-        }
-        Ok(Supervised::Unwatched(_)) if verify_units => {
-            bail!("could not observe Cargo to verify the prepared build")
-        }
-        Ok(Supervised::Ran(code, _)) if verify_units && code != 0 => ReadyOutcome::Exit(code),
-        Ok(Supervised::Ran(0, exec)) => ReadyOutcome::Ready(exec),
-        Err(e) => {
-            log(
-                name,
-                format_args!("the build ahead of the command failed: {e:#}"),
-            );
-            ReadyOutcome::Ready(None)
-        }
-        Ok(_) => ReadyOutcome::Ready(None),
+    } else {
+        None
+    };
+    let result = if let Some(start) = start {
+        supervise(
+            cmd,
+            prepared,
+            name,
+            begun,
+            false,
+            Some(start),
+            target_lock.as_ref(),
+        )
+    } else {
+        make(
+            cmd,
+            prepared,
+            name,
+            begun,
+            false,
+            Some(&mut cache),
+            target_lock.as_ref(),
+        )
+    }?;
+    let outcome = match result {
+        Supervised::Doubted(_) => bail!("Cargo could not verify the prepared artifacts"),
+        Supervised::Unwatched(_) => bail!("could not observe Cargo to verify the prepared build"),
+        Supervised::Ran(0, exec) => ReadyOutcome::Ready(exec),
+        Supervised::Ran(code, _) => ReadyOutcome::Exit(code),
     };
     // Whoever stopped the build did not mean for the command to start.
     if STOPPED.load(Ordering::Acquire) {
@@ -2718,7 +2705,7 @@ fn supervise_once(
             .filter_map(std::env::var_os)
             .filter_map(|said| crate::jobs::named_pipe(&said)),
     );
-    let verify_units = escaped || job.verify_target_units();
+    let verify_units = escaped || record_build || job.verify_target_units();
     let verified_build = if job.test_build() {
         "test build"
     } else {
@@ -3009,7 +2996,7 @@ fn supervise_once(
         store.settle();
         return Ok(Supervised::Doubted(fallback));
     }
-    if (verify_units || !record_build) && !whole && !ran.success {
+    if !whole && !ran.success {
         // The execution phase must not attempt to run an old binary after
         // a failed verification build. Show the diagnostics captured here.
         io::stdout().write_all(ran.stdout.as_deref().unwrap_or_default())?;

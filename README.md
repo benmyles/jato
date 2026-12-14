@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Existing Cargo targets in 0.22.118
+
+After plain Cargo built a target or a checkout switched caches, a source edit with an older timestamp could leave a stale binary or hide a compiler error. Earlier releases could save that result and replay it. If this happened in a check you relied on, repeat it with the new version and default settings.
+
+Jato now checks Cargo’s unverified freshness records while Cargo selects units for a whole build. The first build in a populated target can request more compilers. Later builds can reuse verified outputs. Keep your cache and target. Normal whole builds warm once after this update. If you opt into native edits with `JATO_EDIT_WINDOW` or turn off recording, use a fresh target to check backdated edits that Cargo might miss.
+
 ## Concurrent builds in 0.22.117
 
 Compiler and build script workers in one invocation share the cache directory handles and the lock that protects a private cache from retirement. Each worker still records its own pending changes. This leaves more file descriptors available for parallel builds, especially under a low open-file limit.

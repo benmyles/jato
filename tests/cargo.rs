@@ -2729,10 +2729,15 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
     if !observes() {
         return;
     }
-    // Someone who has been building with Cargo alone starts using Jato.
-    // Cargo finds everything in the target directory up to date, and
-    // nothing is compiled that Jato could keep.
+    // The first checkout has an input under target that Cargo did
+    // not make. Rechecking every unit still cannot reproduce that file.
     let p = Project::whole();
+    let script = r#"fn main() {
+        println!("cargo:rerun-if-changed=build.rs");
+        let _ = std::fs::read("target/local-config");
+    }"#;
+    write(p.root.join("build.rs"), script);
+    write(p.root.join("target/local-config"), "first");
     success(
         p.command()
             .env("JATO_DISABLE", "1")
@@ -2765,6 +2770,7 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
     // checkout can have.
     let second = p.temp.path().join("second/checkout");
     populate(&second);
+    write(second.join("build.rs"), script);
     fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
     let out = run(&second);
     assert_eq!(out.stdout, b"one:none\n");
@@ -2791,6 +2797,7 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
     );
     let third = p.temp.path().join("third/checkout");
     populate(&third);
+    write(third.join("build.rs"), script);
     fs::copy(p.root.join("Cargo.lock"), third.join("Cargo.lock")).unwrap();
     let out = success(p.command_in(&third).args(["run", "-q"]));
     assert_eq!(out.stdout, b"one:none\n");
@@ -10074,6 +10081,67 @@ fn a_fingerprint_read_by_a_script_does_not_discredit_verified_test_units() {
     let failed = p.command().args(args).output().unwrap();
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("build.rs"));
+}
+
+#[test]
+fn build_and_run_recheck_backdated_inputs_after_a_foreign_build() {
+    if !observes() {
+        return;
+    }
+    for (previous, command) in [("cargo", "build"), ("other-cache", "run"), ("mixed", "run")] {
+        let p = Project::whole();
+        let input = p.root.join("leaf/src/text file");
+        if previous == "mixed" {
+            assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n");
+            write(&input, "two");
+        }
+        if previous == "other-cache" {
+            success(
+                p.command()
+                    .env("JATO_CACHE_DIR", p.temp.path().join("other"))
+                    .arg("build"),
+            );
+        } else {
+            success(p.command_with(env!("CARGO").as_ref(), &p.root).arg("build"));
+        }
+        write(&input, "new");
+        make_old(&input);
+        for _ in 0..2 {
+            let out = p.run(&[command, "-q"]);
+            let stdout = if command == "run" {
+                out.stdout
+            } else {
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout
+            };
+            assert_eq!(stdout, b"new:none\n", "{previous} {command}");
+        }
+    }
+}
+
+#[test]
+fn check_and_clippy_cannot_cache_a_false_pass_from_plain_cargo() {
+    if !observes() {
+        return;
+    }
+    for command in ["check", "clippy"] {
+        let p = Project::whole();
+        let file = p.root.join("leaf/src/value.rs");
+        let code = "pub fn value() -> u32 { 1 }";
+        write(&file, code);
+        success(p.command_with(env!("CARGO").as_ref(), &p.root).arg(command));
+        write(&file, &code.replace('1', "X"));
+        make_old(&file);
+        for _ in 0..2 {
+            let out = output_retry_etxtbsy(p.command().arg(command));
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("E0425"),
+                "{command}: {err}"
+            );
+        }
+        assert_eq!(p.count("build_hit"), 0);
+        assert_eq!(p.count("build_stored"), 0);
+    }
 }
 
 #[test]
@@ -25852,30 +25920,39 @@ fn build_left_to_cargo_records_exact_reasons_in_stats() {
     assert_eq!(p.count("build_left_to_cargo"), 1, "{}", p.stats());
     assert_eq!(p.count("left_to_cargo_disabled"), 1, "{}", p.stats());
 
-    // 3. Subsequent normal edit in the same target -> the unwatched step 2
+    // 3. With native edits enabled in this target, the unwatched step 2
     //    mutated kept outputs on disk, so `continue_from_cached` classifies it
     //    precisely as `left_to_cargo_diverged`.
     edit_leaf(&p.root, "after-unwatched");
-    p.run(&["build"]);
+    success(p.command().env("JATO_EDIT_WINDOW", "600").args(["build"]));
     assert_eq!(p.count("build_left_to_cargo"), 2, "{}", p.stats());
     assert_eq!(p.count("left_to_cargo_diverged"), 1, "{}", p.stats());
 
-    // 4. Rapid edit inside `JATO_EDIT_WINDOW` -> `left_to_cargo_edit_window`.
-    p.clean();
-    success(p.command().env("JATO_EDIT_WINDOW", "600").args(["build"]));
+    // 4. The edit window is per recipe and target. Use a second target
+    // so the previous case cannot supply a recent edit.
+    let in_target = |target: &str| {
+        let mut cmd = p.command();
+        cmd.env("CARGO_TARGET_DIR", p.temp.path().join(target))
+            .env("JATO_EDIT_WINDOW", "600")
+            .arg("build");
+        cmd
+    };
+    success(&mut in_target("rapid"));
     edit_leaf(&p.root, "edit-window-one");
-    success(p.command().env("JATO_EDIT_WINDOW", "600").args(["build"]));
+    success(&mut in_target("rapid"));
     edit_leaf(&p.root, "edit-window-two");
-    success(p.command().env("JATO_EDIT_WINDOW", "600").args(["build"]));
+    success(&mut in_target("rapid"));
     assert_eq!(p.count("left_to_cargo_edit_window"), 1, "{}", p.stats());
 
-    // 5. Target populated by Cargo without Jato (no `.jato-builds-v16` entry)
-    //    -> `left_to_cargo_no_prior`, and human `jato stats` surfaces the
-    //    sorted `left_to_cargo:` breakdown.
+    // 5. Cargo alone populated this target. Check the no-prior reason
+    // and its presentation in human-readable stats.
+    let locked = ["build", "--locked"];
     p.clean();
-    success(p.command().env("JATO_DISABLE", "1").args(["build"]));
+    p.run(&locked);
+    p.clean();
+    success(p.command().env("JATO_DISABLE", "1").args(locked));
     edit_leaf(&p.root, "after-untracked-target");
-    p.run(&["build"]);
+    success(p.command().env("JATO_EDIT_WINDOW", "600").args(locked));
     assert_eq!(p.count("left_to_cargo_no_prior"), 1, "{}", p.stats());
     assert_eq!(p.count("build_left_to_cargo"), 4, "{}", p.stats());
 

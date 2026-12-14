@@ -61,7 +61,7 @@ pub(crate) fn poll_until(
 /// in the target list. Retire that list whenever whole records change.
 macro_rules! whole_build_version {
     () => {
-        "v32"
+        "v33"
     };
 }
 
@@ -4187,6 +4187,10 @@ fn continue_in_target(
         );
         job.explain(&line);
         log(job.name(), line);
+        if !manifest.scripts.is_empty() && !manifest.target_outputs_avoid_symlinks(target) {
+            store.end_read();
+            return Err("left_to_cargo_other");
+        }
         if elsewhere.is_none() {
             recheck_incomplete_scripts(job, store, &manifest, target, None);
         }
@@ -9410,6 +9414,17 @@ pub fn before_running(
         }
     }
     (lock, None)
+}
+
+/// Only an explicit request for native edit handling or an unsafe
+/// target should bypass observation after an in-place miss. A changed
+/// output may be from a plain Cargo invocation in the same directory.
+pub(crate) fn leave_to_cargo(reason: &str) -> bool {
+    edit_window() != 0
+        || matches!(
+            reason,
+            "left_to_cargo_disabled" | "left_to_cargo_locked" | "left_to_cargo_other"
+        )
 }
 
 /// How long after a compilation another of the same crate in the same
