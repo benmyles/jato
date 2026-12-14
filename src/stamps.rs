@@ -300,15 +300,13 @@ thread_local! {
     pub(crate) static COARSE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether a write to a file is certain to change its stamp. Linux 6.13
-/// gives a file a fresh fine-grained change time whenever the previous one
-/// has been looked at; before that, two writes in one clock tick can share
-/// a time.
-pub(crate) fn fine_grained_times() -> bool {
-    #[cfg(test)]
-    if COARSE_TEST.get() {
-        return false;
-    }
+// Linux 6.13 introduced multigrain timestamps. Only filesystems
+// opting in supply them. Recognize the cache device via the open
+// file, so the fast path needs neither a path search nor a system
+// call per input. Other devices follow the coarse-clock rule.
+static MULTIGRAIN_DEVICE: AtomicU64 = AtomicU64::new(0);
+
+fn supports_multigrain() -> bool {
     static FINE: OnceLock<bool> = OnceLock::new();
     *FINE.get_or_init(|| {
         let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
@@ -323,11 +321,43 @@ pub(crate) fn fine_grained_times() -> bool {
     })
 }
 
+fn note_clock(file: &fs::File, dev: u64) {
+    if !supports_multigrain() || dev == 0 || MULTIGRAIN_DEVICE.load(Ordering::Relaxed) == dev {
+        return;
+    }
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut stat) } == 0
+        && matches!(stat.f_type, libc::BTRFS_SUPER_MAGIC | libc::XFS_SUPER_MAGIC)
+    {
+        MULTIGRAIN_DEVICE.store(dev, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn multigrain(dev: u64) -> bool {
+    #[cfg(test)]
+    if COARSE_TEST.get() {
+        return false;
+    }
+    let known = MULTIGRAIN_DEVICE.load(Ordering::Relaxed);
+    known != 0 && dev & !crate::cas::RLIB_STAMP_BIT == known
+}
+
+#[inline]
+fn usable(stamp: &Stamp) -> bool {
+    // Derived keys use the timestamps for digest bytes. An rlib
+    // stamp, even when tagged, still describes a physical file.
+    matches!(
+        stamp.dev,
+        RLIB_RAW_MAP_DEV | BUILD_LOCATION_DEV | SWEEP_DEV | PLACED_DEV | MARKED_OUTPUT_DEV
+    ) || stamp_at_rest(*stamp)
+}
+
 /// A fresh file on a coarse clock can change again with the same
 /// stamp. This applies to shared memory and to a single Cargo invocation.
 #[inline]
 pub(crate) fn stamp_at_rest(stamp: Stamp) -> bool {
-    fine_grained_times() || {
+    multigrain(stamp.dev) || {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -624,7 +654,9 @@ impl StampCache {
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
 
-        let existing_len = file.metadata()?.len() as usize;
+        let metadata = file.metadata()?;
+        note_clock(&file, metadata.dev());
+        let existing_len = metadata.len() as usize;
         let mut num_buckets = configured_buckets();
         let mut need_init = true;
 
@@ -706,6 +738,9 @@ impl StampCache {
     /// Look up the exact `Stamp` without blocking or taking any lock.
     #[inline]
     pub fn get(&self, stamp: &Stamp) -> Option<Digest> {
+        if !usable(stamp) {
+            return None;
+        }
         let bucket = self.bucket(stamp.dev, stamp.ino);
         for slot in bucket {
             if let Some((found, digest)) = read_slot(slot)
@@ -720,13 +755,7 @@ impl StampCache {
     /// Insert or update `(stamp, digest)` in its 8-way bucket, evicting the
     /// least-recently-seen way inline if the bucket is full. Never blocks.
     pub fn put(&self, stamp: &Stamp, digest: Digest) {
-        // The time fields of a derived key hold digest bytes. A tagged
-        // rlib stamp still names a physical inode and has real times.
-        if !matches!(
-            stamp.dev,
-            RLIB_RAW_MAP_DEV | BUILD_LOCATION_DEV | SWEEP_DEV | PLACED_DEV | MARKED_OUTPUT_DEV
-        ) && !stamp_at_rest(*stamp)
-        {
+        if !usable(stamp) {
             return;
         }
         let bucket = self.bucket(stamp.dev, stamp.ino);

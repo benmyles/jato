@@ -25678,6 +25678,86 @@ fn unrelated_registry_crates_keep_local_edits_direct() {
 }
 
 #[test]
+fn diag_recovers_a_patched_library_after_its_script_observation_is_lost() {
+    if !observes() {
+        return;
+    }
+    for renamed in [false, true] {
+        let p = Project::whole();
+        let vendor = p.root.join("vendor/zones");
+        let name = if renamed { "zone-table" } else { "chrono-tz" };
+        write(
+            p.root.join("Cargo.toml"),
+            &format!(
+                "[workspace]\nresolver='2'\nmembers=['client']\nexclude=['vendor/zones']\n[patch.crates-io]\n{name}={{path='vendor/zones'}}\n"
+            ),
+        );
+        write(
+            vendor.join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.10.4'\nedition='2021'\n[lib]\nname='chrono_tz'\n"
+            ),
+        );
+        write(
+            vendor.join("build.rs"),
+            r#"fn main(){
+            let data=std::fs::read_to_string("zone.txt").unwrap();
+            println!("cargo:rerun-if-changed=zone.txt");
+            println!("cargo:rustc-env=ZONE={data}");
+        }"#,
+        );
+        write(vendor.join("zone.txt"), "10");
+        write(
+            vendor.join("src/lib.rs"),
+            r#"const _: [();2]=[();env!("ZONE").len()]; pub fn offset()->i32 { env!("ZONE").parse().unwrap() }"#,
+        );
+        write(
+            p.root.join("client/Cargo.toml"),
+            &format!(
+                "[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlocal={{ package='{name}', version='0.10' }}\n"
+            ),
+        );
+        let file = p.root.join("client/src/lib.rs");
+        write(&file, "pub fn value()->i32 { local::offset() }");
+        // A verified build can outlive its separate build-script observations.
+        // Model that state by making a first build with script caching off.
+        success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .args(["check", "-p", "client"]),
+        );
+        let diag = || {
+            let mut c = p.command();
+            c.args(["diag", "--json", "client/src/lib.rs"]);
+            c
+        };
+        let log = p.temp.path().join("learn.log");
+        let recovered = success(diag().env("JATO_LOG", &log));
+        let result: Value = serde_json::from_slice(&recovered.stdout).unwrap();
+        let trace = fs::read_to_string(&log).unwrap();
+        assert_eq!(result["upstream_crate"], "chrono_tz", "{result} {trace}");
+        write(&file, "pub fn value()->i32 { local::offset()+1 }");
+        let out = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{name} {result} {trace}");
+        assert_eq!(result["source"], "rustc-direct", "{result}");
+        write(vendor.join("zone.txt"), "111");
+        make_old(&vendor.join("zone.txt"));
+        let changed = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        assert_eq!(changed.status.code(), Some(2), "{changed:?}");
+        let broken = output_retry_etxtbsy(diag().env("JATO_LOG", &log));
+        let trace = fs::read_to_string(&log).unwrap();
+        assert!(!broken.status.success(), "{broken:?} {trace}");
+        let report: Value = serde_json::from_slice(&broken.stdout).unwrap();
+        assert!(report["errors"].as_u64().is_some_and(|n| n > 0), "{report}");
+        write(vendor.join("zone.txt"), "12");
+        make_old(&vendor.join("zone.txt"));
+        success(&mut diag());
+        success(diag().arg("--no-fallback"));
+    }
+}
+
+#[test]
 fn diag_relearns_a_fresh_excluded_dependency_by_library_name() {
     if !observes() || !has_matching_clippy() {
         return;

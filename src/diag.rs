@@ -4802,6 +4802,9 @@ impl WorkspaceMetadata {
 #[derive(Default, Debug)]
 pub(crate) struct LocalCrates {
     local: HashSet<String>,
+    // A renamed library has its own compiler fingerprint but its
+    // build script uses the package name. These are recheck hints only.
+    renamed: BTreeSet<(String, String)>,
     external: HashMap<String, HashSet<PathBuf>>,
     // A dependency outside the recorded graph can refer back into the
     // workspace through an override, or through another path package.
@@ -4972,6 +4975,12 @@ fn discover_local_crates_inner(
         // An inherited path can point at a different workspace root.
         // Do not guess which manifest Cargo used to resolve it.
         out.opaque_unknown |= opaque && declarations.inherited;
+        if let [package, .., library] = declarations.names.as_slice()
+            && package != library
+            && dir.starts_with(&root)
+        {
+            out.renamed.insert((library.clone(), package.clone()));
+        }
         for name in &declarations.names {
             if opaque {
                 out.opaque.insert(name.clone());
@@ -5178,14 +5187,19 @@ enum PlanRecovery {
     Only(BTreeSet<String>),
     // A dependency need not be in Cargo's primary package selection.
     // Ask about its library fingerprint only when Cargo selects it.
-    Libraries(Vec<String>),
+    Libraries {
+        names: Vec<String>,
+        packages: Vec<String>,
+    },
 }
 
 impl PlanRecovery {
     fn names<'a>(&'a self, selected: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         match self {
             Self::Selected => selected.collect(),
-            Self::Libraries(names) => names.iter().map(String::as_str).collect(),
+            Self::Libraries { names, packages } => {
+                names.iter().chain(packages).map(String::as_str).collect()
+            }
             Self::Only(missing) => selected.filter(|name| missing.contains(*name)).collect(),
         }
     }
@@ -5246,7 +5260,7 @@ impl DiagFallback {
         if let Some(reason) = self.upstream_reason {
             text.push_str(&format!(" upstream_reason={reason}"));
         }
-        if let Some(PlanRecovery::Libraries(names)) = &self.recovery {
+        if let Some(PlanRecovery::Libraries { names, .. }) = &self.recovery {
             text.push_str(&format!(" upstream_count={}", names.len()));
         }
         if let Some(guard) = &self.guard {
@@ -5272,7 +5286,7 @@ impl DiagFallback {
         if let Some(reason) = self.upstream_reason {
             payload["upstream_reason"] = json!(reason);
         }
-        if let Some(PlanRecovery::Libraries(names)) = &self.recovery {
+        if let Some(PlanRecovery::Libraries { names, .. }) = &self.recovery {
             payload["upstream_count"] = json!(names.len());
         }
         if let Some(guard) = &self.guard {
@@ -5308,7 +5322,10 @@ impl DirectOutcome {
             upstream_reason: Some(reason),
             recovery: Some(match name {
                 None | Some("local path dependency") => PlanRecovery::Selected,
-                Some(lib) => PlanRecovery::Libraries(vec![lib.to_owned()]),
+                Some(lib) => PlanRecovery::Libraries {
+                    names: vec![lib.to_owned()],
+                    packages: Vec::new(),
+                },
             }),
             ..DiagFallback::new("missing upstream workspace CheckPlan")
         })
@@ -7571,9 +7588,15 @@ fn try_direct_diag(
         return Ok(DirectOutcome::Fallback(DiagFallback {
             upstream_crate: Some(name.to_owned()),
             upstream_reason: Some(reason),
-            recovery: Some(PlanRecovery::Libraries(
-                missing.into_keys().map(str::to_owned).collect(),
-            )),
+            recovery: Some(PlanRecovery::Libraries {
+                packages: declared()
+                    .renamed
+                    .iter()
+                    .filter(|(library, _)| missing.contains_key(library.as_str()))
+                    .map(|(_, package)| package.clone())
+                    .collect(),
+                names: missing.into_keys().map(str::to_owned).collect(),
+            }),
             ..DiagFallback::new("missing upstream workspace CheckPlan")
         }));
     }

@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+- [x] Recover library plans after losing the input record for the build script. Exercise aliased path patches, backdated edits, failed builds and repairs.
+- [ ] Count the next fallback reason after recovery in large worktrees. Check whether a different Cargo selection still needs to request another plan.
+- [ ] Measure repeated hashing of fresh files on devices outside the cache mount. Identify additional filesystems where multigrain timestamps can be verified cheaply.
+
 - [x] Group diagnostic plan writes after restored compilers. Bound memory per Cargo command and test both a failing last unit and synchronous recording.
 - [x] Let parallel test programs share pending publications and recency writes. Check open failures, counters and the per-worker limit.
-- [ ] Check filesystem support before relying on multigrain timestamps on Linux 6.13 or later.
+- [x] Check filesystem support before relying on multigrain timestamps on Linux 6.13 or later.
 - [x] Check both file digest caches on Linux before 6.13. Exercise small files, large inputs, tagged archives and derived keys.
 - [x] Compare parallel deletion and higher deferred close limits on Btrfs. Keep the existing limits after measuring both CPU and elapsed costs.
 - [ ] Measure how much of a busy writer’s hold is due to objects from just one retiring entry. Look for lower-cost ways to retire large compiler states.

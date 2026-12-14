@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.133
+
+A restored library can be fresh after both its diagnostic plan and its script observation have gone. Rechecking only the library then failed to learn a plan on six successive requests. When Cargo selects the dependency, ask it to revisit the script compilation as well. Keep a renamed library’s package in the recovery hints. Cargo still chooses which dependencies to build.
+
+Exercised chrono-tz 0.10.4 and tracing-core as excluded patches in private Git projects. Removed just the library plans and the script observation. After one Cargo pass, five requests per configuration ran directly with rustc 1.100.1, a changing temporary directory, Clippy with and without dependency linting, an extra feature and nightly 5f4effd57. The Cargo regression also checks a backdated script input that breaks compilation and its repair.
+
+An unrecognized device with two identical fresh stamps could still reuse stale bytes on a new kernel. Check the filesystem of the open stamp cache before trusting fresh timestamps. A tagged archive still uses its file’s clock, while derived keys keep their digest bytes.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 370 unit tests, 412 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.132
 
 Capture both plan families at each restored compiler and write them together in bounded groups. Drain them before returning even on a failed build. Parallel tests can share the pending writer queue and combine recency updates. Simulating two writes with identical fresh stamps exposed reuse of the first digest. Both the in-process and mapped caches now skip these stamps on Linux before 6.13. A separate check is needed for filesystems with coarse clocks on newer kernels.

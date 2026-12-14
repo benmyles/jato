@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Recovering a missing dependency plan in 0.22.133
+
+When a local library and its build script both lose their diagnostic records, the next `jato diag` can learn both in one Cargo pass. This covers excluded path patches and libraries with a different name from the package. `--no-fallback` still reports incomplete coverage until an ordinary check supplies the missing observations. Leave build-script caching enabled for Jato to learn these inputs.
+
+For fresh files Jato now checks both the kernel and filesystem. It uses [multigrain timestamps](https://docs.kernel.org/filesystems/multigrain-ts.html) on the identified Btrfs or XFS cache device with Linux 6.13 or later. On other devices it waits until the stamp is at least 50 ms old before caching a file digest.
+
 ## Shared index writes in 0.22.132
 
 When Cargo restores several compilers in a new worktree, Jato now groups their diagnostic plans into one index write for up to 16 units and 1 MiB. It inspects each compiler’s files before replying and finishes the writes even if a later compilation fails. Set `JATO_ASYNC_RECORD=0` to publish each refresh before returning to Cargo.

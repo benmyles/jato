@@ -2815,9 +2815,19 @@ mod imp {
 
     fn plan_package(relative: &Path) -> Option<&str> {
         let leaf = relative.file_name()?.to_str()?.strip_prefix("dep-")?;
-        if !["lib-", "bin-", "test-", "example-", "bench-"]
-            .iter()
-            .any(|kind| leaf.starts_with(kind))
+        // A missing library plan may be missing its script's input
+        // record too. Revisit the script compilation when Cargo asks
+        // about it, even when a whole build verified its executable.
+        if ![
+            "lib-",
+            "bin-",
+            "test-",
+            "example-",
+            "bench-",
+            "build-script-",
+        ]
+        .iter()
+        .any(|kind| leaf.starts_with(kind))
         {
             return None;
         }
@@ -2843,7 +2853,10 @@ mod imp {
                     names, verified, ..
                 } => {
                     return (!verified.contains(rel)
-                        || plan_package(rel).is_some_and(|name| names.contains(name))
+                        || plan_package(rel).is_some_and(|name| {
+                            names.contains(name) ||
+                                (name.contains('-') && names.contains(&name.replace('-', "_")))
+                        })
                         // Library checks use the real crate name, including
                         // an excluded, renamed or hyphenated path dependency.
                         || rel.file_name().and_then(|n| n.to_str())

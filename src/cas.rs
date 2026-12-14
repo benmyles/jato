@@ -7516,7 +7516,34 @@ fn remove_earlier_formats_checked(dir: &Path, min_age_secs: Option<u64>) -> (u64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stamps::{COARSE_TEST, fine_grained_times};
+    use crate::stamps::COARSE_TEST;
+
+    #[test]
+    fn a_new_kernel_does_not_make_every_filesystem_multigrain() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamps = StampCache::open(dir.path()).unwrap();
+        // This device was not identified as one with multigrain times.
+        // Like a coarse mount, it can assign the same stamp to two writes.
+        let stamp = Stamp {
+            dev: 0,
+            ino: 11,
+            size: 2048,
+            ctime: i64::MAX,
+            ..Default::default()
+        };
+        stamps.put(&stamp, [1; 32]);
+        assert_eq!(stamps.get(&stamp), None);
+        let shared = SharedStamps::new();
+        for digest in [[1; 32], [2; 32]] {
+            let got = shared
+                .get_or_hash(&stamp, || Ok((digest, Some((stamp, digest)), stamp.size)))
+                .unwrap();
+            assert_eq!(got.0, digest);
+        }
+        let old = Stamp { ctime: 1, ..stamp };
+        stamps.put(&old, [3; 32]);
+        assert_eq!(stamps.get(&old), Some([3; 32]));
+    }
 
     #[test]
     fn a_second_write_in_one_tick_cannot_reuse_the_first_digest() {
@@ -11218,7 +11245,7 @@ mod tests {
             encoding: staged.encoding,
         };
         assert_eq!(out.encoding, Encoding::Text);
-        if !fine_grained_times() {
+        if !stamp_at_rest(Stamp::of(&fs::metadata(&path).unwrap())) {
             std::thread::sleep(Duration::from_millis(60));
         }
         let before = Stamp::of(&fs::metadata(&path).unwrap());
