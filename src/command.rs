@@ -108,7 +108,9 @@ pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v3";
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v3";
 /// Overlay outputs must include any new inputs the direct compiler observed.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 7;
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 8;
+/// Both direct modes must verify reads through registry re-exports.
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 8;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v6";
 // Linked plans must also distinguish new and dangling symlinks.

@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Re-exported libraries and repeated diagnostics in 0.22.131
+
+After you edit a local library that a registry dependency re-exports, direct diagnostics and focused tests can encounter the previous library in Cargo’s target directory. Jato now checks the files the compiler actually opened, including a dependency a new line of code uses for the first time. If Jato cannot verify that library, Cargo rechecks it before reporting a result. With `jato diag --no-fallback`, exit 2 means the check is incomplete. Repeat any earlier direct verdict that depended on this kind of edit.
+
+During a single diagnostic request, plans for different crates can share a source check when the file and the way it was accessed match. In-memory edits are checked separately.
+
 ## Compilers waiting for cache space in 0.22.130
 
 When several compilers in one build are waiting to store results, they can now share a commit even while Jato is making room for future builds. Jato still stops adding results when the cache goes over budget or a file is due for removal. A worker whose group could not commit can use its own files to try again.

@@ -74,7 +74,7 @@ use std::time::{Duration, SystemTime};
 // A direct compilation uses the current caller and explicit package exports.
 const BUILD_PLAN_VERSION: u32 = crate::command::TEST_PLAN_EPOCH;
 const BINDING_VERSION: u32 = 4;
-const UNIT_CACHE_VERSION: u32 = 7;
+const UNIT_CACHE_VERSION: u32 = crate::command::DIRECT_UNIT_EPOCH;
 const SUMMARY_LIMIT: usize = 64 << 10;
 const LEGACY_BUILD_PLAN_MAGIC: &[u8; 4] = b"JBP1";
 const BINDING_MAGIC: &[u8; 4] = b"JTB1";
@@ -3558,6 +3558,7 @@ pub fn try_run_direct_test(
     at: usize,
     dev: bool,
     index: &mut crate::cas::CommandIndex,
+    verify_fallback: &mut bool,
 ) -> Result<Option<i32>> {
     if !direct_test_enabled() || !crate::observe::available() {
         return Ok(None);
@@ -3799,6 +3800,10 @@ pub fn try_run_direct_test(
     let mut plans: Vec<_> = loaded.into_iter().map(|item| item.plan).collect();
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     selected.insert(target_idx);
+    // Once this selection needs its recorded dependencies checked, a
+    // fallback must not accept Cargo timestamps alone. This includes
+    // builds with whole-build storage disabled.
+    *verify_fallback = true;
     // Map `CARGO_BIN_EXE_<name>` env keys pointing inside `effective_target`
     // to their binary BuildPlan index (ignore unrelated outer inherited vars
     // such as `CARGO_BIN_EXE_jato` from an enclosing `cargo test` runner).
@@ -3868,7 +3873,7 @@ pub fn try_run_direct_test(
 
     // 3. Walk transitive workspace DAG closure across `--extern`, `target_deps`,
     //    and `CARGO_BIN_EXE_*` binary dependencies (compile-time `env!()`).
-    let member_crates = std::cell::OnceCell::new();
+    let member_crates = std::sync::OnceLock::new();
     let declared = || {
         member_crates.get_or_init(|| {
             discover_local_repo_crates(
@@ -3987,6 +3992,16 @@ pub fn try_run_direct_test(
     }
 
     // 4. Determine dirty crates using BLAKE3 digests (zero mtime reliance!).
+    // rustc can inspect older candidates while resolving rebuilt
+    // --externs. If we could rebuild the whole graph ourselves, each
+    // edge into the local graph has already been checked. An opaque
+    // dependency can still refer to the version it compiled against.
+    let has_opaque_dependency = closure.iter().any(|&idx| {
+        plans[idx]
+            .externs
+            .iter()
+            .any(|ext| !by_stem.contains_key(&ext.stem))
+    });
     let mut dirty: BTreeSet<usize> = BTreeSet::new();
     let mut verified_live_ws_deps = verified_external;
     let mut expected_cas_ws_deps: HashMap<PathBuf, (Digest, u64, u32, Option<Digest>)> =
@@ -4727,6 +4742,7 @@ pub fn try_run_direct_test(
     }
 
     struct CompileResult {
+        unverified: Option<String>,
         observed: Option<CompilerInputs>,
         idx: usize,
         code: i32,
@@ -5220,6 +5236,18 @@ pub fn try_run_direct_test(
                     };
                 let depfile =
                     stem_out.join(format!("{}{}.d", plan.crate_name, plan.extra_filename));
+                let unverified = crate::diag::unverified_local_read(
+                    has_opaque_dependency,
+                    report.as_ref(),
+                    &effective_target,
+                    |rel, stem, name| {
+                        verified_live_ws_deps.contains_key(rel)
+                            || (rebuilt_stems.contains(stem) && declared().only_local_edges(name))
+                            || !(by_stem.contains_key(stem)
+                                || workspace_crates.contains(name)
+                                || declared().contains(name))
+                    },
+                );
                 let observed = report.and_then(|r| {
                     CompilerInputs::collect(
                         r,
@@ -5231,6 +5259,7 @@ pub fn try_run_direct_test(
                     )
                 });
                 Ok(CompileResult {
+                    unverified,
                     observed,
                     idx,
                     code,
@@ -5356,6 +5385,14 @@ pub fn try_run_direct_test(
         let Some(item) = st.compile_results.get(&idx) else {
             continue;
         };
+        if let Some(name) = &item.unverified {
+            fallback_log(
+                &mut store,
+                "dt_fb_upstream_plan",
+                &format!("direct compiler read unverified workspace dependency {name}"),
+            );
+            return Ok(None);
+        }
         if item.fallback != BuildRustcFallback::None {
             let fb_counter = match item.fallback {
                 BuildRustcFallback::Incremental => "dt_fb_rustc_inc",

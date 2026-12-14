@@ -2481,10 +2481,14 @@ pub fn ready(
     cmd: Command,
     name: &str,
     index: &mut crate::cas::CommandIndex,
+    verify_fallback: bool,
 ) -> Result<ReadyOutcome> {
     let begun = Instant::now();
     let disabled = std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
-    let Some(mut prepared) = prepare_session(&cmd, name, disabled)? else {
+    let Some(mut prepared) = prepare_session(&cmd, name, disabled && !verify_fallback)? else {
+        if verify_fallback {
+            bail!("could not verify the selected test dependencies");
+        }
         return Ok(ReadyOutcome::Ready(None));
     };
     if !disabled {

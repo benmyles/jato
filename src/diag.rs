@@ -1580,6 +1580,34 @@ pub(crate) struct CompilerInputs {
     loader_probe: Option<PathBuf>,
 }
 
+/// An edit can make the compiler open a transitive dependency for the
+/// first time. A registry re-export can also lead it back to the target
+/// directory even after we rebuilt the local library in the overlay.
+pub(crate) fn unverified_local_read(
+    has_opaque_dependency: bool,
+    report: Option<&Report>,
+    target: &Path,
+    mut accepts: impl FnMut(&Path, &str, &str) -> bool,
+) -> Option<String> {
+    if !has_opaque_dependency {
+        return None;
+    }
+    let Some(report) = report.filter(|r| r.incomplete.is_none()) else {
+        return Some("local path dependency".to_owned());
+    };
+    for (path, access) in &report.paths {
+        if access.read
+            && access.kind == crate::observe::Kind::File
+            && let Ok(rel) = path.strip_prefix(target)
+            && let Some((stem, name)) = artifact_crate_name(rel)
+            && !accepts(rel, stem, name)
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
 impl CompilerInputs {
     pub(crate) fn collect(
         report: Report,
@@ -1810,7 +1838,7 @@ impl GuardFile {
             && file.is_file()
             && let Some(digest) = stamps.get(&Stamp::of(file))
         {
-            cache.insert(self.rel_path.as_os_str().to_owned(), Some(digest));
+            cache.remember(self.rel_path.as_os_str(), Some(digest));
         }
         self.referent(path, meta, stamps)
     }
@@ -2063,9 +2091,8 @@ pub fn adopt_plans_after_whole_build_restore(
     let now = now_secs();
     let stamps = store.stamps();
     let empty_bufs = BTreeMap::new();
-    let mut src_cache = SourceDigests::new();
     let mut best: HashMap<(bool, [u8; 16]), CheckPlan> = HashMap::new();
-    let mut shared = SharedGuards::default();
+    let mut shared = SharedGuards::on_disk();
     // O(1) point lookup per restored `.rmeta` via `SCOPE_REPO_BY_RMETA` —
     // replaces the multi-second full `SCOPE_REPO` scan and never loses plans to
     // variant-cap eviction.
@@ -2094,8 +2121,13 @@ pub fn adopt_plans_after_whole_build_restore(
             {
                 continue;
             }
-            if plan_sources_changed_cached(&plan, &canon_work, stamps, &empty_bufs, &mut src_cache)
-            {
+            if plan_sources_changed_cached(
+                &plan,
+                &canon_work,
+                stamps,
+                &empty_bufs,
+                &mut shared.sources,
+            ) {
                 continue;
             }
             let pkey = (plan.is_clippy, plan.plan_key_hash());
@@ -2132,7 +2164,7 @@ pub fn adopt_plans_after_whole_build_restore(
                 &canon_work,
                 stamps,
                 &empty_bufs,
-                &mut src_cache,
+                &mut shared.sources,
             )
         {
             continue;
@@ -2666,9 +2698,10 @@ pub fn prepare_unit_plan(
     // Finish all filesystem work before taking an index snapshot.
     // Generated OUT_DIR inputs are required even without a CAS object.
     store.retain_indexed(&mut target_deps, |dep| {
-        (!out_dir_rel
-            .as_ref()
-            .is_some_and(|out| dep.rel_path.starts_with(out)))
+        (artifact_crate_name(&dep.rel_path).is_none()
+            && !out_dir_rel
+                .as_ref()
+                .is_some_and(|out| dep.rel_path.starts_with(out)))
         .then_some(&dep.digest)
     });
     // The previous path map kept the last available observation.
@@ -4770,10 +4803,21 @@ impl WorkspaceMetadata {
 pub(crate) struct LocalCrates {
     local: HashSet<String>,
     external: HashMap<String, HashSet<PathBuf>>,
+    // A dependency outside the recorded graph can refer back into the
+    // workspace through an override, or through another path package.
+    opaque: HashSet<String>,
+    opaque_unknown: bool,
     incomplete: bool,
 }
 
 impl LocalCrates {
+    pub(crate) fn only_local_edges(&self, name: &str) -> bool {
+        !self.incomplete
+            && !self.opaque_unknown
+            && self.local.contains(name)
+            && !self.opaque.contains(name)
+    }
+
     pub(crate) fn external_directory(&self, name: &str) -> Option<&Path> {
         let dirs = self.external.get(name)?;
         if self.incomplete || self.local.contains(name) || dirs.len() != 1 {
@@ -4794,6 +4838,12 @@ impl LocalCrates {
 pub(crate) struct Declarations {
     names: Vec<String>,
     paths: Vec<PathBuf>,
+    // Path overrides precede ordinary paths. Older inventories have
+    // neither field and must be read again before allowing a probe.
+    #[serde(default)]
+    overrides: Option<usize>,
+    #[serde(default)]
+    inherited: bool,
 }
 
 impl Declarations {
@@ -4827,8 +4877,13 @@ impl Declarations {
             .filter_map(|key| Some(manifest.get(key)?.get("name")?.as_str()?.replace('-', "_")))
             .collect();
         let mut paths = Vec::new();
-        local_dependency_paths(Path::new(""), &manifest, &mut paths);
-        Some(Self { names, paths })
+        let (overrides, inherited) = local_dependency_paths(&manifest, &mut paths);
+        Some(Self {
+            names,
+            paths,
+            overrides: Some(overrides),
+            inherited,
+        })
     }
 }
 
@@ -4867,7 +4922,10 @@ pub(crate) fn discover_local_repo_crates(
     let mut out = LocalCrates::default();
     if discover_local_crates_inner(
         workspace_root,
-        members.chain(configured.iter().cloned()).collect(),
+        members
+            .map(|p| (p, false))
+            .chain(configured.iter().map(|p| (p.clone(), true)))
+            .collect(),
         verified,
         &mut out,
     )
@@ -4880,18 +4938,24 @@ pub(crate) fn discover_local_repo_crates(
 
 fn discover_local_crates_inner(
     root: &Path,
-    mut paths: Vec<PathBuf>,
+    mut paths: Vec<(PathBuf, bool)>,
     verified: &BTreeMap<PathBuf, Declarations>,
     out: &mut LocalCrates,
 ) -> Option<()> {
     let root = root.canonicalize().ok()?;
-    paths.push(root.clone());
-    let mut known = HashSet::new();
-    while let Some(path) = paths.pop() {
+    paths.push((root.clone(), false));
+    let mut known = HashMap::new();
+    while let Some((path, via_override)) = paths.pop() {
         let dir = canonical_member(&path).ok()?;
-        if !known.insert(dir.clone()) {
+        let opaque = via_override || !dir.starts_with(&root);
+        // A package can also be an ordinary member. Walk its children
+        // again if a later edge exposes it to a registry dependency.
+        if let Some(&visited_opaque) = known.get(&dir)
+            && (visited_opaque || !opaque)
+        {
             continue;
         }
+        known.insert(dir.clone(), opaque);
         // A direct check is an optimization. Leave extremely large or
         // unreadable declarations to Cargo instead of assuming a registry hit.
         if known.len() > 4096 {
@@ -4899,13 +4963,19 @@ fn discover_local_crates_inner(
         }
         let live;
         let declarations = match dir.strip_prefix(&root).ok().and_then(|d| verified.get(d)) {
-            Some(cached) => cached,
-            None => {
+            Some(cached) if cached.overrides.is_some() => cached,
+            _ => {
                 live = Declarations::read(&dir.join("Cargo.toml"), None)?;
                 &live
             }
         };
+        // An inherited path can point at a different workspace root.
+        // Do not guess which manifest Cargo used to resolve it.
+        out.opaque_unknown |= opaque && declarations.inherited;
         for name in &declarations.names {
+            if opaque {
+                out.opaque.insert(name.clone());
+            }
             if dir.starts_with(&root) {
                 out.local.insert(name.clone());
             } else {
@@ -4915,7 +4985,14 @@ fn discover_local_crates_inner(
                     .insert(dir.clone());
             }
         }
-        paths.extend(declarations.paths.iter().map(|child| dir.join(child)));
+        let overrides = declarations.overrides?;
+        paths.extend(
+            declarations
+                .paths
+                .iter()
+                .enumerate()
+                .map(|(i, child)| (dir.join(child), opaque || i < overrides)),
+        );
     }
     Some(())
 }
@@ -5027,20 +5104,23 @@ pub(crate) fn guard_local_dependencies(
     Some(())
 }
 
-fn local_dependency_paths(dir: &Path, manifest: &toml::Table, paths: &mut Vec<PathBuf>) {
-    crate::overlay::patch_paths(dir, manifest, paths);
-    let mut group = |deps: &toml::Value| {
+fn local_dependency_paths(manifest: &toml::Table, paths: &mut Vec<PathBuf>) -> (usize, bool) {
+    crate::overlay::patch_paths(Path::new(""), manifest, paths);
+    let mut inherited = false;
+    let mut group = |deps: &toml::Value, paths: &mut Vec<PathBuf>| {
         if let Some(deps) = deps.as_table() {
             for dep in deps.values() {
+                inherited |= dep.get("workspace").and_then(toml::Value::as_bool) == Some(true);
                 if let Some(path) = dep.get("path").and_then(toml::Value::as_str) {
-                    paths.push(dir.join(path));
+                    paths.push(PathBuf::from(path));
                 }
             }
         }
     };
     if let Some(replacements) = manifest.get("replace") {
-        group(replacements);
+        group(replacements, paths);
     }
+    let overrides = paths.len();
     let mut section = |table: &toml::Table| {
         for name in [
             "dependencies",
@@ -5050,7 +5130,7 @@ fn local_dependency_paths(dir: &Path, manifest: &toml::Table, paths: &mut Vec<Pa
             "dev_dependencies",
         ] {
             if let Some(deps) = table.get(name) {
-                group(deps);
+                group(deps, paths);
             }
         }
     };
@@ -5064,6 +5144,7 @@ fn local_dependency_paths(dir: &Path, manifest: &toml::Table, paths: &mut Vec<Pa
             .filter_map(toml::Value::as_table)
             .for_each(section);
     }
+    (overrides, inherited)
 }
 
 fn summarize_target_list(items: &[String]) -> String {
@@ -5646,6 +5727,8 @@ pub(crate) struct SharedGuards {
     contents: HashMap<OsString, Option<Digest>>,
     observed: HashMap<OsString, Option<Digest>>,
     observed_files: HashMap<OsString, Option<Digest>>,
+    programs: HashMap<OsString, Option<Digest>>,
+    updates: HashMap<OsString, Option<Digest>>,
     attributes: HashMap<OsString, Option<Digest>>,
     directories: HashMap<OsString, Option<Digest>>,
     links: HashMap<OsString, Option<Digest>>,
@@ -5656,6 +5739,13 @@ pub(crate) struct SharedGuards {
 impl SharedGuards {
     const MAX_NAMES: usize = 4096;
     const MAX_NAME_BYTES: usize = 1 << 20;
+
+    fn on_disk() -> Self {
+        Self {
+            cache_source_stamps: true,
+            ..Self::default()
+        }
+    }
 
     pub(crate) fn compiler_stamp(&mut self, path: &Path) -> Option<[u64; 4]> {
         if let Some((name, stamp)) = &self.compiler
@@ -5732,9 +5822,17 @@ impl SharedGuards {
         root: &Path,
         stamps: &crate::stamps::StampCache,
     ) -> io::Result<Option<Digest>> {
-        let name = self.key(root, guard.rel_path.as_os_str());
+        // Access is checked on the spelling used for the lookup, including
+        // any directory traversals. Never reuse a shorter permission probe.
+        let path = guard.rel_path.as_os_str();
+        let name = match guard.check {
+            GuardCheck::Program | GuardCheck::Update => path,
+            _ => self.key(root, path),
+        };
         let count = self.contents.len()
             + self.observed_files.len()
+            + self.programs.len()
+            + self.updates.len()
             + self.attributes.len()
             + self.observed.len()
             + self.directories.len()
@@ -5744,9 +5842,10 @@ impl SharedGuards {
             GuardCheck::Observed => &mut self.observed,
             GuardCheck::ObservedFile => &mut self.observed_files,
             GuardCheck::Attributes => &mut self.attributes,
-            GuardCheck::Program | GuardCheck::Update => {
-                return guard.current(&root.join(&guard.rel_path), stamps);
-            }
+            // Permission checks differ even on the same regular file.
+            // Only share a successful observation of the same kind.
+            GuardCheck::Program => &mut self.programs,
+            GuardCheck::Update => &mut self.updates,
             GuardCheck::Directory => &mut self.directories,
             GuardCheck::Link => &mut self.links,
         };
@@ -5755,9 +5854,8 @@ impl SharedGuards {
         }
         let copy_source = self.cache_source_stamps
             && guard.check == GuardCheck::Attributes
-            && count < Self::MAX_NAMES
             && name == guard.rel_path.as_os_str()
-            && name.len() <= Self::MAX_NAME_BYTES - self.name_bytes;
+            && self.sources.has_room(name);
         let actual = guard.current_and_source(
             &root.join(&guard.rel_path),
             stamps,
@@ -5874,8 +5972,7 @@ pub(crate) fn refresh_replanned_tests(
         return;
     }
     let stamps = store.stamps();
-    let mut shared = SharedGuards::default();
-    let mut sources = HashMap::new();
+    let mut shared = SharedGuards::on_disk();
     let buffers = BTreeMap::new();
     let mut writes = Vec::new();
     let now = now_secs();
@@ -5906,7 +6003,7 @@ pub(crate) fn refresh_replanned_tests(
         // Validate even the replacement guard against disk. Keep all
         // source, compiler, environment and build script checks intact.
         if plan_guard_failure(&plan, work, stamps, false, Some(&mut shared)).is_some()
-            || plan_sources_changed_cached(&plan, work, stamps, &buffers, &mut sources)
+            || plan_sources_changed_cached(&plan, work, stamps, &buffers, &mut shared.sources)
             || digest_file_fast(&target.join(&rel), stamps) != Some(digest)
         {
             continue;
@@ -5993,8 +6090,7 @@ fn refresh_fresh_plans(
         }
     }
     let stamps = store.stamps();
-    let mut shared = SharedGuards::default();
-    let mut source_cache = HashMap::new();
+    let mut shared = SharedGuards::on_disk();
     let mut pending = Vec::<crate::cas::PlanWrite>::new();
     let mut pending_rmetas = HashSet::new();
     let mut seen_stems: HashSet<&str> = HashSet::new();
@@ -6063,13 +6159,6 @@ fn refresh_fresh_plans(
             || plan.cargo_env != *shared.cargo_env.get_or_insert_with(cargo_build_env)
             || !crate::overlay::has_overrides(&plan.required_overrides)
             || !watched_env_valid(&plan.watched_env, &plan.env)
-            || plan_sources_changed_cached(
-                plan,
-                workspace_root,
-                stamps,
-                &empty_bufs,
-                &mut source_cache,
-            )
         {
             continue;
         }
@@ -6097,7 +6186,15 @@ fn refresh_fresh_plans(
             }
             g.digest = digest;
         }
-        if !valid {
+        if !valid
+            || plan_sources_changed_cached(
+                plan,
+                workspace_root,
+                stamps,
+                &empty_bufs,
+                &mut shared.sources,
+            )
+        {
             continue;
         }
         updated.recorded_at_secs = now_secs();
@@ -6123,7 +6220,30 @@ fn refresh_fresh_plans(
     store.flush_fresh_plans(&mut pending);
 }
 
-type SourceDigests = HashMap<OsString, Option<Digest>>;
+/// Keep the source lookup independent of directory and manifest probes.
+/// A tree with many modules also looks for a missing mod.rs beside each
+/// source. Filling the guard cache must not cost a second stat of every
+/// remaining source. Once either bound is reached, just read as usual.
+#[derive(Default)]
+struct SourceDigests {
+    values: HashMap<OsString, Option<Digest>>,
+    bytes: usize,
+}
+
+impl SourceDigests {
+    const MAX_SOURCES: usize = 16_384;
+
+    fn has_room(&self, name: &OsStr) -> bool {
+        self.values.len() < Self::MAX_SOURCES
+            && name.len() <= SharedGuards::MAX_NAME_BYTES - self.bytes
+    }
+
+    fn remember(&mut self, name: &OsStr, digest: Option<Digest>) {
+        if self.has_room(name) && self.values.insert(name.to_owned(), digest).is_none() {
+            self.bytes += name.len();
+        }
+    }
+}
 
 fn plan_sources_changed_cached(
     plan: &CheckPlan,
@@ -6133,11 +6253,11 @@ fn plan_sources_changed_cached(
     cache: &mut SourceDigests,
 ) -> bool {
     for src in &plan.sources {
-        let cur = if let Some(&hit) = cache.get(src.rel_path.as_os_str()) {
+        let cur = if let Some(&hit) = cache.values.get(src.rel_path.as_os_str()) {
             hit
         } else {
             let d = live_file_digest(workspace_root, &src.rel_path, stamps, editor_buffers);
-            cache.insert(src.rel_path.as_os_str().to_owned(), d);
+            cache.remember(src.rel_path.as_os_str(), d);
             d
         };
         if cur != Some(src.digest) {
@@ -6885,7 +7005,7 @@ fn try_direct_diag(
     // Clippy runs rustc for non-member dependencies. Their plans can
     // supply an exact upstream stem but must never satisfy a lint request.
     let primaries = loaded.len();
-    let local_crates = std::cell::OnceCell::new();
+    let local_crates = std::sync::OnceLock::new();
     let declared = || {
         local_crates.get_or_init(|| {
             discover_local_repo_crates(
@@ -7398,10 +7518,9 @@ fn try_direct_diag(
     let mut rev_deps: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut walk: Vec<usize> = selected.iter().copied().collect();
     // One Cargo selection can recover many absent dependency plans.
-    // Report a stable first cause. Deduplicate transitive
-    // checks shared by multiple consumers of the same local library.
+    // Report a stable first cause, preferring a direct edge for each
+    // library when both direct and transitive edges are present.
     let mut missing = BTreeMap::new();
-    let mut examined = HashSet::new();
     while let Some(idx) = walk.pop() {
         let mut seen_up: HashSet<usize> = HashSet::new();
         for ext in &plans[idx].externs {
@@ -7434,34 +7553,21 @@ fn try_direct_diag(
                     if closure.insert(up_idx) {
                         walk.push(up_idx);
                     }
-                } else if is_workspace_crate(cname, &plans)
-                    && !missing.contains_key(cname)
-                    && examined.insert(cname)
-                {
-                    // For a transitive `target_deps`-only crate (typically a
-                    // vendored/patched crate behind a crates.io dep like
-                    // `tracing -> vendor/tracing-core`), only fall back when
-                    // its sources actually changed or no plan exists for it.
-                    let has_any_plan = plans.iter().any(|p| {
-                        !p.test_profile()
-                            && (p.crate_name == cname || p.package_name.replace('-', "_") == cname)
-                    });
-                    let cname_dirty = !has_any_plan
-                        || plans.iter().any(|p| {
-                            !p.test_profile()
-                                && (p.crate_name == cname
-                                    || p.package_name.replace('-', "_") == cname)
-                                && plan_sources_changed(p, workspace_root, stamps, editor_buffers)
-                        });
-                    if cname_dirty {
-                        missing.insert(cname, "transitive_artifact");
-                    }
+                } else if is_workspace_crate(cname, &plans) {
+                    // A different feature set or a namesake cannot
+                    // verify this library's inputs.
+                    missing.entry(cname).or_insert("transitive_artifact");
                 }
             }
         }
     }
 
     if let Some((&name, &reason)) = missing.first_key_value() {
+        // We now refuse these artifacts before materialization. Count
+        // the fallback once, even if Cargo must recover several plans.
+        if missing.values().any(|&why| why == "transitive_artifact") {
+            store.count("unverified_ws_dep_fallback", 1);
+        }
         return Ok(DirectOutcome::Fallback(DiagFallback {
             upstream_crate: Some(name.to_owned()),
             upstream_reason: Some(reason),
@@ -7526,6 +7632,16 @@ fn try_direct_diag(
     // plan's verified `produced_rmeta_digest`. Record clean live-disk workspace
     // artifacts in `verified_live_ws_deps` so Step 4 NEVER lets a relocated
     // downstream plan's older `target_deps` digest shadow fresh live disk output!
+    // rustc can inspect older candidates while resolving rebuilt
+    // --externs. If we could rebuild the whole graph ourselves, each
+    // edge into the local graph has already been checked. An opaque
+    // dependency can still refer to the version it compiled against.
+    let has_opaque_dependency = closure.iter().any(|&idx| {
+        plans[idx]
+            .externs
+            .iter()
+            .any(|ext| !by_stem.contains_key(&ext.stem))
+    });
     let mut dirty = selected.clone();
     let primary_packages: HashSet<_> = selected
         .iter()
@@ -8217,6 +8333,7 @@ fn try_direct_diag(
         struct WaveItemResult {
             quiet: bool,
             observed: Option<CompilerInputs>,
+            unverified: Option<String>,
             idx: usize,
             success: bool,
             raw_stderr: Vec<u8>,
@@ -8451,6 +8568,23 @@ fn try_direct_diag(
             let dep_stem = format!("{}{}", plan.crate_name, plan.extra_filename);
             let depfile = stem_out_dir.join(format!("{dep_stem}.d"));
             let rmeta_path = stem_out_dir.join(&plan.produced_rmeta_name);
+            let unverified = unverified_local_read(
+                has_opaque_dependency,
+                report.as_ref(),
+                &effective_target,
+                |rel, stem, name| {
+                    if verified_live_ws_deps.contains_key(rel) && !rebuilt_stems.contains(stem) {
+                        return true;
+                    }
+                    if by_stem.contains_key(stem) {
+                        return rebuilt_stems.contains(stem) && declared().only_local_edges(name);
+                    }
+                    let paths = declared();
+                    !paths.contains(name)
+                        || (paths.external_directory(name).is_some()
+                            && plan.target_deps.iter().any(|d| d.rel_path == rel))
+                },
+            );
             let observed = report.and_then(|r| {
                 CompilerInputs::collect(
                     r,
@@ -8463,6 +8597,7 @@ fn try_direct_diag(
             });
             Ok(WaveItemResult {
                 quiet: parsed.quiet,
+                unverified,
                 observed,
                 idx,
                 success: status.success(),
@@ -8541,6 +8676,13 @@ fn try_direct_diag(
                 }
                 other => other?,
             };
+            if let Some(name) = item.unverified {
+                store.count("unverified_ws_dep_fallback", 1);
+                return Ok(DirectOutcome::unverified_upstream(
+                    Some(&name),
+                    "compiler_read",
+                ));
+            }
             executed.insert(item.idx);
             let stem = &plans[item.idx].produced_stem;
             if (item.retry.is_some() || item.fallback == RustcFallback::Incremental)
@@ -11453,7 +11595,7 @@ mod tests {
         };
         assert_eq!(shared.current(&guard, &root, stamps).unwrap(), guard.digest);
         assert_eq!(
-            shared.sources.get(plan.crate_root.as_os_str()),
+            shared.sources.values.get(plan.crate_root.as_os_str()),
             Some(&Some(digest))
         );
         let mut missing = plan.clone();
@@ -11475,7 +11617,7 @@ mod tests {
         std::os::unix::fs::symlink(&source, root.join("alias.rs")).unwrap();
         guard.rel_path = "alias.rs".into();
         assert!(shared.current(&guard, &root, stamps).unwrap().is_some());
-        assert!(!shared.sources.contains_key(OsStr::new("alias.rs")));
+        assert!(!shared.sources.values.contains_key(OsStr::new("alias.rs")));
 
         store_check_plan(&store, &root, &plan);
         let matches = |buffers| {
@@ -11652,6 +11794,102 @@ mod tests {
         guard.rel_path = "x".into();
         assert_eq!(cache.current(&guard, root, store.stamps()).unwrap(), None);
         assert_eq!(cache.name_bytes, SharedGuards::MAX_NAME_BYTES);
+    }
+
+    #[test]
+    fn a_full_guard_cache_still_shares_source_stamps_and_checks_overflow() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = Store::at(root.join("cache")).unwrap();
+        let stamps = store.stamps();
+        let mut plan = example_plan(&root);
+        let src = &mut plan.sources[0];
+        let file = root.join(&src.rel_path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "one").unwrap();
+        src.digest = digest_file_fast(&file, stamps).unwrap();
+        let guard = GuardFile {
+            rel_path: src.rel_path.clone(),
+            check: GuardCheck::Attributes,
+            digest: None,
+        };
+        let mut cache = SharedGuards {
+            name_bytes: SharedGuards::MAX_NAME_BYTES,
+            cache_source_stamps: true,
+            ..Default::default()
+        };
+        let expected = guard.current(&file, stamps).unwrap();
+        assert_eq!(cache.current(&guard, &root, stamps).unwrap(), expected);
+        assert!(cache.attributes.is_empty());
+        assert_eq!(
+            cache.sources.values.get(guard.rel_path.as_os_str()),
+            Some(&Some(src.digest))
+        );
+        // A second plan with the same file does not charge the path twice.
+        assert_eq!(cache.current(&guard, &root, stamps).unwrap(), expected);
+        assert_eq!(cache.sources.bytes, guard.rel_path.as_os_str().len());
+
+        let mut full = SourceDigests {
+            bytes: SharedGuards::MAX_NAME_BYTES,
+            ..Default::default()
+        };
+        let changed = |cache: &mut SourceDigests| {
+            plan_sources_changed_cached(&plan, &root, stamps, &BTreeMap::new(), cache)
+        };
+        assert!(!changed(&mut full));
+        assert!(full.values.is_empty());
+        fs::write(&file, "changed").unwrap();
+        assert!(changed(&mut full));
+        assert!(changed(&mut SourceDigests::default()));
+        let mut many = SourceDigests::default();
+        for i in 0..SourceDigests::MAX_SOURCES {
+            many.remember(OsStr::new(&i.to_string()), None);
+        }
+        assert!(changed(&mut many));
+        assert_eq!(many.values.len(), SourceDigests::MAX_SOURCES);
+    }
+
+    #[test]
+    fn a_program_requires_its_own_permission_check_on_every_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let store = Store::at(root.join("cache")).unwrap();
+        let stamps = store.stamps();
+        let path = root.join("tool");
+        fs::write(&path, "contents").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut guard = GuardFile {
+            rel_path: "tool".into(),
+            check: GuardCheck::ObservedFile,
+            digest: None,
+        };
+        let mut cache = SharedGuards::default();
+        let first = cache.current(&guard, root, stamps).unwrap();
+        assert!(first.is_some());
+        guard.check = GuardCheck::Update;
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), first);
+        guard.check = GuardCheck::Program;
+        assert!(cache.current(&guard, root, stamps).is_err());
+        assert!(cache.programs.is_empty());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let second = cache.current(&guard, root, stamps).unwrap();
+        assert!(second.is_some());
+        assert_ne!(second, first);
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), second);
+        assert_eq!(cache.programs.len(), 1);
+        assert_eq!(cache.updates.len(), 1);
+        fs::create_dir(root.join("alias")).unwrap();
+        guard.rel_path = "alias/../tool".into();
+        assert_eq!(cache.current(&guard, root, stamps).unwrap(), second);
+        assert_eq!(cache.programs.len(), 2);
+        guard.rel_path = "tool".into();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            SharedGuards::default()
+                .current(&guard, root, stamps)
+                .is_err()
+        );
     }
 
     #[test]
@@ -12227,6 +12465,48 @@ mod tests {
     }
 
     #[test]
+    fn override_paths_expose_their_dependencies_even_when_also_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("Cargo.toml"),
+            "[workspace]\n[workspace.dependencies]\nleaf={path='leaf'}\n[patch.crates-io]\nrenamed={package='leaf',path='leaf'}\n[replace]\n'old:1.0.0'={path='old'}\n").unwrap();
+        let mut members = vec![];
+        for (name, extra) in [
+            (
+                "leaf",
+                "[target.'cfg(unix)'.dependencies]\nwidget={path='../widget'}",
+            ),
+            ("old", ""),
+            ("widget", "[lib]\nname='custom'"),
+            ("other", ""),
+        ] {
+            let dir = root.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\n{extra}\n"),
+            )
+            .unwrap();
+            members.push(dir);
+        }
+        // Discover leaf as a member first, then as a patch.
+        let found =
+            discover_local_repo_crates(root, &[], members.clone().into_iter(), &BTreeMap::new());
+        for exposed in ["leaf", "old", "widget", "custom"] {
+            assert!(found.contains(exposed));
+            assert!(!found.only_local_edges(exposed));
+        }
+        assert!(found.only_local_edges("other"));
+        let found = discover_local_repo_crates(
+            root,
+            &[root.join("other")],
+            members.into_iter(),
+            &BTreeMap::new(),
+        );
+        assert!(!found.only_local_edges("other"));
+    }
+
+    #[test]
     fn only_the_observed_manifest_supplies_cached_declarations() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("Cargo.toml");
@@ -12481,7 +12761,7 @@ exclude = ["crates/skipped"]
     }
 
     #[test]
-    fn diag_step4_refuses_unverified_workspace_dep_and_increments_guard_counter() {
+    fn diag_refuses_unverified_workspace_dep_and_increments_guard_counter() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = fs::canonicalize(tmp.path()).unwrap();
         let target = ws.join("target");
@@ -12563,7 +12843,7 @@ exclude = ["crates/skipped"]
             marker: Default::default(),
         };
         // `app` plan whose `target_deps` references a DIFFERENT stem for `vdep`
-        // (`libvdep-aaaa1111aaaa1111.rmeta`) that is missing on disk. Step 4
+        // (`libvdep-aaaa1111aaaa1111.rmeta`) that is missing on disk. We
         // must refuse to materialize `dep.digest` and increment
         // `unverified_ws_dep_fallback`.
         let app_plan = CheckPlan {
@@ -12637,6 +12917,7 @@ exclude = ["crates/skipped"]
             DirectOutcome::Fallback(fallback) => {
                 assert_eq!(fallback.reason, "missing upstream workspace CheckPlan");
                 assert_eq!(fallback.upstream_crate.as_deref(), Some("vdep"));
+                assert_eq!(fallback.upstream_reason, Some("transitive_artifact"));
             }
             _ => {
                 panic!("expected Fallback refusing unverified ws dep");

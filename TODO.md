@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Check direct diagnostics and tests through a registry crate that re-exports a patched library. Cover missing and same-name plans, backdated changes, first use after an edit and unrelated registry dependencies.
+- [x] Compare repeated check and Clippy diagnostics across many crates. Reuse matching file checks within one request and bound the temporary cache.
+- [ ] Measure how often an opaque dependency still requires Cargo after changing a patch. Distinguish compiler probes from the metadata rustc needed without weakening the check.
+
 - [x] Finish a queued group before continuing a pending capacity trim. Exercise different budgets, a hard limit, shared files, replacement and aborts.
 - [x] Compare matching Rust and Go edits in private Git projects. Time the first build, unchanged commands, a type error and repair, then program and library edits.
 - [ ] Follow the shared writer over a full eviction interval. Compare contention, retries, total commits and time spent in sync with a similar interval before the change.

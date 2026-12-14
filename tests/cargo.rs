@@ -25366,6 +25366,229 @@ fn a_cargo_diagnostic_checks_fresh_dependencies_with_only_unit_records() {
     }
 }
 
+// A registry library can re-export a path patch. Rebuilding that patch
+// under a new -L directory cannot change the identity the library expects.
+fn registry_reexport(p: &Project) -> PathBuf {
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['client','helper','other']\nexclude=['vendor']\n[patch.crates-io]\nwidget={path='vendor/widget'}\n",
+    );
+    write(
+        p.root.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with='private'\n[source.private]\ndirectory='../registry'\n",
+    );
+    let package =
+        |name: &str| format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2021'\n");
+    let registry = p.temp.path().join("registry/bridge-1.0.0");
+    write(
+        registry.join("Cargo.toml"),
+        &(package("bridge") + "[dependencies]\nwidget='1'\n"),
+    );
+    write(
+        registry.join(".cargo-checksum.json"),
+        r#"{"package":null,"files":{}}"#,
+    );
+    write(registry.join("src/lib.rs"), "pub use widget::Surface;");
+    let widget = p.root.join("vendor/widget");
+    write(widget.join("Cargo.toml"), &package("widget"));
+    let source = widget.join("src/lib.rs");
+    write(
+        &source,
+        "pub struct Surface; impl Surface { pub fn state(&self) -> usize { 1 } }",
+    );
+    write(
+        p.root.join("other/Cargo.toml"),
+        &(package("other") + "[lib]\nname='widget'\n"),
+    );
+    write(p.root.join("other/src/lib.rs"), "pub struct Other;");
+    for name in ["client", "helper"] {
+        let dir = p.root.join(name);
+        write(
+            dir.join("Cargo.toml"),
+            &(package(name) + "[dependencies]\nbridge='1'\n"),
+        );
+        write(
+            dir.join("src/lib.rs"),
+            "pub fn value()->usize { bridge::Surface.state() }",
+        );
+    }
+    source
+}
+
+#[test]
+fn diagnostics_recheck_a_changed_patch_behind_a_registry_reexport() {
+    if !observes() {
+        return;
+    }
+    for (seeded, clippy) in [(false, false), (true, false), (false, true)] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let p = if seeded {
+            Project::new()
+        } else {
+            Project::whole()
+        };
+        let dependency = registry_reexport(&p);
+        if seeded {
+            // The first command in the new cache only sees the consumer
+            // and a different library with the same crate name. The files
+            // the compiler reads still matter even without object entries.
+            success(
+                p.command()
+                    .env("JATO_CACHE_DIR", p.temp.path().join("first"))
+                    .args(["check", "-p", "helper"]),
+            );
+            success(p.command().args(["check", "-p", "client", "-p", "other"]));
+        } else if clippy {
+            success(p.command().args(["clippy", "--no-deps", "-p", "client"]));
+        } else {
+            success(p.command().args(["check", "-p", "client"]));
+        }
+        let diag = |no_fallback: bool| {
+            let mut cmd = p.command();
+            cmd.args(["diag", "--json", "-p", "client"]);
+            if clippy {
+                cmd.args(["--clippy", "--no-deps"]);
+            }
+            if no_fallback {
+                cmd.arg("--no-fallback");
+            }
+            let out = output_retry_etxtbsy(&mut cmd);
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            (out.status.code(), report)
+        };
+        let (status, before) = diag(true);
+        if seeded {
+            assert_eq!(status, Some(2), "{before}");
+            assert_eq!(before["upstream_crate"], "widget", "{before}");
+            assert_eq!(before["upstream_reason"], "transitive_artifact", "{before}");
+        } else {
+            assert_eq!(status, Some(0), "{before}");
+            assert_eq!(
+                before["source"],
+                if clippy {
+                    "clippy-direct"
+                } else {
+                    "rustc-direct"
+                },
+                "{before}"
+            );
+        }
+        write(&dependency, "pub struct Surface;");
+        make_old(&dependency);
+        for _ in 0..2 {
+            let (status, report) = diag(false);
+            assert_eq!(status, Some(1), "{report}");
+            assert!(report.to_string().contains("E0599"), "{report}");
+        }
+    }
+}
+
+#[test]
+fn a_new_reference_to_a_registry_reexport_checks_the_patch() {
+    if !observes() {
+        return;
+    }
+    for whole in [true, false] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let dependency = registry_reexport(&p);
+        write(
+            p.root.join("client/src/lib.rs"),
+            "pub fn value() -> usize { 1 }",
+        );
+        let test = p.root.join("client/tests/query.rs");
+        write(
+            &test,
+            "#[test] fn changes() { assert_eq!(client::value(),1); }",
+        );
+        let query = || {
+            let mut cmd = p.command();
+            // An external target is supervised on first use even when
+            // whole-build storage is off. Later Cargo runs can otherwise
+            // accept a backdated dependency without checking the bytes.
+            cmd.env("CARGO_TARGET_DIR", p.temp.path().join("target"))
+                .env("JATO_DIRECT_TEST", "1")
+                .env("JATO_DIRECT_EXEC", "1")
+                .env("JATO_CACHE_TESTS", "0")
+                .args([
+                    "test", "-p", "client", "--test", "query", "changes", "--", "--exact",
+                ]);
+            cmd
+        };
+        success(&mut query());
+        success(&mut query());
+        write(&dependency, "pub struct Surface;");
+        make_old(&dependency);
+        write(
+            &test,
+            "#[test] fn changes() { assert_eq!(bridge::Surface.state(),1); }",
+        );
+        for _ in 0..2 {
+            let out = output_retry_etxtbsy(&mut query());
+            assert_eq!(out.status.code(), Some(101), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("E0599"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unrelated_registry_crates_keep_local_edits_direct() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let dependency = registry_reexport(&p);
+    // Rustc probes the old widget while finding the rebuilt helper's
+    // dependencies. Nothing from the registry can link back to widget.
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['client','helper','other','vendor/widget']\n",
+    );
+    let registry = p.temp.path().join("registry/bridge-1.0.0");
+    write(
+        registry.join("Cargo.toml"),
+        "[package]\nname='bridge'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    write(registry.join("src/lib.rs"), "pub const EXTRA: usize = 5;");
+    write(
+        p.root.join("helper/Cargo.toml"),
+        "[package]\nname='helper'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nwidget={path='../vendor/widget'}\n",
+    );
+    write(p.root.join("helper/src/lib.rs"), "pub use widget::Surface;");
+    write(
+        p.root.join("client/Cargo.toml"),
+        "[package]\nname='client'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nhelper={path='../helper'}\nbridge='1'\n",
+    );
+    write(
+        p.root.join("client/src/lib.rs"),
+        "pub fn value()->usize { helper::Surface.state() + bridge::EXTRA }",
+    );
+    success(p.command().args(["check", "-p", "client"]));
+    let diag = ["diag", "--json", "--no-fallback", "-p", "client"];
+    success(p.command().args(diag));
+    write(
+        &dependency,
+        "pub struct Surface; impl Surface { pub fn state(&self) -> usize { 2 } }",
+    );
+    make_old(&dependency);
+    success(p.command().args(diag));
+    write(&dependency, "pub struct Surface;");
+    make_old(&dependency);
+    let red = output_retry_etxtbsy(p.command().args(diag));
+    let report: Value = serde_json::from_slice(&red.stdout).unwrap();
+    assert_eq!(red.status.code(), Some(1), "{report}");
+    assert_eq!(report["source"], "rustc-direct", "{report}");
+    assert!(report.to_string().contains("E0599"), "{report}");
+}
+
 #[test]
 fn diag_relearns_a_fresh_excluded_dependency_by_library_name() {
     if !observes() || !has_matching_clippy() {

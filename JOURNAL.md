@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.131
+
+Reproduced a passing check, Clippy run and focused test after removing a method behind a registry re-export. The compiler could follow the old dependency back into Cargo’s target even after the local library was rebuilt separately. Keep the observed dependency when the object store lacks its file, check the compiler’s actual reads before using a verdict, and verify the test fallback even with whole builds disabled. A mixed project with an unrelated registry dependency kept both edits direct in each mode.
+
+Compared eight alternating pairs of optimized builds without LTO on x86_64 Linux 7.3.4, Btrfs, EPYC 9354, 64 logical CPUs, load 90–94. In a Git workspace with an app and 96 local libraries of 47 modules each, median unchanged direct check fell from 115 to 95 ms and Clippy from 118 to 105 ms. The same Clippy trace used 10,344 statx calls after sharing file checks, down from 13,291. Median checks of an app edit took 214 and 213 ms. In an eight-library workspace unchanged checks took 17 and 15 ms.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 364 unit tests, 410 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.130
 
 An unfinished trim made six waiting publishers take six commits even below the limit. Complete one bounded group before continuing the trim. Stop adding entries as soon as the budget changes, usage exceeds the limit or files are due for retirement. The regression now verifies one commit for all six and checks the split and rollback cases.

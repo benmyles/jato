@@ -19,6 +19,7 @@ mod direct_test {
         _: usize,
         _: bool,
         _: &mut crate::cas::CommandIndex,
+        _: &mut bool,
     ) -> Result<Option<i32>> {
         Ok(None)
     }
@@ -1105,13 +1106,24 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
         Some((_, "test" | "t" | "bench")) if flag("--no-run") => session::build(cmd, "cargo"),
         Some((at, "test" | "t")) => {
             let mut index = cas::CommandIndex::default();
-            if let Some(code) = direct_test::try_run_direct_test(args, at, options.dev, &mut index)?
-            {
+            let mut verify_fallback = false;
+            if let Some(code) = direct_test::try_run_direct_test(
+                args,
+                at,
+                options.dev,
+                &mut index,
+                &mut verify_fallback,
+            )? {
                 return Ok(code);
             }
             let mut ready_exec = None;
             if let Some(build) = build_only(args, at) {
-                match session::ready(cargo_command(&build, options)?, "cargo", &mut index)? {
+                match session::ready(
+                    cargo_command(&build, options)?,
+                    "cargo",
+                    &mut index,
+                    verify_fallback,
+                )? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
                 }
@@ -1140,7 +1152,7 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
             }
             let mut ready_exec = None;
             if let Some(build) = variants.into_iter().next() {
-                match session::ready(cargo_command(&build, options)?, "cargo", &mut index)? {
+                match session::ready(cargo_command(&build, options)?, "cargo", &mut index, false)? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
                 }
@@ -1159,6 +1171,7 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
                     cargo_command(&build, options)?,
                     "cargo",
                     &mut cas::CommandIndex::default(),
+                    false,
                 )?
             {
                 return Ok(code);
