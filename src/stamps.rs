@@ -225,6 +225,8 @@ counters! {
     tool_declined_removed,
     tool_declined_name,
     tool_declined_other,
+    index_publish_joined,
+    index_publish_retry,
 }
 
 // All v3 stores reserve and initially zero the full header page.

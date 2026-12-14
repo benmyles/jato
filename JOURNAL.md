@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.126
+
+An index report waited behind compiler or linker admission. Publishing three entries during that wait left the report with zero total commits and three commits by operation. Read the counters together and try each admission lock independently. A busy queue keeps its tickets and reports an unknown count. Concurrent counters can still advance while they are being read.
+
+Let small publications join a writer in the same build until it gets the lock. Bound the group by count and encoded size. Leave staging files with their owners and publish the plans and script indexes in the same transaction as the entries. Stop after any retirement and retry individually on failure. Tests cover shared objects, a replacement that retires another worker's file, an invalid secondary key and more workers than a group holds.
+
+Private runs used Rust 1.100.1 on Btrfs with 64 logical CPUs on an EPYC 9354. In four alternating pairs of optimized builds of the writer benchmark at load 79–115, eight threads published 256 small records with plans. Without an imposed hold the median commit count fell from 256 to 168 with automatic storage and to 162 with packed storage. With 64 occupied compiler places and 256 waiting tickets, skipping repeated scans reduced normal poll CPU from 2,476 to 713 microseconds across six pairs of 25 polls. Scheduling still considers every live ticket when a place is available.
+
+Two simultaneous cold clones built Jato 0.22.125 in the dev profile with two jobs per clone, debug info and incremental compilation off. At load 97–104, two alternating pairs in `bench/concurrent.py` took 76.03 and 69.75 seconds before grouping and 73.72 and 61.78 seconds with grouping. Both binaries ran after every build. Index waits fell, but the sum of both targets' post-Cargo times rose from 2.37 and 4.39 seconds to 8.23 and 6.61 seconds. Disk sync costs varied substantially.
+
+The same comparison on a 47-library fixture ran both versions simultaneously, each with two cold clones and two jobs per clone. Six pairs at load 77–94 with a 512 MiB limit gave median wall times of 9.18 and 9.21 seconds. Without compiler admission, median index commits fell from 109 to 89 and aggregate writer wait from 9.59 to 3.83 seconds, while wall time went from 8.27 to 8.28 seconds. At 256 KiB, both versions evicted 78 entries per run and every binary passed. Earlier alternating runs with three clones and six jobs per clone were mixed. In three pairs at load 83–121 the median rose from 4.84 to 5.32 seconds at 512 MiB and from 3.08 to 3.88 at 12 MiB. Fewer commits alone do not predict faster builds. Measurements used optimized builds before the last changes to reporting.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 357 unit tests, 400 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.125
 
 In 52 private builds across three Git worktrees, a missing split debug file never triggered a second Cargo pass. Adding a procedural macro that updates a counter after reading it exposed one cause. On the pinned nightly, plain Cargo incremented once. With Jato 0.22.119, 0.22.123 and the 0.22.124 candidate, the first compiler invocation correctly declined storage, lost its proof of replacement, and ran again. The count reached two.

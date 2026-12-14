@@ -29,7 +29,7 @@ fn key(path: &Path) -> String {
 
 // The workspace key is already propagated to children. Look up the name
 // once, even if a newer run in the same workspace replaced the report.
-pub fn admission_checkout(cache: &Path) -> &str {
+pub fn admission_checkout(cache: &Path) -> &'static str {
     static CHECKOUT: OnceLock<String> = OnceLock::new();
     CHECKOUT.get_or_init(|| {
         let token = REPORT

@@ -425,11 +425,36 @@ impl<'env> WriteGuard<'env> {
 
     pub(crate) fn mark(&mut self, phase: fn(&mut WritePhases) -> &mut Duration) {
         let now = Instant::now();
-        *phase(&mut self.timing.phases) = now.duration_since(self.timing.last);
+        *phase(&mut self.timing.phases) += now.duration_since(self.timing.last);
         self.timing.last = now;
     }
 
-    pub fn record_removals(&mut self, variants: Removals, capacity: Removals) {
+    /// Keep the last entry's trimming and bookkeeping out of the next
+    /// one's object claim time.
+    pub fn begin_next_publication(&mut self) {
+        self.timing.last = Instant::now();
+    }
+
+    pub fn can_append(&self) -> bool {
+        self.timing
+            .removals
+            .as_ref()
+            .is_none_or(|(trim, capacity)| {
+                trim.entries == 0
+                    && capacity.entries == 0
+                    && !capacity.pending
+                    && trim.files.is_none()
+                    && capacity.files.is_none()
+            })
+    }
+
+    pub fn record_removals(&mut self, mut variants: Removals, mut capacity: Removals) {
+        assert!(self.can_append());
+        if let Some((old_trim, old_capacity)) = &self.timing.removals {
+            variants.elapsed += old_trim.elapsed;
+            variants.transferred += old_trim.transferred;
+            capacity.elapsed += old_capacity.elapsed;
+        }
         self.timing.phases.link += variants.link_time;
         self.timing.removals = Some((variants, capacity));
     }

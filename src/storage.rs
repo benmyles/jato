@@ -79,6 +79,28 @@ fn artifact(output: &Output, saved: bool) -> &'static str {
     }
 }
 
+/// A publisher needs only the output list and the storage class once
+/// the manifest is encoded. Joining a transaction should not require
+/// copying all the compiler's observations a second time.
+#[derive(Clone, Copy)]
+pub struct Record<'a> {
+    pub outputs: &'a [Output],
+    pub saved: &'a [Output],
+    pub build: bool,
+    pub pinned: bool,
+}
+
+impl<'a> From<&'a Manifest> for Record<'a> {
+    fn from(m: &'a Manifest) -> Self {
+        Self {
+            outputs: &m.outputs,
+            saved: &m.saved,
+            build: m.is_build_manifest(),
+            pinned: !m.pins.is_empty(),
+        }
+    }
+}
+
 /// Runs inside the writer transaction after insert-if-absent and before any
 /// retirements. A second reference contributes just its own record overhead.
 #[allow(clippy::too_many_arguments)]
@@ -89,12 +111,12 @@ pub fn note(
     checkout: &str,
     producer: &str,
     metadata: u64,
-    manifest: &Manifest,
+    manifest: Record<'_>,
     mut inserted: HashMap<Digest, u64>,
 ) -> Result<()> {
     let minute = time / MINUTE;
     let mut totals = BTreeMap::from([("record", (1u64, metadata))]);
-    for (outputs, saved) in [(&manifest.outputs, false), (&manifest.saved, true)] {
+    for (outputs, saved) in [(manifest.outputs, false), (manifest.saved, true)] {
         for out in outputs {
             if inserted.is_empty() {
                 break;

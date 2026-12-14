@@ -6,6 +6,18 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Sharing the cache writer in 0.22.126
+
+When several compilers in one build are ready to publish, they can share a cache index commit. The first publisher proceeds immediately. Other workers can join only while it waits for the writer, up to 16 publications and 1 MiB of encoded metadata in total. Whole builds and saved incremental sessions still publish individually.
+
+Each worker keeps its own temporary files until the transaction commits. A failed group can retry individually. If a publication retires an object, Jato finishes that transaction before another publication can reuse the name.
+
+`jato stats` now skips a busy compiler or linker queue. A missing sample appears as `null` in JSON. The other queue can still report its counts. A compiler waiting for a slot also avoids reopening every waiting ticket when it cannot take a slot.
+
+## Split debug files in 0.22.125
+
+An edited Rust unit can produce new split debug files even when its compiler result cannot be cached. Jato now checks that the same successful compilation replaced the expected files before accepting the new debug group. This avoids a second Cargo pass that could run a procedural macro twice. The compiler's side effects still prevent caching.
+
 ## Procedural macro inputs in 0.22.124
 
 If an edit made a procedural macro read a new file and you later changed that file, repeat any affected direct diagnostics and focused tests from earlier versions. Jato could reuse the first edit’s result even with `JATO_CACHE_TESTS=0`. Also repeat affected builds and tests if a macro, build script or test relies on the destination of a symlink or a directory’s permissions.
@@ -828,6 +840,8 @@ When only a build script reads another unit’s fingerprint as an ordinary file,
 A whole-build miss reports the first mismatch encountered while trying cached records. For example, `config.toml now exists` means a candidate recorded the path as absent and the current lookup found it. Comparing two commits or landings requires their own records or source trees.
 
 ### Shared cache writer delays
+
+The **Grouped** line reports how many publications joined another worker's commit (`index_publish_joined`) and how many retried individually (`index_publish_retry`). The first publication in a group counts as a writer. For example, eight units published in one transaction add one commit and seven joins. A wait recorded on the writer covers the group's wait for the lock. Compare changes in the counters over the same workload and keep the host load with your measurements.
 
 Starting with 0.22.40, the **Writers** line in `jato stats` sums the time spent waiting for the cache index writer and the time spent holding it. Concurrent waits overlap, so these totals can exceed elapsed time. Compare two samples of `jato stats --json` for the same cache. The `counters` object includes `index_writes` (committed transactions), `index_wait_us`, `index_held_us`, and the counts of waits and holds of at least one second (`index_long_waits`, `index_long_holds`). Within the hold time, `index_publish_us` covers local and remote publication, while `index_commit_us` and `index_sync_us` measure commit and steady sync across operations. These measurements overlap.
 

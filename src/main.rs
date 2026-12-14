@@ -1516,24 +1516,11 @@ fn report(stats: &cas::Stats) -> String {
         } else {
             String::new()
         };
-        let link_suffix = if permits.link_minted > 0 {
-            let lw = permits.link_waiting.unwrap_or(0);
-            if lw > 0 {
-                format!(
-                    " (+{} link-gate, {} held, {} waiting)",
-                    permits.link_minted,
-                    permits.link_held.unwrap_or(0),
-                    lw
-                )
-            } else {
-                format!(
-                    " (+{} link-gate, {} held)",
-                    permits.link_minted,
-                    permits.link_held.unwrap_or(0)
-                )
-            }
-        } else {
-            String::new()
+        let link_suffix = match (permits.link_minted, permits.link_held, permits.link_waiting) {
+            (0, ..) => String::new(),
+            (n, Some(h), Some(0)) => format!(" (+{n} link-gate, {h} held)"),
+            (n, Some(h), Some(w)) => format!(" (+{n} link-gate, {h} held, {w} waiting)"),
+            (n, ..) => format!(" (+{n} link-gate, counts unavailable)"),
         };
         let eff_suffix = match permits.effective_limit {
             Some(eff) if eff < permits.minted => {
@@ -1774,6 +1761,14 @@ fn report(stats: &cas::Stats) -> String {
             count("index_long_holds"),
         );
     }
+    let joined = count("index_publish_joined");
+    let retry = count("index_publish_retry");
+    if joined > 0 || retry > 0 {
+        let _ = writeln!(
+            out,
+            "Grouped    {joined} publications joined another writer's commit, {retry} retried separately"
+        );
+    }
     if count("index_unlinks") > 0 {
         let _ = writeln!(
             out,
@@ -1812,6 +1807,8 @@ fn report(stats: &cas::Stats) -> String {
         "index_commit_us",
         "index_sync_us",
         "index_publish_us",
+        "index_publish_joined",
+        "index_publish_retry",
         "index_long_waits",
         "index_long_holds",
         "scratch_swept_entries",

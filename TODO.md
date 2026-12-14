@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [x] Share the index writer among small publications already waiting in a build. Exercise successful and failed transactions, shared files, plans, script records, replacement of old objects and a full group.
+- [x] Skip busy admission locks when sampling permit usage. Leave live tickets alone and keep the other queue's counts available.
+- [x] Avoid opening every ticket for a compiler that is still waiting for a full pool to release a place. Check priority, starvation and compiler death.
+- [ ] Measure commit sharing on busy development builds after upgrade. Compare writer time, retries, publications and end-to-end return times for like selections under like loads.
+- [ ] Compare the time spent checking occupied compiler slots with the time spent reopening their lock files. Preserve the handoff at exec and fairness across builds.
+
 - [x] Recheck unverified dependencies when learning a diagnostic plan from a populated target. Exercise an upgrade and a backdated edit after plain Cargo.
 - [x] Observe inputs introduced during direct compilation. Change a file read by a procedural macro after an edit redirects it to a new path, then check diagnostics and the focused test against clean Cargo.
 - [x] Check new macro effects, symlinks and directory permissions in direct, whole-build and passing test records. Distinguish traversing an output directory from looking for a shared library.

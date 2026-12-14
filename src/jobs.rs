@@ -499,12 +499,14 @@ pub fn recommended_mold_threads(place: Option<&Place>) -> Option<usize> {
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
-    fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    match options.open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            options.create(true).truncate(false).open(path)
+        }
+        opened => opened,
+    }
 }
 
 struct Waiters {
@@ -628,8 +630,12 @@ fn take_for_group_with_priority_inner(
             limit
         };
         let throttled = eff_limit < limit;
-        let mut demand = waiters(&queue)?;
-        let any_waiting = !demand.is_empty();
+        // A poller already owns a live ticket. Scan slots first so a full
+        // pool does not require opening every waiting compiler's file on
+        // every poll. Fresh arrivals still check the queue before picking
+        // the first free slot.
+        let demand = ticket.is_none().then(|| waiters(&queue)).transpose()?;
+        let any_waiting = demand.as_ref().is_none_or(|q| !q.is_empty());
         // On the uncontended, unthrottled path we can stop at the first free slot.
         // Under contention or load-aware throttling count actual kernel holders,
         // including reservations, across all slots.
@@ -693,6 +699,24 @@ fn take_for_group_with_priority_inner(
                 }
             }
         }
+        if ticket.is_some() && (!normal_under_cap || free_normal.is_none()) && free_fast.is_none() {
+            if !is_fast && free_normal.is_some() && !normal_under_cap {
+                ever_throttled = true;
+            }
+            drop(free_normal);
+            admission.unlock()?;
+            std::thread::sleep(Duration::from_millis(if throttled && !is_fast {
+                25
+            } else {
+                8
+            }));
+            lock(&admission)?;
+            continue;
+        }
+        let mut demand = match demand {
+            Some(q) => q,
+            None => waiters(&queue)?,
+        };
         // New arrivals count too, but cannot leapfrog a queued build on a tie.
         if is_fast {
             demand.fast.entry(group).or_insert((u128::MAX, 0));
@@ -1065,6 +1089,23 @@ pub struct PermitStats {
     pub link_waiting: Option<usize>,
 }
 
+// Counting waiters can remove abandoned tickets. Take admission just as a
+// compiler would, without ever queueing a report behind a compiler or a
+// linker. A busy pool has no sample. The other pool can still report.
+fn sample_pool<T>(
+    dir: &Path,
+    prefix: &str,
+    held: impl FnOnce() -> io::Result<T>,
+) -> Option<(T, usize)> {
+    let queue = dir.join(format!("{prefix}waiting"));
+    if !queue.try_exists().ok()? {
+        return Some((held().ok()?, 0));
+    }
+    let guard = open_lock(&dir.join(format!("{prefix}admission.lock"))).ok()?;
+    guard.try_lock().ok()?;
+    Some((held().ok()?, waiters(&queue).ok()?.total_waiting()))
+}
+
 pub fn stats(cache: &Path) -> PermitStats {
     let dir = cache.join("locks/jobs");
     let minted = limit();
@@ -1076,35 +1117,16 @@ pub fn stats(cache: &Path) -> PermitStats {
     };
     let fast_minted = fast_lane_slots(minted);
     let link_minted = link_slots(minted);
-    let sample = || -> io::Result<(usize, usize, usize, usize, usize)> {
-        let link_held = held_link_slots(&dir, link_minted)?;
-        let link_waiting = if dir.join("link-waiting").is_dir() {
-            let lguard = open_lock(&dir.join("link-admission.lock"))?;
-            lock(&lguard)?;
-            waiters(&dir.join("link-waiting"))?.total_waiting()
-        } else {
-            0
-        };
-        if !dir.join("waiting").is_dir() {
-            return Ok((
-                held_slots(&dir, minted)?,
-                held_fast_slots(&dir, fast_minted)?,
-                link_held,
-                link_waiting,
-                0,
-            ));
-        }
-        let guard = open_lock(&dir.join("admission.lock"))?;
-        lock(&guard)?;
-        let held = held_slots(&dir, minted)?;
-        let fast_held = held_fast_slots(&dir, fast_minted)?;
-        let waiting = waiters(&dir.join("waiting"))?.total_waiting();
-        Ok((held, fast_held, link_held, link_waiting, waiting))
-    };
-    let (held, fast_held, link_held, link_waiting, waiting) = match sample() {
-        Ok((h, fh, lh, lw, w)) => (Some(h), Some(fh), Some(lh), Some(lw), Some(w)),
-        Err(_) => (None, None, None, None, None),
-    };
+    let (link_held, link_waiting) =
+        sample_pool(&dir, "link-", || held_link_slots(&dir, link_minted)).unzip();
+    let (held_and_fast, waiting) = sample_pool(&dir, "", || {
+        Ok((
+            held_slots(&dir, minted)?,
+            held_fast_slots(&dir, fast_minted)?,
+        ))
+    })
+    .unzip();
+    let (held, fast_held) = held_and_fast.unzip();
     let legacy_pipe_bytes = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)

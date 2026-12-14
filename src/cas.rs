@@ -51,6 +51,7 @@ pub struct SharedStamps {
     inflight: Mutex<HashMap<(u64, u64), InflightGate>>,
     #[cfg(target_os = "linux")]
     waiting_plans: Mutex<Vec<Option<PlanBatch>>>,
+    waiting_units: Mutex<Vec<Option<Batch<JoinUnit>>>>,
 }
 
 impl SharedStamps {
@@ -187,10 +188,16 @@ fn variants_for_bytes(stored_bytes: u64, cache_limit: u64) -> usize {
 /// the recipe budget, keep a few more such manifests. Bound the extra
 /// work on a cold lookup even for tiny differences. Capacity eviction
 /// still accounts for every byte and every reference.
-fn variants_for_record(record: &Manifest, linked: u64, charge: u64, limit: u64) -> usize {
+fn variants_for_record<'a>(
+    record: impl Into<storage::Record<'a>>,
+    linked: u64,
+    charge: u64,
+    limit: u64,
+) -> usize {
+    let record = record.into();
     const PINNED_HISTORY: usize = 16;
     let ordinary = variants_for_bytes(linked, limit);
-    if ordinary >= PINNED_HISTORY || record.pins.is_empty() || !record.is_build_manifest() {
+    if ordinary >= PINNED_HISTORY || !record.pinned || !record.build {
         return ordinary;
     }
     let affordable = (limit / 100 / charge.max(1)).min(PINNED_HISTORY as u64) as usize;
@@ -273,6 +280,172 @@ pub fn just_before_now(beside: &Path) -> Option<libc::timespec> {
     })
 }
 
+/// Publication data prepared without occupying the index writer. A group
+/// shares one transaction but has independent manifests and secondary keys.
+#[derive(Clone)]
+struct PreparedEntry {
+    key: Digest,
+    recipe: Digest,
+    cost_ms: u64,
+    limit: u64,
+    manifest: Vec<u8>,
+    linked: Vec<u8>,
+    unique: HashMap<Digest, usize>,
+    private: Vec<usize>,
+    prepared: Vec<PreparedObject>,
+    recheck: bool,
+    checkout: &'static str,
+    markers: Option<(u8, Vec<u8>)>,
+    launch: Option<Vec<u8>>,
+}
+
+/// A queued writer can only claim prepared hardlinks or use existing
+/// objects. The owner keeps every private name until the commit succeeds.
+#[derive(Clone, Copy)]
+struct OfferedFile {
+    digest: Digest,
+    size: u64,
+    packed: bool,
+    stored: u64,
+    private: bool,
+}
+
+impl From<&Staged> for OfferedFile {
+    fn from(file: &Staged) -> Self {
+        Self {
+            digest: file.digest,
+            size: file.size,
+            packed: file.packed,
+            stored: file.stored,
+            private: file.has_temp(),
+        }
+    }
+}
+
+enum Files<'a> {
+    Local(&'a mut [Staged]),
+    Offered(&'a [OfferedFile]),
+}
+
+impl Files<'_> {
+    fn info(&self, i: usize) -> OfferedFile {
+        match self {
+            Self::Local(files) => OfferedFile::from(&files[i]),
+            Self::Offered(files) => files[i],
+        }
+    }
+
+    fn owner(&mut self, i: usize) -> Result<&mut Staged> {
+        match self {
+            Self::Local(files) => Ok(&mut files[i]),
+            Self::Offered(_) => bail!("queued publication needs a private file"),
+        }
+    }
+}
+
+struct Submission<'a> {
+    producer: &'a str,
+    detail: &'a [u8],
+    record: storage::Record<'a>,
+    entry: &'a PreparedEntry,
+    secondary: RecordIndex<'a>,
+    files: Files<'a>,
+    counts: &'a BTreeMap<String, i64>,
+    used: &'a [Digest],
+    noted: &'a [Digest],
+}
+
+enum Publication {
+    Declined(CommitOutcome),
+    Refreshed,
+    New {
+        reasked: bool,
+        sweep: Option<InlineSweep>,
+        force: bool,
+    },
+}
+
+impl Publication {
+    fn force(&self) -> bool {
+        matches!(self, Self::New { force: true, .. })
+    }
+}
+
+type JoinedWrite = Box<
+    dyn FnOnce(&Store, &mut WriteGuard<'_>, &mut CommitGuard<'_>) -> Result<Publication> + Send,
+>;
+type JoinUnit = (JoinedWrite, std::sync::mpsc::Sender<Publication>);
+
+impl Submission<'_> {
+    fn batch_size(&self) -> Option<usize> {
+        let entry = self.entry;
+        if entry.recheck
+            || !matches!(&self.files, Files::Local(staged) if staged.len()<=32)
+            || self.record.build
+            || entry.linked.len() > 32 * 32 + 1
+            || self.record.outputs.len() + self.record.saved.len() > 32
+            || self.noted.len() + self.used.len() > 256
+            || self.counts.len() > 256
+        {
+            return None;
+        }
+        let extra = match self.secondary {
+            RecordIndex::Plans(plans) if plans.len() <= 2 => PlanWrite::size(plans),
+            #[cfg(target_os = "linux")]
+            RecordIndex::Script { .. } => 140,
+            _ => return None,
+        };
+        let bytes = self
+            .detail
+            .len()
+            .saturating_add(entry.manifest.len())
+            .saturating_add(extra);
+        (bytes <= Batch::<JoinUnit>::MAX_BYTES).then_some(bytes)
+    }
+
+    fn offer(&self) -> JoinedWrite {
+        let entry = self.entry.clone();
+        let producer = self.producer.to_owned();
+        let detail = self.detail.to_vec();
+        let (outputs, saved) = (self.record.outputs.to_vec(), self.record.saved.to_vec());
+        let (build, pinned) = (self.record.build, self.record.pinned);
+        let counts = self.counts.clone();
+        let used = self.used.to_vec();
+        let noted = self.noted.to_vec();
+        let Files::Local(files) = &self.files else {
+            unreachable!()
+        };
+        let staged: Vec<_> = files.iter().map(OfferedFile::from).collect();
+        let (plans, script) = match self.secondary {
+            RecordIndex::Plans(plans) => (plans.to_vec(), None),
+            #[cfg(target_os = "linux")]
+            RecordIndex::Script { out, stdout } => {
+                (Vec::new(), Some(RecordIndex::Script { out, stdout }))
+            }
+            _ => unreachable!(),
+        };
+        Box::new(move |store, wg, guard| {
+            let unit = Submission {
+                producer: &producer,
+                detail: &detail,
+                record: storage::Record {
+                    outputs: &outputs,
+                    saved: &saved,
+                    build,
+                    pinned,
+                },
+                entry: &entry,
+                files: Files::Offered(&staged),
+                secondary: script.unwrap_or(RecordIndex::Plans(&plans)),
+                counts: &counts,
+                used: &used,
+                noted: &noted,
+            };
+            store.insert_submission(wg, guard, unit)
+        })
+    }
+}
+
 pub enum CommitOutcome {
     Stored(Digest),
     TooLarge,
@@ -352,6 +525,7 @@ fn in_object_shard<T>(
 /// An immutable staging file may be linked into a vacant digest path
 /// without blocking other writers. Keep its private name until the caller
 /// drops Staged, so a sweep or eviction cannot take away the only copy.
+#[derive(Clone)]
 struct PreparedObject {
     digest: Digest,
     packed: bool,
@@ -403,7 +577,7 @@ impl PreparedObject {
     /// unindexed links. A concurrent publisher can already have adopted
     /// one, or stored the same digest in the other representation.
     fn claim(
-        self,
+        &self,
         rw: &crate::mdbx::RwTxn<'_>,
         tables: &Tables,
         guard: &mut CommitGuard,
@@ -432,7 +606,7 @@ impl PreparedObject {
             });
             return Ok(false);
         }
-        guard.track(self.path, self.identity);
+        guard.track(self.path.clone(), self.identity);
         Ok(true)
     }
 }
@@ -812,7 +986,7 @@ pub(crate) type PlanEntry = (Vec<u8>, Vec<u8>);
 /// One encoded plan can serve the workspace, repository and rmeta keys.
 /// Compute it before taking the index writer. A linked unit produces at
 /// most two families of plans, with disjoint key prefixes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PlanWrite {
     pub keys: Vec<Vec<u8>>,
     pub encoded: Vec<u8>,
@@ -826,8 +1000,8 @@ impl PlanWrite {
     pub fn fits_after(&self, pending: &[Self]) -> bool {
         pending.is_empty()
             || (pending.len() <= PlanBatch::MAX_JOINED
-                && PlanBatch::size(pending)
-                    .saturating_add(PlanBatch::size(std::slice::from_ref(self)))
+                && PlanWrite::size(pending)
+                    .saturating_add(PlanWrite::size(std::slice::from_ref(self)))
                     <= PlanBatch::MAX_BYTES)
     }
 }
@@ -848,7 +1022,7 @@ enum PlanRefresh {
 impl PlanRefresh {
     fn size(&self) -> usize {
         match self {
-            Self::Unit(plans) => PlanBatch::size(plans),
+            Self::Unit(plans) => PlanWrite::size(plans),
             // Include the aux table's kind byte and timestamp.
             Self::Script { .. } => 1 + 32 + 8 + 96,
         }
@@ -895,14 +1069,15 @@ fn aux_operation(kind: u8, empty: bool) -> &'static str {
 /// but never wait to fill a batch. Each caller retains its own request
 /// until commit so it can retry independently on failure.
 #[cfg(target_os = "linux")]
-struct PlanBatch {
+type PlanBatch = Batch<(Arc<PlanRefresh>, std::sync::mpsc::Sender<()>)>;
+
+struct Batch<T> {
     env: Env,
     bytes: usize,
-    joined: Vec<(Arc<PlanRefresh>, std::sync::mpsc::Sender<()>)>,
+    joined: Vec<T>,
 }
 
-#[cfg(target_os = "linux")]
-impl PlanBatch {
+impl<T> Batch<T> {
     const MAX_BYTES: usize = 1024 * 1024;
     const MAX_JOINED: usize = 15;
 
@@ -912,27 +1087,62 @@ impl PlanBatch {
             && bytes <= Self::MAX_BYTES - self.bytes
     }
 
+    fn enroll<'a>(
+        queue: &'a Mutex<Vec<Option<Self>>>,
+        env: &Env,
+        bytes: usize,
+        join: impl FnOnce() -> T,
+    ) -> Option<Waiting<'a, T>> {
+        let mut batches = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(batch) = batches
+            .iter_mut()
+            .flatten()
+            .find(|batch| batch.accepts(env, bytes))
+        {
+            batch.joined.push(join());
+            batch.bytes += bytes;
+            return None;
+        }
+        // Reuse holes. The queue is bounded by the number of active workers.
+        let batch = Some(Batch {
+            env: env.clone(),
+            bytes,
+            joined: Vec::new(),
+        });
+        let slot = if let Some(i) = batches.iter().position(Option::is_none) {
+            batches[i] = batch;
+            i
+        } else {
+            batches.push(batch);
+            batches.len() - 1
+        };
+        Some(Waiting {
+            queue,
+            slot: Some(slot),
+        })
+    }
+}
+
+impl PlanWrite {
     fn size(plans: &[PlanWrite]) -> usize {
         plans
             .iter()
             .map(|plan| {
                 let keys: usize = plan.keys.iter().chain(&plan.deletes).map(Vec::len).sum();
-                keys.saturating_add(plan.encoded.len().saturating_mul(plan.keys.len()))
+                keys.saturating_add(plan.encoded.len().saturating_mul(plan.keys.len().max(1)))
             })
             .fold(0, usize::saturating_add)
     }
 }
 
 /// Disconnect subscribers on unwind, including while acquiring the lock.
-#[cfg(target_os = "linux")]
-struct WaitingPlans<'a> {
-    queue: &'a Mutex<Vec<Option<PlanBatch>>>,
+struct Waiting<'a, T> {
+    queue: &'a Mutex<Vec<Option<Batch<T>>>>,
     slot: Option<usize>,
 }
 
-#[cfg(target_os = "linux")]
-impl WaitingPlans<'_> {
-    fn take(&mut self) -> Option<PlanBatch> {
+impl<T> Waiting<'_, T> {
+    fn take(&mut self) -> Option<Batch<T>> {
         let slot = self.slot.take()?;
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let batch = queue[slot].take();
@@ -943,8 +1153,7 @@ impl WaitingPlans<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for WaitingPlans<'_> {
+impl<T> Drop for Waiting<'_, T> {
     fn drop(&mut self) {
         self.take();
     }
@@ -2308,43 +2517,19 @@ impl Store {
         else {
             return update.standalone(self);
         };
-        let queue = &shared.waiting_plans;
-        let mut batches = queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(batch) = batches
-            .iter_mut()
-            .flatten()
-            .find(|batch| batch.accepts(&self.env, bytes))
-        {
-            let (done, completion) = std::sync::mpsc::channel();
-            let request = Arc::new(update);
-            batch.bytes += bytes;
-            batch.joined.push((request.clone(), done));
-            drop(batches);
-            if completion.recv().is_err() {
+        let request = Arc::new(update);
+        let mut completion = None;
+        let Some(mut waiting) = PlanBatch::enroll(&shared.waiting_plans, &self.env, bytes, || {
+            let (done, rx) = std::sync::mpsc::channel();
+            completion = Some(rx);
+            (request.clone(), done)
+        }) else {
+            if completion.unwrap().recv().is_err() {
                 request.standalone(self);
             }
             return;
-        }
-        // Overflow starts another bounded batch. Each slot belongs to
-        // one blocked worker and stays put even if a later waiter wins
-        // the writer first. Reuse holes to bound space by peak concurrency.
-        let batch = Some(PlanBatch {
-            env: self.env.clone(),
-            bytes,
-            joined: Vec::new(),
-        });
-        let slot = if let Some(i) = batches.iter().position(Option::is_none) {
-            batches[i] = batch;
-            i
-        } else {
-            batches.push(batch);
-            batches.len() - 1
         };
-        let mut waiting = WaitingPlans {
-            queue,
-            slot: Some(slot),
-        };
-        drop(batches);
+        let update = &*request;
         let operation = match update {
             PlanRefresh::Script { value, .. } => {
                 aux_operation(index::AUX_KIND_SCRIPT_INPUTS, value.is_none())
@@ -2977,7 +3162,7 @@ impl Store {
             checkout,
             "remote fetch",
             metadata,
-            record,
+            record.into(),
             inserted.sizes,
         )?;
         let trimmed = links.trim_recipe_variants(
@@ -5460,13 +5645,11 @@ impl Store {
             return Ok(CommitOutcome::TooLarge);
         }
         let dir = self.dir.clone();
-        let checkout = crate::why::admission_checkout(&dir);
         let (linked_set, linked) = entry_outputs(record, producer);
-        let digests = linked.as_chunks::<32>().0;
         // Prefer a private copy when two outputs have the same digest
         // and one of them depends on an object that could be evicted.
         let mut unique = HashMap::with_capacity(staged.len());
-        let outputs: Vec<_> = staged
+        let mut outputs: Vec<_> = staged
             .iter()
             .enumerate()
             .filter(|(_, s)| s.has_temp())
@@ -5485,7 +5668,8 @@ impl Store {
         // copy can already have been published by another command. Check
         // the index only if those copies could change the decision.
         let object_limit = limit / 2 - metadata_bytes;
-        let private = &outputs[..outputs.partition_point(|&i| staged[i].has_temp())];
+        let private_count = outputs.partition_point(|&i| staged[i].has_temp());
+        let private = &outputs[..private_count];
         let staged_bytes = private
             .iter()
             .fold(0u64, |sum, &i| sum.saturating_add(staged[i].stored));
@@ -5557,6 +5741,219 @@ impl Store {
             } => Some(crate::direct_exec::seal(&key, record, bytes)),
             _ => None,
         };
+        outputs.truncate(private_count);
+        let entry = PreparedEntry {
+            key,
+            recipe: *recipe,
+            cost_ms,
+            limit,
+            manifest,
+            linked,
+            unique,
+            private: outputs,
+            prepared,
+            recheck: recheck.into_inner(),
+            checkout: crate::why::admission_checkout(&dir),
+            markers,
+            launch,
+        };
+        let item = Submission {
+            entry: &entry,
+            producer,
+            record: record.into(),
+            detail,
+            secondary,
+            files: Files::Local(staged),
+            counts: &self.counts,
+            used: &self.used,
+            noted: &self.noted,
+        };
+        let result = self.submit(item)?;
+        if let Publication::Declined(outcome) = result {
+            return Ok(outcome);
+        }
+        self.counts.clear();
+        self.used.clear();
+        self.noted.clear();
+        let Publication::New {
+            reasked: reasked_1h,
+            sweep,
+            ..
+        } = result
+        else {
+            return Ok(CommitOutcome::Stored(key));
+        };
+        self.stamps.note_publication(producer, reasked_1h);
+        self.remember_build_location(&key, record);
+        self.run_inline_sweep(sweep);
+        if reasked_1h {
+            self.count(
+                if record.is_build_manifest() {
+                    "build_evicted_reasked_1h"
+                } else {
+                    "evicted_reasked_1h"
+                },
+                1,
+            );
+        }
+        if let Some(remote) = self.remote.clone()
+            && !remote.readonly
+        {
+            let digests = entry.linked.as_chunks::<32>().0;
+            let push = || {
+                let packed = self
+                    .packed_objects(digests.iter())?
+                    .context("objects evicted before upload")?;
+                let files: Vec<_> = digests.iter().zip(packed).collect();
+                remote.push_entry(&dir, recipe, &key, &entry.manifest, detail, cost_ms, &files)
+            };
+            match push() {
+                Ok(()) => self.count("remote_push", 1),
+                Err(e) => crate::command::log("remote", format_args!("push failed: {e:#}")),
+            }
+        }
+        Ok(CommitOutcome::Stored(key))
+    }
+
+    /// An uncontended caller proceeds immediately. Peers in the same
+    /// session can join only until the writer arrives. No worker hands
+    /// over a private file, or returns to Cargo before a committed result.
+    fn submit(&self, item: Submission<'_>) -> Result<Publication> {
+        let mut others = Vec::new();
+        let mut writer = None;
+        if !self.standalone_probe
+            && let Some(shared) = &self.shared
+            && let Some(bytes) = item.batch_size()
+        {
+            let mut completion = None;
+            match Batch::enroll(&shared.waiting_units, &self.env, bytes, || {
+                let (reply, rx) = std::sync::mpsc::channel();
+                completion = Some(rx);
+                (item.offer(), reply)
+            }) {
+                None => {
+                    if let Ok(result) = completion.unwrap().recv() {
+                        self.stamps
+                            .add_counter(crate::stamps::Counter::index_publish_joined as usize, 1);
+                        return Ok(result);
+                    }
+                    self.stamps
+                        .add_counter(crate::stamps::Counter::index_publish_retry as usize, 1);
+                }
+                Some(mut waiting) => {
+                    writer = Some(WriteGuard::begin(&self.env, &self.dir, "publish")?);
+                    others = waiting.take().unwrap().joined;
+                }
+            }
+        }
+        if !others.is_empty() {
+            let Files::Local(files) = &item.files else {
+                unreachable!()
+            };
+            let staged: Vec<_> = files.iter().map(OfferedFile::from).collect();
+            let attempt = Submission {
+                files: Files::Offered(&staged),
+                ..item
+            };
+            match self.group(writer.take().unwrap(), attempt, others) {
+                Ok(result) => return Ok(result),
+                Err(e) => {
+                    self.stamps
+                        .add_counter(crate::stamps::Counter::index_publish_retry as usize, 1);
+                    crate::command::log(
+                        "index-writer",
+                        format_args!("retrying publications separately: {e:#}"),
+                    );
+                }
+            }
+        }
+        let mut wg = if let Some(wg) = writer {
+            wg
+        } else if self.standalone_probe {
+            WriteGuard::try_begin(&self.env, &self.dir, "publish")?
+                .context("index writer busy during compiler version query")?
+        } else {
+            WriteGuard::begin(&self.env, &self.dir, "publish")?
+        };
+        let mut guard = CommitGuard::new(&self.objects);
+        let result = self.insert_submission(&mut wg, &mut guard, item)?;
+        if !matches!(result, Publication::Declined(_)) {
+            wg.finish(&self.env, &self.stamps, result.force(), move || {
+                guard.commit()
+            })?;
+        }
+        Ok(result)
+    }
+
+    fn group(
+        &self,
+        mut wg: WriteGuard<'_>,
+        leader: Submission<'_>,
+        others: Vec<JoinUnit>,
+    ) -> Result<Publication> {
+        let mut guard = CommitGuard::new(&self.objects);
+        let first = self.insert_submission(&mut wg, &mut guard, leader)?;
+        if matches!(first, Publication::Declined(_)) {
+            return Ok(first);
+        }
+        let mut force = first.force();
+        let mut replies = Vec::new();
+        for (apply, reply) in others {
+            // Once this transaction retired an object, another publication
+            // could need the very name pending unlink at commit. Let the
+            // remaining workers retry after this writer has closed.
+            if force || !wg.can_append() {
+                break;
+            }
+            wg.begin_next_publication();
+            let result = apply(self, &mut wg, &mut guard)?;
+            ensure!(
+                !matches!(result, Publication::Declined(_)),
+                "queued item lost an object or exceeded the budget"
+            );
+            force = result.force();
+            replies.push((reply, result));
+        }
+        wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
+        for (reply, result) in replies {
+            let _ = reply.send(result);
+        }
+        Ok(first)
+    }
+
+    fn insert_submission(
+        &self,
+        wg: &mut WriteGuard<'_>,
+        guard: &mut CommitGuard<'_>,
+        item: Submission<'_>,
+    ) -> Result<Publication> {
+        let Submission {
+            entry,
+            producer,
+            record,
+            detail,
+            secondary,
+            mut files,
+            counts,
+            used,
+            noted,
+        } = item;
+        let key = entry.key;
+        let recipe = &entry.recipe;
+        let cost_ms = entry.cost_ms;
+        let dir = &self.dir;
+        let checkout = entry.checkout;
+        let limit = entry.limit;
+        let manifest = &entry.manifest;
+        let linked = &entry.linked;
+        let digests = linked.as_chunks::<32>().0;
+        let private = &entry.private;
+        let unique = &entry.unique;
+        let metadata_bytes = (manifest.len() + detail.len()) as u64;
+        let object_limit = limit / 2 - metadata_bytes;
+        let recheck = entry.recheck;
+        let launch = &entry.launch;
+        let markers = &entry.markers;
         let write_secondary = |tx: &mut crate::mdbx::RwTxn<'_>| match secondary {
             RecordIndex::Plans(plans) => self.write_plans(tx, plans),
             #[cfg(target_os = "linux")]
@@ -5613,7 +6010,7 @@ impl Store {
                         now(),
                     )?;
                     let launch_key = crate::direct_exec::exec_key(&key);
-                    if let Some(value) = &launch {
+                    if let Some(value) = launch {
                         tx.put(self.tables.check_plans, &launch_key, value)?;
                     } else {
                         // Republishing without a launch must retire any
@@ -5626,7 +6023,7 @@ impl Store {
                         &key,
                         markers.as_ref().map(|(kind, _)| *kind),
                     )?;
-                    if let Some((kind, payload)) = &markers {
+                    if let Some((kind, payload)) = markers {
                         index::aux_put(tx, &self.tables, *kind, &key, now() / 1_000_000, payload)?;
                     }
                 }
@@ -5639,25 +6036,17 @@ impl Store {
             RecordIndex::State { replace, .. } if !replace.is_empty() => Some((&key, replace)),
             _ => None,
         };
-        let mut wg = if self.standalone_probe {
-            WriteGuard::try_begin(&self.env, &self.dir, "publish")?
-                .context("index writer busy during compiler version query")?
-        } else {
-            WriteGuard::begin(&self.env, &self.dir, "publish")?
-        };
         // The writer queue can outlast the entire eviction protection
         // interval. Start the entry's age only once we can publish it.
         let time = now();
-        let mut guard = CommitGuard::new(&self.objects);
         // A newly supplied path may repair the very object a failing
         // reader is about to retire. Give a repair a fresh entry ID even
         // if every byte of the recorded result is unchanged.
-        let recheck = recheck.into_inner();
-        let supplied = recheck || !prepared.is_empty();
-        let mut placed = HashSet::with_capacity(prepared.len());
-        for object in prepared {
+        let supplied = recheck || !entry.prepared.is_empty();
+        let mut placed = HashSet::with_capacity(entry.prepared.len());
+        for object in &entry.prepared {
             let digest = object.digest;
-            if object.claim(&wg.tx, &self.tables, &mut guard)? {
+            if object.claim(&wg.tx, &self.tables, guard)? {
                 placed.insert(digest);
             }
         }
@@ -5708,8 +6097,8 @@ impl Store {
                 // matching hard link already fills a vacant path. For
                 // other encodings install our verified copy below.
                 if let Some(&i) = unique.get(digest) {
-                    let out = &staged[i];
-                    if out.has_temp()
+                    let out = files.info(i);
+                    if out.private
                         && (recheck || row.packed != out.packed || row.stored != out.stored)
                         && self.needs_refill(digest, &row)?
                     {
@@ -5735,11 +6124,11 @@ impl Store {
                 missing.push(*digest);
                 return Ok(());
             };
-            let output = &staged[i];
+            let output = files.info(i);
             // No row remains for a file reused at staging. A file now
             // bearing that name could belong to an uncommitted writer.
             // Restage from the actual output outside this transaction.
-            if !output.has_temp() {
+            if !output.private {
                 missing.push(*digest);
             } else {
                 // Eviction since the read snapshot can change the charge.
@@ -5753,7 +6142,7 @@ impl Store {
             // supply a replacement. Repair those objects without adding
             // references or revisiting the rest of the existing manifest.
             for &i in private {
-                check(&staged[i].digest)?;
+                check(&files.info(i).digest)?;
             }
         } else {
             for digest in digests {
@@ -5761,16 +6150,16 @@ impl Store {
             }
         }
         if !missing.is_empty() {
-            return Ok(CommitOutcome::Missing(missing));
+            return Ok(Publication::Declined(CommitOutcome::Missing(missing)));
         }
         if new_bytes > object_limit {
-            return Ok(CommitOutcome::TooLarge);
+            return Ok(Publication::Declined(CommitOutcome::TooLarge));
         }
         wg.mark(|p| &mut p.check);
         for i in refills {
-            let out = &staged[i];
+            let out = files.owner(i)?;
             let temp = out.temp.as_ref().context("missing staged refill")?;
-            guard.install(temp, object_path(&dir, &out.digest, out.packed))?;
+            guard.install(temp, object_path(dir, &out.digest, out.packed))?;
         }
         if existing {
             // Coalesce bursts at the head of one recipe. Avoid dirtying
@@ -5794,26 +6183,19 @@ impl Store {
                     &mut wg.tx,
                     &self.tables,
                     &key,
-                    &manifest,
+                    manifest,
                     detail,
                     cost_ms,
-                    record.is_build_manifest(),
+                    record.build,
                 )?;
             }
-            index::write_bookkeeping(
-                &mut wg.tx,
-                &self.tables,
-                &self.counts,
-                &self.used,
-                &self.noted,
-                time,
-            )?;
+            index::write_bookkeeping(&mut wg.tx, &self.tables, counts, used, noted, time)?;
             let mut replaced = index::Removals::default();
             if let Some(replace) = replace_state {
                 replaced.replace_state(
                     &mut wg.tx,
                     &self.tables,
-                    &dir,
+                    dir,
                     recipe,
                     replace,
                     &mut HashMap::new(),
@@ -5823,21 +6205,17 @@ impl Store {
                 wg.record_removals(replaced, Default::default());
             }
             write_secondary(&mut wg.tx)?;
-            wg.finish(&self.env, &self.stamps, false, move || guard.commit())?;
-            self.counts.clear();
-            self.used.clear();
-            self.noted.clear();
-            return Ok(CommitOutcome::Stored(key));
+            return Ok(Publication::Refreshed);
         }
         let entry_id = index::next_entry_id(&mut wg.tx, &self.tables)?;
         let metadata = ENTRY_OVERHEAD + metadata_bytes;
         let mut charge = metadata;
         for i in insert {
-            let output = &mut staged[i];
+            let output = files.info(i);
             if !placed.contains(&output.digest)
-                && let Some(temp) = output.temp.take()
+                && let Some(temp) = files.owner(i)?.temp.take()
             {
-                let path = object_path(&dir, &output.digest, output.packed);
+                let path = object_path(dir, &output.digest, output.packed);
                 let moved = guard.install(&temp, path);
                 if let Err(e) = moved {
                     let _ = fs::remove_file(&temp);
@@ -5856,12 +6234,12 @@ impl Store {
         }
         wg.mark(|p| &mut p.insert);
         let Some(mut links) =
-            inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, &linked)?
+            inserted.link_entry_outputs(&mut wg.tx, &self.tables, entry_id, linked)?
         else {
             anyhow::bail!("an output was evicted while it was being recorded");
         };
         if previous {
-            links.retire_previous(&mut wg.tx, &self.tables, &dir, &key, &inserted)?;
+            links.retire_previous(&mut wg.tx, &self.tables, dir, &key, &inserted)?;
         }
         index::write_entry(
             &mut wg.tx,
@@ -5871,12 +6249,12 @@ impl Store {
             recipe,
             time,
             cost_ms,
-            &manifest,
+            manifest,
             detail,
         )?;
         wg.mark(|p| &mut p.link);
         let entry_stored_bytes = links.stored;
-        let lru_bytes = if record.is_build_manifest() {
+        let lru_bytes = if record.build {
             metadata
         } else {
             entry_stored_bytes
@@ -5913,22 +6291,15 @@ impl Store {
         let trimmed = links.trim_recipe_variants(
             &mut wg.tx,
             &self.tables,
-            &dir,
+            dir,
             recipe,
             variants,
             replace_state,
         )?;
         let reasked_1h =
             index::take_evicted_key_within(&mut wg.tx, &self.tables, &key, time, 3_600_000_000)?;
-        let evicted = evict_with_headroom(
-            &mut wg,
-            &self.tables,
-            &dir,
-            limit,
-            limit - limit / 10,
-            true,
-            time,
-        )?;
+        let evicted =
+            evict_with_headroom(wg, &self.tables, dir, limit, limit - limit / 10, true, time)?;
         index::expire_old_ran(&mut wg.tx, &self.tables, time - index::RAN_MAX_AGE_US, 64)?;
         let sweep = if self.standalone_probe && evicted.entries == 0 {
             // Leave the periodic stray scan due for a storing build.
@@ -5938,48 +6309,13 @@ impl Store {
         };
         let force = evicted.force_sync;
         wg.record_removals(trimmed, evicted);
-        index::write_bookkeeping(
-            &mut wg.tx,
-            &self.tables,
-            &self.counts,
-            &self.used,
-            &self.noted,
-            time,
-        )?;
+        index::write_bookkeeping(&mut wg.tx, &self.tables, counts, used, noted, time)?;
         write_secondary(&mut wg.tx)?;
-        wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
-        self.stamps.note_publication(producer, reasked_1h);
-        self.remember_build_location(&key, record);
-        self.counts.clear();
-        self.used.clear();
-        self.noted.clear();
-        self.run_inline_sweep(sweep);
-        if reasked_1h {
-            self.count(
-                if record.is_build_manifest() {
-                    "build_evicted_reasked_1h"
-                } else {
-                    "evicted_reasked_1h"
-                },
-                1,
-            );
-        }
-        if let Some(remote) = self.remote.clone()
-            && !remote.readonly
-        {
-            let push = || {
-                let packed = self
-                    .packed_objects(digests.iter())?
-                    .context("objects evicted before upload")?;
-                let files: Vec<_> = digests.iter().zip(packed).collect();
-                remote.push_entry(&dir, recipe, &key, &manifest, detail, cost_ms, &files)
-            };
-            match push() {
-                Ok(()) => self.count("remote_push", 1),
-                Err(e) => crate::command::log("remote", format_args!("push failed: {e:#}")),
-            }
-        }
-        Ok(CommitOutcome::Stored(key))
+        Ok(Publication::New {
+            reasked: reasked_1h,
+            sweep,
+            force,
+        })
     }
 
     // ---- bookkeeping ------------------------------------------------------
@@ -6359,6 +6695,10 @@ impl Store {
         for &name in crate::stamps::COUNTER_NAMES {
             counters.entry(name.to_owned()).or_insert(0);
         }
+        // Read related counters together. Sampling the filesystem and the
+        // compiler queue can otherwise separate them by many commits.
+        let index_writers = self.stamps.index_writers();
+        let churn = self.stamps.churn();
         for (name, val) in self.stamps.read_counters() {
             *counters.entry(name.to_owned()).or_default() += val;
         }
@@ -6404,8 +6744,8 @@ impl Store {
             objects,
             remembered_files,
             counters,
-            index_writers: self.stamps.index_writers(),
-            churn: self.stamps.churn(),
+            index_writers,
+            churn,
             unrecorded,
             only_there,
             clones: self.clone && clones(&self.dir.join("objects")),
@@ -9352,7 +9692,7 @@ mod tests {
             },
             PlanWrite::default(),
         ];
-        let bytes = PlanBatch::size(&plans);
+        let bytes = PlanWrite::size(&plans);
         assert_eq!(bytes, 2072);
         assert!(plans[0].fits_after(&plans[..1]));
         let oversized = PlanWrite {
@@ -9413,6 +9753,187 @@ mod tests {
             assert_eq!(store.get_check_plan(&[id; 2]), Some(vec![id]));
         }
         assert!(store.get_check_plan(&[1]).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn waiting_publishers_share_the_commit_and_keep_each_private_file_on_abort() {
+        for (count, fail, retire) in [
+            (6usize, false, false),
+            (6, true, false),
+            (18, false, false),
+            (6, false, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let cache = root.path().join("index");
+            let mut store = Store::at(cache.clone()).unwrap();
+            let shared = Arc::new(SharedStamps::new());
+            store.set_shared_stamps(shared.clone());
+            let detail = crate::command::encode_detail(0, b"", b"");
+            let prepare = |store: &mut Store, id: usize| {
+                let path = root.path().join(format!("file-{id}"));
+                // Two recipes refer to one object. A failed sibling must
+                // leave the correct number of references after retry.
+                fs::write(&path, [if id == 3 { 0 } else { id as u8 }; 1024]).unwrap();
+                let file = store.stage(&path, &Roots::default()).unwrap();
+                let mut record = Manifest::default();
+                record.outputs.push(crate::manifest::Output {
+                    root: crate::roots::ABSOLUTE,
+                    path,
+                    digest: file.digest,
+                    size: file.size,
+                    mode: file.mode,
+                    encoding: file.encoding,
+                });
+                record.detail = *blake3::hash(&detail).as_bytes();
+                (record, [file])
+            };
+            if retire {
+                // Replacing this result in the first publication schedules
+                // the object needed by worker 2 for deletion on commit.
+                let (old, mut files) = prepare(&mut store, 2);
+                assert!(
+                    store
+                        .commit("Rust compiler", &[0; 32], &old, &detail, 10, &mut files)
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            let mut wanted = Vec::new();
+            std::thread::scope(|scope| {
+                let gate = crate::ofd_lock::OfdLock::lock(&cache, "index-writer", 0).unwrap();
+                for id in 0..count {
+                    let mut worker = store.for_worker();
+                    let (record, mut staged) = prepare(&mut worker, id);
+                    let detail = &detail;
+                    let file = &staged[0];
+                    let invalid = fail && id == 4;
+                    let recipe = [id as u8; 32];
+                    let key = record.encode_with_key(&recipe).unwrap().0;
+                    wanted.push((recipe, key, file.digest, file.packed, invalid));
+                    let job = scope.spawn(move || {
+                        let plans = [PlanWrite {
+                            keys: vec![
+                                vec![id as u8],
+                                vec![id as u8; if invalid { 65536 } else { 2 }],
+                            ],
+                            encoded: vec![id as u8; 27],
+                            ..Default::default()
+                        }];
+                        let secondary = if id == 1 {
+                            RecordIndex::Script {
+                                out: recipe,
+                                stdout: [35; 32],
+                            }
+                        } else {
+                            RecordIndex::Plans(&plans)
+                        };
+                        let mut result = worker.commit_with_missing(
+                            "Rust compiler",
+                            &recipe,
+                            &record,
+                            detail,
+                            20,
+                            &mut staged,
+                            secondary,
+                        );
+                        if retire && id == 2 && matches!(result, Ok(CommitOutcome::Missing(_))) {
+                            staged[0] = worker
+                                .stage(&record.outputs[0].path, &Roots::default())
+                                .unwrap();
+                            result = worker.commit_with_missing(
+                                "Rust compiler",
+                                &recipe,
+                                &record,
+                                detail,
+                                20,
+                                &mut staged,
+                                secondary,
+                            );
+                        }
+                        if invalid {
+                            assert!(result.is_err());
+                        } else {
+                            assert!(matches!(result.unwrap(), CommitOutcome::Stored(k) if k==key));
+                            assert!(worker.entry_still_present(&key));
+                        }
+                    });
+                    let started = std::time::Instant::now();
+                    while shared
+                        .waiting_units
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .flatten()
+                        .map(|b| b.joined.len() + 1)
+                        .sum::<usize>()
+                        != id + 1
+                    {
+                        assert!(
+                            !job.is_finished() && started.elapsed() < Duration::from_secs(20),
+                            "could not queue worker {id}"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                drop(gate);
+            });
+            let writers = store.stamps.index_writers();
+            let expected = if fail {
+                count - 1
+            } else if retire {
+                count + 1
+            } else {
+                count.div_ceil(16)
+            };
+            assert_eq!(writers["publish"].writes, expected as u64);
+            let counters: BTreeMap<_, _> = store.stamps.read_counters().into_iter().collect();
+            let joined = if fail || retire { 0 } else { count - expected };
+            let retries = if fail {
+                count
+            } else if retire {
+                count - 1
+            } else {
+                0
+            };
+            assert_eq!(
+                counters.get("index_publish_joined").copied().unwrap_or(0),
+                joined as u64
+            );
+            assert_eq!(
+                counters.get("index_publish_retry").copied().unwrap_or(0),
+                retries as u64
+            );
+            let report = crate::report(&store.stats(false).unwrap());
+            assert!(report.contains(&format!("Grouped    {joined} publications joined another writer's commit, {retries} retried separately")), "{report}");
+            let ro = store.env.begin_ro().unwrap();
+            for (i, (recipe, key, digest, packed, invalid)) in wanted.into_iter().enumerate() {
+                assert_eq!(store.entry_still_present(&key), !invalid);
+                assert_eq!(object_path(&cache, &digest, packed).is_file(), !invalid);
+                let row = ro
+                    .get(store.tables.objects, &digest)
+                    .unwrap()
+                    .and_then(index::ObjectRow::decode);
+                assert_eq!(
+                    row.map(|r| r.refcount),
+                    (!invalid).then_some(if i == 0 || i == 3 { 2 } else { 1 })
+                );
+                if i == 1 {
+                    let (_, value) = store
+                        .get_aux(index::AUX_KIND_SCRIPT_INPUTS, &recipe)
+                        .unwrap();
+                    assert_eq!(
+                        value,
+                        crate::scripts_cache::plan_input_value(&[35; 32], &recipe, &key)
+                    );
+                } else {
+                    assert_eq!(
+                        store.get_check_plan(&[i as u8]),
+                        (!invalid).then(|| vec![i as u8; 27])
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

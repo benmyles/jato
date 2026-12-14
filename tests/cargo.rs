@@ -406,6 +406,46 @@ fn finishes_with_lock_held(gate: fs::File, cmd: &mut Command) -> bool {
 }
 
 #[test]
+fn stats_skips_busy_compiler_and_linker_queues_without_removing_tickets() {
+    let p = Project::whole();
+    let jobs = p.temp.path().join("cache/locks/jobs");
+    for kind in ["", "link-"] {
+        let waiting = jobs.join(format!("{kind}waiting"));
+        fs::create_dir_all(&waiting).unwrap();
+        let ticket = waiting.join("123-456-pending");
+        fs::write(&ticket, []).unwrap();
+        let gate = fs::File::create(jobs.join(format!("{kind}admission.lock"))).unwrap();
+        gate.lock().unwrap();
+        let path = p.temp.path().join("stats.json");
+        assert!(finishes_with_lock_held(
+            gate,
+            p.command()
+                .args(["stats", "--json"])
+                .stdout(fs::File::create(&path).unwrap())
+        ));
+        assert!(ticket.is_file());
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let sample = &report["permits"];
+        for prefix in ["", "link_"] {
+            for field in ["held", "waiting"] {
+                let count = &sample[format!("{prefix}{field}")];
+                if prefix.is_empty() == kind.is_empty() {
+                    assert!(count.is_null(), "{sample}");
+                } else {
+                    assert_eq!(count, 0, "{sample}");
+                }
+            }
+        }
+        let output = p.command().args(["stats", "--json"]).output().unwrap();
+        assert!(output.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["permits"]["waiting"], 0);
+        assert_eq!(report["permits"]["link_waiting"], 0);
+        assert!(!ticket.exists());
+    }
+}
+
+#[test]
 fn why_reads_build_history_without_taking_compiler_admission() {
     if !observes() {
         return;

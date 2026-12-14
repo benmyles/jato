@@ -91,6 +91,7 @@ Use the actual Cargo target in place of DIR. The first report includes quiet bui
 2. Count `Cargo ran cargo_ms=` lines. Save the exact freshness reason and preceding selection lines for a second pass. A first mismatch describes one candidate. Read the later decision to see what Jato actually did.
 3. For a slow return keep the `after Cargo` and `index leases=` lines. Compare `join_recorders_ms`, `verify_ms`, `flush_stores_ms`, `publish_build_ms`, `sweep_ms` and `settle_ms`. Workers overlap. The longest wait and longest hold may be different transactions.
 4. Compare snapshots of `jato stats --json` before and after a workload. On 0.22.120, `index_writers` groups cumulative microseconds by operation and `tool_declined_*` counts reasons native commands could not be stored. `churn` separates publications, evictions and republications within one hour by kind. Shared counters include other builds.
+5. Since 0.22.126 several publications can share a commit. Count additional publications with `index_publish_joined` and separate retries with `index_publish_retry`. A `null` permit count means that the queue could not be sampled. Check again before inferring that a queue is empty.
 
 ## Navigate without starting a build by hand
 
