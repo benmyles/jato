@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.110
+
+Compiler hits searched the same diagnostic plans twice to recover observations and trim old variants. Reuse one scan, reject unrelated artifact headers before allocating lists and check up to 256 object rows per read. The full index key, compiler mode, Cargo environment and target spelling still have to match. Tested with and without an explicit incremental setting.
+
+Compared the optimized candidate with 0.22.109 in 16 alternating pairs using a Git package with 384 modules and 48 source revisions. Each empty-target dev check restored a compiler result and prepared a plan. Median elapsed time fell from 68.44 to 62.83 ms and CPU from 70.64 to 63.86 ms. All 16 pairs used less check CPU. A direct E0308 edit took 90.88 and 89.81 ms respectively. This measures plan recording on a compiler hit. Direct diagnostic latency was similar. Rust 1.100.1, two jobs, no debug info, incremental compilation, verdict reuse or whole builds. Linux 7.3.4 on Btrfs, EPYC 9354 with 64 logical CPUs, one-minute load 56 at start and 50 at finish.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 323 unit tests, 351 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-14 · Jato 0.22.109
 
 The build scripts for anyhow 1.0.104 and aws-lc-sys 0.47.0 removed a compiler’s temporary dep-info or object. A whole build then refused to record. Keep the order of the enclosing script’s observations across nested compiler calls and hits. An object removed after the reply in a new, private scratch directory can be accounted for without accepting a pre-existing probe.

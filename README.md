@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Faster diagnostic plan recovery in 0.22.110
+
+Keep your existing cache and targets. When Jato restores a compiler result, it can recover the dependency list for `jato diag` from a previous compilation of the same artifact. It now reads each candidate once, skips unrelated metadata early and checks groups of up to 256 dependency records at a time. File checks run outside those index reads.
+
+An edit still needs a compatible compiler plan. If `jato diag --no-fallback` exits 2, run the usual check for that change. See `plan_lookup` in `jato diag --json` or the diagnostic in `jato why` to distinguish an absent plan from one Jato could not verify.
+
 ## Build script probes and targeted cleanup in 0.22.109
 
 **Repeat any check that depended on the initial contents of a file replaced or removed by a build script or its compiler.** Earlier versions could miss the input and return a stale answer. For example, a C compiler can test whether a header exists before the script generates that header. Use a fresh, separate target for the affected check so Cargo runs the script. Keep the shared cache. Jato now separates those script and whole-build records while retaining reusable compiler results.

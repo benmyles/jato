@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Reuse the variant scan for diagnostic plan recovery and trimming. Check dependencies in short read transactions and test metadata, environment, alias and index mismatches.
+- [ ] Measure plan recording and direct diagnostics separately on a large workspace with many worktrees. Compare repeated source edits with a change of package selection.
+- [ ] Exercise raw and compressed copies of the same object after interrupted publication and repair shared objects after a verified read failure.
 - [x] Capture the first build script when Cargo creates a new target below a link or a parent component.
 - [x] Record temporary probes from anyhow and aws-lc-sys when the script removes the compiler output inside its own scratch directory. Test the original lookup before generation, including a successful missing-header search and cleanup of an older object.
 - [x] Limit an explicit incremental sweep to named tracked targets. Protect nested targets, locked or replaced directories and unrelated cache trees.

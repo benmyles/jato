@@ -4653,6 +4653,32 @@ impl Store {
         digests
     }
 
+    /// Filter an in-memory list against short index snapshots. Rows
+    /// without a required object do not need a read transaction.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_indexed<T>(
+        &self,
+        items: &mut Vec<T>,
+        required: impl Fn(&T) -> Option<&Digest>,
+    ) {
+        let mut snapshot = None;
+        let mut remaining = 0;
+        items.retain(|item| {
+            let Some(digest) = required(item) else {
+                return true;
+            };
+            if remaining == 0 {
+                drop(snapshot.take());
+                snapshot = self.env.begin_ro().ok();
+                remaining = 256;
+            }
+            remaining -= 1;
+            snapshot
+                .as_ref()
+                .is_some_and(|ro| ro.exists(self.tables.objects, digest).unwrap_or(false))
+        });
+    }
+
     /// Whether the cache index already holds an object with this digest.
     pub fn has_object(&self, digest: &Digest) -> bool {
         self.env

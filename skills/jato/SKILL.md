@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+Jato 0.22.110 speeds up recovery of diagnostic plans on compiler cache hits. Keep existing targets and caches. If a file check exits 2 with `--no-fallback`, the check is incomplete. Use the normal check for that edit and record the reason in `jato why` before another command replaces it.
+
 On upgrade to 0.22.109, repeat checks that depended on a script or its compiler inspecting a file before the script or compiler replaced or removed it. Use a separate fresh target for that check. Keep the cache. Temporary compiler probes in a new private directory can now be reused safely.
 
 For requested incremental cleanup of a specific tracked target, preview with `jato sweep --only-target DIR --dry-run --json`. Repeat `--only-target` for additional targets. Omit `--dry-run` to apply that scope after checking the paths. Each call rechecks locks and eligible directories. Other targets and registered scratch caches are left alone. Keep unrelated trees outside `incremental`.

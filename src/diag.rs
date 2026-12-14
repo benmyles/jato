@@ -553,7 +553,7 @@ impl CheckPlan {
         Ok(comp.compress(&buf)?)
     }
 
-    fn decode_bin(raw: &[u8]) -> Option<Self> {
+    fn decode_bin(raw: &[u8], hit: Option<&Self>) -> Option<Self> {
         let mut cur = raw.strip_prefix(CHECK_PLAN_BIN_MAGIC)?;
         fn take<'a>(c: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             if c.len() < n {
@@ -609,6 +609,17 @@ impl CheckPlan {
             1 => Some(digest_v(&mut cur)?),
             _ => return None,
         };
+        // An older variant for another artifact cannot supply a hit's
+        // dependencies. Discard it before allocating the variable-length
+        // argument, source, environment and dependency lists. A positive
+        // match must still pass full decoding and index validation.
+        if hit.is_some_and(|plan| {
+            plan.is_metadata_only != is_metadata_only
+                || plan.produced_rmeta_digest != produced_rmeta_digest
+                || plan.produced_stem != produced_stem
+        }) {
+            return None;
+        }
         let profile_deps_rel = path_v(&mut cur)?;
         let program = path_v(&mut cur)?;
         let rustc_stamp = [
@@ -773,23 +784,32 @@ impl CheckPlan {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let raw = crate::wire::decompress_record(bytes, 16 << 20).ok()?;
+        Self::decode_raw(&raw, None)
+    }
+
+    fn decode_raw(raw: &[u8], hit: Option<&Self>) -> Option<Self> {
         let plan: Self = if raw.starts_with(CHECK_PLAN_BIN_MAGIC) {
-            Self::decode_bin(&raw)?
+            Self::decode_bin(raw, hit)?
         } else {
-            serde_json::from_slice(&raw).ok()?
+            serde_json::from_slice(raw).ok()?
         };
         let expected = if plan.required_overrides.is_empty() {
             CHECK_PLAN_VERSION
         } else {
             DIAG_OVERRIDE_EPOCH
         };
-        (plan.version == expected).then_some(plan)
+        (plan.version == expected && hit.is_none_or(|h| h.can_enrich_from(&plan))).then_some(plan)
     }
 
     // A well-formed record found under a prefix can still belong to a
     // different target, compiler mode or set of structural inputs.
     fn decode_indexed(bytes: &[u8], key: &[u8], root: &Path) -> Option<Self> {
-        let plan = Self::decode(bytes)?;
+        let raw = crate::wire::decompress_record(bytes, 16 << 20).ok()?;
+        Self::decode_indexed_raw(&raw, key, root, None)
+    }
+
+    fn decode_indexed_raw(raw: &[u8], key: &[u8], root: &Path, hit: Option<&Self>) -> Option<Self> {
+        let plan = Self::decode_raw(raw, hit)?;
         let id = plan.plan_key_hash();
         let matches = match *key.first()? {
             SCOPE_WORKSPACE_V2 => key == plan_ws_key_v2(root, plan.is_clippy, &id),
@@ -805,6 +825,17 @@ impl CheckPlan {
             _ => false,
         };
         matches.then_some(plan)
+    }
+
+    fn can_enrich_from(&self, existing: &Self) -> bool {
+        self.target_alias == existing.target_alias
+            && self.cargo_env == existing.cargo_env
+            && self.supports_primary() == existing.supports_primary()
+            && self.produced_stem == existing.produced_stem
+            && self.produced_rmeta_digest == existing.produced_rmeta_digest
+            && self.is_metadata_only == existing.is_metadata_only
+            && (existing.target_deps.len() > self.target_deps.len()
+                || (self.captured_inc_mark.is_none() && existing.captured_inc_mark.is_some()))
     }
 
     fn artifact_path(&self) -> PathBuf {
@@ -824,14 +855,11 @@ impl CheckPlan {
 
     /// Fast header-only peek of `recorded_at_secs` without deserializing full
     /// `args`/`target_deps` vectors.
-    fn decode_recorded_at(bytes: &[u8]) -> u64 {
-        let Ok(raw) = crate::wire::decompress_record(bytes, 16 << 20) else {
-            return 0;
-        };
+    fn recorded_at_raw(raw: &[u8]) -> u64 {
         if raw.starts_with(CHECK_PLAN_BIN_MAGIC) && raw.len() >= 16 {
             return u64::from_le_bytes(raw[8..16].try_into().unwrap());
         }
-        serde_json::from_slice::<Self>(&raw).map_or(0, |p| p.recorded_at_secs)
+        serde_json::from_slice::<Self>(raw).map_or(0, |p| p.recorded_at_secs)
     }
 }
 
@@ -1138,33 +1166,39 @@ pub(crate) fn artifact_crate_name(rel_path: &Path) -> Option<(&str, &str)> {
     (!crate_name.is_empty()).then_some((stem, crate_name))
 }
 
+// Preserve path order and keep the first available copy of each dependency.
+fn order_deps(deps: &mut Vec<TargetDep>) {
+    deps.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    deps.dedup_by(|a, b| a.rel_path == b.rel_path);
+}
+
 /// Merge observed transitive `target_deps` and `captured_inc_mark` from a
 /// fuller matching `CheckPlan` so a hit (`report = None`, where
 /// `manifest.inputs` omits non-`--extern` `-L dependency=` files) never
 /// truncates a crate's transitive dependency set or drops its incremental
 /// option mark.
 fn enrich_plan_from_existing(plan: &mut CheckPlan, existing: &CheckPlan, store: &Store) {
-    if existing.target_alias != plan.target_alias
-        || existing.cargo_env != plan.cargo_env
-        || existing.supports_primary() != plan.supports_primary()
-        || existing.produced_stem != plan.produced_stem
-        || existing.produced_rmeta_digest != plan.produced_rmeta_digest
-        || existing.is_metadata_only != plan.is_metadata_only
-    {
+    if !plan.can_enrich_from(existing) {
         return;
     }
     if existing.target_deps.len() > plan.target_deps.len() {
-        let mut merged: BTreeMap<PathBuf, TargetDep> = plan
+        // Keep the hit's own observations. Borrow the paths until we
+        // know which additional files are still available.
+        let present: HashSet<&Path> = plan
             .target_deps
             .iter()
-            .map(|d| (d.rel_path.clone(), d.clone()))
+            .map(|d| d.rel_path.as_path())
             .collect();
-        for dep in &existing.target_deps {
-            if !merged.contains_key(&dep.rel_path) && store.has_object(&dep.digest) {
-                merged.insert(dep.rel_path.clone(), dep.clone());
-            }
+        let mut additions: Vec<&TargetDep> = existing
+            .target_deps
+            .iter()
+            .filter(|d| !present.contains(d.rel_path.as_path()))
+            .collect();
+        store.retain_indexed(&mut additions, |d| Some(&d.digest));
+        if !additions.is_empty() {
+            plan.target_deps.extend(additions.into_iter().cloned());
+            order_deps(&mut plan.target_deps);
         }
-        plan.target_deps = merged.into_values().collect();
     }
     if plan.captured_inc_mark.is_none() && existing.captured_inc_mark.is_some() {
         plan.captured_inc_mark = existing.captured_inc_mark;
@@ -1179,17 +1213,17 @@ fn enrich_plan_from_existing(plan: &mut CheckPlan, existing: &CheckPlan, store: 
 #[cfg(test)]
 fn store_check_plan(store: &Store, canon_work: &Path, plan: &CheckPlan) {
     let mut write = crate::cas::PlanWrite::default();
-    prepare_check_plan(store, canon_work, plan, &mut write);
+    prepare_check_plan(store, canon_work, plan.clone(), false, &mut write);
     store.put_unit_plans(&[write]);
 }
 
 fn prepare_check_plan(
     store: &Store,
     canon_work: &Path,
-    plan: &CheckPlan,
+    mut plan: CheckPlan,
+    recover_variants: bool,
     write: &mut crate::cas::PlanWrite,
 ) {
-    let mut plan = plan.clone();
     let pkey = plan.plan_key_hash();
     let ws_key = plan_ws_key_v2(canon_work, plan.is_clippy, &pkey);
     if let Some(git_dir) = crate::ra::git_common_dir(canon_work) {
@@ -1202,30 +1236,64 @@ fn prepare_check_plan(
             &pkey,
             &plan.repo_variant_hash(),
         );
-        let existing = store.plan_variants_for_write(&repo_prefix, &repo_key, REPO_GUARD_VARIANTS);
-        let mut keep_others: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut deletes: Vec<Vec<u8>> = Vec::new();
-        for (k, v) in existing {
-            if k.as_slice() == repo_key.as_slice() {
-                if let Some(prev) = CheckPlan::decode_indexed(&v, &k, &git_dir) {
-                    enrich_plan_from_existing(&mut plan, &prev, store);
-                }
-                continue;
-            }
-            let ts = CheckPlan::decode_recorded_at(&v);
-            keep_others.push((ts, k));
-        }
         let rmeta_key = plan
             .produced_rmeta_digest
             .map(|d| plan.artifact_key(&git_dir, &d));
+        let by_rmeta = rmeta_key
+            .as_ref()
+            .zip(plan.produced_rmeta_digest)
+            .and_then(|(key, digest)| {
+                let bytes = store.get_check_plan(key)?;
+                CheckPlan::decode_for_rmeta(&bytes, plan.is_clippy, digest)
+            })
+            .filter(|prev| prev.artifact_path() == plan.artifact_path());
+        // A manifest hit may need observations from another guard
+        // variant. Prefer the artifact record before those variants.
+        if recover_variants && let Some(prev) = &by_rmeta {
+            enrich_plan_from_existing(&mut plan, prev, store);
+        }
+        let existing = if recover_variants {
+            store.list_check_plan_entries(&repo_prefix)
+        } else {
+            store.plan_variants_for_write(&repo_prefix, &repo_key, REPO_GUARD_VARIANTS)
+        };
+        // Reuse this prefix scan and its decompressed records if trimming
+        // is due. A replacement does not consume a second variant slot.
+        let trim = existing
+            .iter()
+            .filter(|(k, _)| k.as_slice() != repo_key)
+            .count()
+            >= REPO_GUARD_VARIANTS;
+        let mut keep_others = Vec::new();
+        let mut deletes = Vec::new();
+        let mut candidates = Vec::new();
+        for (key, bytes) in existing {
+            let replacing = key.as_slice() == repo_key;
+            let raw = crate::wire::decompress_record(&bytes, 16 << 20).unwrap_or_default();
+            if (replacing || recover_variants)
+                && let Some(prev) = CheckPlan::decode_indexed_raw(&raw, &key, &git_dir, Some(&plan))
+            {
+                candidates.push(prev);
+            }
+            if trim && !replacing {
+                keep_others.push((CheckPlan::recorded_at_raw(&raw), key));
+            }
+        }
+        candidates.sort_by_key(|p| {
+            std::cmp::Reverse((
+                p.target_deps.len(),
+                p.captured_inc_mark.is_some(),
+                p.recorded_at_secs,
+            ))
+        });
+        for candidate in candidates {
+            enrich_plan_from_existing(&mut plan, &candidate, store);
+        }
         let mut write_rmeta = rmeta_key.is_some();
-        if let (Some(rk), Some(digest)) = (&rmeta_key, plan.produced_rmeta_digest)
-            && let Some(prev) = store
-                .get_check_plan(rk)
-                .and_then(|b| CheckPlan::decode_for_rmeta(&b, plan.is_clippy, digest))
-            && prev.artifact_path() == plan.artifact_path()
-        {
-            enrich_plan_from_existing(&mut plan, &prev, store);
+        if let Some(prev) = by_rmeta {
+            if !recover_variants {
+                enrich_plan_from_existing(&mut plan, &prev, store);
+            }
             if prev.plan_rank() > plan.plan_rank() {
                 write_rmeta = false;
             }
@@ -1716,7 +1784,6 @@ pub fn prepare_unit_plan(
     // Validation still takes a fresh snapshot on each load. Watch starts
     // a new Jato process for every command.
     static RECORDED_ENV: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
-    let only_if_missing_or_stale = report.is_none();
     if job.scope != Scope::Unit
         || job.tool
         || !job.facts.compiles()
@@ -2072,7 +2139,7 @@ pub fn prepare_unit_plan(
     // Collect every file inside `TARGET` read by `rustc` (`.rmeta`, `.rlib`, `.so`,
     // `OUT_DIR` generated files, etc.) with its raw CAS object digest so cold
     // sibling worktrees can reflink them straight from `objects/`!
-    let mut target_deps_map: BTreeMap<PathBuf, TargetDep> = BTreeMap::new();
+    let mut target_deps = Vec::new();
     if let Some(report) = report {
         for (path, access) in &report.paths {
             if !access.read {
@@ -2109,20 +2176,12 @@ pub fn prepare_unit_plan(
             let Some(digest) = raw_digest else {
                 continue;
             };
-            if !out_dir_rel.as_ref().is_some_and(|out| rel.starts_with(out))
-                && !store.has_object(&digest)
-            {
-                continue;
-            }
-            target_deps_map.insert(
-                rel.to_path_buf(),
-                TargetDep {
-                    rel_path: rel.to_path_buf(),
-                    digest,
-                    size: meta.len(),
-                    mode: meta.mode() & 0o777,
-                },
-            );
+            target_deps.push(TargetDep {
+                rel_path: rel.to_path_buf(),
+                digest,
+                size: meta.len(),
+                mode: meta.mode() & 0o777,
+            });
         }
     } else {
         for inp in &manifest.inputs {
@@ -2150,24 +2209,25 @@ pub fn prepare_unit_plan(
             let Some(digest) = raw_digest else {
                 continue;
             };
-            if !out_dir_rel
-                .as_ref()
-                .is_some_and(|out| inp.path.starts_with(out))
-                && !store.has_object(&digest)
-            {
-                continue;
-            }
-            target_deps_map.insert(
-                inp.path.clone(),
-                TargetDep {
-                    rel_path: inp.path.clone(),
-                    digest,
-                    size: meta.len(),
-                    mode: meta.mode() & 0o777,
-                },
-            );
+            target_deps.push(TargetDep {
+                rel_path: inp.path.clone(),
+                digest,
+                size: meta.len(),
+                mode: meta.mode() & 0o777,
+            });
         }
     }
+    // Finish all filesystem work before taking an index snapshot.
+    // Generated OUT_DIR inputs are required even without a CAS object.
+    store.retain_indexed(&mut target_deps, |dep| {
+        (!out_dir_rel
+            .as_ref()
+            .is_some_and(|out| dep.rel_path.starts_with(out)))
+        .then_some(&dep.digest)
+    });
+    // The previous path map kept the last available observation.
+    target_deps.reverse();
+    order_deps(&mut target_deps);
 
     // Parse Cargo's build-script `output` file (when this crate has an `OUT_DIR`)
     // so `cargo:rustc-env=` variables aren't confused with shell env vars, and
@@ -2244,7 +2304,7 @@ pub fn prepare_unit_plan(
         None
     };
 
-    let plan = CheckPlan {
+    let mut plan = CheckPlan {
         version: if required_overrides.is_empty() {
             CHECK_PLAN_VERSION
         } else {
@@ -2274,7 +2334,7 @@ pub fn prepare_unit_plan(
         out_dir_rel,
         sources,
         externs,
-        target_deps: target_deps_map.into_values().collect(),
+        target_deps,
         guard_files,
         cargo_env: *RECORDED_ENV.get_or_init(cargo_build_env),
         watched_env,
@@ -2287,62 +2347,34 @@ pub fn prepare_unit_plan(
         pinned: !manifest.pins.is_empty(),
     };
 
-    let mut plan = plan;
-    let pkey = plan.plan_key_hash();
-    let ws_key = plan_ws_key_v2(&canon_work, plan.is_clippy, &pkey);
-    let existing_ws = store
-        .get_check_plan(&ws_key)
-        .and_then(|b| CheckPlan::decode_indexed(&b, &ws_key, &canon_work));
-    if only_if_missing_or_stale
-        && let Some(ref existing) = existing_ws
-        && plan
-            .recorded_at_secs
-            .saturating_sub(existing.recorded_at_secs)
-            < 3600
-        && existing.target_alias == plan.target_alias
-        && existing.marker == plan.marker
-        && existing.supports_primary() == plan.supports_primary()
-        && existing.produced_rmeta_digest == plan.produced_rmeta_digest
-        && existing.is_metadata_only == plan.is_metadata_only
-        && existing.target_deps.len() >= plan.target_deps.len()
-        && plan_guard_failure(existing, &canon_work, stamps, false, None).is_none()
-    {
-        return;
-    }
+    // Only hits need to refresh a plan or recover observations omitted
+    // from the unit manifest. A compiler report already has those reads.
     if report.is_none() {
-        if let Some(ref existing) = existing_ws {
-            enrich_plan_from_existing(&mut plan, existing, store);
-        }
-        if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
-            if let Some(d) = plan.produced_rmeta_digest
-                && let Some(by_rmeta) = store
-                    .get_check_plan(&plan.artifact_key(&git_dir, &d))
-                    .and_then(|b| CheckPlan::decode_for_rmeta(&b, plan.is_clippy, d))
-                && by_rmeta.artifact_path() == plan.artifact_path()
+        let pkey = plan.plan_key_hash();
+        let ws_key = plan_ws_key_v2(&canon_work, plan.is_clippy, &pkey);
+        if let Some(existing) = store
+            .get_check_plan(&ws_key)
+            .and_then(|b| CheckPlan::decode_indexed(&b, &ws_key, &canon_work))
+        {
+            if plan
+                .recorded_at_secs
+                .saturating_sub(existing.recorded_at_secs)
+                < 3600
+                && existing.target_alias == plan.target_alias
+                && existing.marker == plan.marker
+                && existing.supports_primary() == plan.supports_primary()
+                && existing.produced_rmeta_digest == plan.produced_rmeta_digest
+                && existing.is_metadata_only == plan.is_metadata_only
+                && existing.target_deps.len() >= plan.target_deps.len()
+                && plan_guard_failure(&existing, &canon_work, stamps, false, None).is_none()
             {
-                enrich_plan_from_existing(&mut plan, &by_rmeta, store);
+                return;
             }
-            let repo_prefix =
-                plan_repo_prefix_v2(&git_dir, plan.is_clippy, &plan.lock_hash(), &pkey);
-            let mut candidates: Vec<CheckPlan> = store
-                .list_check_plan_entries(&repo_prefix)
-                .into_iter()
-                .filter_map(|(k, b)| CheckPlan::decode_indexed(&b, &k, &git_dir))
-                .collect();
-            candidates.sort_by_key(|p| {
-                std::cmp::Reverse((
-                    p.target_deps.len(),
-                    p.captured_inc_mark.is_some(),
-                    p.recorded_at_secs,
-                ))
-            });
-            for cand in &candidates {
-                enrich_plan_from_existing(&mut plan, cand, store);
-            }
+            enrich_plan_from_existing(&mut plan, &existing, store);
         }
     }
 
-    prepare_check_plan(store, &canon_work, &plan, write);
+    prepare_check_plan(store, &canon_work, plan, report.is_none(), write);
 }
 
 /// Read the exact 8-byte `tracked_options_hash` written into `dep-graph.bin` by
@@ -5448,7 +5480,7 @@ fn refresh_fresh_plans(
         }
         updated.captured_target_dir = effective_target.to_path_buf();
         let mut write = crate::cas::PlanWrite::default();
-        prepare_check_plan(store, workspace_root, &updated, &mut write);
+        prepare_check_plan(store, workspace_root, updated, false, &mut write);
         if write.keys.is_empty() {
             continue;
         }
@@ -9746,13 +9778,8 @@ mod tests {
         assert_eq!(calls, [1, 1, 0, 1, 1, 1, 0]);
     }
 
-    #[test]
-    fn check_plan_round_trips_compressed_in_mdbx() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Store::at(tmp.path().join("cache")).unwrap();
-        let ws = tmp.path().join("ws");
-        fs::create_dir_all(&ws).unwrap();
-        let plan = CheckPlan {
+    fn example_plan(ws: &Path) -> CheckPlan {
+        CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
             recorded_at_secs: now_secs(),
@@ -9791,7 +9818,186 @@ mod tests {
             captured_inc_mark: Some(*b"12345678"),
             pinned: false,
             marker: Default::default(),
+        }
+    }
+
+    #[test]
+    fn check_plan_recovery_compares_matching_variants_and_trims_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("work");
+        let repo = ws.join(".git");
+        fs::create_dir_all(&repo).unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let mut hit = example_plan(&ws);
+        hit.captured_inc_mark = None;
+        hit.produced_rmeta_digest = Some([15; 32]);
+        let id = hit.plan_key_hash();
+        let repo = fs::canonicalize(repo).unwrap();
+        let prefix = plan_repo_prefix_v2(&repo, false, &hit.lock_hash(), &id);
+        let key = |p: &CheckPlan| {
+            plan_repo_key_v2(&repo, false, &p.lock_hash(), &id, &p.repo_variant_hash())
         };
+        let mut entries = Vec::new();
+        for i in 0..REPO_GUARD_VARIANTS as u8 {
+            let mut prev = hit.clone();
+            prev.recorded_at_secs = i as u64;
+            prev.captured_inc_mark = Some([i; 8]);
+            prev.guard_files.push(GuardFile {
+                check: GuardCheck::Contents,
+                rel_path: "Cargo.toml".into(),
+                digest: Some([i; 32]),
+            });
+            if i > 2 {
+                prev.produced_rmeta_digest = Some([99; 32]);
+            }
+            entries.push((key(&prev), prev.encode().unwrap()));
+        }
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        store.put_check_plans(&rows);
+        assert_eq!(store.list_check_plans(&prefix).len(), REPO_GUARD_VARIANTS);
+        let prepare = |recover| {
+            let mut write = crate::cas::PlanWrite::default();
+            prepare_check_plan(&store, &ws, hit.clone(), recover, &mut write);
+            let p = CheckPlan::decode_indexed(&write.encoded, &key(&hit), &repo).unwrap();
+            (write, p.captured_inc_mark)
+        };
+        // A fresh observation has no need for a sibling's mark. A
+        // manifest hit can use the newest compatible sibling.
+        assert_eq!(prepare(false).1, None);
+        let (write, mark) = prepare(true);
+        assert_eq!(mark, Some([2; 8]));
+        assert_eq!(write.deletes, [entries[0].0.to_vec()]);
+        store.put_unit_plans(&[write]);
+        assert_eq!(store.list_check_plans(&prefix).len(), REPO_GUARD_VARIANTS);
+        let (replacement, mark) = prepare(true);
+        assert!(replacement.deletes.is_empty());
+        assert_eq!(mark, Some([2; 8]));
+        // Even with an exact variant, an artifact record can supply
+        // an earlier observation which takes precedence on a hit.
+        let mut by_digest = hit.clone();
+        by_digest.captured_inc_mark = Some([91; 8]);
+        by_digest.recorded_at_secs = hit.recorded_at_secs + 1;
+        store.put_check_plans(&[(
+            &hit.artifact_key(&repo, &[15; 32]),
+            &by_digest.encode().unwrap(),
+        )]);
+        let (write, mark) = prepare(true);
+        assert_eq!(mark, Some([91; 8]));
+        assert_eq!(write.keys.len(), 2);
+        assert_eq!(prepare(false).1, Some([2; 8]));
+    }
+
+    #[test]
+    fn check_plan_enrichment_validates_metadata_and_the_index_before_merging() {
+        let ws = Path::new("/repo");
+        let mut previous = example_plan(ws);
+        previous.produced_rmeta_digest = Some([31; 32]);
+        let mut hit = previous.clone();
+        hit.captured_inc_mark = None;
+        let key = plan_ws_key_v2(ws, previous.is_clippy, &previous.plan_key_hash());
+        let wrong_key = plan_ws_key_v2(ws, true, &previous.plan_key_hash());
+        for bytes in [
+            previous.encode().unwrap(),
+            zstd::bulk::compress(&serde_json::to_vec(&previous).unwrap(), 1).unwrap(),
+        ] {
+            let matching = |key: &[u8], hit: &CheckPlan| {
+                let raw = crate::wire::decompress_record(&bytes, 16 << 20).unwrap();
+                assert_eq!(CheckPlan::recorded_at_raw(&raw), previous.recorded_at_secs);
+                CheckPlan::decode_indexed_raw(&raw, key, ws, Some(hit))
+            };
+            let source = matching(&key, &hit).unwrap();
+            assert_eq!(source.captured_inc_mark, previous.captured_inc_mark);
+            assert!(matching(&wrong_key, &hit).is_none());
+            assert!(matching(&key, &previous).is_none());
+            let mut changed = hit.clone();
+            changed.produced_rmeta_digest = Some([30; 32]);
+            assert!(matching(&key, &changed).is_none());
+            changed = hit.clone();
+            changed.produced_stem.push('b');
+            assert!(matching(&key, &changed).is_none());
+            changed = hit.clone();
+            changed.is_metadata_only = !hit.is_metadata_only;
+            assert!(matching(&key, &changed).is_none());
+            changed = hit.clone();
+            changed.cargo_env[0] ^= 1;
+            assert!(matching(&key, &changed).is_none());
+            changed = hit.clone();
+            changed.target_alias = Some([47; 32]);
+            assert!(matching(&key, &changed).is_none());
+        }
+    }
+
+    #[test]
+    fn check_plan_enrichment_keeps_current_dependencies_and_only_available_additions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::at(tmp.path().join("cache")).unwrap();
+        let file = tmp.path().join("fixture");
+        fs::write(&file, b"metadata").unwrap();
+        let staged = store.stage(&file, &crate::roots::Roots::default()).unwrap();
+        let found = staged.digest;
+        let detail = crate::command::encode_detail(0, &[], &[]);
+        let manifest = crate::manifest::Manifest {
+            saved: vec![crate::manifest::Output {
+                root: crate::roots::TARGET,
+                path: "libone.rmeta".into(),
+                digest: found,
+                size: staged.size,
+                mode: staged.mode,
+                encoding: staged.encoding,
+            }],
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Default::default()
+        };
+        store
+            .commit("state", &[8; 32], &manifest, &detail, 0, &mut [staged])
+            .unwrap()
+            .unwrap();
+        let dep = |name: &str, digest: Digest| TargetDep {
+            rel_path: name.into(),
+            digest,
+            mode: 0o644,
+            size: 8,
+        };
+        let mut hit = example_plan(tmp.path());
+        hit.captured_inc_mark = None;
+        hit.target_deps = vec![dep("current", [6; 32])];
+        let mut previous = example_plan(tmp.path());
+        previous.target_deps = vec![
+            dep("current", found),
+            dep("missing", [7; 32]),
+            dep("added", found),
+        ];
+        previous.target_deps.extend((0..520).map(|i| {
+            dep(
+                &format!("extra-{i:03}"),
+                if i % 2 == 0 { found } else { [2; 32] },
+            )
+        }));
+        enrich_plan_from_existing(&mut hit, &previous, &store);
+        assert_eq!(hit.captured_inc_mark, previous.captured_inc_mark);
+        assert_eq!(hit.target_deps.len(), 262);
+        assert_eq!(hit.target_deps[0].rel_path, Path::new("added"));
+        assert_eq!(hit.target_deps[1].digest, [6; 32]);
+        assert_eq!(
+            hit.target_deps.last().unwrap().rel_path,
+            Path::new("extra-518")
+        );
+        assert!(hit.target_deps[2..].iter().all(|d| d.digest == found));
+        let mut optional = vec![Some([6; 32]), None, Some(found), None];
+        store.retain_indexed(&mut optional, |d| d.as_ref());
+        assert_eq!(optional, [None, Some(found), None]);
+    }
+
+    #[test]
+    fn check_plan_round_trips_compressed_in_mdbx() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let plan = example_plan(&ws);
         let encoded = plan.encode().unwrap();
         let tid = plan.target_id_hash();
         let key = plan_db_key(SCOPE_WORKSPACE, &ws, &tid);
@@ -10542,6 +10748,12 @@ mod tests {
         let src_digest = digest_file_fast(&ws.join("src/lib.rs"), store.stamps()).unwrap();
         let exe = env::current_exe().unwrap();
         let exe_stamp = program_stamp(&exe).unwrap();
+        // The fixture stands in for a compiler launched by this Cargo.
+        // A plan without the inherited incremental setting must fail validation.
+        let mut compiler_env = vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())];
+        if let Some(value) = env::var_os("CARGO_INCREMENTAL") {
+            compiler_env.push((b"CARGO_INCREMENTAL".to_vec(), value.as_bytes().to_vec()));
+        }
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
@@ -10562,7 +10774,7 @@ mod tests {
             rustc_stamp: exe_stamp,
             args: vec![b"--crate-name".to_vec(), b"demo".to_vec()],
             cwd: PathBuf::new(),
-            env: vec![(b"CARGO_PKG_NAME".to_vec(), b"demo".to_vec())],
+            env: compiler_env,
             env_defaults: Vec::new(),
             required_overrides: Vec::new(),
             out_dir_rel: None,
@@ -10595,7 +10807,10 @@ mod tests {
         assert_eq!(dec.captured_inc_mark, Some(*b"12345678"));
         assert_eq!(dec.state_recipe, Some([0x33; 32]));
         assert!(!dec.pinned);
-        assert_eq!(CheckPlan::decode_recorded_at(&bin), plan.recorded_at_secs);
+        assert_eq!(
+            CheckPlan::recorded_at_raw(&crate::wire::decompress_record(&bin, 16 << 20).unwrap()),
+            plan.recorded_at_secs
+        );
 
         // Even without a Cargo configuration, earlier plans could
         // treat a workspace-specific artifact as portable.
@@ -10667,6 +10882,7 @@ mod tests {
         let empty_bufs = BTreeMap::new();
         let loaded = load_workspace_plans(&store, &ws, &target, false, &empty_bufs);
         assert_eq!(loaded.len(), 1, "legacy JSON plan must migrate cleanly");
+        assert_eq!(loaded[0].guard_failure, None);
         assert!(loaded[0].live_rmeta_matches);
         assert!(
             store.get_check_plan(&legacy_key).is_none(),
