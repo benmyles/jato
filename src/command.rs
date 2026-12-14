@@ -1790,23 +1790,10 @@ fn search(
     Ok(None)
 }
 
-pub(crate) fn is_shared_lib_output(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return false;
-    };
-    name.ends_with(".so")
-        || name.contains(".so.")
-        || name.ends_with(".dylib")
-        || name.ends_with(".dll")
-}
-
-/// Lock-free, strictly read-only lookup for `jato run`: check whether a
-/// recorded successful whole build for `recipe` still holds for every observed
-/// input right now AND whether the resolved executable (plus any shared-library
-/// outputs in `TARGET` and any non-`TARGET` outputs) already exists on disk
-/// matching its exact recorded BLAKE3 digest.
-///
-/// Writes nothing to `target/` and acquires no target, Cargo, or index locks.
+/// Verify all outputs before launching a live program without locks.
+/// A build script can supply runtime data anywhere under the target,
+/// including files that no compiler reads. If one changed, let the
+/// ordinary locked path decide whether to restore or rebuild it.
 pub fn verify_live_run<T>(
     job: &Job,
     store: &mut Store,
@@ -1860,35 +1847,29 @@ pub fn verify_live_run<T>(
         let Some((exe_rel, picked)) = select(store, &manifest, &stderr) else {
             continue;
         };
-        let Some(exe_out) = manifest
+        if !manifest
             .outputs
             .iter()
-            .find(|o| o.root == roots::TARGET && o.path == exe_rel)
-        else {
-            continue;
-        };
-        let Some(exe_path) = job.roots.join(exe_out.root, &exe_out.path) else {
-            continue;
-        };
-        if !store.holds(exe_out, &exe_path, &job.roots) {
+            .any(|o| o.root == roots::TARGET && o.path == exe_rel)
+        {
             continue;
         }
-        // Verify any shared libraries inside TARGET and any outputs outside
-        // TARGET (such as Cargo.lock) so the live runtime environment matches
-        // the recorded build verbatim.
-        let extras_ok = manifest.outputs.iter().all(|o| {
-            let need = if o.root == roots::TARGET {
-                is_shared_lib_output(&o.path)
-            } else {
-                true
-            };
-            !need
-                || job
-                    .roots
-                    .join(o.root, &o.path)
-                    .is_some_and(|p| store.holds(o, &p, &job.roots))
-        });
-        if !extras_ok {
+        let Some(target) = job.roots.path(roots::TARGET) else {
+            continue;
+        };
+        if crate::target_cleanup::check_parents(
+            Some(target),
+            manifest
+                .outputs
+                .iter()
+                .filter(|out| out.root == roots::TARGET)
+                .map(|out| out.path.as_path()),
+        )
+        .is_err()
+            || !store
+                .holds_all_parallel(&manifest.outputs, &[], &job.roots)
+                .0
+        {
             continue;
         }
         if !manifest.removals_hold(&job.roots) {
@@ -10786,15 +10767,5 @@ mod tests {
             .is_none()
         );
         assert!(compiled_output_key(&out("debug/deps/output", 0o755)).is_none());
-    }
-
-    #[test]
-    fn shared_lib_output_detects_unix_and_versioned_shared_libraries() {
-        assert!(is_shared_lib_output(Path::new("debug/deps/libfoo.so")));
-        assert!(is_shared_lib_output(Path::new("debug/deps/libfoo.so.1.2")));
-        assert!(is_shared_lib_output(Path::new("debug/deps/libfoo.dylib")));
-        assert!(is_shared_lib_output(Path::new("debug/deps/foo.dll")));
-        assert!(!is_shared_lib_output(Path::new("debug/deps/libfoo.rlib")));
-        assert!(!is_shared_lib_output(Path::new("debug/shiftup")));
     }
 }

@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.119
+
+On 0.22.107 and 0.22.118 a build script wrote data under OUT_DIR and directly under target. After changing or removing it, the next live launch printed the changed value or reported a missing file. A locked restore returned the right value. Check every recorded output and its parent paths before skipping that lock. The integration test covers both files and the shared library filenames previously covered by a suffix test. An unrelated check can still hold the target during a verified launch.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 338 unit tests, 367 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.118
 
 A backdated dependency edit reproduced a stale executable and a cached false pass in a two-package Git workspace after plain Cargo built it. The same happened after changing caches. Verify unproven Cargo fingerprints during selection and return a failed build before running an executable. Keep verified in-place edits, protect redirected script outputs and retire earlier non-test whole builds. Explicit native edit settings still delegate to Cargo.

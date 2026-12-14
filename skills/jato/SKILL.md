@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+With 0.22.119, repeat `jato run` if a previous launch may have read deleted or modified data from a build script. Live launches now check every recorded output first. Keep existing caches and targets.
+
 With 0.22.118, keep the cache and target when moving from plain Cargo to Jato. Repeat a check if it relied on a backdated source edit after switching caches or using plain Cargo in that target. Use the defaults for this check. If recording is disabled or native edit handling is enabled, use a fresh target for backdated sources.
 
 With 0.22.116 a build script that runs Cargo inside the observed target can report a nested fingerprint recheck. This is part of the same build. Leave both targets in place. The script should declare every input that requires Cargo to run it again.

@@ -25746,6 +25746,66 @@ fn start_from_cached_keeps_fresher_target_build_over_stale_near_across_flag_vari
 }
 
 #[test]
+fn a_live_run_restores_changed_or_missing_runtime_data_before_launch() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join("word.dat"), b"fresh").unwrap();
+            std::fs::write("target/message", b"ready").unwrap();
+            for name in ["libfoo.so", "libfoo.so.1.2", "libfoo.dylib", "foo.dll"] {
+                std::fs::write(out.join(name), b"library").unwrap();
+            }
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+            let read = |name| std::fs::read_to_string(name).unwrap_or_default();
+            println!("{} {}", read(concat!(env!("OUT_DIR"), "/word.dat")), read("target/message"));
+        }"#,
+    );
+    let log = p.temp.path().join("launch.log");
+    let launch = || {
+        fs::write(&log, "").unwrap();
+        let out = success(p.command().env("JATO_LOG", &log).args(["run", "-q"]));
+        assert_eq!(out.stdout, b"fresh ready\n");
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("verified live binary")
+    };
+    assert!(!launch());
+    assert!(launch());
+    let target = p.root.join("target");
+    let word = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|f| f.ends_with("word.dat"))
+            .unwrap(),
+    );
+    for path in [&word, &target.join("message")] {
+        write(path, "stale");
+        assert!(!launch());
+        fs::remove_file(path).unwrap();
+        assert!(!launch());
+        assert!(launch());
+    }
+    let libs = ["libfoo.so", "libfoo.so.1.2", "libfoo.dylib", "foo.dll"];
+    for name in libs {
+        fs::remove_file(word.with_file_name(name)).unwrap();
+    }
+    assert!(!launch());
+    for name in libs {
+        assert_eq!(fs::read(word.with_file_name(name)).unwrap(), b"library");
+    }
+}
+
+#[test]
 fn verified_fresh_run_skips_target_lock_while_concurrent_build_runs_and_falls_back_on_edit() {
     if !observes() {
         return;

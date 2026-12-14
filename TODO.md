@@ -5,6 +5,8 @@
 - [x] Keep Cargo’s check-time binary values for integration tests, including a first use after a source edit and a check after a linked test build.
 - [x] Compare direct checks and Cargo on edited examples, benches, custom targets and harness-free checks. Keep compiler warnings consistent.
 - [x] Release sweep preview locks even when a concurrent fork retains a descriptor.
+- [x] Verify generated runtime data for live launches. Check arbitrary filenames, versioned shared libraries and concurrent use of the target by another package.
+- [ ] Measure live launch costs with thousands of generated outputs. Separate path validation, stamp lookup and rehashing.
 - [x] Recheck existing Cargo fingerprints on default build, run, check and Clippy misses after another builder has written the target. Cover backdated sources, switched caches and redirected script outputs.
 - [ ] Measure unit requests after changing selections in populated targets. Retain more verified dependencies across equivalent selections without trusting timestamps.
 - [x] Share cache handles among workers in one Cargo command. Keep each worker’s pending writes private and the scratch lease through the last worker.

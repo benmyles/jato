@@ -6,6 +6,10 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Generated runtime data in 0.22.119
+
+A program can read files produced by a build script even when its compiler never opened them. Earlier versions could launch a verified binary while a generated file was missing or contained different data. If you relied on `jato run` after changing or deleting generated files, rerun that command. Jato now verifies the recorded outputs before a live launch. It takes the normal target lock for a restore or a build if verification fails. An intact program can still start during an unrelated build.
+
 ## Existing Cargo targets in 0.22.118
 
 After plain Cargo built a target or a checkout switched caches, a source edit with an older timestamp could leave a stale binary or hide a compiler error. Earlier releases could save that result and replay it. If this happened in a check you relied on, repeat it with the new version and default settings.
