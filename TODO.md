@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Retain analyzer targets while Cargo or a compiler holds them, including a profile with no incremental directory and a cross build. Expire a separate checker independently and preserve linked and unrelated directories.
+- [x] Check activity below a profile during the byte count. Cover nested cross builds, recent build script output and a file updated without changing its parent.
+- [x] Keep startup, capability probes and shim backups from following old links. Cover two installation directories, a program replaced at the same path and a failed capability probe.
+- [ ] Measure profile lock checks on expired analyzer targets with many saved compiler sessions and a low open-file limit.
+
 - [x] Hold cache directories open for object publication, reads, capacity eviction and stray cleanup. Exercise moved staging buckets, rollback after replacement and links in the cache, including the analyzer logs and direct-test directory.
 - [x] Check the requested mode before reusing matching bytes from a single-object restore.
 - [ ] Compare writer hold time by number of files and distinct shards retired, with concurrent readers and a low descriptor limit.

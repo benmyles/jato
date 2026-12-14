@@ -136,11 +136,24 @@ impl Directory {
         if Path::new(name).file_name() != Some(name) {
             return Err(invalid());
         }
+        Self::open(&root.join(name))
+    }
+
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         OpenOptions::new()
             .read(true)
             .custom_flags(DIRECTORY | libc::O_NOFOLLOW)
-            .open(root.join(name))
+            .open(path)
             .map(Self)
+    }
+
+    pub(crate) fn still_named(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(open) = self.0.metadata() else {
+            return false;
+        };
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_dir() && open.dev() == m.dev() && open.ino() == m.ino())
     }
 
     pub(crate) fn child(&self, name: &str) -> io::Result<Self> {

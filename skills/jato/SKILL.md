@@ -9,7 +9,7 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
-On upgrade to 0.22.106, keep existing caches and targets. To move the cache, set `JATO_CACHE_DIR` or link the cache root. Jato requires real `objects`, `locks` and shard directories. If a cache has links inside it, use a separate cache and preserve the linked files.
+On upgrade to 0.22.107, keep existing caches and targets. Let Jato retire idle analyzer targets. It skips a busy profile even if incremental compilation is off. Keep analyzer state and generated target directories free of symlinks. For multiple shim installations, pass --dir to remove a particular one. To move the cache, set `JATO_CACHE_DIR` or link the cache root. Jato requires real `objects`, `locks` and shard directories. If a cache has links inside it, use a separate cache and preserve the linked files.
 
 On upgrade to 0.22.105, keep existing caches and targets. Large restores use fewer path allocations. For timing comparisons, record the storage mode, files restored, preparation and writing times from `jato why --target-dir DIR`.
 

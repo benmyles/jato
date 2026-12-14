@@ -25,6 +25,7 @@
 
 use crate::cas::{cache_dir, parse_size};
 use crate::roots;
+use crate::target_cleanup::Directory;
 use crate::wire;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -45,7 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[path = "ra_view.rs"]
 mod view;
@@ -340,20 +341,95 @@ fn exec_real_ra(args: &[OsString]) -> Result<i32> {
 
 // ---- shim installer --------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ShimState {
     path: PathBuf,
     previous_symlink: Option<PathBuf>,
 }
 
-fn ra_state_dir() -> Result<PathBuf> {
-    let dir = cache_dir()?.join("rust-analyzer");
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+// Keep the most recent installation in the original two fields so a
+// previous installation remains restorable across an upgrade.
+#[derive(Serialize, Deserialize)]
+struct ShimBackups {
+    #[serde(flatten)]
+    latest: ShimState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<ShimState>,
 }
 
-fn shim_state_path() -> Result<PathBuf> {
-    Ok(ra_state_dir()?.join("shim.json"))
+fn load_shims(dir: &Directory) -> Result<Vec<ShimState>> {
+    let Some(bytes) = read_state(&dir.anchored().join("shim.json")) else {
+        return Ok(Vec::new());
+    };
+    let ShimBackups {
+        latest,
+        mut earlier,
+    } = serde_json::from_slice(&bytes).context("reading the previous rust-analyzer links")?;
+    earlier.push(latest);
+    Ok(earlier)
+}
+
+fn store_shims(dir: &Directory, saved: &[ShimState]) -> Result<()> {
+    if let Some((latest, earlier)) = saved.split_last() {
+        let state = ShimBackups {
+            latest: latest.clone(),
+            earlier: earlier.to_vec(),
+        };
+        crate::diag::write_atomic_bytes(
+            &dir.anchored().join("shim.json"),
+            &serde_json::to_vec_pretty(&state)?,
+        )
+        .context("saving the previous rust-analyzer links")?;
+    } else {
+        dir.remove_file(Path::new("shim.json"))?;
+    }
+    Ok(())
+}
+
+fn shim_dest(dest: &Path) -> io::Result<PathBuf> {
+    let parent = dest.parent().unwrap_or(Path::new("."));
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    Ok(fs::canonicalize(parent)?.join("rust-analyzer"))
+}
+
+fn ra_state_dir(cache: &Path) -> io::Result<Directory> {
+    fs::create_dir_all(cache.join("rust-analyzer"))?;
+    Directory::in_cache(cache, "rust-analyzer")
+}
+
+// A daemon and a backend can reuse a log name across restarts. Never
+// truncate it before checking that it is a private regular file. The
+// startup lock also has to stay on the same inode between launches.
+fn open_daemon_file(dir: &Directory, name: &str) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.anchored().join(name))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::other("expected a private analyzer file"));
+    }
+    Ok(file)
+}
+
+fn read_state(path: &Path) -> Option<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_LSP_MESSAGE as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == meta.len()).then_some(bytes)
 }
 
 fn cargo_bin_dir() -> Option<PathBuf> {
@@ -370,14 +446,12 @@ fn local_bin_dir() -> Option<PathBuf> {
 fn atomic_symlink(target: &Path, dest: &Path) -> Result<()> {
     let parent = dest.parent().context("destination has no parent")?;
     fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(".jato-ra-shim-{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(target, &tmp)
-        .with_context(|| format!("creating symlink {}", tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("installing symlink at {}", dest.display()));
-    }
+    tempfile::Builder::new()
+        .prefix(".jato-ra-shim-")
+        .make_in(parent, |tmp| std::os::unix::fs::symlink(target, tmp))
+        .context("creating temporary rust-analyzer shim")?
+        .persist(dest)
+        .with_context(|| format!("installing symlink at {}", dest.display()))?;
     Ok(())
 }
 
@@ -463,9 +537,16 @@ fn shim_install(explicit_dir: Option<&Path>) -> Result<i32> {
             .join("rust-analyzer")
     };
 
+    let dir = ra_state_dir(&cache_dir()?)?;
+    let lock = open_daemon_file(&dir, "shim.lock")?;
+    lock.lock()?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let dest = shim_dest(&dest)?;
     let mut previous_symlink = None;
     if let Ok(meta) = fs::symlink_metadata(&dest) {
-        if is_self(&dest) {
+        if meta.is_symlink() && is_self(&dest) {
             atomic_symlink(&own, &dest)?;
             println!(
                 "rust-analyzer shim already installed at {} -> {}",
@@ -476,7 +557,7 @@ fn shim_install(explicit_dir: Option<&Path>) -> Result<i32> {
             return Ok(0);
         }
         if meta.file_type().is_symlink() {
-            previous_symlink = fs::read_link(&dest).ok();
+            previous_symlink = Some(fs::read_link(&dest)?);
         } else {
             bail!(
                 "refusing to overwrite non-symlink file at {} (pass --dir DIR to install elsewhere)",
@@ -485,13 +566,17 @@ fn shim_install(explicit_dir: Option<&Path>) -> Result<i32> {
         }
     }
 
-    atomic_symlink(&own, &dest)?;
-    let state = ShimState {
+    let mut saved = load_shims(&dir)?;
+    saved.retain(|s| s.path != dest);
+    saved.push(ShimState {
         path: dest.clone(),
         previous_symlink: previous_symlink.clone(),
-    };
-    if let Ok(state_path) = shim_state_path() {
-        let _ = fs::write(state_path, serde_json::to_vec_pretty(&state)?);
+    });
+    store_shims(&dir, &saved)?;
+    if let Err(e) = atomic_symlink(&own, &dest) {
+        saved.pop();
+        store_shims(&dir, &saved)?;
+        return Err(e);
     }
 
     println!(
@@ -519,14 +604,13 @@ fn shim_install(explicit_dir: Option<&Path>) -> Result<i32> {
 }
 
 fn shim_uninstall(explicit_dir: Option<&Path>) -> Result<i32> {
-    let saved: Option<ShimState> = shim_state_path()
-        .ok()
-        .and_then(|p| fs::read(&p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok());
-
+    let dir = ra_state_dir(&cache_dir()?)?;
+    let lock = open_daemon_file(&dir, "shim.lock")?;
+    lock.lock()?;
+    let mut saved = load_shims(&dir)?;
     let target = explicit_dir
         .map(|d| d.join("rust-analyzer"))
-        .or_else(|| saved.as_ref().map(|s| s.path.clone()))
+        .or_else(|| saved.last().map(|s| s.path.clone()))
         .or_else(|| first_ra_on_path().filter(|p| is_self(p)))
         .or_else(|| {
             cargo_bin_dir()
@@ -543,28 +627,36 @@ fn shim_uninstall(explicit_dir: Option<&Path>) -> Result<i32> {
         println!("No jato rust-analyzer shim found.");
         return Ok(0);
     };
-    if fs::symlink_metadata(&dest).is_err() {
-        println!("No rust-analyzer shim present at {}.", dest.display());
-        if let Ok(sp) = shim_state_path() {
-            let _ = fs::remove_file(sp);
+    let dest = match shim_dest(&dest) {
+        Ok(path) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => dest,
+        Err(e) => return Err(e.into()),
+    };
+    let index = saved.iter().position(|s| s.path == dest);
+    match fs::symlink_metadata(&dest) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!("No rust-analyzer shim present at {}.", dest.display());
+            if let Some(i) = index {
+                saved.remove(i);
+                store_shims(&dir, &saved)?;
+            }
+            return Ok(0);
         }
-        return Ok(0);
-    }
-    if !is_self(&dest) {
-        bail!(
+        Err(e) => return Err(e.into()),
+        Ok(m) if m.is_symlink() && is_self(&dest) => (),
+        _ => bail!(
             "{} does not point to this jato binary; leaving it untouched",
             dest.display()
-        );
+        ),
     }
 
-    let restore = saved
-        .as_ref()
-        .filter(|s| s.path == dest)
-        .and_then(|s| s.previous_symlink.clone())
-        .or_else(|| {
-            let sibling_rustup = dest.parent()?.join("rustup");
-            sibling_rustup.is_file().then(|| PathBuf::from("rustup"))
-        });
+    let restore = if let Some(i) = index {
+        saved.remove(i).previous_symlink
+    } else {
+        dest.parent()
+            .filter(|p| p.join("rustup").is_file())
+            .map(|_| PathBuf::from("rustup"))
+    };
 
     if let Some(prev) = restore {
         atomic_symlink(&prev, &dest)?;
@@ -577,8 +669,8 @@ fn shim_uninstall(explicit_dir: Option<&Path>) -> Result<i32> {
         fs::remove_file(&dest)?;
         println!("Removed rust-analyzer shim at {}", dest.display());
     }
-    if let Ok(sp) = shim_state_path() {
-        let _ = fs::remove_file(sp);
+    if index.is_some() {
+        store_shims(&dir, &saved)?;
     }
     Ok(0)
 }
@@ -856,13 +948,8 @@ fn connect_or_start_daemon_until(cache: &Path, deadline: Instant) -> Result<Unix
     if let Some(stream) = connect_existing(cache) {
         return Ok(stream);
     }
-    let dir = cache.join("rust-analyzer");
-    fs::create_dir_all(&dir)?;
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("daemon.lock"))?;
+    let dir = ra_state_dir(cache)?;
+    let lock_file = open_daemon_file(&dir, "daemon.lock")?;
     loop {
         match lock_file.try_lock() {
             Ok(()) => break,
@@ -880,13 +967,7 @@ fn connect_or_start_daemon_until(cache: &Path, deadline: Instant) -> Result<Unix
     }
 
     let exe = own_jato_exe().context("locating current jato binary")?;
-    let open_log = || {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("daemon.log"))
-            .ok()
-    };
+    let open_log = || open_daemon_file(&dir, "daemon.log").ok();
     let mut scoped_child = try_spawn_daemon_in_systemd_scope(&exe, cache, open_log());
     if scoped_child.is_none() {
         spawn_daemon_direct(&exe, cache, open_log())?;
@@ -906,7 +987,7 @@ fn connect_or_start_daemon_until(cache: &Path, deadline: Instant) -> Result<Unix
     }
     bail!(
         "timed out waiting for jato rust-analyzer daemon (see {})",
-        dir.join("daemon.log").display()
+        cache.join("rust-analyzer/daemon.log").display()
     )
 }
 
@@ -1592,36 +1673,45 @@ fn measure_group_rss(pids: &[u32]) -> HashMap<u32, u64> {
 // ---- capability probing & caching ------------------------------------------
 
 fn caps_cache_path(cache: &Path, ra_bin: &Path) -> PathBuf {
-    let meta = fs::metadata(ra_bin).ok();
-    let mtime = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    let len = meta.as_ref().map_or(0, fs::Metadata::len);
-    let mut h = blake3::Hasher::new_derive_key("jato ra caps v3");
+    let mut h = blake3::Hasher::new_derive_key("jato ra caps v4");
     h.update(ra_bin.as_os_str().as_bytes());
-    h.update(&mtime.to_le_bytes());
-    h.update(&len.to_le_bytes());
+    if let Ok(m) = fs::metadata(ra_bin) {
+        h.update(&m.dev().to_le_bytes());
+        h.update(&m.ino().to_le_bytes());
+        h.update(&m.len().to_le_bytes());
+        for value in [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()] {
+            h.update(&value.to_le_bytes());
+        }
+    }
     cache
         .join("rust-analyzer")
         .join(format!("caps-{}.json", &h.finalize().to_hex()[..16]))
 }
 
-fn probe_ra_capabilities(cache: &Path, ra_bin: &Path, probe_id: u64) -> Result<Value> {
-    let cache_path = caps_cache_path(cache, ra_bin);
-    if let Ok(bytes) = fs::read(&cache_path)
+fn probe_ra_capabilities(cache_path: &Path, ra_bin: &Path) -> Result<Value> {
+    let state = Directory::open(
+        cache_path
+            .parent()
+            .context("missing analyzer state directory")?,
+    )?;
+    let dir = state.anchored();
+    let path = dir.join(
+        cache_path
+            .file_name()
+            .context("missing capabilities file name")?,
+    );
+    if let Some(bytes) = read_state(&path)
         && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-        && val.get("capabilities").is_some()
+        && val.get("capabilities").is_some_and(Value::is_object)
     {
         return Ok(val);
     }
 
-    let empty = cache
-        .join("rust-analyzer")
-        .join(format!("probe-{}-{probe_id}", std::process::id()));
-    let _ = fs::remove_dir_all(&empty);
-    fs::create_dir_all(&empty)?;
+    // Process and client ids can collide across PID namespaces. The
+    // held directory keeps cleanup on the private probe directory even
+    // if the cache moves. Give the child a path that survives exec.
+    let scratch = tempfile::Builder::new().prefix("probe-").tempdir_in(&dir)?;
+    let empty = fs::canonicalize(scratch.path())?;
 
     let mut child = Command::new(ra_bin)
         .current_dir(&empty)
@@ -1676,20 +1766,19 @@ fn probe_ra_capabilities(cache: &Path, ra_bin: &Path, probe_id: u64) -> Result<V
     }
     let _ = child.kill();
     let _ = child.wait();
-    let _ = fs::remove_dir_all(&empty);
-
     let result = result.context("rust-analyzer did not return InitializeResult during probe")?;
-    write_caps_cache(&cache_path, &result, probe_id);
+    write_caps_cache(cache_path, &result);
     Ok(result)
 }
 
-fn write_caps_cache(cache_path: &Path, result: &Value, salt: u64) {
-    let tmp = cache_path.with_extension(format!("{}-{salt}.tmp", std::process::id()));
-    if let Ok(bytes) = serde_json::to_vec(result)
-        && fs::write(&tmp, bytes).is_ok()
-        && fs::rename(&tmp, cache_path).is_err()
+fn write_caps_cache(cache_path: &Path, result: &Value) {
+    if let Some(parent) = cache_path.parent()
+        && let Some(name) = cache_path.file_name()
+        && let Ok(dir) = Directory::open(parent)
+        && let Ok(bytes) = serde_json::to_vec(result)
+        && bytes.len() <= MAX_LSP_MESSAGE
     {
-        let _ = fs::remove_file(&tmp);
+        let _ = crate::diag::write_atomic_bytes(&dir.anchored().join(name), &bytes);
     }
 }
 
@@ -1792,6 +1881,27 @@ fn ensure_nested_object<'a>(
         *entry = Value::Object(Map::new());
     }
     entry.as_object_mut().unwrap()
+}
+
+/// Only the analyzer's own target tree is managed. A user-supplied
+/// Cargo target elsewhere can intentionally be a symbolic link.
+fn prepare_analyzer_target(root: &Path, target: &Path) -> io::Result<Option<Directory>> {
+    let Ok(relative) = target.strip_prefix(root) else {
+        fs::create_dir_all(target)?;
+        return Ok(None);
+    };
+    fs::create_dir_all(root)?;
+    let mut dir = Directory::open(root)?;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(io::Error::other("invalid analyzer target directory"));
+        };
+        let name = name
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid analyzer target name"))?;
+        dir = dir.child_or_create(name)?;
+    }
+    Ok(Some(dir))
 }
 
 fn sibling_check_target_dir(target_dir: &Path) -> PathBuf {
@@ -2175,6 +2285,7 @@ type BackendId = u64;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BackendKey {
     group: PathBuf,
+    caps_path: PathBuf,
     ra_bin: PathBuf,
     rustc_bin: PathBuf,
     settings_hash: [u8; 32],
@@ -2696,7 +2807,7 @@ enum DaemonEvent {
     ClientMessage(ClientId, Value),
     ClientDisconnected(ClientId),
     CapsProbed {
-        ra_bin: PathBuf,
+        caps_path: PathBuf,
         result: Result<Value, String>,
     },
     BackendSpawned {
@@ -2823,7 +2934,7 @@ impl Daemon {
             }
             DaemonEvent::ClientMessage(cid, msg) => self.on_client_message(cid, msg),
             DaemonEvent::ClientDisconnected(cid) => self.on_client_disconnected(cid),
-            DaemonEvent::CapsProbed { ra_bin, result } => self.on_caps_probed(ra_bin, result),
+            DaemonEvent::CapsProbed { caps_path, result } => self.on_caps_probed(caps_path, result),
             DaemonEvent::BackendSpawned {
                 bid,
                 child,
@@ -3267,8 +3378,10 @@ impl Daemon {
             0,
         );
         let settings_hash = settings_fingerprint(&eff_settings, &eff_cfg);
+        let caps_path = caps_cache_path(&self.cfg.cache_dir, &ra_bin);
         let key = BackendKey {
             group,
+            caps_path: caps_path.clone(),
             ra_bin: ra_bin.clone(),
             rustc_bin,
             settings_hash,
@@ -3312,7 +3425,7 @@ impl Daemon {
             self.find_compatible_backend(&key, &workspace_root, is_cli, max_worktrees)
             && let Some(res) = self.backends.get(&bid).and_then(|b| b.init_result.clone())
         {
-            self.caps_cache.insert(ra_bin, res.clone());
+            self.caps_cache.insert(caps_path, res.clone());
             if !lazy {
                 let _ = self.ensure_client_active(cid);
             }
@@ -3325,7 +3438,7 @@ impl Daemon {
         // Fast path 2: lazy mode (default) — answer initialize immediately with
         // cached capabilities and keep RAM at 0 B until first file open/query!
         if lazy {
-            if let Some(res) = self.caps_cache.get(&ra_bin).cloned() {
+            if let Some(res) = self.caps_cache.get(&caps_path).cloned() {
                 if let Some(c) = self.clients.get(&cid) {
                     c.send(&json!({ "jsonrpc": "2.0", "id": req_id, "result": res }));
                 }
@@ -3334,20 +3447,19 @@ impl Daemon {
             if let Some(c) = self.clients.get_mut(&cid) {
                 c.waiting_init_req = Some(req_id);
             }
-            let already_probing = if let Some(waiters) = self.probing_caps.get_mut(&ra_bin) {
+            let already_probing = if let Some(waiters) = self.probing_caps.get_mut(&caps_path) {
                 waiters.push(cid);
                 true
             } else {
-                self.probing_caps.insert(ra_bin.clone(), vec![cid]);
+                self.probing_caps.insert(caps_path.clone(), vec![cid]);
                 false
             };
             if !already_probing {
-                let cache = self.cfg.cache_dir.clone();
                 let tx = self.tx.clone();
                 thread::spawn(move || {
                     let result =
-                        probe_ra_capabilities(&cache, &ra_bin, cid).map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(DaemonEvent::CapsProbed { ra_bin, result });
+                        probe_ra_capabilities(&caps_path, &ra_bin).map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(DaemonEvent::CapsProbed { caps_path, result });
                 });
             }
             return;
@@ -3369,11 +3481,11 @@ impl Daemon {
         }
     }
 
-    fn on_caps_probed(&mut self, ra_bin: PathBuf, result: Result<Value, String>) {
-        let waiters = self.probing_caps.remove(&ra_bin).unwrap_or_default();
+    fn on_caps_probed(&mut self, caps_path: PathBuf, result: Result<Value, String>) {
+        let waiters = self.probing_caps.remove(&caps_path).unwrap_or_default();
         match result {
             Ok(caps) => {
-                self.caps_cache.insert(ra_bin, caps.clone());
+                self.caps_cache.insert(caps_path, caps.clone());
                 for cid in waiters {
                     if let Some(c) = self.clients.get_mut(&cid)
                         && let Some(req_id) = c.waiting_init_req.take()
@@ -3641,6 +3753,7 @@ impl Daemon {
         let matches = |b: &BackendState| -> bool {
             b.key.group == base_key.group
                 && b.key.ra_bin == base_key.ra_bin
+                && b.key.caps_path == base_key.caps_path
                 && b.key.rustc_bin == base_key.rustc_bin
                 && (is_cli || b.key.settings_hash == base_key.settings_hash)
         };
@@ -3707,12 +3820,6 @@ impl Daemon {
             key.shard,
         );
         let target_dir = effective.target_dir.clone();
-
-        let log_path = self
-            .cfg
-            .cache_dir
-            .join("rust-analyzer")
-            .join(format!("backend-{bid}.log"));
 
         let mut cmd = Command::new(&key.ra_bin);
         cmd.current_dir(initial_ws)
@@ -3781,12 +3888,25 @@ impl Daemon {
                 return;
             }
             let mut seeded_files = 0usize;
-            if let Some(ref tdir) = target_for_seed {
-                if seed_enabled {
+            for target in [&target_for_seed, &check_target_to_create]
+                .into_iter()
+                .flatten()
+            {
+                let opened = match prepare_analyzer_target(&target_root_for_origin, target) {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        eprintln!(
+                            "jato rust-analyzer: cannot prepare {}: {e}",
+                            target.display()
+                        );
+                        return;
+                    }
+                };
+                if target_for_seed.as_ref() == Some(target) && seed_enabled {
                     match crate::command::seed_target_for_workspace(
                         &cache_dir,
                         &ws_for_seed,
-                        tdir,
+                        target,
                         rustup_tc.as_deref(),
                         &cargo_extra_env,
                         &setup_cancelled,
@@ -3797,15 +3917,12 @@ impl Daemon {
                         }
                     }
                 }
-                let _ = fs::create_dir_all(tdir);
-                if tdir.starts_with(&target_root_for_origin) {
-                    crate::sweep::write_ra_origin(tdir, &origin_for_target);
-                }
-            }
-            if let Some(ref check_dir) = check_target_to_create {
-                let _ = fs::create_dir_all(check_dir);
-                if check_dir.starts_with(&target_root_for_origin) {
-                    crate::sweep::write_ra_origin(check_dir, &origin_for_target);
+                if let Some(dir) = opened {
+                    if !dir.still_named(target) {
+                        eprintln!("jato rust-analyzer: target moved during startup");
+                        return;
+                    }
+                    crate::sweep::write_ra_origin(&dir, &origin_for_target);
                 }
             }
             if setup_cancelled.load(Ordering::Acquire) {
@@ -3813,7 +3930,13 @@ impl Daemon {
                 return;
             }
 
-            let stderr = File::create(&log_path).map_or_else(|_| Stdio::null(), Stdio::from);
+            let stderr = Directory::in_cache(&cache_dir, "rust-analyzer")
+                .and_then(|dir| open_daemon_file(&dir, &format!("backend-{bid}.log")))
+                .and_then(|file| {
+                    file.set_len(0)?;
+                    Ok(file)
+                })
+                .map_or_else(|_| Stdio::null(), Stdio::from);
             cmd.stderr(stderr);
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
@@ -4923,7 +5046,7 @@ impl Daemon {
             self.stop_backend(bid, false);
             return;
         };
-        let (ra_bin, pending_raw, pending) = {
+        let (caps_path, pending_raw, pending) = {
             let Some(b) = self.backends.get_mut(&bid) else {
                 return;
             };
@@ -4936,7 +5059,7 @@ impl Daemon {
             }));
             let pending_raw: Vec<_> = b.pending_raw.drain(..).collect();
             let pending: Vec<_> = b.pending_init.drain(..).collect();
-            (b.key.ra_bin.clone(), pending_raw, pending)
+            (b.key.caps_path.clone(), pending_raw, pending)
         };
         // Coalesce all worktree folders attached during backend startup
         // into ONE `workspace/didChangeWorkspaceFolders` notification before
@@ -4947,8 +5070,8 @@ impl Daemon {
                 b.send(&raw);
             }
         }
-        write_caps_cache(&caps_cache_path(&self.cfg.cache_dir, &ra_bin), &res, bid);
-        self.caps_cache.insert(ra_bin, res.clone());
+        write_caps_cache(&caps_path, &res);
+        self.caps_cache.insert(caps_path, res.clone());
 
         // Reply to any eager clients waiting for `initialize`.
         let waiting: Vec<ClientId> = self
@@ -5429,7 +5552,7 @@ impl Daemon {
 
 fn run_daemon() -> Result<i32> {
     let cache = cache_dir()?;
-    fs::create_dir_all(cache.join("rust-analyzer"))?;
+    ra_state_dir(&cache)?;
     let addr = daemon_addr(&cache)?;
     let listener = match UnixListener::bind_addr(&addr) {
         Ok(l) => l,
@@ -5521,6 +5644,126 @@ fn run_daemon() -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analyzer_target_setup_checks_links_before_seeding() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache-ra-targets");
+        let private = tmp.path().join("separate");
+        fs::create_dir(&private).unwrap();
+        symlink(&private, &root).unwrap();
+        let target = root.join("0123456789abcdef");
+        assert!(prepare_analyzer_target(&root, &target).is_err());
+        fs::remove_file(&root).unwrap();
+        fs::create_dir(&root).unwrap();
+        symlink(&private, &target).unwrap();
+        assert!(prepare_analyzer_target(&root, &target).is_err());
+        assert!(prepare_analyzer_target(&root, &root.join("../separate")).is_err());
+        assert_eq!(fs::read_dir(&private).unwrap().count(), 0);
+        let owned = root.join("0123456789abcdef-check");
+        let opened = prepare_analyzer_target(&root, &owned).unwrap().unwrap();
+        fs::rename(&owned, root.join("moved")).unwrap();
+        symlink(&private, &owned).unwrap();
+        crate::sweep::write_ra_origin(&opened, tmp.path());
+        assert!(!private.join(".jato-ra-origin").exists());
+        assert!(root.join("moved/.jato-ra-origin").exists());
+        let custom = tmp.path().join("my-target");
+        symlink(private, &custom).unwrap();
+        assert!(prepare_analyzer_target(&root, &custom).unwrap().is_none());
+    }
+
+    #[test]
+    fn analyzer_private_files_refuse_aliases() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = ra_state_dir(tmp.path()).unwrap();
+        let other = tmp.path().join("outside");
+        fs::write(&other, "keep").unwrap();
+        symlink(&other, dir.anchored().join("daemon.log")).unwrap();
+        fs::hard_link(&other, dir.anchored().join("backend-1.log")).unwrap();
+        assert!(open_daemon_file(&dir, "daemon.log").is_err());
+        assert!(open_daemon_file(&dir, "backend-1.log").is_err());
+        assert!(open_daemon_file(&dir, "daemon.lock").is_ok());
+        let alias = tmp.path().join("alt");
+        fs::create_dir_all(&alias).unwrap();
+        symlink(tmp.path(), alias.join("rust-analyzer")).unwrap();
+        assert!(ra_state_dir(&alias).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn analyzer_state_shim_leaves_an_existing_temporary_name_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp
+            .path()
+            .join(format!(".jato-ra-shim-{}", std::process::id()));
+        fs::write(&old, "keep").unwrap();
+        let dest = temp.path().join("rust-analyzer");
+        atomic_symlink(Path::new("jato"), &dest).unwrap();
+        assert_eq!(fs::read_link(dest).unwrap(), Path::new("jato"));
+        assert_eq!(fs::read(old).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn analyzer_state_capability_write_does_not_follow_a_previous_temp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = caps_cache_path(tmp.path(), Path::new("unused"));
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&outside, "keep").unwrap();
+        let old = path.with_extension(format!("{}-5.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&outside, &old).unwrap();
+        let caps = json!({"capabilities": {"definitionProvider": true}});
+        write_caps_cache(&path, &caps);
+        assert_eq!(fs::read(outside).unwrap(), b"keep");
+        assert!(old.is_symlink());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+            caps
+        );
+    }
+
+    #[test]
+    fn analyzer_state_probe_never_cleans_an_existing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rust-analyzer");
+        let old = root.join(format!("probe-{}-7", std::process::id()));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("saved"), "keep").unwrap();
+        assert!(
+            probe_ra_capabilities(&root.join("caps-test.json"), &tmp.path().join("missing"))
+                .is_err()
+        );
+        assert_eq!(fs::read(old.join("saved")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn analyzer_state_rejects_a_linked_capabilities_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("absent");
+        let path = caps_cache_path(tmp.path(), &exe);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let other = tmp.path().join("other");
+        fs::write(&other, r#"{"capabilities":{"referencesProvider":false}}"#).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(probe_ra_capabilities(&path, &exe).is_err());
+    }
+
+    #[test]
+    fn analyzer_state_capabilities_distinguish_a_replaced_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("rust-analyzer");
+        fs::write(&bin, "version 1").unwrap();
+        let before = caps_cache_path(tmp.path(), &bin);
+        let stamp = bin.metadata().unwrap().modified().unwrap();
+        let new = tmp.path().join("replacement");
+        fs::write(&new, "version 2").unwrap();
+        File::open(&new).unwrap().set_modified(stamp).unwrap();
+        fs::rename(&new, &bin).unwrap();
+        assert_ne!(before, caps_cache_path(tmp.path(), &bin));
+    }
 
     #[test]
     fn concrete_client_compilers_select_separate_toolchains() {
@@ -5934,6 +6177,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut daemon = Daemon::new(cfg, tx);
         let key_editor = BackendKey {
+            caps_path: PathBuf::from("caps-test.json"),
             group: PathBuf::from("/repo/.git"),
             ra_bin: PathBuf::from("/usr/bin/rust-analyzer"),
             rustc_bin: PathBuf::from("/usr/bin/rustc"),
@@ -6042,6 +6286,15 @@ mod tests {
         // Fair-share eviction: when repo A holds 2 shards and repo B holds 1
         // older sole shard, eviction reclaims repo A's surplus shard first so
         // repo A cannot starve repo B out of the daemon.
+        let replaced = BackendKey {
+            caps_path: PathBuf::from("caps-new-version.json"),
+            ..key_editor.clone()
+        };
+        assert!(
+            daemon
+                .find_compatible_backend(&replaced, Path::new("/repo"), true, 0)
+                .is_none()
+        );
         let key_editor_s1 = BackendKey {
             shard: 1,
             ..key_editor.clone()

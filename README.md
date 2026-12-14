@@ -6,6 +6,14 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Analyzer cleanup in 0.22.107
+
+Jato expires only targets with names the analyzer generates in its own directory. Before removing one it checks Cargo’s build locks, including profiles without incremental output and cross builds. A held compiler lock or a recent working session also keeps the target. A busy target can be checked again on a later sweep.
+
+The editor and its separate check command each get their own age and origin checks. A missing checkout permits early removal after an hour. A linked directory or an unreadable origin marker cannot establish that a checkout is gone. Jato checks the files under each profile while counting its bytes, so updating a file in place keeps the target alive. Existing caches and targets need no conversion.
+
+Analyzer state and generated targets must be real directories. The backend skips a linked log. Capability probes use private temporary directories and give a replacement executable a new cache key, even when the size and modification time match. Each shim installation keeps the previous link for its own destination. You can uninstall an individual shim with `jato rust-analyzer shim uninstall --dir DIR`.
+
 ## Cache directories in 0.22.106
 
 The configured cache path can still be a symbolic link. Keep `objects`, `locks` and the directories under `objects` as real directories. Jato refuses to open a cache with a link in place of either top-level directory. A link in place of a stored file cannot satisfy a restore. If a shard has become a link, leave its destination intact and point `JATO_CACHE_DIR` at a healthy cache.

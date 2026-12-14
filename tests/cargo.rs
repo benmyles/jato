@@ -12473,6 +12473,85 @@ while True:
 "#;
 
 #[test]
+fn rust_analyzer_state_remembers_each_shim_across_working_directories() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let p = Project::new();
+    let t = p.temp.path();
+    let exe = t.join("rust-analyzer");
+    write(&exe, CHAOS_SCRIPT);
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let first = p.root.join("one");
+    let second = p.root.join("two");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    symlink(&exe, first.join("rust-analyzer")).unwrap();
+    // Keep the second destination empty even though it has a rustup sibling.
+    write(second.join("rustup"), "");
+    for name in ["one", "two"] {
+        success(p.command().env("JATO_RUST_ANALYZER", &exe).args([
+            "rust-analyzer",
+            "shim",
+            "install",
+            "--dir",
+            name,
+        ]));
+        assert!(p.root.join(name).join("rust-analyzer").is_symlink());
+    }
+    success(
+        p.command_in(t)
+            .args(["rust-analyzer", "shim", "uninstall", "--dir"])
+            .arg(&first),
+    );
+    assert_eq!(fs::read_link(first.join("rust-analyzer")).unwrap(), exe);
+    success(p.command_in(t).args(["rust-analyzer", "shim", "uninstall"]));
+    assert!(!second.join("rust-analyzer").is_symlink());
+    assert!(!t.join("cache/rust-analyzer/shim.json").exists());
+}
+
+#[test]
+fn rust_analyzer_state_protects_the_backend_log_and_shim_backup() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let p = Project::new();
+    let t = p.temp.path();
+    let backend = t.join("rust-analyzer");
+    write(&backend, CHAOS_SCRIPT);
+    fs::set_permissions(&backend, fs::Permissions::from_mode(0o755)).unwrap();
+    let state = t.join("cache/rust-analyzer");
+    fs::create_dir_all(&state).unwrap();
+    let saved = t.join("saved");
+    write(&saved, "keep");
+    let log = state.join("backend-1.log");
+    symlink(&saved, &log).unwrap();
+    let query = p
+        .command()
+        .env("JATO_RUST_ANALYZER", &backend)
+        .env("CHAOS_LOG", t.join("requests"))
+        .env("CHAOS_STARTUP", "idle")
+        .env("JATO_RA_SYSTEMD_SCOPE", "0")
+        .env("JATO_RA_SEED", "0")
+        .args(["refs", "--json", "--timeout", "15", "src/main.rs:1:4"])
+        .output()
+        .unwrap();
+    success(p.command().args(["rust-analyzer", "stop"]));
+    assert!(query.status.success(), "{query:?}");
+    assert_eq!(fs::read(&saved).unwrap(), b"keep");
+    let bin = t.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink(&backend, bin.join("rust-analyzer")).unwrap();
+    fs::hard_link(&saved, state.join("shim.json")).unwrap();
+    for verb in ["install", "uninstall"] {
+        success(
+            p.command()
+                .env("JATO_RUST_ANALYZER", &backend)
+                .args(["rust-analyzer", "shim", verb, "--dir"])
+                .arg(&bin),
+        );
+        assert_eq!(fs::read(&saved).unwrap(), b"keep");
+    }
+    assert_eq!(fs::read_link(bin.join("rust-analyzer")).unwrap(), backend);
+}
+
+#[test]
 fn rust_analyzer_cli_waits_for_analysis_and_retries_reloads() {
     use std::os::unix::fs::PermissionsExt;
 

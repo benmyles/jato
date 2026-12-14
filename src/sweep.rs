@@ -197,13 +197,11 @@ pub fn ra_target_max_age() -> Option<Duration> {
 /// Shared sibling directory holding per-repo `rust-analyzer` target dirs
 /// (`<cache_parent>/<cache_name>-ra-targets`).
 pub fn ra_target_root(cache_dir: &Path) -> PathBuf {
-    let target_name = format!(
-        "{}-ra-targets",
-        cache_dir
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or("jato")
-    );
+    let mut target_name = cache_dir
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("jato"))
+        .to_os_string();
+    target_name.push("-ra-targets");
     cache_dir.with_file_name(target_name)
 }
 
@@ -235,31 +233,47 @@ fn disk_bytes(path: &Path) -> u64 {
     allocated_bytes(path, None)
 }
 
-fn allocated_bytes(path: &Path, mut hardlinks: Option<&mut HashSet<(u64, u64)>>) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.file_type().is_symlink() {
-        return 0;
-    }
-    if meta.is_file() {
-        return meta.blocks().saturating_mul(512);
+fn allocated_bytes(path: &Path, hardlinks: Option<&mut HashSet<(u64, u64)>>) -> u64 {
+    measure_tree(path, hardlinks, None).unwrap_or(0)
+}
+
+/// For expiry, require every entry in the tree to be old enough.
+/// A usage estimate alone can skip an unreadable entry.
+fn measure_tree(
+    path: &Path,
+    mut hardlinks: Option<&mut HashSet<(u64, u64)>>,
+    cutoff: Option<SystemTime>,
+) -> Option<u64> {
+    let old_enough =
+        |m: &fs::Metadata| cutoff.is_none_or(|limit| m.modified().is_ok_and(|t| t <= limit));
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !old_enough(&meta) {
+        return None;
     }
     if !meta.is_dir() {
-        return 0;
+        return Some(if meta.is_file() {
+            meta.blocks().saturating_mul(512)
+        } else {
+            0
+        });
     }
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) if cutoff.is_none() => continue,
+            Err(_) => return None,
         };
-        for entry in entries.flatten() {
-            let Ok(m) = entry.metadata() else {
-                continue;
+        for entry in entries {
+            let pair = entry.and_then(|e| e.metadata().map(|m| (e, m)));
+            let (entry, m) = match pair {
+                Ok(pair) => pair,
+                Err(_) if cutoff.is_none() => continue,
+                Err(_) => return None,
             };
-            if m.file_type().is_symlink() {
-                continue;
+            if !old_enough(&m) {
+                return None;
             }
             if m.is_dir() {
                 stack.push(entry.path());
@@ -274,7 +288,7 @@ fn allocated_bytes(path: &Path, mut hardlinks: Option<&mut HashSet<(u64, u64)>>)
             }
         }
     }
-    total
+    Some(total)
 }
 
 /// Stable and nightly rustc take flock on session files. Linux record
@@ -1089,12 +1103,10 @@ fn ra_target_activity(dir: &Path) -> Option<SystemTime> {
     let mut latest = dir_latest_mtime(dir)?;
     for sub in ["debug", "release"] {
         let profile = dir.join(sub);
-        if is_real_dir(&profile)
-            && let Some(t) = dir_latest_mtime(&profile)
-            && t > latest
-        {
-            latest = t;
+        if !is_real_dir(&profile) {
+            continue;
         }
+        latest = latest.max(dir_latest_mtime(&profile)?);
         for nested in ["incremental", "deps", "build"] {
             let p = profile.join(nested);
             if is_real_dir(&p)
@@ -1109,28 +1121,56 @@ fn ra_target_activity(dir: &Path) -> Option<SystemTime> {
     Some(latest)
 }
 
-/// Try non-blocking acquisition of Jato's target OFD lock and any Cargo
-/// `.cargo-lock` inside `target` before removing an abandoned RA target.
+/// An analyzer build can disable incremental compilation, so discover
+/// profiles independently of any incremental directories. Keep the
+/// legacy and split Cargo locks and rustc's own locks until removal.
 fn lock_abandoned_ra_target(
     cache_dir: &Path,
     target: &Path,
+    now: SystemTime,
 ) -> Option<(crate::ofd_lock::OfdLock, Vec<File>)> {
-    let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let canonical = fs::canonicalize(target).ok()?;
     let target_lock = crate::ofd_lock::OfdLock::try_lock(
         cache_dir,
         "targets",
         crate::ofd_lock::key_offset("jato target lock v1", canonical.as_os_str().as_bytes()),
     )
     .ok()??;
+    let cutoff = now.checked_sub(Duration::from_secs(ORPHAN_WORKING_GRACE_SECS));
     let mut held = Vec::new();
-    for inc in incremental_dirs(target) {
-        if let Some(profile) = inc.parent() {
-            let (lock, busy) = try_cargo_profile_lock(profile);
-            if busy {
-                return None;
+    let mut profile = |path: &Path| -> Option<()> {
+        for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+            let lock = path.join(name);
+            match fs::symlink_metadata(&lock) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(m) if m.is_file() => held.push(try_session_lock(&lock)?),
+                _ => return None,
             }
-            if let Some(f) = lock {
-                held.push(f);
+        }
+        let incremental = path.join("incremental");
+        match fs::symlink_metadata(&incremental) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(()),
+            Ok(m) if m.is_dir() => (),
+            _ => return None,
+        }
+        for entry in fs::read_dir(incremental).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_type().ok()?.is_dir() {
+                held.extend(lock_finalized_crate_dir(&entry.path(), cutoff)?);
+            }
+        }
+        Some(())
+    };
+    for top in fs::read_dir(target).ok()? {
+        let top = top.ok()?;
+        if !top.file_type().ok()?.is_dir() {
+            continue;
+        }
+        profile(&top.path())?;
+        for nested in fs::read_dir(top.path()).ok()? {
+            let nested = nested.ok()?;
+            if nested.file_type().ok()?.is_dir() {
+                profile(&nested.path())?;
             }
         }
     }
@@ -1177,43 +1217,96 @@ pub(crate) fn sweep_ra_logs_at(cache_dir: &Path, now: SystemTime) -> u64 {
     removed
 }
 
-/// Record the canonical source repository / workspace origin inside an RA
-/// target directory so `sweep_ra_targets` can reclaim it promptly once the
-/// source repository is deleted.
-pub fn write_ra_origin(target_dir: &Path, origin: &Path) {
-    let marker = target_dir.join(RA_ORIGIN_FILE);
-    let want = origin.as_os_str().as_bytes();
-    if fs::read(&marker).is_ok_and(|existing| existing == want) {
-        return;
+/// Publish an origin marker without writing through a previous marker.
+/// The target is shared by the editor and its separate Cargo checker.
+pub fn write_ra_origin(dir: &crate::target_cleanup::Directory, origin: &Path) {
+    let target = dir.anchored();
+    if origin.is_absolute() && !read_ra_origin(&target).is_ok_and(|p| p == origin) {
+        use std::io::Write;
+        if let Ok(mut file) = tempfile::NamedTempFile::new_in(&target)
+            && file.write_all(origin.as_os_str().as_bytes()).is_ok()
+        {
+            let _ = file.persist(target.join(RA_ORIGIN_FILE));
+        }
     }
-    let _ = fs::write(&marker, want);
 }
 
-/// Whether `dir` carries a `.jato-ra-origin` marker (or, for `<hash>-check`,
-/// its primary `<hash>` sibling does) pointing to a repository/workspace path
-/// that no longer exists on disk (`ENOENT`).
+/// Distinguish a missing marker (old check targets can borrow one) from
+/// an unreadable or malformed marker, which never authorizes removal.
+fn read_ra_origin(dir: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind, Read};
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid analyzer origin");
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(RA_ORIGIN_FILE))?;
+    let meta = file.metadata()?;
+    const LIMIT: u64 = 64 * 1024;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(invalid());
+    }
+    let mut raw = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut raw)?;
+    let path = Path::new(OsStr::from_bytes(&raw));
+    if !path.is_absolute() || raw.contains(&0) || raw.len() as u64 != meta.len() {
+        return Err(invalid());
+    }
+    Ok(path.to_owned())
+}
+
 fn ra_origin_deleted(dir: &Path) -> bool {
-    let read_origin = |d: &Path| -> Option<PathBuf> {
-        let raw = fs::read(d.join(RA_ORIGIN_FILE)).ok()?;
-        let trimmed = raw
-            .strip_suffix(b"\n")
-            .unwrap_or(&raw)
-            .strip_suffix(b"\r")
-            .unwrap_or(&raw);
-        if trimmed.is_empty() {
-            return None;
+    let origin = match read_ra_origin(dir) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let Some(base) = dir
+                .file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|s| s.strip_suffix("-check"))
+            else {
+                return false;
+            };
+            let primary = dir.with_file_name(base);
+            if !is_real_dir(&primary) {
+                return false;
+            }
+            let Ok(path) = read_ra_origin(&primary) else {
+                return false;
+            };
+            path
         }
-        Some(PathBuf::from(OsStr::from_bytes(trimmed)))
+        Err(_) => return false,
     };
-    let origin = read_origin(dir).or_else(|| {
-        let name = dir.file_name()?.to_str()?;
-        let base = name.strip_suffix("-check")?;
-        read_origin(&dir.with_file_name(base))
-    });
-    let Some(origin) = origin else {
-        return false;
+    // A newline can be part of the actual path. Only count a missing
+    // origin if neither the raw spelling nor the line form exists.
+    let missing = |path: &Path| {
+        fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     };
-    fs::symlink_metadata(&origin).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    let raw = origin.as_os_str().as_bytes();
+    let line = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"));
+    missing(&origin) && line.is_none_or(|bytes| missing(Path::new(OsStr::from_bytes(bytes))))
+}
+
+/// The daemon creates a 16-digit digest, an optional positive shard
+/// number, then an optional suffix for the check target.
+fn analyzer_target_name(name: &str) -> bool {
+    let name = name.strip_suffix("-check").unwrap_or(name);
+    let stem = match name.split_once("-s") {
+        Some((stem, shard))
+            if !shard.starts_with('0')
+                && shard.bytes().all(|b| b.is_ascii_digit())
+                && shard.parse::<u32>().is_ok() =>
+        {
+            stem
+        }
+        Some(_) => return false,
+        None => name,
+    };
+    stem.len() == 16
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Sweep all shared `rust-analyzer` target directories in `<cache>-ra-targets`
@@ -1281,57 +1374,64 @@ fn sweep_ra_targets_detailed_at(
     };
     let mut per_target = Vec::new();
     let root = ra_target_root(cache_dir);
-    let Ok(entries) = fs::read_dir(&root) else {
+    let Ok(parent) = crate::target_cleanup::Directory::open(&root) else {
         return (total, per_target);
     };
+    let Ok(entries) = parent.entries() else {
+        return (total, per_target);
+    };
+    // Older check targets borrow the primary marker. Inspect them before
+    // expiring their primaries, never delete one on the other's evidence.
+    let mut names: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| analyzer_target_name(name))
+        .collect();
+    names.sort_unstable_by_key(|name| !name.ends_with("-check"));
     let active_canon: HashSet<PathBuf> = active_targets
         .iter()
         .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
         .collect();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !is_real_dir(&path) {
+    let anchored = parent.anchored();
+    for name in names {
+        let path = anchored.join(&name);
+        let reported = root.join(&name);
+        let Ok(opened) = parent.child(&name) else {
+            continue;
+        };
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        let is_active = active_targets.contains(&reported) || active_canon.contains(&canon);
+        let cutoff = || {
+            let last = ra_target_activity(&path)?;
+            let grace = Duration::from_secs(ORPHAN_RA_ORIGIN_GRACE_SECS);
+            let age = if max_age.is_none_or(|age| grace < age)
+                && now.duration_since(last).ok()? >= grace
+                && ra_origin_deleted(&path)
+            {
+                grace
+            } else {
+                max_age?
+            };
+            now.checked_sub(age).filter(|limit| last <= *limit)
+        };
+        if !is_active
+            && let Some(before) = cutoff()
+            && let Some(_locks) = lock_abandoned_ra_target(cache_dir, &path, now)
+            // Updating an existing artifact need not touch the profile's
+            // mtime. Check nested outputs on the same walk that counts bytes.
+            && let Some(bytes) = measure_tree(&path, None, Some(before))
+            && opened.still_named(&path)
+            && cutoff().is_some_and(|limit| limit >= before)
+            && fs::remove_dir_all(&path).is_ok()
+        {
+            total.targets_removed += 1;
+            total.reclaimed_bytes += bytes;
             continue;
         }
-        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let is_active = active_targets.contains(&path) || active_canon.contains(&canon);
-        let last_activity = (!is_active).then(|| ra_target_activity(&path)).flatten();
-        let orphan_deleted = last_activity.is_some_and(|last| {
-            ra_origin_deleted(&path)
-                && now.duration_since(last).unwrap_or_default()
-                    >= Duration::from_secs(ORPHAN_RA_ORIGIN_GRACE_SECS)
-        });
-        let aged_out = max_age.is_some_and(|ma| {
-            last_activity.is_some_and(|last| now.duration_since(last).unwrap_or_default() >= ma)
-        });
-        if !is_active
-            && (orphan_deleted || aged_out)
-            && let Some(_locks) = lock_abandoned_ra_target(cache_dir, &path)
-        {
-            let bytes = disk_bytes(&path);
-            if fs::remove_dir_all(&path).is_ok() {
-                total.targets_removed += 1;
-                total.reclaimed_bytes += bytes;
-                if orphan_deleted {
-                    let check_sibling = PathBuf::from(format!("{}-check", path.display()));
-                    let sib_canon =
-                        fs::canonicalize(&check_sibling).unwrap_or_else(|_| check_sibling.clone());
-                    let sib_active = active_targets.contains(&check_sibling)
-                        || active_canon.contains(&sib_canon);
-                    if !sib_active
-                        && is_real_dir(&check_sibling)
-                        && let Some(_sib_locks) =
-                            lock_abandoned_ra_target(cache_dir, &check_sibling)
-                    {
-                        let sib_bytes = disk_bytes(&check_sibling);
-                        if fs::remove_dir_all(&check_sibling).is_ok() {
-                            total.targets_removed += 1;
-                            total.reclaimed_bytes += sib_bytes;
-                        }
-                    }
-                }
-                continue;
-            }
+        if !opened.still_named(&path) {
+            continue;
         }
         if keep > 0 || inc_max_age.is_some() || ra_inc_max_bytes.is_some() {
             let sub = sweep_target_incremental_bounded_at(
@@ -1343,7 +1443,7 @@ fn sweep_ra_targets_detailed_at(
                 now,
             );
             if sub.remaining_dirs > 0 || sub.removed_dirs > 0 {
-                per_target.push((path, sub.remaining_dirs, sub.remaining_bytes));
+                per_target.push((reported, sub.remaining_dirs, sub.remaining_bytes));
             }
             total.merge(sub);
         }
@@ -1834,6 +1934,13 @@ mod tests {
         dir
     }
 
+    fn write_origin_for_test(path: &Path, origin: &Path) {
+        write_ra_origin(
+            &crate::target_cleanup::Directory::open(path).unwrap(),
+            origin,
+        );
+    }
+
     #[test]
     fn split_crate_hash_matches_rustc_layout() {
         assert_eq!(
@@ -1997,6 +2104,186 @@ mod tests {
         assert!(!d3.exists());
     }
 
+    fn expire_analyzer(cache: &Path, now: SystemTime) -> u64 {
+        sweep_ra_targets_at(
+            cache,
+            &HashSet::new(),
+            0,
+            Duration::ZERO,
+            Some(Duration::from_secs(7 * 86_400)),
+            now,
+        )
+        .targets_removed
+    }
+
+    #[test]
+    fn analyzer_expiry_checks_existing_artifacts_below_stale_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let root = ra_target_root(&cache);
+        let now = SystemTime::now();
+        for (i, child) in [
+            "debug/deps/current.rmeta",
+            "aarch64-unknown-linux-gnu/test/deps/current.rmeta",
+            "bench/build/out/current",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let target = root.join(format!("{i:016x}"));
+            let artifact = target.join(child);
+            fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+            fs::write(&artifact, b"recent").unwrap();
+            for dir in artifact.ancestors().skip(1).take_while(|p| *p != root) {
+                set_mtime(dir, 8 * 86_400, now);
+            }
+        }
+        assert_eq!(expire_analyzer(&cache, now), 0);
+        assert_eq!(
+            expire_analyzer(&cache, now + Duration::from_secs(8 * 86_400)),
+            3
+        );
+    }
+
+    #[test]
+    fn analyzer_expiry_requires_all_profile_locks_even_without_incremental_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let root = ra_target_root(&cache);
+        let mut locks = Vec::new();
+        for (i, name) in [
+            "debug/.cargo-lock",
+            "custom/.cargo-build-lock",
+            "aarch64-unknown-linux-gnu/custom/.cargo-artifact-lock",
+            "aarch64-unknown-linux-gnu/release/.cargo-lock",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = root.join(format!("{i:016x}")).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let lock = File::create(path).unwrap();
+            lock.lock().unwrap();
+            locks.push(lock);
+        }
+        let now = SystemTime::now() + Duration::from_secs(8 * 86_400);
+        assert_eq!(expire_analyzer(&cache, now), 0);
+        drop(locks);
+        assert_eq!(expire_analyzer(&cache, now), 4);
+    }
+
+    #[test]
+    fn analyzer_expiry_respects_the_compilers_own_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let root = ra_target_root(&cache);
+        let inc = root.join("0123456789abcdef-s3/debug/incremental");
+        let time = SystemTime::now();
+        let dir = make_inc_session(&inc, "foo-22222222b", 0, false, time);
+        let lock = File::open(dir.join("s-aaa-bbb.lock")).unwrap();
+        lock.lock_shared().unwrap();
+        let later = time + Duration::from_secs(8 * 86_400);
+        assert_eq!(expire_analyzer(&cache, later), 0);
+        assert!(dir.exists());
+        drop(lock);
+        assert_eq!(expire_analyzer(&cache, later), 1);
+    }
+
+    #[test]
+    fn analyzer_expiry_checks_the_siblings_own_age_and_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let root = ra_target_root(&cache);
+        let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+        for i in 0..3 {
+            let primary = root.join(format!("{i:016x}"));
+            let check = root.join(format!("{i:016x}-check"));
+            fs::create_dir_all(&primary).unwrap();
+            fs::create_dir_all(&check).unwrap();
+            write_origin_for_test(&primary, &tmp.path().join("gone"));
+            if i == 0 {
+                write_origin_for_test(&check, &tmp.path().join("gone"));
+                set_mtime(&check, 5, later);
+            } else if i == 1 {
+                write_origin_for_test(&check, tmp.path());
+            }
+        }
+        assert_eq!(expire_analyzer(&cache, later), 4);
+        assert!(root.join("0000000000000000-check").exists());
+        assert!(root.join("0000000000000001-check").exists());
+        assert!(!root.join("0000000000000002-check").exists());
+    }
+
+    #[test]
+    fn analyzer_expiry_skips_unrelated_names_and_linked_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let root = ra_target_root(&cache);
+        let later = SystemTime::now() + Duration::from_secs(8 * 86_400);
+        let outside = tmp.path().join("elsewhere");
+        fs::create_dir_all(outside.join("1234567890abcdef")).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        assert_eq!(expire_analyzer(&cache, later), 0);
+        fs::remove_file(&root).unwrap();
+        for name in [
+            "manual",
+            "1234567890abcdef-check-check",
+            "1234567890abcdef-s0",
+            "1234567890abcdef-s2-check",
+        ] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        assert_eq!(expire_analyzer(&cache, later), 1);
+        assert!(root.join("manual").is_dir());
+        assert!(!root.join("1234567890abcdef-s2-check").exists());
+    }
+
+    #[test]
+    fn analyzer_expiry_keeps_distinct_cache_names_and_existing_origins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(OsStr::from_bytes(b"jato-\xff"));
+        assert_eq!(
+            ra_target_root(&cache),
+            tmp.path().join(OsStr::from_bytes(b"jato-\xff-ra-targets"))
+        );
+        let dir = tmp.path().join("target");
+        fs::create_dir_all(&dir).unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mark = dir.join(RA_ORIGIN_FILE);
+        for suffix in ["\n", "\r\n"] {
+            fs::write(&mark, format!("{}{suffix}", repo.display())).unwrap();
+            assert!(!ra_origin_deleted(&dir));
+        }
+        let literal = tmp.path().join("repo-with-CR\r");
+        fs::create_dir_all(&literal).unwrap();
+        write_origin_for_test(&dir, &literal);
+        assert!(!ra_origin_deleted(&dir));
+        fs::write(&mark, b"no-such-relative-path").unwrap();
+        assert!(!ra_origin_deleted(&dir));
+    }
+
+    #[test]
+    fn analyzer_expiry_never_follows_an_origin_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("target");
+        fs::create_dir_all(&dir).unwrap();
+        let data = tmp.path().join("existing");
+        fs::write(&data, tmp.path().join("gone").as_os_str().as_bytes()).unwrap();
+        let before = fs::read(&data).unwrap();
+        std::os::unix::fs::symlink(&data, dir.join(RA_ORIGIN_FILE)).unwrap();
+        let deleted = ra_origin_deleted(&dir);
+        write_origin_for_test(&dir, tmp.path());
+        assert_eq!(fs::read(&data).unwrap(), before);
+        assert!(!deleted);
+        assert!(!ra_origin_deleted(&dir));
+    }
+
     #[test]
     fn ra_targets_sweep_removes_abandoned_and_bounds_active() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2085,10 +2372,10 @@ mod tests {
         for d in [&live_target, &gone_target, &gone_check, &fresh_gone] {
             fs::create_dir_all(d.join("debug")).unwrap();
         }
-        write_ra_origin(&live_target, &live_repo);
-        write_ra_origin(&gone_target, &gone_repo);
-        write_ra_origin(&gone_check, &gone_repo);
-        write_ra_origin(&fresh_gone, &gone_repo);
+        write_origin_for_test(&live_target, &live_repo);
+        write_origin_for_test(&gone_target, &gone_repo);
+        write_origin_for_test(&gone_check, &gone_repo);
+        write_origin_for_test(&fresh_gone, &gone_repo);
 
         let now = SystemTime::now();
         // Age `live_target`, `gone_target`, and `gone_check` by 2 hours (< 7d

@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.107
+
+In a private cache, analyzer expiry removed a target with a locked Cargo profile that had no incremental directory. It also removed a recent check target along with its older sibling. Six tests reproduced problems with expiry, origin markers and directory links. Inspect each generated name independently through the open analyzer root. Take existing profile and compiler locks without creating lock files. Check identity and age again after measuring the target.
+
+In the same fixture, 0.22.69 removed 13 targets and four logs behind a directory link. The corrected cleanup removed only the three abandoned targets. The busy targets, unrelated directory, all 16 external logs and the linked target remained. This was a cleanup test in a disposable cache. A separate case with a recent file below old parent directories showed that timestamps at the top alone could still lose a recent build. Require every entry to be old enough on the byte-count walk and keep the target if inspection fails.
+
+A normal query could truncate a file through an existing backend log link. The old probe code removed a directory named for a process and client even if another program had created it. Give each probe a private directory, use an open parent for analyzer state, refuse links for logs and locks, and update state by rename. Include file identity and change time in the capability key for the daemon, running backends and disk. Keep each shim’s previous destination across installs. A second installation and a later uninstall from a different directory now restore the previous link at each destination.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 311 unit tests, 330 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-14 · Jato 0.22.106
 
 In private cache fixtures, replacing an internal directory with a link redirected both capacity eviction and stray cleanup. A linked binary object also passed a whole-build restore when its bytes matched. A single-object restore left a data file at mode 0600 when the caller requested 0700. Open cache directories without following their links. Keep the configured root usable through a link. Check the permissions and the type of each object we read.
