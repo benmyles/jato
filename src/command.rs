@@ -61,7 +61,7 @@ pub(crate) fn poll_until(
 /// in the target list. Retire that list whenever whole records change.
 macro_rules! whole_build_version {
     () => {
-        "v30"
+        "v31"
     };
 }
 
@@ -85,19 +85,19 @@ pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v5
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v8";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v9";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
 pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v3";
 // Old direct plans could fold a configured target link into its
 // physical directory, including in literal build script values.
-pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 12;
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 14;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
 // Other compiler and whole-build records keep their existing meaning.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 13;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 15;
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
 /// Direct diagnostics must track newly included files even in directories
@@ -108,8 +108,8 @@ pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v2";
 // Only records requiring current overrides use these formats.
 // Execution records include the observed toolchain library directory
 // and distinguish a rustup launch from a standalone Cargo.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 14;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 15;
+pub(crate) const TEST_PLAN_EPOCH: u32 = 16;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 17;
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 // Test results include conditional writes, temporary path probes and
@@ -120,9 +120,9 @@ pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
     "jato test result v16"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v31 arm64 open flags"
+    "jato whole test build v32 arm64 open flags"
 } else {
-    "jato whole test build v31"
+    "jato whole test build v32"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -2257,6 +2257,14 @@ pub(crate) fn script_env_deps(printed: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+struct Scripted {
+    under: u16,
+    numbers: Vec<u32>,
+    wrote: Vec<Place>,
+    names: bool,
+    window: observe::ToolWindow,
+}
+
 /// What the compiler commands inside a build relied on and wrote, gathered
 /// from their own records as each one finishes.
 #[derive(Default)]
@@ -2286,7 +2294,9 @@ pub struct Parts {
     /// The commands a build script started, each by the number of the
     /// script, the numbers of the places it examined, the places it wrote
     /// to, and whether what it wrote names where the build is.
-    scripted: Vec<(u16, Vec<u32>, Vec<Place>, bool)>,
+    scripted: Vec<Scripted>,
+    /// Earliest nested compiler to read or search for each generated file.
+    script_reads: HashMap<Place, (observe::ToolWindow, u16)>,
     /// The numbers of the places examined by commands that neither Cargo
     /// started as compilers nor a build script started.
     strayed: HashSet<u32>,
@@ -2396,7 +2406,15 @@ impl Parts {
     /// says whether Cargo started the command itself.
     /// `under` is the number of the build script the command was started
     /// in the doing of, where it was one's.
-    pub fn add(&mut self, manifest: &Manifest, from: &Roots, to: &Roots, cargo: bool, under: u16) {
+    pub fn add(
+        &mut self,
+        manifest: &Manifest,
+        from: &Roots,
+        to: &Roots,
+        cargo: bool,
+        under: u16,
+        window: observe::ToolWindow,
+    ) {
         let place = |root: u8, path: &Path| -> Option<Place> {
             let absolute = from.join(root, path)?;
             let (root, rest) = to.split(&absolute);
@@ -2436,6 +2454,21 @@ impl Parts {
                 lost = true;
                 continue;
             };
+            if !cargo
+                && under != 0
+                && window.before != 0
+                && at.0 == roots::TARGET
+                && (input.state.is_file() || input.state.absent())
+                && Manifest::is_build_script_out_path(&at.1)
+            {
+                let first = self
+                    .script_reads
+                    .entry(at.clone())
+                    .or_insert((window, under));
+                if window.before < first.0.before {
+                    *first = (window, under);
+                }
+            }
             let next = self.numbers.len() as u32;
             let number = *self.numbers.entry(at.clone()).or_insert(next);
             if apart {
@@ -2516,7 +2549,13 @@ impl Parts {
         if apart {
             self.units.push((examined, wrote, names));
         } else if !cargo && under != 0 {
-            self.scripted.push((under, examined, wrote, names));
+            self.scripted.push(Scripted {
+                under,
+                numbers: examined,
+                wrote,
+                names,
+                window,
+            });
         } else {
             self.unplaced |= names;
         }
@@ -5945,6 +5984,27 @@ fn record(
     // time by it or by what it started.
     let mut ours: HashSet<Place> = HashSet::new();
     let mut made_now: HashSet<Place> = HashSet::new();
+    // Only a tool's own completed writes discharge a script's probes.
+    // Build the index once rather than searching all tools for every
+    // temporary object in a native library.
+    let program = |number: u16| {
+        report
+            .programs
+            .get(usize::from(number).wrapping_sub(1))
+            .map(PathBuf::as_path)
+            .unwrap_or(Path::new("build script"))
+    };
+    let mut script_outputs = HashMap::new();
+    if let Some(parts) = parts {
+        for child in &parts.scripted {
+            for place in &child.wrote {
+                let first = script_outputs.entry(place).or_insert(child);
+                if child.window.after < first.window.after {
+                    *first = child;
+                }
+            }
+        }
+    }
     // Programs this run started from inside the target directory.
     let mut started: Vec<(Place, PathBuf)> = Vec::new();
     // The names found in each listed directory. Those that turn out to be
@@ -6206,17 +6266,66 @@ fn record(
                     && access.by.iter().all(|id| {
                         report.programs.get(usize::from(*id).wrapping_sub(1)) == Some(path)
                     })));
+        let temporary = access.wrote != 0
+            && root == roots::TARGET
+            && access.temporary_output(&now)
+            && Manifest::is_build_script_out_path(rel);
         let conditional = (access.tried_removal
             || access.exclusive_create
+            || temporary
             || (access.probed_before_creation() && now.is_err()))
             && !own_metadata
             && !artifacts.contains(access.origin.as_ref().unwrap_or(path));
+        let tool = if !access.by.is_empty() && !script_outputs.is_empty() {
+            script_outputs.get(&(root, rel.to_owned())).copied()
+        } else {
+            None
+        };
+        let mut prior_absence = match tool {
+            Some(child) => child
+                .window
+                .prior_absence(access, path, program(child.under))?,
+            None => false,
+        };
+        if access.written
+            && !access.by.is_empty()
+            && let Some(parts) = parts
+            && !parts.script_reads.is_empty()
+            && let place = (root, rel.to_owned())
+            && let Some((window, script)) = parts.script_reads.get(&place)
+        {
+            let missing = parts
+                .inputs
+                .get(&place)
+                .is_some_and(|(link, state)| link.is_none() && state.absent());
+            prior_absence |= window.input_before_write(access, missing, path, program(*script))?;
+        }
+        if prior_absence {
+            let place = (root, rel.to_owned());
+            conditional_outputs.insert(place.clone());
+            own.insert(place.clone());
+            for script in &access.by {
+                if let Some(did) = scripts_did.get_mut(usize::from(*script).wrapping_sub(1)) {
+                    did.0.push(place.clone());
+                }
+            }
+            manifest.inputs.push(Input {
+                root,
+                path: rel.to_owned(),
+                link: None,
+                state: State::RequiresAbsence,
+            });
+            if !access.written {
+                continue;
+            }
+        }
         if access.written {
-            if conditional
-                || (access.wrote != 0
-                    && access.probed
-                    && access.first < access.made
-                    && now.as_ref().is_ok_and(|m| m.is_file()))
+            if !prior_absence
+                && (conditional
+                    || (access.wrote != 0
+                        && access.probed
+                        && access.first < access.made
+                        && now.as_ref().is_ok_and(|m| m.is_file())))
             {
                 let place = (root, rel.to_owned());
                 let Some(state) = State::before_replacement(store, root, rel, access) else {
@@ -6301,6 +6410,36 @@ fn record(
         }
         if access.removed && (access.kind != Kind::Absent || access.link.is_some()) {
             if carried.contains_key(&(root, rel.to_owned())) {
+                continue;
+            }
+            // A script can make a private directory, ask a compiler to
+            // write there and then remove the entire probe. Keep the
+            // directory's initial absence as a condition. The script's
+            // first touch of this file must follow its compiler's reply.
+            if root == roots::TARGET
+                && Manifest::is_build_script_out_path(rel)
+                && now
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && access.kind == Kind::File
+                && access.link.is_none()
+                && !access.read
+                && !access.executed
+                && !access.stray
+                && !access.own_read
+                && !access.own_wrote
+                && let [script] = access.by.as_slice()
+                && let Some(parent) = rel.parent().map(|p| (root, p.to_owned()))
+                && made_now.contains(&parent)
+                && conditional_outputs.contains(&parent)
+                && let Some(dir) = path.parent().and_then(|p| report.paths.get(p))
+                && dir.wrote == *script
+                && dir.by == access.by
+                && let Some(child) = tool
+                && child.under == *script
+                && child.window.in_scratch_dir(dir)
+                && child.window.after < access.first
+            {
                 continue;
             }
             if conditional || access.read || root == roots::ABSOLUTE {
@@ -6740,11 +6879,11 @@ fn record(
             let place = (input.root, input.path.clone());
             if let Some(&index) = have.get(&place) {
                 let earlier = &mut inputs[index];
-                if matches!(input.state, State::Dir(Some(_)))
+                if matches!(input.state, State::Dir(Some(_)) | State::RequiresAbsence)
                     && (earlier.link != input.link || !earlier.state.merge(&input.state))
                 {
                     return Err(format!(
-                        "inconsistent directory observations of {}",
+                        "inconsistent observations of {}",
                         input.path.display()
                     ));
                 }
@@ -6755,14 +6894,39 @@ fn record(
             Ok(())
         };
         for (place, (link, state)) in &parts.inputs {
-            if conditional_outputs.contains(place) || !was_made(place) {
+            // A tool can search for a header that a later tool writes.
+            // Do not treat that search as a read of a generated file.
+            let mut prior_absence = false;
+            if let Some(writer) = script_outputs.get(place)
+                && let Some((read, script)) = parts.script_reads.get(place)
+                && !read.after_tool(writer.window)
+            {
+                if state.absent() && link.is_none() && !parts.differing.contains(place) {
+                    prior_absence = true;
+                } else if !conditional_outputs.contains(place) || parts.differing.contains(place) {
+                    return Err(format!(
+                        "`{}` replaced a nested compiler input at {}",
+                        program(*script).display(),
+                        roots
+                            .join(place.0, &place.1)
+                            .as_deref()
+                            .unwrap_or(&place.1)
+                            .display()
+                    ));
+                }
+            }
+            if prior_absence || conditional_outputs.contains(place) || !was_made(place) {
                 merge(
                     &mut manifest.inputs,
                     Input {
                         root: place.0,
                         path: place.1.clone(),
                         link: link.clone(),
-                        state: state.clone(),
+                        state: if prior_absence {
+                            State::RequiresAbsence
+                        } else {
+                            state.clone()
+                        },
                     },
                 )?;
             }
@@ -7646,7 +7810,14 @@ fn record(
             let mut inputs: Vec<u32> = examined.iter().filter_map(own_at).collect();
             let mut outputs: Vec<u32> = wrote.iter().filter_map(output_at).collect();
             let mut script_names = false;
-            for (under, numbers, wrote, names) in &parts.scripted {
+            for Scripted {
+                under,
+                numbers,
+                wrote,
+                names,
+                ..
+            } in &parts.scripted
+            {
                 if *under == number {
                     let at = numbers
                         .iter()
@@ -7673,7 +7844,13 @@ fn record(
             ran_now.insert(place);
         }
         // A compiler said to be some script's whose number nobody has.
-        for (under, numbers, _, names) in &parts.scripted {
+        for Scripted {
+            under,
+            numbers,
+            names,
+            ..
+        } in &parts.scripted
+        {
             if *under as usize > report.programs.len() {
                 let at = numbers
                     .iter()

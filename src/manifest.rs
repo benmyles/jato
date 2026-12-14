@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Absent,
-    /// Unlink or exclusive creation observed a free name. Even an
-    /// identical output here would change the result of that operation.
+    /// A script probe, unlink or exclusive create observed a free name.
+    /// An identical output would change the answer to that operation.
     RequiresAbsence,
     /// A directory, and the digest of its entry names if they were read.
     Dir(Option<Digest>),
@@ -53,11 +53,18 @@ impl State {
             return None;
         }
         if access.kind == Kind::Absent {
-            return Some(if access.exclusive_create || access.tried_removal {
-                Self::RequiresAbsence
-            } else {
-                Self::Absent
-            });
+            return Some(
+                if access.exclusive_create
+                    || access.tried_removal
+                    || (root == crate::roots::TARGET
+                        && Manifest::is_build_script_out_path(rel)
+                        && (access.probed_before_creation() || access.removed))
+                {
+                    Self::RequiresAbsence
+                } else {
+                    Self::Absent
+                },
+            );
         }
         if access.tried_removal
             && !access.read
@@ -109,6 +116,12 @@ impl State {
     /// Preserve the listing; conflicting observations cannot be replayed.
     pub fn merge(&mut self, next: &Self) -> bool {
         match (&mut *self, next) {
+            // The parent may need initial absence even where a child
+            // would accept its own, byte-identical output.
+            (Self::Absent, Self::RequiresAbsence) | (Self::RequiresAbsence, Self::Absent) => {
+                *self = Self::RequiresAbsence;
+                true
+            }
             (Self::Dir(left), Self::Dir(right)) if left.is_none() || right.is_none() => {
                 *left = left.or(*right);
                 true
@@ -1671,10 +1684,9 @@ impl Manifest {
     /// recorded as missing: a file in the target directory that a part of
     /// the build looked for, did not find, and then wrote.
     ///
-    /// Build scripts such as `cc-rs` (`flag_check.c`) and `aws-lc-sys`
-    /// (`include/openssl/*.h`) ask `!path.exists()` before they write a
-    /// helper file in `OUT_DIR`. A Cargo that a build script starts, with a
-    /// target directory of its own inside this one, asks the same of what it
+    /// A script's conditional probe in OUT_DIR must still find the name
+    /// free. A Cargo that a build script starts, with a target directory
+    /// of its own inside this one, also looks for files it
     /// keeps there before it writes it (`.rustc_info.json`, a unit's
     /// fingerprint, the program it links into place). A build from nothing
     /// records each as missing and as an output. In a target directory that

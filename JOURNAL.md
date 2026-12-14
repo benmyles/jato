@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.109
+
+The build scripts for anyhow 1.0.104 and aws-lc-sys 0.47.0 removed a compiler’s temporary dep-info or object. A whole build then refused to record. Keep the order of the enclosing script’s observations across nested compiler calls and hits. An object removed after the reply in a new, private scratch directory can be accounted for without accepting a pre-existing probe.
+
+An earlier script could test or read a name before a nested tool replaced it. Even matching final bytes did not preserve that first answer. A successful C header search showed the reverse ordering too. Preserve the original absence and refuse a record when a script destroys an input the compiler read. Exercise prior removal, direct writes, temporary directories and a compiler reading a generated source.
+
+A sweep preview cannot predict every target that will register before a live sweep. Added positive selection by tracked physical target. A private fixture put two build targets and a cache marker beside one expired incremental directory. The first implementation removed all four. Checking the layout, tracked ancestors and lock identities left just the intended directory in both preview and deletion.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 320 unit tests, 351 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.108
 
 An unchanged compiler-only run failed when the target was a link. With a space in the configured path even a whole build could reject its own fingerprint as outside the target. Match Cargo’s spelling for verification and the physical path for locking. In a private Cargo fixture all seven path combinations with whole builds on and off returned the edited value after a backdated change.

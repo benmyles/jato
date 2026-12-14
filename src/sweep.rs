@@ -324,6 +324,14 @@ fn try_session_lock(path: &Path) -> Option<File> {
     (opened.dev() == named.dev() && opened.ino() == named.ino()).then_some(file)
 }
 
+fn lock_still_named(file: &File, path: &Path) -> bool {
+    let Ok(open) = file.metadata() else {
+        return false;
+    };
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && open.dev() == m.dev() && open.ino() == m.ino())
+}
+
 /// Non-blockingly lock `<profile>/.cargo-lock` if it exists. Returns
 /// `(held_lock, busy)`.
 fn try_cargo_profile_lock(profile: &Path) -> (Option<File>, bool) {
@@ -331,16 +339,37 @@ fn try_cargo_profile_lock(profile: &Path) -> (Option<File>, bool) {
     match OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
     {
-        Ok(file) => match file.try_lock() {
-            Ok(()) => (Some(file), false),
-            Err(_) => (None, true),
-        },
+        Ok(file)
+            if file.metadata().is_ok_and(|m| m.is_file())
+                && file.try_lock().is_ok()
+                && lock_still_named(&file, &path) =>
+        {
+            (Some(file), false)
+        }
+        Ok(_) => (None, true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
         Err(_) => (None, true),
     }
+}
+
+/// A target name can itself look like a disambiguated crate. Only a flat
+/// rustc session belongs here. Leave unrecognized trees and links alone.
+fn session_files_only(path: &Path) -> Option<()> {
+    for entry in fs::read_dir(path).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_file()
+            || matches!(
+                entry.file_name().as_bytes(),
+                b"CACHEDIR.TAG" | b".cargo-lock"
+            )
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// Check that a `<crate>-<hash>` directory has no live `-working` session and
@@ -364,16 +393,23 @@ fn lock_finalized_crate_dir(
         let entry = entry.ok()?;
         let name = entry.file_name();
         let bytes = name.as_bytes();
+        if !bytes.starts_with(b"s-") {
+            return None;
+        }
+        if bytes.ends_with(b".lock") {
+            locks.push(try_session_lock(&entry.path())?);
+            continue;
+        }
+        if !entry.file_type().ok()?.is_dir() {
+            return None;
+        }
+        session_files_only(&entry.path())?;
         if bytes.ends_with(b"-working") {
             let cutoff = stale_working_cutoff?;
             let latest = dir_latest_mtime(&entry.path())?;
             if latest >= cutoff {
                 return None;
             }
-        }
-        if bytes.ends_with(b".lock") {
-            let lock = try_session_lock(&entry.path())?;
-            locks.push(lock);
         }
     }
     Some(locks)
@@ -395,6 +431,12 @@ pub(crate) fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
+fn inside_target(path: &Path) -> bool {
+    is_real_dir(path)
+        && fs::symlink_metadata(path.join("CACHEDIR.TAG"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Discover `<target>/<profile>/incremental` and
 /// `<target>/<triple>/<profile>/incremental` directories without crossing
 /// symlinks.
@@ -408,11 +450,11 @@ fn incremental_dirs(target: &Path) -> Vec<PathBuf> {
     };
     for e1 in level1.flatten() {
         let p1 = e1.path();
-        if !is_real_dir(&p1) {
+        if !inside_target(&p1) {
             continue;
         }
         let inc1 = p1.join("incremental");
-        if is_real_dir(&inc1) {
+        if inside_target(&inc1) {
             found.push(inc1);
         }
         let Ok(level2) = fs::read_dir(&p1) else {
@@ -424,7 +466,7 @@ fn incremental_dirs(target: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let inc2 = p2.join("incremental");
-            if is_real_dir(&inc2) {
+            if inside_target(&inc2) && inside_target(&p2) {
                 found.push(inc2);
             }
         }
@@ -1619,6 +1661,139 @@ pub fn measure_targets_storage(paths: &[PathBuf]) -> Vec<TargetStorage> {
     out
 }
 
+/// Resolve the entire request before the first deletion. Hold the selected
+/// directories open so a renamed target never authorizes its replacement.
+#[derive(Default)]
+pub struct SweepTargets {
+    excluded: HashSet<PathBuf>,
+    only: HashMap<PathBuf, crate::target_cleanup::Directory>,
+}
+
+impl SweepTargets {
+    pub fn add(&mut self, canonical: PathBuf, only: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            if only {
+                self.excluded.is_empty()
+            } else {
+                self.only.is_empty()
+            },
+            "cannot mix --only-target and --exclude-target"
+        );
+        if only {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.only.entry(canonical) {
+                let dir = crate::target_cleanup::Directory::open(entry.key())?;
+                entry.insert(dir);
+            }
+        } else {
+            self.excluded.insert(canonical);
+        }
+        Ok(())
+    }
+
+    fn skips(&self, resolved: Option<&PathBuf>) -> bool {
+        if !self.only.is_empty() {
+            return resolved.is_none_or(|p| !self.only.contains_key(p));
+        }
+        !self.excluded.is_empty() && resolved.is_none_or(|p| self.excluded.contains(p))
+    }
+}
+
+/// Measuring shared extents can take a long time. Recheck the
+/// directory and profile lock after that gap.
+struct SweepProfile {
+    profile: crate::target_cleanup::Directory,
+    incremental: crate::target_cleanup::Directory,
+    lock: Option<File>,
+}
+
+impl SweepProfile {
+    fn open(
+        target: &Path,
+        dir: Option<&crate::target_cleanup::Directory>,
+        inc: &Path,
+    ) -> Option<Self> {
+        let parent = inc.parent()?;
+        let profile = if let Some(dir) = dir {
+            let mut parts = parent.strip_prefix(target).ok()?.iter();
+            let mut profile = dir.child(parts.next()?.to_str()?).ok()?;
+            for part in parts {
+                profile = profile.child(part.to_str()?).ok()?;
+            }
+            profile
+        } else {
+            crate::target_cleanup::Directory::open(parent).ok()?
+        };
+        let incremental = profile.child("incremental").ok()?;
+        let (lock, busy) = try_cargo_profile_lock(&profile.anchored());
+        if busy || (dir.is_some() && lock.is_none()) {
+            return None;
+        }
+        let profile = Self {
+            profile,
+            incremental,
+            lock,
+        };
+        profile.still_named(inc).then_some(profile)
+    }
+
+    fn still_named(&self, inc: &Path) -> bool {
+        let Some(parent) = inc.parent() else {
+            return false;
+        };
+        let path = self.profile.anchored().join(".cargo-lock");
+        self.profile.still_named(parent)
+            && self.incremental.still_named(inc)
+            && match &self.lock {
+                Some(lock) => lock_still_named(lock, &path),
+                None => fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            }
+    }
+}
+
+struct SweepCandidate {
+    path: PathBuf,
+    bytes: u64,
+    stamp: crate::observe::Stamp,
+    mtime: SystemTime,
+    _locks: Vec<File>,
+}
+
+impl SweepCandidate {
+    fn lock(
+        path: &Path,
+        bytes: u64,
+        mtime: SystemTime,
+        cutoff: Option<SystemTime>,
+    ) -> Option<Self> {
+        let stamp = crate::observe::Stamp::of(&fs::symlink_metadata(path).ok()?);
+        let locks = lock_finalized_crate_dir(path, cutoff)?;
+        let candidate = Self {
+            path: path.to_owned(),
+            bytes,
+            stamp,
+            mtime,
+            _locks: locks,
+        };
+        candidate.unchanged(path).then_some(candidate)
+    }
+    fn unchanged(&self, path: &Path) -> bool {
+        dir_latest_mtime(path) == Some(self.mtime)
+            && fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && crate::observe::Stamp::of(&m) == self.stamp)
+    }
+    fn remove(&self, profile: &SweepProfile) -> bool {
+        let Some(inc) = self.path.parent() else {
+            return false;
+        };
+        let Some(name) = self.path.file_name() else {
+            return false;
+        };
+        let path = profile.incremental.anchored().join(name);
+        profile.still_named(inc) && self.unchanged(&path) && fs::remove_dir_all(path).is_ok()
+    }
+}
+
 /// Sweep idle incremental directories across all tracked targets on demand
 /// (`jato sweep [--dry-run] [--json]`). Skips any target whose `targets.lock`
 /// or `.cargo-lock` is held, and skips any crate directory whose session lock
@@ -1626,12 +1801,12 @@ pub fn measure_targets_storage(paths: &[PathBuf]) -> Vec<TargetStorage> {
 pub fn sweep_tracked_targets(
     store: &mut crate::cas::Store,
     dry_run: bool,
-    excluded: &HashSet<PathBuf>,
+    selection: &SweepTargets,
 ) -> anyhow::Result<SweepReport> {
     sweep_tracked_targets_at(
         store,
         dry_run,
-        excluded,
+        selection,
         keep_incremental(),
         incremental_grace(),
         incremental_max_age(),
@@ -1645,7 +1820,7 @@ pub fn sweep_tracked_targets(
 pub(crate) fn sweep_tracked_targets_at(
     store: &mut crate::cas::Store,
     dry_run: bool,
-    excluded: &HashSet<PathBuf>,
+    selection: &SweepTargets,
     keep: usize,
     grace: Duration,
     max_age: Option<Duration>,
@@ -1653,7 +1828,32 @@ pub(crate) fn sweep_tracked_targets_at(
     ra_max_bytes: Option<u64>,
     now: SystemTime,
 ) -> anyhow::Result<SweepReport> {
-    let paths = store.tracked_target_paths()?;
+    let paths: Vec<_> = store
+        .tracked_target_paths()?
+        .into_iter()
+        .map(|path| {
+            let resolved = fs::canonicalize(&path).ok();
+            (path, resolved)
+        })
+        .collect();
+    let known: HashSet<_> = paths.iter().filter_map(|(_, p)| p.as_deref()).collect();
+    // A nested target can be a candidate itself or lie anywhere below
+    // it, even when empty and without Cargo's directory marker.
+    let protected: HashSet<_> = known
+        .iter()
+        .copied()
+        .chain(selection.excluded.iter().map(PathBuf::as_path))
+        .flat_map(Path::ancestors)
+        .collect();
+    let limited = !selection.only.is_empty();
+    for (path, dir) in &selection.only {
+        anyhow::ensure!(
+            known.contains(path.as_path()),
+            "not a tracked target: {}",
+            path.display()
+        );
+        anyhow::ensure!(dir.still_named(path), "target changed: {}", path.display());
+    }
     let cache_dir = store.dir.clone();
     let ra_root = ra_target_root(&cache_dir);
     let ra_root_canon = fs::canonicalize(&ra_root).unwrap_or(ra_root);
@@ -1662,11 +1862,10 @@ pub(crate) fn sweep_tracked_targets_at(
     const USAGE_BATCH: usize = 64;
     let mut usage = Vec::new();
 
-    for path in paths {
+    for (path, resolved) in &paths {
         // A live program need not own a build lock. Honor explicit
-        // exclusions before opening any lock or scanning a profile.
-        let resolved = fs::canonicalize(&path);
-        if !excluded.is_empty() && resolved.as_ref().ok().is_none_or(|p| excluded.contains(p)) {
+        // limits before opening any lock or scanning a profile.
+        if selection.skips(resolved.as_ref()) {
             entries.push(TargetSweepEntry {
                 path: path.display().to_string(),
                 skipped_excluded: true,
@@ -1674,7 +1873,7 @@ pub(crate) fn sweep_tracked_targets_at(
             });
             continue;
         }
-        let canon = resolved.unwrap_or_else(|_| path.clone());
+        let canon = resolved.as_ref().unwrap_or(path);
         let effective_max_bytes = if canon.starts_with(&ra_root_canon) {
             ra_max_bytes
         } else {
@@ -1693,22 +1892,24 @@ pub(crate) fn sweep_tracked_targets_at(
             continue;
         };
 
-        let inc_roots = incremental_dirs(&path);
-        let mut profile_locks = Vec::new();
-        let mut any_profile_busy = false;
+        let selected = selection.only.get(canon);
+        let mut inc_roots = incremental_dirs(canon);
+        // A separate target directly below this one can look just like
+        // a triple. It has its own lock and selection.
+        inc_roots.retain(|inc| {
+            !inc.ancestors()
+                .take_while(|p| *p != canon)
+                .any(|p| known.contains(p))
+        });
+        let mut profiles = HashMap::new();
         for inc in &inc_roots {
-            if let Some(profile) = inc.parent() {
-                let (lock, busy) = try_cargo_profile_lock(profile);
-                if busy {
-                    any_profile_busy = true;
-                    break;
-                }
-                if let Some(f) = lock {
-                    profile_locks.push(f);
-                }
-            }
+            let Some(profile) = SweepProfile::open(canon, selected, inc) else {
+                break;
+            };
+            profiles.insert(inc.as_path(), profile);
         }
-        if any_profile_busy {
+        if profiles.len() != inc_roots.len() || selected.is_some_and(|dir| !dir.still_named(canon))
+        {
             entries.push(TargetSweepEntry {
                 path: path.display().to_string(),
                 skipped_busy: true,
@@ -1717,7 +1918,7 @@ pub(crate) fn sweep_tracked_targets_at(
             continue;
         }
 
-        let mut to_remove: Vec<(PathBuf, u64, Vec<File>)> = Vec::new();
+        let mut to_remove = Vec::new();
         let mut evictable: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         let mut remaining_dirs = 0u64;
         let mut remaining_bytes = 0u64;
@@ -1730,7 +1931,7 @@ pub(crate) fn sweep_tracked_targets_at(
             let mut groups: HashMap<String, Vec<(SystemTime, PathBuf)>> = HashMap::new();
             for entry in read.flatten() {
                 let dir_path = entry.path();
-                if !is_real_dir(&dir_path) {
+                if protected.contains(dir_path.as_path()) || !is_real_dir(&dir_path) {
                     continue;
                 }
                 let name = entry.file_name();
@@ -1755,10 +1956,10 @@ pub(crate) fn sweep_tracked_targets_at(
                     let excess = keep > 0 && idx >= keep;
                     let bytes = disk_bytes(&dir_path);
                     if !in_grace && (excess || aged_out) {
-                        if let Some(locks) =
-                            lock_finalized_crate_dir(&dir_path, stale_working_cutoff)
+                        if let Some(candidate) =
+                            SweepCandidate::lock(&dir_path, bytes, mtime, stale_working_cutoff)
                         {
-                            to_remove.push((dir_path, bytes, locks));
+                            to_remove.push(candidate);
                             continue;
                         }
                         skipped_locked_dirs += 1;
@@ -1779,25 +1980,27 @@ pub(crate) fn sweep_tracked_targets_at(
             && !evictable.is_empty()
         {
             evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-            for (_, bytes, dir_path) in evictable {
+            for (mtime, bytes, dir_path) in evictable {
                 if remaining_bytes <= cap {
                     break;
                 }
-                if let Some(locks) = lock_finalized_crate_dir(&dir_path, stale_working_cutoff) {
+                if let Some(candidate) =
+                    SweepCandidate::lock(&dir_path, bytes, mtime, stale_working_cutoff)
+                {
                     remaining_dirs = remaining_dirs.saturating_sub(1);
                     remaining_bytes = remaining_bytes.saturating_sub(bytes);
-                    to_remove.push((dir_path, bytes, locks));
+                    to_remove.push(candidate);
                 } else {
                     skipped_locked_dirs += 1;
                 }
             }
         }
 
-        let candidate_paths: Vec<PathBuf> = to_remove.iter().map(|(p, _, _)| p.clone()).collect();
-        let logical_bytes: u64 = to_remove.iter().map(|(_, b, _)| *b).sum();
-        let exclusive_bytes = if candidate_paths.is_empty() {
+        let candidate_paths: Vec<PathBuf> = to_remove.iter().map(|c| c.path.clone()).collect();
+        let logical_bytes: u64 = to_remove.iter().map(|c| c.bytes).sum();
+        let mut exclusive_bytes = if candidate_paths.is_empty() {
             Some(0)
-        } else if is_btrfs(&path) {
+        } else if is_btrfs(canon) {
             measure_paths_btrfs_du(&candidate_paths).map(|(_, excl, _)| excl)
         } else {
             Some(logical_bytes)
@@ -1806,16 +2009,28 @@ pub(crate) fn sweep_tracked_targets_at(
         let mut dirs_count = to_remove.len() as u64;
         let mut reported_logical = logical_bytes;
         if !dry_run {
-            sweep_leaked_time_probes(&path, now);
+            if !limited {
+                sweep_leaked_time_probes(canon, now);
+            }
             let mut actual_removed = 0u64;
             let mut actual_bytes = 0u64;
-            for (dir_path, bytes, _session_locks) in to_remove {
-                if fs::remove_dir_all(&dir_path).is_ok() {
+            for candidate in to_remove {
+                let removed = selected.is_none_or(|dir| dir.still_named(canon))
+                    && candidate
+                        .path
+                        .parent()
+                        .and_then(|inc| profiles.get(inc))
+                        .is_some_and(|profile| candidate.remove(profile));
+                if removed {
                     actual_removed += 1;
-                    actual_bytes = actual_bytes.saturating_add(bytes);
+                    actual_bytes = actual_bytes.saturating_add(candidate.bytes);
                 } else {
+                    skipped_locked_dirs += 1;
                     remaining_dirs += 1;
-                    remaining_bytes = remaining_bytes.saturating_add(bytes);
+                    remaining_bytes = remaining_bytes.saturating_add(candidate.bytes);
+                    // The measurement for the complete set no longer
+                    // describes the subset actually removed.
+                    exclusive_bytes = None;
                 }
             }
             dirs_count = actual_removed;
@@ -1824,11 +2039,11 @@ pub(crate) fn sweep_tracked_targets_at(
                 store.count("incremental_swept_dirs", actual_removed);
                 store.count("incremental_swept_bytes", actual_bytes);
             }
-            if let Some(row) = store.measure_swept_target(&canon, remaining_dirs, remaining_bytes) {
+            if let Some(row) = store.measure_swept_target(canon, remaining_dirs, remaining_bytes) {
                 usage.push(row);
             }
         }
-        drop(profile_locks);
+        drop(profiles);
         drop(target_lock);
         // Do not make a build wait for the sweep's bookkeeping. The
         // files are already gone and the surviving sizes are only hints.
@@ -1852,7 +2067,7 @@ pub(crate) fn sweep_tracked_targets_at(
 
     store.record_swept_targets(&usage);
     #[cfg(target_os = "linux")]
-    if !dry_run {
+    if !dry_run && !limited {
         crate::diag::OVERLAYS.prune(&cache_dir, None);
         crate::direct_test::overlays().prune(&cache_dir, None);
     }
@@ -1880,7 +2095,11 @@ pub(crate) fn sweep_tracked_targets_at(
 
     Ok(SweepReport {
         #[cfg(target_os = "linux")]
-        scratch_caches: crate::scratch::maintain(store, dry_run, false),
+        scratch_caches: if limited {
+            Vec::new()
+        } else {
+            crate::scratch::maintain(store, dry_run, false)
+        },
         dry_run,
         targets: entries,
         total_dirs,
@@ -1941,6 +2160,102 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_target_selected_for_sweeping_cannot_be_replaced_during_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = crate::cas::Store::at(tmp.path().join("cache")).unwrap();
+        let target = tmp.path().canonicalize().unwrap().join("target");
+        fs::create_dir_all(&target).unwrap();
+        store.record_target_swept(&target, 1, 1024);
+        let mut selection = SweepTargets::default();
+        selection.add(target.clone(), true).unwrap();
+        fs::rename(&target, tmp.path().join("old")).unwrap();
+        let inc = target.join("debug/incremental");
+        let new = make_inc_session(&inc, "unit-00000001a", 86400, false, SystemTime::now());
+        fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+        for dry in [true, false] {
+            assert!(sweep_tracked_targets(&mut store, dry, &selection).is_err());
+            assert!(new.exists());
+        }
+    }
+
+    #[test]
+    fn a_sweep_rechecks_locked_directories_after_measuring_shared_extents() {
+        for change in [
+            "session",
+            "profile",
+            "lock",
+            "crate",
+            "incremental",
+            "working",
+            "mtime",
+            "unchanged",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().canonicalize().unwrap();
+            let root = crate::target_cleanup::Directory::open(&target).unwrap();
+            let inc = target.join("cross/debug/incremental");
+            let now = SystemTime::now();
+            let path = make_inc_session(&inc, "probe-00000001a", 86400, false, now);
+            let cargo_lock = target.join("cross/debug/.cargo-lock");
+            fs::write(&cargo_lock, b"").unwrap();
+            let profile = SweepProfile::open(&target, Some(&root), &inc).unwrap();
+            let candidate =
+                SweepCandidate::lock(&path, 123, dir_latest_mtime(&path).unwrap(), None).unwrap();
+            let replace = |file: &Path| {
+                fs::rename(file, target.join("old-lock")).unwrap();
+                fs::write(file, b"").unwrap();
+            };
+            match change {
+                "session" => replace(&path.join("s-aaa-bbb.lock")),
+                "profile" | "incremental" | "crate" => {
+                    let old = match change {
+                        "profile" => inc.parent().unwrap(),
+                        "incremental" => &inc,
+                        _ => &path,
+                    };
+                    fs::rename(old, target.join("old-tree")).unwrap();
+                    make_inc_session(&inc, "probe-00000001a", 86400, false, now);
+                    if change == "profile" {
+                        fs::write(&cargo_lock, b"").unwrap();
+                    }
+                }
+                "lock" => replace(&cargo_lock),
+                "working" => fs::create_dir(path.join("s-next-abc-working")).unwrap(),
+                "mtime" => set_mtime(&path.join("s-aaa-bbb-finalhash"), 0, now),
+                _ => (),
+            }
+            let removed = candidate.remove(&profile);
+            assert_eq!(removed, change == "unchanged", "{change}");
+            assert_eq!(path.exists(), !removed, "{change}");
+        }
+    }
+
+    #[test]
+    fn only_target_requires_a_regular_existing_profile_lock() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().canonicalize().unwrap();
+        let root = crate::target_cleanup::Directory::open(&target).unwrap();
+        let inc = target.join("debug/incremental");
+        fs::create_dir_all(&inc).unwrap();
+        let check = || SweepProfile::open(&target, Some(&root), &inc);
+        let lock = target.join("debug/.cargo-lock");
+        assert!(check().is_none());
+        assert!(!lock.exists());
+        let other = target.join("other");
+        fs::write(&other, b"").unwrap();
+        symlink(&other, &lock).unwrap();
+        assert!(check().is_none());
+        fs::remove_file(&lock).unwrap();
+        let fifo = std::ffi::CString::new(lock.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated name in this test's temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(check().is_none());
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, b"").unwrap();
+        assert!(check().is_some());
+    }
     #[test]
     fn split_crate_hash_matches_rustc_layout() {
         assert_eq!(
@@ -2743,12 +3058,77 @@ mod tests {
                 .unwrap_or(0)
         };
         let before = writes(&store);
-        let preview = sweep_tracked_targets(&mut store, true, &HashSet::new()).unwrap();
+        let preview = sweep_tracked_targets(&mut store, true, &SweepTargets::default()).unwrap();
         assert_eq!(preview.targets.len(), 65);
         assert_eq!(writes(&store), before);
-        let report = sweep_tracked_targets(&mut store, false, &HashSet::new()).unwrap();
+        let report = sweep_tracked_targets(&mut store, false, &SweepTargets::default()).unwrap();
         assert_eq!(report.targets.len(), 65);
         assert_eq!(writes(&store) - before, 2);
+    }
+
+    #[test]
+    fn incremental_cleanup_leaves_nested_targets_and_unrelated_files_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = crate::cas::Store::at(tmp.path().join("cache")).unwrap();
+        let target = tmp.path().canonicalize().unwrap().join("target");
+        let inc = target.join("debug/incremental");
+        let now = SystemTime::now();
+        let age = 7200;
+        let eligible = make_inc_session(&inc, "idle-00000001a", age, false, now);
+        let marker = inc.join("other-00000001a");
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("CACHEDIR.TAG"), b"").unwrap();
+        let nested = make_inc_session(&inc, "next-00000001a", age, false, now);
+        let extra = nested.join("s-aaa-bbb-finalhash/project");
+        fs::create_dir(&extra).unwrap();
+        let empty = inc.join("empty-00000001a");
+        fs::create_dir(&empty).unwrap();
+        for path in [
+            marker.join("CACHEDIR.TAG"),
+            marker.clone(),
+            extra.parent().unwrap().to_owned(),
+            empty.clone(),
+        ] {
+            set_mtime(&path, age, now);
+        }
+        fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+        for root in [&target, &empty, &extra] {
+            store.record_target_swept(root, 1, 1024);
+        }
+        store.flush();
+        let mut selected = SweepTargets::default();
+        selected.add(target.clone(), true).unwrap();
+        for preview in [true, false] {
+            let report = sweep_tracked_targets_at(
+                &mut store,
+                preview,
+                &selected,
+                1,
+                Duration::ZERO,
+                Some(Duration::from_secs(3600)),
+                Some(1),
+                None,
+                now,
+            )
+            .unwrap();
+            assert_eq!(report.total_dirs, 1);
+            assert_eq!(eligible.exists(), preview);
+            assert!(empty.is_dir() && extra.is_dir() && marker.is_dir());
+        }
+        // Unregistered contents must also survive the automatic pass.
+        fs::write(empty.join("unrelated"), b"").unwrap();
+        set_mtime(&empty.join("unrelated"), age, now);
+        set_mtime(&empty, age, now);
+        let summary = sweep_target_incremental_bounded_at(
+            &target,
+            1,
+            Duration::ZERO,
+            Some(Duration::from_secs(3600)),
+            Some(1),
+            now,
+        );
+        assert_eq!(summary.removed_dirs, 0);
+        assert!(empty.join("unrelated").exists() && extra.is_dir() && marker.is_dir());
     }
 
     #[test]
@@ -2772,7 +3152,7 @@ mod tests {
             let report = sweep_tracked_targets_at(
                 &mut store,
                 preview,
-                &HashSet::new(),
+                &SweepTargets::default(),
                 1,
                 Duration::ZERO,
                 Some(Duration::from_secs(3600)),
@@ -2815,7 +3195,7 @@ mod tests {
         let dry = sweep_tracked_targets_at(
             &mut store,
             true,
-            &HashSet::new(),
+            &SweepTargets::default(),
             2,
             Duration::from_secs(3600),
             Some(Duration::from_secs(18 * 3600)),
@@ -2838,7 +3218,7 @@ mod tests {
         let live = sweep_tracked_targets_at(
             &mut store,
             false,
-            &HashSet::new(),
+            &SweepTargets::default(),
             2,
             Duration::from_secs(3600),
             Some(Duration::from_secs(18 * 3600)),

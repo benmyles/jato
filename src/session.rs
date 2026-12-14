@@ -443,10 +443,17 @@ impl Server {
         }
     }
 
-    fn used(&self, from: &Roots, manifest: &crate::manifest::Manifest, cargo: bool, under: u16) {
+    fn used(
+        &self,
+        from: &Roots,
+        manifest: &crate::manifest::Manifest,
+        cargo: bool,
+        under: u16,
+        window: observe::ToolWindow,
+    ) {
         if let Mode::Watched { parts, .. } = &self.mode {
             let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
-            parts.add(manifest, from, &self.roots, cargo, under);
+            parts.add(manifest, from, &self.roots, cargo, under, window);
         }
     }
 
@@ -463,19 +470,35 @@ impl Server {
         }
     }
 
-    fn note_script_child(
+    fn used_unit(
         &self,
-        script_pid: u32,
-        manifest: crate::manifest::Manifest,
-        roots: Roots,
+        job: &Job,
+        manifest: &crate::manifest::Manifest,
+        cargo: bool,
+        under: u16,
+        script: Option<(u32, u16)>,
+        before: u64,
     ) {
-        let mut map = self
-            .script_children
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(children) = map.get_mut(&script_pid) {
-            children.parts.push((manifest, roots));
+        let window = match &self.mode {
+            Mode::Watched { scopes, .. } if before != 0 => observe::ToolWindow {
+                before,
+                after: scopes.events(),
+            },
+            _ => Default::default(),
+        };
+        if let Some((pid, _)) = script {
+            let mut map = self
+                .script_children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(children) = map.get_mut(&pid) {
+                children
+                    .parts
+                    .push((manifest.clone(), job.roots.clone(), window));
+            }
         }
+        self.used(&job.roots, manifest, cargo, under, window);
+        self.note_exec_target(job, manifest, cargo);
     }
 
     /// Whether the process that started `pid` is Cargo: runs a program
@@ -585,15 +608,24 @@ impl Server {
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         };
         let recipe = crate::scripts_cache::script_recipe(&req, &script_roots, &binary_digest);
-        let under = match &self.mode {
-            Mode::Watched { scopes, .. } => scopes.under_program(pid),
-            Mode::Unwatched { .. } => 0,
+        let (under, before) = match &self.mode {
+            Mode::Watched { scopes, .. } => (scopes.under_program(pid), scopes.events()),
+            Mode::Unwatched { .. } => (0, 0),
         };
         if let Ok(Some((outcome, manifest))) =
             crate::scripts_cache::lookup(&req, &script_roots, &recipe, &mut store)
         {
             if let Mode::Watched { scopes, .. } = &self.mode {
-                self.used(&script_roots, &manifest, false, under);
+                self.used(
+                    &script_roots,
+                    &manifest,
+                    false,
+                    under,
+                    observe::ToolWindow {
+                        before,
+                        after: scopes.events(),
+                    },
+                );
                 scopes.finish_script_process(pid);
             }
             self.return_store(store);
@@ -754,6 +786,12 @@ impl Server {
             (Mode::Watched { scopes, .. }, None) if !cargo => scopes.under_program(pid),
             _ => 0,
         };
+        let before = match &self.mode {
+            Mode::Watched { scopes, .. } if under != 0 || enclosing_script.is_some() => {
+                scopes.events()
+            }
+            _ => 0,
+        };
         let request = Request {
             program,
             args,
@@ -827,11 +865,7 @@ impl Server {
             (lock, found) = command::before_running(&job, &mut store, &recipe);
         }
         if let Some((outcome, manifest)) = found {
-            if let Some((script_pid, _)) = enclosing_script {
-                self.note_script_child(script_pid, manifest.clone(), job.roots.clone());
-            }
-            self.used(&job.roots, &manifest, cargo, under);
-            self.note_exec_target(&job, &manifest, cargo);
+            self.used_unit(&job, &manifest, cargo, under, enclosing_script, before);
             self.return_store(store);
             return reply(stream, &outcome).map_err(Into::into);
         }
@@ -931,15 +965,14 @@ impl Server {
                     let recorded =
                         match command::finish(&job, &mut store, &recipe, &ran, &report, None) {
                             Ok(manifest) => {
-                                if let Some((script_pid, _)) = enclosing_script {
-                                    self.note_script_child(
-                                        script_pid,
-                                        manifest.clone(),
-                                        job.roots.clone(),
-                                    );
-                                }
-                                self.used(&job.roots, &manifest, cargo, under);
-                                self.note_exec_target(&job, &manifest, cargo);
+                                self.used_unit(
+                                    &job,
+                                    &manifest,
+                                    cargo,
+                                    under,
+                                    enclosing_script,
+                                    before,
+                                );
                                 Some((report, manifest))
                             }
                             Err(why) => {
@@ -956,15 +989,14 @@ impl Server {
                     let recorded =
                         match command::finish(&job, &mut store, &recipe, &ran, &report, None) {
                             Ok(manifest) => {
-                                if let Some((script_pid, _)) = enclosing_script {
-                                    self.note_script_child(
-                                        script_pid,
-                                        manifest.clone(),
-                                        job.roots.clone(),
-                                    );
-                                }
-                                self.used(&job.roots, &manifest, cargo, under);
-                                self.note_exec_target(&job, &manifest, cargo);
+                                self.used_unit(
+                                    &job,
+                                    &manifest,
+                                    cargo,
+                                    under,
+                                    enclosing_script,
+                                    before,
+                                );
                                 Some((report, manifest))
                             }
                             // A build goes on after a command that failed where

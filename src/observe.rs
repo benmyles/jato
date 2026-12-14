@@ -167,7 +167,92 @@ pub struct Access {
     pub made: u64,
 }
 
+/// The observer's event counter on either side of a nested compiler,
+/// including one answered from the cache. The enclosing script waits
+/// for its reply. Events inside the interval have no known order
+/// relative to the compiler's own observations.
+#[derive(Clone, Copy, Default)]
+pub struct ToolWindow {
+    pub before: u64,
+    pub after: u64,
+}
+
+impl ToolWindow {
+    /// Only an earlier, completed tool can supply another one's input.
+    pub fn after_tool(self, writer: Self) -> bool {
+        writer.after != 0 && writer.after < self.before
+    }
+
+    pub fn after_creation(self, access: &Access) -> bool {
+        access.created && access.made != 0 && access.made <= self.before
+    }
+
+    /// A nested tool can overwrite a name that its parent had already
+    /// examined. Only a use strictly after the reply can be attributed
+    /// to this output. A prior creation by the parent has its own guard.
+    pub fn prior_absence(
+        self,
+        access: &Access,
+        path: &Path,
+        script: &Path,
+    ) -> Result<bool, String> {
+        if (self.after != 0 && access.first > self.after) || self.after_creation(access) {
+            return Ok(false);
+        }
+        if access.kind == Kind::Absent && access.link.is_none() && !access.appeared {
+            return Ok(true);
+        }
+        Err(format!(
+            "`{}` examined {} before a nested compiler replaced it",
+            script.display(),
+            path.display()
+        ))
+    }
+
+    /// A search such as __has_include can find nothing and still
+    /// succeed. Generating that header later cannot hide the search.
+    pub fn input_before_write(
+        self,
+        access: &Access,
+        missing: bool,
+        path: &Path,
+        script: &Path,
+    ) -> Result<bool, String> {
+        if self.after_creation(access) {
+            return Ok(false);
+        }
+        if missing && self.after != 0 && self.after < access.made && access.link.is_none() {
+            return Ok(true);
+        }
+        Err(format!(
+            "`{}` replaced a nested compiler input at {}",
+            script.display(),
+            path.display()
+        ))
+    }
+
+    pub fn in_scratch_dir(self, dir: &Access) -> bool {
+        dir.kind == Kind::Absent
+            && dir.link.is_none()
+            && dir.written
+            && self.after_creation(dir)
+            && dir.exclusive_create
+            && dir.removed
+            && !dir.appeared
+    }
+}
+
 impl Access {
+    /// A script can create a file without probing it, then remove it.
+    /// A hit must not leave an earlier file at that name.
+    pub fn temporary_output(&self, now: &std::io::Result<std::fs::Metadata>) -> bool {
+        self.created
+            && self.removed
+            && now
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
     /// A caller can test a name, create a temporary file there and
     /// remove it. The answer still depends on the initial absence.
     pub fn probed_before_creation(&self) -> bool {
@@ -2922,6 +3007,10 @@ mod imp {
     pub struct Scopes(Arc<Mutex<State>>);
 
     impl Scopes {
+        pub fn events(&self) -> u64 {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).events
+        }
+
         /// From now on, record what the descendants of `root` do apart
         /// from the rest of the command.
         pub fn begin(&self, root: u32, config: Config) {
@@ -3438,6 +3527,9 @@ mod imp {
     #[derive(Clone)]
     pub struct Scopes;
     impl Scopes {
+        pub fn events(&self) -> u64 {
+            0
+        }
         pub fn begin(&self, _: u32, _: Config) {}
         pub fn begin_script(&self, _: u32, _: Config, _: u16) {}
         pub fn own_program(&self, _: u32) -> bool {

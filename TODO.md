@@ -3,7 +3,10 @@
 ## Unreleased
 
 - [x] Capture the first build script when Cargo creates a new target below a link or a parent component.
-- [ ] Measure the cost of temporary compiler probes inside build scripts, including a script which removes the object or dep-info.
+- [x] Record temporary probes from anyhow and aws-lc-sys when the script removes the compiler output inside its own scratch directory. Test the original lookup before generation, including a successful missing-header search and cleanup of an older object.
+- [x] Limit an explicit incremental sweep to named tracked targets. Protect nested targets, locked or replaced directories and unrelated cache trees.
+- [ ] Measure whole-build hits after the first persistent-target repeat of scripts that generate conditional headers. Separate the first changed condition from warmed edits.
+- [ ] Measure time spent finding, validating and measuring idle sessions in an explicit sweep limited to a large target.
 - [x] Follow macro expansion spans for file diagnostics. Keep the original error and the position of the selected call.
 - [x] Recheck linked and escaped target paths under the right lock. Finish compiler-only retries, check v18 targets and reject redirected fingerprint removal.
 - [x] Keep a build script’s canonical output directory distinct from the path Cargo supplied, including when the configured link moves before the next build.

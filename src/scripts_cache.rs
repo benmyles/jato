@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v14 arm64 open flags"
+    "jato build script v15 arm64 open flags"
 } else {
-    "jato build script v14"
+    "jato build script v15"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -163,7 +163,7 @@ pub struct ScriptRequest {
 
 #[derive(Default)]
 pub struct ScriptChildren {
-    pub parts: Vec<(Manifest, Roots)>,
+    pub parts: Vec<(Manifest, Roots, observe::ToolWindow)>,
 }
 
 /// Environment variables included in a build script's recipe key.
@@ -352,7 +352,7 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
 /// it. A compiler plan needs the script's original inputs even when its only
 /// output was a rustc-env directive. Eviction simply makes Cargo run again.
 fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v2");
+    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v3");
     field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
     field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
     Some(*hash.finalize().as_bytes())
@@ -594,18 +594,35 @@ pub fn record(
     let mut child_inputs: HashMap<Place, (Option<Vec<u8>>, State)> = HashMap::new();
     let mut child_which: HashSet<Vec<u8>> = HashSet::new();
     let mut child_pins: BTreeSet<Place> = BTreeSet::new();
-    for (child_manifest, child_roots) in &children.parts {
-        let translate = |root: u8, path: &Path| -> Option<Place> {
-            let abs = child_roots.join(root, path)?;
-            let (r, rel) = roots.split(&abs);
-            Some((r, rel.to_owned()))
-        };
+    let mut prior_absence = HashSet::new();
+    let mut scratch_outputs = HashSet::new();
+    let mut first_writes = HashMap::new();
+    for (child_manifest, child_roots, window) in &children.parts {
         for out in &child_manifest.outputs {
             let Some(abs) = child_roots.join(out.root, &out.path) else {
                 return Err("child compiler output could not be located".into());
             };
             let (r, rel) = roots.split(&abs);
             let place = (r, rel.to_owned());
+            let first = first_writes.entry(place.clone()).or_insert(*window);
+            if window.after < first.after {
+                *first = *window;
+            }
+            if let Some(access) = report.paths.get(&abs) {
+                if window.prior_absence(access, &abs, &req.binary)? {
+                    prior_absence.insert(place.clone());
+                } else if access.removed
+                    && window.after != 0
+                    && window.after < access.first
+                    && access.kind == Kind::File
+                    && access.link.is_none()
+                    && in_out_dir(&abs)
+                    && let Some(parent) = abs.parent().and_then(|p| report.paths.get(p))
+                    && window.in_scratch_dir(parent)
+                {
+                    scratch_outputs.insert(place.clone());
+                }
+            }
             record_made(place.clone());
             if abs.is_file() {
                 if !in_out_dir(&abs) {
@@ -619,10 +636,14 @@ pub fn record(
                 }
             }
         }
+    }
+    for (child_manifest, child_roots, window) in &children.parts {
         for input in &child_manifest.inputs {
-            let Some(place) = translate(input.root, &input.path) else {
+            let Some(abs) = child_roots.join(input.root, &input.path) else {
                 return Err("child compiler input could not be located".into());
             };
+            let (root, rel) = roots.split(&abs);
+            let place = (root, rel.to_owned());
             let link = match &input.link {
                 Some(link) => {
                     let raw = child_roots
@@ -632,6 +653,45 @@ pub fn record(
                 }
                 None => None,
             };
+            // Keep the script's original conditions on a generated source
+            // or temporary directory. A later compiler sees their result.
+            // Never drop a directory listing or a link probe.
+            if place.0 == roots::TARGET
+                && Manifest::is_build_script_out_path(&place.1)
+                && link.is_none()
+                && let Some(access) = report.paths.get(&abs)
+                && access.link.is_none()
+                && access.written
+                && in_out_dir(&abs)
+            {
+                if matches!(input.state, State::Dir(None))
+                    && window.in_scratch_dir(access)
+                    && fs::symlink_metadata(&abs)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                if matches!(input.state, State::File(..)) || input.state.absent() {
+                    if window.input_before_write(access, input.state.absent(), &abs, &req.binary)? {
+                        prior_absence.insert(place);
+                    }
+                    continue;
+                }
+            }
+            // Two compiler commands may be the only users of a path.
+            // In that case the script's own report has no access for it.
+            if let Some(writer) = first_writes.get(&place)
+                && !window.after_tool(*writer)
+            {
+                if input.state.absent() && link.is_none() {
+                    prior_absence.insert(place);
+                    continue;
+                }
+                return Err(format!(
+                    "a nested compiler replaced an earlier input at {}",
+                    abs.display()
+                ));
+            }
             if let Some((prior_link, state)) = child_inputs.get_mut(&place) {
                 if *prior_link != link || !state.merge(&input.state) {
                     return Err(format!(
@@ -703,13 +763,18 @@ pub fn record(
         let (root, rel) = roots.split(path);
         let place = (root, rel.to_owned());
         let now = fs::symlink_metadata(path);
+        if !access.written && prior_absence.contains(&place) {
+            continue;
+        }
         if access.written {
-            if access.exclusive_create
-                || access.tried_removal
-                || (access.probed_before_creation() && now.is_err())
-                || (access.probed
-                    && access.first < access.made
-                    && now.as_ref().is_ok_and(|m| m.is_file()))
+            if !prior_absence.contains(&place)
+                && (access.exclusive_create
+                    || access.tried_removal
+                    || (access.temporary_output(&now) && in_out_dir(path))
+                    || (access.probed_before_creation() && now.is_err())
+                    || (access.probed
+                        && access.first < access.made
+                        && now.as_ref().is_ok_and(|m| m.is_file())))
             {
                 let Some(state) = State::before_replacement(store, root, rel, access) else {
                     return Err(format!("it examined {} before writing it", path.display()));
@@ -746,7 +811,12 @@ pub fn record(
             continue;
         }
         if access.removed && (access.kind != Kind::Absent || access.link.is_some()) {
-            if access.created || was_made(&place) {
+            // Writing an object makes its ancestors appear in `made`,
+            // even when the directory existed before the script. A hit
+            // cannot reproduce a deletion from that directory.
+            if scratch_outputs.contains(&place)
+                && now.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
                 continue;
             }
             return Err(format!("it removed {}", path.display()));
@@ -821,6 +891,14 @@ pub fn record(
 
     // Merge inputs from nested cached compilers/tools, skipping anything made
     // internally by this build script or its tools.
+    manifest
+        .inputs
+        .extend(prior_absence.into_iter().map(|(root, path)| Input {
+            root,
+            path,
+            link: None,
+            state: State::RequiresAbsence,
+        }));
     let mut have: HashSet<Place> = manifest
         .inputs
         .iter()

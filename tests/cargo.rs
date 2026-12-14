@@ -6047,6 +6047,377 @@ fn a_tool_whose_result_cannot_be_kept_is_part_of_the_build_all_the_same() {
     assert_eq!(p.count("tool_miss"), 1, "{}", p.stats());
 }
 
+fn probe_build(p: &Project, scripts: &str, args: &[&str]) -> (PathBuf, String) {
+    let mut command = p.command();
+    if scripts == "plain" {
+        command.env("JATO_DISABLE", "1");
+    } else {
+        command.env("JATO_CACHE_SCRIPTS", scripts);
+    }
+    success(command.env("JATO_NEAR", "0").args(args));
+    let line = success(&mut Command::new(p.root.join("target/debug/app")));
+    let (out, seen) = std::str::from_utf8(&line.stdout)
+        .unwrap()
+        .trim()
+        .split_once('|')
+        .unwrap();
+    (PathBuf::from(out), seen.to_owned())
+}
+
+#[test]
+fn a_successful_header_search_keeps_the_absence_it_observed_before_generation() {
+    if !observes() {
+        return;
+    }
+    for (scripts, tool) in [("0", false), ("1", false), ("0", true), ("1", true)] {
+        let p = Project::whole();
+        write(p.root.join("maker.c"), "int generated;");
+        write(
+            p.root.join("tiny.c"),
+            r#"
+#if __has_include("conditional.h")
+const char evidence[] = "PRESENT";
+#else
+int other;
+#endif
+"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            &r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main(){
+    let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj=out.join("tiny.o");
+    assert!(Command::new("cc").args(["-c","tiny.c","-I"]).arg(&out).arg("-o").arg(&obj).status().unwrap().success());
+    let seen = fs::read(&obj).unwrap().windows(7).any(|b|b==b"PRESENT");
+    let header=out.join("conditional.h");
+    if TOOL {
+        assert!(Command::new("cc").args(["-c","maker.c","-o"]).arg(&header).status().unwrap().success());
+    } else {
+        fs::write(&header,"").unwrap();
+    }
+    println!("cargo:rustc-env=FOUND={seen}");
+    println!("cargo:rerun-if-changed=build.rs");
+}"#.replace("TOOL", &tool.to_string()),
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}|{}",env!("OUT_DIR"),env!("FOUND"));}"#,
+        );
+        let args = &["build", "-q"];
+        let (out, first) = probe_build(&p, scripts, args);
+        assert_eq!(first, "false");
+        // __has_include cares only about presence. Use identical output
+        // bytes to expose an incorrect own-output match in either cache.
+        let contents = fs::read(out.join("conditional.h")).unwrap();
+        p.clean();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("conditional.h"), contents).unwrap();
+        assert_eq!(
+            probe_build(&p, scripts, args).1,
+            "true",
+            "script cache {scripts}"
+        );
+        assert_eq!(p.count("build_hit"), 0);
+        assert_eq!(p.count("script_hit"), 0);
+    }
+}
+
+#[test]
+fn a_script_cannot_leave_an_earlier_file_or_directory_behind_on_replay() {
+    if !observes() {
+        return;
+    }
+    for (directory, child, scripts) in [
+        (false, false, "0"),
+        (false, false, "1"),
+        (false, true, "1"),
+        (true, true, "1"),
+    ] {
+        let p = Project::whole();
+        write(p.root.join("tiny.c"), "int probe;");
+        write(p.root.join("build.rs"),&r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main() {
+    let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let dir=out.join("scratch");
+    let observed=dir.is_dir();
+    let file=if DIRECTORY {
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("p.o")
+    } else { out.join("p.o") };
+    if CHILD {
+        assert!(Command::new("cc").args(["-c","tiny.c","-o"]).arg(&file).status().unwrap().success());
+    } else {
+        fs::write(&file, "temporary").unwrap();
+    }
+    if DIRECTORY {fs::remove_dir_all(dir).unwrap();} else {fs::remove_file(file).unwrap();}
+    println!("cargo:rustc-env=SEEN={observed}");
+    println!("cargo:rerun-if-changed=build.rs");
+}"#.replace("DIRECTORY",&directory.to_string()).replace("CHILD",&child.to_string()));
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}|{}",env!("OUT_DIR"),env!("SEEN"));}"#,
+        );
+        let args = &["build", "-q"];
+        let (out, _) = probe_build(&p, "plain", args);
+        let path = out.join(if directory { "scratch" } else { "p.o" });
+        // Start once with an existing parent, once with no parent. A
+        // child that writes p.o does not create its containing directory.
+        for plant in [directory, !directory] {
+            p.clean();
+            if plant {
+                if directory {
+                    fs::create_dir_all(&path).unwrap();
+                } else {
+                    write(&path, "old");
+                }
+            }
+            let (_, observed) = probe_build(&p, scripts, args);
+            assert_eq!(observed, (directory && plant).to_string());
+            assert!(
+                !path.exists(),
+                "{path:?} survived, child {child}, script cache {scripts}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_source_replaced_after_a_nested_compile_cannot_become_an_output_only() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let src = out.join("input.c");
+    let obj = out.join("probe.o");
+    let ok = Command::new("cc").arg("-c").arg(&src).arg("-o").arg(&obj).status().unwrap().success();
+    let matched = ok && fs::read(obj).unwrap().windows(8).any(|b|b == b"EXPECTED");
+    fs::write(src, "int a;").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=MATCHED={matched}");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){ println!("{}|{}",env!("OUT_DIR"),env!("MATCHED")); }"#,
+        );
+        let run =
+            |plain: bool| probe_build(&p, if plain { "plain" } else { scripts }, &["build", "-q"]);
+        // Learn the directory from Cargo and clear this target before
+        // asking Jato to observe either of the two compiles.
+        let (out, _) = run(true);
+        for (value, expected) in [("ORIGINAL", "false"), ("EXPECTED", "true")] {
+            p.clean();
+            write(
+                out.join("input.c"),
+                &format!(r#"const char evidence[] = "{value}";"#),
+            );
+            assert_eq!(run(false).1, expected, "script cache {scripts}");
+            assert_eq!(fs::read(out.join("input.c")).unwrap(), b"int a;");
+        }
+        assert_eq!(p.count("script_hit"), 0);
+        assert_eq!(p.count("build_hit"), 0);
+    }
+}
+
+#[test]
+fn a_compiler_reading_a_generated_source_keeps_the_scripts_initial_probe() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["1", "0"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let src = out.join("flag_check.c");
+    let found = src.exists();
+    if !found { fs::write(&src, "int flag(void) {return 1;}").unwrap(); }
+    assert!(Command::new("cc").arg("-c").arg(&src).arg("-o").arg(out.join("flag.o")).status().unwrap().success());
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=FOUND={found}");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() {println!("{}|{}",env!("OUT_DIR"),env!("FOUND"));}"#,
+        );
+        let run = |args: &[&str]| probe_build(&p, scripts, args);
+        let args = &["build", "-q"];
+        let (out, first) = run(args);
+        assert_eq!(first, "false");
+        let stored = p.count("script_stored");
+        let target = out.join("flag_check.c");
+        let old = fs::read(&target).unwrap();
+        p.clean();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(&target, &old).unwrap();
+        assert_eq!(run(args).1, "true", "script cache {scripts}");
+        assert_eq!(fs::read(&target).unwrap(), old);
+        assert_eq!(p.count("build_hit"), 0);
+        if scripts == "1" {
+            assert_eq!(stored, 1, "{}", p.stats());
+            p.clean();
+            let before = p.count("script_hit");
+            assert_eq!(run(&["build", "--message-format=json"]).1, "false");
+            assert_eq!(p.count("script_hit"), before + 1, "{}", p.stats());
+        }
+    }
+}
+
+#[test]
+fn a_child_compiler_cannot_hide_an_earlier_probe_of_its_output() {
+    if !observes() {
+        return;
+    }
+    for script_cache in ["1", "0"] {
+        let p = Project::whole();
+        write(p.root.join("tiny.c"), "int probe(void) {return 1;}");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main() {
+    let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut seen=Vec::new();
+    for (i,name) in ["remove.o","exists.o","read.o"].iter().enumerate() {
+        let obj=out.join(name);
+        seen.push(match i {
+            0 => fs::remove_file(&obj).is_ok(),
+            1 => obj.exists(),
+            _ => fs::read(&obj).is_ok(),
+        });
+        assert!(Command::new("cc").args(["-c","tiny.c","-o"]).arg(&obj)
+            .status().unwrap().success());
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=tiny.c");
+    println!("cargo:rustc-env=SEEN={seen:?}");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() {println!("{}|{}",env!("OUT_DIR"),env!("SEEN"));}"#,
+        );
+        let run = || {
+            success(
+                p.command()
+                    .env("JATO_NEAR", "0")
+                    .env("JATO_CACHE_SCRIPTS", script_cache)
+                    .args(["build", "-q"]),
+            );
+            let line = success(&mut Command::new(p.root.join("target/debug/app")));
+            let text = std::str::from_utf8(&line.stdout).unwrap();
+            let (out, seen) = text.trim().split_once('|').unwrap();
+            (PathBuf::from(out), seen.to_owned())
+        };
+        let (out, first) = run();
+        assert_eq!(first, "[false, false, false]");
+        let old = fs::read(out.join("remove.o")).unwrap();
+        let hits = p.count("script_hit");
+        // An identical object still changes the answer to unlink, stat and open.
+        p.clean();
+        for name in ["remove.o", "exists.o", "read.o"] {
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join(name), &old).unwrap();
+        }
+        assert_eq!(run().1, "[true, true, true]", "script cache {script_cache}");
+        assert_eq!(p.count("script_hit"), hits);
+        p.clean();
+        assert_eq!(run().1, first);
+    }
+}
+
+fn exercise_temporary_probe(scripts: bool, c: bool) {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(p.root.join("tiny.rs"), "pub const VALUE: usize = 1;");
+    write(p.root.join("tiny.c"), "int probe(void) {return 1;}");
+    write(
+        p.root.join("build.rs"),
+        &r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main() {
+    let scratch = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("scratch");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=tiny.rs");
+    println!("cargo:rerun-if-changed=tiny.c");
+    if let Err(err) = fs::create_dir(&scratch) {
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        println!("cargo:rustc-env=PROBE=occupied");
+        return;
+    }
+    let ok = if USE_C {
+        Command::new("cc").args(["-c","tiny.c","-o"]).arg(scratch.join("probe.o")).status().unwrap().success()
+    } else {
+        let rustc = env::var_os("RUSTC").unwrap();
+        let mut cmd = match env::var_os("RUSTC_WRAPPER").filter(|v|!v.is_empty()) {
+            Some(w) => {let mut cmd = Command::new(w); cmd.arg(&rustc);cmd}
+            None => Command::new(&rustc),
+        };
+        cmd.args(["--crate-name", "tiny", "--crate-type=lib", "--emit=dep-info,metadata", "tiny.rs", "--out-dir"])
+            .arg(&scratch).status().unwrap().success()
+    };
+    assert!(ok);
+    fs::remove_dir_all(&scratch).unwrap();
+    println!("cargo:rustc-env=PROBE=free");
+}"#.replace("USE_C", if c {"true"} else {"false"}),
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){ println!("{} {}", env!("PROBE"),env!("OUT_DIR")); }"#,
+    );
+    let run = || {
+        success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", if scripts { "1" } else { "0" })
+                .env("JATO_NEAR", "0")
+                .env("JATO_DIRECT_EXEC", "0")
+                .args(["run", "-q"]),
+        )
+    };
+    let first = run();
+    let line = std::str::from_utf8(&first.stdout).unwrap().trim();
+    let out = PathBuf::from(line.strip_prefix("free ").unwrap());
+    let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    assert_eq!(p.count("build_stored"), 1, "{}", why());
+    if scripts {
+        assert_eq!(p.count("script_stored"), 1, "{}", p.stats());
+    }
+    assert_eq!(run().stdout, first.stdout);
+    assert_eq!(p.count("build_hit"), 1, "{}", why());
+    let scratch = out.join("scratch");
+    assert!(!scratch.exists());
+    // Force Cargo to call the script again. A directory that the script
+    // did not tell Cargo to watch is no reason for Cargo itself to rerun it.
+    p.clean();
+    write(scratch.join("existing"), "mine");
+    assert!(run().stdout.starts_with(b"occupied "), "{}", why());
+    assert_eq!(
+        fs::read_to_string(scratch.join("existing")).unwrap(),
+        "mine"
+    );
+}
+
+#[test]
+fn build_scripts_can_remove_their_own_temporary_rustc_probes() {
+    exercise_temporary_probe(true, false);
+    exercise_temporary_probe(false, false);
+}
+
+#[test]
+fn build_scripts_can_remove_their_own_temporary_c_probes() {
+    exercise_temporary_probe(true, true);
+}
+
 #[test]
 fn a_link_by_a_compiler_that_a_build_script_runs_is_that_compiler_s_work() {
     if !observes() {
@@ -15172,6 +15543,12 @@ fn scratch_cache_sweep_expires_only_registered_idle_objects() {
             .env("CARGO_TARGET_DIR", p.temp.path().join("long-lived-target"))
             .args(["check", "-q"]),
     );
+    let scoped = p.root.join("scoped");
+    success(
+        run(&outside)
+            .env("CARGO_TARGET_DIR", &scoped)
+            .args(["check", "-q"]),
+    );
     let marker = idle.join(".jato-scratch-cache-v1");
     let old = SystemTime::now() - Duration::from_secs(9 * 86400);
     fs::File::open(durable.join(".jato-scratch-cache-v1"))
@@ -15206,6 +15583,16 @@ fn scratch_cache_sweep_expires_only_registered_idle_objects() {
         sweep(&["--dry-run"])["scratch_caches"],
         dry["scratch_caches"]
     );
+    for flags in [
+        &["--only-target", "scoped", "--dry-run"][..],
+        &["--only-target", "scoped"],
+    ] {
+        assert_eq!(sweep(flags)["scratch_caches"], serde_json::json!([]));
+        assert_eq!(
+            sweep(&["--dry-run"])["scratch_caches"],
+            dry["scratch_caches"]
+        );
+    }
     let live = sweep(&[]);
     assert_eq!(live["scratch_caches"], dry["scratch_caches"]);
     assert_eq!(sweep(&[])["scratch_caches"], serde_json::json!([]));
@@ -15244,6 +15631,99 @@ fn scratch_cache_sweep_expires_only_registered_idle_objects() {
         after["counters"]["scratch_swept_bytes"].as_u64().unwrap()
             > candidate["object_bytes"].as_u64().unwrap()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_sweep_only_covers_the_requested_targets_even_after_new_builds() {
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
+    let p = Project::whole();
+    let build = |name: &str| {
+        let target = p.root.join(name);
+        success(
+            p.command()
+                .env("CARGO_TARGET_DIR", &target)
+                .env("CARGO_INCREMENTAL", "1")
+                .args(["build", "-q"]),
+        );
+        let dir = target.join("debug/incremental/previous-00000001a");
+        fs::create_dir_all(&dir).unwrap();
+        fs::File::open(&dir)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(86400))
+            .unwrap();
+        dir
+    };
+    let sweep = |flags: &[&str]| {
+        let out = success(p.command().args(["sweep", "--json"]).args(flags));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let first = build("build one");
+    let second = build("other");
+    symlink("build one", p.root.join("pointer")).unwrap();
+    let flags = [
+        "--only-target",
+        "pointer",
+        "--only-target",
+        "./build one",
+        "--only-target",
+        "other",
+    ];
+    for suffix in [
+        &["--exclude-target", "pointer"][..],
+        &["--only-target", "src"],
+        &["--only-target", "missing"],
+        &["--only-target", "Cargo.toml"],
+        &["--only-target", ""],
+        &["--only-target", "--json"],
+        &["--only-target"],
+    ] {
+        let invalid = p
+            .command()
+            .arg("sweep")
+            .args(flags)
+            .args(suffix)
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success(), "{invalid:?}");
+        assert!(first.exists() && second.exists());
+    }
+    let mut dry = flags.to_vec();
+    dry.push("--dry-run");
+    let preview = sweep(&dry);
+    assert_eq!(preview["total_dirs"], 2, "{preview}");
+    assert!(first.exists() && second.exists());
+    // Another build registers a sibling and a target that would otherwise
+    // look like a triple in the first one between preview and deletion.
+    let third = build("other2");
+    let nested = build("build one/another");
+    let lock = fs::File::open(p.root.join("other/debug/.cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    let live = sweep(&flags);
+    assert_eq!(live["total_dirs"], 1, "{live}");
+    let rows = live["targets"].as_array().unwrap();
+    for (name, excluded, busy) in [
+        ("build one", false, false),
+        ("other", false, true),
+        ("other2", true, false),
+        ("build one/another", true, false),
+    ] {
+        let path = p.root.join(name).canonicalize().unwrap();
+        let mut matches = rows.iter().filter(|e| e["path"] == path.to_str().unwrap());
+        let row = matches
+            .next()
+            .unwrap_or_else(|| panic!("absent {path:?} in {live}"));
+        assert_eq!(row["skipped_excluded"], excluded);
+        assert_eq!(row["skipped_busy"], busy);
+        assert!(matches.next().is_none());
+    }
+    assert!(!first.exists());
+    assert!(second.exists() && third.exists() && nested.exists());
+    drop(lock);
+    assert_eq!(sweep(&flags)["total_dirs"], 1);
+    assert!(!second.exists());
+    assert!(third.exists() && nested.exists());
 }
 
 #[cfg(target_os = "linux")]
@@ -22419,7 +22899,7 @@ fn unchanged_script_hits_keep_the_verified_plan_binding_without_writes() {
 }
 
 #[test]
-fn persistent_target_matching_out_dir_probe_reuses_clean_script_and_whole_build() {
+fn persistent_and_fresh_targets_reuse_their_own_script_observations() {
     if !observes() {
         return;
     }
@@ -22430,10 +22910,11 @@ fn persistent_target_matching_out_dir_probe_reuses_clean_script_and_whole_build(
 fn main() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let probe = out.join("flag_check.c");
-    if !probe.exists() {
+    let found = probe.exists();
+    if !found {
         std::fs::write(&probe, "int main(void) { return 0; }").unwrap();
     }
-    println!("cargo:rustc-env=PROBE={}", std::fs::read_to_string(&probe).unwrap());
+    println!("cargo:rustc-env=PROBE={found} {}", std::fs::read_to_string(&probe).unwrap());
     println!("cargo:rerun-if-changed=build.rs");
 }
 "#,
@@ -22449,7 +22930,7 @@ fn main() {
         .unwrap()
     };
     let first = run(&p.root);
-    assert_eq!(first.trim(), "int main(void) { return 0; }");
+    assert_eq!(first.trim(), "false int main(void) { return 0; }");
     let mut probe_rel: Option<PathBuf> = None;
     let mut stack = vec![p.root.join("target")];
     while let Some(dir) = stack.pop() {
@@ -22468,56 +22949,48 @@ fn main() {
     let probe_rel = probe_rel.expect("flag_check.c must exist in target OUT_DIR");
     assert!(p.stats()["only_there"].is_null(), "{}", p.stats());
 
-    // Checkout 2 already has the exact matching `flag_check.c` inside its
-    // `OUT_DIR` (simulating a persistent lane after `aws-lc-sys` / `cc-rs`).
-    // Must reuse the clean `scripts_cache` record, stay portable (`only_there`
-    // null), and serve Checkout 3 as a whole-build hit!
-    let second = p.temp.path().join("persistent");
-    populate(&second);
-    for name in ["leaf/build.rs", "leaf/src/lib.rs", "Cargo.lock"] {
-        fs::copy(p.root.join(name), second.join(name)).unwrap();
-    }
-    write(
-        second.join("src/main.rs"),
-        "// checkout 2\nfn main() { println!(\"{}\", leaf::value()); }",
-    );
-    let probe2 = second.join(&probe_rel);
-    write(&probe2, "int main(void) { return 0; }");
-    let hits_before = p.count("script_hit");
-    let out2 = run(&second);
-    assert_eq!(out2.trim(), "int main(void) { return 0; }");
-    assert_eq!(
-        p.count("script_hit"),
-        hits_before + 1,
-        "matching pre-existing OUT_DIR file must hit clean script record: {}",
-        p.stats()
-    );
-    assert!(
-        p.stats()["only_there"].is_null(),
-        "whole build with matching OUT_DIR probe must stay portable: {}",
-        p.stats()
-    );
+    // Existence is an observable result, even when the contents are
+    // identical. Learn both states once. A fresh and a pre-populated
+    // checkout can then each use their own portable script and build.
+    let checkout = |name: &str, present: bool, revision: &str| {
+        let root = p.temp.path().join(name);
+        populate(&root);
+        for name in ["leaf/build.rs", "leaf/src/lib.rs", "Cargo.lock"] {
+            fs::copy(p.root.join(name), root.join(name)).unwrap();
+        }
+        write(
+            root.join("src/main.rs"),
+            &format!("// revision {revision}\nfn main() {{ println!(\"{{}}\",leaf::value()); }}"),
+        );
+        if present {
+            write(root.join(&probe_rel), "int main(void) { return 0; }");
+        }
+        root
+    };
 
-    // Checkout 3 (empty target) at Checkout 2's sources gets a whole-build HIT!
-    let third = p.temp.path().join("fresh");
-    populate(&third);
-    for name in [
-        "leaf/build.rs",
-        "leaf/src/lib.rs",
-        "Cargo.lock",
-        "src/main.rs",
-    ] {
-        fs::copy(second.join(name), third.join(name)).unwrap();
-    }
-    let bh_before = p.count("build_hit");
-    let out3 = run(&third);
-    assert_eq!(out3.trim(), "int main(void) { return 0; }");
+    let hits = p.count("script_hit");
     assert_eq!(
-        p.count("build_hit"),
-        bh_before + 1,
-        "fresh checkout must hit portable build made in persistent target: {}",
-        p.stats()
+        run(&checkout("second", true, "one")).trim(),
+        "true int main(void) { return 0; }"
     );
+    assert_eq!(p.count("script_hit"), hits, "{}", p.stats());
+
+    for (i, present) in [true, false].into_iter().enumerate() {
+        let expected = format!("{present} int main(void) {{ return 0; }}");
+        let hits = p.count("script_hit");
+        let builds = p.count("build_hit");
+        let next = checkout(&format!("observed-{i}"), present, "two");
+        assert_eq!(run(&next).trim(), expected);
+        assert_eq!(p.count("script_hit"), hits + 1, "{}", p.stats());
+        assert_eq!(p.count("build_hit"), builds);
+        if !present {
+            assert!(p.stats()["only_there"].is_null(), "{}", p.stats());
+        }
+
+        let copy = checkout(&format!("restored-{i}"), present, "two");
+        assert_eq!(run(&copy).trim(), expected);
+        assert_eq!(p.count("build_hit"), builds + 1, "{}", p.stats());
+    }
 }
 
 #[cfg(target_os = "linux")]

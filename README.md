@@ -6,6 +6,16 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Build script probes and targeted cleanup in 0.22.109
+
+**Repeat any check that depended on the initial contents of a file replaced or removed by a build script or its compiler.** Earlier versions could miss the input and return a stale answer. For example, a C compiler can test whether a header exists before the script generates that header. Use a fresh, separate target for the affected check so Cargo runs the script. Keep the shared cache. Jato now separates those script and whole-build records while retaining reusable compiler results.
+
+A script can create a private directory, compile a test file there and remove the directory. Jato now recognizes a completed compiler probe in a directory the script created. It can replay the build when the same inputs hold. A script that first checked a file may have to run once more when the file appears, even if the bytes match its previous output.
+
+To inspect idle incremental directories in **one tracked target**, run `jato sweep --only-target ./target --dry-run --json`. Review the target paths, skipped entries and byte estimates. To apply the same scope, omit `--dry-run`. Each invocation checks the live locks and candidates again. Repeat `--only-target DIR` to include more targets. Jato resolves aliases and rejects untracked or missing directories and combinations with `--exclude-target`.
+
+This mode skips unrelated targets, scratch cache expiry, analyzer target retirement and time probe cleanup. Keep other projects and data outside Cargo’s `incremental` directories. Earlier versions could mistake a nested target with a name like `example-12345678` for an idle crate. Both automatic and explicit cleanup now check the contents before removal.
+
 ## Target paths and cache history in 0.22.108
 
 **If you repointed a symlink to a target directory, repeat checks that could have depended on its old destination.** Earlier versions could restore a program that still used the previous physical path. Use a fresh target for affected checks. Keep ordinary targets and the cache. The first selection may take longer while Jato records new build and compiler plans.
