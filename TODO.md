@@ -11,7 +11,10 @@
 - [x] Keep verified workspace metadata reusable on Rust 1.89 when an unrelated output appears or another worktree lacks the original dependency directory.
 - [x] Match generated-file checks to Cargo’s actual run marker for a custom build script. Check that switching from a build-only test to a live run retains generated headers.
 - [x] Keep generated headers and observed directories through a Rust-only edit and several changes to a script input. Compare the script’s answers with plain Cargo, and force a new run after deleting the header.
-- [ ] Reproduce a split debug companion missing after a checkout change and measure the cost of repeating the Cargo pass.
+- [x] Reproduce a second Cargo pass for a missing split debug companion when the successful compiler cannot be cached. Test the effects of the retry on a macro and verify only complete replacements by one compiler.
+- [ ] Look for other split debug retry causes in repeated builds across checkouts. Compare the preceding compiler refusal, debug group and primary files with the checkout that supplied the starting build.
+- [x] Open a warm lock file without first trying to create its directory. Check independent lock ownership when several threads open a cold file together.
+- [ ] Compare lock acquisition costs under an ordinary shared build load. Separate opening the file from waiting for a writer.
 - [ ] Measure how often compilers repeat path resolution along the same prefixes. Reduce observation cost without overlooking a symlink or a missing component.
 
 - [x] Recheck direct tests and diagnostics when a dependency includes a file by absolute path outside the checkout. Verify an edit with test replay disabled.

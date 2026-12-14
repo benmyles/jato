@@ -26467,6 +26467,90 @@ fn diag_clippy_forwards_no_deps_and_deny_warnings() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_uncacheable_compiler_replacing_split_debug_files_runs_only_once() {
+    if !observes() {
+        return;
+    }
+    for recording in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[profile.dev]\ndebug=2\nsplit-debuginfo='unpacked'\n",
+        );
+        write(
+            p.root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+        );
+        write(
+            p.root.join("macros/Cargo.toml"),
+            "[package]\nname='macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+        );
+        write(
+            p.root.join("macros/src/lib.rs"),
+            r#"
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn count(_: TokenStream) -> TokenStream {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/count");
+    let mut seen = std::fs::read_to_string(path).unwrap();
+    seen.push('x');
+    std::fs::write(path, seen).unwrap();
+    TokenStream::new()
+}
+"#,
+        );
+        let count = p.root.join("macros/count");
+        write(&count, "");
+        write(
+            p.root.join("leaf/src/lib.rs"),
+            "pub fn value() -> u32 { 1 }",
+        );
+        let log = p.temp.path().join("events");
+        let build = || {
+            success(
+                p.command()
+                    .env("CARGO_INCREMENTAL", "1")
+                    .env("JATO_ASYNC_RECORD", recording)
+                    .env("CARGO_PROFILE_DEV_DEBUG", "2")
+                    .env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
+                    .env("JATO_LOG", &log)
+                    .args(["build", "-q"]),
+            )
+        };
+        build();
+        assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+        let target = p.root.join("target");
+        assert!(files_of(&target).iter().any(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("leaf-") && name.ends_with(".rcgu.dwo")
+        }));
+        if recording == "1" {
+            fs::rename(&target, p.temp.path().join("first")).unwrap();
+        }
+        write(
+            p.root.join("leaf/src/lib.rs"),
+            "macros::count!(); pub fn value() -> u32 { 2 }",
+        );
+        build();
+        let events = fs::read_to_string(log).unwrap();
+        assert!(events.contains("[leaf] not stored:"), "{events}");
+        assert_eq!(
+            p.count("build_near") + p.count("build_continued"),
+            1,
+            "{events}"
+        );
+        assert_eq!(p.count("build_doubted"), 0, "{events}");
+        assert_eq!(p.count("build_stored"), 1, "{events}");
+        assert_eq!(fs::read_to_string(count).unwrap(), "x", "{events}");
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            b"2\n"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn whole_build_near_handles_binary_split_debug_dwos() {
     if !observes() {
         return;

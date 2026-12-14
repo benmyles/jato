@@ -437,6 +437,18 @@ impl Server {
         }
     }
 
+    fn declined_unit(&self, job: &Job, cargo: bool, report: &observe::Report, why: &str) {
+        if let Mode::Watched { parts, .. } = &self.mode {
+            let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
+            parts
+                .unusable
+                .get_or_insert_with(|| format!("{}: {why}", job.name()));
+            if cargo && !job.tool && job.facts.compiles() {
+                parts.declined_unit(&self.roots, report);
+            }
+        }
+    }
+
     fn used(
         &self,
         from: &Roots,
@@ -958,7 +970,7 @@ impl Server {
                                 Some((report, manifest))
                             }
                             Err(why) => {
-                                self.unusable(&format!("{}: {why}", job.name()));
+                                self.declined_unit(&job, cargo, &report, &why);
                                 None
                             }
                         };
@@ -999,7 +1011,7 @@ impl Server {
                             // A Rust compilation that worked but cannot be
                             // reused leaves nothing to say what it depended on.
                             Err(why) => {
-                                self.unusable(&format!("{}: {why}", job.name()));
+                                self.declined_unit(&job, cargo, &report, &why);
                                 None
                             }
                         };
@@ -2941,6 +2953,7 @@ fn supervise_once(
         crate::target_lock::CargoLocks::default()
     };
     after.mark("profile_lock");
+    parts.verify_declined_outputs(&job.roots, overlapped);
     // Cargo runs a compiler again when what it wrote is missing. Nothing
     // else stands between a changed source and what was built from the
     // unchanged one, so it is checked that Cargo did.

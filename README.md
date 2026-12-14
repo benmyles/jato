@@ -787,6 +787,8 @@ On Linux Btrfs, Jato writes the temporary lock header back asynchronously when r
 
 Incremental Rust builds with unpacked split debug info can accumulate many `.dwo` filenames. A linked program can still refer to a previous session's filename for unchanged code. Avoid deleting companions by timestamp or session suffix. If you can discard a target, first arrange exclusive access across all its users. A Cargo profile lock alone cannot protect removal of the entire target.
 
+When a compiler succeeds but cannot be cached, Jato can still check which split debug files it replaced. For example, a procedural macro that updates a file it read makes the compilation ineligible for storage. Starting in 0.22.125, Jato can verify a replacement session without repeating that macro. The same compiler must have made all the original primary outputs and a companion in the same directory with the same crate identifier. Jato still repeats Cargo if that evidence is incomplete.
+
 ### Reading a build report
 
 Quiet builds keep this report too. Give `--target-dir` the Cargo target root, such as `target` or `.ci/gate/target`. The command reads the report from the same Jato cache as the build. A later build using another target in the same workspace has its own report. The header gives the workspace, target, command and lookup time. Reports start with 0.22.31 and have bounded retention. A running or interrupted build shows the last phase it reached.

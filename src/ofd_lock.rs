@@ -56,15 +56,19 @@ pub fn key_offset(domain: &str, key: &[u8]) -> i64 {
 
 fn open_pool_file(cache_dir: &Path, pool: &str) -> Result<File> {
     let locks = cache_dir.join("locks");
-    fs::create_dir_all(&locks).with_context(|| format!("creating {}", locks.display()))?;
     let path = locks.join(format!("{pool}.lock"));
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    // Warm locks need a fresh open description, but no directory writes.
+    // Avoid mkdir on the shared directory for every writer and every hit.
+    let opened = match options.open(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(&locks).with_context(|| format!("creating {}", locks.display()))?;
+            options.create(true).truncate(false).open(&path)
+        }
+        result => result,
+    };
+    opened.with_context(|| format!("opening {}", path.display()))
 }
 
 #[cfg(target_os = "linux")]
@@ -193,6 +197,44 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn cold_and_warm_lock_opens_use_the_same_file_with_independent_owners() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = "recipes";
+        let offset = key_offset("cold", b"same");
+        let barrier = std::sync::Barrier::new(4);
+        let mut files = std::thread::scope(|scope| {
+            let handles = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        open_pool_file(dir.path(), pool).unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let first = files.pop().unwrap();
+        let inode = first.metadata().unwrap().ino();
+        let held = OfdLock::try_lock_open(first, offset).unwrap().unwrap();
+        files.push(open_pool_file(dir.path(), pool).unwrap());
+        for file in files {
+            assert_eq!(file.metadata().unwrap().ino(), inode);
+            assert!(OfdLock::try_lock_open(file, offset).unwrap().is_none());
+        }
+        drop(held);
+        assert!(
+            OfdLock::try_lock(dir.path(), pool, offset)
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[test]
     fn ofd_range_locks_serialize_same_offset_and_allow_distinct_offsets_in_one_file() {

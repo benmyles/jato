@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.125
+
+In 52 private builds across three Git worktrees, a missing split debug file never triggered a second Cargo pass. Adding a procedural macro that updates a counter after reading it exposed one cause. On the pinned nightly, plain Cargo incremented once. With Jato 0.22.119, 0.22.123 and the 0.22.124 candidate, the first compiler invocation correctly declined storage, lost its proof of replacement, and ran again. The count reached two.
+
+Keep observed writes of a successful uncached compiler only for verification. Check that one compiler made every primary and a replacement companion in the same directory and group. Discard the proof on overlap and recheck files under Cargo’s profile locks. The counter stayed at one with either recording mode in the private fixture. This identifies one cause of a retry. The original report did not include the individual compiler’s recording decision.
+
+Open warm lock files directly and create missing names only on demand. Independent opens still have independent lock ownership. A concurrent first-open test and an existing contention test cover both paths.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 356 unit tests, 399 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.124
 
 A direct edit redirected a procedural macro to a new input. The next edit changed only that input, and an old verdict and test executable still passed. Observe the direct compiler on each miss, check the recorded inputs on reuse and decline to save incomplete observations and outside effects. Cover the selected crate and a dependency, including new files, directory listings, symlinks, writes and a network operation.

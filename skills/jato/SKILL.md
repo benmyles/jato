@@ -43,6 +43,8 @@ Keep one target per active checkout, including any project `[build] target-dir` 
 
 If a build script checks whether its own generated header or another output already exists, repeat checks that depended on that answer on 0.22.123 or earlier. Jato could remove the file before the script inspected it.
 
+For a second Cargo pass after a message about a missing `.rcgu.dwo`, keep the first compiler storage refusal with the reason for the retry. Starting in 0.22.125 Jato verifies replacement split debug files even when a successful compiler changed an input. That build remains ineligible for storage. A retry can repeat compiler side effects.
+
 On 0.22.124, repeat any direct diagnostics or focused tests that passed on an earlier version after an edit redirected a procedural macro to a new file and that file changed. Disabling test replay alone did not protect against an outdated executable. Also repeat affected checks after a symlink or directory permission change observed by a macro, script or test. For an independent comparison, use plain Cargo with a fresh target directory.
 
 If you restored or copied compiled outputs between builds, repeat earlier direct diagnostics that loaded a local procedural macro. Jato now verifies the macro library against the compiler’s recorded output. Keep existing targets and caches when upgrading. Compiler, build-script, whole-build and test records refresh on first use. Measure that first run separately from later edits.

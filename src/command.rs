@@ -2331,6 +2331,9 @@ pub struct Parts {
     /// places it examined, by the places it wrote to, and by whether what
     /// it wrote names where the build is.
     units: Vec<(Vec<u32>, Vec<Place>, bool)>,
+    /// Only for checking split debug replacements on a successful build
+    /// which cannot be cached. Never used for freshness or publication.
+    declined_units: Vec<Vec<Place>>,
     /// Something else wrote output that names where the build is: a
     /// command that Cargo cannot be had to run again by itself.
     unplaced: bool,
@@ -2357,6 +2360,67 @@ pub struct Parts {
 }
 
 impl Parts {
+    /// If a successful compilation changed an input, its dependency record
+    /// is unusable. We can still verify which outputs that single compiler
+    /// made. Otherwise a split debug session rename runs Cargo a second
+    /// time, repeating the very side effects that prevented recording.
+    pub fn declined_unit(&mut self, roots: &Roots, report: &Report) {
+        if self.start.is_none()
+            || self.unusable.is_none()
+            || report.incomplete.is_some()
+            || report.network
+            || report.survivors
+            || !report.sockets.is_empty()
+        {
+            return;
+        }
+        let mut wrote = Vec::new();
+        let mut companion = false;
+        for (path, access) in &report.paths {
+            if !access.written || !access.created || access.removed {
+                continue;
+            }
+            let (root, rel) = roots.split(path);
+            if root == roots::TARGET {
+                companion |= crate::split_debug::unit_name(rel).is_some();
+                wrote.push((root, rel.to_owned()));
+            }
+        }
+        if companion {
+            self.declined_units.push(wrote);
+        }
+    }
+
+    /// A reported create or rename is an attempt. Verify the surviving
+    /// regular files after Cargo exits, under its profile locks.
+    pub fn verify_declined_outputs(&mut self, roots: &Roots, overlapped: bool) {
+        if self.declined_units.is_empty() {
+            return;
+        }
+        let Some(target) = roots.path(roots::TARGET).filter(|_| !overlapped) else {
+            self.declined_units.clear();
+            return;
+        };
+        self.declined_units.retain_mut(|unit| {
+            if crate::target_cleanup::check_parents(
+                Some(target),
+                unit.iter().map(|(_, path)| path.as_path()),
+            )
+            .is_err()
+            {
+                return false;
+            }
+            unit.retain(|(_, rel)| {
+                target
+                    .join(rel)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+            });
+            unit.iter()
+                .any(|(_, rel)| crate::split_debug::unit_name(rel).is_some())
+        });
+    }
+
     /// Session-named companions superseded by one completely observed rustc
     /// compilation of the same primary artifacts. A partial compilation, an
     /// unrelated .dwo, or a missing primary never satisfies this check.
@@ -2364,7 +2428,10 @@ impl Parts {
         let Some(start) = &self.start else {
             return HashSet::new();
         };
-        let base = &start.manifest;
+        self.replacements_for(&start.manifest)
+    }
+
+    fn replacements_for(&self, base: &Manifest) -> HashSet<u32> {
         if !base
             .outputs
             .iter()
@@ -2373,9 +2440,23 @@ impl Parts {
             return HashSet::new();
         }
         let mut owners = HashMap::new();
-        for (id, (_, outputs, _)) in self.units.iter().enumerate() {
-            for place in outputs {
-                owners.insert(place, id);
+        let units = self
+            .units
+            .iter()
+            .map(|(_, outputs, _)| outputs)
+            .chain(&self.declined_units);
+        for (id, outputs) in units.enumerate() {
+            for (root, path) in outputs {
+                // Two compilers claiming a primary make its owner ambiguous.
+                // Recorder completion order is not the order of the writes.
+                owners
+                    .entry((*root, path.as_path()))
+                    .and_modify(|owner| {
+                        if *owner != Some(id) {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert(Some(id));
             }
         }
         let mut replaced = HashSet::new();
@@ -2394,7 +2475,7 @@ impl Parts {
                 if o.root == roots::TARGET && crate::split_debug::unit_name(&o.path).is_some() {
                     companions.push(i);
                     true
-                } else if let Some(&unit) = owners.get(&start.place(i)) {
+                } else if let Some(&Some(unit)) = owners.get(&(o.root, o.path.as_path())) {
                     *owning_unit.get_or_insert(unit) == unit
                 } else {
                     false
@@ -2404,15 +2485,18 @@ impl Parts {
                 && !companions.is_empty()
                 && let Some(unit) = owning_unit
             {
-                let groups: HashSet<_> = self.units[unit]
-                    .1
+                let written = match self.units.get(unit) {
+                    Some((_, outputs, _)) => outputs,
+                    None => &self.declined_units[unit - self.units.len()],
+                };
+                let groups: HashSet<_> = written
                     .iter()
                     .filter(|(root, _)| *root == roots::TARGET)
                     .filter_map(|(_, p)| Some((p.parent()?, crate::split_debug::unit_name(p)?.0)))
                     .collect();
                 replaced.extend(companions.into_iter().filter(|i| {
                     let o = &base.outputs[*i as usize];
-                    if self.outputs.contains_key(&start.place(*i)) {
+                    if self.outputs.contains_key(&(o.root, o.path.clone())) {
                         return false;
                     }
                     o.path
@@ -2432,6 +2516,7 @@ impl Parts {
     pub fn target_outputs(&self) -> impl Iterator<Item = &Path> {
         self.outputs
             .keys()
+            .chain(self.declined_units.iter().flatten())
             .filter(|(root, _)| *root == roots::TARGET)
             .map(|(_, p)| p.as_path())
     }
@@ -10674,6 +10759,72 @@ mod tests {
         ] {
             assert_eq!(script_run_dir(Path::new(rel)), None, "{rel}");
         }
+    }
+
+    #[test]
+    fn a_declined_unit_must_replace_the_entire_group_and_leave_a_debug_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let target = scratch.path();
+        let roots = Roots {
+            target: crate::roots::Root::new(target),
+            work: None,
+        };
+        let at = |name: &str| (roots::TARGET, PathBuf::from(name));
+        let primary = at("libleaf.rlib");
+        let meta = at("libleaf.rmeta");
+        let old = at("leaf.x.1111111.rcgu.dwo");
+        let new = at("leaf.y.2222222.rcgu.dwo");
+        let mut base = Manifest::default();
+        for (root, path) in [&primary, &meta, &old] {
+            base.outputs.push(Output {
+                path: path.to_owned(),
+                root: *root,
+                mode: 0o644,
+                size: 1,
+                encoding: Encoding::Raw,
+                digest: [1; 32],
+            });
+        }
+        base.parts.push(Part {
+            outputs: vec![0, 1, 2],
+            ..Part::default()
+        });
+        let mut parts = Parts::default();
+        let one = |more: &Place| vec![primary.clone(), meta.clone(), more.clone()];
+        parts.declined_units = vec![vec![primary.clone(), new.clone()], vec![meta.clone()]];
+        assert!(parts.replacements_for(&base).is_empty());
+        parts.declined_units = vec![vec![primary.clone(), new.clone()], one(&new)];
+        assert!(parts.replacements_for(&base).is_empty());
+        parts.declined_units.reverse();
+        assert!(parts.replacements_for(&base).is_empty());
+        for side in [
+            "other.y.2222222.rcgu.dwo",
+            "other/leaf.y.2222222.rcgu.dwo",
+            "leaf.dwo",
+        ] {
+            parts.declined_units = vec![one(&at(side))];
+            assert!(parts.replacements_for(&base).is_empty());
+        }
+        for present in [&primary, &meta] {
+            fs::write(target.join(&present.1), b"x").unwrap();
+        }
+        parts.declined_units = vec![one(&new)];
+        parts.verify_declined_outputs(&roots, false);
+        assert!(parts.replacements_for(&base).is_empty());
+        fs::write(target.join(&new.1), b"x").unwrap();
+        parts.declined_units = vec![one(&new)];
+        parts.verify_declined_outputs(&roots, false);
+        assert_eq!(parts.replacements_for(&base), HashSet::from([2]));
+        parts.verify_declined_outputs(&roots, true);
+        assert!(parts.replacements_for(&base).is_empty());
+        parts.declined_units = vec![one(&new)];
+        fs::remove_file(target.join(&primary.1)).unwrap();
+        parts.verify_declined_outputs(&roots, false);
+        assert!(parts.replacements_for(&base).is_empty());
+        parts.declined_units = vec![one(&new)];
+        std::os::unix::fs::symlink(&meta.1, target.join(&primary.1)).unwrap();
+        parts.verify_declined_outputs(&roots, false);
+        assert!(parts.replacements_for(&base).is_empty());
     }
 
     #[test]
