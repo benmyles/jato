@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.121
+
+An edited build and a fresh one could disagree on the path in a Rust dependency file. Concurrent compiler threads probed the same directory and removed it while another probe was still using it. Eight simultaneous queries disagreed in 16 of 16 trials. Share the result per cache and create a private probe directory. All 16 trials then agreed. All 427 files in a 41-package workspace matched a fresh build after each source, build script and manifest edit, after accounting for the two mount roots and Cargo's dependency order.
+
+Reusing Cargo’s target list still parsed every member manifest and walked every ancestor twice. Keep the package names and local paths with the verified list, limited to 4 MiB of manifests. Check every path again, using one Linux lookup for absolute paths without links or special components. In a warm workspace changing only the patch destination left both the old package and its files available. The focused test saw the new value and Jato reported the missing function after Cargo checked the changed dependency.
+
+Compared the optimized candidate with 0.22.120 in 23 alternating pairs per size. Each checked one client with an external patch using direct Clippy in the dev profile with two Cargo jobs, separate Git checkouts, targets and caches. Median time on 256 packages fell from 54.7 to 43.9 ms after an edit and from 27.5 to 18.7 ms on the unchanged repeat. On 64 packages the same medians went from 35.6 to 33.1 ms and 9.9 to 7.2 ms. One package took 28.9 ms after an edit with both binaries. The machine ran Rust 1.100.1 on 64 logical AMD EPYC 9354 processors with Btrfs. One-minute load ranged from 36.5 to 38.1 at the start of each set.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 349 unit tests, 385 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.120
 
 Alternating between two copies of 0.22.119 in one Cargo project changed a program’s output from true to false. Cargo updated its compiler metadata. The index kept the earlier files under the same inputs, so Jato needlessly ran a script again in a directory the script had already created. Replace the files and captured output in one transaction. Transfer shared object references, clear obsolete selection hints and avoid rewriting unchanged references. A burst of duplicate publications for the latest variant shares its recency update within one second.

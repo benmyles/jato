@@ -1,6 +1,6 @@
 [package]
 name = "jato"
-version = "0.22.120"
+version = "0.22.121"
 edition = "2024"
 rust-version = "1.89"
 description = "Remembers Rust builds: whole Cargo commands and single compilations, across checkouts and target directories"
@@ -27,6 +27,7 @@ zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 inotify = { version = "0.11.5", default-features = false }
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 notify = "8.2"

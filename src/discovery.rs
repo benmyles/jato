@@ -20,6 +20,8 @@ pub(crate) struct WorkspaceDiscovery {
     pub(crate) identity: Digest,
     guards: Vec<GuardFile>,
     probes: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) declarations: std::collections::BTreeMap<PathBuf, crate::diag::Declarations>,
 }
 
 impl WorkspaceDiscovery {
@@ -80,6 +82,9 @@ impl WorkspaceDiscovery {
             ..Self::default()
         };
         let mut root_manifest = false;
+        // Cap optional parsing by observed input bytes. Larger inventories
+        // can read any missing declarations when a plan actually needs them.
+        let mut remaining = 4 << 20;
         for (path, access) in report.paths {
             let Ok(relative) = path.strip_prefix(work) else {
                 if path.file_name() == Some(OsStr::new("Cargo.toml")) && access.read {
@@ -125,6 +130,17 @@ impl WorkspaceDiscovery {
                 Kind::Absent => (GuardCheck::Observed, None),
                 Kind::Other => return None,
             };
+            if matches!(check, GuardCheck::Contents)
+                && relative.file_name() == Some(OsStr::new("Cargo.toml"))
+                && let Some(expected) = digest
+                && let Some(size) = access.stamp.map(|s| s.size)
+                && size <= remaining
+                && let Some(parent) = relative.parent()
+                && let Some(declared) = crate::diag::Declarations::read(&path, Some(expected))
+            {
+                remaining -= size;
+                snapshot.declarations.insert(parent.to_owned(), declared);
+            }
             snapshot.guards.push(GuardFile {
                 rel_path: relative.to_owned(),
                 check,

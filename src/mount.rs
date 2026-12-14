@@ -209,25 +209,45 @@ mod imp {
         if std::env::var_os("JATO_MOUNT").is_some_and(|v| v == "0") {
             return None;
         }
-        static PROBED: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
-        let table = PROBED.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(cached) = table.lock().unwrap_or_else(|e| e.into_inner()).get(cache) {
-            return cached.clone();
-        }
-        let result = probe(cache);
-        table
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cache.to_owned(), result.clone());
-        result
+        // The first wave of Cargo compilers can arrive together. Probe
+        // once without holding the table across fork or waitpid.
+        type Probe = std::sync::Arc<OnceLock<Option<PathBuf>>>;
+        static PROBED: OnceLock<Mutex<HashMap<PathBuf, Probe>>> = OnceLock::new();
+        let result = {
+            let mut table = PROBED
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = table.get(cache) {
+                if let Some(value) = existing.get() {
+                    return value.clone();
+                }
+                existing.clone()
+            } else {
+                table.entry(cache.to_owned()).or_default().clone()
+            }
+        };
+        result.get_or_init(|| probe(cache)).clone()
     }
 
     fn probe(cache: &Path) -> Option<PathBuf> {
-        let mp = cache.join("mnt").join("target");
-        let src = cache
-            .join("mnt")
-            .join(format!("probe-{}", std::process::id()));
-        let plan = Plan::new(&src, &mp).ok()?;
+        let mnt = cache.join("mnt");
+        fs::create_dir_all(&mnt).ok()?;
+        let mp = mnt.join("target");
+        // Two PID namespaces may see the same process number. Only remove
+        // the empty directory we created, even on an unsupported kernel.
+        let src = tempfile::Builder::new()
+            .prefix("probe-")
+            .tempdir_in(&mnt)
+            .ok()?
+            .keep();
+        let plan = match Plan::new(&src, &mp) {
+            Ok(plan) => plan,
+            Err(_) => {
+                let _ = fs::remove_dir(&src);
+                return None;
+            }
+        };
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             let _ = fs::remove_dir(&src);
@@ -238,15 +258,14 @@ mod imp {
             unsafe { libc::_exit(if ok { 0 } else { 1 }) };
         }
         let mut status: libc::c_int = 0;
-        loop {
+        let ok = loop {
             let r = unsafe { libc::waitpid(pid, &raw mut status, 0) };
             if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            break;
-        }
+            break r == pid && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+        };
         let _ = fs::remove_dir(&src);
-        let ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
         ok.then_some(mp)
     }
 }
@@ -448,6 +467,34 @@ mod tests {
         // Non-target flags are untouched.
         assert_eq!(rw(Some("--extern"), "std=/usr/lib/libstd.rlib"), None);
         assert_eq!(rw(None, "/work/a/target/debug/build/x/out/gen.rs"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_probes_agree_and_leave_existing_directories_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // Another PID namespace can have this same process ID.
+        let sibling = dir
+            .path()
+            .join("mnt")
+            .join(format!("probe-{}", std::process::id()));
+        std::fs::create_dir_all(&sibling).unwrap();
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            let probes: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        ready.wait();
+                        available(dir.path())
+                    })
+                })
+                .collect();
+            for worker in probes {
+                let result = worker.join().unwrap();
+                assert_eq!(result, available(dir.path()));
+            }
+        });
+        assert!(sibling.is_dir());
     }
 
     #[test]

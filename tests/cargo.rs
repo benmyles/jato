@@ -25150,6 +25150,11 @@ fn direct_commands_verify_a_patched_dependency_outside_the_workspace() {
 }
 
 #[test]
+fn direct_commands_recheck_a_retargeted_patch_after_warm_discovery() {
+    check_external_dependency(ExternalDependency::UpdatedPatch);
+}
+
+#[test]
 fn direct_commands_verify_a_patch_in_inherited_cargo_config() {
     check_external_dependency(ExternalDependency::ParentPatch);
 }
@@ -25161,6 +25166,7 @@ fn direct_commands_verify_a_path_dependency_of_a_member_selected_by_glob() {
 
 enum ExternalDependency {
     ManifestPatch,
+    UpdatedPatch,
     ParentPatch,
     MemberGlob,
 }
@@ -25172,7 +25178,7 @@ fn check_external_dependency(source: ExternalDependency) {
     let p = Project::whole();
     let mut manifest = String::from("[workspace]\nresolver='2'\n");
     let (member, dependency) = match source {
-        ExternalDependency::ManifestPatch => {
+        ExternalDependency::ManifestPatch | ExternalDependency::UpdatedPatch => {
             manifest.push_str(
                 "members=['client']\n[patch.crates-io]\nwidget={path='../vendor/widget'}\n",
             );
@@ -25225,6 +25231,22 @@ fn check_external_dependency(source: ExternalDependency) {
     assert_eq!(report["mode"], "clippy-direct", "{report}");
     success(command().args(test));
     success(command().args(test));
+    let dep = if matches!(source, ExternalDependency::UpdatedPatch) {
+        // The old package and sources still exist and still match.
+        // Only the root manifest points to the new package.
+        let next = p.temp.path().join("vendor/updated");
+        write(
+            next.join("Cargo.toml"),
+            &fs::read_to_string(p.temp.path().join("vendor/widget/Cargo.toml")).unwrap(),
+        );
+        write(
+            p.root.join("Cargo.toml"),
+            &manifest.replace("vendor/widget", "vendor/updated"),
+        );
+        next.join("src/lib.rs")
+    } else {
+        dep
+    };
     write(&dep, "pub fn value() -> i32 { 22 }\n");
     let red = output_retry_etxtbsy(command().args(test));
     assert_eq!(red.status.code(), Some(101), "{red:?}");

@@ -3790,6 +3790,7 @@ pub fn try_run_direct_test(
                     &workspace_root,
                     &config.local_paths,
                     bind.discovery.manifest_dirs(&workspace_root),
+                    &bind.discovery.declarations,
                 )
             })
             .contains(name)

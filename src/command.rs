@@ -110,7 +110,7 @@ pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
 /// skipped during source discovery. Invalidate only metadata and verdicts.
 pub(crate) const DIAG_RESULT_EPOCH: u32 = 5;
 /// Observed Cargo membership and targets for direct diagnostics.
-pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v3";
+pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v4";
 // Only records requiring current overrides use these formats.
 // Execution records include the observed toolchain library directory
 // and distinguish a rustup launch from a standalone Cargo.

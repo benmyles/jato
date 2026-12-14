@@ -41,6 +41,8 @@ Keep one target per active checkout, including any project `[build] target-dir` 
 
 ## Reuse and upgrades
 
+When upgrading from 0.22.120 to 0.22.121, keep the cache and targets. The next diagnostic refreshes Cargo’s target list. Later diagnostics verify the same manifests before reusing package declarations. Keep using the original command after a dependency moves.
+
 On 0.22.120 keep existing caches and targets. The first commands can take longer as compiler, test, build-script and whole-build records refresh. Repeat affected verdicts if code inspected hard-link counts. Verify build-time results once in a fresh target if a script distinguished existing files from new ones, deliberately made hard links, or wrote identical files that must change independently.
 
 Repeat direct diagnostics affected by a path dependency or registry patch edited on older versions. Include overrides from Cargo configuration. Repeat focused tests affected by changes to sibling dependencies outside the workspace, even if `JATO_CACHE_TESTS=0` was set. A direct diagnostic can now use the matching rustc record for a dependency Clippy did not lint. If Jato cannot verify a local dependency, let Cargo run.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Reproduce conflicting answers to the Linux mount check across simultaneous compilers. Check a private directory name from another PID namespace and compare dependency files with a fresh build.
+- [x] Reuse only digest-verified package declarations and resolve member paths again on each query. Change the destination of a patch while the old package stays intact.
+- [x] Compare a focused Clippy edit and its unchanged repeat on workspaces with 1, 64 and 256 packages.
+- [ ] Measure workspace validation separately from plan lookup after switching between packages with a populated target and after adding a package.
+
 - [x] Match warm tests and launches when scripts probe files and directories they then create. Verify the same inputs again in a fresh target.
 - [x] Match a change to a regular file's link count across both input lookup paths, build scripts, procedural macros and passing tests. Keep older manifest encodings readable for eviction.
 - [x] Count index waits, holds, syncs and unlink time by operation, and classify native tools that could not be recorded without storing command details.

@@ -4412,15 +4412,88 @@ impl LocalCrates {
     }
 }
 
+/// Only the names and relative path declarations from manifests already
+/// guarded by the Cargo inventory. The workspace and external locations
+/// are resolved afresh on every query.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Declarations {
+    names: Vec<String>,
+    paths: Vec<PathBuf>,
+}
+
+impl Declarations {
+    pub(crate) fn read(path: &Path, expected: Option<Digest>) -> Option<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        const MAX: u64 = 8 << 20;
+        // A path override can point at a FIFO. Do not open a special
+        // file or wait on a racing replacement.
+        if !fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let f = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+            .ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX {
+            return None;
+        }
+        let mut text = String::new();
+        f.take(MAX + 1).read_to_string(&mut text).ok()?;
+        if text.len() as u64 > MAX
+            || expected.is_some_and(|digest| digest != *blake3::hash(text.as_bytes()).as_bytes())
+        {
+            return None;
+        }
+        let manifest = text.parse::<toml::Table>().ok()?;
+        let names = ["package", "project", "lib"]
+            .into_iter()
+            .filter_map(|key| Some(manifest.get(key)?.get("name")?.as_str()?.replace('-', "_")))
+            .collect();
+        let mut paths = Vec::new();
+        local_dependency_paths(Path::new(""), &manifest, &mut paths);
+        Some(Self { names, paths })
+    }
+}
+
+/// Avoid realpath's readlink on every ancestor for every member.
+/// One lookup can establish that the absolute spelling already names
+/// the canonical file. Always resolve links and parent steps normally.
+fn canonical_member(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        if let Some(rest) = path.as_os_str().as_bytes().strip_prefix(b"/")
+            && rest
+                .split(|b| *b == b'/')
+                .all(|s| !matches!(s, b"" | b"." | b".."))
+            && openat2(
+                CWD,
+                path,
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+            .is_ok()
+        {
+            return Ok(path.to_owned());
+        }
+    }
+    path.canonicalize()
+}
+
 pub(crate) fn discover_local_repo_crates(
     workspace_root: &Path,
     configured: &[PathBuf],
     members: impl Iterator<Item = PathBuf>,
+    verified: &BTreeMap<PathBuf, Declarations>,
 ) -> LocalCrates {
     let mut out = LocalCrates::default();
     if discover_local_crates_inner(
         workspace_root,
         members.chain(configured.iter().cloned()).collect(),
+        verified,
         &mut out,
     )
     .is_none()
@@ -4433,41 +4506,41 @@ pub(crate) fn discover_local_repo_crates(
 fn discover_local_crates_inner(
     root: &Path,
     mut paths: Vec<PathBuf>,
+    verified: &BTreeMap<PathBuf, Declarations>,
     out: &mut LocalCrates,
 ) -> Option<()> {
     let root = root.canonicalize().ok()?;
     paths.push(root.clone());
     let mut known = HashSet::new();
     while let Some(path) = paths.pop() {
-        let dir = path.canonicalize().ok()?;
+        let dir = canonical_member(&path).ok()?;
         if !known.insert(dir.clone()) {
             continue;
         }
         // A direct check is an optimization. Leave extremely large or
         // unreadable declarations to Cargo instead of assuming a registry hit.
-        let file = dir.join("Cargo.toml");
-        let meta = fs::metadata(&file).ok()?;
-        if known.len() > 4096 || !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+        if known.len() > 4096 {
             return None;
         }
-        let manifest = fs::read_to_string(file).ok()?.parse::<toml::Table>().ok()?;
-        for key in ["package", "project", "lib"] {
-            if let Some(name) = manifest
-                .get(key)
-                .and_then(|pkg| pkg.get("name"))
-                .and_then(toml::Value::as_str)
-            {
-                let name = name.replace('-', "_");
-                if dir.starts_with(&root) {
-                    out.local.insert(name);
-                } else {
-                    out.external.entry(name).or_default().insert(dir.clone());
-                }
+        let live;
+        let declarations = match dir.strip_prefix(&root).ok().and_then(|d| verified.get(d)) {
+            Some(cached) => cached,
+            None => {
+                live = Declarations::read(&dir.join("Cargo.toml"), None)?;
+                &live
+            }
+        };
+        for name in &declarations.names {
+            if dir.starts_with(&root) {
+                out.local.insert(name.clone());
+            } else {
+                out.external
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(dir.clone());
             }
         }
-        // Cargo selected the members. An excluded vendor directory can
-        // still contain a patch or a path dependency of one of them.
-        local_dependency_paths(&dir, &manifest, &mut paths);
+        paths.extend(declarations.paths.iter().map(|child| dir.join(child)));
     }
     Some(())
 }
@@ -6325,6 +6398,7 @@ fn try_direct_diag(
                 meta.manifest_to_pkg
                     .keys()
                     .filter_map(|manifest| manifest.parent().map(Path::to_owned)),
+                &meta.declarations,
             )
         })
     };
@@ -8257,6 +8331,7 @@ struct CargoCheckScope {
 
 #[derive(Default)]
 struct WorkspaceMetadata {
+    declarations: BTreeMap<PathBuf, Declarations>,
     manifest_to_pkg: HashMap<PathBuf, String>,
     all_pkgs: BTreeSet<String>,
     pkg_default_targets: HashMap<String, BTreeSet<String>>,
@@ -8279,6 +8354,8 @@ struct TargetRole {
 // declarations for every package), but require every target identity.
 #[derive(Serialize, Deserialize)]
 struct CargoInventory {
+    #[serde(skip)]
+    declarations: BTreeMap<PathBuf, Declarations>,
     packages: Vec<MetadataPackage>,
 }
 
@@ -8436,7 +8513,14 @@ impl ObservedInventory {
         if saved.discovery.identity != identity || !saved.discovery.holds(workspace, store) {
             return None;
         }
-        Some(saved.inventory)
+        Some(saved.verified())
+    }
+
+    fn verified(self) -> CargoInventory {
+        CargoInventory {
+            declarations: self.discovery.declarations,
+            ..self.inventory
+        }
     }
 
     fn save(&self, path: &Path) {
@@ -8519,7 +8603,7 @@ fn verified_inventory(
         inventory,
     };
     verified.save(&path);
-    Ok(verified.inventory)
+    Ok(verified.verified())
 }
 
 fn inventory_command(manifest_path: Option<&Path>) -> Result<Command> {
@@ -8557,7 +8641,10 @@ fn workspace_metadata(
 
 fn inventory_metadata(inventory: CargoInventory) -> Result<WorkspaceMetadata> {
     let members = inventory.packages;
-    let mut ws = WorkspaceMetadata::default();
+    let mut ws = WorkspaceMetadata {
+        declarations: inventory.declarations,
+        ..WorkspaceMetadata::default()
+    };
     for pkg in members {
         let mut def = BTreeSet::new();
         let mut non_def = BTreeSet::new();
@@ -8581,7 +8668,7 @@ fn inventory_metadata(inventory: CargoInventory) -> Result<WorkspaceMetadata> {
                     });
             }
         }
-        let canon = fs::canonicalize(&pkg.manifest_path).unwrap_or(pkg.manifest_path);
+        let canon = canonical_member(&pkg.manifest_path).unwrap_or(pkg.manifest_path);
         ws.manifest_to_pkg.insert(canon, pkg.name.clone());
         ws.all_pkgs.insert(pkg.name.clone());
         ws.pkg_default_targets.insert(pkg.name.clone(), def);
@@ -11357,6 +11444,55 @@ mod tests {
     }
 
     #[test]
+    fn member_paths_resolve_symlinks_before_parent_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(ws.join("crates/one")).unwrap();
+        fs::write(ws.join("crates/Cargo.toml"), "").unwrap();
+        fs::write(ws.join("Cargo.toml"), "").unwrap();
+        std::os::unix::fs::symlink("crates/one", ws.join("alias")).unwrap();
+        std::os::unix::fs::symlink("crates/Cargo.toml", ws.join("linked")).unwrap();
+        for name in [
+            "crates/Cargo.toml",
+            "crates",
+            "alias",
+            "alias/../Cargo.toml",
+            "linked",
+            "crates//./one/",
+        ] {
+            let path = ws.join(name);
+            assert_eq!(
+                canonical_member(&path).unwrap().as_os_str(),
+                path.canonicalize().unwrap().as_os_str()
+            );
+        }
+        assert!(canonical_member(&ws.join("missing/Cargo.toml")).is_err());
+        assert!(canonical_member(&ws.join("Cargo.toml/")).is_err());
+    }
+
+    #[test]
+    fn only_the_observed_manifest_supplies_cached_declarations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Cargo.toml");
+        let source = r#"[package]
+name = "test-client"
+[lib]
+name = "custom"
+[target.'cfg(unix)'.dependencies]
+dep = { package = "widgets", path = "../sibling" }
+"#;
+        fs::write(&file, source).unwrap();
+        let expected = Some(*blake3::hash(source.as_bytes()).as_bytes());
+        let declarations = Declarations::read(&file, expected).unwrap();
+        assert_eq!(declarations.names, ["test_client", "custom"]);
+        assert_eq!(declarations.paths, [PathBuf::from("../sibling")]);
+        fs::write(&file, source.replace("sibling", "another")).unwrap();
+        assert!(Declarations::read(&file, expected).is_none());
+        let current = Declarations::read(&file, None).unwrap();
+        assert_eq!(current.paths, [PathBuf::from("../another")]);
+    }
+
+    #[test]
     fn workspace_member_crates_discovers_members_globs_excludes_and_lib_renames() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
@@ -11413,7 +11549,7 @@ exclude = ["crates/skipped"]
                 .keys()
                 .map(|manifest| manifest.parent().unwrap().to_owned())
         };
-        let found = discover_local_repo_crates(ws, &[], dirs());
+        let found = discover_local_repo_crates(ws, &[], dirs(), &meta.declarations);
         assert!(!found.incomplete);
         assert!(found.contains("alpha_core"), "{found:?}");
         assert!(found.contains("alpha_custom"), "{found:?}");
@@ -11421,7 +11557,12 @@ exclude = ["crates/skipped"]
         assert!(found.contains("extra_app"), "{found:?}");
         assert!(!found.contains("skipped_lib"), "{found:?}");
 
-        let found_all = discover_local_repo_crates(ws, &[ws.join("crates/skipped")], dirs());
+        let found_all = discover_local_repo_crates(
+            ws,
+            &[ws.join("crates/skipped")],
+            dirs(),
+            &meta.declarations,
+        );
         assert!(!found_all.incomplete);
         assert!(found_all.contains("alpha_core"), "{found_all:?}");
         assert!(found_all.contains("skipped_lib"), "{found_all:?}");

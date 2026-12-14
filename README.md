@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Workspace checks in 0.22.121
+
+The first `jato diag` refreshes Cargo’s list of workspace targets. Later checks can reuse package names and path declarations from manifests whose contents still match that list. Jato resolves their paths again on every check, including links and dependencies outside the checkout. A changed manifest sends the query back to Cargo for a fresh list.
+
+Concurrent compilers now share the result of the first target mount check in each process for that cache. Keep existing targets and caches when upgrading from 0.22.120.
+
 ## Repeated builds in 0.22.120
 
 Keep existing targets and the cache. The first invocation of each command may take longer as Jato records compiler, build script, test and whole-build inputs with hard-link counts. If a previous verdict depended on a fixture gaining or losing another name, repeat the check. Use a fresh target when the affected code runs at build time.
