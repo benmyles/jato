@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Keep both primary and dependency Clippy plans and apply current lint options and package markers to the selected graph. Compare edited and unchanged dependencies with a clean Cargo target.
+- [x] Keep diagnostics from a rebuilt dependency across repeats and filter changes. Check verdict caching both on and off.
+- [ ] Measure how often a direct check changes dependency lint settings. Separate the time to lint newly included packages from the time to replay unchanged diagnostics.
 - [x] Recover missing library plans in a single Cargo fallback. Exercise excluded dependencies with different package names, aliases and library names and a backdated type error with whole builds disabled.
 - [x] Verify small read-write indexes within the observation budget. Change the last of 384 files and test the per-file limit.
 - [x] Keep original absence checks when continuing a nested build in its own target. Check both script modes, crossed host and target profiles, a busy or absent lock, a symlink and a changed input.

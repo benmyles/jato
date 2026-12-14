@@ -39,6 +39,7 @@ If a direct Clippy check disagrees with the full run, record whether a local dep
 - For quick feedback use `jato diag --no-fallback --errors-only FILE...`. Exit 2 means the check is incomplete. Follow it once with `jato diag FILE...` or the corresponding Cargo-backed command. A missing CheckPlan means Jato lacks a verified compiler invocation for the requested scope.
 - For machine-readable output use `--json`. Check the exit status, `compiler_check`, `source`, `fallback_reason`, `targets_checked`, `targets_unchecked` and `targets_skipped`. A short error list alone cannot establish coverage.
 - After changing a local non-member dependency or path override, run the corresponding Cargo-backed check or Clippy command. Use it as the reference if direct diagnostics disagree. For required lint coverage run `jato clippy` with the project's flags.
+- Before 0.22.129, a direct Clippy check could use a dependency’s earlier lint settings. If you relied on one after changing `--no-deps`, `-A` or `-D`, repeat it with the intended flags. An earlier `--errors-only` check could also hide a dependency warning on a repeat.
 - If `missing upstream workspace CheckPlan` recurs, save `upstream_crate`, `upstream_reason` and `upstream_count` from `diag --json` when present. On 0.22.128 or later one normal fallback can recover several missing library plans.
 - Jato can retry a compiler crash with fresh incremental state. Save the toolchain version, command, affected crate, crash report and `direct_compiler_error` if present. Keep the target and cache for diagnosis.
 

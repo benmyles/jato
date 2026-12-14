@@ -26534,6 +26534,84 @@ fn diag_clippy_no_deps_lints_the_primary_crate_after_an_edit() {
 }
 
 #[test]
+fn diag_clippy_keeps_the_primary_plan_across_dependency_checks() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['app', 'dep']\nresolver='2'\n",
+    );
+    write(
+        p.root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n",
+    );
+    write(p.root.join("app/src/lib.rs"), "pub use dep::flag;");
+    write(
+        p.root.join("dep/Cargo.toml"),
+        "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let source = p.root.join("dep/src/lib.rs");
+    write(&source, "pub fn flag(b: bool) -> bool { b }");
+    success(p.command().env_remove("CARGO_PRIMARY_PACKAGE").args([
+        "clippy",
+        "--workspace",
+        "--no-deps",
+    ]));
+    write(
+        &source,
+        "#![deny(clippy::bool_comparison)]\npub fn flag(b: bool) -> bool { b == true }",
+    );
+    success(p.command().env_remove("CARGO_PRIMARY_PACKAGE").args([
+        "clippy",
+        "-p",
+        "app",
+        "--no-deps",
+    ]));
+    let diagnose = |selection: &[&str]| {
+        let out = output_retry_etxtbsy(
+            p.command()
+                .env_remove("CARGO_PRIMARY_PACKAGE")
+                .args(["diag", "--clippy", "--no-deps", "--no-fallback", "--json"])
+                .args(selection),
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), report)
+    };
+    let (code, report) = diagnose(&["-p", "dep"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert!(
+        report.to_string().contains("clippy::bool_comparison"),
+        "{report}"
+    );
+    let (code, report) = diagnose(&["-p", "app"]);
+    assert_eq!(code, Some(0), "{report}");
+    let (code, report) = diagnose(&["--workspace"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert!(
+        report.to_string().contains("clippy::bool_comparison"),
+        "{report}"
+    );
+    // Dep is both a requested target and an input of app. They must use
+    // one fresh compilation of the edited dependency in this invocation.
+    write(
+        &source,
+        "pub fn flag(b: bool) -> bool { b } pub const NUM: usize = 12;",
+    );
+    write(p.root.join("app/src/lib.rs"), "pub use dep::{flag, NUM};");
+    let (code, report) = diagnose(&["--workspace"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(
+        report["targets_checked"].as_array().unwrap().len(),
+        2,
+        "{report}"
+    );
+    let (code, report) = diagnose(&["-p", "dep"]);
+    assert_eq!(code, Some(0), "{report}");
+}
+
+#[test]
 fn diag_clippy_does_not_lint_a_primary_crate_with_a_no_deps_dependency_plan() {
     if !observes() || !has_matching_clippy() {
         return;
@@ -26616,6 +26694,130 @@ fn clippy_no_deps_can_repeat_a_build_but_must_lint_a_newly_selected_package() {
     let stderr = String::from_utf8_lossy(&selected.stderr);
     assert!(!selected.status.success(), "{stderr}");
     assert!(stderr.contains("bool_comparison"), "{stderr}");
+}
+
+#[test]
+fn diag_replays_dependency_warnings_after_a_filtered_check() {
+    if !observes() {
+        return;
+    }
+    for cache in ["0", "1"] {
+        let p = Project::new();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+        );
+        write(p.root.join("leaf/src/lib.rs"), "pub fn value() -> u8 { 1 }");
+        p.run(&["check", "-p", "app"]);
+        write(
+            p.root.join("leaf/src/lib.rs"),
+            "pub fn value() -> u8 { let unused = 5; 2 }",
+        );
+        let check = |flags: &[&str]| {
+            let out = success(
+                p.command()
+                    .env("JATO_DIAG_VERDICT_CACHE", cache)
+                    .args(["diag", "-p", "app", "--json", "--no-fallback"])
+                    .args(flags),
+            );
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["mode"], "rustc-direct", "{report}");
+            report
+        };
+        let filtered = check(&["--errors-only"]);
+        assert_eq!(filtered["warnings"], 0, "{filtered}");
+        let first = check(&[]);
+        assert_eq!(first["warnings"], 1, "{first}");
+        assert_eq!(
+            first["diagnostics"][0]["code"], "unused_variables",
+            "{first}"
+        );
+        let second = check(&[]);
+        assert_eq!(second["diagnostics"], first["diagnostics"], "{second}");
+        if cache == "1" {
+            assert!(p.count("diag_rmeta_hit") >= 2, "{}", p.stats());
+        }
+    }
+}
+
+#[test]
+fn diag_clippy_rechecks_workspace_dependencies_with_current_flags() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    for skip in [true, false] {
+        let p = Project::new();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+        );
+        let source = p.root.join("leaf/src/lib.rs");
+        let bad = "pub fn value() -> bool { flag(true) }\nfn flag(b: bool) -> bool { b == true }";
+        let clean = "pub fn value() -> bool { true }";
+        write(&source, if skip { bad } else { clean });
+        let command = || {
+            let mut cmd = p.command();
+            cmd.env_remove("CARGO_PRIMARY_PACKAGE");
+            cmd
+        };
+        let mut seed = command();
+        seed.args(["clippy", "-p", "app"]);
+        if skip {
+            seed.arg("--no-deps");
+        }
+        success(&mut seed);
+        if !skip {
+            write(&source, bad);
+        }
+        // A dependency can be fresh from a no-deps build or dirty in
+        // a build that originally linted it. Match today's request.
+        let diagnose = |flags: &[&str], expected: i32| {
+            let out = output_retry_etxtbsy(
+                command()
+                    .args(["diag", "--clippy", "-p", "app", "--json", "--no-fallback"])
+                    .args(flags),
+            );
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["mode"], "clippy-direct", "{report}");
+            assert_eq!(
+                out.status.code(),
+                Some(expected),
+                "skip={skip} {flags:?} {report}"
+            );
+            assert_eq!(
+                report.to_string().contains("clippy::bool_comparison"),
+                expected != 0,
+                "{report}"
+            );
+        };
+        if skip {
+            // No edits or flag changes. An inherited marker causes
+            // Clippy to lint even this --no-deps dependency.
+            let out = success(command().env("CARGO_PRIMARY_PACKAGE", "1").args([
+                "diag",
+                "--clippy",
+                "--no-deps",
+                "-p",
+                "app",
+                "--json",
+                "--no-fallback",
+            ]));
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["mode"], "clippy-direct", "{report}");
+            assert!(
+                report.to_string().contains("clippy::bool_comparison"),
+                "{report}"
+            );
+            diagnose(&["--no-deps"], 0);
+        }
+        let deny = ["--", "-D", "warnings"];
+        diagnose(&deny, 1);
+        diagnose(&["--no-deps", "--", "-D", "warnings"], 0);
+        diagnose(&["--", "-A", "clippy::bool_comparison"], 0);
+        diagnose(&deny, 1);
+        write(&source, clean);
+        diagnose(&deny, 0);
+    }
 }
 
 #[test]

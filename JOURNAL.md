@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.129
+
+Changing dependency lint settings under direct Clippy caused ten false passes and two false errors in a two-package fixture on 0.22.126. Apply the current settings before looking up either metadata or diagnostics. Keep separate primary and dependency plans for a library with the same artifact name, using only the selected one for its consumers. The candidate matched clean Cargo in all 17 comparable cases. One extra case already failed before the edit. The full Cargo-backed checks agreed with Cargo on the original version too. In a separate case, exporting `CARGO_PRIMARY_PACKAGE` between two `--no-deps` calls silently skipped a denied lint. Recheck the dependency when that marker appears or disappears, even when only Clippy reads it.
+
+Direct checks lost dependency warnings on the second and third calls, even with verdict caching disabled. Record whether the compiler emitted diagnostics before filtering. Only a quiet dependency can supply metadata without its verified diagnostic output. Both rustc and Clippy kept their warnings on all three calls with each cache setting.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 361 unit tests, 407 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.128
 
 A backdated type error in an excluded dependency passed a Cargo diagnostic twice with whole builds disabled. A clean check failed with E0308. Verify fresh units on Cargo diagnostics, including when early rechecks are disabled. In an isolated Git workspace, dropping only the three chrono-tz 0.10.4 plan records left three consecutive Clippy fallbacks on a verified build. Asking about the library Cargo actually selected recovered it in one pass. After editing a caller, the candidate rechecked one fingerprint and the next two diagnostics ran directly. The regression covers two patched libraries and a renamed dependency.

@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Clippy settings and repeat warnings in 0.22.129
+
+If you relied on a direct Clippy check after changing `--no-deps`, `-A` or `-D`, repeat it with your intended flags. A dependency could keep the earlier setting. Exporting `CARGO_PRIMARY_PACKAGE` between two `--no-deps` checks could also change which crates Clippy lints. This could hide a denied lint or report an error for a lint you had allowed. A full `jato clippy` check with the required flags remains valid.
+
+Direct diagnostics now apply the current lint settings throughout the selected dependency graph. Jato retains the Clippy plan for a package you select even after checking it as a dependency. When an edited dependency produces warnings, a repeat check can show those warnings again, including after an earlier `--errors-only` check.
+
 ## Missing library plans and native builds in 0.22.128
 
 If an earlier `jato diag` passed after you restored dependency sources with older timestamps and used `JATO_WHOLE_BUILDS=0`, repeat that check. Cargo could keep an old dependency when Jato lacked its compiler record. Jato now verifies Cargo’s freshness decisions on diagnostic fallbacks and `diag --check`, including in compiler-only mode.
