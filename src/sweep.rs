@@ -291,10 +291,52 @@ fn measure_tree(
     Some(total)
 }
 
+/// A concurrent fork can hold our open file description until exec.
+/// End the reservation here so that, in particular, a dry run cannot
+/// make an immediately following cleanup skip an idle target.
+struct SweepLock {
+    file: File,
+    record: bool,
+}
+
+impl SweepLock {
+    fn acquire(file: File) -> Option<Self> {
+        file.try_lock().ok()?;
+        Some(Self {
+            file,
+            record: false,
+        })
+    }
+}
+
+impl Drop for SweepLock {
+    fn drop(&mut self) {
+        if self.record {
+            session_record_lock(&self.file, libc::F_UNLCK);
+        }
+        let _ = self.file.unlock();
+    }
+}
+
+fn session_record_lock(file: &File, kind: libc::c_int) -> bool {
+    let fl = libc::flock {
+        l_type: kind as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    #[cfg(target_os = "linux")]
+    let op = libc::F_OFD_SETLK;
+    #[cfg(not(target_os = "linux"))]
+    let op = libc::F_SETLK;
+    unsafe { libc::fcntl(file.as_raw_fd(), op, &fl) == 0 }
+}
+
 /// Stable and nightly rustc take flock on session files. Linux record
 /// locks are independent of flock, so also cover older lockf users. Keep
 /// both locks on the same open file until reclamation finishes.
-fn try_session_lock(path: &Path) -> Option<File> {
+fn try_session_lock(path: &Path) -> Option<SweepLock> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -305,23 +347,13 @@ fn try_session_lock(path: &Path) -> Option<File> {
     if !opened.is_file() {
         return None;
     }
-    file.try_lock().ok()?;
-    let fl = libc::flock {
-        l_type: libc::F_WRLCK as _,
-        l_whence: libc::SEEK_SET as _,
-        l_start: 0,
-        l_len: 0,
-        l_pid: 0,
-    };
-    #[cfg(target_os = "linux")]
-    let op = libc::F_OFD_SETLK;
-    #[cfg(not(target_os = "linux"))]
-    let op = libc::F_SETLK;
-    if unsafe { libc::fcntl(file.as_raw_fd(), op, &fl) } != 0 {
+    let mut lock = SweepLock::acquire(file)?;
+    if !session_record_lock(&lock.file, libc::F_WRLCK) {
         return None;
     }
+    lock.record = true;
     let named = fs::symlink_metadata(path).ok()?;
-    (opened.dev() == named.dev() && opened.ino() == named.ino()).then_some(file)
+    (opened.dev() == named.dev() && opened.ino() == named.ino()).then_some(lock)
 }
 
 fn lock_still_named(file: &File, path: &Path) -> bool {
@@ -334,7 +366,7 @@ fn lock_still_named(file: &File, path: &Path) -> bool {
 
 /// Non-blockingly lock `<profile>/.cargo-lock` if it exists. Returns
 /// `(held_lock, busy)`.
-fn try_cargo_profile_lock(profile: &Path) -> (Option<File>, bool) {
+fn try_cargo_profile_lock(profile: &Path) -> (Option<SweepLock>, bool) {
     let path = profile.join(".cargo-lock");
     match OpenOptions::new()
         .read(true)
@@ -342,12 +374,10 @@ fn try_cargo_profile_lock(profile: &Path) -> (Option<File>, bool) {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
     {
-        Ok(file)
-            if file.metadata().is_ok_and(|m| m.is_file())
-                && file.try_lock().is_ok()
-                && lock_still_named(&file, &path) =>
-        {
-            (Some(file), false)
+        Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => {
+            let lock = SweepLock::acquire(file).filter(|lock| lock_still_named(&lock.file, &path));
+            let busy = lock.is_none();
+            (lock, busy)
         }
         Ok(_) => (None, true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
@@ -381,7 +411,7 @@ fn session_files_only(path: &Path) -> Option<()> {
 fn lock_finalized_crate_dir(
     crate_dir: &Path,
     stale_working_cutoff: Option<SystemTime>,
-) -> Option<Vec<File>> {
+) -> Option<Vec<SweepLock>> {
     // The byte-limit pass can be using a path collected under a
     // previous profile lock. Reject a replacement before opening locks.
     if !is_real_dir(crate_dir) {
@@ -648,7 +678,7 @@ fn reclaim_crate_dir(
         // parent `<crate>-<hash>` stays intact for concurrent rustc.
         let held = session_locks
             .iter()
-            .filter_map(|lock| lock.metadata().ok().map(|m| (m.dev(), m.ino())))
+            .filter_map(|lock| lock.file.metadata().ok().map(|m| (m.dev(), m.ino())))
             .collect();
         let mut reclaimed = 0u64;
         for child in children.flatten() {
@@ -795,7 +825,7 @@ fn measured_target_sweep(
         // Reclaim oldest unlocked idle crate dirs first until the target fits
         // under its per-target byte budget.
         evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-        let mut profile_locks: HashMap<PathBuf, (Option<File>, bool)> = HashMap::new();
+        let mut profile_locks: HashMap<PathBuf, (Option<SweepLock>, bool)> = HashMap::new();
         for (mtime, prev_bytes, path, profile) in evictable {
             if summary.remaining_bytes <= cap {
                 break;
@@ -1170,7 +1200,7 @@ fn lock_abandoned_ra_target(
     cache_dir: &Path,
     target: &Path,
     now: SystemTime,
-) -> Option<(crate::ofd_lock::OfdLock, Vec<File>)> {
+) -> Option<(crate::ofd_lock::OfdLock, Vec<SweepLock>)> {
     let canonical = fs::canonicalize(target).ok()?;
     let target_lock = crate::ofd_lock::OfdLock::try_lock(
         cache_dir,
@@ -1703,7 +1733,7 @@ impl SweepTargets {
 struct SweepProfile {
     profile: crate::target_cleanup::Directory,
     incremental: crate::target_cleanup::Directory,
-    lock: Option<File>,
+    lock: Option<SweepLock>,
 }
 
 impl SweepProfile {
@@ -1744,7 +1774,7 @@ impl SweepProfile {
         self.profile.still_named(parent)
             && self.incremental.still_named(inc)
             && match &self.lock {
-                Some(lock) => lock_still_named(lock, &path),
+                Some(lock) => lock_still_named(&lock.file, &path),
                 None => fs::symlink_metadata(path)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
             }
@@ -1756,7 +1786,7 @@ struct SweepCandidate {
     bytes: u64,
     stamp: crate::observe::Stamp,
     mtime: SystemTime,
-    _locks: Vec<File>,
+    _locks: Vec<SweepLock>,
 }
 
 impl SweepCandidate {
@@ -3064,6 +3094,30 @@ mod tests {
         let report = sweep_tracked_targets(&mut store, false, &SweepTargets::default()).unwrap();
         assert_eq!(report.targets.len(), 65);
         assert_eq!(writes(&store) - before, 2);
+    }
+
+    #[test]
+    fn sweep_locks_end_with_the_preview_even_if_a_child_inherits_the_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".cargo-lock");
+        fs::write(&path, b"").unwrap();
+        for session in [false, true] {
+            // A duplicate shares the open file description just like a
+            // sibling thread's child between fork and exec.
+            let acquire = || {
+                if session {
+                    try_session_lock(&path)
+                } else {
+                    try_cargo_profile_lock(tmp.path()).0
+                }
+            };
+            let guard = acquire().unwrap();
+            let inherited = guard.file.try_clone().unwrap();
+            assert!(acquire().is_none());
+            drop(guard);
+            assert!(acquire().is_some(), "session={session}");
+            drop(inherited);
+        }
     }
 
     #[test]

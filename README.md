@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Target coverage in 0.22.112
+
+Repeat any direct diagnostic you relied on for a tested example, a benchmark, or a target with a custom path or `harness = false`. A warm check could miss a test-only error or use the test version of a binary for an ordinary check. Jato now matches each compiler invocation to Cargo’s target list and accounts for both the test and benchmark switches. It preserves Cargo’s unused-dependency reporting mode without hiding warnings in your code.
+
+A sweep preview now releases its profile and session locks explicitly, including when another thread has just started a child process. Live builds retain their own locks.
+
 ## Integration test diagnostics in 0.22.111
 
 Repeat any integration test diagnostic that depended on `CARGO_BIN_EXE_*`, including `option_env!`. Earlier direct checks could report a missing variable or accept code Cargo rejected. A check can receive a placeholder where a test build receives the executable’s path. Jato now keeps Cargo’s actual check value for both rustc and Clippy. After a test build or an upgrade, allow Cargo to run once if the check needs a new plan. Keep the target and cache.

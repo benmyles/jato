@@ -22400,6 +22400,230 @@ fn diag_near_build_adopts_workspace_plans_and_live_rmeta_beats_stale_workspace_p
 }
 
 #[test]
+fn diag_uses_cargos_roles_for_harnesses_and_custom_roots() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        r#"
+        [package]
+        name = "custom"
+        version = "0.1.0"
+        edition = "2021"
+        autobins = false
+        [lib]
+        name = "custom_lib"
+        path = "code/core.rs"
+        [[bin]]
+        name = "tool"
+        path = "code/entry.rs"
+        [[test]]
+        name = "my-test"
+        path = "src/probe.rs"
+        [[bench]]
+        name = "my-bench"
+        path = "code/profile.rs"
+    "#,
+    );
+    write(p.root.join("code/core.rs"), "pub fn core() {}");
+    write(p.root.join("code/entry.rs"), "fn main() {}");
+    write(p.root.join("src/probe.rs"), "#[test] fn probe() {}");
+    write(p.root.join("code/profile.rs"), "#[test] fn measure() {}");
+    write(p.root.join("benches/default.rs"), "#[test] fn measure() {}");
+    let args = ["diag", "--json", "--all-targets", "-p", "custom"];
+    let cold = success(p.command().args(args));
+    let initial: Value = serde_json::from_slice(&cold.stdout).unwrap();
+    let warm = success(p.command().args(args).arg("--no-fallback"));
+    let direct: Value = serde_json::from_slice(&warm.stdout).unwrap();
+    assert_eq!(direct["mode"], "rustc-direct", "{direct}");
+    assert_eq!(
+        direct["targets_checked"], initial["targets_checked"],
+        "{direct}"
+    );
+    assert_eq!(
+        direct["targets_checked"].as_array().unwrap().len(),
+        7,
+        "{direct}"
+    );
+    let file = "code/profile.rs";
+    write(p.root.join(file), "const _: u8 = \"bad bench\";");
+    for selection in [&["diag", "--json", file][..], &args[..]] {
+        let error = output_retry_etxtbsy(p.command().args(selection).arg("--no-fallback"));
+        let report: Value = serde_json::from_slice(&error.stdout).unwrap();
+        assert_eq!(error.status.code(), Some(1), "{report}");
+        assert!(report.to_string().contains("E0308"), "{report}");
+        assert!(
+            report.to_string().contains("custom (bench:my_bench)"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn diag_all_targets_checks_both_modes_of_a_tested_example() {
+    if !observes() {
+        return;
+    }
+    for harness in [true, false] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            &format!(
+                r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [[example]]
+            name = "demo"
+            test = true
+            harness = {harness}
+        "#
+            ),
+        );
+        write(p.root.join("src/main.rs"), "fn main() {}");
+        let example = p.root.join("examples/demo.rs");
+        write(&example, "fn main() {}");
+        let args = ["diag", "--all-targets", "-p", "app", "--json"];
+        let cold = success(p.command().args(args));
+        let initial: Value = serde_json::from_slice(&cold.stdout).unwrap();
+        for label in ["app (example:demo)", "app (example:demo tests)"] {
+            assert!(
+                initial["targets_checked"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == label),
+                "{initial}"
+            );
+        }
+        // An explicit file check must also cover the tested example
+        // when it has no literal cfg(test) or #[test] in the source.
+        for cfg in ["all(test)", "not(test)"] {
+            write(
+                &example,
+                &format!("fn main() {{}}\n#[cfg({cfg})] compile_error!(\"bad configuration\");"),
+            );
+            for selection in [&args[..], &["diag", "--json", "examples/demo.rs"]] {
+                let mut cmd = p.command();
+                cmd.args(selection);
+                if harness {
+                    cmd.arg("--no-fallback");
+                }
+                let out = output_retry_etxtbsy(&mut cmd);
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{report}");
+                assert!(report.to_string().contains("bad configuration"), "{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn diag_preserves_cargos_unused_extern_reporting_without_hiding_source_warnings() {
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+        );
+        write(p.root.join("src/lib.rs"), "pub fn available() {}");
+        let main = p.root.join("src/main.rs");
+        write(&main, "fn main() { let unneeded = 1; }");
+        let mut cmd = p.command();
+        cmd.args(["diag", "-p", "app", "--json"]);
+        if clippy {
+            cmd.args(["--clippy", "--no-deps"]);
+        }
+        let messages = |cmd: &mut Command| {
+            let out = success(cmd);
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["message"].as_str().unwrap().to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let cargo = messages(&mut cmd);
+        assert!(cargo.iter().any(|m| m.contains("unneeded")), "{cargo:?}");
+        assert_eq!(messages(cmd.arg("--no-fallback")), cargo);
+        write(&main, "fn main() { let unneeded = 2; }");
+        assert_eq!(messages(&mut cmd), cargo);
+    }
+}
+
+#[test]
+fn diag_all_targets_respects_benchmark_modes_absent_from_cargo_metadata() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        r#"
+        [package]
+        name = "app"
+        version = "0.1.0"
+        edition = "2021"
+        [lib]
+        test = false
+        bench = false
+        [[bin]]
+        name = "app"
+        test = false
+        harness = false
+        [[example]]
+        name = "fast"
+        bench = true
+    "#,
+    );
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[cfg(test)] compile_error!("disabled benchmark");"#,
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    write(p.root.join("examples/fast.rs"), "fn main() {}");
+    let args = ["diag", "--all-targets", "-p", "app", "--json"];
+    success(p.command().args(args));
+    for path in ["src/main.rs", "examples/fast.rs"] {
+        write(
+            p.root.join(path),
+            "fn main() {}\n#[cfg(test)] compile_error!(\"bad benchmark\");",
+        );
+        // A normal check must never select the harness-free --cfg test
+        // compiler, even after both profiles were observed together.
+        success(p.command().args(["diag", "-p", "app", "--no-fallback"]));
+        let out = output_retry_etxtbsy(p.command().args(args).arg("--no-fallback"));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{report}");
+        assert!(report.to_string().contains("bad benchmark"), "{report}");
+        assert!(
+            !report.to_string().contains("disabled benchmark"),
+            "{report}"
+        );
+        write(p.root.join(path), "fn main() {}");
+    }
+    let report = success(p.command().args(args).arg("--no-fallback"));
+    let checked: Value = serde_json::from_slice(&report.stdout).unwrap();
+    for label in ["app (bin tests)", "app (example:fast tests)"] {
+        assert!(
+            checked["targets_checked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == label),
+            "{checked}"
+        );
+    }
+}
+
+#[test]
 fn diag_rejects_partial_package_and_workspace_plans_before_reporting_success() {
     if !observes() {
         return;

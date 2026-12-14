@@ -47,13 +47,30 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Old plans could omit a caller variable read for the first time on an edit.
 const CHECK_PLAN_VERSION: u32 = crate::command::SUPPLIED_ENV_EPOCH;
-use crate::command::{DIAG_INTEGRATION_EPOCH, DIAG_OVERRIDE_EPOCH, DIAG_RESULT_EPOCH};
+use crate::command::{
+    DIAG_EXTERN_EPOCH, DIAG_INTEGRATION_EPOCH, DIAG_OVERRIDE_EPOCH, DIAG_RESULT_EPOCH,
+};
 
 // Cargo sets CARGO_TARGET_TMPDIR for integration tests and benches,
 // even when it passes placeholders instead of paths for their binaries.
 // Older plans already kept that marker but could omit the binaries.
-fn plan_version(env: &[(Vec<u8>, Vec<u8>)], overrides: &[Vec<u8>]) -> u32 {
-    if env.iter().any(|(k, _)| k == b"CARGO_TARGET_TMPDIR") {
+fn plan_version(env: &[(Vec<u8>, Vec<u8>)], overrides: &[Vec<u8>], args: &[Vec<u8>]) -> u32 {
+    // The force-warn flag survives in older plans even though the
+    // corresponding JSON reporting mode was lost.
+    if args.iter().any(|arg| {
+        matches!(
+            arg.as_slice(),
+            b"--force-warn=unused_crate_dependencies" | b"--force-warn=unused-crate-dependencies"
+        ) || arg.starts_with(b"--json=unused-externs")
+    }) || args.windows(2).any(|a| {
+        a[0] == b"--force-warn"
+            && matches!(
+                a[1].as_slice(),
+                b"unused_crate_dependencies" | b"unused-crate-dependencies"
+            )
+    }) {
+        DIAG_EXTERN_EPOCH
+    } else if env.iter().any(|(k, _)| k == b"CARGO_TARGET_TMPDIR") {
         DIAG_INTEGRATION_EPOCH
     } else if overrides.is_empty() {
         CHECK_PLAN_VERSION
@@ -261,6 +278,19 @@ struct CheckPlan {
 }
 
 impl CheckPlan {
+    // A harness-free benchmark or test is compiled without --test.
+    // Cargo omits the normal --crate-type and supplies --cfg test.
+    // The crate-type distinction matters because a user can also pass
+    // --cfg test to the ordinary library or binary via rustflags.
+    fn test_profile(&self) -> bool {
+        self.test_harness
+            || (self.target_kind == "other"
+                && self
+                    .args
+                    .windows(2)
+                    .any(|a| a[0] == b"--cfg" && a[1] == b"test"))
+    }
+
     fn target_id_hash(&self) -> [u8; 16] {
         let mut h = blake3::Hasher::new_derive_key("jato check_plan target v1");
         h.update(&[u8::from(self.is_clippy), u8::from(self.test_harness)]);
@@ -555,7 +585,10 @@ impl CheckPlan {
         for k in &self.env_defaults {
             push_bytes(&mut buf, k);
         }
-        if matches!(self.version, DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH) {
+        if matches!(
+            self.version,
+            DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH | DIAG_EXTERN_EPOCH
+        ) {
             buf.extend_from_slice(&(self.required_overrides.len() as u32).to_le_bytes());
             for key in &self.required_overrides {
                 push_bytes(&mut buf, key);
@@ -602,7 +635,7 @@ impl CheckPlan {
         let version = u32_v(&mut cur)?;
         if !matches!(
             version,
-            CHECK_PLAN_VERSION | DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH
+            CHECK_PLAN_VERSION | DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH | DIAG_EXTERN_EPOCH
         ) {
             return None;
         }
@@ -745,7 +778,10 @@ impl CheckPlan {
             env_defaults.push(bytes_v(&mut cur)?);
         }
         let mut required_overrides = Vec::new();
-        if matches!(version, DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH) {
+        if matches!(
+            version,
+            DIAG_OVERRIDE_EPOCH | DIAG_INTEGRATION_EPOCH | DIAG_EXTERN_EPOCH
+        ) {
             for _ in 0..u32_v(&mut cur)? {
                 required_overrides.push(bytes_v(&mut cur)?);
             }
@@ -809,7 +845,7 @@ impl CheckPlan {
         } else {
             serde_json::from_slice(raw).ok()?
         };
-        let expected = plan_version(&plan.env, &plan.required_overrides);
+        let expected = plan_version(&plan.env, &plan.required_overrides, &plan.args);
         (plan.version == expected && hit.is_none_or(|h| h.can_enrich_from(&plan))).then_some(plan)
     }
 
@@ -1910,6 +1946,22 @@ pub fn prepare_unit_plan(
             i += 1;
             continue;
         }
+        // Cargo collects dependency usage across units. Its JSON mode
+        // can silence a forced unused_crate_dependencies warning for
+        // just this crate. Keep that choice when replacing the other
+        // output formatting flags, including for the option probe.
+        if let Some(modes) = s.and_then(|flag| {
+            if flag == "--json" {
+                raw_args.get(i + 1)?.to_str()
+            } else {
+                flag.strip_prefix("--json=")
+            }
+        }) && let Some(mode) = modes
+            .split(',')
+            .find(|m| matches!(*m, "unused-externs" | "unused-externs-silent"))
+        {
+            cleaned_args.push(format!("--json={mode}").into_bytes());
+        }
         // Strip `--out-dir`, `-o`, `--error-format`, `--json`,
         // `--diagnostic-width`, `--color`, and `-C incremental=...`.
         if matches!(
@@ -2338,7 +2390,7 @@ pub fn prepare_unit_plan(
     };
 
     let mut plan = CheckPlan {
-        version: plan_version(&env_pairs, &required_overrides),
+        version: plan_version(&env_pairs, &required_overrides, &cleaned_args),
         recorded_at_secs: now_secs(),
         is_clippy,
         package_name,
@@ -4284,6 +4336,7 @@ fn format_cargo_target_label(pkg: &str, kind: &str, name: &str, is_test_profile:
             }
         }
         "test" => format!("{pkg} (test:{name_norm})"),
+        "example" if is_test_profile => format!("{pkg} (example:{name_norm} tests)"),
         "example" => format!("{pkg} (example:{name_norm})"),
         "bench" => format!("{pkg} (bench:{name_norm})"),
         other if is_test_profile => format!("{pkg} ({other}:{name_norm} tests)"),
@@ -4291,40 +4344,29 @@ fn format_cargo_target_label(pkg: &str, kind: &str, name: &str, is_test_profile:
     }
 }
 
-fn plan_target_label(plan: &CheckPlan) -> String {
-    let rel_in_pkg = plan
-        .crate_root
-        .strip_prefix(plan.package_dir())
-        .unwrap_or(&plan.crate_root);
-    let first_comp = rel_in_pkg
-        .components()
-        .next()
-        .and_then(|c| c.as_os_str().to_str());
-    if plan.test_harness {
-        if rel_in_pkg == Path::new("src/lib.rs") {
-            return format_cargo_target_label(&plan.package_name, "lib", &plan.crate_name, true);
+// The compiler's test harness flag is common to library and binary
+// unit tests, integration tests and benchmarks. A custom Cargo target
+// can also live outside its conventional directory. Use the identity
+// from the same Cargo inventory that supplied the requested scope.
+impl WorkspaceMetadata {
+    fn target_label(&self, workspace: &Path, plan: &CheckPlan) -> Option<String> {
+        let root = workspace.join(&plan.crate_root);
+        let role = self.by_source.get(&root)?.as_ref()?;
+        if role.name != plan.crate_name
+            || self
+                .manifest_to_pkg
+                .get(&workspace.join(&plan.package_manifest))
+                != Some(&plan.package_name)
+        {
+            return None;
         }
-        if first_comp == Some("src") {
-            return format_cargo_target_label(&plan.package_name, "bin", &plan.crate_name, true);
-        }
-        return format_cargo_target_label(&plan.package_name, "test", &plan.crate_name, false);
-    }
-    match first_comp {
-        Some("examples") => {
-            format_cargo_target_label(&plan.package_name, "example", &plan.crate_name, false)
-        }
-        Some("benches") => {
-            format_cargo_target_label(&plan.package_name, "bench", &plan.crate_name, false)
-        }
-        Some("tests") => {
-            format_cargo_target_label(&plan.package_name, "test", &plan.crate_name, false)
-        }
-        _ => format_cargo_target_label(
+        let label = format_cargo_target_label(
             &plan.package_name,
-            &plan.target_kind,
-            &plan.crate_name,
-            false,
-        ),
+            &role.kind,
+            &role.name,
+            plan.test_profile(),
+        );
+        (self.roots.get(&label)?.as_ref()? == &root).then_some(label)
     }
 }
 
@@ -4911,7 +4953,7 @@ fn lookup_workspace_plans(
             );
         let keep_digest_slot = guards_valid
             && sources_match
-            && !plan.test_harness
+            && !plan.test_profile()
             && matches!(plan.target_kind.as_str(), "lib" | "proc-macro")
             && plan.produced_rmeta_digest.is_some_and(|d| {
                 *has_obj_cache
@@ -6272,7 +6314,7 @@ fn try_direct_diag(
     let mut by_stem_digest: HashMap<(String, Digest), usize> = HashMap::new();
     for (idx, item) in loaded.iter().enumerate() {
         let plan = &item.plan;
-        if !plan.test_harness {
+        if !plan.test_profile() {
             let is_lib = matches!(plan.target_kind.as_str(), "lib" | "proc-macro");
             let stem_rank = (
                 item.guard_failure.is_none(),
@@ -6437,8 +6479,14 @@ fn try_direct_diag(
         return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
     };
     if check_scope {
-        let all_targets =
-            all_targets || files_need_all_targets(workspace_root, target_files, editor_buffers);
+        let all_targets = all_targets
+            || files_need_all_targets(workspace_root, target_files, editor_buffers)
+            || target_files.iter().any(|f| {
+                meta.by_source
+                    .get(f)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|r| r.paired && r.kind == "example")
+            });
         let wanted: BTreeSet<_> = if workspace_all {
             meta.all_pkgs.iter().map(String::as_str).collect()
         } else {
@@ -6473,17 +6521,10 @@ fn try_direct_diag(
             if !wanted.contains(plan.package_name.as_str()) {
                 continue;
             }
-            let label = plan_target_label(plan);
-            if needed.contains(&label)
-                && meta
-                    .manifest_to_pkg
-                    .get(&workspace_root.join(&plan.package_manifest))
-                    == Some(&plan.package_name)
-                && meta.roots[&label].as_deref()
-                    == Some(workspace_root.join(&plan.crate_root).as_path())
+            if let Some(label) = meta.target_label(workspace_root, plan)
+                && needed.remove(&label)
             {
                 selected.insert(idx);
-                needed.remove(&label);
             }
         }
         if !needed.is_empty() {
@@ -6531,49 +6572,40 @@ fn try_direct_diag(
                 }
                 matched = owner_pkg_plans;
             }
-            // When editing a regular source file without inline tests, do not
-            // drag in a sibling `test_harness` plan if a normal target covers
-            // the file: plain `jato check -p <pkg>` fallbacks do not rebuild
-            // `--tests`, so an old stale test plan would loop forever.
-            if !has_inline_tests && matched.iter().any(|&idx| !plans[idx].test_harness) {
-                matched.retain(|&idx| !plans[idx].test_harness);
+            // Keep ordinary edits narrow. A tested example always needs
+            // both modes even without an inline #[test], and a standalone
+            // integration test or bench never needs a sibling.
+            let role = |idx: usize| {
+                meta.by_source
+                    .get(&workspace_root.join(&plans[idx].crate_root))
+                    .and_then(Option::as_ref)
+            };
+            let needs_pair = |idx: usize| {
+                role(idx).is_some_and(|r| r.paired && (has_inline_tests || r.kind == "example"))
+            };
+            if !has_inline_tests && matched.iter().any(|&idx| !plans[idx].test_profile()) {
+                matched.retain(|&idx| !plans[idx].test_profile() || needs_pair(idx));
             }
-            if has_inline_tests {
-                let mut need_test_harness = false;
-                let mut extra_tests = Vec::new();
-                for &idx in &matched {
-                    let p = plans[idx];
-                    if p.test_harness {
-                        continue;
-                    }
-                    let sibling_test = primary_indices.iter().copied().find(|&cidx| {
-                        let cand = plans[cidx];
-                        cand.test_harness
-                            && cand.package_name == p.package_name
-                            && cand.crate_root == p.crate_root
-                    });
-                    match sibling_test {
-                        Some(tidx) => extra_tests.push(tidx),
-                        None => need_test_harness = true,
-                    }
+            let mut siblings = Vec::new();
+            for &idx in &matched {
+                if !needs_pair(idx) {
+                    continue;
                 }
-                if need_test_harness {
+                let p = plans[idx];
+                let Some(sibling) = primary_indices.iter().copied().find(|&other| {
+                    let cand = plans[other];
+                    cand.test_profile() != p.test_profile()
+                        && cand.package_name == p.package_name
+                        && cand.crate_root == p.crate_root
+                }) else {
                     return Ok(DirectOutcome::fallback("missing test-harness CheckPlan"));
-                }
-                matched.extend(extra_tests);
+                };
+                siblings.push(sibling);
             }
+            matched.extend(siblings);
             for idx in matched {
                 let plan = plans[idx];
-                if meta
-                    .manifest_to_pkg
-                    .get(&workspace_root.join(&plan.package_manifest))
-                    != Some(&plan.package_name)
-                    || meta
-                        .roots
-                        .get(&plan_target_label(plan))
-                        .and_then(Option::as_deref)
-                        != Some(workspace_root.join(&plan.crate_root).as_path())
-                {
+                if meta.target_label(workspace_root, plan).is_none() {
                     return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
                 }
                 selected.insert(idx);
@@ -6584,6 +6616,19 @@ fn try_direct_diag(
     if selected.is_empty() {
         return Ok(DirectOutcome::fallback("no plans matched"));
     }
+
+    // Dependencies can be outside the inventory. They are never used
+    // to justify a requested target solely by this display label.
+    let plan_target_label = |plan: &CheckPlan| {
+        meta.target_label(workspace_root, plan).unwrap_or_else(|| {
+            format_cargo_target_label(
+                &plan.package_name,
+                &plan.target_kind,
+                &plan.crate_name,
+                plan.test_profile(),
+            )
+        })
+    };
 
     if selected.iter().any(|&idx| !plans[idx].supports_primary()) {
         return Ok(DirectOutcome::fallback(
@@ -6743,12 +6788,12 @@ fn try_direct_diag(
                     // `tracing -> vendor/tracing-core`), only fall back when
                     // its sources actually changed or no plan exists for it.
                     let has_any_plan = plans.iter().any(|p| {
-                        !p.test_harness
+                        !p.test_profile()
                             && (p.crate_name == cname || p.package_name.replace('-', "_") == cname)
                     });
                     let cname_dirty = !has_any_plan
                         || plans.iter().any(|p| {
-                            !p.test_harness
+                            !p.test_profile()
                                 && (p.crate_name == cname
                                     || p.package_name.replace('-', "_") == cname)
                                 && plan_sources_changed(p, workspace_root, stamps, editor_buffers)
@@ -7315,7 +7360,7 @@ fn try_direct_diag(
                 wave_fps.insert(idx, fp);
                 let is_selected = selected.contains(&idx);
                 let has_downstreams = dependents.get(&idx).is_some_and(|d| !d.is_empty());
-                if !is_selected && !plan.test_harness {
+                if !is_selected && !plan.test_profile() {
                     let stem_out_dir = overlay_deps.join(&plan.produced_stem);
                     let _ = fs::create_dir_all(&stem_out_dir);
                     let rmeta_dest = stem_out_dir.join(&plan.produced_rmeta_name);
@@ -7393,7 +7438,7 @@ fn try_direct_diag(
                         // materialized for downstream waves before skipping rustc.
                         let downstream_ready = if !success || !has_downstreams {
                             true
-                        } else if !plan.test_harness {
+                        } else if !plan.test_profile() {
                             let stem_out_dir = overlay_deps.join(&plan.produced_stem);
                             let _ = fs::create_dir_all(&stem_out_dir);
                             let rmeta_dest = stem_out_dir.join(&plan.produced_rmeta_name);
@@ -7874,7 +7919,7 @@ fn try_direct_diag(
                 }
                 if item.rmeta_path.is_file() {
                     produced_rmeta.insert(plan.produced_stem.clone(), item.rmeta_path.clone());
-                    let rmeta_digest = if !plan.test_harness
+                    let rmeta_digest = if !plan.test_profile()
                         && let Some(fp) = fp
                     {
                         save_cached_rmeta(
@@ -8114,6 +8159,7 @@ struct CargoCheckScope {
     by_manifest: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     pkg_dir_by_file: BTreeMap<PathBuf, PathBuf>,
     exact_target_by_file: BTreeMap<PathBuf, (OsString, &'static str, OsString)>,
+    tested_example: bool,
     covered: BTreeSet<PathBuf>,
 }
 
@@ -8126,6 +8172,15 @@ struct WorkspaceMetadata {
     // None when one display label maps to multiple targets or the list
     // alone cannot prove that Cargo would enable this target.
     roots: HashMap<String, Option<PathBuf>>,
+    // A source reused by several target declarations needs Cargo to
+    // distinguish them, even if just one compiler plan is available.
+    by_source: HashMap<PathBuf, Option<TargetRole>>,
+}
+
+struct TargetRole {
+    name: String,
+    kind: String,
+    paired: bool,
 }
 
 // Ignore unrelated fields (notably the complete list of dependency
@@ -8147,9 +8202,60 @@ struct MetadataTarget {
     name: String,
     src_path: PathBuf,
     kind: Vec<String>,
+    // Initially Cargo metadata's test switch. Expand to all test-profile
+    // units before using or saving the inventory.
     test: bool,
     #[serde(default, rename = "required-features")]
     required_features: Vec<String>,
+}
+
+impl CargoInventory {
+    // Cargo metadata reports "test" but omits "bench". With --all-targets
+    // either switch requests the test profile. Read the benchmark setting
+    // only for targets whose test switch does not already settle the issue.
+    // The inventory observation guards the manifests Cargo read.
+    fn include_benchmarks(mut self) -> Result<Self> {
+        for pkg in &mut self.packages {
+            let mut manifest = None;
+            for target in &mut pkg.targets {
+                if target.test {
+                    continue;
+                }
+                let (section, default) = match target.kind.first().map(String::as_str) {
+                    Some("custom-build") => continue,
+                    Some("example") => ("example", false),
+                    Some("test") => ("test", false),
+                    Some("bench") => ("bench", true),
+                    Some("bin") => ("bin", true),
+                    Some(_) => ("lib", true),
+                    None => bail!("missing Cargo target kind"),
+                };
+                let manifest = match &manifest {
+                    Some(table) => table,
+                    None => manifest
+                        .insert(fs::read_to_string(&pkg.manifest_path)?.parse::<toml::Table>()?),
+                };
+                let declaration = if section == "lib" {
+                    manifest.get(section)
+                } else {
+                    manifest
+                        .get(section)
+                        .and_then(toml::Value::as_array)
+                        .and_then(|entries| {
+                            entries.iter().find(|entry| {
+                                entry.get("name").and_then(toml::Value::as_str)
+                                    == Some(&target.name)
+                            })
+                        })
+                };
+                target.test = declaration
+                    .and_then(|target| target.get("bench"))
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(default);
+            }
+        }
+        Ok(self)
+    }
 }
 
 fn collect_pkg_metadata_targets(
@@ -8183,7 +8289,17 @@ fn collect_pkg_metadata_targets(
                     add(non_default_out, true);
                 }
             }
-            "test" | "example" | "bench" => add(non_default_out, false),
+            "example" => {
+                add(non_default_out, false);
+                if t.test {
+                    add(non_default_out, true);
+                }
+            }
+            "test" | "bench" => {
+                if t.test {
+                    add(non_default_out, false);
+                }
+            }
             _ => bail!("unknown Cargo target kind {kind}"),
         }
     }
@@ -8300,7 +8416,8 @@ fn verified_inventory(
         );
     }
     stdout.rewind()?;
-    let inventory = serde_json::from_reader(BufReader::new(stdout))?;
+    let inventory = serde_json::from_reader::<_, CargoInventory>(BufReader::new(stdout))?
+        .include_benchmarks()?;
     let Some(discovery) = WorkspaceDiscovery::from_report(workspace, store, identity, report)
     else {
         return Ok(inventory);
@@ -8335,7 +8452,7 @@ fn cargo_inventory(
             String::from_utf8_lossy(&err)
         );
     }
-    Ok(serde_json::from_slice(&out)?)
+    serde_json::from_slice::<CargoInventory>(&out)?.include_benchmarks()
 }
 
 fn workspace_metadata(
@@ -8353,6 +8470,25 @@ fn inventory_metadata(inventory: CargoInventory) -> Result<WorkspaceMetadata> {
         let mut def = BTreeSet::new();
         let mut non_def = BTreeSet::new();
         collect_pkg_metadata_targets(&pkg, &mut def, &mut non_def, &mut ws.roots)?;
+        for t in pkg.targets {
+            let kind = t
+                .kind
+                .into_iter()
+                .next()
+                .context("missing Cargo target kind")?;
+            if kind != "custom-build" {
+                ws.by_source
+                    .entry(t.src_path)
+                    .and_modify(|record| *record = None)
+                    .or_insert_with(|| {
+                        Some(TargetRole {
+                            name: t.name.replace('-', "_"),
+                            paired: t.test && !matches!(kind.as_str(), "test" | "bench"),
+                            kind,
+                        })
+                    });
+            }
+        }
         let canon = fs::canonicalize(&pkg.manifest_path).unwrap_or(pkg.manifest_path);
         ws.manifest_to_pkg.insert(canon, pkg.name.clone());
         ws.all_pkgs.insert(pkg.name.clone());
@@ -8498,6 +8634,9 @@ impl CargoCheckScope {
                     .or_default()
                     .insert(file.clone());
                 scope.pkg_dir_by_file.insert(file.clone(), dir.to_owned());
+                scope.tested_example |= targets.iter().any(|t| {
+                    t.src_path == *file && t.test && t.kind.first().is_some_and(|k| k == "example")
+                });
                 if let Some(exact) = targets.iter().find_map(|t| {
                     if t.src_path != *file {
                         return None;
@@ -8506,7 +8645,10 @@ impl CargoCheckScope {
                     let kind = t.kind.first()?.as_str();
                     let flag = match kind {
                         "test" => "--test",
-                        "example" => "--example",
+                        // An example with test=true has both an ordinary
+                        // and a test compilation. --example alone checks
+                        // only the ordinary one.
+                        "example" if !t.test => "--example",
                         "bench" => "--bench",
                         _ => return None,
                     };
@@ -8525,6 +8667,9 @@ impl CargoCheckScope {
         pkg_selection: &[OsString],
         editor_buffers: &BTreeMap<PathBuf, String>,
     ) -> (Vec<OsString>, bool) {
+        if self.tested_example {
+            return (pkg_selection.to_vec(), true);
+        }
         if self.packages.len() == 1
             && !files.is_empty()
             && files
@@ -8936,7 +9081,10 @@ fn run_cargo_diag(
             .as_ref()
             .map(|inv| CargoCheckScope::from_inventory(inv, target_files));
         let files_need_all = files_need_all_targets(workspace_root, target_files, editor_buffers);
-        let use_all_targets = want_all_targets || force_all_targets || files_need_all;
+        let use_all_targets = want_all_targets
+            || force_all_targets
+            || files_need_all
+            || scope.as_ref().is_some_and(|s| s.tested_example);
         let mut res = run_cargo_once(
             store,
             workspace_root,
@@ -9863,13 +10011,26 @@ mod tests {
             plan.env
                 .push((b"CARGO_TARGET_TMPDIR".to_vec(), b"tmp".to_vec()));
             assert!(CheckPlan::decode(&plan.encode().unwrap()).is_none());
-            plan.version = plan_version(&plan.env, &plan.required_overrides);
+            plan.version = plan_version(&plan.env, &plan.required_overrides, &plan.args);
             plan.env
                 .push((b"CARGO_BIN_EXE_tool".to_vec(), b"placeholder:tool".to_vec()));
             let decoded = CheckPlan::decode(&plan.encode().unwrap()).unwrap();
             assert_eq!(decoded.env, plan.env);
             assert_eq!(decoded.required_overrides, plan.required_overrides);
         }
+    }
+
+    #[test]
+    fn check_plan_rejects_lost_dependency_reporting_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut plan = example_plan(tmp.path());
+        plan.args
+            .push(b"--force-warn=unused_crate_dependencies".to_vec());
+        assert!(CheckPlan::decode(&plan.encode().unwrap()).is_none());
+        plan.args.push(b"--json=unused-externs-silent".to_vec());
+        plan.version = plan_version(&plan.env, &plan.required_overrides, &plan.args);
+        let decoded = CheckPlan::decode(&plan.encode().unwrap()).unwrap();
+        assert_eq!(decoded.args, plan.args);
     }
 
     #[test]
@@ -10361,6 +10522,10 @@ mod tests {
         assert_eq!(
             format_cargo_target_label("demo", "example", "my-ex", false),
             "demo (example:my_ex)"
+        );
+        assert_eq!(
+            format_cargo_target_label("demo", "example", "my-ex", true),
+            "demo (example:my_ex tests)"
         );
         assert_eq!(
             format_cargo_target_label("demo", "bench", "my-bench", false),
@@ -11310,6 +11475,14 @@ exclude = ["crates/skipped"]
             digest_file_fast(&ws.join("vdep/src/lib.rs"), store.stamps()).unwrap();
         let app_src_digest = digest_file_fast(&ws.join("app/src/lib.rs"), store.stamps()).unwrap();
 
+        // Match the caller's incremental override, just as recording a
+        // compiler plan would, so the test reaches its upstream guard.
+        let inherited_env = || {
+            env::var_os("CARGO_INCREMENTAL")
+                .into_iter()
+                .map(|v| (b"CARGO_INCREMENTAL".to_vec(), v.as_bytes().to_vec()))
+                .collect()
+        };
         // Clean `vdep` plan under stem `libvdep-bbbb2222bbbb2222`.
         let vdep_plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
@@ -11331,7 +11504,7 @@ exclude = ["crates/skipped"]
             rustc_stamp: stamp,
             args: Vec::new(),
             cwd: PathBuf::new(),
-            env: Vec::new(),
+            env: inherited_env(),
             env_defaults: Vec::new(),
             required_overrides: Vec::new(),
             out_dir_rel: None,
@@ -11375,7 +11548,7 @@ exclude = ["crates/skipped"]
             rustc_stamp: stamp,
             args: Vec::new(),
             cwd: PathBuf::new(),
-            env: Vec::new(),
+            env: inherited_env(),
             env_defaults: Vec::new(),
             required_overrides: Vec::new(),
             out_dir_rel: None,

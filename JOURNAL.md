@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.112
+
+A tested example hid an error and a harness-free binary could be checked in the wrong mode. Verified 36 combinations of target and manifest switches with Cargo check and Clippy on stable and nightly. Use the observed target inventory and its manifests for roles, benchmark participation and paired example checks. Preserve Cargo’s unused-extern reporting to avoid an extra warning.
+
+The 1.89 CI job for 0.22.111 skipped an idle directory after a preview. Reproduced the failure with a second descriptor sharing the same lock. Explicitly release both lock types at the end of each sweep guard.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 326 unit tests, 357 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.111
 
 A direct check dropped Cargo’s `CARGO_BIN_EXE_*` placeholders. On stable and the pinned nightly, `env!` then failed and an assertion that `option_env!` was absent passed incorrectly. A linked test could also supply a real path to a later check. Record Cargo’s check environment, guard caller collisions, and retire older integration plans without expiring unrelated library plans. Tested against Cargo check and Clippy with targets inside and outside a Git workspace.
