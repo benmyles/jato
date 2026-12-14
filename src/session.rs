@@ -1682,12 +1682,15 @@ fn prepare_session(
     // Without whole builds the usual route is a direct exec into Cargo.
     // A shared target still needs freshness checks. Register the first
     // use of a new external target so it can take the usual route later.
-    // An escaped target cannot carry a verified whole build. Check
-    // its existing fingerprints even in the original workspace.
+    // Escaped targets and targets with old unverified executables need
+    // their fingerprints checked even in the original workspace.
     if only_if_verification_required
         && (dirs.target.is_none() || roots.target.is_some())
         && !dirs.target.as_deref().is_some_and(|target| {
             let dir = canonical_target(target);
+            if command::legacy_target(&dir) {
+                return true;
+            }
             match WorkspaceUse::probe(dirs.work.as_deref(), &dir) {
                 WorkspaceUse::Mixed => true,
                 WorkspaceUse::Same => false,
@@ -1807,6 +1810,17 @@ fn lock_target(
         );
     });
     let lock_time = before_lock.elapsed();
+    // The key was computed before admission. A caller may have replaced
+    // a target link while this process waited for its former destination.
+    anyhow::ensure!(
+        job.roots
+            .target
+            .as_ref()
+            .is_none_or(|r| r.resolved() == canonical)
+            && (!matches!(lease, Ok((_, true))) || canonical_target(target) == canonical),
+        "target directory changed while locking {}. Run the command again",
+        target.display(),
+    );
     let state = match &lease {
         Ok((_, true)) => "contended",
         Ok((_, false)) => "uncontended",
@@ -1830,7 +1844,13 @@ fn lock_target(
     let unmarked = job.roots.path(crate::roots::TARGET).is_none();
     let (lock, _) = match lease {
         Ok(lease) => lease,
-        Err(e) if unmarked => {
+        Err(e)
+            if unmarked
+                || job.verify_target_units()
+                || (prepared.dirs.work.is_some()
+                    && WorkspaceUse::probe(prepared.dirs.work.as_deref(), &canonical)
+                        == WorkspaceUse::Mixed) =>
+        {
             return Err(e).context("cannot lock the target to verify Cargo freshness");
         }
         Err(_) => return Ok(None),
@@ -1931,7 +1951,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                 drop(target_lock);
                 command::passthrough(cmd)
             }
-            Supervised::Doubted => bail!("unexpected verification retry for compiler-only check"),
+            Supervised::Doubted(_) => bail!("Cargo could not verify the build after a retry"),
         };
     }
     let Prepared {
@@ -1976,7 +1996,6 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
         let continued = continue_build(job, store, recipe, &mut cache);
         match continued {
             Ok(start) => {
-                let again = copy_of(&cmd);
                 return match supervise(
                     cmd,
                     prepared,
@@ -1991,28 +2010,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
                         drop(target_lock);
                         command::passthrough(cmd)
                     }
-                    Supervised::Doubted => match prepare(&again, name)? {
-                        Some(prepared) => match supervise(
-                            again,
-                            prepared,
-                            name,
-                            begun,
-                            true,
-                            None,
-                            target_lock.as_ref(),
-                        )? {
-                            Supervised::Ran(code, _) => Ok(code),
-                            Supervised::Unwatched(cmd) => {
-                                drop(target_lock);
-                                command::passthrough(cmd)
-                            }
-                            Supervised::Doubted => bail!("a build from nothing cannot be in doubt"),
-                        },
-                        None => {
-                            drop(target_lock);
-                            command::passthrough(again)
-                        }
-                    },
+                    Supervised::Doubted(_) => bail!("a build from nothing cannot be in doubt"),
                 };
             }
             // The unobserved path cannot tell that Cargo is about to
@@ -2056,7 +2054,7 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
             drop(target_lock);
             command::passthrough(cmd)
         }
-        Supervised::Doubted => bail!("a build from nothing cannot be in doubt"),
+        Supervised::Doubted(_) => bail!("a build from nothing cannot be in doubt"),
     }
 }
 
@@ -2272,25 +2270,42 @@ fn make(
     if target_lock.is_some() && job.verify_target_units() {
         command::recheck_previous_selection(job, store, recipe, start.as_ref());
     }
-    let mixed = job.mixed_target.is_some();
-    let again = (start.is_some() || job.verify_target_units()).then(|| copy_of(&cmd));
-    match supervise(cmd, prepared, name, begun, whole, start, target_lock)? {
-        Supervised::Doubted => {
-            let Some(cmd) = again else {
-                bail!("the build could not be started again");
-            };
-            match prepare(&cmd, name)? {
-                Some(mut prepared) => {
-                    if mixed {
-                        prepared.require_shared_target_checks();
-                    }
-                    supervise(cmd, prepared, name, begun, whole, None, target_lock)
-                }
-                None => Ok(Supervised::Unwatched(cmd)),
-            }
-        }
-        other => Ok(other),
+    supervise(cmd, prepared, name, begun, whole, start, target_lock)
+}
+
+/// If Cargo relied on an unverified unit, its marker has been invalidated
+/// under the profile lock. Keep the target lock and give Cargo one more
+/// pass, without a starting build. Compiler-only checks need this too.
+fn supervise(
+    cmd: Command,
+    prepared: Prepared,
+    name: &str,
+    begun: Instant,
+    whole: bool,
+    start: Option<command::Start>,
+    target_lock: Option<&LockedTarget>,
+) -> Result<Supervised> {
+    let mixed = prepared.job.mixed_target.is_some();
+    let result = supervise_once(cmd, prepared, name, begun, whole, start, target_lock)?;
+    let Supervised::Doubted(again) = result else {
+        return Ok(result);
+    };
+    let mut prepared = prepare_session(&again, name, false)?
+        .context("cannot observe Cargo to verify the build again")?;
+    if let Some(held) = target_lock {
+        anyhow::ensure!(
+            prepared
+                .dirs
+                .target
+                .as_deref()
+                .is_some_and(|dir| canonical_target(dir) == held.canonical),
+            "Cargo's target changed before the verification retry"
+        );
     }
+    if mixed {
+        prepared.require_shared_target_checks();
+    }
+    supervise_once(again, prepared, name, begun, whole, None, target_lock)
 }
 
 /// The same command, to be started a second time.
@@ -2415,7 +2430,7 @@ pub fn ready(
     let target_lock = lock_target(&mut prepared, name, begun)?;
     let escaped = target_lock.as_ref().is_some_and(|t| t.unmarked);
     if disabled || escaped {
-        let must_verify = escaped || prepared.job.mixed_target.is_some();
+        let must_verify = escaped || prepared.job.verify_target_units();
         return match supervise(
             cmd,
             prepared,
@@ -2431,7 +2446,7 @@ pub fn ready(
             }
             Supervised::Unwatched(_) => Ok(ReadyOutcome::Ready(None)),
             Supervised::Ran(code, _) => Ok(ReadyOutcome::Exit(code)),
-            Supervised::Doubted => bail!("Cargo could not verify the prepared artifacts"),
+            Supervised::Doubted(_) => bail!("Cargo could not verify the prepared artifacts"),
         };
     }
     let Prepared {
@@ -2457,8 +2472,7 @@ pub fn ready(
     {
         let continued = continue_build(job, store, recipe, &mut cache);
         if let Ok(start) = continued {
-            let again = copy_of(&cmd);
-            let res = match supervise(
+            let res = supervise(
                 cmd,
                 prepared,
                 name,
@@ -2466,21 +2480,7 @@ pub fn ready(
                 false,
                 Some(start),
                 target_lock.as_ref(),
-            ) {
-                Ok(Supervised::Doubted) => prepare(&again, name).and_then(|p| match p {
-                    Some(prepared) => supervise(
-                        again,
-                        prepared,
-                        name,
-                        begun,
-                        false,
-                        None,
-                        target_lock.as_ref(),
-                    ),
-                    None => Ok(Supervised::Unwatched(again)),
-                }),
-                other => other,
-            };
+            );
             let ready_exec = match res {
                 Ok(Supervised::Ran(0, exec)) => exec,
                 Ok(_) => None,
@@ -2516,7 +2516,7 @@ pub fn ready(
         target_lock.as_ref(),
     ) {
         Err(e) if verify_units => return Err(e),
-        Ok(Supervised::Doubted) if verify_units => {
+        Ok(Supervised::Doubted(_)) if verify_units => {
             bail!("Cargo could not verify the prepared artifacts")
         }
         Ok(Supervised::Unwatched(_)) if verify_units => {
@@ -2616,14 +2616,14 @@ enum Supervised {
     Unwatched(Command),
     /// Cargo called it done without making again what had to be. What it
     /// started from has been taken out of the target directory.
-    Doubted,
+    Doubted(Command),
 }
 
 /// Run Cargo under one observer and record the build as a whole. With
 /// `whole` unset only Cargo's progress is shown, and what it printed is
 /// kept for the record alone. `start` is an earlier build whose files have
 /// been put in place for this one to start from.
-fn supervise(
+fn supervise_once(
     mut cmd: Command,
     prepared: Prepared,
     name: &str,
@@ -2636,7 +2636,7 @@ fn supervise(
         job,
         mut store,
         recipe,
-        ..
+        dirs,
     } = prepared;
     let terminal_out = io::stderr().is_terminal();
     let escaped = target_lock.is_some_and(|t| t.unmarked);
@@ -2655,6 +2655,7 @@ fn supervise(
             .as_nanos()
     );
     let listener = UnixListener::bind_addr(&address(OsStr::new(&socket))?)?;
+    let mut fallback = copy_of(&cmd);
     cmd.env("JATO_SESSION", &socket);
     cmd.stdout(Stdio::piped());
     let pty = terminal_out.then(terminal).flatten();
@@ -2687,16 +2688,23 @@ fn supervise(
     } else {
         "build"
     };
-    // A path that cannot be marked in cached text is still a Cargo
-    // target. Use the locked path for verification only.
+    // Check the spelling Cargo uses, even when it cannot be relocated.
+    // The canonical path identifies the lock and directory descriptors.
     let cargo_target = job
         .roots
         .path(crate::roots::TARGET)
-        .or_else(|| target_lock.map(|t| t.canonical.as_path()));
+        .or_else(|| target_lock.and(dirs.target.as_deref()));
     let verify_existing =
         verify_units && cargo_target.is_some_and(|dir| !command::target_dir_is_empty(dir));
+    let can_recheck = verify_existing && target_lock.is_some();
+    let early = can_recheck && std::env::var_os("JATO_EARLY_RECHECK").is_none_or(|v| v != "0");
     let config = observe::Config {
-        roots: job.roots.clone(),
+        roots: match (cargo_target, target_lock) {
+            (Some(target), Some(lock)) if escaped => {
+                job.roots.for_observation(target, &lock.canonical)
+            }
+            _ => job.roots.clone(),
+        },
         test_event_limit: None,
         fast: observe::fast_library(&store.dir),
         ignore,
@@ -2706,9 +2714,8 @@ fn supervise(
         // and everything it starts examines and writes.
         programs_in: cargo_target.map(Path::to_owned),
         mount: None,
-        recheck: if (escaped || job.mixed_target.is_some())
-            && verify_existing
-            && target_lock.is_some()
+        recheck: if can_recheck
+            && (escaped || job.mixed_target.is_some() || (early && !job.test_build()))
         {
             let paths = command::shared_guards(start.as_ref(), job.clippy_no_deps());
             if matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))) {
@@ -2720,11 +2727,7 @@ fn supervise(
             Some(observe::Recheck::Clippy(command::clippy_guards(
                 start.as_ref(),
             )))
-        } else if verify_existing
-            && job.test_build()
-            && target_lock.is_some()
-            && std::env::var_os("JATO_EARLY_RECHECK").is_none_or(|v| v != "0")
-        {
+        } else if early {
             Some(observe::Recheck::Units(command::selection_guards(
                 start.as_ref(),
             )))
@@ -2732,7 +2735,6 @@ fn supervise(
             None
         },
     };
-    let mut fallback = copy_of(&cmd);
     if let Some(target) = job.roots.path(crate::roots::TARGET) {
         crate::scripts_cache::offer(&mut cmd, &store.dir, target);
     }
@@ -2932,7 +2934,7 @@ fn supervise(
         after.flush_stores(&server);
         store.count("build_doubted", 1);
         store.settle();
-        return Ok(Supervised::Doubted);
+        return Ok(Supervised::Doubted(fallback));
     }
     if ran.success
         && verify_existing
@@ -2961,7 +2963,7 @@ fn supervise(
             1,
         );
         store.settle();
-        return Ok(Supervised::Doubted);
+        return Ok(Supervised::Doubted(fallback));
     }
     if (verify_units || !record_build) && !whole && !ran.success {
         // The execution phase must not attempt to run an old binary after

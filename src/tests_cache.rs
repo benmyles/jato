@@ -536,8 +536,11 @@ fn test_roots(req: &TestRequest) -> Roots {
     )
 }
 
-fn test_recipe(req: &TestRequest, binary_digest: &Digest) -> Digest {
+fn test_recipe(req: &TestRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key(TEST_EPOCH);
+    if let Some(identity) = roots.link_identity() {
+        field(&mut hash, &identity);
+    }
     hash.update(binary_digest);
     // A test can branch on its location or an environment string without
     // making a file access. Share portable executables, but key their
@@ -1144,7 +1147,7 @@ fn run_one(
     let meta = fs::metadata(&req.binary)
         .with_context(|| format!("examining test binary {}", req.binary.display()))?;
     let binary_digest = store.digest_known(&req.binary, Stamp::of(&meta))?;
-    let recipe = test_recipe(req, &binary_digest);
+    let recipe = test_recipe(req, &roots, &binary_digest);
     if let Ok(Some(hit)) = lookup_test(req, &roots, &recipe, store) {
         if stream {
             let _ = io::stdout().write_all(&hit.stdout);
@@ -1829,7 +1832,7 @@ pub fn run(
                     if let Ok(meta) = fs::metadata(&req.binary)
                         && let Ok(digest) = store.digest_known(&req.binary, Stamp::of(&meta))
                     {
-                        let recipe = test_recipe(&req, &digest);
+                        let recipe = test_recipe(&req, &roots, &digest);
                         if let Ok(Some(hit)) = lookup_test(&req, &roots, &recipe, store) {
                             store.flush();
                             let mut w = Writer(vec![DONE]);
@@ -2055,7 +2058,7 @@ mod tests {
                 args: vec![arg.into()],
                 env: [(OsString::from("DATA"), OsString::from(setting))].into(),
             };
-            test_recipe(&req, &[1; 32])
+            test_recipe(&req, &test_roots(&req), &[1; 32])
         };
         let key = recipe("/w", "/w/test", "arg", "/w");
         assert_ne!(key, recipe("/v", "/w/test", "arg", "/w"));

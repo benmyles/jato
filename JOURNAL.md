@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.108
+
+An unchanged compiler-only run failed when the target was a link. With a space in the configured path even a whole build could reject its own fingerprint as outside the target. Match Cargo’s spelling for verification and the physical path for locking. In a private Cargo fixture all seven path combinations with whole builds on and off returned the edited value after a backdated change.
+
+A compiler-only check could announce a retry and abort. A compiler-only run in a v18 target could skip verification and print the old value. Reuse the original command for one supervised retry with no starting build and hold back the discarded pass’s JSON. Keep the target lock and check its identity again. A separate build script canonicalized OUT_DIR and passed it to its binary. When the same target link moved to an empty directory, a whole hit still printed the old directory. Bind linked roots to both spellings when looking up a build, a unit, a script, a test pass or another command’s files. Keep the two names distinct in cached text. Resolve the existing prefix even before the final directory exists. Ordinary relative targets such as ../artifacts can still move. Retire earlier records that could have collapsed the names.
+
+The focused test compiler also turned OUT_DIR into a physical or default path after an edit. In an isolated Git-free Cargo project the installed release gave 19 wrong path triples in 42 runs. Cargo passed all 42. After fixing whole builds and compiler units, nine errors remained. Carry Cargo’s spelling through direct compilation, ask Cargo about target-dir in configuration, and guard the link in each plan. The same 42 cases then matched Cargo. An assertion on the wrong literal path could pass a direct diagnostic. The script observer missed first builds when a link or a parent component preceded a missing directory. Pass the resolved prefix to the shim. This raised correct verdicts from 34 to 44 of 54 diagnostic probes. All ten remaining refusals followed a change of link destination.
+
+A cache-wide reason for an unrecorded build waited 76.5 seconds on a loaded host. Keep the local report and only try the shared writer. A test holds that lock until all three kinds of history update finish. It timed out before the change and passed afterwards. When admitted, the reason and build note still commit together under the normal sync policy.
+
+Moving a unit’s fingerprint directory behind a link to another profile let the retry unlink the other profile’s marker. The retry now descends from the configured target through directory descriptors and leaves linked directories and markers intact. The regression checks the original inode on each path. The early check skips an executable marker. A change in mode on a regular file must still allow the retry after Cargo reads it.
+
+The new OUT_DIR fixture caught a missing diagnostic on both toolchains. Rustc put the primary span of a failed constant assertion in core’s panic macro. The filter now follows expansion spans to the selected call and preserves the compiler’s label. Unfiltered messages keep the original span.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 316 unit tests, 343 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same counts.
+
 ## 2026-12-14 · Jato 0.22.107
 
 In a private cache, analyzer expiry removed a target with a locked Cargo profile that had no incremental directory. It also removed a recent check target along with its older sibling. Six tests reproduced problems with expiry, origin markers and directory links. Inspect each generated name independently through the open analyzer root. Take existing profile and compiler locks without creating lock files. Check identity and age again after measuring the target.

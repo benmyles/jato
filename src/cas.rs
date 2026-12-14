@@ -3452,6 +3452,18 @@ impl Store {
         Some(((now() - at).max(0) as u64 / 1_000_000, reason))
     }
 
+    /// The current command has its own report. A cache-wide history hint
+    /// must never queue behind more builds while this one holds the target.
+    /// Dropping it also avoids a delayed note overwriting a newer one.
+    fn explanation_writer(&self, operation: &'static str) -> Result<Option<WriteGuard<'_>>> {
+        let writer = WriteGuard::try_begin(&self.env, &self.dir, operation)?;
+        if writer.is_none() {
+            self.stamps
+                .add_counter(crate::stamps::Counter::index_reason_busy as usize, 1);
+        }
+        Ok(writer)
+    }
+
     pub fn remember_reason(&self, recipe: &Digest, why: &str) {
         self.remember_reason_with_note(recipe, why, None);
     }
@@ -3460,15 +3472,8 @@ impl Store {
     /// the same order even when other builds are committing concurrently.
     pub fn remember_reason_with_note(&self, recipe: &Digest, why: &str, unrecorded: Option<&str>) {
         let _ = (|| -> Result<()> {
-            // A version probe that declined to queue for publication
-            // must not queue again just to explain the miss.
-            let mut wg = if self.standalone_probe {
-                let Some(writer) = WriteGuard::try_begin(&self.env, &self.dir, "reason")? else {
-                    return Ok(());
-                };
-                writer
-            } else {
-                WriteGuard::begin(&self.env, &self.dir, "reason")?
+            let Some(mut wg) = self.explanation_writer("reason")? else {
+                return Ok(());
             };
             index::put_reason(&mut wg.tx, &self.tables, recipe, now(), why)?;
             if let Some(reason) = unrecorded {
@@ -5829,7 +5834,9 @@ impl Store {
     /// a result or a recipe failure to publish alongside this note.
     pub fn note_unrecorded(&self, why: &str) {
         let _ = (|| -> Result<()> {
-            let mut wg = WriteGuard::begin(&self.env, &self.dir, "build_note")?;
+            let Some(mut wg) = self.explanation_writer("build_note")? else {
+                return Ok(());
+            };
             self.write_note(&mut wg.tx, b"unrecorded", Some(why))?;
             wg.commit_synced(&self.env, &self.stamps)
         })();
@@ -7531,6 +7538,46 @@ mod tests {
         let released = holder.join().unwrap();
         let entry = store.entry(&key).unwrap().unwrap();
         assert!(entry.used >= released, "{} < {released}", entry.used);
+    }
+
+    #[test]
+    fn cache_explanations_do_not_join_a_busy_writer_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let store = Store::at(dir.clone()).unwrap();
+        let recipe = [9; 32];
+        let gate = crate::ofd_lock::OfdLock::lock(&dir, "index-writer", 0).unwrap();
+        let (done, waiting) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            // A blocking implementation still gets to release the writer.
+            let finished = waiting.recv_timeout(Duration::from_secs(10));
+            drop(gate);
+            finished
+        });
+        let before = store.data_version();
+        store.remember_reason_with_note(&recipe, "not stored: changed", Some("changed"));
+        store.remember_reason(&recipe, "busy");
+        store.note_unrecorded("overlap");
+        let _ = done.send(());
+        holder
+            .join()
+            .unwrap()
+            .expect("waited to record an explanation");
+        assert_eq!(before, store.data_version());
+        assert!(store.last_reason(&recipe).is_none());
+        assert!(store.stats(false).unwrap().unrecorded.is_none());
+        assert!(
+            store
+                .stamps
+                .read_counters()
+                .contains(&("index_reason_busy", 3))
+        );
+
+        // The next explanation is still stored atomically and there is
+        // no deferred operation to overwrite a more recent result.
+        store.remember_reason_with_note(&recipe, "not stored: retry", Some("retry"));
+        assert_eq!(store.last_reason(&recipe).unwrap().1, "not stored: retry");
+        assert_eq!(store.stats(false).unwrap().unrecorded.unwrap().1, "retry");
     }
 
     #[test]

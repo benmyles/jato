@@ -216,6 +216,9 @@ struct CheckPlan {
     guard_files: Vec<GuardFile>,
     cargo_env: Digest,
     watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The link and the path it led to when Cargo ran this compiler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_alias: Option<Digest>,
     captured_target_dir: PathBuf,
     /// `command::state_recipe` key for Jato's CAS-stored `rustc` incremental
     /// saved state (populated only when `is_metadata_only` is true), allowing
@@ -347,6 +350,9 @@ impl CheckPlan {
             }
         }
         h.update(&self.cargo_env);
+        if let Some(alias) = self.target_alias {
+            h.update(&alias);
+        }
         if !self.required_overrides.is_empty() {
             h.update(&DIAG_OVERRIDE_EPOCH.to_le_bytes());
             for key in &self.required_overrides {
@@ -432,7 +438,8 @@ impl CheckPlan {
             | (u8::from(self.test_harness) << 1)
             | (u8::from(self.is_metadata_only) << 2)
             | (u8::from(self.pinned) << 3)
-            | ((self.marker as u8) << 4);
+            | ((self.marker as u8) << 4)
+            | (u8::from(self.target_alias.is_some()) << 6);
         buf.push(flags);
         push_str(&mut buf, &self.package_name);
         push_path(&mut buf, &self.package_manifest);
@@ -512,6 +519,9 @@ impl CheckPlan {
                 }
                 None => buf.push(0),
             }
+        }
+        if let Some(alias) = self.target_alias {
+            buf.extend_from_slice(&alias);
         }
         push_path(&mut buf, &self.captured_target_dir);
         match self.state_recipe {
@@ -686,6 +696,11 @@ impl CheckPlan {
             };
             watched_env.push((k, v));
         }
+        let target_alias = if flags & 64 != 0 {
+            Some(digest_v(&mut cur)?)
+        } else {
+            None
+        };
         let captured_target_dir = path_v(&mut cur)?;
         let state_recipe = match u8_v(&mut cur)? {
             0 => None,
@@ -740,12 +755,13 @@ impl CheckPlan {
             guard_files,
             cargo_env,
             watched_env,
+            target_alias,
             captured_target_dir,
             state_recipe,
             is_metadata_only,
             captured_inc_mark,
             pinned,
-            marker: match flags >> 4 {
+            marker: match (flags & !64) >> 4 {
                 0 => crate::overlay::PackageMarker::Legacy,
                 1 => crate::overlay::PackageMarker::Cargo,
                 2 => crate::overlay::PackageMarker::Observed,
@@ -1128,7 +1144,8 @@ pub(crate) fn artifact_crate_name(rel_path: &Path) -> Option<(&str, &str)> {
 /// truncates a crate's transitive dependency set or drops its incremental
 /// option mark.
 fn enrich_plan_from_existing(plan: &mut CheckPlan, existing: &CheckPlan, store: &Store) {
-    if existing.cargo_env != plan.cargo_env
+    if existing.target_alias != plan.target_alias
+        || existing.cargo_env != plan.cargo_env
         || existing.supports_primary() != plan.supports_primary()
         || existing.produced_stem != plan.produced_stem
         || existing.produced_rmeta_digest != plan.produced_rmeta_digest
@@ -1622,7 +1639,9 @@ pub fn adopt_plans_after_whole_build_restore(
             {
                 continue;
             }
-            if plan_guard_failure(&plan, &canon_work, stamps, true, Some(&mut shared)).is_some() {
+            if plan.target_alias != job.roots.target.as_ref().and_then(Root::alias_key)
+                || plan_guard_failure(&plan, &canon_work, stamps, true, Some(&mut shared)).is_some()
+            {
                 continue;
             }
             if plan_sources_changed_cached(&plan, &canon_work, stamps, &empty_bufs, &mut src_cache)
@@ -1653,6 +1672,7 @@ pub fn adopt_plans_after_whole_build_restore(
             && existing.target_deps.len() >= plan.target_deps.len()
             && (existing.captured_inc_mark.is_some() || plan.captured_inc_mark.is_none())
             && now.saturating_sub(existing.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+            && existing.target_alias == plan.target_alias
             && existing.marker == plan.marker
             && existing.supports_primary() == plan.supports_primary()
             && plan_guard_failure(&existing, &canon_work, stamps, false, Some(&mut shared))
@@ -2258,6 +2278,7 @@ pub fn prepare_unit_plan(
         guard_files,
         cargo_env: *RECORDED_ENV.get_or_init(cargo_build_env),
         watched_env,
+        target_alias: job.roots.target.as_ref().and_then(Root::alias_key),
         captured_target_dir: canon_target.clone(),
         state_recipe: (is_metadata_only && job.state_travels())
             .then(|| crate::command::state_recipe(job, recipe)),
@@ -2278,6 +2299,7 @@ pub fn prepare_unit_plan(
             .recorded_at_secs
             .saturating_sub(existing.recorded_at_secs)
             < 3600
+        && existing.target_alias == plan.target_alias
         && existing.marker == plan.marker
         && existing.supports_primary() == plan.supports_primary()
         && existing.produced_rmeta_digest == plan.produced_rmeta_digest
@@ -3759,6 +3781,9 @@ fn diag_unit_fingerprint(
 ) -> Option<Digest> {
     let mut h = blake3::Hasher::new_derive_key("jato diag rmeta v2");
     crate::overlay::hash_compiler_env(&mut h, &plan.env_defaults);
+    if let Some(alias) = plan.target_alias {
+        h.update(&alias);
+    }
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
@@ -4794,9 +4819,15 @@ fn lookup_workspace_plans(
     // Rank while decoding so that the next variant can reuse the space
     // occupied by a losing plan and its transitive dependencies.
     let mut metadata = LiveMetadata::default();
+    let target_alias = Root::target(effective_target)
+        .as_ref()
+        .and_then(Root::alias_key);
     let mut consider = |plan: CheckPlan, relocated: bool, metadata: &mut LiveMetadata| {
-        let guard_failure =
-            plan_guard_failure(&plan, workspace_root, stamps, relocated, Some(&mut shared));
+        let guard_failure = if plan.target_alias == target_alias {
+            plan_guard_failure(&plan, workspace_root, stamps, relocated, Some(&mut shared))
+        } else {
+            Some(GuardFailure::CargoEnvironment)
+        };
         let guards_valid = guard_failure.is_none();
         // In a repository, a live artifact with no matching variant can
         // recover a plan even when this candidate fails its guards.
@@ -5195,6 +5226,7 @@ pub(crate) fn refresh_replanned_tests(
             continue;
         };
         if plan.is_clippy
+            || plan.target_alias != job.roots.target.as_ref().and_then(Root::alias_key)
             || plan.captured_target_dir != target
             || now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS
         {
@@ -5255,6 +5287,9 @@ fn refresh_fresh_plans(
         return;
     }
     let empty_bufs = BTreeMap::new();
+    let target_alias = Root::target(effective_target)
+        .as_ref()
+        .and_then(Root::alias_key);
     let loaded = load_workspace_plans(
         store,
         workspace_root,
@@ -5362,7 +5397,8 @@ fn refresh_fresh_plans(
         let Some(expected_digest) = plan.produced_rmeta_digest else {
             continue;
         };
-        if live_digest != Some(expected_digest)
+        if plan.target_alias != target_alias
+            || live_digest != Some(expected_digest)
             || &plan.package_manifest != manifest
             || plan.artifact_path() != rel
             || shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp)
@@ -5472,19 +5508,46 @@ fn plan_sources_changed(
     false
 }
 
-/// Resolve the checkout's Cargo target directory (respecting `CARGO_TARGET_DIR`).
-pub(crate) fn resolve_target_dir(workspace_root: &Path) -> PathBuf {
-    if let Some(t) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(t);
-        let abs = if p.is_absolute() {
-            p
-        } else {
-            env::current_dir().map_or_else(|_| workspace_root.join(&p), |c| c.join(&p))
-        };
-        return fs::canonicalize(&abs).unwrap_or(abs);
+/// Cargo exposes the configured spelling through OUT_DIR. The compiler
+/// can read it as plain data, independently of opening any files there.
+pub(crate) fn resolve_target_dir(
+    workspace: &Path,
+    cwd: &Path,
+    explicit: Option<&Path>,
+) -> Option<PathBuf> {
+    let path = explicit
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("CARGO_TARGET_DIR").map(PathBuf::from))
+        .or_else(|| env::var_os("CARGO_BUILD_TARGET_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| workspace.join("target"));
+    (!path.as_os_str().is_empty()).then(|| cwd.join(path).components().collect())
+}
+
+fn diagnostic_target(
+    workspace: &Path,
+    cwd: &Path,
+    config: &crate::overlay::CargoConfig,
+    manifest: Option<&Path>,
+    budget: &DiagBudget,
+) -> Option<PathBuf> {
+    if !config.target_dir || env::var_os("CARGO_TARGET_DIR").is_some() {
+        return resolve_target_dir(workspace, cwd, None);
     }
-    let default = workspace_root.join("target");
-    fs::canonicalize(&default).unwrap_or(default)
+    // Only Cargo can resolve target-dir relative to the file defining it.
+    // Use the caller's directory for member-specific configuration.
+    #[derive(Deserialize)]
+    struct Location {
+        target_directory: PathBuf,
+    }
+    let (status, out, _) =
+        capture_command_with_budget(inventory_command(manifest).ok()?, cwd, budget).ok()?;
+    if !status.success() {
+        return None;
+    }
+    let path = serde_json::from_slice::<Location>(&out)
+        .ok()?
+        .target_directory;
+    path.is_absolute().then_some(path)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5616,13 +5679,12 @@ fn parse_rustc_json_diagnostics(
         let spans = msg
             .get("spans")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map_or(&[][..], Vec::as_slice);
         let primary = spans
             .iter()
             .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
             .or_else(|| spans.first());
-        let Some(span) = primary else {
+        let Some(primary_span) = primary else {
             if text.starts_with("aborting due to")
                 || text.contains("warning emitted")
                 || text.contains("warnings emitted")
@@ -5667,10 +5729,28 @@ fn parse_rustc_json_diagnostics(
             }
             continue;
         };
-        let Some(fname) = span.get("file_name").and_then(Value::as_str) else {
+        let Some(fname) = primary_span.get("file_name").and_then(Value::as_str) else {
             continue;
         };
-        let full_path = resolve_rustc_path(Path::new(fname), workspace_root);
+        let mut full_path = resolve_rustc_path(Path::new(fname), workspace_root);
+        // A const assertion can have its primary span in core's panic
+        // macro. A file filter also selects calls that expanded into that
+        // span. Keep rustc's label but use the selected call's coordinates.
+        let mut span = primary_span;
+        if !filter_set.is_empty() && !filter_set.contains(&full_path) {
+            let mut current = primary_span;
+            while let Some(call) = current.pointer("/expansion/span") {
+                current = call;
+                if let Some(name) = call.get("file_name").and_then(Value::as_str) {
+                    let path = resolve_rustc_path(Path::new(name), workspace_root);
+                    if filter_set.contains(&path) {
+                        full_path = path;
+                        span = call;
+                        break;
+                    }
+                }
+            }
+        }
         let outside_filter = !filter_set.is_empty() && !filter_set.contains(&full_path);
         if outside_filter && sev_num != 1 {
             continue;
@@ -5696,7 +5776,7 @@ fn parse_rustc_json_diagnostics(
             .get("column_end")
             .and_then(Value::as_u64)
             .unwrap_or(col_start as u64) as u32;
-        let label = span
+        let label = primary_span
             .get("label")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -6046,7 +6126,19 @@ fn try_direct_diag(
         ));
     }
     let mut trace = DirectTrace::start("plans");
-    let effective_target = resolve_target_dir(workspace_root);
+    let config = crate::overlay::direct_config(canon_cwd);
+    let Some(cfg) = &config else {
+        return Ok(DirectOutcome::fallback(
+            "Cargo must resolve the configured package environment",
+        ));
+    };
+    let Some(effective_target) =
+        diagnostic_target(workspace_root, canon_cwd, cfg, manifest_path, budget)
+    else {
+        return Ok(DirectOutcome::fallback(
+            "Cargo must resolve the target directory",
+        ));
+    };
     let reloc_roots = Roots {
         work: Root::new(workspace_root),
         target: Root::target(&effective_target),
@@ -6066,12 +6158,6 @@ fn try_direct_diag(
             editor_buffers,
         )
     };
-    let config = crate::overlay::direct_config(canon_cwd);
-    if config.is_none() {
-        return Ok(DirectOutcome::fallback(
-            "Cargo must resolve the configured package environment",
-        ));
-    }
     let inventory = || {
         // Cargo metadata runs from the workspace root. A member may have
         // its own configuration, which applies to the diagnostic caller.
@@ -8658,8 +8744,12 @@ fn run_cargo_once(
             "Cargo exited without a successful build-finished message; compiler verification is incomplete."
         );
     }
-    if !fresh_artifacts.is_empty() && editor_overlay.is_none() {
-        let effective_target = resolve_target_dir(workspace_root);
+    if !fresh_artifacts.is_empty()
+        && editor_overlay.is_none()
+        && let Some(config) = crate::overlay::direct_config(canon_cwd)
+        && let Some(effective_target) =
+            diagnostic_target(workspace_root, canon_cwd, &config, manifest_path, budget)
+    {
         refresh_fresh_plans(
             store,
             workspace_root,
@@ -9694,6 +9784,7 @@ mod tests {
             target_deps: Vec::new(),
             guard_files: Vec::new(),
             watched_env: Vec::new(),
+            target_alias: None,
             captured_target_dir: ws.join("target"),
             state_recipe: None,
             is_metadata_only: true,
@@ -9753,6 +9844,39 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn filtered_diagnostics_match_macro_calls_and_keep_the_primary_label() {
+        let root = Path::new("/workspace");
+        let raw = json!({
+            "level": "error",
+            "message": "evaluation panicked",
+            "spans": [{
+                "file_name": "panic.rs", "is_primary": true, "line_start": 61,
+                "label": "evaluation failed here",
+                "expansion": { "span": {
+                    "file_name": "wrapper.rs", "line_start": 2,
+                    "expansion": { "span": {
+                        "file_name": "src/lib.rs", "line_start": 17, "column_start": 4
+                    }}
+                }}
+            }]
+        })
+        .to_string();
+        let parse = |filter: HashSet<PathBuf>| {
+            parse_rustc_json_diagnostics(raw.as_bytes(), root, root, &filter, 1, "rustc")
+        };
+        let selected = parse(HashSet::from([root.join("src/lib.rs")]));
+        assert!(selected.saw_filtered_error && !selected.saw_other_error);
+        let diag = &selected.diags[0];
+        assert_eq!(diag.file, "src/lib.rs");
+        assert_eq!((diag.line, diag.col), (17, 4));
+        assert!(diag.message.contains("evaluation failed here"));
+        assert_eq!(parse(HashSet::new()).diags[0].file, "panic.rs");
+        let other = parse(HashSet::from([root.join("unrelated.rs")]));
+        assert!(other.saw_other_error && !other.saw_filtered_error);
+        assert_eq!(other.other_errors[0].file, "panic.rs");
     }
 
     #[test]
@@ -10228,6 +10352,7 @@ mod tests {
             target_deps: Vec::new(),
             guard_files: Vec::new(),
             watched_env: vec![(b"APP_RULES".to_vec(), Some(b"deadbeef".to_vec()))],
+            target_alias: None,
             captured_target_dir: target.clone(),
             state_recipe: None,
             is_metadata_only: true,
@@ -10453,6 +10578,7 @@ mod tests {
                 digest: lock_digest,
             }],
             watched_env: Vec::new(),
+            target_alias: None,
             captured_target_dir: target.clone(),
             state_recipe: Some([0x33; 32]),
             is_metadata_only: true,
@@ -10779,6 +10905,7 @@ exclude = ["crates/skipped"]
             target_deps: Vec::new(),
             guard_files: Vec::new(),
             watched_env: Vec::new(),
+            target_alias: None,
             captured_target_dir: PathBuf::new(),
             state_recipe: None,
             is_metadata_only: true,
@@ -10949,6 +11076,7 @@ exclude = ["crates/skipped"]
             target_deps: Vec::new(),
             guard_files: Vec::new(),
             watched_env: Vec::new(),
+            target_alias: None,
             captured_target_dir: target.clone(),
             state_recipe: None,
             is_metadata_only: true,
@@ -10997,6 +11125,7 @@ exclude = ["crates/skipped"]
             }],
             guard_files: Vec::new(),
             watched_env: Vec::new(),
+            target_alias: None,
             captured_target_dir: target,
             state_recipe: None,
             is_metadata_only: true,

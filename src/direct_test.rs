@@ -170,6 +170,9 @@ struct BuildPlan {
     external_guards: Vec<GuardFile>,
     #[serde(default)]
     watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The link and the path it led to when Cargo ran this compiler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_alias: Option<Digest>,
     captured_target_dir: PathBuf,
     #[serde(default)]
     state_recipe: Option<Digest>,
@@ -382,6 +385,9 @@ impl BuildPlan {
 
     fn repo_variant_hash(&self) -> [u8; 4] {
         let mut h = blake3::Hasher::new_derive_key("jato build_plan variant v1");
+        if let Some(alias) = self.target_alias {
+            h.update(&alias);
+        }
         for g in &self.guard_files {
             h.update(&[g.check as u8]);
             h.update(g.rel_path.as_os_str().as_bytes());
@@ -870,7 +876,8 @@ fn extract_dynamic_linker_paths(args: &[OsString], cwd: &Path) -> Vec<PathBuf> {
 // ---- recording BuildPlan from observed linked unit compilation -------------
 
 fn enrich_plan_from_existing(plan: &mut BuildPlan, existing: &BuildPlan) {
-    if existing.produced_stem != plan.produced_stem
+    if existing.target_alias != plan.target_alias
+        || existing.produced_stem != plan.produced_stem
         || existing.primary_artifact_digest != plan.primary_artifact_digest
     {
         return;
@@ -1502,6 +1509,7 @@ pub fn prepare_unit_plan(
         guard_files,
         external_guards,
         watched_env,
+        target_alias: job.roots.target.as_ref().and_then(Root::alias_key),
         captured_target_dir: canon_target.clone(),
         state_recipe: job
             .state_travels()
@@ -1521,6 +1529,7 @@ pub fn prepare_unit_plan(
             .recorded_at_secs
             .saturating_sub(existing.recorded_at_secs)
             < 3600
+        && existing.target_alias == plan.target_alias
         && existing.marker == plan.marker
         && existing.primary_artifact_digest == plan.primary_artifact_digest
         && existing.target_deps.len() >= plan.target_deps.len()
@@ -1897,19 +1906,11 @@ pub fn prepare_binding_from_observed(
     let cwd = env::current_dir().unwrap_or_else(|_| run_cwd.to_path_buf());
     let workspace_raw = roots::workspace_above(&cwd)?;
     let canon_work = fs::canonicalize(&workspace_raw).unwrap_or(workspace_raw);
-    let effective_target = if let Some(ref td) = parsed.target_dir_override {
-        let abs = if td.is_absolute() {
-            td.clone()
-        } else {
-            cwd.join(td)
-        };
-        fs::canonicalize(&abs).unwrap_or(abs)
-    } else {
-        resolve_target_dir(&canon_work)
-    };
+    let effective_target =
+        resolve_target_dir(&canon_work, &cwd, parsed.target_dir_override.as_deref())?;
     let canon_bin = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
     let Ok(exe_rel) = canon_bin
-        .strip_prefix(&effective_target)
+        .strip_prefix(roots::canonical_target(&effective_target))
         .or_else(|_| binary.strip_prefix(&effective_target))
     else {
         return None;
@@ -2178,8 +2179,12 @@ fn load_workspace_build_plans(
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut best: HashMap<([u8; 16], String), LoadedBuildPlan> = HashMap::new();
     let mut shared = crate::diag::SharedGuards::default();
+    let target_alias = Root::target(effective_target)
+        .as_ref()
+        .and_then(Root::alias_key);
     for (relocated, plan) in candidates {
-        let guards_valid = plan_guards_valid(&plan, workspace_root, stamps, relocated, &mut shared);
+        let guards_valid = plan.target_alias == target_alias
+            && plan_guards_valid(&plan, workspace_root, stamps, relocated, &mut shared);
         // The live file checks here only break ties. A unique stem has
         // no competitor in either the target or library index. The
         // selected closure always checks its sources and artifacts again
@@ -2806,6 +2811,9 @@ fn build_unit_fingerprint(
 ) -> Option<Digest> {
     let mut h = blake3::Hasher::new_derive_key("jato direct_test unit fp v1");
     crate::overlay::hash_compiler_env(&mut h, &plan.env_defaults);
+    if let Some(alias) = plan.target_alias {
+        h.update(&alias);
+    }
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
@@ -3488,15 +3496,10 @@ pub fn try_run_direct_test(
         return Ok(None);
     };
     let workspace_root = fs::canonicalize(&workspace_raw).unwrap_or(workspace_raw);
-    let effective_target = if let Some(ref td) = parsed.target_dir_override {
-        let abs = if td.is_absolute() {
-            td.clone()
-        } else {
-            cwd.join(td)
-        };
-        fs::canonicalize(&abs).unwrap_or(abs)
-    } else {
-        resolve_target_dir(&workspace_root)
+    let Some(effective_target) =
+        resolve_target_dir(&workspace_root, &cwd, parsed.target_dir_override.as_deref())
+    else {
+        return Ok(None);
     };
     // A sibling plan can contain NUL-delimited marks even when this
     // checkout needs escaping and cannot supply the corresponding roots.
@@ -5579,6 +5582,7 @@ mod tests {
             guard_files: Vec::new(),
             external_guards: Vec::new(),
             watched_env: Vec::new(),
+            target_alias: None,
             captured_target_dir: PathBuf::from("/tmp/target"),
             state_recipe: None,
             captured_inc_mark: None,
@@ -5904,6 +5908,7 @@ mod tests {
             guard_files: Vec::new(),
             external_guards: Vec::new(),
             watched_env: Vec::new(),
+            target_alias: None,
             captured_target_dir: PathBuf::from("/tmp/target"),
             state_recipe: None,
             captured_inc_mark: None,

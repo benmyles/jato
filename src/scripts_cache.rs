@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v13 arm64 open flags"
+    "jato build script v14 arm64 open flags"
 } else {
-    "jato build script v13"
+    "jato build script v14"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -98,7 +98,9 @@ pub fn library(cache: &Path) -> Option<PathBuf> {
 /// Attach `libjato_script.so` and its environment markers to a supervised
 /// Cargo command so build scripts hand off to `jato __script`.
 pub fn offer(cmd: &mut Command, cache: &Path, target: &Path) {
-    let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_owned());
+    // The shim matches the resolved executable under /proc/self/exe.
+    // Cargo may only create the final directory after we set up the shim.
+    let canonical = crate::roots::canonical_target(target);
     cmd.env("JATO_SCRIPT_TARGET", canonical);
     let Some(lib) = library(cache) else {
         return;
@@ -290,6 +292,9 @@ pub fn script_roots(req: &ScriptRequest, target: Option<&Path>) -> Roots {
 
 pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key(SCRIPT_EPOCH);
+    if let Some(identity) = roots.link_identity() {
+        field(&mut hash, &identity);
+    }
     hash.update(binary_digest);
     field(&mut hash, &roots.mark_os(req.cwd.as_os_str()));
     field(&mut hash, &(req.args.len() as u64).to_le_bytes());

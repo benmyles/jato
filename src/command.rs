@@ -61,7 +61,7 @@ pub(crate) fn poll_until(
 /// in the target list. Retire that list whenever whole records change.
 macro_rules! whole_build_version {
     () => {
-        "v29"
+        "v30"
     };
 }
 
@@ -81,21 +81,23 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v4";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v5";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v7";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v8";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
 pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v3";
-pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 10;
+// Old direct plans could fold a configured target link into its
+// physical directory, including in literal build script values.
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 12;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
 // Other compiler and whole-build records keep their existing meaning.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 11;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 13;
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v2";
 /// Direct diagnostics must track newly included files even in directories
@@ -106,21 +108,21 @@ pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v2";
 // Only records requiring current overrides use these formats.
 // Execution records include the observed toolchain library directory
 // and distinguish a rustup launch from a standalone Cargo.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 12;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 13;
+pub(crate) const TEST_PLAN_EPOCH: u32 = 14;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 15;
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
 // Test results include conditional writes, temporary path probes and
 // the names of abstract sockets that must still be available.
 pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v15 arm64 open flags"
+    "jato test result v16 arm64 open flags"
 } else {
-    "jato test result v15"
+    "jato test result v16"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v30 arm64 open flags"
+    "jato whole test build v31 arm64 open flags"
 } else {
-    "jato whole test build v30"
+    "jato whole test build v31"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -130,9 +132,9 @@ pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state var
 pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 3;
 /// A compiler or macro can observe missing files and socket availability.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato command v19 arm64 open flags"
+    "jato command v20 arm64 open flags"
 } else {
-    "jato command v19"
+    "jato command v20"
 };
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
@@ -671,6 +673,17 @@ pub(crate) fn is_clippy_program(program: &Path) -> bool {
         .is_some_and(|n| n.contains("clippy-driver"))
 }
 
+/// Older targets can contain an executable from a different selection
+/// alongside a fresh-looking Cargo marker, even with whole builds disabled.
+pub(crate) fn legacy_target(target: &Path) -> bool {
+    let previous = if cfg!(target_arch = "aarch64") {
+        ".jato-builds-v18-arm64"
+    } else {
+        ".jato-builds-v18"
+    };
+    target.join(previous).is_file()
+}
+
 impl Job {
     /// A compiler command as Cargo runs it. `target` is the target
     /// directory when whoever started the build knows it; otherwise it is
@@ -907,14 +920,7 @@ impl Job {
     pub fn verify_target_units(&self) -> bool {
         self.test_build()
             || self.mixed_target.is_some()
-            || self.roots.path(roots::TARGET).is_some_and(|dir| {
-                let previous = if cfg!(target_arch = "aarch64") {
-                    ".jato-builds-v18-arm64"
-                } else {
-                    ".jato-builds-v18"
-                };
-                dir.join(previous).is_file()
-            })
+            || self.roots.path(roots::TARGET).is_some_and(legacy_target)
     }
 
     pub fn recipe(&self) -> Digest {
@@ -950,6 +956,9 @@ impl Job {
                 said.push(b'\n');
             }
         };
+        if let Some(identity) = roots.link_identity() {
+            field(&mut hash, &identity);
+        }
         if (self.scope == Scope::Unit && is_clippy_program(Path::new(&self.request.program)))
             || (self.scope == Scope::Build
                 && matches!(crate::subcommand(&self.request.args), Some((_, "clippy"))))
@@ -2709,23 +2718,38 @@ fn cargo_dep_marker(path: &Path) -> bool {
 
 /// Only recognize Cargo's own top-level profile or target/triple/profile
 /// layout. A script can run another Cargo deeper inside this target.
+fn in_profile(rel: &Path) -> bool {
+    cargo_dep_unit(rel)
+        .is_some_and(|(profile, _)| crate::target_lock::profile(rel) == Some(profile))
+}
+
 pub(crate) fn profile_marker(path: &Path, target: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let Ok(rel) = path.strip_prefix(target) else {
         return false;
     };
-    let Some((profile, _)) = cargo_dep_unit(rel) else {
-        return false;
-    };
-    crate::target_lock::profile(rel) == Some(profile)
+    // A link in the configured target is legitimate. Links in the
+    // profile could make this another unit's marker.
+    in_profile(rel)
         && fs::symlink_metadata(path)
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 == 0)
-        && rel
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-        && path
-            .parent()
-            .is_some_and(|p| p.canonicalize().is_ok_and(|real| real == p))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 == 0)
+        && crate::target_cleanup::check_parents(Some(target), std::iter::once(rel)).is_ok()
+}
+
+/// Descend from the configured root without following links below it,
+/// and check the leaf in the same directory used for removal.
+fn invalidate_marker(root: &crate::target_cleanup::Target<'_>, path: &Path) -> io::Result<()> {
+    let dir = root.directory(path.parent().unwrap())?;
+    // Early rechecks skip executable files. After Cargo has actually
+    // consumed a marker, a changed mode still needs a recheck. Reject
+    // links and special files at either stage.
+    let marker = dir.anchored().join(path.file_name().unwrap());
+    if !fs::symlink_metadata(marker)?.is_file() {
+        return Err(io::Error::other(
+            "expected a regular Cargo freshness record",
+        ));
+    }
+    dir.remove_file(path)
 }
 
 // Bound both the stored hint and the work of preparing it. A hint can
@@ -2907,13 +2931,16 @@ pub(crate) fn recheck_previous_selection(
     let Ok(_locks) = profiles.lock(&root) else {
         return;
     };
+    let Ok(cleanup) = crate::target_cleanup::Target::open(&root) else {
+        return;
+    };
     let mut removed = 0;
     for output in markers {
         let dest = root.join(&output.path);
         let parent = dest.parent().unwrap();
         if parent.canonicalize().is_ok_and(|p| p == parent)
             && store.holds(output, &dest, &job.roots)
-            && fs::remove_file(&dest).is_ok()
+            && invalidate_marker(&cleanup, &dest).is_ok()
         {
             removed += 1;
         }
@@ -3175,27 +3202,21 @@ pub fn recheck_target_units(
         "Cargo used a pre-existing freshness record at {} without a verified compilation; rechecking the selected units, so Cargo runs once more",
         unknown.display()
     );
-    job.explain(&reason);
-    tell(job.name(), &reason);
-    let root = target.canonicalize()?;
+    let cleanup = crate::target_cleanup::Target::open(target)?;
     for path in markers {
-        let parent = match path.parent().unwrap().canonicalize() {
-            Ok(parent) => parent,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let dest = parent.join(path.file_name().unwrap());
         anyhow::ensure!(
-            dest.strip_prefix(&root).is_ok_and(cargo_dep_marker),
-            "freshness record outside Cargo's target layout: {}",
-            dest.display()
+            path.strip_prefix(target).is_ok_and(in_profile),
+            "cannot verify freshness record outside a locked profile: {}",
+            path.display()
         );
-        match fs::remove_file(&dest) {
+        match invalidate_marker(&cleanup, path) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e).with_context(|| format!("invalidating {}", dest.display())),
+            Err(e) => return Err(e).with_context(|| format!("invalidating {}", path.display())),
         }
     }
+    job.explain(&reason);
+    tell(job.name(), &reason);
     Ok(true)
 }
 
@@ -4233,14 +4254,14 @@ fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
     let Some(target) = roots.path(roots::TARGET) else {
         return Vec::new();
     };
-    parse_builds(&read_build_history(target))
+    parse_builds(&read_build_history(target, roots))
 }
 
-fn read_build_history(target: &Path) -> String {
+fn read_build_history(target: &Path, roots: &Roots) -> String {
     // A target can be supplied by another command. Read at most our
     // own fixed-size list of hexadecimal pairs, never a device or pipe.
     use std::os::unix::fs::OpenOptionsExt;
-    const MAX_BYTES: usize = RECENT_BUILDS * BUILD_LINE_BYTES;
+    const MAX_BYTES: usize = RECENT_BUILDS * BUILD_LINE_BYTES + 66;
     let Ok(file) = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -4256,6 +4277,20 @@ fn read_build_history(target: &Path) -> String {
             .is_err()
         || text.len() > MAX_BYTES
     {
+        return String::new();
+    }
+    // Cross-command reuse takes a recipe straight from this target, so
+    // it must verify the same link resolution as ordinary lookup.
+    if let Some(identity) = roots.link_identity() {
+        let first = format!("@{}\n", blake3::Hash::from(identity).to_hex());
+        if !text.starts_with(&first) {
+            return String::new();
+        }
+        text.drain(..first.len());
+    } else if text.starts_with('@') {
+        return String::new();
+    }
+    if text.len() > RECENT_BUILDS * BUILD_LINE_BYTES {
         return String::new();
     }
     text
@@ -4280,7 +4315,7 @@ pub fn note_build(roots: &Roots, recipe: &Digest, key: &Digest) {
     let Some(target) = roots.path(roots::TARGET) else {
         return;
     };
-    let previous = read_build_history(target);
+    let previous = read_build_history(target, roots);
     let mut builds = parse_builds(&previous);
     builds.retain(|known| known != &(*recipe, *key));
     builds.push((*recipe, *key));
@@ -4296,6 +4331,11 @@ pub fn note_build(roots: &Roots, recipe: &Digest, key: &Digest) {
     // and promote a result coming back after a different selection.
     if text == previous.as_bytes() {
         return;
+    }
+    if let Some(identity) = roots.link_identity() {
+        let mut with_root = format!("@{}\n", blake3::Hash::from(identity).to_hex()).into_bytes();
+        with_root.extend_from_slice(&text);
+        text = with_root;
     }
     // Only write a name we created. An abandoned file at a predictable
     // name can belong to another command in this target.
@@ -4697,6 +4737,9 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
 fn build_profile_tag(job: &Job) -> (Digest, u8) {
     let mut hash = blake3::Hasher::new_derive_key("jato build profile v1");
     field(&mut hash, EPOCH.as_bytes());
+    if let Some(identity) = job.roots.link_identity() {
+        field(&mut hash, &identity);
+    }
     field(&mut hash, &job.roots.mark_os(&job.request.program));
     let end = job
         .request
@@ -10121,6 +10164,10 @@ mod tests {
             fs::write(&path, b"dep-info").unwrap();
             assert_eq!(profile_marker(&path, &target), valid, "{path:?}");
         }
+        let configured = target.join("configured");
+        std::os::unix::fs::symlink(&target, &configured).unwrap();
+        assert!(profile_marker(&configured.join(legacy), &configured));
+        assert!(profile_marker(&configured.join(current), &configured));
         let link = target.join("another");
         std::os::unix::fs::symlink(target.join("debug"), &link).unwrap();
         assert!(!profile_marker(
@@ -10149,6 +10196,30 @@ mod tests {
         assert_eq!(fs::read_to_string(&occupied).unwrap(), "other file");
         assert_eq!(builds_here(&roots), [([1; 32], [2; 32])]);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn target_history_is_specific_to_both_spellings_of_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        let roots = |p: &Path| Roots {
+            work: None,
+            target: crate::roots::Root::target(p),
+        };
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        note_build(&roots(&link), &[1; 32], &[2; 32]);
+        assert_eq!(builds_here(&roots(&link)), [([1; 32], [2; 32])]);
+        assert!(builds_here(&roots(&first)).is_empty());
+        fs::copy(first.join(BUILDS), second.join(BUILDS)).unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        assert!(builds_here(&roots(&link)).is_empty());
+        note_build(&roots(&second), &[3; 32], &[4; 32]);
+        assert!(builds_here(&roots(&link)).is_empty());
     }
 
     #[test]

@@ -216,6 +216,7 @@ counters! {
     index_close_us,
     index_transferred,
     state_renewal_deferred,
+    index_reason_busy,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -1127,6 +1128,7 @@ mod tests {
         assert_eq!(counter_slot("index_close_us"), Some(145));
         assert_eq!(counter_slot("index_transferred"), Some(146));
         assert_eq!(counter_slot("state_renewal_deferred"), Some(147));
+        assert_eq!(counter_slot("index_reason_busy"), Some(148));
         for (index, name) in COUNTER_NAMES.iter().enumerate() {
             assert_eq!(counter_slot(name), Some(index));
         }

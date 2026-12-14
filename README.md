@@ -6,6 +6,20 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Target paths and cache history in 0.22.108
+
+**If you repointed a symlink to a target directory, repeat checks that could have depended on its old destination.** Earlier versions could restore a program that still used the previous physical path. Use a fresh target for affected checks. Keep ordinary targets and the cache. The first selection may take longer while Jato records new build and compiler plans.
+
+Repeat path-sensitive direct tests and diagnostics that depended on `OUT_DIR` if the target was linked, set through `CARGO_BUILD_TARGET_DIR` alone or chosen by Cargo configuration. A direct compiler could have seen the physical or default path, even when the link never moved. This could hide an error or report one incorrectly. Jato now preserves the path Cargo gave the compiler alongside the one a build script may have resolved. A moved link can require another Cargo check.
+
+A configured target directory may be a symbolic link, including when its name contains spaces. Jato checks Cargo’s path while holding the lock for the physical target. If the link changes during a lock wait, run the command again. Keep the profile and fingerprint directories below that root as ordinary directories. Jato refuses to invalidate a freshness record through a link inside the target.
+
+With `JATO_WHOLE_BUILDS=0`, a verification retry now completes and reports the final Cargo status and JSON. If you used that setting in a target with `.jato-builds-v18` or `.jato-builds-v18-arm64`, repeat any check that could have used an older executable after a backdated edit. Keep existing targets and caches.
+
+Jato skips updating the cache-wide miss history when the index writer is busy. The current build report still has the reason. Use `jato why --target-dir DIR` immediately after the command. The `index_reason_busy` counter in `jato stats` counts skipped history writes, including test backoff hints. A later command may see an older cache-wide reason or run a test again.
+
+A file diagnostic now shows errors from a macro invoked in the selected file, even when rustc points into the macro definition. For example, a failing constant assertion shows the call in your source with rustc’s message instead of just reporting a failure in another file.
+
 ## Analyzer cleanup in 0.22.107
 
 Jato expires only targets with names the analyzer generates in its own directory. Before removing one it checks Cargo’s build locks, including profiles without incremental output and cross builds. A held compiler lock or a recent working session also keeps the target. A busy target can be checked again on a later sweep.

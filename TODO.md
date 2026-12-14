@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- [x] Capture the first build script when Cargo creates a new target below a link or a parent component.
+- [ ] Measure the cost of temporary compiler probes inside build scripts, including a script which removes the object or dep-info.
+- [x] Follow macro expansion spans for file diagnostics. Keep the original error and the position of the selected call.
+- [x] Recheck linked and escaped target paths under the right lock. Finish compiler-only retries, check v18 targets and reject redirected fingerprint removal.
+- [x] Keep a build script’s canonical output directory distinct from the path Cargo supplied, including when the configured link moves before the next build.
+- [x] Respect the configured target in direct diagnostics and tests. Distinguish both spellings in compiler plans, environment values and results.
+- [x] Skip optional recipe and cache-wide explanations while the writer is busy. Keep the target report and count missed updates.
+- [ ] Compare index_reason_busy, wait time and repeated test backoff on warm shared-host builds after deployment.
+- [ ] Measure fingerprint selection and late retry costs on a large linked target with both Cargo layouts and several worktrees.
 - [x] Retain analyzer targets while Cargo or a compiler holds them, including a profile with no incremental directory and a cross build. Expire a separate checker independently and preserve linked and unrelated directories.
 - [x] Check activity below a profile during the byte count. Cover nested cross builds, recent build script output and a file updated without changing its parent.
 - [x] Keep startup, capability probes and shim backups from following old links. Cover two installation directories, a program replaced at the same path and a failed capability probe.

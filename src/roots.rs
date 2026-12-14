@@ -75,19 +75,27 @@ pub fn is_own_jato_path(path: &Path) -> bool {
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        let mut norm = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    norm.pop();
-                }
-                other => norm.push(other.as_os_str()),
-            }
-        }
+        let norm = lexical(path);
         return own.iter().any(|p| p == &norm);
     }
     false
+}
+
+/// Compare spellings only. Opening a path still requires the kernel's
+/// resolution of links and parent components.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut norm = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    norm
 }
 
 pub const ABSOLUTE: u8 = 0;
@@ -97,9 +105,16 @@ pub const TARGET: u8 = 2;
 /// Stands for a root in stored text. Text never contains a NUL.
 const MARKS: [&[u8]; 3] = [b"", b"\0jato:work\0", b"\0jato:target\0"];
 
+// A build script can print both OUT_DIR and its canonical path. Even on
+// a hit in the same directory those spellings have to stay different.
+const REAL_MARKS: [&[u8]; 3] = [b"", b"\0jato:real-work\0", b"\0jato:real-target\0"];
+
 /// Stored text never contains a NUL except as part of a root marker.
 pub(crate) fn marks_root(bytes: &[u8], id: u8) -> bool {
-    matches!(id, WORK | TARGET) && memchr::memmem::find(bytes, MARKS[id as usize]).is_some()
+    matches!(id, WORK | TARGET)
+        && [MARKS[id as usize], REAL_MARKS[id as usize]]
+            .into_iter()
+            .any(|mark| memchr::memmem::find(bytes, mark).is_some())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -168,9 +183,6 @@ impl Root {
     /// Cargo preserves `..` in configured target paths, including in its
     /// emitted depfiles. Record that spelling and the kernel-resolved one.
     pub fn target(path: &Path) -> Option<Self> {
-        if plain(path) {
-            return Self::new(path);
-        }
         if !plain_spelling(path) {
             return None;
         }
@@ -182,6 +194,29 @@ impl Root {
             path: path.to_owned(),
             real: (real != path).then_some(real),
         })
+    }
+
+    pub fn resolved(&self) -> &Path {
+        self.real.as_deref().unwrap_or(&self.path)
+    }
+
+    /// A lexical parent such as ../artifacts moves with the workspace.
+    /// A link can be repointed without changing any command-line bytes.
+    fn linked(&self) -> bool {
+        self.real
+            .as_ref()
+            .is_some_and(|real| lexical(&self.path) != *real)
+    }
+
+    /// A direct compiler must reproduce Cargo's OUT_DIR and any path a
+    /// build script canonicalized. Keep non-canonical spellings (including
+    /// a lexical parent) separate even when they lead to the same files.
+    pub fn alias_key(&self) -> Option<[u8; 32]> {
+        let real = self.real.as_ref()?;
+        let mut h = blake3::Hasher::new_derive_key("jato direct compiler target v1");
+        crate::command::field(&mut h, self.path.as_os_str().as_bytes());
+        crate::command::field(&mut h, real.as_os_str().as_bytes());
+        Some(*h.finalize().as_bytes())
     }
 
     fn strip<'a>(&self, path: &'a Path) -> Option<&'a Path> {
@@ -434,6 +469,20 @@ impl Roots {
             .filter_map(|(id, root)| Some((id, root?)))
     }
 
+    /// Verification also runs in directories whose names cannot be marked
+    /// in cached text. Map descriptor paths to the Cargo spelling just for
+    /// the observer, without adding a relocation root to the job.
+    pub fn for_observation(&self, target: &Path, canonical: &Path) -> Self {
+        let mut observed = self.clone();
+        if target != canonical {
+            observed.target = Some(Root {
+                path: target.to_owned(),
+                real: Some(canonical.to_owned()),
+            });
+        }
+        observed
+    }
+
     /// A directory fd names the physical target. Cargo and its children
     /// also use the configured spelling. Track both under the same name
     /// before combining reads, writes, renames and directory listings.
@@ -509,6 +558,21 @@ impl Roots {
         self.root(id).map(|r| r.path.as_path())
     }
 
+    /// The two spellings of a symlinked root are jointly part of the
+    /// invocation. A program can use either without opening another file.
+    pub fn link_identity(&self) -> Option<[u8; 32]> {
+        let mut key = None;
+        for (id, root) in self.roots().filter(|(_, r)| r.linked()) {
+            let h =
+                key.get_or_insert_with(|| blake3::Hasher::new_derive_key("jato linked roots v1"));
+            h.update(&[id]);
+            for path in [root.path.as_path(), root.resolved()] {
+                crate::command::field(h, path.as_os_str().as_bytes());
+            }
+        }
+        key.map(|hash| *hash.finalize().as_bytes())
+    }
+
     /// Every spelling of each root, to look for in a command's output.
     pub fn spellings(&self) -> Vec<(u8, &[u8])> {
         let mut all = Vec::new();
@@ -526,7 +590,16 @@ impl Roots {
     pub fn mark<'a>(&self, text: &'a [u8]) -> Cow<'a, [u8]> {
         let mut text = Cow::Borrowed(text);
         for (id, spelling) in self.spellings() {
-            if let Some(changed) = replace_path(&text, spelling, MARKS[id as usize]) {
+            let marker = if self
+                .root(id)
+                .and_then(|r| r.real.as_ref())
+                .is_some_and(|p| p.as_os_str().as_bytes() == spelling)
+            {
+                REAL_MARKS[id as usize]
+            } else {
+                MARKS[id as usize]
+            };
+            if let Some(changed) = replace_path(&text, spelling, marker) {
                 text = Cow::Owned(changed);
             }
         }
@@ -541,12 +614,14 @@ impl Roots {
         }
         let mut out = text.to_vec();
         for id in [WORK, TARGET] {
-            let mark = MARKS[id as usize];
-            if memchr::memmem::find(&out, mark).is_none() {
-                continue;
+            for (mark, real) in [(MARKS[id as usize], false), (REAL_MARKS[id as usize], true)] {
+                if memchr::memmem::find(&out, mark).is_none() {
+                    continue;
+                }
+                let root = self.root(id)?;
+                let path = if real { root.resolved() } else { &root.path };
+                out = replace_all(&out, mark, path.as_os_str().as_bytes());
             }
-            let root = self.root(id)?.path.as_os_str().as_bytes();
-            out = replace_all(&out, mark, root);
         }
         Some(Cow::Owned(out))
     }
@@ -940,6 +1015,64 @@ mod tests {
             found(&marked.join("debug/deps"), Some(&bare)),
             Some(marked.clone())
         );
+    }
+
+    #[test]
+    fn escaped_targets_merge_descriptor_paths_only_in_the_observer() {
+        let cargo = Path::new("/work/artifacts link");
+        let real = Path::new("/physical path");
+        let job = Roots {
+            work: Root::new(Path::new("/work")),
+            target: Root::target(cargo),
+        };
+        let observer = job.for_observation(cargo, real);
+        let marker = "debug/.fingerprint/pkg-0123456789abcdef/dep-lib-pkg";
+        assert_eq!(
+            observer.target_spelling(&real.join(marker)),
+            Some(cargo.join(marker))
+        );
+        assert!(observer.target_spelling(&cargo.join(marker)).is_none());
+        assert!(
+            observer
+                .target_spelling(Path::new("/physical path2/debug"))
+                .is_none()
+        );
+        assert!(job.target.is_none());
+        assert!(job.target_spelling(&real.join(marker)).is_none());
+    }
+
+    #[test]
+    fn a_missing_child_of_a_link_retains_both_target_spellings() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let link = base.join("link");
+        let cwd = base.join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let make = |target: &Path| Roots {
+            work: Root::new(&cwd),
+            target: Root::target(target),
+        };
+        let mut previous = None;
+        for dest in ["first", "second"] {
+            let real = base.join(dest);
+            std::fs::create_dir(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let roots = make(&link.join("target"));
+            let text = format!(
+                "{}/target/file {}/target/file",
+                link.display(),
+                real.display()
+            );
+            let marked = roots.mark(text.as_bytes());
+            assert!(marks_root(&marked, TARGET));
+            assert_eq!(roots.unmark(&marked).unwrap().as_ref(), text.as_bytes());
+            assert_ne!(roots.link_identity(), previous);
+            previous = roots.link_identity();
+            std::fs::create_dir(link.join("target")).unwrap();
+            assert_eq!(make(&link.join("target")).link_identity(), previous);
+            std::fs::remove_file(&link).unwrap();
+        }
+        assert_eq!(make(&cwd.join("../target")).link_identity(), None);
     }
 
     #[test]

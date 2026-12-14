@@ -1491,6 +1491,528 @@ fn escaped_targets_recheck_build_script_permissions() {
     }
 }
 
+fn physical_out_dir_project(whole: bool) -> Project {
+    let p = Project {
+        whole,
+        ..Project::new()
+    };
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let out = std::fs::canonicalize(std::env::var_os("OUT_DIR").unwrap()).unwrap();
+            println!("cargo:rustc-env=TARGET_PHYSICAL={}", out.display());
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{}", env!("TARGET_PHYSICAL")); }
+           #[test] fn own_directory() {
+               // A direct test may run from a private overlay. Compare the
+               // script's value with the target selected for this invocation.
+               let root = std::fs::canonicalize("target").unwrap().join("debug");
+               assert!(std::path::Path::new(env!("TARGET_PHYSICAL")).starts_with(root));
+           }"#,
+    );
+    p
+}
+
+fn verify_physical_out_dir(whole: bool, child: bool, test: bool) {
+    let p = physical_out_dir_project(whole);
+    let link = p.root.join("target");
+    let target = if child {
+        link.join("nested")
+    } else {
+        link.clone()
+    };
+    for place in ["one", "two", "two", "one"] {
+        let dest = p.temp.path().join(place);
+        fs::create_dir_all(&dest).unwrap();
+        if link.is_symlink() {
+            fs::remove_file(&link).unwrap();
+        }
+        std::os::unix::fs::symlink(&dest, &link).unwrap();
+        let mut cmd = p.command();
+        cmd.env("CARGO_TARGET_DIR", &target)
+            .env("JATO_CACHE_SCRIPTS", "1")
+            .env("CARGO_INCREMENTAL", "0");
+        if test {
+            success(cmd.args(["test", "-q", "-p", "app", "--bin", "app", "own_directory"]));
+        } else {
+            let out = success(cmd.args(["run", "-q"]));
+            let text = String::from_utf8(out.stdout).unwrap();
+            let root = fs::canonicalize(&target).unwrap();
+            assert!(
+                Path::new(text.trim()).starts_with(&root),
+                "expected {root:?}, got {text:?}"
+            );
+        }
+    }
+}
+
+// A compiler may use a configured path as data. A script may also
+// canonicalize it, so the two spellings have to survive the same edit.
+fn direct_target_project(setting: &str) -> (Project, PathBuf) {
+    let p = physical_out_dir_project(true);
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let target = p.root.join("pointer");
+    if setting == "config" {
+        write(
+            p.root.join(".cargo/config.toml"),
+            "[build]\ntarget-dir='pointer'\n",
+        );
+    }
+    if setting != "CARGO_BUILD_TARGET_DIR" {
+        let real = p.temp.path().join("first");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(real, &target).unwrap();
+    }
+    (p, target)
+}
+
+fn direct_target_command(p: &Project, target: &Path, setting: &str, args: &[&str]) -> Command {
+    let mut cmd = p.command();
+    cmd.env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env("CARGO_INCREMENTAL", "0")
+        .env("JATO_CACHE_TESTS", "0")
+        .args(args);
+    match setting {
+        "config" => {}
+        "--target-dir" => {
+            cmd.arg(setting).arg(target);
+        }
+        _ => {
+            cmd.env(setting, target);
+        }
+    }
+    cmd
+}
+
+#[test]
+fn a_fresh_target_under_a_link_or_parent_starts_observing_the_first_script() {
+    if !observes() {
+        return;
+    }
+    for mode in ["child", "parent"] {
+        let (p, link) = direct_target_project("CARGO_TARGET_DIR");
+        let target = if mode == "parent" {
+            p.root.join("../out")
+        } else {
+            link.join("new/target")
+        };
+        fs::remove_file(p.root.join("src/main.rs")).unwrap();
+        let file = p.root.join("src/lib.rs");
+        write(&file, "pub const FIRST: &str = env!(\"OUT_DIR\");");
+        assert!(!target.exists());
+        let run = |args: &[&str]| {
+            direct_target_command(&p, &target, "CARGO_TARGET_DIR", args)
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .output()
+                .unwrap()
+        };
+        let check = run(&["check", "-p", "app"]);
+        assert!(check.status.success(), "{mode}: {check:?}");
+        assert!(p.count("script_stored") > 0, "{mode}: {}", p.stats());
+        let start = format!("{}/debug/", target.display());
+        let physical = format!("{}/debug/", target.canonicalize().unwrap().display());
+        let code = format!(
+            r#"const fn begins(text: &str, wanted: &str) -> bool {{
+                let a = text.as_bytes();
+                let b = wanted.as_bytes();
+                let mut i = 0;
+                while i < b.len() {{
+                    if i >= a.len() || a[i] != b[i] {{ return false; }}
+                    i += 1;
+                }}
+                true
+            }}
+            const _: () = assert!(begins(env!("OUT_DIR"), {start:?}));
+            const _: () = assert!(begins(env!("TARGET_PHYSICAL"), {physical:?}));"#
+        );
+        write(&file, &code);
+        let args = ["diag", "--json", "--no-fallback", "src/lib.rs"];
+        let edited = run(&args);
+        assert!(edited.status.success(), "{mode}: {edited:?}");
+        write(&file, &format!("{code}\nconst _: u8 = false;"));
+        let bad = run(&args);
+        assert_eq!(bad.status.code(), Some(1), "{mode}: {bad:?}");
+        assert!(
+            String::from_utf8_lossy(&bad.stdout).contains("E0308"),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn direct_tests_keep_both_out_dir_spellings_across_edits() {
+    if !observes() {
+        return;
+    }
+    for setting in ["CARGO_TARGET_DIR", "--target-dir", "CARGO_BUILD_TARGET_DIR"] {
+        let (p, target) = direct_target_project(setting);
+        for rev in 0..=2 {
+            if rev == 2 && target.is_symlink() {
+                let real = p.temp.path().join("second");
+                fs::create_dir(&real).unwrap();
+                fs::remove_file(&target).unwrap();
+                std::os::unix::fs::symlink(real, &target).unwrap();
+            }
+            write(
+                p.root.join("src/main.rs"),
+                &format!(
+                    r#"fn main() {{}}
+                    #[test] fn see_target() {{
+                        let configured = std::env::current_dir().unwrap().join("pointer");
+                        let physical = configured.canonicalize().unwrap();
+                        assert!(std::path::Path::new(env!("OUT_DIR")).starts_with(&configured));
+                        assert!(std::path::Path::new(env!("TARGET_PHYSICAL")).starts_with(physical));
+                        println!("revision {{}}", {rev});
+                    }}"#
+                ),
+            );
+            let ran = success(
+                direct_target_command(
+                    &p,
+                    &target,
+                    setting,
+                    &["test", "-q", "-p", "app", "--bin", "app"],
+                )
+                .args(["see_target", "--", "--nocapture"]),
+            );
+            assert!(
+                String::from_utf8_lossy(&ran.stdout).contains(&format!("revision {rev}")),
+                "{setting} {ran:?}"
+            );
+        }
+        assert!(p.count("direct_test_direct") > 0, "{setting} {}", p.stats());
+    }
+}
+
+#[test]
+fn direct_diagnostics_use_cargos_literal_target_paths() {
+    if !observes() {
+        return;
+    }
+    for setting in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "config"] {
+        let (p, target) = direct_target_project(setting);
+        fs::remove_file(p.root.join("src/main.rs")).unwrap();
+        let source = p.root.join("src/lib.rs");
+        write(&source, "pub fn original() {}");
+        success(&mut direct_target_command(&p, &target, setting, &["check"]));
+        // Under the old direct compiler the literal pointed to the
+        // physical directory or to the unused default target. It accepted
+        // a failing assertion and rejected the passing one.
+        let physical = target.canonicalize().unwrap();
+        let wrong = if target.is_symlink() {
+            physical.clone()
+        } else {
+            p.root.join("target")
+        };
+        for (prefix, exit) in [(&wrong, 1), (&target, 0)] {
+            write(
+                &source,
+                &format!(
+                    r#"const fn has_prefix(path: &str, root: &str) -> bool {{
+                    let bytes = path.as_bytes();
+                    let prefix = root.as_bytes();
+                    if bytes.len() <= prefix.len() || bytes[prefix.len()] != b'/' {{ return false; }}
+                    let mut i = 0;
+                    while i < prefix.len() {{
+                        if bytes[i] != prefix[i] {{ return false; }}
+                        i += 1;
+                    }}
+                    true
+                }}
+                const _: () = assert!(has_prefix(env!("OUT_DIR"), {prefix:?}), "wrong OUT_DIR");
+                const _: () = assert!(has_prefix(env!("TARGET_PHYSICAL"), {physical:?}));"#
+                ),
+            );
+            let result = direct_target_command(
+                &p,
+                &target,
+                setting,
+                &["diag", "--no-fallback", "--json", "src/lib.rs"],
+            )
+            .output()
+            .unwrap();
+            assert_eq!(result.status.code(), Some(exit), "{setting} {result:?}");
+            if exit == 1 {
+                assert!(
+                    String::from_utf8_lossy(&result.stdout).contains("wrong OUT_DIR"),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn moving_a_target_link_during_lock_contention_leaves_the_new_destination_alone() {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let link = p.root.join("target");
+    let first = p.temp.path().join("first");
+    let next = p.temp.path().join("next");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&next).unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    p.run(&["check", "-q"]);
+    let gate = fs::OpenOptions::new()
+        .write(true)
+        .open(p.temp.path().join("cache/locks/targets.lock"))
+        .unwrap();
+    // SAFETY: this private lock file is open for writing at offset zero.
+    assert_eq!(
+        unsafe { libc::lockf(gate.as_raw_fd(), libc::F_TLOCK, 0) },
+        0
+    );
+    let log = p.temp.path().join("wait.log");
+    let mut child = p
+        .command()
+        .env("JATO_LOG", "debug")
+        .args(["check", "-q"])
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !fs::read_to_string(&log)
+        .unwrap()
+        .contains("waiting for another jato build")
+    {
+        assert!(
+            child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(60),
+            "{}",
+            fs::read_to_string(&log).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+    drop(gate);
+    let status = child.wait().unwrap();
+    let events = fs::read_to_string(log).unwrap();
+    assert!(
+        !status.success() && events.contains("target directory changed"),
+        "{events}"
+    );
+    assert!(fs::read_dir(&next).unwrap().next().is_none(), "{events}");
+    p.run(&["check", "-q"]);
+}
+
+#[test]
+fn moving_a_target_link_keeps_the_physical_out_dir_current() {
+    if observes() {
+        verify_physical_out_dir(true, false, false);
+        verify_physical_out_dir(true, true, false);
+    }
+}
+
+#[test]
+fn moving_a_target_link_is_visible_to_scripts_and_compilers() {
+    if observes() {
+        verify_physical_out_dir(false, false, false);
+    }
+}
+
+#[test]
+fn moving_a_target_link_does_not_reuse_an_old_test_program() {
+    if observes() {
+        verify_physical_out_dir(true, false, true);
+    }
+}
+
+#[test]
+fn linked_targets_recheck_units_during_selection_without_whole_builds() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let physical = p.temp.path().join("physical storage");
+    fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, p.root.join("target")).unwrap();
+    let run = || {
+        let mut cmd = p.command();
+        cmd.args(["run", "-q"]);
+        cmd
+    };
+    // A populated external target without an owner stamp needs verification.
+    assert_eq!(
+        success(run().env("JATO_DISABLE", "1")).stdout,
+        b"one:none\n"
+    );
+    assert_eq!(success(&mut run()).stdout, b"one:none\n");
+    let input = p.root.join("leaf/src/text file");
+    write(&input, "two");
+    make_old(&input);
+    assert_eq!(success(&mut run()).stdout, b"two:none\n");
+    let why = String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+    assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
+    assert!(
+        why.contains("rechecking Cargo fingerprints during selection"),
+        "{why}"
+    );
+    assert_eq!(p.count("build_stored"), 0);
+}
+
+fn mark_legacy_target(p: &Project) {
+    let previous = if cfg!(target_arch = "aarch64") {
+        ".jato-builds-v18-arm64"
+    } else {
+        ".jato-builds-v18"
+    };
+    write(p.root.join("target").join(previous), "");
+}
+
+#[test]
+fn escaped_target_links_use_cargos_spelling_for_verification() {
+    if !observes() {
+        return;
+    }
+    for whole in [true, false] {
+        let p = Project {
+            whole,
+            ..Project::new()
+        };
+        let physical = p.temp.path().join("build storage");
+        fs::create_dir(&physical).unwrap();
+        let alias = p.root.join("my output");
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        let target = alias.join("local");
+        let run = || {
+            success(
+                p.command()
+                    .env("CARGO_TARGET_DIR", &target)
+                    .args(["run", "-q"]),
+            )
+            .stdout
+        };
+        assert_eq!(run(), b"one:none\n");
+        assert_eq!(run(), b"one:none\n");
+        let file = p.root.join("leaf/src/text file");
+        write(&file, "new");
+        make_old(&file);
+        assert_eq!(run(), b"new:none\n");
+        let why = success(
+            p.command()
+                .args(["why", "--target-dir"])
+                .arg(physical.join("local")),
+        );
+        let why = String::from_utf8(why.stdout).unwrap();
+        assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
+        assert!(
+            why.contains("target whose path cannot be relocated"),
+            "{why}"
+        );
+        assert_eq!(p.count("build_stored"), 0);
+    }
+}
+
+#[test]
+fn compiler_only_runs_verify_targets_from_before_compiler_dependency_tracking() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let args = ["run", "-q"];
+    let old = success(p.command().env("JATO_DISABLE", "1").args(args));
+    assert_eq!(old.stdout, b"one:none\n");
+    mark_legacy_target(&p);
+    let file = p.root.join("leaf/src/text file");
+    write(&file, "current");
+    make_old(&file);
+    assert_eq!(p.run(&args).stdout, b"current:none\n");
+    assert_eq!(p.count("build_stored"), 0);
+}
+
+#[test]
+fn freshness_retry_never_unlinks_through_a_linked_unit_or_marker() {
+    if !observes() {
+        return;
+    }
+    use std::os::unix::fs::{MetadataExt, symlink};
+    for directory in [false, true] {
+        let p = Project::whole();
+        let args = ["test", "--no-run", "-q"];
+        success(p.command().env("JATO_DISABLE", "1").args(args));
+        let target = p.root.join("target");
+        let rel = files_of(&target)
+            .into_iter()
+            .find(|p| p.ends_with("dep-lib-leaf"))
+            .unwrap();
+        let marker = target.join(&rel);
+        let before = fs::File::open(&marker).unwrap();
+        let link = if directory {
+            marker.parent().unwrap()
+        } else {
+            marker.as_path()
+        };
+        // It still looks like a Cargo marker when canonicalized, but the
+        // other profile lies outside the selected unit's Cargo lock.
+        let sibling = target
+            .join("other")
+            .join(link.strip_prefix(&target).unwrap());
+        fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        fs::rename(link, &sibling).unwrap();
+        symlink(sibling, link).unwrap();
+        let out = p
+            .command()
+            .env("JATO_EARLY_RECHECK", "0")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalidating") && stderr.contains("dep-lib-leaf"),
+            "{stderr}"
+        );
+        assert!(link.is_symlink());
+        assert_eq!(
+            before.metadata().unwrap().ino(),
+            fs::metadata(&marker).unwrap().ino()
+        );
+        assert_eq!(p.count("build_stored"), 0);
+    }
+}
+
+#[test]
+fn compiler_only_checks_retry_unverified_units_without_repeating_json() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let args = ["check", "-p", "leaf", "--message-format=json"];
+    success(p.command().env("JATO_DISABLE", "1").args(args));
+    mark_legacy_target(&p);
+    let output = success(p.command().env("JATO_EARLY_RECHECK", "0").args(args));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.matches("compiler-artifact").count(), 1, "{stdout}");
+    assert_eq!(stdout.matches("build-finished").count(), 1, "{stdout}");
+    assert_eq!(p.count("build_doubted"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_stored"), 0);
+    let src = p.root.join("leaf/src/lib.rs");
+    write(&src, "compile_error!(\"fresh check\");");
+    make_old(&src);
+    let out = p
+        .command()
+        .env("JATO_EARLY_RECHECK", "0")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(101), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("fresh check"), "{stdout}");
+    assert_eq!(stdout.matches("build-finished").count(), 1, "{stdout}");
+}
+
 #[test]
 fn escaped_targets_recheck_old_edits_before_running_the_program() {
     if !observes() {
@@ -1515,6 +2037,34 @@ fn escaped_targets_recheck_old_edits_before_running_the_program() {
         );
         assert_eq!(why.matches("Cargo ran cargo_ms=").count(), 1, "{why}");
     }
+}
+
+#[test]
+fn an_unavailable_target_lock_cannot_bypass_shared_target_verification() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let target = p.temp.path().join("external");
+    success(
+        p.command()
+            .env("CARGO_TARGET_DIR", &target)
+            .env("JATO_DISABLE", "1")
+            .arg("build"),
+    );
+    fs::create_dir_all(p.temp.path().join("cache/locks/targets.lock")).unwrap();
+    let out = p
+        .command()
+        .env("CARGO_TARGET_DIR", &target)
+        .args(["run", "-q"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot lock the target"),
+        "{out:?}"
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
 }
 
 #[test]
@@ -26380,12 +26930,7 @@ fn a_target_from_before_compiler_dependency_tracking_revalidates_fresh_units() {
     }
     let p = Project::whole();
     success(p.command().env("JATO_DISABLE", "1").arg("build"));
-    let previous = if cfg!(target_arch = "aarch64") {
-        ".jato-builds-v18-arm64"
-    } else {
-        ".jato-builds-v18"
-    };
-    write(p.root.join("target").join(previous), "");
+    mark_legacy_target(&p);
     let file = p.root.join("leaf/src/text file");
     write(&file, "current");
     make_old(&file);

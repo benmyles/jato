@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+On upgrade to 0.22.108, keep caches and ordinary targets. If you repointed a target symlink, repeat checks that relied on a physical target path in a fresh target. Repeat focused tests and diagnostics that depended on OUT_DIR in a linked target, with CARGO_BUILD_TARGET_DIR alone or with a target set in Cargo configuration. A linked target root is supported. Use jato why --target-dir DIR for a current explanation when the writer is busy. Use real directories for Cargo profiles and fingerprints below it. If `JATO_WHOLE_BUILDS=0` was set in a target containing a v18 build history, repeat checks that could have relied on an older executable after a backdated edit.
+
 On upgrade to 0.22.107, keep existing caches and targets. Let Jato retire idle analyzer targets. It skips a busy profile even if incremental compilation is off. Keep analyzer state and generated target directories free of symlinks. For multiple shim installations, pass --dir to remove a particular one. To move the cache, set `JATO_CACHE_DIR` or link the cache root. Jato requires real `objects`, `locks` and shard directories. If a cache has links inside it, use a separate cache and preserve the linked files.
 
 On upgrade to 0.22.105, keep existing caches and targets. Large restores use fewer path allocations. For timing comparisons, record the storage mode, files restored, preparation and writing times from `jato why --target-dir DIR`.
