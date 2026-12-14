@@ -2746,7 +2746,7 @@ fn supervise(
         .transpose()?;
     let spool = pending.as_ref().map(std::fs::File::try_clone).transpose()?;
     let cargo_started = Instant::now();
-    let (mut child, session) = match observe::spawn(&mut cmd, config) {
+    let (mut child, session) = match observe::spawn_supervised(&mut cmd, config, Some(&socket)) {
         Ok(started) => started,
         Err(e) if verify_existing => {
             return Err(e).with_context(|| {

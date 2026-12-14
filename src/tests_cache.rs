@@ -638,6 +638,57 @@ fn replays() -> bool {
     !env::var_os("JATO_CACHE_TESTS").is_some_and(|v| v == "0")
 }
 
+/// Keep the literal names of abstract sockets with the verified output.
+/// They live in the network namespace, outside the filesystem. A passing
+/// run can still depend on each name being free. No table read is needed
+/// for a test that did not bind an abstract socket.
+fn test_detail(report: &Report, stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
+    let mut detail = encode_detail(0, stdout, stderr);
+    let start = detail.len();
+    for path in &report.bound_sockets {
+        let name = path.as_os_str().as_bytes();
+        if name.first() == Some(&0) {
+            // sockaddr_un.sun_path has at most 108 bytes on Linux.
+            detail.push(name.len() as u8);
+            detail.extend_from_slice(name);
+        }
+    }
+    detail.extend_from_slice(&((detail.len() - start) as u32).to_le_bytes());
+    detail
+}
+
+fn passing_output(detail: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (data, size) = detail.split_last_chunk::<4>()?;
+    let (result, mut sockets) =
+        data.split_at_checked(data.len().checked_sub(u32::from_le_bytes(*size) as usize)?)?;
+    let (code, stdout, stderr) = decode_detail(result)?;
+    if code != 0 {
+        return None;
+    }
+    if !sockets.is_empty() {
+        let table = fs::read("/proc/net/unix").ok()?;
+        for _ in 0..1024 {
+            let Some((&length, rest)) = sockets.split_first() else {
+                break;
+            };
+            let (name, remaining) = rest.split_at_checked(usize::from(length))?;
+            if length > 108
+                || observe::abstract_socket_in_proc_table(
+                    Path::new(OsStr::from_bytes(name)),
+                    &table,
+                )
+            {
+                return None;
+            }
+            sockets = remaining;
+        }
+        if !sockets.is_empty() {
+            return None;
+        }
+    }
+    Some((stdout, stderr))
+}
+
 /// Look up a cached passing test run.
 fn lookup_test(
     req: &TestRequest,
@@ -684,7 +735,7 @@ fn lookup_test(
                     }
                     continue;
                 };
-                let Some((code, stdout, stderr)) = decode_detail(&restored.detail) else {
+                let Some((stdout, stderr)) = passing_output(&restored.detail) else {
                     continue;
                 };
                 let (Some(stdout), Some(stderr)) = (roots.unmark(stdout), roots.unmark(stderr))
@@ -696,7 +747,7 @@ fn lookup_test(
                 crate::why::event(&test_label(&req.binary), "reused a passing run");
                 log(&test_label(&req.binary), "hit");
                 matched = Some(Outcome {
-                    code,
+                    code: 0,
                     stdout: stdout.into_owned(),
                     stderr: stderr.into_owned(),
                 });
@@ -890,19 +941,20 @@ fn record_test(
                     format!("it modified {}", path.display()),
                 ));
             }
-            if !access.tried_removal {
-                continue;
-            }
         }
-        // A failed unlink is an observation. A later create and remove can
-        // hide that observation without leaving anything on disk.
+        // Removing a temporary file can hide an earlier probe, failed
+        // unlink or exclusive create without leaving anything on disk.
         if access.removed && (access.kind != Kind::Absent || access.link.is_some()) {
             if !inside_created_dir(path) {
                 return Err(("test_side_effect", format!("it removed {}", path.display())));
             }
             continue;
         }
-        if access.created && !access.tried_removal {
+        if (access.written || access.created)
+            && !access.tried_removal
+            && !access.exclusive_create
+            && !access.probed_before_creation()
+        {
             continue;
         }
         if now.is_err() && inside_created_dir(path) {
@@ -1035,7 +1087,7 @@ fn record_test(
         .map(|v| roots.mark_os(v).into_owned());
     manifest.env.push((lib_var.to_vec(), lib_val));
 
-    let detail = encode_detail(0, &roots.mark(stdout), &roots.mark(stderr));
+    let detail = test_detail(report, &roots.mark(stdout), &roots.mark(stderr));
     manifest.detail = *blake3::hash(&detail).as_bytes();
     manifest.normalize();
     let mut staged = Vec::new();
@@ -1973,6 +2025,25 @@ mod tests {
 
     fn words(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn test_detail_rejects_broken_socket_names_and_failures() {
+        let clean = test_detail(&Report::default(), b"pass", b"err\0");
+        assert_eq!(passing_output(&clean), Some((&b"pass"[..], &b"err\0"[..])));
+        let mut failed = clean.clone();
+        failed[0] = 1;
+        assert!(passing_output(&failed).is_none());
+        for invalid in [b"\0".as_slice(), b"\x03\0x", b"\x01x", b"\x02\0@"] {
+            let mut detail = clean[..clean.len() - 4].to_owned();
+            detail.extend_from_slice(invalid);
+            detail.extend_from_slice(&(invalid.len() as u32).to_le_bytes());
+            assert!(passing_output(&detail).is_none());
+        }
+        let mut too_long = clean;
+        let end = too_long.len();
+        too_long[end - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(passing_output(&too_long).is_none());
     }
 
     #[test]

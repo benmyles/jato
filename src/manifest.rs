@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Absent,
-    /// Unlink failed because the name was missing. Even an identical
-    /// output at this path would change the answer to the next unlink.
-    AbsentAtRemoval,
+    /// Unlink or exclusive creation observed a free name. Even an
+    /// identical output here would change the result of that operation.
+    RequiresAbsence,
     /// A directory, and the digest of its entry names if they were read.
     Dir(Option<Digest>),
     /// Digest and permission bits of the observed regular file.
@@ -37,7 +37,7 @@ pub enum State {
 
 impl State {
     pub fn absent(&self) -> bool {
-        matches!(self, Self::Absent | Self::AbsentAtRemoval)
+        matches!(self, Self::Absent | Self::RequiresAbsence)
     }
 
     /// A script can remove a library and recreate it without reading
@@ -53,8 +53,8 @@ impl State {
             return None;
         }
         if access.kind == Kind::Absent {
-            return Some(if access.tried_removal {
-                Self::AbsentAtRemoval
+            return Some(if access.exclusive_create || access.tried_removal {
+                Self::RequiresAbsence
             } else {
                 Self::Absent
             });
@@ -134,6 +134,15 @@ pub struct Input {
 }
 
 impl Input {
+    /// Putting generated files back also creates their parents. That
+    /// cannot discharge a condition on the parent before a script ran.
+    pub fn script_condition(&self) -> bool {
+        self.state == State::RequiresAbsence
+            || (matches!(self.state, State::Dir(_))
+                && self.root == crate::roots::TARGET
+                && Manifest::is_build_script_out_path(&self.path))
+    }
+
     /// Keep the absolute observation and also check its workspace-relative
     /// spelling. A trailing `..` names a directory, even when the absolute
     /// spelling we walked through to get there ends in a symbolic link.
@@ -415,7 +424,7 @@ impl Manifest {
                     w.0.extend_from_slice(digest);
                 }
                 State::Replaced => w.0.push(4),
-                State::AbsentAtRemoval => w.0.push(7),
+                State::RequiresAbsence => w.0.push(7),
                 State::File(digest, mode) | State::Program(digest, mode) => {
                     w.0.push(if matches!(input.state, State::Program(..)) {
                         6
@@ -745,7 +754,7 @@ impl Manifest {
                 2 => State::Dir(Some(r.digest()?)),
                 3 => State::File(r.digest()?, u16::MAX),
                 4 => State::Replaced,
-                7 => State::AbsentAtRemoval,
+                7 => State::RequiresAbsence,
                 tag @ (5 | 6) => {
                     let mode = u16::try_from(r.number()?)?;
                     ensure!(mode <= 0o7777, "invalid input permissions");
@@ -1623,7 +1632,7 @@ impl Manifest {
             && crate::roots::is_own_jato_path(joined)
     }
 
-    fn output_at(&self, root: u8, path: &Path) -> Option<&Output> {
+    pub(crate) fn output_at(&self, root: u8, path: &Path) -> Option<&Output> {
         if let Ok(idx) = self
             .outputs
             .binary_search_by(|o| (o.root, o.path.as_path()).cmp(&(root, path)))
@@ -1733,7 +1742,7 @@ impl Manifest {
                     path.display()
                 ))
             }
-            (State::Absent | State::AbsentAtRemoval, Kind::Absent) => {
+            (State::Absent | State::RequiresAbsence, Kind::Absent) => {
                 push_seen(seen);
                 Ok(())
             }
@@ -1750,7 +1759,7 @@ impl Manifest {
                 push_seen(seen);
                 other(format!("{} now exists", path.display()))
             }
-            (State::Absent | State::AbsentAtRemoval, _) => {
+            (State::Absent | State::RequiresAbsence, _) => {
                 push_seen(seen);
                 other(format!("{} now exists", path.display()))
             }
@@ -2247,7 +2256,7 @@ impl Manifest {
                 "{} needs its build script to run again",
                 path.display()
             )),
-            (State::Absent | State::AbsentAtRemoval, Kind::Absent) => Ok(()),
+            (State::Absent | State::RequiresAbsence, Kind::Absent) => Ok(()),
             (State::Absent, Kind::File) => {
                 if let Some(out) = self.own_output_found_absent(input)
                     && store.holds(out, &path, here.roots)
@@ -2256,7 +2265,7 @@ impl Manifest {
                 }
                 other(format!("{} now exists", path.display()))
             }
-            (State::Absent | State::AbsentAtRemoval, _) => {
+            (State::Absent | State::RequiresAbsence, _) => {
                 other(format!("{} now exists", path.display()))
             }
             (_, Kind::Absent) => other(format!("{} is gone", path.display())),

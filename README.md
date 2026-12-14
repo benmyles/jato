@@ -6,6 +6,16 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Temporary files and socket availability in 0.22.104
+
+When a test, compiler or build script checks a missing file and then creates and removes it, that first lookup still matters. Jato checks the name again before reuse. It also distinguishes an exclusive create from a write that can replace an existing file. A file with identical contents can still change the result of an exclusive create.
+
+The same applies to directories. A build script can take a different branch when a directory under `OUT_DIR` already exists. Writing a file inside that directory preserves the condition. Cargo can keep an earlier script run in the same target when its run record and outputs still match. A fresh target needs the original directory condition.
+
+Jato now checks the availability of filesystem and Linux abstract socket names before reusing a passing test. A test that opens an Internet listener or a datagram socket runs live. A service with a name starting with `jato-` receives messages on every run. A test that uses its own temporary Unix stream socket can still replay after cleanup.
+
+Keep existing targets and caches. Expect initial misses as Jato records the additional inputs. Repeat affected tests if an earlier verdict depended on a free name, a failed open or delivery to another process. Use `JATO_CACHE_TESTS=0` whenever the test itself must run.
+
 ## Launching the right environment in 0.22.103
 
 Two builds can produce identical programs and still need different values at run time. For example, a program that reads `CARGO_PKG_DESCRIPTION` when it starts sees a metadata edit without a change to its binary. Earlier versions could reuse another build's values. Jato now saves the launch environment with the verified build that supplied it and discards the two together. If Cargo replans the build or reruns a script, Jato needs fresh evidence before launching the executable directly.

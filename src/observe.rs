@@ -127,6 +127,9 @@ pub struct Access {
     /// The result of unlink can matter even when it failed, or when
     /// the program subsequently created a file at the same path.
     pub tried_removal: bool,
+    /// A create, link or move depended on the destination being absent.
+    /// Removing the file again does not undo that observation.
+    pub exclusive_create: bool,
     /// Only the command itself saw the old file, removed it and fully
     /// replaced it before handing it on to anything it started.
     pub replaced_alone: bool,
@@ -165,6 +168,12 @@ pub struct Access {
 }
 
 impl Access {
+    /// A caller can test a name, create a temporary file there and
+    /// remove it. The answer still depends on the initial absence.
+    pub fn probed_before_creation(&self) -> bool {
+        self.kind == Kind::Absent && self.probed && self.first < self.made
+    }
+
     /// Take in what a part of the command did with the same path under a
     /// record of its own, as if the command had done it all itself.
     ///
@@ -188,6 +197,7 @@ impl Access {
             whole.replaced_alone = false;
             whole.read |= later.read;
             whole.tried_removal |= later.tried_removal;
+            whole.exclusive_create |= later.exclusive_create;
             if !saw_own_removal {
                 whole.probed |= later.probed;
             }
@@ -277,7 +287,7 @@ impl Report {
 #[derive(Default, Debug)]
 pub struct Report {
     pub paths: HashMap<PathBuf, Access>,
-    /// The command opened a network connection.
+    /// The command used a network address or opened a datagram socket.
     pub network: bool,
     /// Unix sockets the command connected to, and the command line of the
     /// program that did.
@@ -399,6 +409,9 @@ impl Report {
             }
             if a.replaced_alone {
                 flags |= 1 << 16;
+            }
+            if a.exclusive_create {
+                flags |= 1 << 17;
             }
             w.number(u64::from(flags));
             if let Some(s) = a.stamp {
@@ -547,6 +560,7 @@ impl Report {
                     own_read: flags & (1 << 11) != 0,
                     own_wrote: flags & (1 << 12) != 0,
                     tried_removal: flags & (1 << 15) != 0,
+                    exclusive_create: flags & (1 << 17) != 0,
                     replaced_alone: flags & (1 << 16) != 0,
                     first,
                     made,
@@ -714,7 +728,7 @@ pub(crate) fn abstract_socket_bound(socket: &Path) -> bool {
     abstract_socket_in_proc_table(socket, &table)
 }
 
-fn abstract_socket_in_proc_table(socket: &Path, table: &[u8]) -> bool {
+pub(crate) fn abstract_socket_in_proc_table(socket: &Path, table: &[u8]) -> bool {
     let raw = socket.as_os_str().as_bytes();
     let Some((&0, rest)) = raw.split_first() else {
         return true;
@@ -932,6 +946,8 @@ mod imp {
     const RET: u16 = 0x06; // BPF_RET | BPF_K
     const AT_EMPTY_PATH: u32 = 0x1000;
 
+    const SOCKET: u32 = libc::SYS_socket as u32;
+    const SOCKETPAIR: u32 = libc::SYS_socketpair as u32;
     /// Calls reported whatever their arguments.
     const ALWAYS: &[u32] = &[
         nr::OPENAT,
@@ -951,6 +967,8 @@ mod imp {
         nr::TRUNCATE,
         nr::BIND,
         nr::CONNECT,
+        SOCKET,
+        SOCKETPAIR,
         nr::IO_URING_SETUP,
         nr::NAME_TO_HANDLE_AT,
         nr::OPEN_BY_HANDLE_AT,
@@ -1249,19 +1267,25 @@ mod imp {
         PathBuf::from(OsString::from_vec(cleaned))
     }
 
+    #[derive(Clone, Copy)]
+    enum WriteMode {
+        /// O_CREAT without O_TRUNC.
+        Open,
+        /// May create or replace, discarding any old contents.
+        Replace,
+        /// Cannot create. A missing file leaves a failed lookup.
+        Existing,
+        /// Cannot replace. Even a dangling symlink obstructs creation.
+        New { by_cargo: bool },
+    }
+
     enum Use {
         Read,
         Probe,
         List,
         Execute,
-        /// Opened for writing; `replace` when what was there is discarded.
-        Write {
-            replace: bool,
-            read: bool,
-        },
-        Remove {
-            by_cargo: bool,
-        },
+        Write { mode: WriteMode, read: bool },
+        Remove { by_cargo: bool },
     }
 
     struct Tracker {
@@ -1541,8 +1565,42 @@ mod imp {
                 }
                 return;
             }
+            // Look at the name only after mapping the target and skipping
+            // ignored paths. A failed conditional write is a probe. Reuse
+            // this lstat for the first observation instead of looking twice.
+            let mut checked = None;
+            let how = if let Use::Write {
+                mode: mode @ (WriteMode::New { .. } | WriteMode::Existing),
+                ..
+            } = how
+            {
+                let stat = fs::symlink_metadata(path);
+                let exists = match &stat {
+                    Ok(m) if matches!(mode, WriteMode::Existing) && m.is_symlink() => {
+                        match fs::metadata(path) {
+                            Ok(_) => true,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                            Err(_) => {
+                                return self.incomplete("could not check a write through a link");
+                            }
+                        }
+                    }
+                    Ok(_) => true,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                    Err(_) => return self.incomplete("could not check a conditional write"),
+                };
+                checked = Some(stat);
+                if exists == matches!(mode, WriteMode::Existing) {
+                    how
+                } else {
+                    Use::Probe
+                }
+            } else {
+                how
+            };
             // Fast path: path already seen (>95% of calls and notes). Single
-            // HashMap lookup, zero PathBuf allocations, zero metadata syscalls.
+            // HashMap lookup, zero PathBuf allocations. Ordinary reads
+            // and probes need no further metadata calls.
             let mut need_listing = false;
             if let Some(access) = self.report.paths.get_mut(path) {
                 if matches!(how, Use::List)
@@ -1590,29 +1648,30 @@ mod imp {
             }
             // lstat tells a link from what it leads to. Only links cost a
             // second call. Opening a directory does not examine its entries.
-            let (kind, stamp, links, mode, link) = match fs::symlink_metadata(path) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    let link = fs::read_link(path).ok();
-                    match fs::metadata(path) {
-                        Ok(m) => (
-                            kind_of(&m),
-                            Some(Stamp::of(&m)),
-                            m.nlink(),
-                            file_mode(&m),
-                            link,
-                        ),
-                        Err(_) => (Kind::Absent, None, 0, 0, link),
+            let (kind, stamp, links, mode, link) =
+                match checked.unwrap_or_else(|| fs::symlink_metadata(path)) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        let link = fs::read_link(path).ok();
+                        match fs::metadata(path) {
+                            Ok(m) => (
+                                kind_of(&m),
+                                Some(Stamp::of(&m)),
+                                m.nlink(),
+                                file_mode(&m),
+                                link,
+                            ),
+                            Err(_) => (Kind::Absent, None, 0, 0, link),
+                        }
                     }
-                }
-                Ok(m) => (
-                    kind_of(&m),
-                    Some(Stamp::of(&m)),
-                    m.nlink(),
-                    file_mode(&m),
-                    None,
-                ),
-                Err(_) => (Kind::Absent, None, 0, 0, None),
-            };
+                    Ok(m) => (
+                        kind_of(&m),
+                        Some(Stamp::of(&m)),
+                        m.nlink(),
+                        file_mode(&m),
+                        None,
+                    ),
+                    Err(_) => (Kind::Absent, None, 0, 0, None),
+                };
             let listing = if matches!(how, Use::List)
                 && kind == Kind::Dir
                 && !self.config.unlisted.iter().any(|p| p == path)
@@ -1649,6 +1708,7 @@ mod imp {
                 own_read: false,
                 own_wrote: false,
                 tried_removal: false,
+                exclusive_create: false,
                 replaced_alone: false,
                 first: self.now,
                 made: 0,
@@ -1724,7 +1784,13 @@ mod imp {
                     access.executed = true;
                 }
                 Use::Read | Use::Probe | Use::List | Use::Execute => (),
-                Use::Write { replace, read } => {
+                Use::Write { mode, read } => {
+                    let replace = matches!(mode, WriteMode::Replace | WriteMode::New { .. });
+                    let exclusive = matches!(mode, WriteMode::New { by_cargo: false });
+                    // A command cannot depend on finding its own creations
+                    // missing. The first unlink, if any, already accounts
+                    // for what occupied this name before it ran.
+                    access.exclusive_create |= exclusive && !access.written && !access.removed;
                     access.replaced_alone = replace
                         && access.removed
                         && access.tried_removal
@@ -1736,7 +1802,10 @@ mod imp {
                         && !access.appeared;
                     access.written = true;
                     if !access.created {
-                        if replace || fs::symlink_metadata(path).is_err() {
+                        if replace
+                            || (matches!(mode, WriteMode::Open)
+                                && fs::symlink_metadata(path).is_err())
+                        {
                             access.created = true;
                             access.made = now;
                         } else {
@@ -1836,7 +1905,7 @@ mod imp {
             }
         }
 
-        fn open(&mut self, tid: u32, dirfd: i32, name: u64, flags: u64) {
+        fn open(&mut self, tid: u32, dirfd: i32, name: u64, flags: u64, cargo: bool) {
             let flags = flags as i32;
             let mode = flags & libc::O_ACCMODE;
             let writes = mode != libc::O_RDONLY
@@ -1856,38 +1925,47 @@ mod imp {
             if flags & libc::O_TMPFILE == libc::O_TMPFILE {
                 return;
             }
-            let replace = flags & libc::O_TRUNC != 0
-                || (flags & libc::O_CREAT != 0 && flags & libc::O_EXCL != 0);
+            let op = if flags & libc::O_CREAT == 0 {
+                WriteMode::Existing
+            } else if flags & libc::O_EXCL != 0 {
+                WriteMode::New { by_cargo: cargo }
+            } else if flags & libc::O_TRUNC != 0 {
+                WriteMode::Replace
+            } else {
+                WriteMode::Open
+            };
             self.at(
                 tid,
                 dirfd,
                 name,
                 Use::Write {
-                    replace,
-                    read: mode == libc::O_RDWR && !replace,
+                    mode: op,
+                    read: mode == libc::O_RDWR && flags & libc::O_TRUNC == 0,
                 },
             );
         }
 
-        fn handle(&mut self, data: &Data, tid: u32, cargo_unlink: bool) {
+        fn handle(&mut self, data: &Data, tid: u32, cargo: bool, supervisor: Option<&[u8]>) {
             self.caller = tid;
             let a = &data.args;
             let call = data.nr as u32;
-            let remove = Use::Remove {
-                by_cargo: cargo_unlink,
-            };
+            let remove = Use::Remove { by_cargo: cargo };
             *self.report.reported.entry(call).or_default() += 1;
             if data.arch != nr::ARCH || (cfg!(target_arch = "x86_64") && call >= 0x4000_0000) {
                 return self.incomplete("a program used another system call table");
             }
             const CWD: i32 = libc::AT_FDCWD;
             let replace = Use::Write {
-                replace: true,
+                mode: WriteMode::Replace,
+                read: false,
+            };
+            let new = Use::Write {
+                mode: WriteMode::New { by_cargo: cargo },
                 read: false,
             };
             match call {
-                nr::OPENAT => self.open(tid, a[0] as i32, a[1], a[2]),
-                nr::OPEN => self.open(tid, CWD, a[0], a[1]),
+                nr::OPENAT => self.open(tid, a[0] as i32, a[1], a[2], cargo),
+                nr::OPEN => self.open(tid, CWD, a[0], a[1], cargo),
                 nr::CREAT => self.at(tid, CWD, a[0], replace),
                 nr::OPENAT2 => {
                     // struct open_how starts with the 64-bit flags.
@@ -1895,7 +1973,7 @@ mod imp {
                         Some(8) => u64::from_ne_bytes(self.buffer[..8].try_into().unwrap()),
                         _ => 0,
                     };
-                    self.open(tid, a[0] as i32, a[1], flags)
+                    self.open(tid, a[0] as i32, a[1], flags, cargo)
                 }
                 nr::STAT | nr::LSTAT | nr::ACCESS => self.at(tid, CWD, a[0], Use::Probe),
                 nr::NEWFSTATAT | nr::STATX | nr::FACCESSAT | nr::FACCESSAT2 => {
@@ -1919,52 +1997,93 @@ mod imp {
                         _ => self.lost(tid, "a listed directory could not be named"),
                     }
                 }
-                nr::RENAME => self.moved(tid, CWD, a[0], CWD, a[1]),
+                nr::RENAME => self.moved(tid, CWD, a[0], CWD, a[1], false),
                 nr::RENAMEAT | nr::RENAMEAT2 => {
-                    self.moved(tid, a[0] as i32, a[1], a[2] as i32, a[3])
+                    let flags = if call == nr::RENAMEAT2 {
+                        a[4] as u32
+                    } else {
+                        0
+                    };
+                    if flags & !libc::RENAME_NOREPLACE != 0 {
+                        return self.lost(tid, "a rename used unsupported flags");
+                    }
+                    self.moved(tid, a[0] as i32, a[1], a[2] as i32, a[3], flags != 0)
                 }
                 nr::LINK => {
                     self.at(tid, CWD, a[0], Use::Read);
-                    self.at(tid, CWD, a[1], replace)
+                    self.at(tid, CWD, a[1], new)
                 }
                 nr::LINKAT => {
                     self.at(tid, a[0] as i32, a[1], Use::Read);
-                    self.at(tid, a[2] as i32, a[3], replace)
+                    self.at(tid, a[2] as i32, a[3], new)
                 }
-                nr::SYMLINK => self.at(tid, CWD, a[1], replace),
-                nr::SYMLINKAT => self.at(tid, a[1] as i32, a[2], replace),
-                nr::MKDIR => self.make_directory(tid, CWD, a[0]),
-                nr::MKDIRAT => self.make_directory(tid, a[0] as i32, a[1]),
-                nr::MKNOD => self.make_directory(tid, CWD, a[0]),
-                nr::MKNODAT => self.make_directory(tid, a[0] as i32, a[1]),
-                nr::TRUNCATE => self.at(tid, CWD, a[0], replace),
+                nr::SYMLINK => self.at(tid, CWD, a[1], new),
+                nr::SYMLINKAT => self.at(tid, a[1] as i32, a[2], new),
+                nr::MKDIR => self.at(tid, CWD, a[0], new),
+                nr::MKDIRAT => self.at(tid, a[0] as i32, a[1], new),
+                nr::MKNOD => self.at(tid, CWD, a[0], new),
+                nr::MKNODAT => self.at(tid, a[0] as i32, a[1], new),
+                nr::TRUNCATE => self.at(
+                    tid,
+                    CWD,
+                    a[0],
+                    Use::Write {
+                        mode: WriteMode::Existing,
+                        read: false,
+                    },
+                ),
                 nr::UNLINK | nr::RMDIR => self.at(tid, CWD, a[0], remove),
                 nr::UNLINKAT => self.at(tid, a[0] as i32, a[1], remove),
-                nr::BIND => {
-                    if let Some((is_abstract, path)) = self.unix_socket_addr(tid, a[1], a[2]) {
-                        if is_abstract {
-                            if self.config.test_event_limit.is_some()
-                                && self.report.bound_sockets.len() < 1024
-                                && !abstract_socket_bound(&path)
-                            {
-                                self.report.bound_sockets.insert(path);
-                            }
-                        } else if fs::symlink_metadata(&path).is_err() {
-                            self.touch(
-                                path.clone(),
-                                Use::Write {
-                                    replace: false,
-                                    read: false,
-                                },
-                            );
-                            if self.config.test_event_limit.is_some()
-                                && self.report.bound_sockets.len() < 1024
-                            {
-                                self.report.bound_sockets.insert(path);
-                            }
+                // Datagram senders can address a peer with sendto,
+                // sendmsg or sendmmsg without bind or connect, even from
+                // a socketpair. Do not infer isolation from the absence of
+                // connect. Jato's own note channel is a private pair.
+                SOCKET | SOCKETPAIR => {
+                    let ty = a[1] as i32 & !(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK);
+                    match (a[0] as i32, ty) {
+                        (libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_RAW)
+                            if call != SOCKETPAIR || !runs_this_jato(tid) =>
+                        {
+                            self.lost(tid, "a Unix datagram socket could address an external peer");
                         }
+                        (libc::AF_INET | libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_RAW)
+                        | (libc::AF_PACKET, _) => self.report.network = true,
+                        _ => (),
                     }
                 }
+                nr::BIND => match self.unix_socket_addr(tid, a[1], a[2]) {
+                    Some((true, path)) => {
+                        // Abstract names have no directory entry. Only a
+                        // test record can recheck one on a later lookup.
+                        if self.config.test_event_limit.is_none()
+                            || self.report.bound_sockets.len() >= 1024
+                            || abstract_socket_bound(&path)
+                        {
+                            self.lost(tid, "could not verify a free abstract socket");
+                        } else {
+                            self.report.bound_sockets.insert(path);
+                        }
+                    }
+                    Some((false, path)) => {
+                        // bind does not replace a file or an existing socket.
+                        // Its result matters even if nobody ever connects.
+                        match fs::symlink_metadata(&path) {
+                            Ok(_) => self.touch(path, Use::Probe),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                self.touch_ref(&path, new);
+                                if self.config.test_event_limit.is_some()
+                                    && self.report.bound_sockets.len() < 1024
+                                {
+                                    self.report.bound_sockets.insert(path);
+                                }
+                            }
+                            Err(_) => self.lost(tid, "could not check a socket path"),
+                        }
+                    }
+                    // Even a listener that never accepts a connection can
+                    // depend on a port being available. UDP needs no connect.
+                    None => self.report.network = true,
+                },
                 nr::CONNECT => {
                     let len = (a[2] as usize).clamp(2, 110);
                     let Some(n) = self.remote(tid, a[1], len) else {
@@ -1990,10 +2109,23 @@ mod imp {
                                     PathBuf::from(OsStr::from_bytes(&name[..end]))
                                 })
                             };
-                            let allowed_test_socket = self.config.test_event_limit.is_some()
-                                && (crate::command::harmless_socket(&path)
-                                    || self.report.bound_sockets.contains(&path));
-                            if self.report.sockets.len() < 64 && !allowed_test_socket {
+                            // A user service can have a jato- prefix too. A
+                            // wrapper started after an atomic upgrade has a
+                            // different inode. Accept its original executable
+                            // path only for this build's own listener.
+                            let supervisor = is_abstract
+                                && name.starts_with(b"\0jato-")
+                                && (runs_this_jato(tid)
+                                    || (supervisor == Some(&name[1..])
+                                        && fs::read_link(format!("/proc/{tid}/exe"))
+                                            .is_ok_and(|p| crate::roots::is_own_jato_path(&p))));
+                            let local = self.config.test_event_limit.is_some()
+                                && self.report.bound_sockets.contains(&path);
+                            if !supervisor
+                                && !local
+                                && !crate::command::harmless_socket(&path)
+                                && self.report.sockets.len() < 64
+                            {
                                 self.report.sockets.push((path, command_line(tid)));
                             }
                         }
@@ -2083,34 +2215,37 @@ mod imp {
             }
         }
 
-        /// Programs make sure of a directory by trying to create it and
-        /// every directory above it. Where one is already there the call
-        /// fails, having shown only that.
-        fn make_directory(&mut self, tid: u32, dirfd: i32, name: u64) {
-            let Some(name) = self.string(tid, name) else {
-                return;
-            };
-            let Some(path) = self.resolve(tid, dirfd, &name) else {
-                return self.lost(tid, "a path could not be resolved");
-            };
-            let how = if fs::symlink_metadata(&path).is_ok() {
-                Use::Probe
-            } else {
-                Use::Write {
-                    replace: false,
-                    read: false,
-                }
-            };
-            self.touch(path, how)
-        }
-
-        fn moved(&mut self, tid: u32, from_dir: i32, from: u64, to_dir: i32, to: u64) {
+        fn moved(
+            &mut self,
+            tid: u32,
+            from_dir: i32,
+            from: u64,
+            to_dir: i32,
+            to: u64,
+            exclusive: bool,
+        ) {
             let source = self
                 .string(tid, from)
                 .and_then(|name| self.resolve(tid, from_dir, &name));
             let Some(source) = source else {
                 return self.lost(tid, "a moved file could not be named");
             };
+            let Some(dest) = self
+                .string(tid, to)
+                .and_then(|name| self.resolve(tid, to_dir, &name))
+            else {
+                return self.lost(tid, "a moved file could not be named");
+            };
+            if exclusive {
+                match fs::symlink_metadata(&dest) {
+                    Ok(_) => {
+                        self.touch(source, Use::Probe);
+                        return self.touch(dest, Use::Probe);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(_) => return self.lost(tid, "a move destination could not be checked"),
+                }
+            }
             // Linkers try to move an earlier output aside. With nothing
             // there the call fails and only shows that nothing was there.
             if fs::symlink_metadata(&source).is_err() {
@@ -2121,18 +2256,16 @@ mod imp {
                 Some(a) if !a.created => (false, a.origin.clone().or(Some(source))),
                 _ => (true, None),
             };
-            let Some(dest) = self
-                .string(tid, to)
-                .and_then(|name| self.resolve(tid, to_dir, &name))
-            else {
-                return self.lost(tid, "a moved file could not be named");
-            };
             // The destination now holds what the source held: the command's
             // own data, or contents from before it started.
             self.touch(
                 dest.clone(),
                 Use::Write {
-                    replace: true,
+                    mode: if exclusive {
+                        WriteMode::New { by_cargo: false }
+                    } else {
+                        WriteMode::Replace
+                    },
                     read: false,
                 },
             );
@@ -2180,6 +2313,7 @@ mod imp {
     /// that asked for a record of its own.
     struct State {
         whole: Tracker,
+        supervisor: Option<Vec<u8>>,
         early_rechecks: u64,
         scopes: HashMap<u32, (ScopeKind, Tracker)>,
         /// The scope each thread's reports belong to, and when that was
@@ -2272,7 +2406,7 @@ mod imp {
                 &mut a,
                 path,
                 Use::Write {
-                    replace: true,
+                    mode: WriteMode::Replace,
                     read: false,
                 },
                 None,
@@ -2372,10 +2506,26 @@ mod imp {
             let scope = self.scope_of(tid);
             // Keep attributing the call to the enclosing script, but
             // distinguish Cargo itself by the executable it is running.
-            let cargo_unlink = matches!(data.nr as u32, nr::UNLINK | nr::UNLINKAT)
-                && self.whole.config.programs_in.is_some()
-                && self.own_program(tid);
-            let others = scope.is_some() || !self.own_program(tid);
+            let check_cargo = self.whole.config.programs_in.is_some()
+                && match data.nr as u32 {
+                    nr::OPEN => data.args[1] as i32 & libc::O_EXCL != 0,
+                    nr::OPENAT => data.args[2] as i32 & libc::O_EXCL != 0,
+                    nr::UNLINK
+                    | nr::UNLINKAT
+                    | nr::LINK
+                    | nr::LINKAT
+                    | nr::SYMLINK
+                    | nr::SYMLINKAT
+                    | nr::MKDIR
+                    | nr::MKDIRAT
+                    | nr::MKNOD
+                    | nr::MKNODAT
+                    | nr::OPENAT2 => true,
+                    _ => false,
+                };
+            let own = (scope.is_none() || check_cargo) && self.own_program(tid);
+            let cargo = check_cargo && own;
+            let others = scope.is_some() || !own;
             let under = match scope {
                 None if others => self.under_program(tid),
                 _ => 0,
@@ -2390,7 +2540,7 @@ mod imp {
             tracker.starting = None;
             // Recording must never keep the command from continuing.
             let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tracker.handle(data, tid, cargo_unlink);
+                tracker.handle(data, tid, cargo, self.supervisor.as_deref());
                 if let Some(program) = tracker.starting.take() {
                     tracker.interpreters(tid, &program);
                     tracker.starting = Some(program);
@@ -2938,7 +3088,11 @@ mod imp {
         Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
     }
 
-    pub fn spawn(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> {
+    pub fn spawn_supervised(
+        cmd: &mut Command,
+        config: Config,
+        supervisor: Option<&str>,
+    ) -> io::Result<(Child, Session)> {
         static FILTER: std::sync::OnceLock<Vec<Insn>> = std::sync::OnceLock::new();
         let insns = FILTER.get_or_init(filter);
         let (ours, theirs) = pair(libc::SOCK_SEQPACKET)?;
@@ -3033,6 +3187,7 @@ mod imp {
         let watching_test = config.test_event_limit.is_some();
         let state = Arc::new(Mutex::new(State {
             early_rechecks: 0,
+            supervisor: supervisor.map(|s| s.as_bytes().to_vec()),
             whole: Tracker {
                 report: Report::default(),
                 config,
@@ -3309,7 +3464,11 @@ mod imp {
             Report::default()
         }
     }
-    pub fn spawn(_: &mut Command, _: Config) -> io::Result<(Child, Session)> {
+    pub fn spawn_supervised(
+        _: &mut Command,
+        _: Config,
+        _: Option<&str>,
+    ) -> io::Result<(Child, Session)> {
         Err(io::Error::other("observation is not supported here"))
     }
     pub fn available() -> bool {
@@ -3320,7 +3479,11 @@ mod imp {
     }
 }
 
-pub use imp::{Scopes, Session, answer, available, spawn};
+pub use imp::{Scopes, Session, answer, available, spawn_supervised};
+
+pub fn spawn(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> {
+    spawn_supervised(cmd, config, None)
+}
 
 #[cfg(test)]
 mod tests {
@@ -3353,6 +3516,7 @@ mod tests {
             own_read: false,
             own_wrote: false,
             tried_removal: false,
+            exclusive_create: false,
             replaced_alone: false,
             first,
             made: 0,
@@ -3520,6 +3684,7 @@ mod tests {
                 own_read: true,
                 own_wrote: false,
                 tried_removal: false,
+                exclusive_create: true,
                 replaced_alone: true,
                 first: 10,
                 made: 20,
@@ -3548,6 +3713,7 @@ mod tests {
         assert_eq!(a.links, b.links);
         assert_eq!(a.mode, b.mode);
         assert_eq!(a.link, b.link);
+        assert_eq!(a.exclusive_create, b.exclusive_create);
         assert_eq!(a.replaced_alone, b.replaced_alone);
         assert_eq!(a.listing, b.listing);
         assert_eq!(a.origin, b.origin);

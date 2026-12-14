@@ -9,6 +9,8 @@ Start in the directory where the project runs Cargo. Check `jato --version` when
 
 ## Run the project's command
 
+On upgrade to 0.22.104, keep existing targets and caches. Build, compiler, script and test records need new observations. Repeat any verdict that depended on missing temporary files, exclusive creation or socket availability. If a build script branches on a preexisting directory under `OUT_DIR` and writes inside it, verify the result in a fresh target. Internet listeners and datagram sockets run live. Use `JATO_CACHE_TESTS=0` to force every selected test binary to run.
+
 On upgrade to 0.22.103, keep the cache and one target per checkout. Repeat tests and runs sensitive to changes in package metadata, script exports, Cargo environment defaults or native library paths. Leave a target in place until all commands using it have finished. If a directory link appeared while a missing target was being restored, check the external files it named.
 
 On upgrade to 0.22.102, keep targets and caches. Expect initial misses for builds, compiler units, scripts and tests. Recheck verdicts that depended on a rewritten file or the success of a removal with the intended starting files in an independent target. Check external outputs if a script wrote through a parent path or a directory symlink under the target during an earlier retry, or if a directory below the target became a symlink before a restore. Both `why` reports name skipped outputs and scripts. `undo_ms` measures retry cleanup.

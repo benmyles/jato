@@ -61,7 +61,7 @@ pub(crate) fn poll_until(
 /// in the target list. Retire that list whenever whole records change.
 macro_rules! whole_build_version {
     () => {
-        "v28"
+        "v29"
     };
 }
 
@@ -110,17 +110,17 @@ pub(crate) const TEST_PLAN_EPOCH: u32 = 12;
 pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 13;
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
-// A passing test can depend on an unsuccessful removal. Older records
-// could miss this observation even when the test left no files behind.
+// Test results include conditional writes, temporary path probes and
+// the names of abstract sockets that must still be available.
 pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v14 arm64 open flags"
+    "jato test result v15 arm64 open flags"
 } else {
-    "jato test result v14"
+    "jato test result v15"
 };
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato whole test build v29 arm64 open flags"
+    "jato whole test build v30 arm64 open flags"
 } else {
-    "jato whole test build v29"
+    "jato whole test build v30"
 };
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
@@ -128,11 +128,11 @@ pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state var
 /// Earlier direct checks and tests could expose the private path of a restored
 /// OUT_DIR. Keep native OUT_DIR fingerprints and Cargo recipes unchanged.
 pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 3;
-/// A compiler or macro can observe an unsuccessful removal.
+/// A compiler or macro can observe missing files and socket availability.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato command v18 arm64 open flags"
+    "jato command v19 arm64 open flags"
 } else {
-    "jato command v18"
+    "jato command v19"
 };
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
@@ -2096,14 +2096,12 @@ pub fn run_piped_with_state(
     ))
 }
 
-/// Unix sockets that libc consults for user and host names, and the one a
-/// build's own supervisor listens on. Talking to any other service means
-/// work was done where it could not be seen.
+/// Unix sockets that libc consults for user and host names. The observer
+/// checks the caller of a Jato supervisor socket separately.
 pub(crate) fn harmless_socket(path: &Path) -> bool {
     path.starts_with("/run/nscd")
         || path.starts_with("/var/run/nscd")
         || path.starts_with("/run/systemd/userdb")
-        || path.as_os_str().as_bytes().starts_with(b"\0jato-")
 }
 
 /// Match Cargo's Make rule by its target. Only the prefix is needed,
@@ -2396,6 +2394,13 @@ impl Parts {
             Some((root, rest.to_owned()))
         };
         if !cargo && under != 0 {
+            self.conditional_outputs.extend(
+                manifest
+                    .inputs
+                    .iter()
+                    .filter(|i| i.script_condition())
+                    .filter_map(|i| place(i.root, &i.path)),
+            );
             let guarded: HashSet<_> = manifest
                 .inputs
                 .iter()
@@ -3810,13 +3815,64 @@ fn needs_script_outputs(manifest: &Manifest) -> bool {
     })
 }
 
+/// Cargo can keep a script's previous run in this target. A directory
+/// that run created in OUT_DIR will now be present. Recognize it only
+/// when the script's own marker is still there and it wrote files below
+/// that directory. Callers check those outputs too, and recheck missing
+/// files with Cargo. This is only for continuing in place, never replay.
+/// Put the original condition back before carrying the record forward.
+fn existing_script_dirs(job: &Job, store: &mut Store, manifest: &mut Manifest) -> Vec<usize> {
+    let mut existing = Vec::new();
+    let Some(target) = job.roots.path(roots::TARGET) else {
+        return existing;
+    };
+    let mut checked = HashMap::new();
+    for script in &manifest.scripts {
+        for &index in &script.inputs {
+            let input = &manifest.inputs[index as usize];
+            if input.root != roots::TARGET
+                || input.state != State::RequiresAbsence
+                || input.link.is_some()
+                || manifest.read.binary_search(&index).is_ok()
+                || manifest.strays.binary_search(&index).is_ok()
+            {
+                continue;
+            }
+            let Some(marker) = script_run_marker(&input.path) else {
+                continue;
+            };
+            let path = target.join(&input.path);
+            if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            if !script.outputs.iter().any(|&i| {
+                let output = &manifest.outputs[i as usize];
+                output.root == roots::TARGET
+                    && output.path != input.path
+                    && output.path.starts_with(&input.path)
+            }) || !*checked.entry(marker.clone()).or_insert_with(|| {
+                manifest
+                    .output_at(roots::TARGET, &marker)
+                    .is_some_and(|o| store.holds(o, &target.join(&marker), &job.roots))
+            }) {
+                continue;
+            }
+            if path.canonicalize().is_ok_and(|real| real == path) {
+                existing.push(index as usize);
+                manifest.inputs[index as usize].state = State::Dir(None);
+            }
+        }
+    }
+    existing
+}
+
 /// For a different Cargo selection, borrow a recorded build only when every
 /// retained output verifies and the differences belong solely to compilers.
 /// An unselected stale compilation owes the new selection no outputs.
 fn continue_in_target(
     job: &Job,
     store: &mut Store,
-    manifest: Manifest,
+    mut manifest: Manifest,
     cache: Option<&mut LookupCache>,
     other: bool,
 ) -> std::result::Result<Start, &'static str> {
@@ -3850,6 +3906,7 @@ fn continue_in_target(
         job.facts.ansi,
         seen,
     );
+    let existing = existing_script_dirs(job, store, &mut manifest);
     let differences = match manifest.differences_with_seen(&mut here, store, MOST, false) {
         Ok(d) => d,
         Err(why) => {
@@ -3992,6 +4049,9 @@ fn continue_in_target(
     // Every kept output must still match what the recorded build left on disk;
     // otherwise an earlier unwatched edit diverged the target and we fall back.
     let inputs_hold = manifest.target_holds(&job.roots, store, Some(&leave));
+    for i in existing {
+        manifest.inputs[i].state = State::RequiresAbsence;
+    }
     timing.next("check_outputs");
     let (kept, hashed) = if inputs_hold {
         store.holds_all_parallel(&manifest.outputs, &leave, &job.roots)
@@ -4542,7 +4602,7 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
             continue;
         };
         let stored = store.record(&entry).unwrap_or_default();
-        let manifest = match Manifest::decode_verified(&stored, &theirs, &key) {
+        let mut manifest = match Manifest::decode_verified(&stored, &theirs, &key) {
             Ok(manifest) => manifest,
             Err(_) => continue,
         };
@@ -4552,11 +4612,15 @@ pub fn rest_on(job: &Job, store: &mut Store, recipe: &Digest) -> Option<Start> {
         if job.verify_target_units() && inherited_fingerprints(&manifest) {
             continue;
         }
+        let existing = existing_script_dirs(job, store, &mut manifest);
         if manifest.holds(&mut here, store).is_err() {
             if edited.len() < 4 {
                 edited.push((theirs, entry));
             }
             continue;
+        }
+        for i in existing {
+            manifest.inputs[i].state = State::RequiresAbsence;
         }
         // What is still there of it as it was made.
         let placed: Vec<bool> = manifest
@@ -6099,11 +6163,13 @@ fn record(
                     && access.by.iter().all(|id| {
                         report.programs.get(usize::from(*id).wrapping_sub(1)) == Some(path)
                     })));
-        let removal = access.tried_removal
+        let conditional = (access.tried_removal
+            || access.exclusive_create
+            || (access.probed_before_creation() && now.is_err()))
             && !own_metadata
             && !artifacts.contains(access.origin.as_ref().unwrap_or(path));
         if access.written {
-            if removal
+            if conditional
                 || (access.wrote != 0
                     && access.probed
                     && access.first < access.made
@@ -6194,7 +6260,7 @@ fn record(
             if carried.contains_key(&(root, rel.to_owned())) {
                 continue;
             }
-            if removal || access.read || root == roots::ABSOLUTE {
+            if conditional || access.read || root == roots::ABSOLUTE {
                 return Err(format!(
                     "{} removed {}",
                     named(access.writer.as_deref()),
@@ -6219,7 +6285,14 @@ fn record(
                     let (cr, crel) = roots.split(&canon);
                     cr == roots::TARGET && made.contains(&(cr, crel.to_owned()))
                 }));
-        if access.created || made_here {
+        let existing_dir = !access.created
+            && access.kind == Kind::Dir
+            && root == roots::TARGET
+            && !access.by.is_empty()
+            && Manifest::is_build_script_out_path(rel);
+        if existing_dir {
+            conditional_outputs.insert((root, rel.to_owned()));
+        } else if access.created || made_here {
             continue;
         }
         if job.scope == Scope::Build && root == roots::TARGET {
@@ -6675,6 +6748,7 @@ fn record(
                 if !planned
                     && !own_jato
                     && (!made.contains(&place)
+                        || input.script_condition()
                         || (input.state.absent() && carried.contains_key(&place)))
                 {
                     let mut input = input.clone();

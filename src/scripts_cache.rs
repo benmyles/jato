@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v12 arm64 open flags"
+    "jato build script v13 arm64 open flags"
 } else {
-    "jato build script v12"
+    "jato build script v13"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -699,7 +699,9 @@ pub fn record(
         let place = (root, rel.to_owned());
         let now = fs::symlink_metadata(path);
         if access.written {
-            if access.tried_removal
+            if access.exclusive_create
+                || access.tried_removal
+                || (access.probed_before_creation() && now.is_err())
                 || (access.probed
                     && access.first < access.made
                     && now.as_ref().is_ok_and(|m| m.is_file()))
@@ -744,7 +746,14 @@ pub fn record(
             }
             return Err(format!("it removed {}", path.display()));
         }
-        if access.created || was_made(&place) {
+        // Writing a file creates an entry in its parent, but it does not
+        // establish that we created the directory. A failed mkdir or an
+        // explicit probe in OUT_DIR still depends on that directory.
+        let existing_dir = access.kind == Kind::Dir
+            && root == roots::TARGET
+            && Manifest::is_build_script_out_path(rel)
+            && in_out_dir(path);
+        if access.created || (!existing_dir && was_made(&place)) {
             continue;
         }
         let passed = access.kind == Kind::Dir && access.listing.is_none() && access.link.is_none();

@@ -2242,6 +2242,393 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
 }
 
 #[test]
+fn creating_and_removing_a_fixture_requires_the_name_to_stay_free() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[test] fn reserve() {
+            use std::fs;
+            use std::ffi::c_char;
+            fs::File::create_new("new").unwrap();
+            fs::remove_file("new").unwrap();
+            fs::create_dir("dir").unwrap();
+            fs::remove_dir("dir").unwrap();
+            std::os::unix::fs::symlink("missing", "soft").unwrap();
+            fs::remove_file("soft").unwrap();
+            fs::write("from", "temporary").unwrap();
+            let linked = fs::hard_link("from", "hard");
+            if linked.is_ok() { fs::remove_file("hard").unwrap(); }
+            if linked.is_err() { fs::remove_file("from").unwrap(); }
+            linked.unwrap();
+            unsafe extern "C" {
+                fn renameat2(fd: i32, old: *const c_char, to: i32, new: *const c_char, flags: u32) -> i32;
+            }
+            let moved = unsafe { renameat2(-100, c"from".as_ptr(), -100, c"moved".as_ptr(), 1) };
+            fs::remove_file(if moved == 0 { "moved" } else { "from" }).unwrap();
+            assert_eq!(moved, 0);
+            assert!(!std::path::Path::new("probe").exists());
+            fs::write("probe", "temporary").unwrap();
+            fs::remove_file("probe").unwrap();
+            // A write-only open without create cannot make a file.
+            assert!(fs::OpenOptions::new().write(true).open("update").is_err());
+            fs::write("update", "temporary").unwrap();
+            fs::remove_file("update").unwrap();
+        }"#,
+    );
+    let run = || {
+        p.command()
+            .env("JATO_CACHE_TESTS", "1")
+            .args(["test", "--lib"])
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    assert!(run().status.success());
+    assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+    for name in ["new", "dir", "soft", "hard", "moved", "probe", "update"] {
+        let path = p.root.join(name);
+        write(&path, "kept");
+        let out = run();
+        assert_eq!(out.status.code(), Some(101), "{name} {out:?}");
+        assert_eq!(p.count("test_hit"), 1, "{name} {}", p.stats());
+        assert_eq!(fs::read(&path).unwrap(), b"kept");
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn a_temporary_file_does_not_erase_the_scripts_failed_open() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            use std::fs;
+            println!("cargo:rerun-if-changed=build.rs");
+            let existed = fs::OpenOptions::new().append(true).open("data").is_ok();
+            if !existed {
+                fs::write("data", "temporary").unwrap();
+                fs::remove_file("data").unwrap();
+            }
+            println!("cargo:rustc-env=EXISTED={existed}");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",env!("EXISTED"));}"#,
+    );
+    let run = || success(p.command().args(["run", "-q"]));
+    assert_eq!(run().stdout, b"false\n");
+    p.clean();
+    write(p.root.join("data"), "fixture");
+    assert_eq!(run().stdout, b"true\n");
+    assert_eq!(fs::read(p.root.join("data")).unwrap(), b"fixture");
+}
+
+#[test]
+fn a_cached_test_needs_the_same_socket_names_to_be_free() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let name = format!(
+        "reserve-{}",
+        p.temp.path().file_name().unwrap().to_string_lossy()
+    );
+    let addr = SocketAddr::from_abstract_name(&name).unwrap();
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[test] fn reserve() {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::{SocketAddr, UnixListener};
+            let name = std::env::var("SOCKET_NAME").unwrap();
+            let addr = SocketAddr::from_abstract_name(&name).unwrap();
+            let _first = UnixListener::bind_addr(&addr).unwrap();
+            let _second = UnixListener::bind("probe.sock").unwrap();
+            std::fs::remove_file("probe.sock").unwrap();
+        }"#,
+    );
+    let run = || {
+        p.command()
+            .env("SOCKET_NAME", &name)
+            .env("JATO_TEST_BACKOFF", "0")
+            .args(["test", "--lib"])
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    assert!(run().status.success());
+    assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+    let listener = UnixListener::bind_addr(&addr).unwrap();
+    let busy = run();
+    assert_eq!(busy.status.code(), Some(101), "{busy:?}");
+    drop(listener);
+    let file = p.root.join("probe.sock");
+    write(&file, "fixture");
+    let occupied = run();
+    assert_eq!(occupied.status.code(), Some(101), "{occupied:?}");
+    assert_eq!(fs::read(file).unwrap(), b"fixture");
+    assert_eq!(p.count("test_hit"), 1, "{}", p.stats());
+}
+
+#[test]
+fn a_test_must_resend_datagrams_and_messages_to_a_jato_named_service() {
+    use std::io::Read;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener};
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("src/lib.rs"),
+        r#"use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
+        use std::io::Write;
+        fn receiver() -> SocketAddr {
+            SocketAddr::from_abstract_name(std::env::var("RECEIVER").unwrap()).unwrap()
+        }
+        #[test] fn datagram() {
+            UnixDatagram::unbound().unwrap().send_to_addr(b"ok", &receiver()).unwrap();
+        }
+        #[test] fn pair() {
+            let (a, _b) = UnixDatagram::pair().unwrap();
+            a.send_to_addr(b"ok", &receiver()).unwrap();
+        }
+        #[test] fn stream() {
+            UnixStream::connect_addr(&receiver()).unwrap().write_all(b"ok").unwrap();
+        }"#,
+    );
+    let suffix = p.temp.path().file_name().unwrap().to_string_lossy();
+    let send = |which: &str, name: &str| {
+        success(
+            p.command()
+                .env("JATO_TEST_BACKOFF", "0")
+                .env("RECEIVER", name)
+                .args(["test", "--lib", which, "--", "--exact"]),
+        );
+        assert_eq!(p.count("test_hit"), 0, "{which} {}", p.stats());
+    };
+    for which in ["datagram", "pair", "stream"] {
+        let name = format!("jato-external-{which}-{suffix}");
+        let addr = SocketAddr::from_abstract_name(&name).unwrap();
+        if which == "stream" {
+            let listener = UnixListener::bind_addr(&addr).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            for _ in 0..2 {
+                send(which, &name);
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0; 2];
+                conn.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"ok");
+            }
+        } else {
+            let receiver = UnixDatagram::bind_addr(&addr).unwrap();
+            receiver.set_nonblocking(true).unwrap();
+            for _ in 0..2 {
+                send(which, &name);
+                let mut buf = [0; 8];
+                let len = receiver.recv(&mut buf).unwrap();
+                assert_eq!(&buf[..len], b"ok");
+            }
+        }
+    }
+}
+
+#[test]
+fn binding_a_udp_port_without_connecting_is_still_network_use() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("src/lib.rs"),
+        r#"#[test] fn send() {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.send_to(b"ok", std::env::var("RECEIVER").unwrap()).unwrap();
+        }"#,
+    );
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    for n in 1..=2 {
+        success(
+            p.command()
+                .env("JATO_TEST_BACKOFF", "0")
+                .env("RECEIVER", receiver.local_addr().unwrap().to_string())
+                .args(["test", "--lib"]),
+        );
+        assert_eq!(p.count("test_hit"), 0, "{}", p.stats());
+        assert_eq!(p.count("test_network"), n, "{}", p.stats());
+        let mut bytes = [0; 8];
+        let len = receiver.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..len], b"ok");
+    }
+}
+
+#[test]
+fn a_borrowed_build_retains_exclusive_script_directory_conditions() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            let dir=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("generated");
+            let created=std::fs::create_dir(&dir).is_ok();
+            std::fs::write(dir.join("flag"),"payload").unwrap();
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=CREATED={created}");
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("CREATED"));}"#,
+    );
+    let target = p.root.join("target");
+    let run = |args: &[&str]| {
+        p.run(args);
+        success(&mut Command::new(target.join("debug/app"))).stdout
+    };
+    let initial = ["build"];
+    let other = ["build", "-p", "app"];
+    assert_eq!(run(&initial), b"true");
+    let dir = ignore::WalkBuilder::new(&target)
+        .standard_filters(false)
+        .build()
+        .flatten()
+        .find(|e| e.file_name() == "generated" && e.path().join("flag").is_file())
+        .unwrap()
+        .into_path();
+    // A real Cargo invocation with another selection may keep the
+    // applied script run. The resulting record still needs its condition.
+    let stored = p.count("build_stored");
+    assert_eq!(run(&other), b"true");
+    assert_eq!(p.count("build_stored"), stored + 1);
+    p.clean();
+    let hits = p.count("build_hit");
+    assert_eq!(run(&other), b"true");
+    assert_eq!(p.count("build_hit"), hits + 1);
+    for args in [other.as_slice(), initial.as_slice()] {
+        p.clean();
+        // A new target with even the exact same file below that name
+        // has no run marker. Cargo must see the directory already there.
+        write(dir.join("flag"), "payload");
+        assert_eq!(run(args), b"false");
+    }
+    // In the other direction, creating a file *inside* an existing
+    // directory must not erase the script's observation of the directory.
+    for (whole, scripts) in [("1", "1"), ("0", "1"), ("1", "0")] {
+        let cache = p.temp.path().join(format!("present-{whole}-{scripts}"));
+        for present in [true, false] {
+            p.clean();
+            if present {
+                fs::create_dir_all(&dir).unwrap();
+            }
+            success(
+                p.command()
+                    .env("JATO_CACHE_DIR", &cache)
+                    .env("JATO_WHOLE_BUILDS", whole)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_NEAR", "0")
+                    .args(initial),
+            );
+            let app = success(&mut Command::new(target.join("debug/app")));
+            assert_eq!(
+                app.stdout,
+                (!present).to_string().as_bytes(),
+                "{whole}/{scripts}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_exclusive_script_output_is_not_interchangeable_with_an_existing_copy() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+        use std::io::Write;
+        println!("cargo:rerun-if-changed=build.rs");
+        let file=std::fs::File::create_new("target/fixture");
+        println!("cargo:rustc-env=CREATED={}",file.is_ok());
+        if let Ok(mut f)=file { f.write_all(b"generated").unwrap(); }
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",env!("CREATED"));}"#,
+    );
+    let target = p.root.join("target");
+    for (i, before) in [None, Some("generated"), Some("different"), None]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            fs::rename(&target, p.temp.path().join(format!("old-{i}"))).unwrap();
+        }
+        if let Some(text) = before {
+            write(target.join("fixture"), text);
+        }
+        success(p.command().env("JATO_NEAR", "0").arg("build"));
+        let out = success(&mut Command::new(target.join("debug/app")));
+        assert_eq!(
+            out.stdout,
+            format!("{}\n", before.is_none()).as_bytes(),
+            "{i} {}",
+            p.stats()
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("fixture")).unwrap(),
+            before.unwrap_or("generated")
+        );
+    }
+}
+
+#[test]
+fn a_macro_can_branch_on_creating_a_temporary_directory() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    add_macros(&p.root);
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+    );
+    write(
+        p.root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+        #[proc_macro]
+        pub fn fresh(_: TokenStream) -> TokenStream {
+            let made=std::fs::create_dir("fixture").is_ok();
+            if made {std::fs::remove_dir("fixture").unwrap();}
+            made.to_string().parse().unwrap()
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}",macros::fresh!());}"#,
+    );
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"true\n");
+    p.clean();
+    fs::create_dir(p.root.join("fixture")).unwrap();
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"false\n");
+    assert!(p.root.join("fixture").is_dir());
+}
+
+#[test]
 fn missing_test_fixtures_cannot_be_removed_on_a_cached_pass() {
     if !observes() {
         return;

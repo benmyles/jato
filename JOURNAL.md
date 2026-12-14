@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-14 · Jato 0.22.104
+
+A test, procedural macro or build script can check a missing file, use the name and remove it. Earlier records dropped the first observation. In private Cargo projects with separate caches and targets, exclusive creation, directory creation, links and no-replace moves produced 12 stale successes in 20 cases. A further 21 of 28 checks of probes and failed opens failed on a prototype that handled exclusive creation alone. After preserving both observations, all 48 matched plain Cargo. The observer skips ignored paths before checking conditional writes and reuses the first metadata lookup.
+
+On 0.22.69, changing whether a Unix socket name was free produced six stale passes. A busy TCP port still passed, and a UDP packet was missing on a repeat. A separate Unix datagram fixture lost the second message in four of five cases. Keep external datagrams and Internet listeners live. Distinguish Jato’s own process from another service with the same name prefix. Check a test’s abstract names in its network namespace before replaying the verified output. The prototype agreed with Cargo in all 13 socket cases.
+
+Both 0.22.69 and 0.22.103 lost a directory observation when a script wrote a child in an existing directory under OUT_DIR. In a fresh target the program printed the previous answer for both a mkdir attempt and an existence probe. Preserve those inputs through script hits and through another Cargo selection. Check an already applied script run in place against its own marker and outputs. A wrapper upgraded during the build can reach its original supervisor through the same executable path and exact listener name.
+
+Alternated plain Cargo and optimized Jato 0.22.103 and 0.22.104 in a private Git project on x86_64 Linux 7.3.4 and Btrfs with 64 logical EPYC 9354 processors, Rust 1.100.1 and load 121–135. Used separate targets and caches, one job, the dev test profile and incremental off. After a cold build, each of eight edits to a library with 32 modules and 1,024 functions rebuilt the library and one integration test. Ran the resulting program after every build. Median build times were 423, 1,174 and 787 ms respectively. Two older runs spent over three seconds in index sync. These samples do not isolate the observer cost. The minimum supported Rust 1.89 also passed all 286 unit tests, 326 Cargo tests and 40 mount checks.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 286 unit tests, 326 Cargo tests and 40 fresh mount checks.
+
 ## 2026-12-14 · Jato 0.22.103
 
 A package description, a Cargo environment default and a build script export each changed the value a program read at launch without changing the executable. Run and integration test projects all returned stale values. Bind the captured launch to the verified build key, diagnostics and executable outputs. Store and retire it in the same transaction. Drop prior captures after a replan or script rerun. A command from a subdirectory can keep a verified placed program under matching settings. In six private Git projects, the prototype matched Cargo for 60 launches across repeated changes and returns to earlier values, both keeping and retiring the target.

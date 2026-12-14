@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Keep failed write opens, exclusive creation and missing temporary paths in compiler, script and test records. Check an identical preexisting target file separately.
+- [x] Preserve prior directory existence when a script writes inside it. Check both directions on a clean target and carry the condition across Cargo selections.
+- [x] Recheck self-bound Unix stream socket names before replay. Detect listeners and unconnected datagrams. Test delivery to a service named like a Jato supervisor.
+- [ ] Measure Unix datagram use in otherwise reusable programs. Keep a run with a private datagram channel only once every peer and unconnected send has been verified.
+
 - [x] Bind launch settings to a verified build when executable bytes and diagnostics match across different builds. Exercise republishing, rollback and eviction.
 - [x] Recheck a target that appears during a restore before publishing staged files.
 - [ ] Measure how often a direct launch falls back after a Cargo replan. Reuse only when both package metadata and script exports are verified.
