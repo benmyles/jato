@@ -10,7 +10,7 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 When a local library and its build script both lose their diagnostic records, the next `jato diag` can learn both in one Cargo pass. This covers excluded path patches and libraries with a different name from the package. `--no-fallback` still reports incomplete coverage until an ordinary check supplies the missing observations. Leave build-script caching enabled for Jato to learn these inputs.
 
-For fresh files Jato now checks both the kernel and filesystem. It uses [multigrain timestamps](https://docs.kernel.org/filesystems/multigrain-ts.html) on the identified Btrfs or XFS cache device with Linux 6.13 or later. On other devices it waits until the stamp is at least 50 ms old before caching a file digest.
+For fresh files Jato now checks both the kernel and filesystem. It uses [multigrain timestamps](https://docs.kernel.org/filesystems/multigrain-ts.html) on the identified Btrfs or XFS cache device with Linux 6.13 or later. On other devices it waits until the stamp is at least 50 ms old before caching a file digest. Older versions’ file digests on these devices are learned again on first use.
 
 ## Shared index writes in 0.22.132
 

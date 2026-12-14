@@ -8,7 +8,9 @@ Exercised chrono-tz 0.10.4 and tracing-core as excluded patches in private Git p
 
 An unrecognized device with two identical fresh stamps could still reuse stale bytes on a new kernel. Check the filesystem of the open stamp cache before trusting fresh timestamps. A tagged archive still uses its file’s clock, while derived keys keep their digest bytes.
 
-Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 370 unit tests, 412 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+The first local runs passed on Btrfs. Both CI compilers caught six fixtures asking for reuse before the clock had settled. Let the fixtures reach a cacheable timestamp before learning the digest. A previous writer could have cached the first of two same-tick writes. Give settled file stamps their own keys even after an upgrade, including archive digests and text or Cargo dep-info marked with the roots.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 371 unit tests, 412 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
 
 ## 2026-12-14 · Jato 0.22.132
 

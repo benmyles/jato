@@ -3815,7 +3815,7 @@ fn holds_marked(
         return (false, 0);
     }
     let key = crate::stamps::marked_output_key(stamp, roots, output.encoding);
-    if let Some(digest) = stamps.get(&key) {
+    if let Some(digest) = key.and_then(|k| stamps.get(&k)) {
         return (digest == output.digest, 0);
     }
     let Ok(file) = File::open(dest) else {
@@ -3833,7 +3833,7 @@ fn holds_marked(
             .is_some_and(|marked| blake3::hash(&marked).as_bytes() == &output.digest),
         Encoding::Raw => unreachable!(),
     };
-    if matches && stamp_at_rest(stamp) {
+    if matches && let Some(key) = key {
         stamps.put(&key, output.digest);
     }
     (matches, stamp.size)
@@ -11056,6 +11056,7 @@ mod tests {
                 encoding: crate::manifest::Encoding::Raw,
             });
         }
+        crate::stamps::wait_for_stable_stamp(&source);
         let mut leave = [false; 128];
         assert_eq!(
             store.holds_all_parallel(&outputs, &leave, &roots),
@@ -11245,9 +11246,7 @@ mod tests {
             encoding: staged.encoding,
         };
         assert_eq!(out.encoding, Encoding::Text);
-        if !stamp_at_rest(Stamp::of(&fs::metadata(&path).unwrap())) {
-            std::thread::sleep(Duration::from_millis(60));
-        }
+        crate::stamps::wait_for_stable_stamp(&path);
         let before = Stamp::of(&fs::metadata(&path).unwrap());
         let check = |out: &crate::manifest::Output, roots: &Roots, stamps: &StampCache| {
             let (matches, _, bytes) = holds_readonly(out, &path, None, roots, stamps, None);
@@ -11348,6 +11347,8 @@ mod tests {
         let raw_digest = *blake3::hash(&ar).as_bytes();
         let s1 = Stamp::of(&fs::metadata(&rlib1).unwrap());
         let s2 = Stamp::of(&fs::metadata(&rlib2).unwrap());
+        crate::stamps::wait_for_stable_stamp(&rlib1);
+        crate::stamps::wait_for_stable_stamp(&rlib2);
         // Pretend both files were staged/restored with their raw digest known.
         store.remember(s1, raw_digest);
         store.remember(s2, raw_digest);

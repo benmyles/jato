@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [x] Separate settled file digests from older writers on coarse clocks. Exercise raw, archive and relocated file keys across upgrades.
 - [x] Recover library plans after losing the input record for the build script. Exercise aliased path patches, backdated edits, failed builds and repairs.
 - [ ] Count the next fallback reason after recovery in large worktrees. Check whether a different Cargo selection still needs to request another plan.
 - [ ] Measure repeated hashing of fresh files on devices outside the cache mount. Identify additional filesystems where multigrain timestamps can be verified cheaply.

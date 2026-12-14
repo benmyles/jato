@@ -344,25 +344,57 @@ fn multigrain(dev: u64) -> bool {
 }
 
 #[inline]
-fn usable(stamp: &Stamp) -> bool {
+fn shared_key(mut stamp: Stamp) -> Option<Stamp> {
     // Derived keys use the timestamps for digest bytes. An rlib
     // stamp, even when tagged, still describes a physical file.
-    matches!(
+    if matches!(
         stamp.dev,
         RLIB_RAW_MAP_DEV | BUILD_LOCATION_DEV | SWEEP_DEV | PLACED_DEV | MARKED_OUTPUT_DEV
-    ) || stamp_at_rest(*stamp)
+    ) || multigrain(stamp.dev)
+    {
+        return Some(stamp);
+    }
+    if !old_enough(stamp) {
+        return None;
+    }
+    // An earlier process might have cached a digest from the first
+    // write in this tick, before a second write got the same stamp.
+    // Waiting to read it does not make that digest trustworthy. Use
+    // a separate tag even after the stamp has aged. Leave the bucket
+    // alone so these versions compete for the same eight slots.
+    const SETTLED: u64 = 1 << 56;
+    stamp.dev |= SETTLED;
+    Some(stamp)
 }
 
 /// A fresh file on a coarse clock can change again with the same
 /// stamp. This applies to shared memory and to a single Cargo invocation.
 #[inline]
 pub(crate) fn stamp_at_rest(stamp: Stamp) -> bool {
-    multigrain(stamp.dev) || {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        now as i128 - stamp.mtime.max(stamp.ctime) as i128 >= 50_000_000
+    multigrain(stamp.dev) || old_enough(stamp)
+}
+
+#[inline]
+fn old_enough(stamp: Stamp) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    now as i128 - stamp.mtime.max(stamp.ctime) as i128 >= 50_000_000
+}
+
+/// Tests of an already cached digest need a file that can be cached.
+/// On a coarse clock this is after the last write or hard link, before
+/// the first attempt to remember the digest.
+#[cfg(test)]
+pub(crate) fn wait_for_stable_stamp(path: &std::path::Path) {
+    let stamp = Stamp::of(&fs::metadata(path).unwrap());
+    if !stamp_at_rest(stamp) {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            stamp_at_rest(stamp),
+            "fixture still has a fresh stamp: {path:?}"
+        );
     }
 }
 
@@ -386,6 +418,16 @@ pub fn placed_key(raw: &Digest, roots: &crate::roots::Roots, cargo_dep: bool) ->
 /// A marked output must still have the exact physical stamp that was
 /// verified, interpreted with the same encoding and path spellings.
 pub fn marked_output_key(
+    stamp: Stamp,
+    roots: &crate::roots::Roots,
+    encoding: crate::manifest::Encoding,
+) -> Option<Stamp> {
+    // Once hashed with the roots this becomes a derived key, with
+    // no file times left to check. Settle and tag the file first.
+    Some(marked_key(shared_key(stamp)?, roots, encoding))
+}
+
+fn marked_key(
     stamp: Stamp,
     roots: &crate::roots::Roots,
     encoding: crate::manifest::Encoding,
@@ -738,13 +780,11 @@ impl StampCache {
     /// Look up the exact `Stamp` without blocking or taking any lock.
     #[inline]
     pub fn get(&self, stamp: &Stamp) -> Option<Digest> {
-        if !usable(stamp) {
-            return None;
-        }
+        let key = shared_key(*stamp)?;
         let bucket = self.bucket(stamp.dev, stamp.ino);
         for slot in bucket {
             if let Some((found, digest)) = read_slot(slot)
-                && found == *stamp
+                && found == key
             {
                 return Some(digest);
             }
@@ -755,10 +795,11 @@ impl StampCache {
     /// Insert or update `(stamp, digest)` in its 8-way bucket, evicting the
     /// least-recently-seen way inline if the bucket is full. Never blocks.
     pub fn put(&self, stamp: &Stamp, digest: Digest) {
-        if !usable(stamp) {
+        let Some(key) = shared_key(*stamp) else {
             return;
-        }
+        };
         let bucket = self.bucket(stamp.dev, stamp.ino);
+        let stamp = key;
         let now_sec = now_secs_u32();
         let words = digest_to_words(&digest);
         let mut chosen = None;
@@ -1044,6 +1085,53 @@ mod tests {
             assert_ne!(bucket_index(7, 42, mask), 0x9dfb & mask);
             assert_eq!(bucket_index(SWEEP_DEV, 42, mask), 0x1fe5 & mask);
         }
+    }
+
+    #[test]
+    fn an_aged_coarse_stamp_does_not_adopt_an_older_writers_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StampCache::open(dir.path()).unwrap();
+        COARSE_TEST.set(true);
+        for dev in [4, 4 | crate::cas::RLIB_STAMP_BIT] {
+            let stamp = Stamp {
+                dev,
+                ino: 93,
+                size: 4,
+                mtime: 23,
+                ctime: 43,
+            };
+            cache.put(&stamp, [1; 32]);
+            assert_eq!(cache.get(&stamp), Some([1; 32]));
+            // Simulate an entry written with the pre-upgrade device key.
+            let key = shared_key(stamp).unwrap();
+            let old = cache
+                .bucket(dev, stamp.ino)
+                .iter()
+                .find(|s| read_slot(s).is_some_and(|(k, _)| k == key))
+                .unwrap();
+            old.dev.store(dev, Ordering::Relaxed);
+            assert_eq!(cache.get(&stamp), None);
+            cache.put(&stamp, [2; 32]);
+            assert_eq!(cache.get(&stamp), Some([2; 32]));
+
+            let roots = crate::roots::Roots::default();
+            for encoding in [
+                crate::manifest::Encoding::Text,
+                crate::manifest::Encoding::CargoDep,
+            ] {
+                let old = marked_key(stamp, &roots, encoding);
+                cache.put(&old, [1; 32]);
+                let key = marked_output_key(stamp, &roots, encoding).unwrap();
+                assert_ne!(key, old);
+                assert_eq!(cache.get(&key), None);
+                let fresh = Stamp {
+                    ctime: i64::MAX,
+                    ..stamp
+                };
+                assert!(marked_output_key(fresh, &roots, encoding).is_none());
+            }
+        }
+        COARSE_TEST.set(false);
     }
 
     #[test]

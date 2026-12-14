@@ -10782,6 +10782,7 @@ mod tests {
         for path in [&sidecar, &file] {
             File::open(path).unwrap().set_modified(past).unwrap();
         }
+        crate::stamps::wait_for_stable_stamp(&file);
         let saved = Stamp::of(&fs::metadata(&file).unwrap());
         let hit = || {
             try_reuse_cached_rmeta(
@@ -11603,6 +11604,7 @@ mod tests {
         let source = root.join(&plan.crate_root);
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, "first").unwrap();
+        crate::stamps::wait_for_stable_stamp(&source);
         let digest = digest_file_fast(&source, stamps).unwrap();
         plan.sources[0].digest = digest;
         let mut guard = GuardFile {
@@ -11830,6 +11832,7 @@ mod tests {
         let file = root.join(&src.rel_path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, "one").unwrap();
+        crate::stamps::wait_for_stable_stamp(&file);
         src.digest = digest_file_fast(&file, stamps).unwrap();
         let guard = GuardFile {
             rel_path: src.rel_path.clone(),
@@ -12770,6 +12773,7 @@ exclude = ["crates/skipped"]
         assert!(!matches(true));
         fs::write(&path, b"good").unwrap();
         assert!(!matches(false));
+        crate::stamps::wait_for_stable_stamp(&path);
         assert!(matches(true));
         assert!(matches(false));
         let link = dir.path().join("symlink.rlib");
