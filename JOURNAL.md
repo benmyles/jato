@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.150
+
+A restored build script first looked for a header and then generated it. Jato treated a later compiler's read as a conflict, dropped the whole record and reran the script on an unchanged build. The script saw its own file and generated different code. Preserve the initial condition and the compiler edge when event order, bytes, mode and single link all agree. Decline ambiguous reads and subsequent replacements.
+
+In a private 11-crate Git workspace, the repeat kept the original program result with zero of 11 compilations to make again. After removing the target, all 97 files were restored. Default, kernel-only and packed runs agreed. A separate Cargo project checked an identical file placed in a fresh target before the build.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 421 unit tests, 477 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.149
 
 Remove large batches of reserved names with up to four workers. Keep the reservation until every thread joins and keep all deferred file closes on the caller. An unreserved publication or a small batch still uses one thread.

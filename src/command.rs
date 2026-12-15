@@ -2552,6 +2552,10 @@ pub struct Parts {
     script_objects: HashSet<Digest>,
     removed: BTreeSet<Place>,
     conditional_outputs: HashSet<Place>,
+    /// A script restored both an initial absence probe and the file
+    /// it then made. Keep the script's condition even when a later
+    /// compiler reads exactly that file.
+    restored_probes: HashMap<Place, observe::ToolWindow>,
     /// Places two commands found in different states. That is expected of
     /// what the build itself wrote in between, and nothing else.
     differing: BTreeSet<Place>,
@@ -2815,8 +2819,8 @@ impl Parts {
                 manifest
                     .outputs
                     .iter()
-                    .map(|out| (out.root, &out.path))
-                    .collect::<HashSet<_>>(),
+                    .map(|out| ((out.root, &out.path), out))
+                    .collect::<HashMap<_, _>>(),
             )
         } else {
             None
@@ -2850,7 +2854,7 @@ impl Parts {
             };
             if let Some(outputs) = &nested_outputs
                 && (input.state.is_file() || input.state.absent())
-                && outputs.contains(&(input.root, &input.path))
+                && let Some(written) = outputs.get(&(input.root, &input.path))
             {
                 // An assembler can inspect a previous object before
                 // replacing it. Keep its condition on the tool record.
@@ -2871,6 +2875,20 @@ impl Parts {
                     && window.after_tool(writer.window)
                 {
                     continue;
+                }
+                if written.needs_single_link()
+                    && written.encoding == Encoding::Raw
+                    && input.root == roots::TARGET
+                    && at.0 == roots::TARGET
+                    && input.link.is_none()
+                    && input.state == State::RequiresAbsence
+                    && !self.removed.contains(&at)
+                    && window.before != 0
+                    && window.before <= window.after
+                    && Manifest::is_build_script_out_path(&at.1)
+                    && !self.outputs.contains_key(&at)
+                {
+                    self.restored_probes.insert(at.clone(), window);
                 }
                 self.conditional_outputs.insert(at.clone());
             }
@@ -2911,6 +2929,26 @@ impl Parts {
                 },
                 None => None,
             };
+            // The unit still reads the file (the number above). Its
+            // bytes came from a completed script hit, not from before
+            // the build. Only the script's absence probe is an input.
+            if apart
+                && under == 0
+                && input.root == roots::TARGET
+                && at.0 == roots::TARGET
+                && link.is_none()
+                && let State::File(digest, mode, 1) = &input.state
+                && let Some(writer) = self.restored_probes.get(&at)
+                && window.after_tool(*writer)
+                && matches!(self.inputs.get(&at), Some((None, State::RequiresAbsence)))
+                && let Some(output) = self.outputs.get(&at)
+                && output.needs_single_link()
+                && output.encoding == Encoding::Raw
+                && output.digest == *digest
+                && output.mode & 0o7777 == u32::from(*mode)
+            {
+                continue;
+            }
             let value = (link, input.state.clone());
             match self.inputs.get_mut(&at) {
                 None => drop(self.inputs.insert(at, value)),
@@ -2961,7 +2999,14 @@ impl Parts {
                         ..output.clone()
                     };
                     wrote.push(at.clone());
-                    self.outputs.insert(at, output);
+                    if let Some(old) = self.outputs.insert(at, output)
+                        && !self.restored_probes.is_empty()
+                    {
+                        let place = (old.root, old.path);
+                        if self.restored_probes.remove(&place).is_some() {
+                            self.differing.insert(place);
+                        }
+                    }
                 }
                 None => lost = true,
             }
@@ -2981,7 +3026,12 @@ impl Parts {
         }
         for (root, path) in &manifest.removed {
             match place(*root, path) {
-                Some(at) => drop(self.removed.insert(at)),
+                Some(at) => {
+                    if self.restored_probes.remove(&at).is_some() {
+                        self.differing.insert(at.clone());
+                    }
+                    self.removed.insert(at);
+                }
                 None => lost = true,
             }
         }
@@ -11260,6 +11310,99 @@ mod tests {
         parts.remember_script_objects(&record, &roots, &roots);
         assert_eq!(parts.script_objects, HashSet::from([[2; 32]]));
         assert!(parts.outputs.is_empty());
+    }
+
+    #[test]
+    fn only_a_completed_script_hit_supplies_a_probed_file_to_a_cargo_compiler() {
+        use observe::ToolWindow;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: Some(roots::Root::at(tmp.path().to_owned())),
+            target: Some(roots::Root::at(tmp.path().join("target"))),
+        };
+        let at = (
+            roots::TARGET,
+            PathBuf::from("debug/build/leaf-42/out/generated.rs"),
+        );
+        let input = |state, link| Input {
+            root: at.0,
+            path: at.1.clone(),
+            state,
+            link,
+        };
+        let output = Output {
+            root: at.0,
+            path: at.1.clone(),
+            size: 1,
+            digest: [1; 32],
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        let mut hit = Manifest::default();
+        hit.inputs.push(input(State::RequiresAbsence, None));
+        hit.outputs.push(output.clone());
+        hit.outputs[0].require_single_link();
+        let exact = State::File([1; 32], 0o644, 1);
+        let joined = |script: &Manifest, before, state, link: Option<Vec<u8>>| {
+            let mut parts = Parts::default();
+            parts.add(
+                script,
+                &roots,
+                &roots,
+                false,
+                1,
+                ToolWindow {
+                    before: 1,
+                    after: 4,
+                },
+            );
+            let mut unit = Manifest::default();
+            unit.inputs.push(input(state, link));
+            unit.outputs.push(Output {
+                path: "debug/deps/libleaf.rlib".into(),
+                ..output.clone()
+            });
+            parts.add(
+                &unit,
+                &roots,
+                &roots,
+                true,
+                0,
+                ToolWindow { before, after: 0 },
+            );
+            parts
+        };
+        let mut supplied = joined(&hit, 5, exact.clone(), None);
+        assert!(supplied.differing.is_empty());
+        assert_eq!(supplied.inputs[&at].1, State::RequiresAbsence);
+        assert!(supplied.conditional_outputs.contains(&at));
+        assert_eq!(supplied.units[0].0, vec![supplied.numbers[&at]]);
+        let mut tool = hit.clone();
+        tool.outputs[0] = output.clone();
+        for mismatch in [
+            joined(&hit, 0, exact.clone(), None),
+            joined(&hit, 4, exact.clone(), None),
+            joined(&hit, 5, State::File([2; 32], 0o644, 1), None),
+            joined(&hit, 5, State::File([1; 32], 0o600, 1), None),
+            joined(&hit, 5, State::File([1; 32], 0o644, 2), None),
+            joined(&hit, 5, exact.clone(), Some(b"alias".to_vec())),
+            joined(&tool, 5, exact, None),
+        ] {
+            assert!(mismatch.differing.contains(&at));
+        }
+        supplied.add(
+            &hit,
+            &roots,
+            &roots,
+            false,
+            2,
+            ToolWindow {
+                before: 8,
+                after: 9,
+            },
+        );
+        assert!(supplied.differing.contains(&at));
     }
 
     #[test]

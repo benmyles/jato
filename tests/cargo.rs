@@ -8794,6 +8794,82 @@ fn main() {
 }
 
 #[test]
+fn a_restored_script_supplies_its_generated_source_to_a_later_cargo_compiler() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n[workspace]\nmembers=['leaf']\n",
+    );
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let header = out.join("include/generated.rs");
+            let existed = header.exists();
+            std::fs::create_dir_all(header.parent().unwrap()).unwrap();
+            std::fs::write(header,format!("pub fn value() -> bool {{ {existed} }}")).unwrap();
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/include/generated.rs"));"#,
+    );
+    let log = p.temp.path().join("build.log");
+    let build = |target: &Path, package: &str| {
+        write(&log, "");
+        success(
+            p.command()
+                .env("JATO_SEED", "0")
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_LOG", &log)
+                .env("CARGO_TARGET_DIR", target)
+                .args(["build", "-p", package]),
+        );
+        fs::read_to_string(&log).unwrap()
+    };
+    let target = p.root.join("target");
+    let app = |expected: &[u8]| {
+        let trace = build(&target, "app");
+        assert_eq!(
+            success(&mut Command::new(target.join("debug/app"))).stdout,
+            expected,
+            "{trace}"
+        );
+        trace
+    };
+    // Populate only the script and library. The application build needs
+    // a new whole record, even if the script and compiler both hit.
+    let seed = build(&p.temp.path().join("seed"), "leaf");
+    assert_eq!(p.count("script_stored"), 1, "{seed}");
+    let stored = p.count("build_stored");
+    let first = app(b"false\n");
+    assert_eq!(p.count("script_hit"), 1, "{first}");
+    assert_eq!(p.count("build_stored"), stored + 1, "{first}");
+    app(b"false\n");
+    let header = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|p| p.ends_with("generated.rs"))
+            .unwrap(),
+    );
+    let old = fs::read(&header).unwrap();
+    p.clean();
+    let hits = p.count("build_hit");
+    let restored = app(b"false\n");
+    assert_eq!(p.count("build_hit"), hits + 1, "{restored}");
+    // The same bytes in an unbuilt target are a real input. Neither
+    // the script nor the whole build may hide the original probe.
+    p.clean();
+    fs::create_dir_all(header.parent().unwrap()).unwrap();
+    fs::write(&header, old).unwrap();
+    app(b"true\n");
+}
+
+#[test]
 fn a_compiler_reading_a_generated_source_keeps_the_scripts_initial_probe() {
     if !observes() {
         return;

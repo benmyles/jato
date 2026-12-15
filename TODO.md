@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Preserve both the script's initial absence check and the later compiler's read of the generated file after a script hit. Exercise a fresh target, a warm repeat and identical bytes already present.
+- [ ] Measure remaining refusals to store nested tool inputs after script hits. Check separate directories for probes, headers and compiler outputs.
+
 - [x] Split large reserved removals among bounded workers after commit. Join them before releasing any name. Exercise both encodings, linked directories, replacements and a short last group.
 - [ ] Compare reserved removal times and writer waits per thousand files during shared capacity trims. Account for changes in filesystem load, syncs and re-publication of retired objects.
 

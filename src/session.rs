@@ -490,7 +490,7 @@ impl Server {
         let window = match &self.mode {
             Mode::Watched { scopes, .. } if before != 0 => observe::ToolWindow {
                 before,
-                after: scopes.events(),
+                after: if cargo { 0 } else { scopes.events() },
             },
             _ => Default::default(),
         };
@@ -807,9 +807,7 @@ impl Server {
             _ => 0,
         };
         let before = match &self.mode {
-            Mode::Watched { scopes, .. } if under != 0 || enclosing_script.is_some() => {
-                scopes.events()
-            }
+            Mode::Watched { scopes, .. } => scopes.events(),
             _ => 0,
         };
         let request = Request {

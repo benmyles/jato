@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Build scripts that check for a file before generating it in 0.22.150
+
+A compiler can read a source file that a cached build script just supplied. Jato used to reject the whole build if that script had first checked that the file was absent. On a repeat in the same target the script could run again, see its own output and generate different code.
+
+Jato keeps the initial absence check and the compiler dependency when the compiler starts after the script restore and reads the exact file. A matching file in an otherwise empty target still counts as pre-existing. If your generated code depends on this distinction and you suspect a previous result, verify with a fresh private target. There is no change to the record format or lookup rules.
+
 ## Removing large groups of cached files in 0.22.149
 
 On Linux, once a publication commits and reserves the names of at least 1,024 files for removal, Jato can divide the work among up to four threads. Others can publish unrelated objects in the meantime. A writer reusing one of the same names still waits until all workers finish. Small groups, unreserved names and explicit garbage collection keep the existing serial path. No cache migration or settings change is needed.
