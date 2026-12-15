@@ -451,10 +451,17 @@ pub(crate) fn stamp_at_rest(stamp: Stamp) -> bool {
 
 #[inline]
 fn old_enough(stamp: Stamp) -> bool {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+    old_enough_at(stamp, SystemTime::now())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stamp_at_rest_by(stamp: Stamp, start: SystemTime) -> bool {
+    multigrain(stamp.dev) || old_enough_at(stamp, start)
+}
+
+#[inline]
+fn old_enough_at(stamp: Stamp, at: SystemTime) -> bool {
+    let now = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     now as i128 - stamp.mtime.max(stamp.ctime) as i128 >= 50_000_000
 }
 
@@ -1174,6 +1181,27 @@ mod tests {
             assert_ne!(bucket_index(7, 42, mask), 0x9dfb & mask);
             assert_eq!(bucket_index(SWEEP_DEV, 42, mask), 0x1fe5 & mask);
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_read_must_be_settled_before_the_build_to_verify_a_later_update() {
+        COARSE_TEST.set(true);
+        let start = UNIX_EPOCH + std::time::Duration::from_millis(500);
+        let mut stamp = Stamp {
+            dev: 9,
+            ino: 1,
+            size: 123,
+            ctime: 450_000_001,
+            mtime: 1,
+        };
+        assert!(stamp_at_rest(stamp));
+        assert!(!stamp_at_rest_by(stamp, start));
+        stamp.ctime -= 1;
+        assert!(stamp_at_rest_by(stamp, start));
+        stamp.mtime = 500_000_000;
+        assert!(!stamp_at_rest_by(stamp, start));
+        COARSE_TEST.set(false);
     }
 
     #[test]

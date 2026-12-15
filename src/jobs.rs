@@ -265,26 +265,49 @@ fn slot_lock(fd: RawFd, op: libc::c_int) -> io::Result<libc::flock> {
     }
 }
 
-pub fn take_metadata(cache: &Path) -> io::Result<Place> {
-    take_with_priority(cache, Priority::FastMetadata)
+// Only explicit diagnostic deadlines need interruptible locks. Ordinary
+// builds and diagnostics keep the blocking kernel queue, including the
+// single polling representative per build.
+fn lock_until(file: &File, deadline: Option<Instant>) -> io::Result<()> {
+    let Some(end) = deadline else {
+        return lock(file);
+    };
+    loop {
+        if Instant::now() >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(
+                end.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(8)),
+            ),
+        }
+    }
+}
+
+pub fn take_metadata(cache: &Path, deadline: Option<Instant>) -> io::Result<Place> {
+    take_one_of_priority(cache, limit(), Priority::FastMetadata, deadline)
 }
 
 pub fn take_with_priority(cache: &Path, priority: Priority) -> io::Result<Place> {
+    take_one_of_priority(cache, limit(), priority, None)
+}
+
+fn take_one_of_priority(
+    cache: &Path,
+    limit: usize,
+    priority: Priority,
+    deadline: Option<Instant>,
+) -> io::Result<Place> {
     let dir = cache.join("locks/jobs");
     if let Some(marker) = std::env::var_os(HELD)
         && inherited_slot(&dir, &marker)
     {
         return Ok(Place::free());
     }
-    take_one_of_priority(cache, limit(), priority)
-}
-
-#[cfg(test)]
-fn take_one_of(cache: &Path, limit: usize) -> io::Result<Place> {
-    take_one_of_priority(cache, limit, Priority::Normal)
-}
-
-fn take_one_of_priority(cache: &Path, limit: usize, priority: Priority) -> io::Result<Place> {
     let group = std::env::var("JATO_BUILD_GROUP")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -293,7 +316,9 @@ fn take_one_of_priority(cache: &Path, limit: usize, priority: Priority) -> io::R
     if priority == Priority::HeavyLink {
         take_heavy_link_for_group_inner(cache, limit, link_slots(limit), group, load_aware, None)
     } else {
-        take_for_group_with_priority_inner(cache, limit, group, priority, load_aware, None)
+        take_for_group_with_priority_inner(
+            cache, limit, group, priority, load_aware, None, deadline,
+        )
     }
 }
 
@@ -344,6 +369,7 @@ fn take_heavy_link_for_group_inner(
         Priority::Normal,
         load_aware,
         pressure_override,
+        None,
     )?;
     let dir = cache.join("locks/jobs");
     place.link_slot = link_slot;
@@ -576,8 +602,13 @@ fn waiters(dir: &Path) -> io::Result<Waiters> {
 }
 
 #[cfg(test)]
+fn take_one_of(cache: &Path, limit: usize) -> io::Result<Place> {
+    take_one_of_priority(cache, limit, Priority::Normal, None)
+}
+
+#[cfg(test)]
 fn take_for_group(cache: &Path, limit: usize, group: u32) -> io::Result<Place> {
-    take_for_group_with_priority_inner(cache, limit, group, Priority::Normal, false, None)
+    take_for_group_with_priority_inner(cache, limit, group, Priority::Normal, false, None, None)
 }
 
 #[cfg(test)]
@@ -587,7 +618,7 @@ fn take_for_group_with_priority(
     group: u32,
     priority: Priority,
 ) -> io::Result<Place> {
-    take_for_group_with_priority_inner(cache, limit, group, priority, false, None)
+    take_for_group_with_priority_inner(cache, limit, group, priority, false, None, None)
 }
 
 fn take_for_group_with_priority_inner(
@@ -597,6 +628,7 @@ fn take_for_group_with_priority_inner(
     priority: Priority,
     load_aware: bool,
     pressure_override: Option<HostPressure>,
+    deadline: Option<Instant>,
 ) -> io::Result<Place> {
     // Anti-starvation window: a normal build holding 0 slots that has waited
     // at least 200 ms competes on equal footing with fast-lane metadata jobs
@@ -610,7 +642,7 @@ fn take_for_group_with_priority_inner(
     let queue = dir.join("waiting");
     fs::create_dir_all(&queue)?;
     let admission = open_lock(&dir.join("admission.lock"))?;
-    lock(&admission)?;
+    lock_until(&admission, deadline)?;
     let fast_limit = fast_lane_slots(limit);
     let is_fast = priority == Priority::FastMetadata;
     let mut ticket = None;
@@ -710,7 +742,7 @@ fn take_for_group_with_priority_inner(
             } else {
                 8
             }));
-            lock(&admission)?;
+            lock_until(&admission, deadline)?;
             continue;
         }
         let mut demand = match demand {
@@ -807,14 +839,14 @@ fn take_for_group_with_priority_inner(
             let f = tempfile::Builder::new()
                 .prefix(&prefix)
                 .tempfile_in(&queue)?;
-            lock(f.as_file())?;
+            lock_until(f.as_file(), deadline)?;
             ticket = Some(f);
             let file = open_lock(&gate_path)?;
             #[cfg(test)]
             tests::ticket_ready();
             admission.unlock()?;
-            // One poller per waiting build per priority class. Followers sleep in the kernel.
-            lock(&file)?;
+            // One poller per waiting build per priority class. Followers wait on this lock.
+            lock_until(&file, deadline)?;
             gate = Some(file);
         } else {
             admission.unlock()?;
@@ -824,7 +856,7 @@ fn take_for_group_with_priority_inner(
                 8
             }));
         }
-        lock(&admission)?;
+        lock_until(&admission, deadline)?;
     }
 }
 
@@ -1920,12 +1952,26 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let cache = cache.path();
         // On limit = 8, floor = (8/4).clamp(2, 16) = 2; extreme pressure caps normal slots at 2.
-        let p1 =
-            take_for_group_with_priority_inner(cache, 8, 10, Priority::Normal, true, Some(extreme))
-                .unwrap();
-        let p2 =
-            take_for_group_with_priority_inner(cache, 8, 10, Priority::Normal, true, Some(extreme))
-                .unwrap();
+        let p1 = take_for_group_with_priority_inner(
+            cache,
+            8,
+            10,
+            Priority::Normal,
+            true,
+            Some(extreme),
+            None,
+        )
+        .unwrap();
+        let p2 = take_for_group_with_priority_inner(
+            cache,
+            8,
+            10,
+            Priority::Normal,
+            true,
+            Some(extreme),
+            None,
+        )
+        .unwrap();
         assert_eq!(p1.effective_limit, 2);
         assert_eq!(p2.effective_limit, 2);
 
@@ -1938,6 +1984,7 @@ mod tests {
             Priority::FastMetadata,
             true,
             Some(extreme),
+            None,
         )
         .unwrap();
         assert!(matches!(fast.slot, Some((Slot::Fast(_), _))));
@@ -1954,6 +2001,7 @@ mod tests {
                 Priority::Normal,
                 true,
                 Some(extreme),
+                None,
             )
             .unwrap();
             tx.send((p3.load_throttled, p3.waited)).unwrap();

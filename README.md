@@ -49,6 +49,7 @@ jato run
 ```sh
 jato watch                # On save, check the edited package first, then the workspace
 jato diag src/lib.rs      # Check a saved edit once, or add --clippy for lints
+jato diag --timeout 30    # Stop a slow check and report incomplete verification
 jato def src/lib.rs:42:12 # Find a definition by file, line and column
 jato why                  # See what Jato reused or why it rebuilt
 jato stats                # Check cache hits, replacements and disk usage

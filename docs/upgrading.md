@@ -1,5 +1,15 @@
 # Upgrading Jato
 
+## Diagnostic deadlines and native tool indexes in 0.22.147
+
+An explicit `jato diag --timeout N` now covers Git file discovery, directory walks, waiting for a compiler slot and probing the compiler for compatible incremental state. A timeout reports incomplete verification and exits unsuccessfully. It can still take time to stop a child or finish a filesystem operation. Without an explicit timeout the slow-check notice remains advisory.
+
+Jato checks missing compiler identities in groups of up to 16. Each child acquires a compiler slot and releases it before another request. Only successful pairs supply identities. Jato can save the verified answers together and still applies them in the original order.
+
+A native tool can read a small index and reopen the same file for update. Jato checks the initial file identity, contents and permissions against the file at completion. A file that changed remains a reason to decline storage. The existing size and read limits still apply.
+
+No cache reset or configuration change is needed.
+
 ## Shared index writes and capacity scans in 0.22.146
 
 On Linux, diagnostic plans refreshed by compiler hits and file checks for build scripts can share a waiting publication. Jato only combines requests for the same index. A group can hold up to 16 requests and 1 MiB of queued data. If the publication cannot commit, Jato retries the updates separately. The `Plans` line in `jato stats` shows how many updates joined and how many needed a retry. In JSON these counts are `counters.index_plan_joined` and `counters.index_plan_retry`.

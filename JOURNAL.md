@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.147
+
+A one-second diagnostic deadline did not cover a slow Git command, admission to a compiler slot or the compiler identity probes. A delayed Git status or repository-root lookup held the command for 6.48 or 5.01 seconds on a private Git fixture. The same waits returned incomplete verification in 1.01 seconds each after the change. Test both rustc and Clippy, reap blocked probe groups and keep a failed pair from losing a sibling’s verified result.
+
+Compare optimized development builds against 0.22.145 on Linux x86_64, Btrfs, 64 logical EPYC 9354 CPUs and rustc 1.100.1. Run paired independent Git checkouts with private caches, incremental dev profile, no debug info, two Cargo jobs and 65 libraries of 80 modules each. Swap the two positions in the second trial. Each 32-step sequence reported 29 direct calls, caught all three injected type errors and recorded 720 verdict hits.
+
+At load 113–127 and 127–145, the first direct workspace checks took 38.35 and 42.97 seconds before, 26.74 and 34.04 seconds with grouped probes. The medians for eleven focused edits were 195 and 92 ms before, 298 and 97 ms after. Eight unchanged workspace checks per trial had medians of 201 and 125 ms before, 200 and 124 ms after. The first direct check still spent considerable time inside the compiler.
+
+A tool that read an index and then opened it for update lost its record even if the file never changed. Verify the same original file before any possible write and at completion, within the existing read budget. Exercise both script settings and concurrent changes. In a private nested Cargo fixture, twelve builds using Zig 0.16.0 for x86_64 and aarch64 musl produced the expected native execution and cross output. The nested Cargo sometimes probed an existing fingerprint before rewriting it, which still prevented whole-build storage.
+
+Kept the boundary test for script link probes. Dropped an experimental short path read after it improved only nine of sixteen paired samples and showed no consistent end-to-end gain.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 418 unit tests, 470 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.146
 
 A capacity scan that always started at the oldest entry could keep finding thousands of small objects ahead of larger, cheaper entries. Keep the previous scan position with the pending trim. Always score the oldest entries and use at most the second half of an extended scan to continue. Exercise an expired position, a changed budget and recently used entries.

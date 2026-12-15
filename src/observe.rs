@@ -1915,13 +1915,18 @@ mod imp {
                         }
                     )))
                 && access.kind == Kind::File
-                && !access.read
                 && !access.written
                 && !access.removed
                 && access.links == 1
                 && access.link.is_none()
                 && let Some(files) = &config.predecessors
                 && let Some(stamp) = access.stamp
+                // A tool can read its index before opening it for update.
+                // Snapshot the same inode before the first possible write.
+                // A coarse timestamp that only settled after the first
+                // read cannot verify the contents of that read.
+                && (!access.read || (update && !access.executed
+                    && crate::stamps::stamp_at_rest_by(stamp, files.started)))
                 && let Some(digest) = if update {
                     files.capture_update(&config.roots, path, stamp)
                 } else {

@@ -2560,27 +2560,40 @@ impl Store {
     }
 
     pub fn put_aux(&self, kind: u8, key: &[u8], payload: &[u8]) {
+        if kind == index::AUX_KIND_MARK {
+            let _ = self.put_compiler_marks(&[(key, payload)]);
+            return;
+        }
         let operation = aux_operation(kind, payload.is_empty());
         let _ = (|| -> Result<()> {
-            // The caller already has the verified compiler options mark.
-            // A later invocation can probe again. Other auxiliary writes can
-            // have waiters or invalidate a previous answer, so keep those.
-            let mut wg = if kind == index::AUX_KIND_MARK {
-                let Some(writer) = WriteGuard::try_begin(&self.env, &self.dir, operation)? else {
-                    self.stamps.add_counter(
-                        crate::stamps::counter_slot("compiler_mark_busy").unwrap(),
-                        1,
-                    );
-                    return Ok(());
-                };
-                writer
-            } else {
-                WriteGuard::begin(&self.env, &self.dir, operation)?
-            };
+            let mut wg = WriteGuard::begin(&self.env, &self.dir, operation)?;
             let now_secs = now() / 1_000_000;
             index::aux_put(&mut wg.tx, &self.tables, kind, key, now_secs, payload)?;
             wg.commit_synced(&self.env, &self.stamps)
         })();
+    }
+
+    /// Callers already have each compiler's verified mark. A busy
+    /// or failed writer costs another probe on a later invocation.
+    pub(crate) fn put_compiler_marks(&self, items: &[(&[u8], &[u8])]) -> Result<()> {
+        for batch in items.chunks(16) {
+            let kind = index::AUX_KIND_MARK;
+            let Some(mut wg) =
+                WriteGuard::try_begin(&self.env, &self.dir, aux_operation(kind, false))?
+            else {
+                self.stamps.add_counter(
+                    crate::stamps::counter_slot("compiler_mark_busy").unwrap(),
+                    batch.len() as u64,
+                );
+                continue;
+            };
+            let at = now() / 1_000_000;
+            for &(key, payload) in batch {
+                index::aux_put(&mut wg.tx, &self.tables, kind, key, at, payload)?;
+            }
+            wg.commit_synced(&self.env, &self.stamps)?;
+        }
+        Ok(())
     }
 
     /// Use the same open file for its stamp and for materialization. Hash
@@ -3797,6 +3810,8 @@ fn read_stamped_bytes(file: &File, stamp: Stamp) -> io::Result<Vec<u8>> {
 /// and compiler scopes of a single build, including failed attempts.
 #[derive(Clone)]
 pub(crate) struct Predecessors {
+    #[cfg(target_os = "linux")]
+    pub(crate) started: SystemTime,
     stamps: StampCache,
     remaining: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -3805,6 +3820,8 @@ impl Predecessors {
     pub(crate) fn new(stamps: &StampCache) -> Self {
         Self {
             stamps: stamps.clone(),
+            #[cfg(target_os = "linux")]
+            started: SystemTime::now(),
             remaining: Arc::new(std::sync::atomic::AtomicUsize::new(4 << 20)),
         }
     }

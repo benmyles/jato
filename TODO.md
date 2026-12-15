@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [x] Honor diagnostic deadlines during source discovery, metadata admission and compiler probes. Cover a blocked Git command, a saturated slot, a stuck probe and a failed sibling. Report the selected tool on timeout.
+- [x] Verify compiler identities in bounded groups before seeding a diagnostic wave. Exercise one available compiler slot and a subsequent edit with an error.
+- [x] Record a small native index already read before an update open only with a verifiable initial stamp and an unchanged result. Distinguish changed or unsettled inputs.
+- [ ] Measure where the first direct workspace check spends its remaining time after grouping identity probes. Compare compiler CPU and elapsed time on warm edits too.
+- [ ] Investigate nested Cargo fingerprint replacements on cross builds without forgetting inputs that the nested tool examined.
+
 - [x] Let compiler plan refreshes and build-script input updates join a waiting publication. Drain only matching batches that fit. Exercise failed commits, separate indexes and standalone retries.
 - [x] Resume long capacity scans behind the oldest 4,096 entries. Keep each contended scan and batch bounded, including after a budget change or a stale position.
 - [ ] Measure resumed capacity scans on a shared cache. Compare rows scored and writers per GiB, one-hour returns by kind, sync time and total writer waits over complete trims.

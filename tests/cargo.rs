@@ -1665,6 +1665,74 @@ fn absolute_read_write_opens_keep_their_first_input() {
 }
 
 #[test]
+fn script_link_names_crossing_a_page_keep_each_observation() {
+    if !observes() {
+        return;
+    }
+    use std::os::unix::fs::symlink;
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='links'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("OBSERVED"));}"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn readlinkat(fd: i32, name: *const u8, to: *mut u8, len: usize) -> isize;
+        }
+        #[repr(align(4096))]
+        struct Pages([u8; 8192]);
+        fn probe(name: &str, offset: usize) -> char {
+            let mut s=Pages([0;8192]);
+            s.0[offset..offset+name.len()].copy_from_slice(name.as_bytes());
+            let mut to=[0; 64];
+            match unsafe { readlinkat(-100, s.0[offset..].as_ptr(), to.as_mut_ptr(), to.len()) } {
+                1 => to[0] as char,
+                -1 => '-',
+                n => panic!("bad link length {n}"),
+            }
+        }
+        fn main() {
+            let cwd=std::env::current_dir().unwrap();
+            let dir=std::fs::File::open(&cwd).unwrap();
+            let long=format!("{}/{}/{}/link",cwd.display(),"a".repeat(155),"b".repeat(162));
+            let short=format!("{}//./short",cwd.display());
+            let fd=format!("/proc/self/fd/{}/other",dir.as_raw_fd());
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=OBSERVED={}{}{}",probe(&long, 0),
+                probe(&short,4095),probe(&fd,4095-fd.len()));
+        }
+    "#,
+    );
+    let dir = p.root.join("a".repeat(155)).join("b".repeat(162));
+    fs::create_dir_all(&dir).unwrap();
+    let build = |expected: &[u8]| {
+        success(p.command().env("JATO_CACHE_SCRIPTS", "1").arg("build"));
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/links"))).stdout,
+            expected
+        );
+        p.clean();
+    };
+    build(b"---");
+    let hits = p.count("build_hit");
+    build(b"---");
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    symlink("x", dir.join("link")).unwrap();
+    build(b"x--");
+    symlink("y", p.root.join("short")).unwrap();
+    build(b"xy-");
+    symlink("z", p.root.join("other")).unwrap();
+    build(b"xyz");
+}
+
+#[test]
 fn absolute_script_link_probes_include_non_links_and_missing_names() {
     use std::os::unix::fs::symlink;
     absolute_script_case(
@@ -4799,6 +4867,78 @@ fn main() {
             && line.contains("no initial digest")),
         "{why}"
     );
+}
+
+#[test]
+fn a_tool_can_read_before_opening_the_same_unchanged_index_for_update() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        let index = p.temp.path().join("index");
+        write(&index, "aa");
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}",env!("VALUES"));}"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,io::{Read,Write}};
+fn main() {
+    let name=env::var("INDEX_NAME").unwrap();
+    let change=env::var("WHEN").unwrap();
+    println!("cargo:rerun-if-changed={name}");
+    println!("cargo:rerun-if-env-changed=WHEN");
+    let first=fs::read_to_string(&name).unwrap();
+    if change=="before" {fs::write(&name,"bb").unwrap();}
+    let mut f=fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+    let mut second=String::new();
+    f.read_to_string(&mut second).unwrap();
+    if change=="after" {f.write_all(b"c").unwrap();}
+    println!("cargo:rustc-env=VALUES={first}:{second}");
+}"#,
+        );
+        let run = |change, expected: &str| {
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("INDEX_NAME", &index)
+                    .env("WHEN", change)
+                    .env("JATO_SEED", "0")
+                    .arg("build"),
+            );
+            assert_eq!(
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+                expected.as_bytes()
+            );
+        };
+        // Even on a coarse clock, the first read must see a settled file.
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(60));
+        settle();
+        run("no", "aa:aa");
+        assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+        p.clean();
+        run("no", "aa:aa");
+        assert_eq!(p.count("build_hit"), 1);
+        p.clean();
+        write(&index, "xx");
+        make_old(&index);
+        settle();
+        run("no", "xx:xx");
+        assert_eq!(p.count("build_stored"), 2);
+        let stored = p.count("script_stored");
+        for (op, expected, last) in [("before", "aa:bb", "bb"), ("after", "aa:aa", "aac")] {
+            p.clean();
+            write(&index, "aa");
+            settle();
+            run(op, expected);
+            assert_eq!(fs::read_to_string(&index).unwrap(), last);
+            assert_eq!(p.count("build_stored"), 2);
+            assert_eq!(p.count("script_stored"), stored);
+            assert_eq!(p.count("build_hit"), 1);
+        }
+    }
 }
 
 #[test]
@@ -10957,6 +11097,182 @@ fn builds_sharing_a_cache_take_turns_at_the_processors() {
             .args(["build", "-j", "12"]),
     );
     assert_eq!(p.count("queued"), before, "{}", p.stats());
+}
+
+#[test]
+fn diagnostic_timeout_includes_git_file_discovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new();
+    let bin = p.temp.path().join("tools");
+    let git = bin.join("git");
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    write(
+        &git,
+        r#"#!/bin/sh
+case "$*" in
+ *"$DELAY"*) echo "$DELAY" >called; exec sleep 12 ;;
+ *status*) printf ' M src/main.rs\000' ;;
+ *show-toplevel*) pwd ;;
+esac
+"#,
+    );
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    for (delay, tool) in [("status", "rustc"), ("show-toplevel", "clippy")] {
+        let started = std::time::Instant::now();
+        let out = p
+            .command()
+            .env("PATH", &path)
+            .env("DELAY", delay)
+            .args(["diag", "--json", "--timeout", "1", "--no-fallback"])
+            .args((tool == "clippy").then_some("--clippy"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(p.root.join("called")).unwrap().trim(),
+            delay
+        );
+        assert!(!out.status.success());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["compiler_check"], "incomplete");
+        assert_eq!(v["mode"], "diagnostic-error");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("timed out after 1 s checking with {tool}")),
+            "{v}"
+        );
+        assert!(started.elapsed().as_secs() < 10, "{v}");
+    }
+}
+
+#[test]
+fn diagnostic_timeout_includes_waiting_for_another_build() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    fs::remove_file(p.root.join("src/main.rs")).unwrap();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='queued'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let src = p.root.join("src/lib.rs");
+    write(&src, "pub fn value()->u32 {0}");
+    let run = || {
+        let mut c = p.command();
+        c.env("JATO_JOBS", "1")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("JATO_DIAG_VERDICT_CACHE", "0");
+        c
+    };
+    success(run().args(["diag", "--check", "--json", "src/lib.rs"]));
+    let args = ["diag", "src/lib.rs", "--json", "--no-fallback"];
+    let jobs = p.temp.path().join("cache/locks/jobs");
+    fs::create_dir_all(&jobs).unwrap();
+    // First before Jato knows the compiler mark, then while it just
+    // needs a slot for the actual check. Never leave the child stuck
+    // if a regression makes it wait for us indefinitely.
+    for (i, name) in ["0", "admission.lock"].into_iter().enumerate() {
+        write(&src, &format!("pub fn value()->u32 {{ {} }}", i + 1));
+        let held = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(jobs.join(name))
+            .unwrap();
+        held.lock().unwrap();
+        let mut child = run()
+            .args(args)
+            .args(["--timeout", "1"])
+            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stop = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let finished = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if std::time::Instant::now() >= stop {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(held);
+        let out = child.wait_with_output().unwrap();
+        assert!(finished, "a diagnostic waited for release of {name}");
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("timed out after 1 s checking with rustc"),
+            "{name}: {out:?}"
+        );
+        let out = success(run().args(args));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["source"], "rustc-direct", "{v}");
+    }
+}
+
+#[test]
+fn a_wave_of_diagnostics_verifies_compiler_marks_in_bounded_batches() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    twelve_parts(&p);
+    let manifest = p.root.join("Cargo.toml");
+    write(
+        &manifest,
+        &format!(
+            "{}\n[workspace]\nmembers=['part*']\n",
+            fs::read_to_string(&manifest).unwrap()
+        ),
+    );
+    let run = |args: &[&str]| {
+        let mut cmd = p.command();
+        cmd.env("JATO_JOBS", "1")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("JATO_DIAG_VERDICT_CACHE", "0")
+            .args(args);
+        cmd
+    };
+    success(&mut run(&["check", "--workspace"]));
+    let writes = || {
+        p.stats()["index_writers"]["compiler_mark"]["writes"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let before = writes();
+    let args = ["diag", "--workspace", "--json", "--no-fallback"];
+    let log = p.temp.path().join("wave.log");
+    let out = success(run(&args).env("JATO_LOG", &log));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "rustc-direct", "{v}");
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(
+        trace.contains("incremental probes pairs=12 verified=12 "),
+        "{}",
+        trace
+    );
+    let first = writes();
+    assert_eq!(
+        first - before,
+        2,
+        "one write for the libraries and one for the application"
+    );
+    write(
+        p.root.join("part7/src/lib.rs"),
+        "pub fn value()->u32 { false }",
+    );
+    let out = output_retry_etxtbsy(&mut run(&args));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["source"], "rustc-direct", "{v}");
+    assert!(v.to_string().contains("E0308"), "{v}");
+    assert_eq!(writes(), first, "the same option marks should be reusable");
 }
 
 #[test]

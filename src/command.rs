@@ -9900,6 +9900,20 @@ pub(crate) fn run_mark_probes(
     scratch: &Path,
     prepare: impl Fn(&Path, bool) -> Option<Command>,
 ) -> Option<[PathBuf; 2]> {
+    let (dirs, [mut same, mut other]) = prepare_mark_probes(scratch, prepare)?;
+    let mut same = same.spawn().ok()?;
+    let other = other.spawn();
+    let first = same.wait();
+    let second = other.ok()?.wait();
+    (first.ok()?.success() && second.ok()?.success()).then_some(dirs)
+}
+
+/// Build the same pair when a diagnostic wave will schedule the
+/// individual compiler processes together with other probes.
+pub(crate) fn prepare_mark_probes(
+    scratch: &Path,
+    prepare: impl Fn(&Path, bool) -> Option<Command>,
+) -> Option<([PathBuf; 2], [Command; 2])> {
     let dirs = [scratch.join("same"), scratch.join("other")];
     let command = |dir: &Path, other| {
         fs::create_dir_all(dir.join("out")).ok()?;
@@ -9909,13 +9923,8 @@ pub(crate) fn run_mark_probes(
             .stderr(Stdio::null());
         Some(cmd)
     };
-    let mut same = command(&dirs[0], false)?;
-    let mut other = command(&dirs[1], true)?;
-    let mut same = same.spawn().ok()?;
-    let other = other.spawn();
-    let first = same.wait();
-    let second = other.ok()?.wait();
-    (first.ok()?.success() && second.ok()?.success()).then_some(dirs)
+    let commands = [command(&dirs[0], false)?, command(&dirs[1], true)?];
+    Some((dirs, commands))
 }
 
 /// What the compiler writes for this command's options at the start of its

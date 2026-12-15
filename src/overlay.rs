@@ -141,19 +141,26 @@ impl IncIdentity {
     /// Direct diagnostics and tests need the same crate directory name,
     /// header and options mark checks. Only the base rustc command differs.
     pub fn probe(scratch: &Path, compiler: impl Fn() -> Command) -> Option<Self> {
-        let [same, other] = crate::command::run_mark_probes(scratch, |dir, other| {
-            let state = dir.join("state");
-            fs::create_dir_all(&state).ok()?;
-            let mut cmd = compiler();
-            if other {
-                cmd.arg("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
-            }
-            cmd.arg("--out-dir")
-                .arg(dir.join("out"))
-                .arg("-C")
-                .arg(format!("incremental={}", state.display()));
-            Some(cmd)
+        let dirs = crate::command::run_mark_probes(scratch, |dir, other| {
+            Self::prepare_command(dir, other, compiler())
         })?;
+        Self::from_probes(dirs)
+    }
+
+    pub(crate) fn prepare_command(dir: &Path, other: bool, mut cmd: Command) -> Option<Command> {
+        let state = dir.join("state");
+        fs::create_dir_all(&state).ok()?;
+        if other {
+            cmd.arg("--remap-path-prefix=/nonexistent/jato/probe=/nowhere");
+        }
+        cmd.arg("--out-dir")
+            .arg(dir.join("out"))
+            .arg("-C")
+            .arg(format!("incremental={}", state.display()));
+        Some(cmd)
+    }
+
+    pub(crate) fn from_probes([same, other]: [PathBuf; 2]) -> Option<Self> {
         let read = |dir: PathBuf| {
             let mut dirs = fs::read_dir(dir.join("state"))
                 .ok()?

@@ -3223,12 +3223,16 @@ fn nearest_crate_root(from: &Path) -> PathBuf {
     from.to_path_buf()
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let mut entries = fs::read_dir(dir)
-        .with_context(|| format!("listing Rust files in {}", dir.display()))?
-        .collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, budget: &DiagBudget) -> Result<()> {
+    // The caller sorts the whole selection. Stream directory entries so
+    // even one large directory can be interrupted by the same deadline.
+    let entries =
+        fs::read_dir(dir).with_context(|| format!("listing Rust files in {}", dir.display()))?;
+    for (i, entry) in entries.enumerate() {
+        if i % 64 == 0 {
+            budget.check_before_step()?;
+        }
+        let entry = entry?;
         let name = entry.file_name();
         if name == "target" || name.as_bytes().starts_with(b".") {
             continue;
@@ -3241,7 +3245,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             if path.join("CACHEDIR.TAG").is_file() {
                 continue;
             }
-            collect_rs_files(&path, out)?;
+            collect_rs_files(&path, out, budget)?;
         } else if ft.is_file() && path.extension().is_some_and(|e| e == "rs") {
             out.push(fs::canonicalize(&path).unwrap_or(path));
         }
@@ -3279,47 +3283,44 @@ fn parse_git_porcelain_z(
     present
 }
 
-fn git_modified_rs_files(workspace_root: &Path) -> Option<BTreeSet<PathBuf>> {
-    let out = Command::new("git")
-        .args([
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            "--",
-            "*.rs",
-        ])
-        .current_dir(workspace_root)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+fn git_modified_rs_files(workspace_root: &Path, budget: &DiagBudget) -> Option<BTreeSet<PathBuf>> {
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args);
+        if budget.hard_deadline.is_some() {
+            let (status, out, _) = capture_command_with_budget(cmd, workspace_root, budget).ok()?;
+            Some((status, out))
+        } else {
+            let out = cmd
+                .current_dir(workspace_root)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            Some((out.status, out.stdout))
+        }
+    };
+    let (status, out) = git(&[
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        "--",
+        "*.rs",
+    ])?;
+    if !status.success() {
         return None;
     }
-    let top_out = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(workspace_root)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let repo_root = if top_out.status.success() {
-        let raw = top_out
-            .stdout
-            .strip_suffix(b"\n")
-            .unwrap_or(&top_out.stdout);
+    let (status, top) = git(&["rev-parse", "--show-toplevel"])?;
+    let repo_root = if status.success() {
+        let raw = top.strip_suffix(b"\n").unwrap_or(&top);
         let p = PathBuf::from(OsStr::from_bytes(raw));
         fs::canonicalize(&p).unwrap_or(p)
     } else {
         workspace_root.to_path_buf()
     };
-    Some(parse_git_porcelain_z(
-        &out.stdout,
-        &repo_root,
-        workspace_root,
-    ))
+    Some(parse_git_porcelain_z(&out, &repo_root, workspace_root))
 }
 
 fn files_need_all_targets(
@@ -3873,17 +3874,97 @@ fn diag_inc_mark_key(plan: &CheckPlan, probe_argv: &[OsString], workspace_root: 
     format!("diag-{}", &h.finalize().to_hex().as_str()[..24])
 }
 
+/// One compiler pair owns its scratch directory through verification.
+/// Failures affect only this identity. No file is staged by these workers.
+struct DiagIncProbe {
+    idx: usize,
+    key: String,
+    _scratch: tempfile::TempDir,
+    dirs: [PathBuf; 2],
+    commands: [(Command, bool); 2],
+}
+
+fn run_inc_probes(
+    store: &Store,
+    probes: &mut Vec<DiagIncProbe>,
+    identities: &mut HashMap<usize, IncIdentity>,
+    budget: &DiagBudget,
+    max_threads: usize,
+) -> Result<()> {
+    if probes.is_empty() {
+        return Ok(());
+    }
+    // Bound the number of live compiler children even without a machine
+    // limit. Take one permit per child and release it before asking for
+    // another, so a limit of one still allows both probes to run.
+    let started = Instant::now();
+    let cache = &store.dir;
+    let workers = (2 * probes.len()).min(max_threads).clamp(1, 8);
+    let queue = std::sync::Mutex::new(probes.iter_mut().flat_map(|p| &mut p.commands));
+    let work = || {
+        loop {
+            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some((cmd, ok)) = next else { break };
+            let Ok(_permit) = budget.take_metadata(cache) else {
+                break;
+            };
+            let Ok(mut child) = cmd.process_group(0).spawn() else {
+                continue;
+            };
+            let completion = crate::command::child_exit_fd(&child);
+            *ok = wait_for_diagnostic(&mut child, budget, completion).is_ok_and(|s| s.success());
+        }
+    };
+    thread::scope(|scope| {
+        let handles = (1..workers)
+            .filter_map(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        work();
+        crate::parallel::join_all(handles)
+    })
+    .context("a diagnostic probe worker failed")?;
+    budget.check_before_step()?;
+    let size = probes.len();
+    let mut records = Vec::with_capacity(size);
+    let mut verified = 0;
+    for probe in probes.drain(..) {
+        if probe.commands.iter().all(|(_, ok)| *ok)
+            && let Some(id) = IncIdentity::from_probes(probe.dirs)
+        {
+            if let Some(encoded) = id.encode() {
+                records.push((probe.key, encoded));
+            }
+            identities.insert(probe.idx, id);
+            verified += 1;
+        }
+    }
+    let rows: Vec<_> = records
+        .iter()
+        .map(|(key, value)| (key.as_bytes(), value.as_slice()))
+        .collect();
+    let _ = store.put_compiler_marks(&rows);
+    crate::command::log(
+        "diag",
+        format_args!(
+            "incremental probes pairs={size} verified={verified} elapsed_ms={}",
+            started.elapsed().as_millis()
+        ),
+    );
+    Ok(())
+}
+
 /// Learn (and cache in `AUX_KIND_MARK`) the exact `<crate>-<base36>` incremental
 /// directory name, `RSIC` compiler header prefix, and 8-byte `tracked_options_hash`
 /// for `plan` by running two 1-line `rustc` probes (`same` vs `other` with one
 /// extra dummy `--remap-path-prefix`), confirming `header == other_header` and
 /// `mark != other_mark` just like `command::options_mark`.
 #[allow(clippy::too_many_arguments)]
-fn diag_inc_identity(
+fn prepare_inc_probe(
     store: &Store,
+    idx: usize,
+    pending: &mut Vec<DiagIncProbe>,
     plan: &CheckPlan,
     reloc_roots: &Roots,
-
     workspace_root: &Path,
     effective_target: &Path,
     overlay_target: &Path,
@@ -3936,17 +4017,21 @@ fn diag_inc_identity(
         workspace_root.join(&plan.cwd)
     };
 
-    let id = IncIdentity::probe(scratch, || {
+    let (dirs, commands) = crate::command::prepare_mark_probes(scratch, |dir, other| {
         let mut cmd = Command::new(&plan.program);
         cmd.env_clear();
         crate::overlay::compiler_env(&mut cmd, &plan.env, &plan.env_defaults, reloc_roots);
         cmd.args(&base_argv).current_dir(&run_cwd);
-        cmd
+        IncIdentity::prepare_command(dir, other, cmd)
     })?;
-    if let Some(encoded) = id.encode() {
-        store.put_aux(crate::index::AUX_KIND_MARK, cache_key.as_bytes(), &encoded);
-    }
-    Some(id)
+    pending.push(DiagIncProbe {
+        idx,
+        key: cache_key,
+        _scratch: scratch_dir,
+        dirs,
+        commands: commands.map(|cmd| (cmd, false)),
+    });
+    None
 }
 
 /// Content-addressed fingerprint of all compiler options affecting `rustc`'s
@@ -4286,32 +4371,18 @@ fn stage_inc_session_from_cas_manifests(
 ///    - (2c) a `.jato-inc-v2` sibling diag overlay whose `.jato-opts` matches
 ///      `diag_inc_opts_hash(plan)`.
 ///
-/// Returns `Some((dir_name, seeded))` when `diag_inc_identity` succeeds.
+/// Returns the verified directory name and whether a session was seeded.
 #[allow(clippy::too_many_arguments)]
 fn seed_overlay_inc_for_crate(
     store: &Store,
     overlay_inc: &Path,
     effective_target: &Path,
-    overlay_target: &Path,
-    workspace_root: &Path,
     reloc_roots: &Roots,
-
     plan: &CheckPlan,
-    has_out_dir_materialized: bool,
+    id: IncIdentity,
     clones: bool,
     extra_args: &[OsString],
 ) -> Option<(String, bool)> {
-    let id = diag_inc_identity(
-        store,
-        plan,
-        reloc_roots,
-        workspace_root,
-        effective_target,
-        overlay_target,
-        has_out_dir_materialized,
-        extra_args,
-    )?;
-
     let opts_hash = diag_inc_opts_hash(plan, extra_args);
     let dst_crate_dir = overlay_inc.join(&id.dir_name);
     let previous = fs::read(dst_crate_dir.join(DIAG_INC_OPTS_FILE)).ok();
@@ -7276,18 +7347,31 @@ impl DiagBudget {
         Self::new(started, timeout_secs, slow_goal, tool_label)
     }
 
+    fn timeout_error(&self, secs: u64) -> anyhow::Error {
+        anyhow::anyhow!(
+            "timed out after {secs} s checking with {}. Compiler verification is incomplete.",
+            self.tool_label
+        )
+    }
+
     fn check_before_step(&self) -> Result<()> {
         if let Some((deadline, timeout_secs)) = self.hard_deadline {
             if Instant::now() >= deadline {
-                bail!(
-                    "timed out after {} s checking with rustc. Compiler verification is incomplete.",
-                    timeout_secs
-                );
+                return Err(self.timeout_error(timeout_secs));
             }
         } else {
             self.maybe_report_slow();
         }
         Ok(())
+    }
+
+    fn take_metadata(&self, cache: &Path) -> Result<crate::jobs::Place> {
+        self.check_before_step()?;
+        let permit = crate::jobs::take_metadata(cache, self.hard_deadline.map(|(end, _)| end));
+        // Report the same diagnostic on a timeout in the queue as in
+        // the compiler. A late permit must never start another child.
+        self.check_before_step()?;
+        permit.context("waiting for a diagnostic compiler slot")
     }
 
     fn maybe_report_slow(&self) {
@@ -7339,13 +7423,11 @@ fn wait_for_diagnostic(
         }
         if let Some((end, secs)) = budget.hard_deadline {
             if Instant::now() >= end {
-                // capture_command_with_budget starts a dedicated process group.
+                // Each diagnostic child starts a dedicated process group.
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!(
-                    "timed out after {secs} s checking with rustc. Compiler verification is incomplete."
-                );
+                return Err(budget.timeout_error(secs));
             }
         } else {
             budget.maybe_report_slow();
@@ -7388,6 +7470,7 @@ fn capture_observed(
     budget: &DiagBudget,
     compiler: Option<&mut crate::overlay::CompilerReads<'_>>,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    budget.check_before_step()?;
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     cmd.current_dir(cwd)
@@ -8887,34 +8970,57 @@ fn try_direct_diag(
         // never importing `--emit=link` dep-graphs.
         let mut seeded_stems: HashSet<&str> = HashSet::new();
         let mut inc_dir_by_stem: HashMap<String, String> = HashMap::new();
+        let mut identities = HashMap::new();
+        let mut pending = Vec::new();
+        let inc_args = |idx: usize| {
+            if selected.contains(&idx) {
+                effective_extra_args(plans[idx], extra_args)
+            } else {
+                &[]
+            }
+        };
         for &idx in &to_compile {
-            if fresh_incremental.contains(&idx) {
+            if fresh_incremental.contains(&idx)
+                || !seeded_stems.insert(plans[idx].produced_stem.as_str())
+            {
                 continue;
             }
-            let plan = plans[idx];
-            if seeded_stems.insert(plan.produced_stem.as_str()) {
-                let has_out_dir_mat = redirected.contains_key(&idx);
-                let plan_extra: &[OsString] = if selected.contains(&idx) {
-                    effective_extra_args(plan, extra_args)
-                } else {
-                    &[]
-                };
-                if let Some((dir_name, seeded)) = seed_overlay_inc_for_crate(
+            if let Some(id) = prepare_inc_probe(
+                store,
+                idx,
+                &mut pending,
+                plans[idx],
+                &reloc_roots,
+                workspace_root,
+                &effective_target,
+                &overlay_target,
+                redirected.contains_key(&idx),
+                inc_args(idx),
+            ) {
+                identities.insert(idx, id);
+            }
+            if pending.len() == 16 {
+                run_inc_probes(store, &mut pending, &mut identities, budget, max_threads)?;
+            }
+        }
+        run_inc_probes(store, &mut pending, &mut identities, budget, max_threads)?;
+        // Preserve the wave's original order when touching the live overlay.
+        for &idx in &to_compile {
+            if let Some(id) = identities.remove(&idx)
+                && let Some((dir_name, seeded)) = seed_overlay_inc_for_crate(
                     store,
                     &overlay_inc,
                     &effective_target,
-                    &overlay_target,
-                    workspace_root,
                     &reloc_roots,
-                    plan,
-                    has_out_dir_mat,
+                    plans[idx],
+                    id,
                     store_clones,
-                    plan_extra,
-                ) {
-                    inc_dir_by_stem.insert(plan.produced_stem.clone(), dir_name);
-                    if seeded {
-                        total_inc_seeded += 1;
-                    }
+                    inc_args(idx),
+                )
+            {
+                inc_dir_by_stem.insert(plans[idx].produced_stem.clone(), dir_name);
+                if seeded {
+                    total_inc_seeded += 1;
                 }
             }
         }
@@ -8940,7 +9046,7 @@ fn try_direct_diag(
             let incremental = retry.as_ref().map_or(overlay_inc.as_path(), |d| d.path());
             let plan = plans[idx];
             let requested = Instant::now();
-            let permit = crate::jobs::take_metadata(cache_dir_ref).ok();
+            let permit = budget.take_metadata(cache_dir_ref)?;
             let permit_ms = requested.elapsed().as_millis();
 
             let mut cmd = Command::new(&plan.program);
@@ -11333,42 +11439,79 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         .or_else(|| files_arg.first().map(PathBuf::as_path));
     let workspace_root = resolve_workspace_root(first_hint)?;
 
+    let incomplete = |mode: &str, target_files: &[PathBuf]| {
+        let retries = budget.incremental_retries.load(Ordering::Relaxed);
+        let mut payload = json!({
+            "workspace": workspace_root,
+            "mode": mode,
+            "compiler_check": "incomplete",
+            "files_checked": 0,
+            "unverified_files": target_files.iter().map(|p| display_path(p, &canon_cwd)).collect::<Vec<_>>(),
+            "diagnostics": [],
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        });
+        if retries != 0 {
+            payload["incremental_retries"] = json!(retries);
+        }
+        payload
+    };
     let mut target_files: Vec<PathBuf> = Vec::new();
-    for f in &files_arg {
-        let abs = if f.is_absolute() {
-            f.clone()
-        } else {
-            cwd.join(f)
-        };
-        if !abs.exists() {
-            bail!("file not found: {}", f.display());
+    let discovery = (|| -> Result<()> {
+        for f in &files_arg {
+            budget.check_before_step()?;
+            let abs = if f.is_absolute() {
+                f.clone()
+            } else {
+                cwd.join(f)
+            };
+            if !abs.exists() {
+                bail!("file not found: {}", f.display());
+            }
+            let canon = fs::canonicalize(&abs).unwrap_or(abs);
+            if canon.is_dir() {
+                collect_rs_files(&canon, &mut target_files, &budget)?;
+            } else {
+                target_files.push(canon);
+            }
         }
-        let canon = fs::canonicalize(&abs).unwrap_or(abs);
-        if canon.is_dir() {
-            collect_rs_files(&canon, &mut target_files)?;
-        } else {
-            target_files.push(canon);
-        }
-    }
-    target_files.sort();
-    target_files.dedup();
 
-    // Auto-select modified `.rs` files from git (or current crate when clean)
-    // when no explicit FILE, -p, --workspace, or --check was given.
-    if target_files.is_empty() && !workspace_all && packages.is_empty() && !force_check {
-        if let Some(modified) = git_modified_rs_files(&workspace_root)
-            && !modified.is_empty()
-        {
-            target_files.extend(modified);
-        } else {
-            let fallback_dir = manifest_path
-                .as_deref()
-                .and_then(Path::parent)
-                .unwrap_or(&canon_cwd);
-            let crate_root = nearest_crate_root(fallback_dir);
-            collect_rs_files(&crate_root, &mut target_files)?;
+        // Auto-select modified `.rs` files from git (or current crate when clean)
+        // when no explicit FILE, -p, --workspace, or --check was given.
+        if target_files.is_empty() && !workspace_all && packages.is_empty() && !force_check {
+            let modified = git_modified_rs_files(&workspace_root, &budget);
+            budget.check_before_step()?;
+            if let Some(modified) = modified
+                && !modified.is_empty()
+            {
+                target_files.extend(modified);
+            } else {
+                let fallback_dir = manifest_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .unwrap_or(&canon_cwd);
+                let crate_root = nearest_crate_root(fallback_dir);
+                collect_rs_files(&crate_root, &mut target_files, &budget)?;
+            }
         }
+        target_files.sort();
+        target_files.dedup();
+        budget.check_before_step()
+    })();
+    let print_error = |error: &anyhow::Error, fallback: Option<&DiagFallback>| -> Result<()> {
+        if json_out {
+            let mut payload = incomplete("diagnostic-error", &target_files);
+            payload["error"] = json!(format!("{error:#}"));
+            if let Some(fallback) = fallback {
+                fallback.add_to(&mut payload);
+            }
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        Ok(())
+    };
+    if let Err(error) = &discovery {
+        print_error(error, None)?;
     }
+    discovery?;
 
     let cache = cache_dir()?;
     let mut store = Store::open_at(cache.clone())?;
@@ -11400,6 +11543,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
 
     let mut pending_fallback = None;
     let run_res: Result<DirectOutcome> = (|| {
+        budget.check_before_step()?;
         let fallback = if force_check {
             store.count("diag_fb_forced", 1);
             None
@@ -11433,6 +11577,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 crate::command::log("diag", "checking other targets for uncovered files");
                 result = check(true)?;
             }
+            // Optional lookups may give up when their subprocess
+            // times out. Never report that as a missing plan.
+            budget.check_before_step()?;
             match result {
                 complete @ DirectOutcome::Complete(_) => return Ok(complete),
                 skipped @ DirectOutcome::Fallback(_) if no_fallback => return Ok(skipped),
@@ -11493,30 +11640,8 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     if retries != 0 && !json_out {
         eprintln!("Jato retried with fresh incremental state after a compiler crash.");
     }
-    let incomplete = |mode: &str| {
-        let mut payload = json!({
-            "workspace": workspace_root,
-            "mode": mode,
-            "compiler_check": "incomplete",
-            "files_checked": 0,
-            "unverified_files": target_files.iter().map(|p| display_path(p, &canon_cwd)).collect::<Vec<_>>(),
-            "diagnostics": [],
-            "elapsed_ms": started.elapsed().as_millis() as u64,
-        });
-        if retries != 0 {
-            payload["incremental_retries"] = json!(retries);
-        }
-        payload
-    };
-    if let Err(error) = &run_res
-        && json_out
-    {
-        let mut payload = incomplete("diagnostic-error");
-        payload["error"] = json!(format!("{error:#}"));
-        if let Some(fallback) = &pending_fallback {
-            fallback.add_to(&mut payload);
-        }
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+    if let Err(error) = &run_res {
+        print_error(error, pending_fallback.as_ref())?;
     }
     let run = match run_res? {
         DirectOutcome::Complete(run) => run,
@@ -11530,7 +11655,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 ),
             );
             if json_out {
-                let mut payload = incomplete("direct-unavailable");
+                let mut payload = incomplete("direct-unavailable", &target_files);
                 fallback.add_to(&mut payload);
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
@@ -14103,6 +14228,89 @@ exclude = ["crates/skipped"]
             assert!(!budget.was_slow_reported());
             assert_eq!(child.try_wait().unwrap(), Some(status));
         }
+    }
+
+    #[test]
+    fn failed_probe_does_not_poison_sibling_compiler_identities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let source = tmp.path().join("identity.rs");
+        fs::write(&source, "pub fn identity() {}\n").unwrap();
+        let mut probes = Vec::new();
+        for idx in 0..2 {
+            let scratch = tempfile::tempdir_in(tmp.path()).unwrap();
+            let (dirs, commands) =
+                crate::command::prepare_mark_probes(scratch.path(), |dir, other| {
+                    if idx == 0 && other {
+                        return Some(Command::new("false"));
+                    }
+                    let mut cmd = Command::new("rustc");
+                    cmd.arg(&source)
+                        .args(["--crate-type=lib", "--emit=metadata"]);
+                    IncIdentity::prepare_command(dir, other, cmd)
+                })
+                .unwrap();
+            probes.push(DiagIncProbe {
+                idx,
+                key: format!("identity-{idx}"),
+                _scratch: scratch,
+                dirs,
+                commands: commands.map(|c| (c, false)),
+            });
+        }
+        let mut ids = HashMap::new();
+        let budget = DiagBudget::from_cli(Instant::now(), None, false);
+        run_inc_probes(&store, &mut probes, &mut ids, &budget, 4).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(ids[&1].dir_name.starts_with("identity-"));
+        assert!(
+            store
+                .get_aux(crate::index::AUX_KIND_MARK, b"identity-0")
+                .is_none()
+        );
+        let (_, value) = store
+            .get_aux(crate::index::AUX_KIND_MARK, b"identity-1")
+            .unwrap();
+        assert_eq!(IncIdentity::decode(&value).unwrap().mark, ids[&1].mark);
+    }
+
+    #[test]
+    fn diagnostic_deadline_reaps_compiler_probes_and_their_children() {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let mut readers = Vec::new();
+        let commands = std::array::from_fn(|_| {
+            let (rx, tx) = UnixStream::pair().unwrap();
+            readers.push(rx);
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30 & wait"])
+                .stdout(std::process::Stdio::from(OwnedFd::from(tx)));
+            (cmd, false)
+        });
+        let mut probes = vec![DiagIncProbe {
+            idx: 0,
+            key: "hung".into(),
+            _scratch: tempfile::tempdir_in(tmp.path()).unwrap(),
+            dirs: Default::default(),
+            commands,
+        }];
+        let mut ids = HashMap::new();
+        let started = Instant::now();
+        let budget = DiagBudget::from_cli(started, Some(1), false);
+        let err = run_inc_probes(&store, &mut probes, &mut ids, &budget, 2).unwrap_err();
+        assert!(err.to_string().contains("timed out after 1 s"), "{err:#}");
+        assert!(ids.is_empty());
+        // Close the copies held by the parent. A surviving grandchild
+        // would keep its stdout open even after its shell is reaped.
+        drop(probes);
+        for mut rx in readers {
+            rx.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            assert_eq!(rx.read(&mut [0]).unwrap(), 0);
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
