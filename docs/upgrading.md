@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Explaining fingerprint rechecks in 0.22.156
+
+`jato why` and `JATO_LOG` now explain when Jato asks Cargo to recheck existing fingerprints. The selection event retains its earlier prefix and read count. It reports `policy`, `verified_markers` and `build_script_reads` without paths. `policy=unverified` with `verified_markers=0` is typical after switching to an empty cache while keeping a target. Cargo can report its fingerprint as missing and then rewrite the file. Jato leaves the file in place when it requests this check.
+
+Keep one cache across stages to reuse verified builds. For a test of Cargo’s own Fresh and Dirty decisions, run Cargo directly for every stage on a separate target.
+
 ## Learning local overrides during a diagnostic in 0.22.155
 
 The first Cargo fallback can now collect a missing plan for a local patch together with the packages being checked. Cargo picks the units. A changed dependency or build-script input still requires verification.

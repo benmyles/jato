@@ -6295,12 +6295,23 @@ fn main() {
         ]));
         write(&child, r#"fn main() { println!("other"); }"#);
         make_old(&child);
-        for _ in 0..2 {
+        for step in 0..2 {
             success(
                 p.command()
                     .env("JATO_CACHE_SCRIPTS", scripts)
                     .args(["build", "-p", "app"]),
             );
+            if step == 0 {
+                let report =
+                    String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+                assert!(
+                    report
+                        .lines()
+                        .any(|line| line.contains("rechecking nested Cargo fingerprints")
+                            && line.contains("policy=nested verified_markers=0")),
+                    "{report}"
+                );
+            }
             let out = success(&mut Command::new(p.root.join("target/debug/app")));
             assert_eq!(out.stdout, b"other", "scripts={scripts}");
         }
@@ -13207,6 +13218,64 @@ fn check_and_clippy_cannot_cache_a_false_pass_from_plain_cargo() {
 #[test]
 fn test_preparation_rechecks_an_unverified_dependency_and_publishes_only_the_rebuild() {
     recheck_unverified_dependency(false);
+}
+
+#[test]
+fn a_new_cache_explains_why_cargo_rechecks_an_existing_build_script() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }",
+    );
+    let args = [
+        "build",
+        "--manifest-path",
+        "Cargo.toml",
+        "--target-dir",
+        "warm",
+    ];
+    p.run(&args);
+    // A fresh store has no way to verify the first build. Leave the
+    // target in place, just as for a user switching between caches.
+    let second = p.temp.path().join("second");
+    let log = p.temp.path().join("second.log");
+    success(
+        p.command()
+            .env("JATO_CACHE_DIR", &second)
+            .env("JATO_LOG", &log)
+            .args(args),
+    );
+    let report =
+        success(
+            p.command()
+                .env("JATO_CACHE_DIR", &second)
+                .args(["why", "--target-dir", "warm"]),
+        );
+    for text in [
+        String::from_utf8(report.stdout).unwrap(),
+        fs::read_to_string(log).unwrap(),
+    ] {
+        let line = text
+            .lines()
+            .find(|line| line.contains("rechecking Cargo fingerprints during selection (reads="))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            line.contains("policy=unverified verified_markers=0"),
+            "{line}"
+        );
+        assert!(
+            line.contains("build_script_reads=") && !line.contains("build_script_reads=0"),
+            "{line}"
+        );
+        assert!(
+            line.contains("missing only to Cargo") && line.contains("leaves them in place"),
+            "{line}"
+        );
+        assert!(!line.contains(p.root.to_str().unwrap()), "{line}");
+    }
 }
 
 #[test]

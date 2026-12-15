@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Explain fingerprint reads during Cargo selection, including nested builds and a fresh cache on an existing target.
+- [ ] Measure how often verified builds are unavailable when the cache changes between commands on one target. Count rechecks separately from calls Cargo makes because a file is genuinely absent.
+
 - [x] Learn missing plans for local path overrides on the first diagnostic fallback. Check a renamed library, a new package selection, a change of compiler driver and a backdated build-script input.
 - [ ] Measure first and second edits separately for workspaces with local overrides. Check how often a missing dependency still needs another Cargo pass.
 

@@ -2863,14 +2863,54 @@ mod imp {
         Script(u16),
     }
 
+    #[derive(Default)]
+    struct Rechecks {
+        reads: u64,
+        build_script_reads: u64,
+    }
+
+    impl Rechecks {
+        fn record(&mut self, path: &Path) {
+            self.reads += 1;
+            if path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"dep-build-script-"))
+            {
+                self.build_script_reads += 1;
+            }
+        }
+
+        fn explain(&self, policy: Option<&Recheck>) {
+            if self.reads == 0 {
+                return;
+            }
+            // Only report counts. In particular a nested Cargo has no
+            // access to the outer invocation's verified marker set.
+            let (scope, policy, verified) = match policy {
+                Some(Recheck::Units(paths) | Recheck::ClippyUnits(paths)) => {
+                    ("", "unverified", paths.len())
+                }
+                Some(Recheck::Clippy(paths)) => ("", "clippy", paths.len()),
+                Some(Recheck::Plans { verified, .. }) => ("", "plan_learning", verified.len()),
+                None => ("nested ", "nested", 0),
+            };
+            let message = format!(
+                "rechecking {scope}Cargo fingerprints during selection (reads={}) policy={policy} verified_markers={verified} build_script_reads={} (Jato reports these fingerprints as missing only to Cargo for this check and leaves them in place)",
+                self.reads, self.build_script_reads
+            );
+            crate::why::build_event("cargo", &message);
+            crate::command::log("cargo", message);
+        }
+    }
+
     /// Everything recorded for one observed command: what the command and
     /// its children did, and separately what happened beneath each process
     /// that asked for a record of its own.
     struct State {
         whole: Tracker,
         supervisor: Option<Vec<u8>>,
-        early_rechecks: u64,
-        nested_rechecks: u64,
+        early_rechecks: Rechecks,
+        nested_rechecks: Rechecks,
         scopes: HashMap<u32, (ScopeKind, Tracker)>,
         /// The scope each thread's reports belong to, and when that was
         /// last worked out.
@@ -3243,9 +3283,9 @@ mod imp {
                 return false;
             }
             if primary {
-                self.early_rechecks += 1;
+                self.early_rechecks.record(path);
             } else {
-                self.nested_rechecks += 1;
+                self.nested_rechecks.record(path);
             }
             true
         }
@@ -3882,8 +3922,8 @@ mod imp {
         // before the spawn returns.
         let watching_test = config.test_event_limit.is_some();
         let state = Arc::new(Mutex::new(State {
-            early_rechecks: 0,
-            nested_rechecks: 0,
+            early_rechecks: Rechecks::default(),
+            nested_rechecks: Rechecks::default(),
             supervisor: supervisor.map(|s| s.as_bytes().to_vec()),
             whole: Tracker {
                 report: Report::default(),
@@ -4006,22 +4046,10 @@ mod imp {
             // Whatever is still running finds nobody listening, and has
             // its calls reported again.
             state.notes = None;
-            if state.nested_rechecks > 0 {
-                let message = format!(
-                    "rechecking nested Cargo fingerprints during selection (reads={})",
-                    state.nested_rechecks
-                );
-                crate::why::build_event("cargo", &message);
-                crate::command::log("cargo", message);
-            }
-            if state.early_rechecks > 0 {
-                let message = format!(
-                    "rechecking Cargo fingerprints during selection (reads={})",
-                    state.early_rechecks
-                );
-                crate::why::build_event("cargo", &message);
-                crate::command::log("cargo", message);
-            }
+            state.nested_rechecks.explain(None);
+            state
+                .early_rechecks
+                .explain(state.whole.config.recheck.as_ref());
             let mut report = std::mem::take(&mut state.whole.report);
             report.events = state.events;
             match survivors {

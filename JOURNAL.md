@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.156
+
+Switched an existing target to an empty cache on stable and nightly Rust. Across two Jato versions and both toolchains, Cargo described a missing build-script fingerprint. Watching the directory showed no rename, creation or removal. Cargo rewrote the same bytes. `jato why` and `JATO_LOG` now distinguish Jato’s request from a file disappearing on disk.
+
+Keep the old event prefix and add the policy, the size of its verified set and the number of build-script fingerprint reads. Cover a new cache on the same target and a nested build with a backdated source edit. The observation and verification rules stay the same.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 424 unit tests, 480 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.155
 
 A patch can be fresh after its build-script observation is gone. Learning only the consumer then left a missing upstream plan on the following edit. Include local override names in the first request for observations, preserving known library plans and the bounded message to the supervisor. Cargo still selects the packages and handles all freshness decisions. Library names alone can never authorize reuse.

@@ -57,6 +57,8 @@ jato why                  # See what Jato reused or why it rebuilt
 jato stats                # Check cache hits, replacements and disk usage
 ```
 
+If verbose Cargo reports a missing fingerprint on a warm target, check `jato why`. It tells you when Jato asked Cargo to recheck the file and how many markers it could verify.
+
 Set your editor’s language server command to `jato rust-analyzer` to share it with `jato def`, `jato refs`, `jato hover` and `jato symbols`.
 
 Jato cleans up old entries automatically. On Linux it can remove large groups of files in parallel once their names are reserved and the index writer is free. A batch waiting for a cleanup slot leaves the writer available to other builds. When several builds share the cache, `jato stats` shows how often diagnostic updates share a write and how many entries Jato examines to free space. It also counts index syncs by trigger, including the five-second interval, the commit limit and retries. Use `jato limit 20GiB` to set a cache budget or `jato remote URL` to share a cache across machines.
