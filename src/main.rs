@@ -1785,9 +1785,11 @@ fn report(stats: &cas::Stats) -> String {
     if count("index_unlinks") > 0 {
         let _ = writeln!(
             out,
-            "Removal    {} files attempted in {} ms holding the index, {} ms closing after release",
+            "Removal    {} files attempted, {} ms under the writer, {} files in {} ms after handoff, {} ms closing after release",
             count("index_unlinks"),
             count("index_unlink_us") / 1000,
+            count("index_deferred_unlinks"),
+            count("index_deferred_unlink_us") / 1000,
             count("index_close_us") / 1000,
         );
     }
@@ -1826,6 +1828,8 @@ fn report(stats: &cas::Stats) -> String {
         "index_trim_us",
         "index_unlinks",
         "index_unlink_us",
+        "index_deferred_unlinks",
+        "index_deferred_unlink_us",
         "index_close_us",
         "index_commit_us",
         "index_sync_us",

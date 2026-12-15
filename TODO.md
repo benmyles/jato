@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Read and publish from processes with equal PIDs in different Linux namespaces. Test immediate replacement after a crash under `JATO_TEST_PID_NAMESPACES=1`.
+- [x] Allow unrelated index writes while a publishing process removes reserved object names. Exercise simultaneous retirements, a waiting publication, a replacement with retained bytes, an older writer and optional updates.
+- [ ] Compare the time spent on reserved names, synchronous deletion and steady sync during sustained capacity trims. Include large single-state batches that keep the writer. Measure end-to-end waits on an ordinary worktree.
+
 - [x] Install embedded libraries through unique temporary files and verify their contents. Exercise same-PID staging and repair while a reader has the previous copy open.
 - [x] Verify deep target paths in one lookup and remember each emptied ancestor once. Exercise a configured target symlink and reject links beneath it.
 - [x] Reuse unmarked script objects when recording a whole build. Exercise an edited script input, root-marked text and a new target with spaces.

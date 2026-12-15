@@ -83,11 +83,22 @@ fn fcntl_ofd_type(
     l_type: libc::c_short,
     offset: i64,
 ) -> io::Result<()> {
+    fcntl_range(file, cmd, l_type, offset, 1)
+}
+
+#[cfg(target_os = "linux")]
+fn fcntl_range(
+    file: &File,
+    cmd: libc::c_int,
+    l_type: libc::c_short,
+    offset: i64,
+    len: libc::off_t,
+) -> io::Result<()> {
     let fl = libc::flock {
         l_type,
         l_whence: libc::SEEK_SET as _,
         l_start: offset as libc::off_t,
-        l_len: 1,
+        l_len: len,
         l_pid: 0,
     };
     loop {
@@ -191,12 +202,307 @@ impl OfdLock {
     }
 }
 
+/// Byte 1 serializes new writers. Byte 0 still excludes every older writer,
+/// including while a committed batch unlinks files under a shared lock.
+/// Bytes 2 and 3 bound the number of outstanding batches. No batch
+/// acquires a lock after it starts unlinking.
+pub(crate) struct IndexLock {
+    #[cfg(target_os = "linux")]
+    file: File,
+    #[cfg(target_os = "linux")]
+    overlapping: bool,
+    #[cfg(target_os = "linux")]
+    dir: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
+    objects: std::sync::OnceLock<Option<Vec<File>>>,
+    #[cfg(not(target_os = "linux"))]
+    _gate: OfdLock,
+}
+
+impl IndexLock {
+    #[cfg(target_os = "linux")]
+    fn try_byte(&self, kind: libc::c_short, offset: i64) -> io::Result<bool> {
+        match fcntl_ofd_type(&self.file, F_OFD_SETLK, kind, offset) {
+            Ok(()) => Ok(true),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open(dir: &Path) -> Result<Self> {
+        Ok(Self {
+            file: open_pool_file(dir, "index-writer")?,
+            overlapping: false,
+            dir: dir.to_owned(),
+            objects: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub fn lock(dir: &Path) -> Result<(Self, bool)> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut lock = Self::open(dir)?;
+            let mut waited = !lock.try_byte(libc::F_WRLCK as _, 1)?;
+            if waited {
+                fcntl_ofd(&lock.file, F_OFD_SETLKW, 1)?;
+            }
+            if !lock.try_byte(libc::F_WRLCK as _, 0)? {
+                if !lock.try_byte(libc::F_RDLCK as _, 0)? {
+                    waited = true;
+                    fcntl_ofd_type(&lock.file, F_OFD_SETLKW, libc::F_RDLCK as _, 0)?;
+                }
+                lock.overlapping = true;
+            }
+            Ok((lock, waited))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (_gate, waited) = OfdLock::lock_with_wait_hook(dir, "index-writer", 0, || {})?;
+            Ok((Self { _gate }, waited))
+        }
+    }
+
+    /// A version probe or optional counter update must never wait for
+    /// a later name check. Require exclusive access up front.
+    pub fn try_lock(dir: &Path) -> Result<Option<Self>> {
+        #[cfg(target_os = "linux")]
+        {
+            let lock = Self::open(dir)?;
+            Ok(
+                (lock.try_byte(libc::F_WRLCK as _, 1)? && lock.try_byte(libc::F_WRLCK as _, 0)?)
+                    .then_some(lock),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(OfdLock::try_lock(dir, "index-writer", 0)?.map(|_gate| Self { _gate }))
+        }
+    }
+
+    /// Linux scans existing byte locks on an inode when adding another.
+    /// Limit the size of each list even for a batch of thousands of files.
+    /// Use fixed pools only during handoff and keep descriptor use bounded.
+    #[cfg(target_os = "linux")]
+    const POOLS: usize = 8;
+
+    #[cfg(target_os = "linux")]
+    fn pool(digest: &[u8; 32]) -> usize {
+        usize::from(digest[8]) % Self::POOLS
+    }
+
+    #[cfg(target_os = "linux")]
+    fn objects(&self) -> Option<&[File]> {
+        self.objects
+            .get_or_init(|| {
+                let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+                // SAFETY: getrlimit initializes both fields on success.
+                if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0
+                    || unsafe { limit.assume_init() }.rlim_cur < 128
+                {
+                    return None;
+                }
+                (0..Self::POOLS)
+                    .map(|i| open_pool_file(&self.dir, &format!("index-objects-{i}")).ok())
+                    .collect()
+            })
+            .as_deref()
+    }
+
+    /// A collision only causes a wait. Both storage encodings of one
+    /// digest are always protected by the same byte.
+    #[cfg(target_os = "linux")]
+    fn offset(digest: &[u8; 32]) -> i64 {
+        4 + (i64::from_le_bytes(digest[..8].try_into().unwrap()) & ((1i64 << 62) - 1))
+    }
+
+    /// Called after commit and sync. Keep byte 1 through all unlinks
+    /// unless every name has its own reservation.
+    pub fn defer(&self, names: &[[u8; 33]]) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let file = &self.file;
+            if !(8..=8192).contains(&names.len())
+                || !(2..=3).any(|slot| fcntl_ofd(file, F_OFD_SETLK, slot).is_ok())
+            {
+                return false;
+            }
+            let Some(pools) = self.objects() else {
+                return false;
+            };
+            let mut count = [0; Self::POOLS];
+            names.iter().all(|name| {
+                let digest = name.first_chunk::<32>().unwrap();
+                let group = Self::pool(digest);
+                count[group] += 1;
+                count[group] <= 2048
+                    && fcntl_ofd(&pools[group], F_OFD_SETLK, Self::offset(digest)).is_ok()
+            }) && fcntl_ofd_type(file, F_OFD_SETLK, libc::F_RDLCK as _, 0).is_ok()
+                && fcntl_ofd_type(file, F_OFD_SETLK, libc::F_UNLCK as _, 1).is_ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = names;
+            false
+        }
+    }
+
+    /// Under byte 1 only a previously committed batch can still be
+    /// deleting objects. It cannot add new names. A conflicting
+    /// publication waits until the retiring writer releases byte 0.
+    pub fn protect(&mut self, digest: &[u8; 32]) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.overlapping {
+            let mut query = libc::flock {
+                l_type: libc::F_WRLCK as _,
+                l_whence: libc::SEEK_SET as _,
+                l_start: Self::offset(digest),
+                l_len: 1,
+                l_pid: 0,
+            };
+            let available = self.objects().is_some_and(|pools| {
+                let fd = pools[Self::pool(digest)].as_raw_fd();
+                // SAFETY: query is writable and the descriptor stays open.
+                let rc = unsafe { libc::fcntl(fd, libc::F_OFD_GETLK, &mut query) };
+                rc == 0 && query.l_type == libc::F_UNLCK as libc::c_short
+            });
+            if !available {
+                fcntl_ofd(&self.file, F_OFD_SETLKW, 0)?;
+                self.overlapping = false;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = digest;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can share the file description.
+        // Release the object ranges before the corresponding gate.
+        if let Some(Some(files)) = self.objects.get() {
+            for file in files {
+                let _ = fcntl_range(file, F_OFD_SETLK, libc::F_UNLCK as _, 0, 0);
+            }
+        }
+        let _ = fcntl_range(&self.file, F_OFD_SETLK, libc::F_UNLCK as _, 0, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retiring_writer_only_blocks_reuse_of_its_own_names() -> Result<()> {
+        use std::sync::mpsc;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let legacy = OfdLock::lock(dir, "index-writer", 0)?;
+        assert!(IndexLock::try_lock(dir)?.is_none());
+        drop(legacy);
+
+        let names: Vec<_> = (2..=33).map(|n| [n; 33]).collect();
+        let retiring = IndexLock::try_lock(dir)?.unwrap();
+        assert!(IndexLock::try_lock(dir)?.is_none());
+        assert!(!retiring.defer(&names[..7]));
+        assert!(retiring.defer(&names));
+        assert!(OfdLock::try_lock(dir, "index-writer", 0)?.is_none());
+        assert!(OfdLock::try_lock(dir, "index-objects-3", IndexLock::offset(&[3; 32]))?.is_none());
+        assert!(IndexLock::try_lock(dir)?.is_none());
+        let mut next = IndexLock::lock(dir)?.0;
+        assert!(IndexLock::try_lock(dir)?.is_none());
+        for digest in [[0; 32], [1; 32], [34; 32]] {
+            next.protect(&digest)?;
+        }
+        assert!(next.overlapping);
+        let (ready, about_to_publish) = mpsc::sync_channel(0);
+        let (notify, published) = mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.send(()).unwrap();
+                next.protect(&[2; 32]).unwrap();
+                assert!(!next.overlapping);
+                notify.send(()).unwrap();
+            });
+            about_to_publish.recv().unwrap();
+            let conflict = published.recv_timeout(Duration::from_millis(50));
+            drop(retiring);
+            assert_eq!(conflict, Err(mpsc::RecvTimeoutError::Timeout));
+            published.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        assert!(OfdLock::try_lock(dir, "index-writer", 0)?.is_none());
+        drop(next);
+        assert!(OfdLock::try_lock(dir, "index-writer", 0)?.is_some());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_retirements_are_bounded_and_cannot_overlap_names() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let a = IndexLock::lock(tmp.path())?.0;
+        let files: Vec<_> = (10..=100).map(|n| [n; 33]).collect();
+        assert!(a.defer(&files[..30]));
+        let b = IndexLock::lock(tmp.path())?.0;
+        assert!(!b.defer(&files[..30]));
+        drop(b);
+        let b = IndexLock::lock(tmp.path())?.0;
+        assert!(b.defer(&files[30..60]));
+        let c = IndexLock::lock(tmp.path())?.0;
+        assert!(!c.defer(&files[60..]));
+        drop(a);
+        assert!(c.defer(&files[60..]));
+        assert!(OfdLock::try_lock(tmp.path(), "index-writer", 0)?.is_none());
+        drop(b);
+        drop(c);
+        assert!(OfdLock::try_lock(tmp.path(), "index-writer", 0)?.is_some());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_retirements_use_fixed_pools_or_keep_the_writer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let files: Vec<_> = (0..8192u32)
+            .map(|n| {
+                let mut name = [0; 33];
+                name[..32].copy_from_slice(blake3::hash(&n.to_le_bytes()).as_bytes());
+                name[32] = (n % 2) as u8;
+                name
+            })
+            .collect();
+        let holder = IndexLock::lock(dir.path())?.0;
+        assert!(holder.defer(&files));
+        let mut next = IndexLock::lock(dir.path())?.0;
+        next.protect(&[0; 32])?;
+        for file in files.iter().step_by(79) {
+            let key = file.first_chunk::<32>().unwrap();
+            let pool = format!("index-objects-{}", IndexLock::pool(key));
+            assert!(OfdLock::try_lock(dir.path(), &pool, IndexLock::offset(key))?.is_none());
+        }
+        drop(holder);
+        next.protect(files.last().unwrap().first_chunk().unwrap())?;
+        drop(next);
+        let locks = dir.path().join("locks");
+        assert_eq!(fs::read_dir(&locks)?.count(), 1 + IndexLock::POOLS);
+
+        // A single unavailable pool leaves the writer exclusive even
+        // after committing the removal of thousands of object rows.
+        let dir = tempfile::tempdir()?;
+        let holder = IndexLock::lock(dir.path())?.0;
+        fs::create_dir(dir.path().join("locks/index-objects-7.lock"))?;
+        assert!(!holder.defer(&files));
+        assert!(IndexLock::try_lock(dir.path())?.is_none());
+        assert!(OfdLock::try_lock(dir.path(), "index-writer", 0)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn cold_and_warm_lock_opens_use_the_same_file_with_independent_owners() {

@@ -782,6 +782,95 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn equal_pids_can_hold_independent_snapshots_across_namespaces() -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+
+        if std::env::var_os("JATO_TEST_PID_NAMESPACES").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+        {
+            return Ok(());
+        }
+        if let Some(path) = std::env::var_os("JATO_TEST_SNAPSHOT") {
+            assert_eq!(std::process::id(), 1);
+            let env = Env::open(Path::new(&path), Geometry::default())?;
+            let ro = env.begin_ro()?;
+            let db = ro.open_db("snapshots")?;
+            assert_eq!(ro.get(db, b"key")?, Some(&b"old"[..]));
+            println!("snapshot open");
+            std::io::stdout().flush()?;
+            let mut action = [0];
+            std::io::stdin().read_exact(&mut action)?;
+            if action[0] == b'x' {
+                // SAFETY: exit this test subprocess without cleaning its reader.
+                unsafe { libc::_exit(0) }
+            }
+            assert_eq!(ro.get(db, b"key")?, Some(&b"old"[..]));
+            drop(ro);
+            assert_eq!(env.begin_ro()?.get(db, b"key")?, Some(&b"new"[..]));
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index-v3.mdbx");
+        let env = Env::open(&path, Geometry::default())?;
+        let mut writer = env.begin_rw()?;
+        let db = writer.open_or_create_db("snapshots")?;
+        writer.put(db, b"key", b"old")?;
+        writer.commit()?;
+        let launch = || -> Result<_> {
+            let mut child = Command::new("unshare")
+                .args([
+                    "--user",
+                    "--map-current-user",
+                    "--pid",
+                    "--fork",
+                    "--mount-proc",
+                ])
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "mdbx::tests::equal_pids_can_hold_independent_snapshots_across_namespaces",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("JATO_TEST_SNAPSHOT", &path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut out = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            while !line.ends_with("snapshot open\n") {
+                line.clear();
+                if out.read_line(&mut line)? == 0 {
+                    anyhow::bail!("snapshot client exited early: {}", child.wait()?);
+                }
+            }
+            child.stdout = Some(out.into_inner());
+            Ok(child)
+        };
+        let mut first = launch()?;
+        let mut second = launch()?;
+        // A replacement PID 1 can take the abandoned lock byte before
+        // any surviving client has done a dead-reader check.
+        first.stdin.take().unwrap().write_all(b"x")?;
+        assert!(first.wait()?.success());
+        let mut replacement = launch()?;
+        let mut writer = env.begin_rw()?;
+        writer.put(db, b"key", b"new")?;
+        writer.commit()?;
+        assert_eq!(env.reader_check(), 0);
+        replacement.stdin.take().unwrap().write_all(b"x")?;
+        assert!(replacement.wait()?.success());
+        assert_eq!(env.reader_check(), 1);
+        second.stdin.take().unwrap().write_all(b"r")?;
+        assert!(second.wait_with_output()?.status.success());
+        assert_eq!(env.reader_check(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_closing_index_is_still_in_use_until_native_close_finishes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index-v3.mdbx");

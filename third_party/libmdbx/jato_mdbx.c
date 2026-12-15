@@ -34,7 +34,19 @@
  *   The kind of a mutex is kept in the lock file by the process that made
  *   it, the first to open the index while nobody else has it open. A
  *   process built this way still follows the older kind in a lock file it
- *   found in use, and the reverse. */
+ *   found in use, and the reverse.
+ *
+ *   On Linux two writable environments can also see the same getpid().
+ *   A process used to get EAGAIN taking its data file byte, or could
+ *   confuse a peer's reader slot with its own. Keep env->pid for fork
+ *   checks. Use env->lock_pid for data and reader lock bytes and reader
+ *   slots. The exclusive opener owns all bytes until downgrade. A shared
+ *   opener claims a free byte above the range older clients use before
+ *   it can register a reader. Clear abandoned slots on first registration
+ *   under the reader mutex and exclusive locks on both bytes, before
+ *   reusing a crashed reader's ID. Reader checks still consult the kernel
+ *   on the corresponding byte, including for older clients. No change
+ *   to the on-disk formats or to the mutex protocol. */
 #include "mdbx.h"
 #include <stddef.h>
 #include <stdint.h>

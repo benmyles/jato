@@ -4396,6 +4396,7 @@ struct MDBX_env {
   unsigned max_readers;                         /* size of the reader table */
   MDBX_dbi max_dbi;                             /* size of the DB table */
   uint32_t pid;                                 /* process ID of this env */
+  uint32_t lock_pid; /* Jato: owner in the data and reader locks, local pid is still used for fork checks */
   osal_thread_key_t me_txkey;                   /* thread-key for readers */
   struct {                                      /* path to the DB files */
     pathchar_t *lck, *dxb, *specified;
@@ -10168,7 +10169,7 @@ static int env_info_snap(const MDBX_env *env, const MDBX_txn *txn, MDBX_envinfo 
         const txnid_t txnid = safe64_read(&lck->rdt[i].txnid);
         if (overall_latter_reader_txnid > txnid)
           overall_latter_reader_txnid = txnid;
-        if (pid == env->pid && self_latter_reader_txnid > txnid)
+        if (pid == env->lock_pid && self_latter_reader_txnid > txnid)
           self_latter_reader_txnid = txnid;
       }
     }
@@ -10260,7 +10261,7 @@ __cold int mdbx_preopen_snapinfoW(const wchar_t *pathname, MDBX_envinfo *out, si
 
   MDBX_env env;
   memset(&env, 0, sizeof(env));
-  env.pid = osal_getpid();
+  env.lock_pid = env.pid = osal_getpid();
   if (unlikely(!is_powerof2(globals.sys_pagesize) || globals.sys_pagesize < MDBX_MIN_PAGESIZE)) {
     ERROR("unsuitable system pagesize %u", globals.sys_pagesize);
     return LOG_IFERR(MDBX_INCOMPATIBLE);
@@ -10635,7 +10636,7 @@ __cold int mdbx_env_set_geometry(MDBX_env *env, intptr_t size_lower, intptr_t si
         const reader_slot_t *const begin = env->lck_mmap.lck->rdt;
         const reader_slot_t *const end = begin + atomic_load32(&env->lck_mmap.lck->rdt_length, mo_AcquireRelease);
         for (const reader_slot_t *reader = begin; reader < end; ++reader) {
-          if (reader->pid.weak == env->pid && reader->tid.weak != CurrentTid) {
+          if (reader->pid.weak == env->lock_pid && reader->tid.weak != CurrentTid) {
             /* At least one thread may don't use SRWL */
             rc = MDBX_EPERM;
             break;
@@ -10881,9 +10882,9 @@ __cold int mdbx_thread_register(const MDBX_env *env) {
   eASSERT(env, (env->flags & (MDBX_NOSTICKYTHREADS | ENV_TXKEY)) == ENV_TXKEY);
   reader_slot_t *r = thread_rthc_get(env->me_txkey);
   if (unlikely(r != nullptr)) {
-    eASSERT(env, r->pid.weak == env->pid);
+    eASSERT(env, r->pid.weak == env->lock_pid);
     eASSERT(env, r->tid.weak == osal_thread_self());
-    if (unlikely(r->pid.weak != env->pid))
+    if (unlikely(r->pid.weak != env->lock_pid))
       return LOG_IFERR(MDBX_BAD_RSLOT);
     return MDBX_RESULT_TRUE /* already registered */;
   }
@@ -10909,8 +10910,8 @@ __cold int mdbx_thread_unregister(const MDBX_env *env) {
   if (unlikely(r == nullptr))
     return MDBX_RESULT_TRUE /* not registered */;
 
-  eASSERT(env, r->pid.weak == env->pid);
-  if (unlikely(r->pid.weak != env->pid || r->tid.weak != osal_thread_self()))
+  eASSERT(env, r->pid.weak == env->lock_pid);
+  if (unlikely(r->pid.weak != env->lock_pid || r->tid.weak != osal_thread_self()))
     return LOG_IFERR(MDBX_BAD_RSLOT);
 
   eASSERT(env, r->txnid.weak >= SAFE64_INVALID_THRESHOLD);
@@ -19900,7 +19901,7 @@ __cold int dxb_resize(MDBX_env *const env, const pgno_t used_pgno, const pgno_t 
         const size_t snap_nreaders = atomic_load32(&lck->rdt_length, mo_AcquireRelease);
         eASSERT(env, mode == explicit_resize);
         for (size_t i = 0; i < snap_nreaders; ++i) {
-          if (lck->rdt[i].pid.weak == env->pid && lck->rdt[i].tid.weak != osal_thread_self()) {
+          if (lck->rdt[i].pid.weak == env->lock_pid && lck->rdt[i].tid.weak != osal_thread_self()) {
             /* the base address of the mapping can't be changed since
              * the other reader thread from this process exists. */
             lck_rdt_unlock(env);
@@ -21329,7 +21330,7 @@ __cold int env_open(MDBX_env *env, mdbx_mode_t mode) {
    * при этом для записи мета требуется отдельный не-overlapped дескриптор.
    */
 
-  env->pid = osal_getpid();
+  env->lock_pid = env->pid = osal_getpid();
   int rc = osal_openfile((env->flags & MDBX_RDONLY) ? MDBX_OPEN_DXB_READ : MDBX_OPEN_DXB_LAZY, env, env->pathname.dxb,
                          &env->lazy_fd, mode);
   if (unlikely(rc != MDBX_SUCCESS))
@@ -24647,16 +24648,16 @@ int osal_lockfile(mdbx_filehandle_t fd, bool wait) {
 
 int lck_rpid_set(MDBX_env *env) {
   assert(env->lck_mmap.fd != INVALID_HANDLE_VALUE);
-  assert(env->pid > 0);
+  assert(env->lock_pid > 0);
   if (unlikely(osal_getpid() != env->pid))
     return MDBX_PANIC;
-  return lck_op(env->lck_mmap.fd, op_setlk, F_WRLCK, env->pid, 1);
+  return lck_op(env->lck_mmap.fd, op_setlk, F_WRLCK, env->lock_pid, 1);
 }
 
 int lck_rpid_clear(MDBX_env *env) {
   assert(env->lck_mmap.fd != INVALID_HANDLE_VALUE);
-  assert(env->pid > 0);
-  return lck_op(env->lck_mmap.fd, op_setlk, F_UNLCK, env->pid, 1);
+  assert(env->lock_pid > 0);
+  return lck_op(env->lck_mmap.fd, op_setlk, F_UNLCK, env->lock_pid, 1);
 }
 
 int lck_rpid_check(MDBX_env *env, uint32_t pid) {
@@ -24764,6 +24765,14 @@ __cold int lck_seize(MDBX_env *env) {
     choice_fcntl();
 #endif /* MDBX_USE_OFDLOCKS */
 
+#if defined(JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES) && defined(__linux__)
+  /* Jato opens writable environments. Give each one a lock byte above
+   * the range used by older clients. The exclusive opener already owns
+   * all data bytes and keeps this one on downgrade. */
+  if (!(env->flags & MDBX_RDONLY))
+    env->lock_pid = UINT32_C(0x40000000) | (env->pid & UINT32_C(0x1fffffff));
+#endif
+
   if (env->lck_mmap.fd == INVALID_HANDLE_VALUE) {
     /* LY: without-lck mode (e.g. exclusive or on read-only filesystem) */
     rc = lck_setlk_with3retries(env->lazy_fd, (env->flags & MDBX_RDONLY) ? F_RDLCK : F_WRLCK, 0, OFF_T_MAX);
@@ -24852,7 +24861,24 @@ retry:
   }
 
   /* Lock against another process operating in without-lck or exclusive mode. */
-  rc = lck_setlk_with3retries(env->lazy_fd, (env->flags & MDBX_RDONLY) ? F_RDLCK : F_WRLCK, env->pid, 1);
+#if defined(JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES) && defined(__linux__)
+  if (!(env->flags & MDBX_RDONLY)) {
+    /* Equal local PIDs are common across containers. The data lock itself
+     * allocates a distinct owner before the reader table becomes visible.
+     * The bounded probe visits distinct offsets. No lock is borrowed. */
+    for (unsigned n = 0; n < 1024; ++n) {
+      const uint32_t id = UINT32_C(0x40000000) | ((env->pid + n * UINT32_C(0x9e3779b9)) & UINT32_C(0x1fffffff));
+      rc = lck_op(env->lazy_fd, op_setlk, F_WRLCK, id, 1);
+      if (rc == MDBX_SUCCESS) {
+        env->lock_pid = id;
+        break;
+      }
+      if (rc != EAGAIN && rc != EACCES)
+        break;
+    }
+  } else
+#endif
+    rc = lck_setlk_with3retries(env->lazy_fd, (env->flags & MDBX_RDONLY) ? F_RDLCK : F_WRLCK, env->lock_pid, 1);
   if (rc != MDBX_SUCCESS) {
     ERROR("%s, err %u", "lock-against-without-lck", rc);
     eASSERT(env, MDBX_IS_ERROR(rc));
@@ -24870,9 +24896,9 @@ int lck_downgrade(MDBX_env *env) {
 
   int rc = MDBX_SUCCESS;
   if ((env->flags & MDBX_EXCLUSIVE) == 0) {
-    rc = lck_op(env->lazy_fd, op_setlk, F_UNLCK, 0, env->pid);
+    rc = lck_op(env->lazy_fd, op_setlk, F_UNLCK, 0, env->lock_pid);
     if (rc == MDBX_SUCCESS)
-      rc = lck_op(env->lazy_fd, op_setlk, F_UNLCK, env->pid + 1, OFF_T_MAX - env->pid - 1);
+      rc = lck_op(env->lazy_fd, op_setlk, F_UNLCK, env->lock_pid + 1, OFF_T_MAX - env->lock_pid - 1);
   }
   if (rc == MDBX_SUCCESS)
     rc = lck_setlk_with3retries(env->lck_mmap.fd, F_RDLCK, 0, 1);
@@ -24891,10 +24917,10 @@ int lck_upgrade(MDBX_env *env, bool dont_wait) {
   const int cmd = dont_wait ? op_setlk : op_setlkw;
   int rc = lck_op(env->lck_mmap.fd, cmd, F_WRLCK, 0, 1);
   if (rc == MDBX_SUCCESS && (env->flags & MDBX_EXCLUSIVE) == 0) {
-    rc = (env->pid > 1) ? lck_op(env->lazy_fd, cmd, F_WRLCK, 0, env->pid - 1) : MDBX_SUCCESS;
+    rc = (env->lock_pid > 1) ? lck_op(env->lazy_fd, cmd, F_WRLCK, 0, env->lock_pid - 1) : MDBX_SUCCESS;
     if (rc == MDBX_SUCCESS) {
-      rc = lck_op(env->lazy_fd, cmd, F_WRLCK, env->pid + 1, OFF_T_MAX - env->pid - 1);
-      if (rc != MDBX_SUCCESS && env->pid > 1 && lck_setlk_with3retries(env->lazy_fd, F_UNLCK, 0, env->pid - 1))
+      rc = lck_op(env->lazy_fd, cmd, F_WRLCK, env->lock_pid + 1, OFF_T_MAX - env->lock_pid - 1);
+      if (rc != MDBX_SUCCESS && env->lock_pid > 1 && lck_setlk_with3retries(env->lazy_fd, F_UNLCK, 0, env->lock_pid - 1))
         rc = MDBX_PANIC;
     }
     if (rc != MDBX_SUCCESS && lck_setlk_with3retries(env->lck_mmap.fd, F_RDLCK, 0, 1))
@@ -24998,7 +25024,7 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const uint32
     if (op_setlk == F_SETLK && inprocess_neighbor && rc == MDBX_SUCCESS) {
       /* restore file-lock */
       rc = lck_op(inprocess_neighbor->lazy_fd, F_SETLKW, (inprocess_neighbor->flags & MDBX_RDONLY) ? F_RDLCK : F_WRLCK,
-                  (inprocess_neighbor->flags & MDBX_EXCLUSIVE) ? 0 : inprocess_neighbor->pid,
+                  (inprocess_neighbor->flags & MDBX_EXCLUSIVE) ? 0 : inprocess_neighbor->lock_pid,
                   (inprocess_neighbor->flags & MDBX_EXCLUSIVE) ? OFF_T_MAX : 1);
     }
   }
@@ -27103,13 +27129,29 @@ bsr_t mvcc_bind_slot(MDBX_env *env) {
     return result;
   }
 
-  if (unlikely(env->registered_reader_pid != env->pid)) {
+  if (unlikely(env->registered_reader_pid != env->lock_pid)) {
     result.err = lck_rpid_set(env);
     if (unlikely(result.err != MDBX_SUCCESS)) {
       lck_rdt_unlock(env);
       return result;
     }
-    env->registered_reader_pid = env->pid;
+#if defined(JATO_MDBX_LOCKS_ACROSS_PID_NAMESPACES) && defined(__linux__)
+    /* A replacement container can reuse an abandoned byte immediately.
+     * We hold the data and liveness bytes exclusively, under the reader
+     * table mutex, before registering our first reader. Any slot already
+     * naming that byte belonged to its previous owner. Without this step
+     * the new liveness lock would keep a dead snapshot pinned. */
+    if (!(env->flags & MDBX_RDONLY)) {
+      const size_t end = env->lck->rdt_length.weak;
+      for (size_t i = 0; i < end; ++i) {
+        if (atomic_load32(&env->lck->rdt[i].pid, mo_Relaxed) == env->lock_pid) {
+          atomic_store32(&env->lck->rdt[i].pid, 0, mo_Relaxed);
+          atomic_store32(&env->lck->rdt_refresh_flag, true, mo_AcquireRelease);
+        }
+      }
+    }
+#endif
+    env->registered_reader_pid = env->lock_pid;
   }
 
   result.err = MDBX_SUCCESS;
@@ -27142,11 +27184,11 @@ bsr_t mvcc_bind_slot(MDBX_env *env) {
   if (slot == nreaders)
     env->lck->rdt_length.weak = (uint32_t)++nreaders;
   result.rslot->tid.weak = (env->flags & MDBX_NOSTICKYTHREADS) ? 0 : osal_thread_self();
-  atomic_store32(&result.rslot->pid, env->pid, mo_AcquireRelease);
+  atomic_store32(&result.rslot->pid, env->lock_pid, mo_AcquireRelease);
   lck_rdt_unlock(env);
 
   if (likely(env->flags & ENV_TXKEY)) {
-    eASSERT(env, env->registered_reader_pid == env->pid);
+    eASSERT(env, env->registered_reader_pid == env->lock_pid);
     thread_rthc_set(env->me_txkey, result.rslot);
   }
   return result;
@@ -27234,7 +27276,7 @@ pgno_t mvcc_largest_this(MDBX_env *env, pgno_t largest) {
     const size_t snap_nreaders = atomic_load32(&lck->rdt_length, mo_AcquireRelease);
     for (size_t i = 0; i < snap_nreaders; ++i) {
     retry:
-      if (atomic_load32(&lck->rdt[i].pid, mo_AcquireRelease) == env->pid) {
+      if (atomic_load32(&lck->rdt[i].pid, mo_AcquireRelease) == env->lock_pid) {
         /* jitter4testing(true); */
         const pgno_t snap_pages = atomic_load32(&lck->rdt[i].snapshot_pages_used, mo_Relaxed);
         const txnid_t snap_txnid = safe64_read(&lck->rdt[i].txnid);
@@ -27313,7 +27355,7 @@ __cold int mvcc_cleanup_dead(MDBX_env *env, int rdt_locked, int *dead) {
     const uint32_t pid = atomic_load32(&lck->rdt[i].pid, mo_AcquireRelease);
     if (pid == 0)
       continue /* skip empty */;
-    if (pid == env->pid)
+    if (pid == env->lock_pid)
       continue /* skip self */;
     if (!pid_insert(pids, pid))
       continue /* such pid already processed */;
@@ -34074,9 +34116,9 @@ __cold void rthc_thread_dtor(void *rthc) {
           "current-pid %i",
           osal_thread_self(), __Wpedantic_format_voidptr(reader), i, __Wpedantic_format_voidptr(begin),
           __Wpedantic_format_voidptr(end), (int)(reader - begin), reader->pid.weak, current_pid);
-    if (atomic_load32(&reader->pid, mo_Relaxed) == current_pid) {
+    if (atomic_load32(&reader->pid, mo_Relaxed) == env->lock_pid) {
       TRACE("==== thread 0x%" PRIxPTR ", rthc %p, cleanup", osal_thread_self(), __Wpedantic_format_voidptr(reader));
-      (void)atomic_cas32(&reader->pid, current_pid, 0);
+      (void)atomic_cas32(&reader->pid, env->lock_pid, 0);
       atomic_store32(&env->lck->rdt_refresh_flag, true, mo_Relaxed);
     }
   }
@@ -34169,7 +34211,7 @@ __cold static int rthc_drown(MDBX_env *const env) {
             __Wpedantic_format_voidptr(end), current_pid);
       bool cleaned = false;
       for (reader_slot_t *r = begin; r < end; ++r) {
-        if (atomic_load32(&r->pid, mo_Relaxed) == current_pid) {
+        if (atomic_load32(&r->pid, mo_Relaxed) == env->lock_pid) {
           atomic_store32(&r->pid, 0, mo_AcquireRelease);
           TRACE("== cleanup %p", __Wpedantic_format_voidptr(r));
           cleaned = true;
@@ -34184,7 +34226,7 @@ __cold static int rthc_drown(MDBX_env *const env) {
     }
   }
   int err = lck_destroy(env, inprocess_neighbor, current_pid);
-  env->pid = 0;
+  env->lock_pid = env->pid = 0;
   return rc ? rc : err;
 }
 
@@ -34316,8 +34358,8 @@ __cold void rthc_dtor(const uint32_t current_pid) {
             "rthc-pid %i, current-pid %i",
             i, (uintptr_t)env->me_txkey, __Wpedantic_format_voidptr(begin), __Wpedantic_format_voidptr(end),
             __Wpedantic_format_voidptr(reader), (int)(reader - begin), reader->pid.weak, current_pid);
-      if (atomic_load32(&reader->pid, mo_Relaxed) == current_pid) {
-        (void)atomic_cas32(&reader->pid, current_pid, 0);
+      if (atomic_load32(&reader->pid, mo_Relaxed) == env->lock_pid) {
+        (void)atomic_cas32(&reader->pid, env->lock_pid, 0);
         TRACE("== cleanup %p", __Wpedantic_format_voidptr(reader));
         cleaned = true;
       }
@@ -36601,7 +36643,7 @@ int txn_renew(MDBX_txn *txn, unsigned flags) {
           thread_rthc_set(env->me_txkey, nullptr);
           r = nullptr;
         } else {
-          eASSERT(env, r->pid.weak == env->pid);
+          eASSERT(env, r->pid.weak == env->lock_pid);
           eASSERT(env, r->tid.weak == osal_thread_self());
         }
       }
@@ -36610,7 +36652,7 @@ int txn_renew(MDBX_txn *txn, unsigned flags) {
     }
 
     if (likely(r)) {
-      if (unlikely(r->pid.weak != env->pid || r->txnid.weak < SAFE64_INVALID_THRESHOLD))
+      if (unlikely(r->pid.weak != env->lock_pid || r->txnid.weak < SAFE64_INVALID_THRESHOLD))
         return MDBX_BAD_RSLOT;
     } else if (env->lck_mmap.lck) {
       bsr_t brs = mvcc_bind_slot(env);
@@ -36650,7 +36692,7 @@ int txn_renew(MDBX_txn *txn, unsigned flags) {
         atomic_store64(&r->snapshot_pages_retired, unaligned_peek_u64_volatile(4, head.ptr_v->pages_retired),
                        mo_Relaxed);
         safe64_write(&r->txnid, head.txnid);
-        eASSERT(env, r->pid.weak == osal_getpid());
+        eASSERT(env, r->pid.weak == env->lock_pid);
         eASSERT(env, r->tid.weak == ((env->flags & MDBX_NOSTICKYTHREADS) ? 0 : osal_thread_self()));
         eASSERT(env, r->txnid.weak == head.txnid ||
                          (r->txnid.weak >= SAFE64_INVALID_THRESHOLD && head.txnid < env->lck->cached_oldest.weak));
@@ -36723,7 +36765,7 @@ int txn_renew(MDBX_txn *txn, unsigned flags) {
     if (lck && (env->flags & MDBX_NOSTICKYTHREADS) == 0 && (globals.runtime_flags & MDBX_DBG_LEGACY_OVERLAP) == 0) {
       const size_t snap_nreaders = atomic_load32(&lck->rdt_length, mo_AcquireRelease);
       for (size_t i = 0; i < snap_nreaders; ++i) {
-        if (atomic_load32(&lck->rdt[i].pid, mo_Relaxed) == env->pid &&
+        if (atomic_load32(&lck->rdt[i].pid, mo_Relaxed) == env->lock_pid &&
             unlikely(atomic_load64(&lck->rdt[i].tid, mo_Relaxed) == tid)) {
           const txnid_t txnid = safe64_read(&lck->rdt[i].txnid);
           if (txnid >= MIN_TXNID && txnid <= MAX_TXNID)
@@ -36996,7 +37038,7 @@ int txn_end(MDBX_txn *txn, unsigned mode) {
   if (txn->flags & MDBX_TXN_RDONLY) {
     if (txn->to.reader) {
       reader_slot_t *slot = txn->to.reader;
-      eASSERT(env, slot->pid.weak == env->pid);
+      eASSERT(env, slot->pid.weak == env->lock_pid);
       if (likely(!(txn->flags & MDBX_TXN_FINISHED))) {
         if (likely((txn->flags & MDBX_TXN_PARKED) == 0)) {
           ENSURE(env, txn->txnid >=
@@ -37017,7 +37059,7 @@ int txn_end(MDBX_txn *txn, unsigned mode) {
         safe64_reset(&slot->txnid, true);
         atomic_store32(&env->lck->rdt_refresh_flag, true, mo_Relaxed);
       } else {
-        eASSERT(env, slot->pid.weak == env->pid);
+        eASSERT(env, slot->pid.weak == env->lock_pid);
         eASSERT(env, slot->txnid.weak >= SAFE64_INVALID_THRESHOLD);
       }
       if (mode & TXN_END_SLOT) {
@@ -37151,8 +37193,8 @@ int txn_park(MDBX_txn *txn, bool autounpark) {
   const uint32_t pid = atomic_load32(&rslot->pid, mo_Relaxed);
   const uint64_t tid = atomic_load64(&rslot->tid, mo_Relaxed);
   const uint64_t txnid = atomic_load64(&rslot->txnid, mo_Relaxed);
-  if (unlikely(pid != txn->env->pid)) {
-    ERROR("unexpected pid %u%s%u", pid, " != must ", txn->env->pid);
+  if (unlikely(pid != txn->env->lock_pid)) {
+    ERROR("unexpected pid %u%s%u", pid, " != must ", txn->env->lock_pid);
     return MDBX_PROBLEM;
   }
   if (unlikely(tid != txn->owner || txnid != txn->txnid)) {
@@ -37177,8 +37219,8 @@ int txn_unpark(MDBX_txn *txn) {
     const uint32_t pid = atomic_load32(&rslot->pid, mo_Relaxed);
     uint64_t tid = safe64_read(&rslot->tid);
     uint64_t txnid = safe64_read(&rslot->txnid);
-    if (unlikely(pid != txn->env->pid)) {
-      ERROR("unexpected pid %u%s%u", pid, " != expected ", txn->env->pid);
+    if (unlikely(pid != txn->env->lock_pid)) {
+      ERROR("unexpected pid %u%s%u", pid, " != expected ", txn->env->lock_pid);
       return MDBX_PROBLEM;
     }
     if (unlikely(tid == MDBX_TID_TXN_OUSTED || txnid >= SAFE64_INVALID_THRESHOLD))

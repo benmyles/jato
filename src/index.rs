@@ -14,7 +14,7 @@
 #[cfg(test)]
 use crate::cas::object_path;
 use crate::mdbx::{Dbi, Env, Geometry, RoTxn, RwTxn};
-use crate::ofd_lock::OfdLock;
+use crate::ofd_lock::{IndexLock, OfdLock};
 use crate::scan::Digest;
 use crate::target_cleanup::Directory;
 use anyhow::{Context, Result};
@@ -148,7 +148,7 @@ pub fn open_index(dir: &Path) -> Result<(Env, Tables)> {
 /// timing only after releasing both so the log itself cannot stall writers.
 pub struct WriteGuard<'env> {
     pub tx: RwTxn<'env>,
-    ofd: OfdLock,
+    ofd: IndexLock,
     timing: WriterTiming,
 }
 
@@ -211,11 +211,7 @@ impl WriterPeaks {
             self.phases = sample.phases;
             self.commit = sample.commit;
             self.sync = sample.sync;
-            self.unlink = sample
-                .removals
-                .as_ref()
-                .map(|(variants, capacity)| variants.unlink_time + capacity.unlink_time)
-                .unwrap_or_default();
+            self.unlink = sample.held_unlink();
         }
     }
 }
@@ -280,9 +276,21 @@ struct WriterTiming {
     sync_error: Option<anyhow::Error>,
     commit: Duration,
     released: Option<Instant>,
+    deferred_unlinks: u64,
+    deferred_time: Duration,
     deferred_closes: usize,
     close_time: Duration,
     removals: Option<(Removals, Removals)>,
+}
+
+impl WriterTiming {
+    fn held_unlink(&self) -> Duration {
+        self.removals
+            .as_ref()
+            .map_or(Duration::ZERO, |(variants, capacity)| {
+                variants.unlink_time + capacity.unlink_time - self.deferred_time
+            })
+    }
 }
 
 impl Drop for WriterTiming {
@@ -295,7 +303,8 @@ impl Drop for WriterTiming {
         {
             active.observe(self, wait, held);
         }
-        let slow = wait.max(held).max(self.close_time) >= Duration::from_secs(1);
+        let slow =
+            wait.max(held).max(self.deferred_time).max(self.close_time) >= Duration::from_secs(1);
         if !slow && self.sync_error.is_none() && std::env::var_os("JATO_LOG").is_none() {
             return;
         }
@@ -338,7 +347,7 @@ impl Drop for WriterTiming {
         }
         if let Some((variants, capacity)) = &self.removals {
             let detail = format!(
-                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={} max_entry_unlinks={} evict_rows={} evict_extra_rows={} evict_extended={} evict_extra_entries={}",
+                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={} max_entry_unlinks={} evict_rows={} evict_extra_rows={} evict_extended={} evict_extra_entries={} deferred_unlinks={} deferred_unlink_us={}",
                 self.operation,
                 variants.elapsed.as_micros(),
                 variants.entries,
@@ -351,7 +360,7 @@ impl Drop for WriterTiming {
                 } else {
                     0
                 },
-                (variants.unlink_time + capacity.unlink_time).as_micros(),
+                self.held_unlink().as_micros(),
                 self.deferred_closes,
                 self.close_time.as_micros(),
                 if self.committed {
@@ -367,6 +376,8 @@ impl Drop for WriterTiming {
                 } else {
                     0
                 },
+                self.deferred_unlinks,
+                self.deferred_time.as_micros(),
             );
             crate::command::log("index-trim", &detail);
             if slow {
@@ -385,13 +396,13 @@ impl Drop for WriterTiming {
 impl<'env> WriteGuard<'env> {
     pub fn begin(env: &'env Env, dir: &Path, operation: &'static str) -> Result<Self> {
         let requested = Instant::now();
-        let (ofd, contended) = OfdLock::lock_with_wait_hook(dir, "index-writer", 0, || {})?;
+        let (ofd, contended) = IndexLock::lock(dir)?;
         Self::acquired(env, ofd, operation, requested, contended)
     }
 
     pub fn try_begin(env: &'env Env, dir: &Path, operation: &'static str) -> Result<Option<Self>> {
         let requested = Instant::now();
-        let Some(ofd) = OfdLock::try_lock(dir, "index-writer", 0)? else {
+        let Some(ofd) = IndexLock::try_lock(dir)? else {
             return Ok(None);
         };
         Self::acquired(env, ofd, operation, requested, false).map(Some)
@@ -399,7 +410,7 @@ impl<'env> WriteGuard<'env> {
 
     fn acquired(
         env: &'env Env,
-        ofd: OfdLock,
+        ofd: IndexLock,
         operation: &'static str,
         requested: Instant,
         contended: bool,
@@ -425,6 +436,8 @@ impl<'env> WriteGuard<'env> {
             sync_error: None,
             commit: Duration::ZERO,
             released: None,
+            deferred_unlinks: 0,
+            deferred_time: Duration::ZERO,
             deferred_closes: 0,
             close_time: Duration::ZERO,
             removals: None,
@@ -446,6 +459,14 @@ impl<'env> WriteGuard<'env> {
     /// one's object claim time.
     pub fn begin_next_publication(&mut self) {
         self.timing.last = Instant::now();
+    }
+
+    /// A retiring batch holds only names it has removed from the
+    /// object table. Before a new row can be inserted or an unindexed
+    /// link claimed, drain any deletion of that same digest. A later
+    /// lookup of an existing row is then sufficient on its own.
+    pub fn protect_new(&mut self, digest: &Digest) -> Result<()> {
+        self.ofd.protect(digest)
     }
 
     pub fn can_append(&self) -> bool {
@@ -541,14 +562,9 @@ impl<'env> WriteGuard<'env> {
         // A publisher passes its rollback guard by value. On failure it must
         // clean up before a new writer can adopt any of the same files.
         let mut deferred = DeferredClose::default();
+        let mut handed_off = None;
         if committed.is_ok() {
             on_commit();
-            // No new writer can adopt these names until the OFD lease
-            // drops. An abort leaves all previously published files intact.
-            if let Some((variants, capacity)) = &mut timing.removals {
-                variants.unlink_committed(&mut deferred);
-                capacity.unlink_committed(&mut deferred);
-            }
             timing.committed = true;
             stamps.sync_if_due(force, |reason| {
                 timing.sync_reason = Some(reason);
@@ -560,16 +576,40 @@ impl<'env> WriteGuard<'env> {
                 timing.sync = sync.elapsed();
                 timing.sync_error.is_none()
             });
+            if let Some((variants, capacity)) = &mut timing.removals {
+                // No original name can be reused before commit. On Linux an
+                // automatic trim can pass the writer on after reserving the
+                // larger batch's names. Explicit cleanup remains exclusive.
+                let (first, last) = if variants.unlinks > capacity.unlinks {
+                    (capacity, variants)
+                } else {
+                    (variants, capacity)
+                };
+                first.unlink_committed(&mut deferred);
+                if matches!(timing.operation, "publish" | "remote_publish")
+                    && let Some(files) = &last.files
+                    && files.spill.is_none()
+                    && ofd.defer(&files.records)
+                {
+                    handed_off = Some(Instant::now());
+                }
+                last.unlink_committed(&mut deferred);
+                if handed_off.is_some() {
+                    timing.deferred_unlinks = last.unlinks;
+                    timing.deferred_time = last.unlink_time;
+                }
+            }
         } else {
             drop(on_commit);
         }
         drop(ofd);
-        let released = Instant::now();
+        let released = handed_off.unwrap_or_else(Instant::now);
         timing.released = Some(released);
         timing.deferred_closes = deferred.files.len();
         if timing.deferred_closes != 0 {
+            let closing = Instant::now();
             drop(deferred);
-            timing.close_time = released.elapsed();
+            timing.close_time = closing.elapsed();
         }
         if timing.committed {
             let wait = timing.acquired.duration_since(timing.requested);
@@ -603,7 +643,11 @@ impl<'env> WriteGuard<'env> {
                     Counter::index_evict_extra_entries,
                     capacity.evict_extra_entries,
                 );
-                micros(Counter::index_unlink_us, unlink);
+                micros(Counter::index_unlink_us, timing.held_unlink());
+                if timing.deferred_unlinks > 0 {
+                    count(Counter::index_deferred_unlinks, timing.deferred_unlinks);
+                    micros(Counter::index_deferred_unlink_us, timing.deferred_time);
+                }
                 micros(Counter::index_close_us, timing.close_time);
             }
             stamps.note_writer(
@@ -616,9 +660,7 @@ impl<'env> WriteGuard<'env> {
                     commit_us: timing.commit.as_micros() as u64,
                     syncs: u64::from(timing.sync_reason.is_some()),
                     sync_us: timing.sync.as_micros() as u64,
-                    unlink_us: timing.removals.as_ref().map_or(0, |(variants, capacity)| {
-                        (variants.unlink_time + capacity.unlink_time).as_micros() as u64
-                    }),
+                    unlink_us: timing.held_unlink().as_micros() as u64,
                 },
             );
             count(Counter::index_writes, 1);

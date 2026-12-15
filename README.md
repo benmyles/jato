@@ -6,6 +6,14 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Publishing while old files are removed in 0.22.141
+
+On Linux, a large group of files to delete can hold up unrelated compilers. After the index commit and any required sync, Jato can let the next writer in while the original process finishes deleting files. It reserves the object names first. A compiler publishing any of those names waits for the deletion to finish and checks its staged files again.
+
+At most two batches of 8 to 8,192 names can run this way. Eight fixed lock files spread the reservations across inodes. A larger batch, a pool with more than 2,048 reservations in one batch, limited descriptors, a failed reservation or an explicit collection keeps the writer through the deletions. Older Jato writers still wait for all the names. There is no background process.
+
+Containers sharing the same cache can open it even when Jato runs as process 1 in both. The kernel assigns exclusive use of each client’s lock byte. A replacement client can reuse an abandoned byte and retire its old snapshots without affecting live readers.
+
 ## Generated files and shared libraries in 0.22.140
 
 Jato checks each embedded observer library against its bytes in the executable before use. Concurrent processes sharing a cache stage their copies independently, including processes with the same process ID in separate containers. Jato replaces a damaged copy automatically.
@@ -955,7 +963,7 @@ Starting with 0.22.40, the **Writers** line in `jato stats` sums the time spent 
 
 Starting with 0.22.72, the JSON counters also sum the phases shown by the writer trace. The counters `index_begin_us`, `index_claim_us`, `index_check_us`, `index_insert_us`, `index_link_us` and `index_storage_us` cover transactions that report those phases. When an incoming result and an outgoing result share an object, the new result can take over the old reference in the same transaction. Each such transfer avoids two updates to the object row. `index_transferred` counts those transfers.
 
-The **Removal** line shows the number of file removal attempts (`index_unlinks`), time spent unlinking under the writer (`index_unlink_us`) and time spent closing files after releasing it (`index_close_us`). The JSON counter `index_trim_us` measures the remaining work to retire entries, excluding unlink time. In the per-command trace, `variants_us` and `capacity_us` include unlink time.
+The **Removal** line shows the number of file removal attempts (`index_unlinks`), time spent unlinking under the writer (`index_unlink_us`), the count and duration of attempts after passing the writer on (`index_deferred_unlinks`, `index_deferred_unlink_us`) and time spent closing files after release (`index_close_us`). The JSON counter `index_trim_us` measures the remaining work to retire entries, excluding unlink time. In the per-command trace, `variants_us` and `capacity_us` include unlink time.
 
 The **Sync** line counts attempts, forced attempts and failures. The corresponding JSON counters are `index_syncs`, `index_forced_syncs` and `index_sync_failures`. Zero counters can be absent. A failed steady sync leaves the committed transaction in place and makes the next writer retry the sync. The normal schedule is 128 commits or five seconds since the previous successful sync, whichever comes first on a commit.
 
@@ -981,7 +989,7 @@ Compiler plan refreshes, build script lookup updates and invalidations can share
 
 Starting with 0.22.81, a repeated build-script hit can leave the previous diagnostic lookup in place. Jato verifies the script and matches the output directory, recipe, manifest key and relocated standard output. A different script record clears the previous association before restoring files. An actual script run still invalidates it before execution.
 
-For publication, retirement and explicit garbage collection, `[index-trim]` breaks out time spent removing old variants of the same command (`variants_us`) and enforcing cache capacity (`capacity_us`). The two counts are `trimmed` and `evicted`. The `unlinks` attempts and their `unlink_us` time are included in those phases.
+For publication, retirement and explicit garbage collection, `[index-trim]` breaks out time spent removing old variants of the same command (`variants_us`) and enforcing cache capacity (`capacity_us`). The two counts are `trimmed` and `evicted`. Those phases include all `unlinks` attempts. The `unlink_us` time counts only removals under the writer. The subset `deferred_unlinks` takes `deferred_unlink_us` outside the writer, excluded from `held_us`.
 
 Starting with 0.22.78, `jato stats --json | jq .churn` groups capacity statistics by the same producers used in storage reports. Plain `jato stats` shows producers with evictions or repeat publications. Compare snapshots over the same interval. Each row has four cumulative counters.
 
@@ -1004,7 +1012,7 @@ When Jato replaces a saved compiler session, it publishes the new session and re
 
 Jato waits for the index transaction to commit before deleting files whose last reference went away. A rollback preserves the previous files. The writer keeps its lock until the names are gone so another build cannot claim the same file in the meantime.
 
-On Linux, Jato keeps a bounded number of old files open until it releases the writer lock. Other builds can publish while the kernel reclaims those files. With a soft limit of at least 1,024 descriptors, Jato keeps up to 64 files per write and stops at descriptor 512. With 256 to 1,023 descriptors, it keeps up to 16 and stops at descriptor 128. It skips this step below 256 and stops at the first open error. In `[index-trim]`, `deferred_closes` counts the handles and `close_us` measures their closing time after the lock was released. That time is separate from `held_us` and `unlink_us`.
+On Linux, Jato keeps a bounded number of old files open until it releases the writer lock. Other builds can publish while the kernel reclaims those files. With a soft limit of at least 1,024 descriptors, Jato keeps up to 64 files per write and stops at descriptor 512. With 256 to 1,023 descriptors, it keeps up to 16 and stops at descriptor 128. It skips this step below 256 and stops at the first open error. In `[index-trim]`, `deferred_closes` counts the handles and `close_us` measures their closing time after the lock was released. That time is separate from `held_us`, `unlink_us` and `deferred_unlink_us`.
 
 A whole build and the lookup that lets a different Cargo command start from it are published in the same transaction. Retiring the build also removes its lookup. This saves a second wait for the writer and closes a race in which a concurrent eviction could leave a lookup for a missing build.
 

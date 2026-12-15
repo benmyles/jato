@@ -1,5 +1,6 @@
 """Exercise publication and target locking with independent Cargo processes."""
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
 import os
@@ -37,7 +38,12 @@ def wait_until(predicate, why):
 def check(root, label):
     log = base / (root.name + "-" + label + ".log")
     cmd_env = dict(env, JATO_LOG=str(log), CARGO_TARGET_DIR=str(root / "target"))
-    proc = subprocess.run([jato, "check", "--lib"], cwd=root, env=cmd_env, capture_output=True, timeout=120)
+    cmd = [jato, "check", "--lib"]
+    if mode == "writers" and root.name in ("project1", "project3") and env.get("JATO_TEST_PID_NAMESPACES") == "1":
+        # Two clients see themselves as PID 1, alongside ordinary users of
+        # the same cache. Requires unprivileged user and mount namespaces.
+        cmd = ["unshare", "--user", "--map-current-user", "--pid", "--fork", "--mount-proc", *cmd]
+    proc = subprocess.run(cmd, cwd=root, env=cmd_env, capture_output=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
     return log.read_text()
 
@@ -72,6 +78,39 @@ def writers():
             shutil.rmtree(p / "target")
         for log in pool.map(lambda p: check(p, "restored"), roots):
             assert "[cargo] hit:" in log, log
+
+        # Model a committed eviction that has passed the writer on but
+        # holds reservations covering every new digest. Publication must
+        # hold byte 1 while waiting to reuse a name. Merely waiting for
+        # exclusive access to byte 0 without acquiring the gate is wrong.
+        with contextlib.ExitStack() as stack:
+            batch = stack.enter_context((base / "cache/locks/index-writer.lock").open("r+b"))
+            def region(kind, start, length):
+                return struct.pack("hhqqii", kind, os.SEEK_SET, start, length, 0, 0)
+
+            reserve = getattr(fcntl, "F_OFD_SETLK", 37)
+            fcntl.fcntl(batch, reserve, region(fcntl.F_RDLCK, 0, 1))
+            for i in range(8):
+                shard = stack.enter_context((base / f"cache/locks/index-objects-{i}.lock").open("a+b"))
+                fcntl.fcntl(shard, reserve, region(fcntl.F_WRLCK, 4, 0))
+            root = roots[1]
+            (root / "src/lib.rs").write_text("pub const N: u32 = 3;")
+            pending = pool.submit(check, root, "handoff")
+            log = base / (root.name + "-handoff.log")
+            def waiting():
+                if pending.done():
+                    raise AssertionError(pending.result())
+                if not log.exists() or f"[{root.name}] miss:" not in log.read_text():
+                    return False
+                info = fcntl.fcntl(batch, getattr(fcntl, "F_OFD_GETLK", 36),
+                                   region(fcntl.F_WRLCK, 1, 1))
+                return struct.unpack_from("h", info)[0] == fcntl.F_WRLCK
+
+            wait_until(waiting, "compiler did not reach the handoff")
+            assert f"[{root.name}] stored:" not in log.read_text()
+        assert f"[{root.name}] stored:" in pending.result()
+        shutil.rmtree(root / "target")
+        assert "[cargo] hit:" in check(root, "after-handoff")
 
 
 def targets():

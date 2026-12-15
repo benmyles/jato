@@ -3271,6 +3271,7 @@ impl Store {
                 }
                 row.refill(&mut wg.tx, &self.tables, &digest, size, stored, packed)?;
             } else {
+                wg.protect_new(&digest)?;
                 inserted.insert(&mut wg.tx, &self.tables, &digest, size, stored, packed)?;
                 charge += stored;
             }
@@ -6218,6 +6219,9 @@ impl Store {
         let mut placed = HashSet::with_capacity(entry.prepared.len());
         for object in &entry.prepared {
             let digest = object.digest;
+            // Check before validating our unindexed link. A retiring
+            // writer can still be unlinking that name after commit.
+            wg.protect_new(&digest)?;
             if object.claim(&wg.tx, &self.tables, guard)? {
                 placed.insert(digest);
             }
@@ -6303,6 +6307,12 @@ impl Store {
             if !output.private {
                 missing.push(*digest);
             } else {
+                // Indexed digests are never in a pending batch. Only
+                // protect unindexed files we are about to install and
+                // have not already claimed above.
+                if !placed.contains(digest) {
+                    wg.protect_new(digest)?;
+                }
                 // Eviction since the read snapshot can change the charge.
                 new_bytes = new_bytes.saturating_add(output.stored);
                 insert.push(i);
@@ -8557,6 +8567,57 @@ mod tests {
             assert_eq!(publish(&mut store, b'a', size)?, first);
         }
         assert_eq!(publish(&mut store, b'b', 81)?, second);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_published_replacement_finishes_its_unlinks_and_preserves_shared_objects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let recipe = [13; 32];
+        let mut prior = Vec::new();
+        let mut key = None;
+        for generation in [1u8, 2, 1] {
+            let mut record = Manifest {
+                detail: *blake3::hash(&detail).as_bytes(),
+                ..Default::default()
+            };
+            let mut staged = Vec::new();
+            let mut paths = Vec::new();
+            for i in 0..=8 {
+                let name = format!("result-{i}");
+                let src = dir.path().join(&name);
+                fs::write(&src, [i, generation * i].repeat(4096))?;
+                let file = store.stage(&src, &Roots::default())?;
+                paths.push(object_path(&store.dir, &file.digest, file.packed));
+                record.outputs.push(crate::manifest::Output {
+                    root: crate::roots::TARGET,
+                    path: name.into(),
+                    digest: file.digest,
+                    size: file.size,
+                    mode: file.mode,
+                    encoding: file.encoding,
+                });
+                staged.push(file);
+            }
+            let published = store
+                .commit("unit", &recipe, &record, &detail, 1, &mut staged)?
+                .unwrap();
+            assert_eq!(*key.get_or_insert(published), published);
+            assert!(paths.iter().all(|p| p.exists()));
+            for (i, path) in std::mem::replace(&mut prior, paths).iter().enumerate() {
+                assert_eq!(path.exists(), i == 0);
+            }
+        }
+        let counts = store.stats(false)?.counters;
+        assert_eq!(counts["index_unlinks"], 16);
+        assert_eq!(counts["index_deferred_unlinks"], 16);
+        assert_eq!(counts.get("index_unlink_us").copied().unwrap_or(0), 0);
+        store.retire(&key.unwrap());
+        assert!(prior.iter().all(|p| !p.exists()));
+        assert_eq!(store.stats(false)?.counters["index_deferred_unlinks"], 16);
         Ok(())
     }
 

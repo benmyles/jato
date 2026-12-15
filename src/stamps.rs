@@ -231,6 +231,8 @@ counters! {
     index_evict_extra_rows,
     index_evict_extended,
     index_evict_extra_entries,
+    index_deferred_unlinks,
+    index_deferred_unlink_us,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -1413,6 +1415,8 @@ mod tests {
         assert_eq!(counter_slot("index_evict_extra_rows"), Some(160));
         assert_eq!(counter_slot("index_evict_extended"), Some(161));
         assert_eq!(counter_slot("index_evict_extra_entries"), Some(162));
+        assert_eq!(counter_slot("index_deferred_unlinks"), Some(163));
+        assert_eq!(counter_slot("index_deferred_unlink_us"), Some(164));
         assert_eq!(
             &WRITERS[..16],
             &[

@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.141
+
+A shared cache spent 104 of 201 seconds of writer time deleting files during one capacity trim. After commit and required sync, reserve every digest in a bounded batch using Linux open file description locks. Retain a shared lock against older writers. Another writer can insert unrelated results, but must wait before adopting a reserved name, including a link prepared ahead of the transaction. Published rows never overlap those names. Probes and optional updates skip contention.
+
+One later batch took 23.3 s to remove 2,646 names under the writer. In three trials of two disjoint groups of randomized addresses on Linux, splitting locks across eight inodes cut median reservation time for the second group from 185 to 25 ms at 2,646 names and from 2,956 to 261 ms at 8,192 names (one-minute load 85 to 83). Fall back to serial removal when space for the reservations runs out.
+
+Measured on Fedora 44, Linux 7.3.4, EPYC 9354 with 64 logical CPUs, Btrfs on NVMe. A private Rust 1.100.1 test-profile harness without debug information alternated 20 pairs of runs with and without releasing the writer. Eight threads each made 14 transactions, testing 16 new names each time with 2 ms between transactions. Two transactions removed 640 files of 4 KiB each in ten pairs, or 2,646 files each with every fourth file 192 KiB in ten pairs. One-minute load ranged from 69 to 100 at the endpoints.
+
+Median p99 writer wait fell from 169.9 to 21.2 ms, lower in all 20 pairs. Elapsed time including final forced sync fell in 11 pairs. Its median fell from 188 to 115 ms for the smaller retirements and rose from 436 to 538 ms for the larger ones. Deleting in parallel can cost time even when unrelated writers get through sooner.
+
+Two containers both running Jato as process 1 exposed a second collision. One could lose the index at open with EAGAIN. On Linux assign writable clients independent data and reader lock bytes under the kernel’s file locks. Keep each real PID for fork checks. Replacing a crashed client immediately reproduced two abandoned snapshots where only one should remain. Reclaim the previous owner's slots before registering the replacement. The test leaves a peer reading an older snapshot throughout and then verifies the new value.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 396 unit tests, 439 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.140
 
 Concurrent library installations could overwrite another process's staging file in a shared cache. An equal-length damaged library also passed verification. Both cases failed in tests for the old code. Verify the embedded bytes with a bounded read, then use an independent staging file and rename. An open reader keeps the old inode.
