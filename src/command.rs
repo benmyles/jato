@@ -3992,13 +3992,39 @@ pub fn start_from_cached(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
-    mut cache: Option<&mut LookupCache>,
+    cache: Option<&mut LookupCache>,
 ) -> Option<Start> {
     if env::var_os("JATO_NEAR").is_some_and(|v| v == "0") {
         return None;
     }
-    let time = Some(restore_time(&job.roots, cache.as_deref())?);
     let begun = Instant::now();
+    match try_near(job, store, recipe, cache, begun, None) {
+        Ok(start) => start,
+        Err(key) => {
+            // A different build may omit the file that blocked placement.
+            // Reopen the index and verify from scratch. Bound the extra work
+            // to one search and never hold two candidate sets across attempts.
+            let line = "checking another starting build after a partial restore was declined";
+            job.explain(line);
+            log(job.name(), line);
+            try_near(job, store, recipe, None, begun, Some(key))
+                .ok()
+                .flatten()
+        }
+    }
+}
+
+fn try_near(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+    mut cache: Option<&mut LookupCache>,
+    begun: Instant,
+    excluded: Option<Digest>,
+) -> Result<Option<Start>, Digest> {
+    let Some(time) = restore_time(&job.roots, cache.as_deref()) else {
+        return Ok(None);
+    };
     store.begin_read();
     let mut candidates = match cache.as_ref().and_then(|c| c.candidates.as_ref()) {
         Some(cached) => cached.clone(),
@@ -4048,6 +4074,9 @@ pub fn start_from_cached(
     let mut why = None;
     let limit = candidates.len().min(NEAR);
     for (at, candidate) in candidates.iter().enumerate().take(limit) {
+        if excluded == Some(candidate.key) {
+            continue;
+        }
         let Some(mut manifest) =
             build_manifest(store, source_recipe, candidate, cache.as_deref_mut())
         else {
@@ -4076,7 +4105,8 @@ pub fn start_from_cached(
         // A prior script can require an absent path which it then
         // created. Never restore under that condition. If the retained
         // files still match, let Cargo decide whether to keep that run.
-        let current_script = at == 0
+        let current_script = excluded.is_none()
+            && at == 0
             && elsewhere.is_none()
             && source_recipe == recipe
             && job.mixed_target.is_none()
@@ -4092,7 +4122,7 @@ pub fn start_from_cached(
                 .is_some_and(|(_, key)| key == candidate.key);
         if current_script {
             match continue_live_edit(job, store, &mut manifest, &mut here, Reuse::LiveScript) {
-                Ok(start) => return Some(start),
+                Ok(start) => return Ok(Some(start)),
                 Err(reason) => {
                     let line = format!("live script continuation skipped reason={reason}");
                     job.explain(&line);
@@ -4171,7 +4201,7 @@ pub fn start_from_cached(
         if let Some(why) = why {
             log(job.name(), format_args!("nothing to start from: {why}"));
         }
-        return None;
+        return Ok(None);
     };
     // On an empty target directory, if our same-recipe candidate still has
     // stale compilations, check whether a fresher same-class whole build from
@@ -4190,7 +4220,7 @@ pub fn start_from_cached(
             begun,
         ) {
             store.end_read();
-            return Some(seeded);
+            return Ok(Some(seeded));
         }
     }
     // On a populated target directory, never overwrite or invalidate verified
@@ -4202,7 +4232,7 @@ pub fn start_from_cached(
             rest_on_over_stale(job, store, recipe, &manifest, &again, &mut here, begun)
     {
         store.end_read();
-        return Some(rested);
+        return Ok(Some(rested));
     }
     let candidate = &candidates[at];
     let Omissions {
@@ -4210,31 +4240,36 @@ pub fn start_from_cached(
         owed,
         rerun,
     } = omissions(&manifest, &again, &scripts, !replanned.is_empty());
-    let mut damaged = false;
+    let mut failure = crate::cas::RestoreFailure::default();
     let how = crate::cas::Placing {
         build_tail: None,
         tree: true,
         leave: Some(&mut leave),
-        time,
+        time: Some(time),
         remap_out: None,
     };
-    let restored = store.restore(candidate, &mut manifest, &job.roots, how, &mut damaged);
+    let restored =
+        store.restore_with_failure(candidate, &mut manifest, &job.roots, how, &mut failure);
     store.end_read();
     let restored = match restored {
         Ok(Some(restored)) => restored,
         Ok(None) => {
-            if damaged {
+            if failure.damaged {
                 store.forget(candidate.rejected(Some(manifest.detail)));
+            }
+            if failure.before_staging && excluded.is_none() && limit > 1 && source_recipe == recipe
+            {
+                return Err(candidate.key);
             }
             log(
                 job.name(),
                 "nothing to start from: the earlier build's outputs could not be placed here",
             );
-            return None;
+            return Ok(None);
         }
         Err(e) => {
             log(job.name(), format_args!("nothing to start from: {e:#}"));
-            return None;
+            return Ok(None);
         }
     };
     let now = differences
@@ -4287,7 +4322,7 @@ pub fn start_from_cached(
         job.explain(&line);
         log(job.name(), line);
     }
-    Some(Start {
+    Ok(Some(Start {
         preserved_programs: restored.preserved_programs,
         placed: leave.iter().map(|left| !left).collect(),
         owed,
@@ -4301,7 +4336,7 @@ pub fn start_from_cached(
         in_place: false,
         applied_paths: None,
         cost_ms: restored.cost_ms,
-    })
+    }))
 }
 
 /// An on-disk continuation and a partial restore must omit the same

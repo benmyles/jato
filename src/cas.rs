@@ -1002,6 +1002,12 @@ impl Drop for Staged {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RestoreFailure {
+    pub damaged: bool,
+    pub before_staging: bool,
+}
+
 pub struct Restored {
     /// Keep Cargo out until the caller has applied recorded removals too.
     _cargo_locks: crate::target_lock::CargoLocks,
@@ -4399,6 +4405,22 @@ impl Store {
         how: Placing<'_>,
         damaged: &mut bool,
     ) -> Result<Option<Restored>> {
+        let mut failure = RestoreFailure::default();
+        let result = self.restore_with_failure(candidate, manifest, roots, how, &mut failure);
+        *damaged |= failure.damaged;
+        result
+    }
+
+    pub(crate) fn restore_with_failure(
+        &mut self,
+        candidate: &Candidate,
+        manifest: &mut Manifest,
+        roots: &Roots,
+        how: Placing<'_>,
+        failure: &mut RestoreFailure,
+    ) -> Result<Option<Restored>> {
+        let damaged = &mut failure.damaged;
+        failure.before_staging = true;
         let Placing {
             tree,
             build_tail,
@@ -4737,6 +4759,9 @@ impl Store {
             *damaged = true;
             return decline("detail_digest", None);
         }
+        // After this point a failed attempt can leave new directories or
+        // affect file stamps. Never select a second partial restore then.
+        failure.before_staging = false;
         // For the test of a source edited while a build is put back:
         // say that the sources have been looked at, and wait to be told
         // to go on.

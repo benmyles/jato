@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Watch replacements and partial restore retries in 0.22.158
+
+When a directory named by `jato watch --watch` moves away, Jato now listens for a replacement under the old name. This requires permission to watch its parent. If that watch fails, Jato reports the limitation and continues monitoring the readable directory. Explicit file and directory watches also follow a replacement of the final symbolic link.
+
+If the closest build fails validation before Jato starts staging files, Jato can try another build of the same command once. `jato why` reports the second search. An I/O error or a failure after staging still returns control to Cargo.
+
 ## Quicker diagnostic checks and test preparation in 0.22.157
 
 A direct `jato diag` can save the compiler identities it verifies for several groups of crates in one index transaction. The active check uses each identity immediately. If the index is busy, a later check can learn it again. Compiler admission limits and the checks on saved incremental state stay the same.

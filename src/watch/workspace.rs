@@ -1,8 +1,8 @@
 use crate::{cargo_command, cas};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -23,8 +23,26 @@ struct Metadata {
     packages: Vec<Package>,
 }
 
+// The watch on a directory follows its inode when it is renamed. Watch
+// the name as well when its parent is outside the recursive watch tree.
+// Filter siblings before they can overflow the bounded queue of changes.
+#[derive(Default)]
+pub struct Parents(BTreeMap<PathBuf, BTreeSet<OsString>>);
+
+impl Parents {
+    pub fn directories(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0.keys()
+    }
+
+    pub fn accepts(&self, dir: &Path, name: &OsStr) -> bool {
+        self.0.get(dir).is_none_or(|names| names.contains(name))
+    }
+}
+
 pub struct Workspace {
+    pub parents: std::sync::Arc<Parents>,
     pub roots: BTreeSet<PathBuf>,
+    pub extra_links: BTreeSet<PathBuf>,
     pub excluded: Vec<PathBuf>,
     members: Vec<(PathBuf, String)>,
 }
@@ -56,7 +74,7 @@ impl Workspace {
         );
         let meta: Metadata =
             serde_json::from_slice(&out.stdout).context("reading Cargo workspace metadata")?;
-        let mut roots = BTreeSet::from([meta.workspace_root]);
+        let mut roots = BTreeSet::from([meta.workspace_root.clone()]);
         let mut members = Vec::new();
         for p in meta.packages {
             let dir = p
@@ -70,7 +88,16 @@ impl Workspace {
                 roots.insert(dep);
             }
         }
+        let mut extra_links = BTreeSet::new();
         for dir in &options.extra {
+            // Canonicalizing the entire path loses the name a symlink
+            // replacement will modify. Keep the link and the resolved root.
+            let name = std::path::absolute(dir)?;
+            if name.is_symlink()
+                && let (Some(parent), Some(file)) = (name.parent(), name.file_name())
+            {
+                extra_links.insert(std::fs::canonicalize(parent)?.join(file));
+            }
             roots.insert(
                 std::fs::canonicalize(dir)
                     .with_context(|| format!("watching {}", dir.display()))?,
@@ -104,8 +131,25 @@ impl Workspace {
             excluded.push(cache);
         }
         excluded.extend(meta.build_directory);
+        let mut parents = Parents::default();
+        for root in roots.iter().chain(&extra_links) {
+            if *root == meta.workspace_root || excluded.iter().any(|p| root.starts_with(p)) {
+                continue;
+            }
+            if let (Some(parent), Some(name)) = (root.parent(), root.file_name())
+                && !parent.ancestors().any(|p| roots.contains(p))
+            {
+                parents
+                    .0
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .insert(name.to_owned());
+            }
+        }
         Ok(Self {
+            parents: std::sync::Arc::new(parents),
             roots,
+            extra_links,
             excluded,
             members,
         })

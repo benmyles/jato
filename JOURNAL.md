@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.158
+
+Moving an explicit watch directory away left the watcher attached to its old inode when Cargo checked during the gap. A replacement containing a compiler error went unnoticed until another edit inside the workspace. Watch external root names in their immediate parents, filter siblings before queuing and rebuild the recursive watches on replacement. The Cargo dependency alone recovered in the original reproduction. Both paths now have coverage, including a later edit and silence from the departed tree. A second reproduction swapped a symbolic link to an external directory. Watching the final link and its resolved path now follows the swap, then detects edits inside the new tree. The suite also changes a symbolic link to a file.
+
+A missing object in the nearest build hid an older usable one. Tell a refusal before staging from a later failure and retry the bounded search once. Drop the old read transaction, exclude the rejected key, take a new restore time and check inputs again. A three-crate executable reproduced the missed recovery and checks both changed inputs.
+
+In a Git workspace of 40 libraries and a program, backdate a library change, lose its cached archive, then backdate a program edit. The old code asked for all 40 libraries again. The retry restored 404 files and passed two compilations to Cargo. The program returned 881 and a repeat hit. Against a clean clone with a separate cache, bench/same.py matched 372 of 413 files directly. The remaining 41 dep-info files agreed after replacing each cache’s private mount prefix. All 40 libraries hit when requested separately. An additional clean build with a new empty cache at the exact prior location matched all 413 files in bench/same.py directly. This checks work avoided. Host load differed too much for a timing comparison.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 427 unit tests, 481 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.157
 
 A one-second diagnostic budget could expire in Git status before the second command ran. Give each step a separate marker. Always check the timeout report, and if the intended step has not started, exercise it with a four-second budget. Verified both paths with an added 1.35 s delay in the first command.

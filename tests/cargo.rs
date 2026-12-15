@@ -11575,6 +11575,82 @@ fn repairing_a_shared_object_restores_both_cargo_commands() {
 }
 
 #[test]
+fn a_missing_object_in_the_closest_build_does_not_hide_another_start() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let target = p.root.join("target");
+    let manifest = p.root.join("Cargo.toml");
+    write(
+        &manifest,
+        &format!(
+            "{}common={{path='common'}}\n",
+            fs::read_to_string(&manifest).unwrap()
+        ),
+    );
+    write(
+        p.root.join("common/Cargo.toml"),
+        "[package]\nname='common'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("common/src/lib.rs"),
+        "pub const VALUE: i32 = 42;",
+    );
+    let build = ["build", "-q"];
+    p.run(&build);
+    p.clean();
+    write(p.root.join("leaf/src/text file"), "two");
+    p.run(&build);
+    // The nearest build would keep both libraries, but its leaf object
+    // disappeared. The older one must rebuild leaf and keep common.
+    let lib = files_of(&target)
+        .into_iter()
+        .find(|file| {
+            file.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("libleaf-") && name.ends_with(".rlib"))
+        })
+        .unwrap();
+    let digest = blake3::hash(&fs::read(target.join(lib)).unwrap()).to_hex();
+    let base = p
+        .temp
+        .path()
+        .join("cache/objects")
+        .join(&digest[..2])
+        .join(&digest[2..]);
+    let object = if base.is_file() {
+        base
+    } else {
+        base.with_extension("zst")
+    };
+    fs::remove_file(&object).unwrap();
+    p.clean();
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{} {}", common::VALUE, leaf::value());}"#,
+    );
+    let trace = p.temp.path().join("damaged.log");
+    success(p.command().env("JATO_LOG", &trace).args(build));
+    let report =
+        String::from_utf8(success(p.command().args(["why", "--target-dir"]).arg(&target)).stdout)
+            .unwrap();
+    assert_eq!(
+        success(&mut Command::new(target.join("debug/app"))).stdout,
+        b"42 two:none\n"
+    );
+    assert!(
+        report.contains("partial restore skipped reason=object_file"),
+        "{report}"
+    );
+    assert!(
+        report.contains("partial restore from this recipe")
+            && report.contains("2 of its 3 compilations"),
+        "{report}"
+    );
+}
+
+#[test]
 fn a_damaged_or_missing_object_is_compiled_again() {
     if !observes() {
         return;
@@ -12150,11 +12226,20 @@ fn check_watcher(fast: bool) {
     if fast {
         cmd.arg("dev");
     }
-    let mut child = cmd
-        .args(["watch", "--debounce", "40"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    cmd.args(["watch", "--debounce", "40"]);
+    let extra = p.temp.path().join("schemas");
+    let active = p.temp.path().join("active");
+    let previous = p.temp.path().join("old-schema");
+    let next = p.temp.path().join("next-schema");
+    if fast {
+        write(&previous, "first");
+        write(&next, "second");
+        std::os::unix::fs::symlink(&previous, &active).unwrap();
+        cmd.arg("--watch").arg(&active);
+        fs::create_dir(&extra).unwrap();
+        cmd.arg("--watch").arg(&extra);
+    }
+    let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
     let lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let (send, recv) = mpsc::channel();
     std::thread::spawn(move || {
@@ -12269,6 +12354,46 @@ fn check_watcher(fast: bool) {
     wait("exit 101");
     write(&external_src, "pub fn source(){}");
     wait("exit 0");
+    // Moving a root away and leaving it absent for a full check invalidates
+    // metadata or the explicit --watch path. Its replacement has a new inode.
+    let departed = p.temp.path().join("departed");
+    if fast {
+        fs::rename(&extra, &departed).unwrap();
+        wait("watching ");
+        wait("exit 0");
+        write(stage.join("model"), "new");
+        fs::rename(&stage, &extra).unwrap();
+        wait("exit 0");
+        write(extra.join("model"), "newer");
+        wait("exit 0");
+
+        // Keep the name of an explicit symlink as well as its target.
+        write(&previous, "before the switch");
+        wait("exit 0");
+        std::os::unix::fs::symlink(&next, &stage).unwrap();
+        fs::rename(&stage, &active).unwrap();
+        wait("exit 0");
+        write(&previous, "retired");
+        assert!(recv.recv_timeout(Duration::from_millis(180)).is_err());
+        write(&next, "after the switch");
+        wait("exit 0");
+    } else {
+        fs::rename(&external, &departed).unwrap();
+        wait("exit 101");
+        fs::create_dir(&stage).unwrap();
+        fs::copy(departed.join("Cargo.toml"), stage.join("Cargo.toml")).unwrap();
+        write(
+            stage.join("src/lib.rs"),
+            "pub fn source(){missing_replacement();}",
+        );
+        fs::rename(&stage, &external).unwrap();
+        wait("missing_replacement");
+        wait("exit 101");
+        write(&external_src, "pub fn source(){}");
+        wait("exit 0");
+    }
+    write(departed.join("unrelated"), "old");
+    assert!(recv.recv_timeout(Duration::from_millis(180)).is_err());
     unsafe {
         libc::kill(child.0.id() as i32, libc::SIGINT);
     }

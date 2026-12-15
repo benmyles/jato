@@ -1,4 +1,4 @@
-use super::{Changes, Inbox};
+use super::{Changes, Inbox, workspace::Parents};
 use anyhow::Result;
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -8,10 +8,18 @@ use std::path::Path;
 use std::sync::Arc;
 pub struct Events(RecommendedWatcher);
 impl Events {
-    pub fn new(inbox: Arc<Inbox>) -> Result<Self> {
+    pub fn new(inbox: Arc<Inbox>, parents: Arc<Parents>) -> Result<Self> {
         let watcher =
             notify::recommended_watcher(move |event: notify::Result<Event>| match event {
-                Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
+                Ok(mut e) if !e.need_rescan() && !e.paths.is_empty() => {
+                    e.paths
+                        .retain(|path| match (path.parent(), path.file_name()) {
+                            (Some(parent), Some(name)) => parents.accepts(parent, name),
+                            _ => true,
+                        });
+                    if e.paths.is_empty() {
+                        return;
+                    }
                     let closed = matches!(
                         e.kind,
                         EventKind::Access(AccessKind::Close(AccessMode::Write))

@@ -12,6 +12,8 @@ Jato also remembers **the whole Cargo command**. Run `jato check` in one worktre
 
 If you’ve edited a crate, Jato can restore the parts that still match and let Cargo decide what to rebuild. It tracks what each step reads, including files opened by procedural macros and C headers used by build scripts. If a warm build is missing a library, Jato can verify the rest of the target and ask Cargo to remake just the affected units.
 
+If an object is missing before that restore starts, Jato checks for another usable build of the same command.
+
 A cached script can supply generated source to a later compiler while keeping its original check for a missing file. When the script lists a directory, adding or removing an entry can rerun that script. Jato can save the updated build for the next edit.
 
 | Task | How Jato helps |
@@ -50,6 +52,7 @@ jato run
 
 ```sh
 jato watch                # On save, check the edited package first, then the workspace
+jato watch --watch ../schemas  # Follow edits and replacements of an external directory
 jato diag src/lib.rs      # Check a saved edit once, or add --clippy for lints
 jato diag --timeout 30    # Stop a slow check and report incomplete verification
 jato def src/lib.rs:42:12 # Find a definition by file, line and column

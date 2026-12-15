@@ -14,17 +14,19 @@ pub struct Tree {
     directories: HashSet<Arc<Path>>,
     ignores: BTreeMap<PathBuf, Gitignore>,
     roots: BTreeSet<PathBuf>,
+    extra_links: BTreeSet<PathBuf>,
     excluded: Vec<PathBuf>,
 }
 
 impl Tree {
     pub fn new(workspace: &Workspace, inbox: Arc<Inbox>) -> Result<Self> {
-        let watcher = Events::new(inbox)?;
+        let watcher = Events::new(inbox, workspace.parents.clone())?;
         let mut tree = Self {
             watcher,
             directories: HashSet::new(),
             ignores: BTreeMap::new(),
             roots: workspace.roots.clone(),
+            extra_links: workspace.extra_links.clone(),
             excluded: workspace.excluded.clone(),
         };
         // Complete recursive roots first. A single-file watch only registers
@@ -39,6 +41,21 @@ impl Tree {
         }
         for parent in parents {
             tree.watch_directory(parent)?;
+        }
+        for parent in workspace.parents.directories().map(PathBuf::as_path).chain(
+            workspace
+                .extra_links
+                .iter()
+                .filter_map(|link| link.parent()),
+        ) {
+            // Traversal of the parent can be allowed even when monitoring
+            // that directory is forbidden. Keep the recursive watch usable.
+            if let Err(e) = tree.watch_directory(parent) {
+                eprintln!(
+                    "jato watch: cannot track replacements under {}: {e:#}",
+                    parent.display()
+                );
+            }
         }
         Ok(tree)
     }
@@ -102,6 +119,7 @@ impl Tree {
     /// newly introduced subtree can join the running watcher in place.
     pub fn extend(&mut self, workspace: &Workspace, paths: &BTreeSet<PathBuf>) -> Result<bool> {
         if self.roots != workspace.roots
+            || self.extra_links != workspace.extra_links
             || self.excluded != workspace.excluded
             || paths.iter().any(|p| self.directories.contains(p.as_path()))
         {
@@ -122,6 +140,9 @@ impl Tree {
                 .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".hg" | ".jj")))
         {
             return true;
+        }
+        if self.extra_links.contains(path) {
+            return false;
         }
         let Some(root) = path.ancestors().find(|p| self.roots.contains(*p)) else {
             return true;
@@ -188,8 +209,11 @@ impl Tree {
     }
 
     pub fn topology_changed(&self, paths: &BTreeSet<PathBuf>) -> bool {
-        paths
-            .iter()
-            .any(|p| self.directories.contains(p.as_path()) || p.is_dir())
+        paths.iter().any(|p| {
+            self.directories.contains(p.as_path())
+                || self.extra_links.contains(p)
+                || (self.roots.contains(p) && p.is_symlink())
+                || p.is_dir()
+        })
     }
 }

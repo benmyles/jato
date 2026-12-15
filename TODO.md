@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [x] Retry the search once after the closest partial build fails a check before staging. Exercise loss of an object owned by one of two builds.
+- [ ] Count actual recoveries by failure reason and the number of compilations saved in busy workspaces. Compare lookup latency with the extra search disabled.
+
+- [x] Follow an external directory replaced after an entire check with the path missing. Exercise both a path dependency and an explicit extra directory. Check file and directory symlink swaps as well.
+- [ ] Measure save latency when many independent watched root directories share a busy parent. Check updates to intermediate symbolic links in a chain.
+
 - [x] Copy small compiler files with bounded reads and writes. Check growth, truncation and both sides of the 64 KiB boundary.
 - [ ] Compare clone and copy costs for larger metadata on a busy filesystem with many overlapping workspaces.
 
