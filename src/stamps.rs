@@ -249,6 +249,9 @@ counters! {
     diag_upstream_missing_live_artifact,
     diag_upstream_conflicting_digests,
     diag_upstream_compiler_read,
+    index_evict_resumed,
+    index_plan_joined,
+    index_plan_retry,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -1516,6 +1519,9 @@ mod tests {
         );
         assert_eq!(counter_slot("diag_upstream_conflicting_digests"), Some(179));
         assert_eq!(counter_slot("diag_upstream_compiler_read"), Some(180));
+        assert_eq!(counter_slot("index_evict_resumed"), Some(181));
+        assert_eq!(counter_slot("index_plan_joined"), Some(182));
+        assert_eq!(counter_slot("index_plan_retry"), Some(183));
         assert_eq!(
             &WRITERS[..16],
             &[

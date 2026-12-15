@@ -368,7 +368,7 @@ struct Server {
     /// The process Cargo was started in.
     cargo: u32,
     stores: Mutex<Vec<Store>>,
-    hit_plans: crate::cas::HitPlans,
+    shared: Arc<SharedStamps>,
     template: Store,
     stop: AtomicBool,
     /// Requests still being served, some past the point where their
@@ -872,7 +872,7 @@ impl Server {
         let pending = (cargo
             && job.facts.compiles()
             && std::env::var_os("JATO_ASYNC_RECORD").is_none_or(|v| v != "0"))
-        .then_some(&self.hit_plans);
+        .then_some(&self.shared.hit_plans);
         let mut found = match command::reuse_unit(&job, &mut store, &recipe, pending) {
             Ok(found) => found,
             Err(e) => {
@@ -2347,7 +2347,8 @@ fn supervise_unwatched(
     };
     let pid = child.id();
     let cargo_exe = observe::running(pid);
-    store.set_shared_stamps(Arc::new(SharedStamps::new()));
+    let shared = Arc::new(SharedStamps::new());
+    store.set_shared_stamps(shared.clone());
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let server = Arc::new(Server {
@@ -2359,7 +2360,7 @@ fn supervise_unwatched(
         roots: job.roots.clone(),
         cargo: pid,
         stores: Mutex::new(Vec::new()),
-        hit_plans: crate::cas::HitPlans::default(),
+        shared,
         template: store.for_worker(),
         stop: AtomicBool::new(false),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
@@ -2380,7 +2381,7 @@ fn supervise_unwatched(
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     #[cfg(target_os = "linux")]
-    server.hit_plans.flush(&server.template);
+    server.shared.hit_plans.flush(&server.template);
     after.mark("join_recorders");
     after.flush_stores(&server);
     after.finish(target_lock, &mut store);
@@ -2916,7 +2917,8 @@ fn supervise_once(
     // here would hide its closing.
     let child_err = child.stderr.take();
     drop(cmd);
-    store.set_shared_stamps(Arc::new(SharedStamps::new()));
+    let shared = Arc::new(SharedStamps::new());
+    store.set_shared_stamps(shared.clone());
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let in_place_edit = start.as_ref().is_some_and(|s| s.in_place);
@@ -2933,7 +2935,7 @@ fn supervise_once(
         roots: job.roots.clone(),
         cargo: child.id(),
         stores: Mutex::new(Vec::new()),
-        hit_plans: crate::cas::HitPlans::default(),
+        shared,
         template: store.for_worker(),
         stop: AtomicBool::new(false),
         recorders: (Mutex::new((0, recorder_limit)), Condvar::new()),
@@ -2984,7 +2986,7 @@ fn supervise_once(
         .join()
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     #[cfg(target_os = "linux")]
-    server.hit_plans.flush(&server.template);
+    server.shared.hit_plans.flush(&server.template);
     after.mark("join_recorders");
     let report = session.finish();
     after.mark("observer");

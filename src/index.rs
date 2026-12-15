@@ -385,7 +385,7 @@ impl Drop for WriterTiming {
         }
         if let Some((variants, capacity)) = &self.removals {
             let detail = format!(
-                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={} max_entry_unlinks={} evict_rows={} evict_extra_rows={} evict_extended={} evict_extra_entries={} deferred_unlinks={} deferred_unlink_us={}",
+                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={} max_entry_unlinks={} evict_rows={} evict_extra_rows={} evict_extended={} evict_extra_entries={} evict_resumed={} deferred_unlinks={} deferred_unlink_us={}",
                 self.operation,
                 variants.elapsed.as_micros(),
                 variants.entries,
@@ -414,6 +414,7 @@ impl Drop for WriterTiming {
                 } else {
                     0
                 },
+                capacity.evict_resumed,
                 self.deferred_unlinks,
                 self.deferred_time.as_micros(),
             );
@@ -707,6 +708,7 @@ impl WriterTiming {
             count(Counter::index_evict_rows, capacity.evict_rows);
             count(Counter::index_evict_extra_rows, capacity.evict_extra_rows);
             count(Counter::index_evict_extended, capacity.evict_extended);
+            count(Counter::index_evict_resumed, capacity.evict_resumed);
             count(
                 Counter::index_evict_extra_entries,
                 capacity.evict_extra_entries,
@@ -1809,6 +1811,8 @@ pub struct Removals {
     evict_rows: u64,
     evict_extra_rows: u64,
     evict_extended: u64,
+    evict_resumed: u64,
+    evict_next: Option<[u8; 16]>,
     evict_extra_entries: u64,
     transferred: u64,
     link_time: Duration,
@@ -2064,6 +2068,7 @@ fn scan_eviction_batch(
     let mut cur = rw.scan(tables.entries_by_lru)?;
     let mut batch = BinaryHeap::<(i64, u64, &[u8], bool)>::with_capacity(EVICT_BATCH);
     let mut examined: usize = 0;
+    let resume = stats.evict_next.take();
     let mut extra_lists = EVICT_BATCH;
     let mut item = cur.first()?;
     while let Some((k, v)) = item {
@@ -2146,17 +2151,37 @@ fn scan_eviction_batch(
                 // object out of the first window. Keep scoring when at
                 // least an eighth of the victims would free little, up
                 // to three more windows and the same 64 removals.
-                if examined == MAX_WINDOW
-                    || batch
-                        .iter()
-                        .filter(|(_, _, row, _)| {
-                            row.len() == 80
-                                && u64::from_le_bytes(row[72..80].try_into().unwrap()) < COMPACT
-                        })
-                        .nth(EVICT_BATCH / 8 - 1)
-                        .is_none()
+                if batch
+                    .iter()
+                    .filter(|(_, _, row, _)| {
+                        row.len() == 80
+                            && u64::from_le_bytes(row[72..80].try_into().unwrap()) < COMPACT
+                    })
+                    .nth(EVICT_BATCH / 8 - 1)
+                    .is_none()
                 {
                     break;
+                }
+                if examined == MAX_WINDOW {
+                    // The batch still includes many tiny entries. Give the
+                    // next writer a chance to find cheaper bytes without
+                    // increasing the number of rows scored by this writer.
+                    stats.evict_next = u128::from_be_bytes(k.try_into().unwrap())
+                        .checked_add(1)
+                        .map(u128::to_be_bytes);
+                    break;
+                }
+                if examined == MAX_WINDOW / 2
+                    && let Some(next) = resume
+                    && next.as_slice() > k
+                {
+                    // Always score the oldest two windows first. A saved
+                    // position is only a hint for the remaining two. Never
+                    // revisit a row in this batch, even if other writers
+                    // have touched or removed entries since the last scan.
+                    item = cur.set_range(&next)?;
+                    stats.evict_resumed += 1;
+                    continue;
                 }
                 // Stay with one window if the average entry is small too.
                 if examined == EVICT_WINDOW {
@@ -2198,6 +2223,7 @@ pub fn evict_entries(
     contended: bool,
 ) -> Result<Removals> {
     const PENDING: &[u8] = b"capacity_trim_limit";
+    const NEXT: &[u8] = b"capacity_trim_next";
     let started = Instant::now();
     let mut result = Removals::default();
     let mut used = usage_rw(rw, tables)?;
@@ -2206,9 +2232,15 @@ pub fn evict_entries(
     if used <= effective_limit && (!continuing || used <= effective_target) {
         if pending.is_some() {
             rw.del(tables.settings, PENDING)?;
+            rw.del(tables.settings, NEXT)?;
         }
         result.elapsed = started.elapsed();
         return Ok(result);
+    }
+    if continuing {
+        result.evict_next = rw
+            .get(tables.settings, NEXT)?
+            .and_then(|k| k.try_into().ok());
     }
     let before = used;
     while used > effective_target {
@@ -2256,6 +2288,13 @@ pub fn evict_entries(
         }
     } else if pending.is_some() {
         rw.del(tables.settings, PENDING)?;
+    }
+    if result.pending
+        && let Some(next) = result.evict_next
+    {
+        rw.put(tables.settings, NEXT, &next)?;
+    } else if pending.is_some() {
+        rw.del(tables.settings, NEXT)?;
     }
     if result.entries > 0 {
         add_counter(rw, tables, b"evicted", result.entries as i64)?;
@@ -2749,6 +2788,141 @@ mod tests {
         assert!(!rw.exists(tables.entries, &key(2048))?);
         assert!(rw.exists(tables.entries, &key(2049))?);
         assert!(rw.exists(tables.entries, &key(2050))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_run_of_compact_entries_cannot_starve_later_eviction_candidates() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let mut rw = env.begin_rw()?;
+        let key = |n: u64| *blake3::hash(&n.to_be_bytes()).as_bytes();
+        // The average charge warrants looking further, but the first
+        // scan of 8,192 entries cannot see any of the cheap large files.
+        let small = 12_800;
+        let large = 32;
+        let bytes = 32 << 20;
+        for n in 0..small + large {
+            let digest = key(n);
+            let used = if n < small { 1 } else { 2 };
+            let id = insert_entry(&mut rw, &tables, &digest, &digest, used, 10, &[], &[])?;
+            if n >= small {
+                let mut new = NewObjects::default();
+                new.insert(&mut rw, &tables, &digest, bytes, bytes, false)?;
+                let links = new
+                    .link_entry_outputs(&mut rw, &tables, id, &digest)?
+                    .unwrap();
+                assert_eq!(
+                    links
+                        .trim_recipe_variants(&mut rw, &tables, dir, &digest, 1, None)?
+                        .entries,
+                    0
+                );
+                set_entry_lru_bytes(&mut rw, &tables, id, &digest, &digest, used, 10, bytes)?;
+            }
+        }
+        let total = (small + large) * ENTRY_OVERHEAD + large * bytes;
+        add_counter(&mut rw, &tables, b"bytes", total as i64)?;
+        let limit = total - 1;
+        let target = total - (1 << 20);
+        let mut count = 0;
+        let mut scanned = 0;
+        let mut rounds = 0;
+        let mut resumes = 0;
+        loop {
+            let trim = evict_entries(&mut rw, &tables, dir, limit, target, 100_000_000, true)?;
+            assert!(trim.entries > 0 && trim.entries <= 64);
+            assert!(trim.evict_rows <= 8192);
+            count += trim.entries;
+            scanned += trim.evict_rows;
+            resumes += trim.evict_resumed;
+            rounds += 1;
+            assert_eq!(
+                rw.exists(tables.settings, b"capacity_trim_next")?,
+                trim.pending
+            );
+            if !trim.pending {
+                break;
+            }
+            // Another writer resumes the same capacity trim.
+            rw.commit()?;
+            rw = env.begin_rw()?;
+        }
+        assert_eq!((rounds, resumes), (3, 2));
+        assert!(scanned <= 3 * 8192);
+        assert!(usage_rw(&rw, &tables)? <= target);
+        assert!(count <= 129, "removed {count} entries to recover one MiB");
+        assert!(rw.exists(tables.entries, &key(200))?);
+        assert!(!rw.exists(tables.entries, &key(small))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_position_never_skips_the_oldest_window_or_selects_fresh_entries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let put = |rw: &mut RwTxn<'_>, id: u64, used: i64, bytes: u64| {
+            let key = *blake3::hash(&id.to_be_bytes()).as_bytes();
+            rw.put(
+                tables.entries_by_lru,
+                &lru_idx_key(used, id),
+                &lru_idx_val(&key, &[0; 32], 100, bytes),
+            )?;
+            Ok::<_, anyhow::Error>(key)
+        };
+        for id in 0..8192 {
+            put(&mut rw, id, 1, 8192)?;
+        }
+        add_counter(&mut rw, &tables, b"_entry_count", 8194)?;
+        add_counter(&mut rw, &tables, b"bytes", 2 << 30)?;
+        let old = put(&mut rw, 16, 1, 4 << 20)?;
+        let later = put(&mut rw, 8193, 2, 16 << 20)?;
+        let fresh = put(&mut rw, 8194, 40_000_000, 32 << 20)?;
+        // A stale hint may point behind the scan, into a gap or
+        // beyond the last key. The oldest results still compete and
+        // nothing touched in the last minute jumps ahead of them.
+        for (hint, resumed, find_later) in [
+            (lru_idx_key(1, 10), false, false),
+            (lru_idx_key(2, 8192), true, true),
+            (lru_idx_key(3, 0), true, false),
+            ([0xff; 16], true, false),
+        ] {
+            let mut stats = Removals {
+                evict_next: Some(hint),
+                ..Default::default()
+            };
+            let batch = scan_eviction_batch(&rw, &tables, 100_000_000, &mut stats)?;
+            assert_eq!(batch.len(), EVICT_BATCH);
+            assert!(batch.iter().any(|row| row.key == old));
+            assert!(!batch.iter().any(|row| row.key == fresh));
+            assert_eq!(batch.iter().any(|row| row.key == later), find_later);
+            assert_eq!(stats.evict_resumed, u64::from(resumed));
+            assert_eq!(
+                batch
+                    .iter()
+                    .map(|row| row.key)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                EVICT_BATCH
+            );
+        }
+        // Raising the budget cancels both the pending trim and its hint.
+        set_u64_setting(&mut rw, &tables, b"capacity_trim_limit", 2 << 30)?;
+        rw.put(tables.settings, b"capacity_trim_next", &[0xff; 16])?;
+        let trim = evict_entries(
+            &mut rw,
+            &tables,
+            tmp.path(),
+            3 << 30,
+            1 << 30,
+            100_000_000,
+            true,
+        )?;
+        assert_eq!(trim.evict_rows, 0);
+        assert!(!rw.exists(tables.settings, b"capacity_trim_next")?);
+        assert!(!rw.exists(tables.settings, b"capacity_trim_limit")?);
         Ok(())
     }
 

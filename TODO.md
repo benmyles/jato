@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Let compiler plan refreshes and build-script input updates join a waiting publication. Drain only matching batches that fit. Exercise failed commits, separate indexes and standalone retries.
+- [x] Resume long capacity scans behind the oldest 4,096 entries. Keep each contended scan and batch bounded, including after a budget change or a stale position.
+- [ ] Measure resumed capacity scans on a shared cache. Compare rows scored and writers per GiB, one-hour returns by kind, sync time and total writer waits over complete trims.
+- [ ] Measure mixed command sequences with many compiler hits and a few new publications. Compare the plan updates that join a publication with those that retry independently.
+
 - [x] Observe names passed to `fstatat` and `statx` with `AT_EMPTY_PATH`. Check passing tests, scripts and macros before and after a file appears.
 - [ ] Measure the extra cost of observing descriptor-only metadata calls. Keep the kernel and library paths equivalent when a filename accompanies the flag.
 - [x] Restrict focused diagnostic guard checks to candidates reachable through recorded upstream variants. Reject an unchecked plan if another edge needs it.

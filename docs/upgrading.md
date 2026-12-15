@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Shared index writes and capacity scans in 0.22.146
+
+On Linux, diagnostic plans refreshed by compiler hits and file checks for build scripts can share a waiting publication. Jato only combines requests for the same index. A group can hold up to 16 requests and 1 MiB of queued data. If the publication cannot commit, Jato retries the updates separately. The `Plans` line in `jato stats` shows how many updates joined and how many needed a retry. In JSON these counts are `counters.index_plan_joined` and `counters.index_plan_retry`.
+
+An eviction pass that scores 8,192 entries and still selects many small entries can leave a position for the next pass. Jato always considers the oldest entries first. On an extended scan it can revisit the oldest 4,096 and resume further along for up to 4,096 more. The `Eviction` line shows how many scans resumed, also available as `counters.index_evict_resumed`. A change in the active budget cancels the saved position.
+
+This update keeps existing results. No cache cleanup or target reset is needed.
+
 ## Named file checks, focused diagnostics and cache replacements in 0.22.145
 
 Earlier releases could miss a file check when a program passed a nonempty name to Linux `fstatat` or `statx` with `AT_EMPTY_PATH`. A test could keep passing after a file appeared. A build script or procedural macro could keep its previous answer.

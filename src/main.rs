@@ -1804,6 +1804,14 @@ fn report(stats: &cas::Stats) -> String {
             "Grouped    {joined} publications joined another writer's commit, {retry} retried separately"
         );
     }
+    let joined = count("index_plan_joined");
+    let retry = count("index_plan_retry");
+    if joined > 0 || retry > 0 {
+        let _ = writeln!(
+            out,
+            "Plans      {joined} plan updates shared a publication, {retry} retried"
+        );
+    }
     if count("index_unlinks") > 0 {
         let _ = writeln!(
             out,
@@ -1818,10 +1826,11 @@ fn report(stats: &cas::Stats) -> String {
     if count("index_evict_rows") > 0 {
         let _ = writeln!(
             out,
-            "Eviction   {} candidates scored, {} extra in {} extended scans, {} evicted from those extra candidates",
+            "Eviction   {} candidates scored, {} extra in {} extended scans ({} resumed), {} evicted from those extra candidates",
             count("index_evict_rows"),
             count("index_evict_extra_rows"),
             count("index_evict_extended"),
+            count("index_evict_resumed"),
             count("index_evict_extra_entries"),
         );
     }
@@ -1858,9 +1867,12 @@ fn report(stats: &cas::Stats) -> String {
         "index_publish_us",
         "index_publish_joined",
         "index_publish_retry",
+        "index_plan_joined",
+        "index_plan_retry",
         "index_evict_rows",
         "index_evict_extra_rows",
         "index_evict_extended",
+        "index_evict_resumed",
         "index_evict_extra_entries",
         "index_long_waits",
         "index_long_holds",

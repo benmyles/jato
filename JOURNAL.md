@@ -1,5 +1,24 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.146
+
+A capacity scan that always started at the oldest entry could keep finding thousands of small objects ahead of larger, cheaper entries. Keep the previous scan position with the pending trim. Always score the oldest entries and use at most the second half of an extended scan to continue. Exercise an expired position, a changed budget and recently used entries.
+
+In a private index with 12,800 small records and 32 entries charged 32 MiB each, recovering at least 1 MiB took 32 transactions, 262,144 rows scored and 2,048 removals. Continuing the scan took three transactions, 21,024 rows and 129 removals. This measures work in the index. It excludes the time to remove files and wait for disk writes.
+
+Plan updates can share the transaction of a waiting publisher. Exercise both families of compiler plans, script inputs, full groups, other indexes and rollback. Verify delivery only after commit.
+
+On Linux x86_64 Btrfs with 64 logical EPYC 9354 CPUs and rustc 1.100.1, alternated two optimized binaries in separate Git repositories and caches. Each ran five dev workspace checks with six jobs and whole builds disabled. Each check used a new worktree and target, with eight of 24 libraries edited. All restored the other 16, ran direct diagnostics and caught deliberate type errors. Both finished with passing workspace tests.
+
+| Writer load | Host load | Median check, 0.22.145 | Median check, 0.22.146 | Total index writes before and after |
+| --- | --- | ---: | ---: | ---: |
+| No extra writer | 137–180 | 4.86 s | 4.67 s | 60 → 58 |
+| Private writer locked 25 ms, released 2 ms | 148–174 | 5.66 s | 3.12 s | 50 → 32 |
+
+In each set of five checks all 80 plan refreshes joined a publication and none had to retry. The additional writer was synthetic. Concurrent host traffic and time spent in cleanup also varied.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 415 unit tests, 465 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.145
 
 ### Named file checks

@@ -51,7 +51,9 @@ pub struct SharedStamps {
     inflight: Mutex<HashMap<(u64, u64), InflightGate>>,
     #[cfg(target_os = "linux")]
     waiting_plans: Mutex<Vec<Option<PlanBatch>>>,
-    waiting_units: Mutex<Vec<Option<Batch<JoinUnit>>>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) hit_plans: HitPlans,
+    waiting_units: Mutex<Vec<Option<Batch<JointWrite>>>>,
 }
 
 impl SharedStamps {
@@ -384,10 +386,14 @@ type JoinedWrite = Box<
     dyn FnOnce(&Store, &mut WriteGuard<'_>, &mut CommitGuard<'_>) -> Result<Option<Publication>>
         + Send,
 >;
-struct JoinUnit {
-    limit: u64,
-    apply: JoinedWrite,
-    reply: std::sync::mpsc::Sender<Publication>,
+enum JointWrite {
+    Publish {
+        limit: u64,
+        apply: JoinedWrite,
+        reply: std::sync::mpsc::Sender<Publication>,
+    },
+    #[cfg(target_os = "linux")]
+    Refresh(Arc<PlanRefresh>, std::sync::mpsc::Sender<()>),
 }
 
 impl Submission<'_> {
@@ -424,7 +430,7 @@ impl Submission<'_> {
             .len()
             .saturating_add(entry.manifest.len())
             .saturating_add(extra);
-        (bytes <= Batch::<JoinUnit>::MAX_BYTES).then_some(bytes)
+        (bytes <= Batch::<JointWrite>::MAX_BYTES).then_some(bytes)
     }
 
     fn offer(&self) -> JoinedWrite {
@@ -1105,6 +1111,20 @@ impl HitPlans {
         }
     }
 
+    /// If an eligible writer already has the lease, use its spare room
+    /// for the complete pending batch. Never split or reorder its requests.
+    /// No writer acquisition, commit or retry runs under the queue lock.
+    fn take_for(&self, writer: &Batch<JointWrite>) -> Option<Batch<[PlanWrite; 2]>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|hits| {
+                hits.env.same_index(&writer.env)
+                    && hits.joined.len() + writer.joined.len() <= PlanBatch::MAX_JOINED
+                    && hits.bytes <= PlanBatch::MAX_BYTES - writer.bytes
+            })
+    }
+
     fn publish(store: &Store, batch: Batch<[PlanWrite; 2]>) {
         let count = batch.joined.len();
         match store.try_put_unit_plans(batch.joined.as_flattened()) {
@@ -1210,6 +1230,20 @@ impl<T> Batch<T> {
             && bytes <= Self::MAX_BYTES - self.bytes
     }
 
+    fn join(
+        batches: &mut [Option<Self>],
+        env: &Env,
+        bytes: usize,
+        join: impl FnOnce() -> T,
+    ) -> bool {
+        let Some(batch) = batches.iter_mut().flatten().find(|b| b.accepts(env, bytes)) else {
+            return false;
+        };
+        batch.joined.push(join());
+        batch.bytes += bytes;
+        true
+    }
+
     fn enroll<'a>(
         queue: &'a Mutex<Vec<Option<Self>>>,
         env: &Env,
@@ -1217,13 +1251,7 @@ impl<T> Batch<T> {
         join: impl FnOnce() -> T,
     ) -> Option<Waiting<'a, T>> {
         let mut batches = queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(batch) = batches
-            .iter_mut()
-            .flatten()
-            .find(|batch| batch.accepts(env, bytes))
-        {
-            batch.joined.push(join());
-            batch.bytes += bytes;
+        if Self::join(&mut batches, env, bytes, join) {
             return None;
         }
         // Reuse holes. The queue is bounded by the number of active workers.
@@ -2704,6 +2732,35 @@ impl Store {
         };
         let request = Arc::new(update);
         let mut completion = None;
+        // A restored compiler or script can be blocked on the same
+        // index as a completed compilation. Use a waiting publisher's
+        // spare room before reserving a second place in the writer queue.
+        // Drop the queue lock before waiting for its commit.
+        let joined = Batch::join(
+            &mut shared
+                .waiting_units
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            &self.env,
+            bytes,
+            || {
+                let (done, rx) = std::sync::mpsc::channel();
+                completion = Some(rx);
+                JointWrite::Refresh(request.clone(), done)
+            },
+        );
+        if joined {
+            if completion.unwrap().recv().is_ok() {
+                self.stamps
+                    .add_counter(crate::stamps::Counter::index_plan_joined as usize, 1);
+                return;
+            }
+            // No part of an aborted transaction is visible. Retain this
+            // request and retry with the other independent plan updates.
+            self.stamps
+                .add_counter(crate::stamps::Counter::index_plan_retry as usize, 1);
+            completion = None;
+        }
         let Some(mut waiting) = PlanBatch::enroll(&shared.waiting_plans, &self.env, bytes, || {
             let (done, rx) = std::sync::mpsc::channel();
             completion = Some(rx);
@@ -6003,6 +6060,8 @@ impl Store {
     /// over a private file, or returns to Cargo before a committed result.
     fn submit(&self, item: Submission<'_>) -> Result<Publication> {
         let mut others = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut hits = None;
         let mut writer = None;
         if !self.standalone_probe
             && let Some(shared) = &self.shared
@@ -6012,7 +6071,7 @@ impl Store {
             match Batch::enroll(&shared.waiting_units, &self.env, bytes, || {
                 let (reply, rx) = std::sync::mpsc::channel();
                 completion = Some(rx);
-                JoinUnit {
+                JointWrite::Publish {
                     limit: item.entry.limit,
                     apply: item.offer(),
                     reply,
@@ -6029,11 +6088,20 @@ impl Store {
                 }
                 Some(mut waiting) => {
                     writer = Some(WriteGuard::begin(&self.env, &self.dir, "publish")?);
-                    others = waiting.take().unwrap().joined;
+                    let batch = waiting.take().unwrap();
+                    #[cfg(target_os = "linux")]
+                    {
+                        hits = shared.hit_plans.take_for(&batch);
+                    }
+                    others = batch.joined;
                 }
             }
         }
-        if !others.is_empty() {
+        #[cfg(target_os = "linux")]
+        let plans = hits.as_ref().map_or(&[][..], |b| b.joined.as_flattened());
+        #[cfg(not(target_os = "linux"))]
+        let plans = &[];
+        if !others.is_empty() || !plans.is_empty() {
             let Files::Local(files) = &item.files else {
                 unreachable!()
             };
@@ -6042,7 +6110,24 @@ impl Store {
                 files: Files::Offered(&staged),
                 ..item
             };
-            match self.group(writer.take().unwrap(), attempt, others) {
+            let result = self.group(writer.take().unwrap(), attempt, others, plans);
+            #[cfg(target_os = "linux")]
+            if let Some(hits) = hits {
+                // The writer and its rollback guard have both been released.
+                // A refused or aborted publication cannot lose a valid hit.
+                let count = hits.joined.len() as u64;
+                let counter = if result
+                    .as_ref()
+                    .is_ok_and(|r| !matches!(r, Publication::Declined(_)))
+                {
+                    crate::stamps::Counter::index_plan_joined
+                } else {
+                    HitPlans::publish(self, hits);
+                    crate::stamps::Counter::index_plan_retry
+                };
+                self.stamps.add_counter(counter as usize, count);
+            }
+            match result {
                 Ok(result) => return Ok(result),
                 Err(e) => {
                     self.stamps
@@ -6076,7 +6161,8 @@ impl Store {
         &self,
         mut wg: WriteGuard<'_>,
         leader: Submission<'_>,
-        others: Vec<JoinUnit>,
+        others: Vec<JointWrite>,
+        restored: &[PlanWrite],
     ) -> Result<Publication> {
         let mut guard = CommitGuard::new(&self.objects);
         let limit = leader.entry.limit;
@@ -6085,7 +6171,22 @@ impl Store {
             return Ok(first);
         }
         let mut replies = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut refreshed = Vec::new();
         for queued in others {
+            let (budget, apply, reply) = match queued {
+                JointWrite::Publish {
+                    limit,
+                    apply,
+                    reply,
+                } => (limit, apply, reply),
+                #[cfg(target_os = "linux")]
+                JointWrite::Refresh(update, done) => {
+                    update.apply(self, &mut wg.tx)?;
+                    refreshed.push(done);
+                    continue;
+                }
+            };
             // The writer may have retired a few unrelated variants.
             // Keep the scan bounded. A worker needing a retired object
             // must retry after this writer has closed.
@@ -6098,19 +6199,20 @@ impl Store {
             // this transaction disqualifies just this publication. Both
             // checks precede any mutation by that worker. Keep checking
             // its siblings under the same size and retirement bounds.
-            if queued.limit != limit {
+            if budget != limit {
                 continue;
             }
             wg.begin_next_publication();
-            let Some(result) = (queued.apply)(self, &mut wg, &mut guard)? else {
+            let Some(result) = apply(self, &mut wg, &mut guard)? else {
                 continue;
             };
             ensure!(
                 !matches!(result, Publication::Declined(_)),
                 "queued item lost an object or exceeded the budget"
             );
-            replies.push((queued.reply, result));
+            replies.push((reply, result));
         }
+        self.write_plans(&mut wg.tx, restored)?;
         // Delaying the capacity trim lets every entry claim its objects
         // before we schedule any eviction unlinks. If all entries already
         // existed, a refresh alone does not start maintenance.
@@ -6139,6 +6241,10 @@ impl Store {
             // An aborted transaction drops these senders without a reply.
             for (reply, result) in replies {
                 let _ = reply.send(result);
+            }
+            #[cfg(target_os = "linux")]
+            for done in refreshed {
+                let _ = done.send(());
             }
         })?;
         Ok(first)
@@ -10694,17 +10800,94 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn publications_drain_only_matching_hit_batches_that_fit_and_retry_on_abort() {
+        for (count, bytes, invalid, different, joined) in [
+            (1, 8, false, false, true),
+            (15, 8, false, false, true),
+            (16, 8, false, false, false),
+            (1, PlanBatch::MAX_BYTES - 1, false, false, false),
+            (2, 8, false, true, false),
+            (3, 8, true, false, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("cache");
+            let shared = Arc::new(SharedStamps::new());
+            let mut store = Store::at(dir.clone()).unwrap();
+            store.set_shared_stamps(shared.clone());
+            let reader = Store::at(if different {
+                root.path().join("other")
+            } else {
+                dir
+            })
+            .unwrap();
+            for id in 0..count {
+                let mut plans = [
+                    PlanWrite {
+                        keys: vec![vec![id]],
+                        encoded: vec![id; bytes],
+                        ..Default::default()
+                    },
+                    PlanWrite::default(),
+                ];
+                if invalid && id == 1 {
+                    plans[1].keys.push(vec![id; 65536]);
+                }
+                shared.hit_plans.add(&reader, plans);
+            }
+            let record = Manifest {
+                detail: *blake3::hash(b"unit").as_bytes(),
+                ..Default::default()
+            };
+            let key = store
+                .commit("Rust compiler", &[55; 32], &record, b"unit", 10, &mut [])
+                .unwrap()
+                .unwrap();
+            assert!(store.entry(&key).unwrap().is_some());
+            assert_eq!(store.get_check_plan(&[0]).is_some(), joined);
+            assert_eq!(shared.hit_plans.pending.lock().unwrap().is_none(), joined);
+            shared.hit_plans.flush(&reader);
+            for id in 0..count {
+                let plan = reader.get_check_plan(&[id]);
+                assert_eq!(plan, (!(invalid && id == 1)).then(|| vec![id; bytes]));
+                if different {
+                    assert!(store.get_check_plan(&[id]).is_none());
+                }
+            }
+            let stats = reader.stamps.index_writers();
+            assert_eq!(
+                stats["check_plans"].writes,
+                if invalid { 2 } else { u64::from(!joined) }
+            );
+            let counters: BTreeMap<_, _> = store.stamps.read_counters().into_iter().collect();
+            assert_eq!(
+                counters
+                    .get(if invalid {
+                        "index_plan_retry"
+                    } else {
+                        "index_plan_joined"
+                    })
+                    .copied()
+                    .unwrap_or(0),
+                if joined { u64::from(count) } else { 0 }
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn concurrent_plan_refreshes_commit_together_and_retry_individually() {
         use crate::ofd_lock::OfdLock;
         // Hold the writer while peers arrive. Exercise both caps, including
         // requests that arrive after the first batch has filled.
-        for (count, bytes, fail, mixed, commits) in [
-            (4, 5, false, false, 1),
-            (4, 5, true, false, 3),
-            (36, 5, false, false, 3),
-            (6, 400 * 1024, false, false, 3),
-            (8, 5, false, true, 1),
-            (8, 5, true, true, 7),
+        for (count, bytes, fail, mixed, publish, commits) in [
+            (4, 5, false, false, false, 1),
+            (4, 5, true, false, false, 3),
+            (36, 5, false, false, false, 3),
+            (6, 400 * 1024, false, false, false, 3),
+            (8, 5, false, true, false, 1),
+            (8, 5, true, true, false, 7),
+            (8, 5, false, true, true, 1),
+            (8, 5, true, true, true, 7),
         ] {
             let root = tempfile::tempdir().unwrap();
             let dir = root.path().join("cache");
@@ -10725,6 +10908,14 @@ mod tests {
                     .find_map(|(name, count)| (name == "index_writes").then_some(count))
                     .unwrap_or(0)
             };
+            // The first new entry can complete the legacy format sweep.
+            // Make this a current-format cache so its one-time cleanup
+            // transaction stays out of the publication and plan counts.
+            if publish {
+                let mut tx = store.env.begin_rw().unwrap();
+                index::set_u64_setting(&mut tx, &store.tables, b"legacy_cleaned", 3).unwrap();
+                tx.commit().unwrap();
+            }
             let initial = writes();
             std::thread::scope(|scope| {
                 let gate = OfdLock::lock(&dir, "index-writer", 0).unwrap();
@@ -10744,6 +10935,20 @@ mod tests {
                                         .expect("joined plan reader still waiting for sync");
                                 }
                             })));
+                        }
+                        if publish && id == 0 {
+                            let mut peer = peer;
+                            let record = Manifest {
+                                detail: *blake3::hash(b"unit").as_bytes(),
+                                ..Default::default()
+                            };
+                            let recipe = [55; 32];
+                            let key = peer
+                                .commit("Rust compiler", &recipe, &record, b"unit", 10, &mut [])
+                                .unwrap()
+                                .unwrap();
+                            assert!(peer.entry(&key).unwrap().is_some());
+                            return;
                         }
                         if mixed && (id % 2 == 1 || id == 0) {
                             let out = [id as u8; 32];
@@ -10785,16 +10990,26 @@ mod tests {
                         }
                     });
                     let start = std::time::Instant::now();
-                    while shared
-                        .waiting_plans
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .flatten()
-                        .map(|batch| 1 + batch.joined.len())
-                        .sum::<usize>()
-                        != id + 1
-                    {
+                    let queued = || {
+                        let plans = shared
+                            .waiting_plans
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .flatten()
+                            .map(|batch| 1 + batch.joined.len())
+                            .sum::<usize>();
+                        plans
+                            + shared
+                                .waiting_units
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .flatten()
+                                .map(|batch| 1 + batch.joined.len())
+                                .sum::<usize>()
+                    };
+                    while queued() != id + 1 {
                         assert!(
                             start.elapsed() < Duration::from_secs(20),
                             "worker {id} did not join"
@@ -10807,7 +11022,22 @@ mod tests {
                 drop(gate);
             });
             assert!(shared.waiting_plans.lock().unwrap().is_empty());
-            assert_eq!(writes() - initial, commits);
+            assert!(shared.waiting_units.lock().unwrap().is_empty());
+            if fail && publish {
+                // The valid plan requests can join one another on retry.
+                assert!((2..=commits).contains(&(writes() - initial)));
+            } else {
+                assert_eq!(writes() - initial, commits);
+            }
+            if publish {
+                let counters: BTreeMap<_, _> = store.stamps.read_counters().into_iter().collect();
+                let name = if fail {
+                    "index_plan_retry"
+                } else {
+                    "index_plan_joined"
+                };
+                assert_eq!(counters.get(name).copied(), Some((count - 1) as u64));
+            }
         }
     }
 

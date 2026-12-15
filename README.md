@@ -56,4 +56,4 @@ jato stats                # Check cache hits, replacements and disk usage
 
 Set your editor’s language server command to `jato rust-analyzer` to share it with `jato def`, `jato refs`, `jato hover` and `jato symbols`.
 
-Jato cleans up old entries automatically. Use `jato limit 20GiB` to set a cache budget or `jato remote URL` to share a cache across machines.
+Jato cleans up old entries automatically. When several builds share the cache, `jato stats` shows how often diagnostic updates share a write and how many entries Jato examines to free space. Use `jato limit 20GiB` to set a cache budget or `jato remote URL` to share a cache across machines.
