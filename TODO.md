@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Recheck vacated cleanup slots at the front of a queue outside the writer. Report the wait separately and verify that two queued batches can proceed while the writer is occupied.
+- [ ] Compare cleanup slot wait, index writer hold and build elapsed time during capacity trims with similar numbers of files. Track pressure on publishers that also use the shared slots.
+
 - [x] Include the owner of a removed or renamed module when Git also lists edits in another package. Check both owners when a link points into another member. Use the importing package for a module named through a symbolic link in an explicit file or directory argument. Recognize generated directories by their cache tag and keep an empty directory selection separate from automatic discovery.
 - [ ] Measure the work to check deleted files in crates with many test targets. Investigate using previous observations to narrow coverage while accounting for changes to the module tree.
 

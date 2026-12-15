@@ -256,6 +256,8 @@ counters! {
     index_commit_syncs,
     index_sync_retries,
     index_evict_deferred,
+    index_retire_slot_waits,
+    index_retire_slot_wait_us,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -1643,6 +1645,8 @@ mod tests {
         assert_eq!(counter_slot("index_commit_syncs"), Some(185));
         assert_eq!(counter_slot("index_sync_retries"), Some(186));
         assert_eq!(counter_slot("index_evict_deferred"), Some(187));
+        assert_eq!(counter_slot("index_retire_slot_waits"), Some(188));
+        assert_eq!(counter_slot("index_retire_slot_wait_us"), Some(189));
         assert_eq!(churn_start(1), 248);
         assert_eq!(recipe_miss_slot(1), 202);
         assert_eq!(recipe_miss_slot(12), 191);

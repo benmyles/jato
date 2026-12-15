@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Cleanup slot waits in 0.22.162
+
+The index summary in `jato why` adds `retire_slot_wait_us`, a part of `retire_wait_us`. The corresponding `[index-writer]` line for `operation=retire` includes `slot_wait_us`. For totals across processes use `index_retire_slot_waits` and `index_retire_slot_wait_us` in the counters from `jato stats --json`.
+
+A Linux cleanup batch that found all three slots busy checks them again at the front of the queue. The limit on simultaneous batches is unchanged. No cache migration is needed.
+
 ## Git selection in 0.22.161
 
 If you relied on a passing `jato diag` after deleting or moving a Rust file while editing another package, run it again. Earlier versions could check only the package with a surviving edit. With automatic Git selection, Jato now asks Cargo which packages own all the changes and includes their test, example and benchmark targets when a source disappears. If it cannot assign every change, it checks the workspace. The file count covers surviving files only.

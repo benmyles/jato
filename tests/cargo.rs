@@ -618,7 +618,7 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
         recording_field(peak, "retire_leases="),
         retired.len() as u64
     );
-    for field in ["wait_us=", "held_us="] {
+    for field in ["wait_us=", "held_us=", "slot_wait_us="] {
         let total: u64 = retired
             .iter()
             .map(|line| recording_field(line, field))

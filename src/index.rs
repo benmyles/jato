@@ -189,6 +189,7 @@ struct WriterPeaks {
     retire_leases: u64,
     retire_wait_us: u128,
     retire_held_us: u128,
+    retire_slot_wait_us: u128,
     deferred_unlinks: u64,
     deferred_unlink_us: u128,
     close_us: u128,
@@ -211,6 +212,9 @@ impl WriterPeaks {
             self.retire_leases += 1;
             self.retire_wait_us += wait.as_micros();
             self.retire_held_us += held.as_micros();
+            if let Some(slot) = sample.retire_slot_wait {
+                self.retire_slot_wait_us += slot.as_micros();
+            }
         }
         // Unlinks in reserved batches and the last closes happen after
         // the writer is released. Include both resumed and direct batches.
@@ -259,7 +263,7 @@ impl Drop for TargetWriters {
             crate::why::build_event(
                 "cargo",
                 &format!(
-                    "index leases={} max_wait_us={} waiter={} max_held_us={} holder={} {} commit_us={} sync_us={} unlink_us={} total_wait_us={} total_held_us={} retire_leases={} retire_wait_us={} retire_held_us={} deferred_unlinks={} deferred_unlink_us={} close_us={}",
+                    "index leases={} max_wait_us={} waiter={} max_held_us={} holder={} {} commit_us={} sync_us={} unlink_us={} total_wait_us={} total_held_us={} retire_leases={} retire_wait_us={} retire_held_us={} deferred_unlinks={} deferred_unlink_us={} close_us={} retire_slot_wait_us={}",
                     peaks.leases,
                     peaks.wait.as_micros(),
                     peaks.waiter,
@@ -277,6 +281,7 @@ impl Drop for TargetWriters {
                     peaks.deferred_unlinks,
                     peaks.deferred_unlink_us,
                     peaks.close_us,
+                    peaks.retire_slot_wait_us,
                 ),
             );
         }
@@ -288,6 +293,7 @@ struct WriterTiming {
     phases: WritePhases,
     last: Instant,
     operation: &'static str,
+    retire_slot_wait: Option<Duration>,
     requested: Instant,
     acquired: Instant,
     committed: bool,
@@ -332,6 +338,7 @@ impl WriterTiming {
             sync: Duration::ZERO,
             sync_reason: None,
             reader_check: Duration::ZERO,
+            retire_slot_wait: None,
             readers_cleared: 0,
             sync_error: None,
             commit: Duration::ZERO,
@@ -376,7 +383,7 @@ impl Drop for WriterTiming {
         {
             return;
         }
-        let detail = format!(
+        let mut detail = format!(
             "operation={} wait_us={} held_us={} commit_us={} sync_us={} {} committed={}",
             self.operation,
             wait.as_micros(),
@@ -386,6 +393,14 @@ impl Drop for WriterTiming {
             self.phases,
             self.committed
         );
+        if self.operation == "retire" {
+            use std::fmt::Write;
+            let _ = write!(
+                detail,
+                " slot_wait_us={}",
+                self.retire_slot_wait.unwrap_or_default().as_micros()
+            );
+        }
         crate::command::log("index-writer", &detail);
         if slow || self.sync_error.is_some() {
             crate::why::event("index-writer", &detail);
@@ -700,6 +715,10 @@ impl WriterTiming {
         use crate::stamps::Counter;
         let count = |key: Counter, value| stamps.add_counter(key as usize, value);
         let micros = |key, duration: Duration| count(key, duration.as_micros() as u64);
+        if let Some(slot) = self.retire_slot_wait {
+            count(Counter::index_retire_slot_waits, 1);
+            micros(Counter::index_retire_slot_wait_us, slot);
+        }
         micros(Counter::index_begin_us, self.phases.begin);
         micros(Counter::index_claim_us, self.phases.claim);
         micros(Counter::index_check_us, self.phases.check);
@@ -1852,6 +1871,7 @@ impl PendingUnlinks {
             .collect();
         drop(ro);
         let mut timing = WriterTiming::new("retire", requested, acquired, acquired, contended);
+        timing.retire_slot_wait = gate.retirement_wait();
         let Ok(parent) = Directory::in_cache(dir, "objects") else {
             return;
         };
@@ -3784,6 +3804,9 @@ mod tests {
             ("retire", 3, 4, 0, 0, 7),
         ] {
             let mut sample = WriterTiming::new(operation, now, now, now, true);
+            if operation == "retire" && count != 0 {
+                sample.retire_slot_wait = Some(Duration::from_micros(6));
+            }
             sample.deferred_unlinks = count;
             sample.deferred_time = Duration::from_micros(unlink);
             sample.close_time = Duration::from_micros(close);
@@ -3793,6 +3816,7 @@ mod tests {
                 Duration::from_micros(held),
             );
         }
+        assert_eq!(peaks.retire_slot_wait_us, 6);
         assert_eq!((peaks.holder, peaks.waiter), ("publish", "retire"));
         assert_eq!(
             (peaks.leases, peaks.total_wait_us, peaks.total_held_us),

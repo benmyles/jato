@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.162
+
+When all cleanup slots were in use, every waiting batch slept on the same one. Even after the other two became free the whole queue could run serially. Use one more byte of the lock file to let each waiting batch try all three at the front of the queue. Release that byte before trying to enter the index. The same object reservations still protect each name.
+
+In a Linux lock test, twelve threads queued behind three occupied slots. Each held its reservations for 25 ms. With 1,024 distinct names per thread the median last completion across six alternating pairs fell from 399 to 247 ms. At 64 names it fell from 380 to 212 ms. The test measured queueing with a fixed delay, without filesystem removal. Unoptimized Rust 1.100.1 on Btrfs, AMD EPYC 9354, 64 logical CPUs, one-minute load 114 to 108.
+
+One paired run of `bench/concurrent.py` with six builds of an eight-library workspace exercised only one queued cleanup on either version. Both waited 2.06 s behind a deliberately occupied slot. The builds shared the first compiler probe, so this test could not measure a queue of independent batches. Wall times were 12.11 and 12.06 s. Both used private caches on the same machine, load 69 to 77, dev without debug info or incremental compilation, one job per Cargo.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 434 unit tests, 486 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.161
 
 With edits in one package and a missing module in another, a bare diagnostic checked only the first and passed. The same happened when the second module became a dangling link or pointed into the first package. Keep the Git path to select its owner separately from the files a compiler can still read. Verify removals from test targets, a move between two members and both link changes against the compiler errors.
