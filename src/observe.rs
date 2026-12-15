@@ -807,10 +807,10 @@ pub struct Config {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 const SHIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libjato_fast.so"));
-#[cfg(not(all(
+#[cfg(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 const SHIM: &[u8] = &[];
 
 /// Whether a path names a copy of that library, wherever it is kept.
@@ -830,6 +830,7 @@ pub fn is_script_library(path: &Path) -> bool {
 /// A file holding that library inside the cache directory, written if it
 /// is not there yet. None where there is no such library, or when
 /// `JATO_NOTES=0` asks for every call to be reported by the kernel.
+#[cfg(target_os = "linux")]
 pub fn fast_library(cache: &Path) -> Option<PathBuf> {
     if SHIM.is_empty() || std::env::var_os("JATO_NOTES").is_some_and(|v| v == "0") {
         return None;
@@ -841,19 +842,43 @@ pub fn fast_library(cache: &Path) -> Option<PathBuf> {
             &blake3::hash(SHIM).to_hex().as_str()[..16]
         )
     });
+    cached_library(cache, name, SHIM)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn fast_library(_: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// A damaged file can still have the expected length. Compare
+/// the embedded bytes before handing a library to the next command. Both
+/// libraries are small. Limit the read even if a cache file grew.
+#[cfg(target_os = "linux")]
+pub(crate) fn cached_library(cache: &Path, name: &str, bytes: &[u8]) -> Option<PathBuf> {
+    fn matches(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() != bytes.len() as u64 {
+            return Ok(false);
+        }
+        let mut actual = vec![0; bytes.len()];
+        file.read_exact(&mut actual)?;
+        Ok(actual == bytes)
+    }
+
     let path = cache.join("lib").join(name);
-    if fs::metadata(&path).is_ok_and(|meta| meta.len() == SHIM.len() as u64) {
-        return Some(path);
+    if !matches(&path, bytes).unwrap_or(false) {
+        // Processes in separate PID namespaces can have the same pid.
+        // Always stage on an independently created inode before renaming.
+        crate::diag::write_atomic_bytes(&path, bytes).ok()?;
     }
-    // Written under another name and moved into place whole: a program
-    // being started must never load half of it.
-    fs::create_dir_all(path.parent()?).ok()?;
-    let making = path.with_extension(format!("{}", std::process::id()));
-    fs::write(&making, SHIM).ok()?;
-    if fs::rename(&making, &path).is_err() {
-        let _ = fs::remove_file(&making);
-    }
-    path.is_file().then_some(path)
+    Some(path)
 }
 
 /// A directory read exposes d_type even when the process never asks for
@@ -4001,6 +4026,65 @@ pub fn spawn(cmd: &mut Command, config: Config) -> io::Result<(Child, Session)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn concurrent_library_installations_keep_each_staging_file_private() {
+        fn check(extract: fn(&Path) -> Option<PathBuf>, prefix: &str) {
+            let cache = tempfile::tempdir().unwrap();
+            let Some(path) = extract(cache.path()) else {
+                return;
+            };
+            let expected = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            // Another process can have this same PID in its own namespace.
+            // Its staged copy is still open while these installations run.
+            let staged = path.with_extension(format!("{prefix}{}", std::process::id()));
+            let mut pending = fs::File::create(&staged).unwrap();
+            use std::io::Write;
+            pending.write_all(b"unfinished").unwrap();
+            let barrier = std::sync::Barrier::new(6);
+            std::thread::scope(|s| {
+                for _ in 0..6 {
+                    s.spawn(|| {
+                        barrier.wait();
+                        assert_eq!(extract(cache.path()).as_ref(), Some(&path));
+                        assert!(fs::read(&path).unwrap() == expected);
+                    });
+                }
+            });
+            pending.write_all(b" input").unwrap();
+            assert!(fs::read(&path).unwrap() == expected);
+            assert_eq!(fs::read(&staged).unwrap(), b"unfinished input");
+        }
+        check(fast_library, "");
+        check(crate::scripts_cache::library, "s");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cached_libraries_repair_equal_length_damage_without_changing_a_live_copy() {
+        for extract in [fast_library, crate::scripts_cache::library] {
+            let cache = tempfile::tempdir().unwrap();
+            let Some(path) = extract(cache.path()) else {
+                continue;
+            };
+            let expected = fs::read(&path).unwrap();
+            let mut changed = expected.clone();
+            changed[expected.len() / 2] ^= 1;
+            fs::write(&path, &changed).unwrap();
+            let mut held = fs::File::open(&path).unwrap();
+            assert_eq!(extract(cache.path()).as_ref(), Some(&path));
+            assert!(fs::read(&path).unwrap() == expected);
+            use std::io::Read;
+            let mut previous = Vec::new();
+            held.read_to_end(&mut previous).unwrap();
+            assert!(previous == changed);
+            let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+            assert_eq!(extract(cache.path()).as_ref(), Some(&path));
+            assert_eq!(Stamp::of(&fs::metadata(&path).unwrap()), stamp);
+        }
+    }
 
     /// A path first used at `first`, found as a file or not there.
     pub(super) fn seen(first: u64, there: bool) -> Access {

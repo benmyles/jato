@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.140
+
+Concurrent library installations could overwrite another process's staging file in a shared cache. An equal-length damaged library also passed verification. Both cases failed in tests for the old code. Verify the embedded bytes with a bounded read, then use an independent staging file and rename. An open reader keeps the old inode.
+
+An edited script left the whole build staging the same files a second time. Remember at most 16,384 unmarked object digests from committed scripts that share the build's roots. Require a fresh match to each output and keep the original observation and missing-object checks. Six alternating pairs of edits in a Git project with 1,024 generated files reduced median whole-build staging reads from 1,042 to 18. Total time rose from 10.1 to 10.9 s. Plain Cargo took 1.7 s. Median cleanup of obsolete files before Cargo ran took over 3 s in both Jato runs. This was an optimized build, Rust 1.100.1 dev, two jobs, incremental off, Fedora x86_64 Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs and load 81–130.
+
+A deep generated header needed one directory open per level before removal. Use one link-free lookup below the open target on Linux and retain the component walk for older kernels and long paths. Stop collecting ancestors at the first repeat. Across 12 alternating pairs on the same machine at load 134–141, opening 12,288 seven-level parents through a configured target symlink and collecting the directories took a median 336 ms before and 68 ms after. This measurement excludes unlink time.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 391 unit tests, 439 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.139
 
 A compiler replacing an older variant would end a group of waiting writers. Retain up to 32 pending unlinks from up to 16 older entries while composing a group. Check every incoming reference against those digests in both storage layouts, including references without a staging file. Stop at a conflict, a spill or a capacity trim. The names still come off disk under the writer lock after commit. An abort still leaves each caller its own staging files.

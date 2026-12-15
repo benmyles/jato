@@ -14250,6 +14250,78 @@ fn edits_in_a_built_target_record_a_whole_build_and_catch_hidden_inputs() {
 }
 
 #[test]
+fn a_whole_build_can_keep_a_scripts_unmodified_raw_files() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=value");
+            let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let value = std::fs::read_to_string("value").unwrap();
+            for i in 0..48 {
+                std::fs::write(dir.join(format!("item{i}.rs")), format!("{value} + {i}")).unwrap();
+            }
+            let work = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            std::fs::write(dir.join("path.rs"), format!("{work:?}")).unwrap();
+        }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {
+            let n = include!(concat!(env!("OUT_DIR"), "/item42.rs"));
+            let work = include!(concat!(env!("OUT_DIR"), "/path.rs"));
+            println!("{n}:{work}");
+        }"#,
+    );
+    for value in [5, 7] {
+        write(p.root.join("value"), &value.to_string());
+        let expected = format!("{}:{}", value + 42, p.root.display());
+        let log = p.temp.path().join(format!("script{value}.log"));
+        let first = success(p.command().env("JATO_LOG", &log).args(["run", "-q"]));
+        assert_eq!(String::from_utf8(first.stdout).unwrap().trim(), expected);
+        let trace = fs::read_to_string(log).unwrap();
+        let times = trace
+            .lines()
+            .find(|l| l.contains("script recording record_ms="))
+            .expect("script recording timing");
+        let phases: u64 = ["inputs_ms", "stage_ms", "prepare_ms", "publish_ms"]
+            .into_iter()
+            .map(|key| writer_field(times, key))
+            .sum();
+        assert!(phases <= writer_field(times, "record_ms"), "{times}");
+        let why = p.run(&["why", "--target-dir", "target"]);
+        let report = String::from_utf8_lossy(&why.stdout);
+        let line = report
+            .lines()
+            .find(|l| l.contains("whole-build recording"))
+            .unwrap_or_else(|| panic!("{report}"));
+        // A filesystem that cannot confirm a file stamp will reread
+        // that file. The marked path must always be handled separately.
+        assert!(writer_field(line, "script_objects") <= 48, "{report}");
+        assert!(writer_field(line, "read") > 0, "{report}");
+        assert!(p.count("script_stored") > 0, "{}", p.stats());
+        let copied = p.temp.path().join(format!("copy {value}"));
+        let output = success(
+            p.command()
+                .env("CARGO_TARGET_DIR", &copied)
+                .args(["run", "-q"]),
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+        let generated = files_of(&copied)
+            .into_iter()
+            .find(|path| path.file_name() == Some(OsStr::new("item7.rs")))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(copied.join(generated)).unwrap(),
+            format!("{value} + 7")
+        );
+    }
+}
+
+#[test]
 fn build_scripts_are_cached_deterministically_across_checkouts_and_invalidated() {
     if !observes() {
         return;

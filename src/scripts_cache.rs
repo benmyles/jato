@@ -82,17 +82,7 @@ pub fn library(cache: &Path) -> Option<PathBuf> {
             &blake3::hash(SCRIPT_SHIM).to_hex().as_str()[..16]
         )
     });
-    let path = cache.join("lib").join(name);
-    if fs::metadata(&path).is_ok_and(|meta| meta.len() == SCRIPT_SHIM.len() as u64) {
-        return Some(path);
-    }
-    fs::create_dir_all(path.parent()?).ok()?;
-    let making = path.with_extension(format!("s{}", std::process::id()));
-    fs::write(&making, SCRIPT_SHIM).ok()?;
-    if fs::rename(&making, &path).is_err() {
-        let _ = fs::remove_file(&making);
-    }
-    path.is_file().then_some(path)
+    observe::cached_library(cache, name, SCRIPT_SHIM)
 }
 
 /// Attach `libjato_script.so` and its environment markers to a supervised
@@ -565,6 +555,9 @@ pub fn record(
                 .is_some_and(|p| canon_out.as_ref().is_some_and(|c| p.starts_with(c)))
     };
 
+    let begun = Instant::now();
+    let trace = env::var_os("JATO_LOG").is_some();
+    let mut timing = crate::command::RecordMetrics::new("inputs", begun, trace);
     let mut manifest = Manifest::default();
     let mut made: HashSet<Place> = HashSet::new();
     let mut outputs: Vec<(u8, PathBuf, PathBuf)> = Vec::new();
@@ -1066,6 +1059,7 @@ pub fn record(
             target.join(rel).display()
         ));
     }
+    timing.next("stage");
     // Stage all surviving OUT_DIR outputs.
     let to_read: Vec<&Path> = outputs.iter().map(|(_, _, p)| p.as_path()).collect();
     let mut staged: Vec<Staged> = Vec::with_capacity(to_read.len());
@@ -1097,6 +1091,7 @@ pub fn record(
         staged.push(out);
     }
 
+    timing.next("prepare");
     let detail = encode_detail(0, &roots.mark(stdout), &roots.mark(stderr));
     manifest.detail = *blake3::hash(&detail).as_bytes();
     manifest.normalize();
@@ -1109,7 +1104,8 @@ pub fn record(
         },
         None => RecordIndex::Plans(&[]),
     };
-    match store.commit_with_missing(
+    timing.next("publish");
+    let committed = store.commit_with_missing(
         "build script",
         recipe,
         &manifest,
@@ -1117,7 +1113,11 @@ pub fn record(
         ran.millis,
         &mut staged,
         secondary,
-    ) {
+    );
+    if trace {
+        log(&script_label(req), timing.finish("script", begun));
+    }
+    match committed {
         Ok(CommitOutcome::Stored(_)) => {
             store.count("script_stored", 1);
             log(

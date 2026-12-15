@@ -83,6 +83,27 @@ impl<'a> Target<'a> {
 
     pub(crate) fn directory(&self, dir: &Path) -> io::Result<Directory> {
         let rel = dir.strip_prefix(self.root).map_err(|_| invalid())?;
+        // A generated header can be several directories deep. Keep the same
+        // anchored, link-free lookup without opening each component separately.
+        // Even an internal ".." was never a valid child in the component walk.
+        #[cfg(target_os = "linux")]
+        if rel.components().nth(1).is_some() {
+            use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+            if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+                return Err(invalid());
+            }
+            match openat2(
+                &self.fd,
+                rel,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            ) {
+                Ok(fd) => return Ok(Directory(File::from(fd))),
+                Err(rustix::io::Errno::NOSYS | rustix::io::Errno::NAMETOOLONG) => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
         let mut child = None;
         for part in rel.components() {
             let Component::Normal(name) = part else {
@@ -95,6 +116,21 @@ impl<'a> Target<'a> {
             Some(fd) => fd,
             None => self.fd.try_clone()?,
         }))
+    }
+
+    /// Each new ancestor is entered with all its parents. A sibling
+    /// therefore needs only one lookup, with no path allocation.
+    pub(crate) fn note_parents(
+        &self,
+        path: &Path,
+        dirs: &mut std::collections::BTreeSet<std::path::PathBuf>,
+    ) {
+        for dir in path.ancestors().skip(1) {
+            if dir == self.root || dirs.contains(dir) {
+                break;
+            }
+            dirs.insert(dir.to_owned());
+        }
     }
 
     pub(crate) fn remove_file(&self, path: &Path) -> io::Result<()> {
@@ -294,4 +330,40 @@ fn check_output_paths_below_a_configured_target_link() {
         check_parents(Some(&root), [Path::new("debug/a"), bad].into_iter()),
         Err(bad)
     );
+}
+
+#[test]
+fn cleanup_walks_deep_parents_from_the_open_target() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let real = tmp.path().join("real");
+    let root = tmp.path().join("target");
+    let dir = real.join("debug/build/with space/out");
+    std::fs::create_dir_all(&dir)?;
+    std::os::unix::fs::symlink(&real, &root)?;
+    let target = Target::open(&root)?;
+    let first = root.join("debug/build/with space/out/a");
+    let second = first.with_file_name("b");
+    let mut dirs = std::collections::BTreeSet::new();
+    for file in [&first, &second] {
+        std::fs::write(file, b"data")?;
+        target.remove_file(file)?;
+        target.note_parents(file, &mut dirs);
+        assert_eq!(dirs.len(), 4);
+        assert_eq!(dirs.last().unwrap(), file.parent().unwrap());
+        assert!(!dirs.contains(&root));
+        assert!(!file.exists());
+    }
+    std::fs::write(&first, b"preserve")?;
+    std::os::unix::fs::symlink(&dir, real.join("debug/alias"))?;
+    for rel in ["debug/alias/a", "debug/build/../build/with space/out/a"] {
+        assert!(target.remove_file(&root.join(rel)).is_err());
+    }
+    std::os::unix::fs::symlink(&real, real.join("alias"))?;
+    assert!(
+        target
+            .remove_file(&root.join("alias/debug/build/with space/out/a"))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(first)?, b"preserve");
+    Ok(())
 }

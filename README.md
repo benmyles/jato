@@ -6,6 +6,12 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Generated files and shared libraries in 0.22.140
+
+Jato checks each embedded observer library against its bytes in the executable before use. Concurrent processes sharing a cache stage their copies independently, including processes with the same process ID in separate containers. Jato replaces a damaged copy automatically.
+
+When a script and the enclosing build use the same roots, Jato can reuse file contents the script has already published. The build still checks what each command examined and which outputs survived. In the whole-build recording line, `script_objects` counts outputs matched to those stored bytes. With `JATO_LOG`, look for `script recording` to see how long a script took to record its inputs, stage files, prepare the entry and publish it.
+
 ## Cache writes and rebuild explanations in 0.22.139
 
 Queued compiler results can share an index commit even when they replace a few older variants. If one result needs an object another is retiring, Jato retries it separately.

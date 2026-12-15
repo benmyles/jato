@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Install embedded libraries through unique temporary files and verify their contents. Exercise same-PID staging and repair while a reader has the previous copy open.
+- [x] Verify deep target paths in one lookup and remember each emptied ancestor once. Exercise a configured target symlink and reject links beneath it.
+- [x] Reuse unmarked script objects when recording a whole build. Exercise an edited script input, root-marked text and a new target with spaces.
+- [ ] Measure script preparation, publication, stale output cleanup and total time on projects generating many headers with both observers. Check changes that cut the time spent unlinking files on a busy filesystem.
+
 - [x] Group small replacements while keeping every retired object out of later claims in the same transaction. Exercise both storage layouts, failure and retry.
 - [ ] Measure index commits, wait and deferred unlinks on overlapping real workspaces after grouping replacements.
 - [x] Identify which output failed in-place validation and count the first cause for each omitted compilation. Keep the added fields free of user paths.

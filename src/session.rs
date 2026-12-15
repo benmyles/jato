@@ -653,7 +653,7 @@ impl Server {
                 .filter_map(|said| crate::jobs::named_pipe(said)),
         );
         match &self.mode {
-            Mode::Watched { scopes, .. } => {
+            Mode::Watched { scopes, parts, .. } => {
                 self.script_children
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -694,8 +694,8 @@ impl Server {
                     stderr: r.optional()?.map(<[u8]>::to_vec),
                     millis: r.number()?,
                 };
-                if ran.success
-                    && let Err(why) = crate::scripts_cache::record(
+                if ran.success {
+                    match crate::scripts_cache::record(
                         &req,
                         &script_roots,
                         &recipe,
@@ -703,10 +703,17 @@ impl Server {
                         &report,
                         &children,
                         &mut store,
-                    )
-                {
-                    store.count("script_uncacheable", 1);
-                    log(&label, format_args!("not stored: {why}"));
+                    ) {
+                        Ok(record) if !record.outputs.is_empty() => parts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remember_script_objects(&record, &script_roots, &self.roots),
+                        Ok(_) => (),
+                        Err(why) => {
+                            store.count("script_uncacheable", 1);
+                            log(&label, format_args!("not stored: {why}"));
+                        }
+                    }
                 }
                 scopes.absorb(report, under);
                 let _ = wire::send(&mut stream, &[0]);

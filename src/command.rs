@@ -2471,6 +2471,9 @@ pub struct Parts {
     which: BTreeMap<Vec<u8>, Option<Place>>,
     pins: BTreeSet<Place>,
     outputs: HashMap<Place, Output>,
+    /// Raw, already published bytes of observed scripts, never evidence
+    /// of which paths were written or what a script examined.
+    script_objects: HashSet<Digest>,
     removed: BTreeSet<Place>,
     conditional_outputs: HashSet<Place>,
     /// Places two commands found in different states. That is expected of
@@ -2680,6 +2683,29 @@ impl Parts {
             start,
             ..Self::default()
         }
+    }
+
+    /// An observed script's own record is already committed before Cargo
+    /// continues. Retain only a bounded set of content digests. In particular
+    /// a script outside this workspace may have scanned for different roots.
+    #[cfg(target_os = "linux")]
+    pub fn remember_script_objects(&mut self, record: &Manifest, from: &Roots, to: &Roots) {
+        const MAX: usize = 16_384;
+        if self.script_objects.len() == MAX
+            || record.outputs.is_empty()
+            || !record.pins.is_empty()
+            || from.spellings() != to.spellings()
+        {
+            return;
+        }
+        self.script_objects.extend(
+            record
+                .outputs
+                .iter()
+                .filter(|o| o.root == roots::TARGET && !o.encoding.is_marked())
+                .map(|o| o.digest)
+                .take(MAX - self.script_objects.len()),
+        );
     }
 
     /// Take in the record of one command. Its paths are relative to the
@@ -4564,13 +4590,7 @@ fn continue_checked(
         return Err("left_to_cargo_no_parts");
     }
     let begun = Instant::now();
-    let mut timing = RecordMetrics {
-        tool_decline: crate::stamps::Counter::tool_declined_other,
-        phase: "inputs",
-        since: begun,
-        fields: String::new(),
-        enabled: true,
-    };
+    let mut timing = RecordMetrics::new("inputs", begun, true);
     store.begin_read();
     let elsewhere = manifest.placed(&job.roots).err();
     if elsewhere.is_some() && manifest.pinned.is_empty() {
@@ -4822,12 +4842,7 @@ fn continue_checked(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => return Err("left_to_cargo_other"),
             }
-            emptied.extend(
-                path.ancestors()
-                    .skip(1)
-                    .take_while(|dir| *dir != target)
-                    .map(Path::to_owned),
-            );
+            cleanup.note_parents(&path, &mut emptied);
         }
     }
     for directory in emptied.iter().rev() {
@@ -6408,7 +6423,7 @@ fn leads_to(path: &Path, places: &[PathBuf]) -> bool {
 /// Consecutive wall times within a recording, including a final phase
 /// when verification or staging declined to publish. Normally only whole
 /// builds need the breakdown. A private trace includes individual units.
-struct RecordMetrics {
+pub(crate) struct RecordMetrics {
     /// For successful native commands that could not be cached. Record
     /// the cause where it was observed, without inspecting diagnostic text.
     tool_decline: crate::stamps::Counter,
@@ -6419,7 +6434,26 @@ struct RecordMetrics {
 }
 
 impl RecordMetrics {
-    fn next(&mut self, phase: &'static str) {
+    pub(crate) fn new(phase: &'static str, since: Instant, enabled: bool) -> Self {
+        Self {
+            tool_decline: crate::stamps::Counter::tool_declined_other,
+            phase,
+            since,
+            fields: String::new(),
+            enabled,
+        }
+    }
+
+    pub(crate) fn finish(&mut self, kind: &str, begun: Instant) -> String {
+        self.next("done");
+        format!(
+            "{kind} recording record_ms={}{}",
+            begun.elapsed().as_millis(),
+            self.fields
+        )
+    }
+
+    pub(crate) fn next(&mut self, phase: &'static str) {
         if !self.enabled {
             return;
         }
@@ -6651,10 +6685,8 @@ fn record(
                 && let Some(path) = roots.join(output.root, &output.path)
                 && let Some(cleanup) = &cleanup
                 && cleanup.remove_file(&path).is_ok()
-                && let Some(target) = roots.path(roots::TARGET)
             {
-                let above = path.ancestors().skip(1);
-                emptied.extend(above.take_while(|dir| *dir != target).map(Path::to_owned));
+                cleanup.note_parents(&path, &mut emptied);
             }
         }
         if let Some(cleanup) = cleanup {
@@ -8224,6 +8256,7 @@ fn record(
     // file as one met before under another name, or read now.
     enum From<'a> {
         Part(&'a Output, u32),
+        Script(Digest, u64, u32),
         Twin(usize),
         Read(usize),
     }
@@ -8271,18 +8304,26 @@ fn record(
             metas[idx] = fs::metadata(&outputs[idx].2).ok();
         }
     }
-    for (at, ((_, _, path), meta)) in outputs.iter().zip(&metas).enumerate() {
+    let mut script_objects = 0;
+    for (at, ((root, _, path), meta)) in outputs.iter().zip(&metas).enumerate() {
         // A changed ctime may be Cargo linking a finished artifact.
         // Check the bytes before assigning it a part's old digest.
-        let adopted = meta
-            .as_ref()
-            .and_then(|meta| store.recall(&Stamp::of(meta)))
-            .and_then(|digest| known.get(&digest))
-            .filter(|output| !output.encoding.is_marked());
-        if let (Some(output), Some(meta)) = (adopted, meta) {
+        if let Some(meta) = meta
+            && let Some(digest) = store.recall(&Stamp::of(meta))
+        {
             let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
-            from.push(From::Part(output, mode));
-            continue;
+            if let Some(output) = known.get(&digest).filter(|o| !o.encoding.is_marked()) {
+                from.push(From::Part(output, mode));
+                continue;
+            }
+            // The whole build has independently identified this output.
+            // Only reuse bytes still matching its live stamp. The normal
+            // missing-object recovery applies if the script was evicted.
+            if *root == roots::TARGET && parts.is_some_and(|p| p.script_objects.contains(&digest)) {
+                from.push(From::Script(digest, meta.len(), mode));
+                script_objects += 1;
+                continue;
+            }
         }
         let kept = meta.as_ref().and_then(|meta| {
             use std::os::unix::fs::MetadataExt;
@@ -8309,7 +8350,7 @@ fn record(
         let temps = read.iter().flatten().filter(|s| s.has_temp()).count();
         let _ = write!(
             timing.fields,
-            " outputs={} read={} temps={temps}",
+            " outputs={} read={} temps={temps} script_objects={script_objects}",
             outputs.len(),
             read.len()
         );
@@ -8333,6 +8374,17 @@ fn record(
                     ..manifest.outputs[*first].clone()
                 };
                 manifest.outputs.push(twin);
+                continue;
+            }
+            From::Script(digest, size, mode) => {
+                manifest.outputs.push(Output {
+                    root: *root,
+                    path: rel.clone(),
+                    digest: *digest,
+                    size: *size,
+                    mode: *mode,
+                    encoding: Encoding::Raw,
+                });
                 continue;
             }
             From::Read(at) => read[*at].take().expect("each is taken once"),
@@ -9222,13 +9274,7 @@ pub fn keep_state(
         return;
     };
     let begun = Instant::now();
-    let mut timing = RecordMetrics {
-        tool_decline: crate::stamps::Counter::tool_declined_other,
-        phase: "lookup",
-        since: begun,
-        fields: String::new(),
-        enabled: env::var_os("JATO_LOG").is_some(),
-    };
+    let mut timing = RecordMetrics::new("lookup", begun, env::var_os("JATO_LOG").is_some());
     let base = state_recipe(job, recipe);
     let evidence = match &left {
         Left::Seen(_, unit) if crate::accelerated() => crate::incremental::inputs(unit),
@@ -10374,26 +10420,19 @@ pub fn finish(
         return Err("it failed".into());
     }
     let begun = Instant::now();
-    let mut timing = RecordMetrics {
-        tool_decline: crate::stamps::Counter::tool_declined_other,
-        phase: "inputs",
-        since: begun,
-        fields: String::new(),
-        enabled: job.scope == Scope::Build || env::var_os("JATO_LOG").is_some(),
-    };
+    let mut timing = RecordMetrics::new(
+        "inputs",
+        begun,
+        job.scope == Scope::Build || env::var_os("JATO_LOG").is_some(),
+    );
     let recorded = record(job, store, recipe, ran, report, parts, &mut timing);
     if timing.enabled {
-        timing.next("done");
         let kind = if job.scope == Scope::Build {
             "whole-build"
         } else {
             "unit"
         };
-        let line = format!(
-            "{kind} recording record_ms={}{}",
-            begun.elapsed().as_millis(),
-            timing.fields
-        );
+        let line = timing.finish(kind, begun);
         if job.scope == Scope::Build {
             job.explain(&line);
         }
@@ -10827,6 +10866,44 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_whole_build_only_borrows_unmarked_script_objects_for_its_own_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: Some(roots::Root::at(tmp.path().to_owned())),
+            target: Some(roots::Root::at(tmp.path().join("target"))),
+        };
+        let other = Roots {
+            work: None,
+            ..roots.clone()
+        };
+        let mut parts = Parts::default();
+        let mut record = Manifest::default();
+        for (n, encoding) in [Encoding::Text, Encoding::CargoDep, Encoding::Raw]
+            .into_iter()
+            .enumerate()
+        {
+            record.outputs.push(Output {
+                root: roots::TARGET,
+                path: format!("item{n}").into(),
+                size: 2,
+                digest: [n as u8; 32],
+                mode: 0o644,
+                encoding,
+            });
+        }
+        parts.remember_script_objects(&record, &other, &roots);
+        assert!(parts.script_objects.is_empty());
+        record.pins.push((roots::WORK, tmp.path().to_owned()));
+        parts.remember_script_objects(&record, &roots, &roots);
+        assert!(parts.script_objects.is_empty());
+        record.pins.clear();
+        parts.remember_script_objects(&record, &roots, &roots);
+        assert_eq!(parts.script_objects, HashSet::from([[2; 32]]));
+        assert!(parts.outputs.is_empty());
+    }
 
     #[test]
     fn dep_info_reads_bounded_comments_across_buffers_and_refuses_truncation() {
