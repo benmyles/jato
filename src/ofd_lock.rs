@@ -318,11 +318,11 @@ impl IndexLock {
 
     /// Called after commit and sync. Keep byte 1 through all unlinks
     /// unless every name has its own reservation.
-    pub fn defer(&self, names: &[[u8; 33]]) -> bool {
+    pub fn defer(&self, names: &[[u8; 33]], more: &[[u8; 33]]) -> bool {
         #[cfg(target_os = "linux")]
         {
             let file = &self.file;
-            if !(8..=8192).contains(&names.len())
+            if !(8..=8192).contains(&(names.len() + more.len()))
                 || !(2..=3).any(|slot| fcntl_ofd(file, F_OFD_SETLK, slot).is_ok())
             {
                 return false;
@@ -331,18 +331,25 @@ impl IndexLock {
                 return false;
             };
             let mut count = [0; Self::POOLS];
-            names.iter().all(|name| {
+            let reserved = names.iter().chain(more).all(|name| {
                 let digest = name.first_chunk::<32>().unwrap();
                 let group = Self::pool(digest);
                 count[group] += 1;
                 count[group] <= 2048
                     && fcntl_ofd(&pools[group], F_OFD_SETLK, Self::offset(digest)).is_ok()
             }) && fcntl_ofd_type(file, F_OFD_SETLK, libc::F_RDLCK as _, 0).is_ok()
-                && fcntl_ofd_type(file, F_OFD_SETLK, libc::F_UNLCK as _, 1).is_ok()
+                && fcntl_ofd_type(file, F_OFD_SETLK, libc::F_UNLCK as _, 1).is_ok();
+            if !reserved {
+                // Byte 1 still excludes subsequent writers. Release any
+                // partial set before the caller tries the larger batch
+                // alone, so the two attempts share a single pool budget.
+                self.release_objects();
+            }
+            reserved
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = names;
+            let _ = (names, more);
             false
         }
     }
@@ -378,15 +385,22 @@ impl IndexLock {
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for IndexLock {
-    fn drop(&mut self) {
-        // A child between fork and exec can share the file description.
-        // Release the object ranges before the corresponding gate.
+impl IndexLock {
+    fn release_objects(&self) {
         if let Some(Some(files)) = self.objects.get() {
             for file in files {
                 let _ = fcntl_range(file, F_OFD_SETLK, libc::F_UNLCK as _, 0, 0);
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can share the file description.
+        // Release the object ranges before the corresponding gate.
+        self.release_objects();
         let _ = fcntl_range(&self.file, F_OFD_SETLK, libc::F_UNLCK as _, 0, 0);
     }
 }
@@ -411,8 +425,10 @@ mod tests {
         let names: Vec<_> = (2..=33).map(|n| [n; 33]).collect();
         let retiring = IndexLock::try_lock(dir)?.unwrap();
         assert!(IndexLock::try_lock(dir)?.is_none());
-        assert!(!retiring.defer(&names[..7]));
-        assert!(retiring.defer(&names));
+        assert!(!retiring.defer(&names[..7], &[]));
+        // Reserve two batches together even if one is too small alone.
+        assert!(retiring.defer(&names[..3], &names[3..]));
+        assert!(OfdLock::try_lock(dir, "index-objects-1", IndexLock::offset(&[33; 32]))?.is_none());
         assert!(OfdLock::try_lock(dir, "index-writer", 0)?.is_none());
         assert!(OfdLock::try_lock(dir, "index-objects-3", IndexLock::offset(&[3; 32]))?.is_none());
         assert!(IndexLock::try_lock(dir)?.is_none());
@@ -449,16 +465,19 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let a = IndexLock::lock(tmp.path())?.0;
         let files: Vec<_> = (10..=100).map(|n| [n; 33]).collect();
-        assert!(a.defer(&files[..30]));
+        assert!(a.defer(&files[..30], &[]));
         let b = IndexLock::lock(tmp.path())?.0;
-        assert!(!b.defer(&files[..30]));
-        drop(b);
-        let b = IndexLock::lock(tmp.path())?.0;
-        assert!(b.defer(&files[30..60]));
+        // A conflict in the second batch must not leave reservations
+        // from the first behind when the larger batch can run on its own.
+        let byte = IndexLock::offset(&[40; 32]);
+        assert!(!b.defer(&files[30..31], &files[..30]));
+        assert!(OfdLock::try_lock(tmp.path(), "index-objects-0", byte)?.is_some());
+        assert!(OfdLock::try_lock(tmp.path(), "index-writer", 1)?.is_none());
+        assert!(b.defer(&files[31..60], &[]));
         let c = IndexLock::lock(tmp.path())?.0;
-        assert!(!c.defer(&files[60..]));
+        assert!(!c.defer(&files[60..], &[]));
         drop(a);
-        assert!(c.defer(&files[60..]));
+        assert!(c.defer(&files[60..], &[]));
         assert!(OfdLock::try_lock(tmp.path(), "index-writer", 0)?.is_none());
         drop(b);
         drop(c);
@@ -479,7 +498,8 @@ mod tests {
             })
             .collect();
         let holder = IndexLock::lock(dir.path())?.0;
-        assert!(holder.defer(&files));
+        assert!(!holder.defer(&files, &files[..1]));
+        assert!(holder.defer(&files[..4096], &files[4096..]));
         let mut next = IndexLock::lock(dir.path())?.0;
         next.protect(&[0; 32])?;
         for file in files.iter().step_by(79) {
@@ -498,7 +518,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let holder = IndexLock::lock(dir.path())?.0;
         fs::create_dir(dir.path().join("locks/index-objects-7.lock"))?;
-        assert!(!holder.defer(&files));
+        assert!(!holder.defer(&files, &[]));
         assert!(IndexLock::try_lock(dir.path())?.is_none());
         assert!(OfdLock::try_lock(dir.path(), "index-writer", 0)?.is_none());
         Ok(())

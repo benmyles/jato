@@ -5201,6 +5201,62 @@ fn a_cached_test_checks_the_link_count_even_when_the_bytes_match() {
 }
 
 #[test]
+fn a_persistent_third_metadata_link_remains_a_compiler_miss() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let target = p.root.join("target");
+    let check = || {
+        success(
+            p.command()
+                .env("CARGO_INCREMENTAL", "1")
+                .env("JATO_STATE_MIN_MS", "9999999")
+                .arg("check"),
+        );
+    };
+    check();
+    let files = files_of(&target);
+    let metadata = target.join(
+        files
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("libleaf-")
+                    && path.extension() == Some(OsStr::new("rmeta"))
+            })
+            .unwrap(),
+    );
+    // Only compilers that retain the incremental metadata link produce
+    // the two-link records eligible for this second look.
+    if fs::metadata(&metadata).unwrap().nlink() != 2 {
+        return;
+    }
+    let app = target.join(
+        files
+            .iter()
+            .find(|path| path.file_name() == Some(OsStr::new("dep-bin-app")))
+            .unwrap(),
+    );
+    let alias = p.temp.path().join("retained");
+    fs::hard_link(&metadata, &alias).unwrap();
+    fs::remove_file(&app).unwrap();
+    let before = p.count("metadata_link_checks");
+    let hits = p.count("metadata_link_hits");
+    let (_, misses) = p.during(check);
+    assert!(misses > 0, "{}", p.stats());
+    assert_eq!(p.count("metadata_link_checks"), before + 1, "{}", p.stats());
+    assert_eq!(p.count("metadata_link_hits"), hits);
+    assert_eq!(fs::metadata(&metadata).unwrap().nlink(), 3);
+    fs::remove_file(alias).unwrap();
+    fs::remove_file(app).unwrap();
+    assert_eq!(p.during(check), (1, 0), "{}", p.stats());
+}
+
+#[test]
 fn restored_metadata_preserves_the_private_link_observed_by_its_consumer() {
     use std::os::unix::fs::MetadataExt;
     if !observes() {
@@ -20954,7 +21010,11 @@ fn diag_reports_only_files_the_selected_targets_covered() {
     );
     check(&["-p", "app", "src/main.rs"], 1, "failed", 1);
     write(p.root.join("leaf/Cargo.toml"), "broken=");
+    let before = p.count("diag_fb_targets");
+    let failed = p.count("diag_fb_rustc_failed");
     let report = check(&["src/main.rs"], 1, "incomplete", 0);
+    assert_eq!(p.count("diag_fb_targets"), before + 1, "{report}");
+    assert_eq!(p.count("diag_fb_rustc_failed"), failed, "{report}");
     assert_eq!(report["mode"], "diagnostic-error", "{report}");
     assert_eq!(
         report["fallback_reason"], "could not verify Cargo targets",
@@ -27005,20 +27065,47 @@ fn main() {
 
 #[test]
 fn unchanged_script_hits_keep_the_verified_plan_binding_without_writes() {
+    exercise_script_plan_binding(true);
+}
+
+#[test]
+fn registry_scripts_still_hit_and_follow_edits_without_writing_workspace_plan_bindings() {
+    exercise_script_plan_binding(false);
+}
+
+fn exercise_script_plan_binding(local: bool) {
     if !observes() {
         return;
     }
     let p = Project::whole();
-    let rule = p.root.join("leaf/rule");
+    let leaf = if local {
+        p.root.join("leaf")
+    } else {
+        // Keep this offline by using an actual path dependency in the
+        // location where Cargo unpacks a registry source.
+        let path = "../cargo/registry/src/index/leaf-0.1.0";
+        let dest = p.root.join(path);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::rename(p.root.join("leaf"), &dest).unwrap();
+        let manifest = p.root.join("Cargo.toml");
+        write(
+            &manifest,
+            &fs::read_to_string(&manifest)
+                .unwrap()
+                .replace("path='leaf'", &format!("path='{path}'")),
+        );
+        dest
+    };
+    let rule = leaf.join("rule");
     write(
-        p.root.join("leaf/build.rs"),
+        leaf.join("build.rs"),
         r#"fn main() {
             println!("cargo:rerun-if-changed=rule");
             println!("cargo:rustc-env=RULE={}", std::fs::read_to_string("rule").unwrap());
         }"#,
     );
     write(
-        p.root.join("leaf/src/lib.rs"),
+        leaf.join("src/lib.rs"),
         r#"pub fn value() -> &'static str { env!("RULE") }"#,
     );
     let build = |value: &str, revision: u8| {
@@ -27051,12 +27138,12 @@ fn unchanged_script_hits_keep_the_verified_plan_binding_without_writes() {
     assert!(!log.contains("[index-writer] operation=script_"), "{log}");
     let changed = build("second", 2);
     assert!(
-        changed.contains("[index-writer] operation=script_invalidate "),
+        local == changed.contains("[index-writer] operation=script_invalidate "),
         "{changed}"
     );
     let restored = build("first", 3);
     assert!(
-        restored.contains("[index-writer] operation=script_inputs "),
+        local == restored.contains("[index-writer] operation=script_inputs "),
         "{restored}"
     );
     assert_eq!(p.count("script_hit"), hits + 2);
@@ -33636,6 +33723,101 @@ fn direct_test_rechecks_external_and_redirected_includes_added_by_edits() {
     assert_eq!(results, [Some(101), Some(101)]);
     assert_eq!(p.count("test_hit"), 0);
     assert_eq!(p.count("direct_test_direct"), 4, "{}", p.stats());
+}
+
+#[test]
+fn file_diagnostics_keep_binary_verdicts_without_empty_metadata() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='two_bins'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    write(p.root.join("src/bin/other.rs"), "fn main() {}");
+    success(p.command().arg("check"));
+    let shared = p.root.join("src/shared.rs");
+    write(&shared, "pub const SIZE: usize = 3;");
+    write(
+        p.root.join("src/main.rs"),
+        "mod shared; fn main() { let _ = shared::SIZE; }",
+    );
+    write(
+        p.root.join("src/bin/other.rs"),
+        r#"#[path="../shared.rs"] mod data; fn main() { let _: usize = data::SIZE; }"#,
+    );
+    let args = ["diag", "--json", "--no-fallback", "src/shared.rs"];
+    success(p.command().args(args));
+    let before = p.count("diag_verdict_hit");
+    success(p.command().args(args));
+    assert_eq!(p.count("diag_verdict_hit") - before, 2, "{}", p.stats());
+    for path in files_of(&p.temp.path().join("cache/diag")) {
+        assert_ne!(path.extension(), Some(OsStr::new("rmeta")), "{path:?}");
+    }
+    write(&shared, "pub const SIZE: bool = true;");
+    let fail = output_retry_etxtbsy(p.command().args(args));
+    assert!(!fail.status.success(), "{fail:?}");
+}
+
+#[test]
+fn direct_results_guard_the_directory_left_by_a_parent_step() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let src = p.root.join("src");
+    fs::remove_file(src.join("main.rs")).unwrap();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='routes'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(src.join("lib.rs"), "pub fn initial() {}");
+    let command = || {
+        let mut c = p.command();
+        c.env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_DIRECT_EXEC", "1");
+        c
+    };
+    let diag = ["diag", "--json", "--no-fallback", "-p", "routes"];
+    let test = ["test", "-p", "routes", "--lib"];
+    success(command().args(["check", "-p", "routes"]));
+    success(command().args(test));
+    let via = src.join("old dir");
+    fs::create_dir(&via).unwrap();
+    fs::create_dir_all(src.join("other/nested")).unwrap();
+    write(src.join("shared.rs"), "pub const VALUE: u8 = 1;");
+    write(src.join("other/shared.rs"), "pub const VALUE: u8 = false;");
+    write(
+        src.join("lib.rs"),
+        r#"#[path = "old dir/../shared.rs"] mod data;
+pub use data::VALUE;
+#[test] fn value() { assert_eq!(VALUE, 1); }"#,
+    );
+    success(command().args(diag));
+    success(command().args(test));
+    let verdicts = p.count("diag_verdict_hit");
+    let tests = p.count("direct_test_unit_hit");
+    success(command().args(diag));
+    success(command().args(test));
+    assert!(p.count("diag_verdict_hit") > verdicts, "{}", p.stats());
+    assert!(p.count("direct_test_unit_hit") > tests, "{}", p.stats());
+
+    // The original source and its resolved name are unchanged. Now
+    // walking up from "old dir" leads to another directory.
+    fs::remove_dir(&via).unwrap();
+    std::os::unix::fs::symlink("other/nested", &via).unwrap();
+    for args in [&diag[..], &test[..]] {
+        let changed = output_retry_etxtbsy(command().args(args));
+        assert!(!changed.status.success(), "{changed:?}");
+        assert!(
+            String::from_utf8_lossy(&changed.stdout).contains("E0308")
+                || String::from_utf8_lossy(&changed.stderr).contains("E0308"),
+            "{changed:?}"
+        );
+    }
 }
 
 #[test]

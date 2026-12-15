@@ -1423,6 +1423,10 @@ fn report(stats: &cas::Stats) -> String {
             ("diag_fb_rustc_failed", "rustc_failed"),
             ("diag_fb_uncovered", "uncovered"),
             ("diag_fb_forced", "forced"),
+            ("diag_fb_targets", "targets"),
+            ("diag_fb_build_script", "build_script"),
+            ("diag_fb_plan_graph", "plan_graph"),
+            ("diag_fb_other", "other"),
         ];
         let mut fb_parts: Vec<(u64, &str)> = DIAG_FB
             .iter()

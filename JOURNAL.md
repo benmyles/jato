@@ -1,5 +1,41 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.143
+
+### Cleanup after publication
+
+A single large publication could hold the writer through thousands of removals. Keep the reservation path when all names fit. Otherwise split large groups after commit and sync. Take a fresh read transaction inside each new lease. A row in either encoding, or any uncertainty about the name, prevents deletion. Exercise a raw and a packed object reclaimed before cleanup, an interrupted transaction and two occupied cleanup slots.
+
+A separate regression stopped the leader after committing, before sync. A second compiler timed out waiting for a row that was already visible. Send the group replies at commit while keeping the existing rollback and retry paths.
+
+On a shared 64-thread EPYC 9354 Linux host on Btrfs, used rustc 1.100.1 and unoptimized test binaries without debug info. Each private index had one publisher retiring 9,217 files and seven competitors committing eight times apiece. In six simultaneous pairs at load 107–136, median aggregate wait for the competitors went from 23.70 seconds to 168 ms. Median completion through the last writer went from 3.43 to 3.23 seconds, lower in four pairs. In four alternating pairs at load 118–130, median aggregate wait went from 3.02 seconds to 31 ms. Median total time went from 433 to 440 ms. Every retired file was gone. This measures a large retirement in isolation. Sync times varied widely.
+
+### Compiler metadata links
+
+Recheck a compiler candidate after a temporary extra link to target metadata disappears. Wait only after exhausting alternatives. Always start the check over, including earlier source files. Cover concurrent source edits and a persistent third name. A queued publication with a different budget or a pending retirement conflict retries alone, before modifying the shared transaction.
+
+On a shared 64-thread EPYC 9354 running Linux on Btrfs, ran two copies of a four-crate Git workspace together with rustc 1.100.1, two Cargo jobs each, incremental dev builds without debug info and whole builds off. The machine load ranged from 132 to 147. A script wrote source under OUT_DIR. Over 32 fresh targets per version, the two downstream libraries hit 63 of 64 times with the change and 59 of 64 without it. Median build times were 1.864 and 1.842 seconds respectively. This small test showed no net speedup. In a second run where the program also used the length of OUT_DIR and the target names alternated in length, both versions declined all 64 downstream hits. All 24 sampled test runs printed the expected values.
+
+### Shared publications
+
+Keep external script records and observations. Skip new diagnostic associations for external Cargo packages and test transitions with a previous workspace binding. Retire two groups under one bounded set of file name reservations. Release partial reservations on a conflict before trying the larger group alone.
+
+On a shared 64-thread EPYC 9354 Linux host with rustc 1.100.1 and debug builds of Jato without debug info, alternated six fresh dev targets per version after warm-up. A Git package used three Cargo jobs, serde, serde_json, anyhow, blake3 and a local build script. Each revision changed the source and some changed the script input. At load 96–111 both runs restored the same 53 scripts and the programs agreed. Script index writes dropped from 52 to 5.
+
+In 14 alternating pairs of eight writers on Btrfs at load 102–114 at the endpoints, two of 112 publications each retired two groups of 224 or 880 objects. Median aggregate writer wait fell from 2,307 to 151 ms. The slower publisher could still spend longer removing files. Median elapsed time through the final forced sync rose from 608 to 918 ms, with seven pairs faster. Check the tradeoff on ordinary shared builds.
+
+### Direct checks of shared files
+
+A single source shared by several binaries was checked again on every file diagnostic if a binary reached it through a parent directory. Keep both the spelling and the resolved name. Check the normal directories and final file before saving and on reuse, including the directory left by each parent step. Limit extra guards to 4096 paths and 1 MiB of names, and decline to cache unresolved, redirected and out-of-tree routes. Exercise a directory replaced by a symlink after a passing diagnostic and focused test.
+
+A broken sibling manifest brought a file diagnostic back to Cargo before rustc ran. It was counted as a compiler failure. Check the diagnostic reason and counters in the same real Cargo project. Reserve the failure count for a direct compiler exit without diagnostic JSON.
+
+Skip empty metadata for selected binary leaves and leave an unchanged incremental option marker in place. A shared module still gets checked for every selected binary after an edit.
+
+On a shared 64-thread EPYC 9354 Linux host, rustc 1.100.1, dev profile, four Cargo jobs and unoptimized Jato binaries without debug info, alternated Cargo and two Jato builds in separate Git workspaces. Each had one library and 12 binaries using the same source. After warm-up at load 126–134, 16 unchanged file diagnostics reused 208 verdicts instead of 16. Median wall time was 49 ms after and 359 ms before. Cargo check took 23 ms. Across ten alternating rounds of type errors and fixes in this source and a test helper, all three tools reported the expected outcomes. At load 120–145, median time for a repaired shared source rose from 466 to 553 ms while the helper dropped from 921 to 593 ms. The repeat improvement does not establish a general speedup after edits.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 408 unit tests, 459 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.142
 
 A second checkout containing the same absolute include as the first passed after the referenced source acquired a type error. This affected both whole builds and individual compiler results. Reproduced with `include!`, `include_str!`, `concat!` and `#[path]`. A script could construct a path at runtime and get the wrong result even when it only asked whether a file or directory existed.

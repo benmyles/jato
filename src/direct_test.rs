@@ -3132,7 +3132,7 @@ fn save_cached_unit(
     primary_path: &Path,
     rmeta_path: Option<&Path>,
     depfile: &Path,
-    observed: &CompilerInputs,
+    mut observed: CompilerInputs,
     stderr: &[u8],
     workspace_root: &Path,
     effective_target: &Path,
@@ -3145,9 +3145,7 @@ fn save_cached_unit(
     }
     let primary_mode = primary_meta.mode() & 0o777;
     let deps = parse_depfile_sources(depfile, workspace_root).ok()?;
-    if deps.indirect || deps.files.is_empty() {
-        return None;
-    }
+    observed.guard_sources(&deps, workspace_root)?;
 
     // A portable Cargo plan can produce a location-specific test after
     // an edit. Include all diagnostics in this decision, even on a
@@ -3220,7 +3218,7 @@ fn save_cached_unit(
         crate::cas::clone_or_copy_file(rp, &tmp_path.join(&part.name)).ok()?;
     }
     let meta = CachedBuildUnitMeta {
-        observed: observed.clone(),
+        observed,
         version: UNIT_CACHE_VERSION,
         fingerprint: fp,
         location: (!portable).then(|| crate::overlay::location(workspace_root, effective_target)),
@@ -5589,7 +5587,7 @@ pub fn try_run_direct_test(
                 &bin_ov,
             )
         });
-        if let (Some(fp), Some(observed)) = (fp, &item.observed) {
+        if let (Some(fp), Some(observed)) = (fp, item.observed) {
             let local_unit = overlay_cache.join(&plan.produced_stem);
             let hex = blake3::Hash::from(fp).to_hex();
             let shared_unit = shared_root.join(&hex[..2]).join(hex.as_str());

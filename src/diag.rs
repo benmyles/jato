@@ -4640,9 +4640,6 @@ fn diagnostic_sources(
     stamps: &crate::stamps::StampCache,
     editor_buffers: &BTreeMap<PathBuf, String>,
 ) -> Option<Vec<(PathBuf, Digest)>> {
-    if deps.indirect || deps.files.is_empty() {
-        return None;
-    }
     let mut sources = Vec::with_capacity(deps.files.len());
     for path in &deps.files {
         if let Ok(rel) = path.strip_prefix(workspace) {
@@ -6841,9 +6838,70 @@ fn parse_rustc_json_diagnostics(
 pub(crate) struct Depfile {
     pub(crate) files: HashSet<PathBuf>,
     pub(crate) location_dependent: bool,
-    // Coverage uses canonical paths. A cache entry must also guard how
-    // the compiler reached them. Decline paths we cannot represent.
-    pub(crate) indirect: bool,
+    // Coverage uses canonical paths. Before storing an answer, guard
+    // each noncanonical spelling that led to one of them as well.
+    routes: Vec<(PathBuf, PathBuf)>,
+    unresolved: bool,
+}
+
+const MAX_SOURCE_ROUTES: usize = 4096;
+const MAX_SOURCE_ROUTE_BYTES: usize = 1 << 20;
+
+impl CompilerInputs {
+    /// A module such as #[path = "../common.rs"] depends on the directory
+    /// that ".." leaves. Preserve every step as a normal directory or
+    /// file guard. Refuse symlinks, missing names and excursions outside
+    /// the workspace even when the final file is back inside it.
+    pub(crate) fn guard_sources(&mut self, deps: &Depfile, work: &Path) -> Option<()> {
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Component;
+        if deps.unresolved || deps.files.is_empty() {
+            return None;
+        }
+        let mut guarded = HashMap::new();
+        let mut budget = MAX_SOURCE_ROUTE_BYTES;
+        for (via, resolved) in &deps.routes {
+            let mut rel = PathBuf::new();
+            let mut parts = via.strip_prefix(work).ok()?.components().peekable();
+            while let Some(part) = parts.next() {
+                match part {
+                    Component::Normal(name) => rel.push(name),
+                    Component::ParentDir if rel.pop() => continue,
+                    _ => return None,
+                }
+                let directory = parts.peek().is_some();
+                if let Some(previous) = guarded.get(&rel) {
+                    if *previous != directory {
+                        return None;
+                    }
+                    continue;
+                }
+                budget = budget.checked_sub(rel.as_os_str().len())?;
+                if guarded.len() >= MAX_SOURCE_ROUTES {
+                    return None;
+                }
+                let meta = fs::symlink_metadata(work.join(&rel)).ok()?;
+                let mode = crate::observe::file_mode(&meta);
+                let (check, digest) = if directory && meta.is_dir() {
+                    GuardFile::directory(None, mode)
+                } else if !directory && meta.is_file() {
+                    (
+                        GuardCheck::Attributes,
+                        Some(guarded_file([0; 32], mode, meta.nlink())),
+                    )
+                } else {
+                    return None;
+                };
+                self.files
+                    .push(GuardFile::observation(&rel, check, digest, None));
+                guarded.insert(rel.clone(), directory);
+            }
+            if work.join(rel) != *resolved {
+                return None;
+            }
+        }
+        Some(())
+    }
 }
 
 fn depfile_path(raw: &[u8], workspace_root: &Path) -> PathBuf {
@@ -6865,6 +6923,7 @@ fn depfile_path(raw: &[u8], workspace_root: &Path) -> PathBuf {
 
 pub(crate) fn parse_depfile_sources(depfile: &Path, workspace_root: &Path) -> io::Result<Depfile> {
     let mut deps = Depfile::default();
+    let mut remaining = MAX_SOURCE_ROUTE_BYTES;
     for line in BufReader::new(File::open(depfile)?).split(b'\n') {
         let line = line?;
         if let Some(env) = line.strip_prefix(b"# env-dep:") {
@@ -6883,11 +6942,22 @@ pub(crate) fn parse_depfile_sources(depfile: &Path, workspace_root: &Path) -> io
         let named = depfile_path(raw, workspace_root);
         match fs::canonicalize(&named) {
             Ok(resolved) => {
-                deps.indirect |= resolved != named;
+                // Keep collecting coverage even after declining to cache.
+                // Bound spelling storage as well as the later path walk.
+                if resolved != named && !deps.unresolved {
+                    let size = named.as_os_str().len() + resolved.as_os_str().len();
+                    if deps.routes.len() == MAX_SOURCE_ROUTES || size > remaining {
+                        deps.unresolved = true;
+                        deps.routes.clear();
+                    } else {
+                        remaining -= size;
+                        deps.routes.push((named, resolved.clone()));
+                    }
+                }
                 deps.files.insert(resolved);
             }
             Err(_) => {
-                deps.indirect = true;
+                deps.unresolved = true;
                 deps.files.insert(named);
             }
         }
@@ -8985,7 +9055,9 @@ fn try_direct_diag(
             let deps = parse_depfile_sources(&item.depfile, workspace_root).unwrap_or_default();
             let plan = plans[item.idx];
             let fp = wave_fps.get(&item.idx).copied();
+            let mut observed = item.observed;
             let sources = fp.and_then(|_| {
+                observed.as_mut()?.guard_sources(&deps, workspace_root)?;
                 diagnostic_sources(
                     plan,
                     &deps,
@@ -9005,13 +9077,23 @@ fn try_direct_diag(
                 if let Some(dir_name) = inc_dir_by_stem.get(&plan.produced_stem) {
                     let crate_inc = overlay_inc.join(dir_name);
                     if crate_inc.is_dir() {
-                        let _ = write_atomic_bytes(
-                            &crate_inc.join(DIAG_INC_OPTS_FILE),
-                            &diag_inc_opts_hash(plan, plan_extra),
-                        );
+                        let path = crate_inc.join(DIAG_INC_OPTS_FILE);
+                        let opts = diag_inc_opts_hash(plan, plan_extra);
+                        if !fs::symlink_metadata(&path)
+                            .is_ok_and(|m| m.is_file() && m.len() == opts.len() as u64)
+                            || fs::read(&path).ok().as_deref() != Some(opts.as_slice())
+                        {
+                            let _ = write_atomic_bytes(&path, &opts);
+                        }
                     }
                 }
-                if item.rmeta_path.is_file() {
+                // A terminal binary is checked by its verdict alone. Its
+                // empty metadata is neither an upstream library nor an
+                // answer to a later diagnostic request.
+                let terminal_bin = plan.target_kind == "bin"
+                    && selected.contains(&item.idx)
+                    && dependents.get(&item.idx).is_none_or(Vec::is_empty);
+                if !terminal_bin && item.rmeta_path.is_file() {
                     produced_rmeta.insert(plan.produced_stem.clone(), item.rmeta_path.clone());
                     let rmeta_digest = if !plan.test_profile()
                         && let Some(fp) = fp
@@ -9027,7 +9109,7 @@ fn try_direct_diag(
                             workspace_root,
                             &effective_target,
                             sources.as_deref(),
-                            item.observed.as_ref(),
+                            observed.as_ref(),
                             stamps,
                             editor_overlay.is_none(),
                         )
@@ -9040,7 +9122,7 @@ fn try_direct_diag(
                 }
             }
             if verdict_cache_enabled
-                && let (Some(fp), Some(sources), Some(observed)) = (fp, sources, item.observed)
+                && let (Some(fp), Some(sources), Some(observed)) = (fp, sources, observed)
             {
                 save_cached_verdict(
                     plan,
@@ -10493,6 +10575,8 @@ fn fallback_counter(reason: &str) -> &'static str {
         "missing upstream workspace CheckPlan" => "diag_fb_upstream_plan",
         "proc-macro crate requires Cargo" => "diag_fb_proc_macro",
         "Clippy arguments require Cargo"
+        | "extra compiler flags require Cargo"
+        | "Cargo must resolve the configured package environment"
         | "structural guard file changed"
         | "Cargo build environment changed"
         | "compiler stamp changed"
@@ -10504,7 +10588,17 @@ fn fallback_counter(reason: &str) -> &'static str {
         | "direct rustc reported colliding crate identities" => "diag_fb_rustc_extern",
         "direct rustc reported incremental/MIR cache mismatch" => "diag_fb_rustc_inc",
         "requested file not covered by CheckPlan depfile" => "diag_fb_uncovered",
-        _ => "diag_fb_rustc_failed",
+        "could not verify Cargo targets"
+        | "Cargo must resolve feature-gated or ambiguous targets"
+        | "Cargo must resolve the target directory"
+        | "workspace or target path needs escaping" => "diag_fb_targets",
+        "missing build script package marker plan"
+        | crate::overlay::OUT_DIR_UNAVAILABLE
+        | "private OUT_DIR would hide an existing entry" => "diag_fb_build_script",
+        "cycle in CheckPlan graph" | "conflicting workspace library plans" => "diag_fb_plan_graph",
+        "direct rustc failed without diagnostic JSON" => "diag_fb_rustc_failed",
+        // A new reason need not have launched a compiler.
+        _ => "diag_fb_other",
     }
 }
 
@@ -11357,6 +11451,56 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_planning_fallback_is_not_a_compiler_failure() {
+        for (message, name) in [
+            ("could not verify Cargo targets", "targets"),
+            (
+                "Cargo must resolve the configured package environment",
+                "guard",
+            ),
+            ("conflicting workspace library plans", "plan_graph"),
+            (crate::overlay::OUT_DIR_UNAVAILABLE, "build_script"),
+            (
+                "direct rustc failed without diagnostic JSON",
+                "rustc_failed",
+            ),
+            ("an unclassified fallback", "other"),
+        ] {
+            let counter = fallback_counter(message);
+            assert_eq!(counter, format!("diag_fb_{name}"));
+            assert!(crate::stamps::counter_slot(counter).is_some());
+        }
+    }
+
+    #[test]
+    fn depfile_guards_keep_the_route_inside_the_workspace() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let work = tmp.path().canonicalize()?.join("root");
+        fs::create_dir_all(work.join("src/bin/sub"))?;
+        fs::write(work.join("src/common.rs"), "")?;
+        let depfile = work.join("unit.d");
+        let guards = |text: &str| -> Result<_> {
+            fs::write(&depfile, text)?;
+            let deps = parse_depfile_sources(&depfile, &work)?;
+            let mut observed = CompilerInputs::default();
+            Ok(observed.guard_sources(&deps, &work).map(|_| observed.files))
+        };
+        let files = guards("src/bin/../common.rs:\nsrc/bin/sub/../../common.rs:\n")?.unwrap();
+        assert_eq!(files.len(), 4);
+        assert!(files.iter().any(|f| f.rel_path == Path::new("src/bin/sub")));
+        assert!(guards("../root/src/common.rs:\n")?.is_none());
+        assert!(guards("src/missing/../common.rs:\n")?.is_none());
+        let too_many = "src/bin/../common.rs:\n".repeat(MAX_SOURCE_ROUTES + 1);
+        assert!(guards(&too_many)?.is_none());
+        let deps = parse_depfile_sources(&depfile, &work)?;
+        assert!(deps.routes.is_empty());
+        assert!(deps.files.contains(&work.join("src/common.rs")));
+        std::os::unix::fs::symlink("bin", work.join("src/link"))?;
+        assert!(guards("src/link/../common.rs:\n")?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn metadata_hits_refresh_the_pair_without_invalidating_the_content_stamp() {

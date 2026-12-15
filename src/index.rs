@@ -283,7 +283,45 @@ struct WriterTiming {
     removals: Option<(Removals, Removals)>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    pub(crate) static BEFORE_SYNC: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 impl WriterTiming {
+    fn new(
+        operation: &'static str,
+        requested: Instant,
+        acquired: Instant,
+        last: Instant,
+        contended: bool,
+    ) -> Self {
+        Self {
+            contended,
+            last,
+            phases: WritePhases {
+                begin: last.duration_since(acquired),
+                ..Default::default()
+            },
+            operation,
+            requested,
+            acquired,
+            committed: false,
+            sync: Duration::ZERO,
+            sync_reason: None,
+            reader_check: Duration::ZERO,
+            readers_cleared: 0,
+            sync_error: None,
+            commit: Duration::ZERO,
+            released: None,
+            deferred_unlinks: 0,
+            deferred_time: Duration::ZERO,
+            deferred_closes: 0,
+            close_time: Duration::ZERO,
+            removals: None,
+        }
+    }
+
     fn held_unlink(&self) -> Duration {
         self.removals
             .as_ref()
@@ -355,7 +393,7 @@ impl Drop for WriterTiming {
                 capacity.entries,
                 capacity.pending,
                 self.contended,
-                if self.committed {
+                if self.committed || self.operation == "retire" {
                     variants.unlinks + capacity.unlinks
                 } else {
                     0
@@ -418,30 +456,7 @@ impl<'env> WriteGuard<'env> {
         let acquired = Instant::now();
         let tx = env.begin_rw()?;
         let last = Instant::now();
-        let timing = WriterTiming {
-            contended,
-            last,
-            phases: WritePhases {
-                begin: last.duration_since(acquired),
-                ..Default::default()
-            },
-            operation,
-            requested,
-            acquired,
-            committed: false,
-            sync: Duration::ZERO,
-            sync_reason: None,
-            reader_check: Duration::ZERO,
-            readers_cleared: 0,
-            sync_error: None,
-            commit: Duration::ZERO,
-            released: None,
-            deferred_unlinks: 0,
-            deferred_time: Duration::ZERO,
-            deferred_closes: 0,
-            close_time: Duration::ZERO,
-            removals: None,
-        };
+        let timing = WriterTiming::new(operation, requested, acquired, last, contended);
         Ok(Self { tx, ofd, timing })
     }
 
@@ -563,9 +578,16 @@ impl<'env> WriteGuard<'env> {
         // clean up before a new writer can adopt any of the same files.
         let mut deferred = DeferredClose::default();
         let mut handed_off = None;
+        let mut separate = Vec::new();
         if committed.is_ok() {
             on_commit();
             timing.committed = true;
+            #[cfg(all(test, target_os = "linux"))]
+            if timing.operation == "publish"
+                && let Some(check) = BEFORE_SYNC.take()
+            {
+                check();
+            }
             stamps.sync_if_due(force, |reason| {
                 timing.sync_reason = Some(reason);
                 let sync = Instant::now();
@@ -577,26 +599,44 @@ impl<'env> WriteGuard<'env> {
                 timing.sync_error.is_none()
             });
             if let Some((variants, capacity)) = &mut timing.removals {
-                // No original name can be reused before commit. On Linux an
-                // automatic trim can pass the writer on after reserving the
-                // larger batch's names. Explicit cleanup remains exclusive.
-                let (first, last) = if variants.unlinks > capacity.unlinks {
+                let publish = matches!(timing.operation, "publish" | "remote_publish");
+                // If the batches do not fit together, give the larger
+                // reservable group the chance to release the writer.
+                let rank = |b: &Removals| (b.in_memory_names().is_some(), b.unlinks);
+                let (first, last) = if rank(variants) > rank(capacity) {
                     (capacity, variants)
                 } else {
                     (variants, capacity)
                 };
+                let together = publish
+                    && first.unlinks != 0
+                    && first
+                        .in_memory_names()
+                        .zip(last.in_memory_names())
+                        .is_some_and(|(a, b)| ofd.defer(a, b));
+                if together {
+                    handed_off = Some(Instant::now());
+                }
+                if publish && !together {
+                    first.split_large(&mut separate);
+                }
                 first.unlink_committed(&mut deferred);
-                if matches!(timing.operation, "publish" | "remote_publish")
-                    && let Some(files) = &last.files
-                    && files.spill.is_none()
-                    && ofd.defer(&files.records)
+                if together {
+                    timing.deferred_unlinks = first.unlinks;
+                    timing.deferred_time = first.unlink_time;
+                } else if publish
+                    && let Some(names) = last.in_memory_names()
+                    && ofd.defer(names, &[])
                 {
                     handed_off = Some(Instant::now());
                 }
+                if publish && handed_off.is_none() {
+                    last.split_large(&mut separate);
+                }
                 last.unlink_committed(&mut deferred);
                 if handed_off.is_some() {
-                    timing.deferred_unlinks = last.unlinks;
-                    timing.deferred_time = last.unlink_time;
+                    timing.deferred_unlinks += last.unlinks;
+                    timing.deferred_time += last.unlink_time;
                 }
             }
         } else {
@@ -612,77 +652,91 @@ impl<'env> WriteGuard<'env> {
             timing.close_time = closing.elapsed();
         }
         if timing.committed {
-            let wait = timing.acquired.duration_since(timing.requested);
-            let held = released.duration_since(timing.acquired);
-            use crate::stamps::Counter;
-            let count = |key: Counter, value| stamps.add_counter(key as usize, value);
-            let micros = |key, duration: Duration| count(key, duration.as_micros() as u64);
-            micros(Counter::index_begin_us, timing.phases.begin);
-            micros(Counter::index_claim_us, timing.phases.claim);
-            micros(Counter::index_check_us, timing.phases.check);
-            micros(Counter::index_insert_us, timing.phases.insert);
-            micros(Counter::index_link_us, timing.phases.link);
-            micros(Counter::index_storage_us, timing.phases.storage);
-            if let Some((variants, capacity)) = &timing.removals {
-                if let Some(by_kind) = &capacity.by_kind {
-                    by_kind.publish(stamps);
-                }
-                let unlink = variants.unlink_time + capacity.unlink_time;
-                // Each trim trace includes its post-commit unlinks. Split
-                // those out for non-overlapping totals across the cache.
-                micros(
-                    Counter::index_trim_us,
-                    variants.elapsed + capacity.elapsed - unlink,
-                );
-                count(Counter::index_transferred, variants.transferred);
-                count(Counter::index_unlinks, variants.unlinks + capacity.unlinks);
-                count(Counter::index_evict_rows, capacity.evict_rows);
-                count(Counter::index_evict_extra_rows, capacity.evict_extra_rows);
-                count(Counter::index_evict_extended, capacity.evict_extended);
-                count(
-                    Counter::index_evict_extra_entries,
-                    capacity.evict_extra_entries,
-                );
-                micros(Counter::index_unlink_us, timing.held_unlink());
-                if timing.deferred_unlinks > 0 {
-                    count(Counter::index_deferred_unlinks, timing.deferred_unlinks);
-                    micros(Counter::index_deferred_unlink_us, timing.deferred_time);
-                }
-                micros(Counter::index_close_us, timing.close_time);
-            }
-            stamps.note_writer(
-                timing.operation,
-                crate::stamps::WriterStats {
-                    writes: 1,
-                    contended: u64::from(timing.contended),
-                    wait_us: wait.as_micros() as u64,
-                    held_us: held.as_micros() as u64,
-                    commit_us: timing.commit.as_micros() as u64,
-                    syncs: u64::from(timing.sync_reason.is_some()),
-                    sync_us: timing.sync.as_micros() as u64,
-                    unlink_us: timing.held_unlink().as_micros() as u64,
-                },
-            );
-            count(Counter::index_writes, 1);
-            micros(Counter::index_wait_us, wait);
-            micros(Counter::index_held_us, held);
-            micros(Counter::index_commit_us, timing.commit);
-            if timing.sync_reason.is_some() {
-                micros(Counter::index_sync_us, timing.sync);
-                count(Counter::index_syncs, 1);
-                count(Counter::index_forced_syncs, u64::from(force));
-                count(
-                    Counter::index_sync_failures,
-                    u64::from(timing.sync_error.is_some()),
-                );
-            }
-            count(Counter::index_long_waits, u64::from(wait.as_secs() > 0));
-            count(Counter::index_long_holds, u64::from(held.as_secs() > 0));
-            if matches!(timing.operation, "publish" | "remote_publish") {
-                micros(Counter::index_publish_us, held);
-            }
+            timing.report(stamps, released, force);
+        }
+        drop(timing);
+        // Re-enter with no writer transaction or reservation held. Each
+        // batch has to check whether another writer has claimed its names.
+        for files in separate {
+            files.resume(env, stamps);
         }
         committed
+    }
+}
+
+impl WriterTiming {
+    fn report(&self, stamps: &crate::stamps::StampCache, released: Instant, force: bool) {
+        let wait = self.acquired.duration_since(self.requested);
+        let held = released.duration_since(self.acquired);
+        use crate::stamps::Counter;
+        let count = |key: Counter, value| stamps.add_counter(key as usize, value);
+        let micros = |key, duration: Duration| count(key, duration.as_micros() as u64);
+        micros(Counter::index_begin_us, self.phases.begin);
+        micros(Counter::index_claim_us, self.phases.claim);
+        micros(Counter::index_check_us, self.phases.check);
+        micros(Counter::index_insert_us, self.phases.insert);
+        micros(Counter::index_link_us, self.phases.link);
+        micros(Counter::index_storage_us, self.phases.storage);
+        if let Some((variants, capacity)) = &self.removals {
+            if let Some(by_kind) = &capacity.by_kind {
+                by_kind.publish(stamps);
+            }
+            let unlink = variants.unlink_time + capacity.unlink_time;
+            // Each trim trace includes its post-commit unlinks. Split
+            // those out for non-overlapping totals across the cache.
+            micros(
+                Counter::index_trim_us,
+                variants.elapsed + capacity.elapsed - unlink,
+            );
+            count(Counter::index_transferred, variants.transferred);
+            count(Counter::index_unlinks, variants.unlinks + capacity.unlinks);
+            count(Counter::index_evict_rows, capacity.evict_rows);
+            count(Counter::index_evict_extra_rows, capacity.evict_extra_rows);
+            count(Counter::index_evict_extended, capacity.evict_extended);
+            count(
+                Counter::index_evict_extra_entries,
+                capacity.evict_extra_entries,
+            );
+            micros(Counter::index_unlink_us, self.held_unlink());
+            if self.deferred_unlinks > 0 {
+                count(Counter::index_deferred_unlinks, self.deferred_unlinks);
+                micros(Counter::index_deferred_unlink_us, self.deferred_time);
+            }
+            micros(Counter::index_close_us, self.close_time);
+        }
+        stamps.note_writer(
+            self.operation,
+            crate::stamps::WriterStats {
+                writes: 1,
+                contended: u64::from(self.contended),
+                wait_us: wait.as_micros() as u64,
+                held_us: held.as_micros() as u64,
+                commit_us: self.commit.as_micros() as u64,
+                syncs: u64::from(self.sync_reason.is_some()),
+                sync_us: self.sync.as_micros() as u64,
+                unlink_us: self.held_unlink().as_micros() as u64,
+            },
+        );
+        if self.committed {
+            count(Counter::index_writes, 1);
+        }
+        micros(Counter::index_wait_us, wait);
+        micros(Counter::index_held_us, held);
+        micros(Counter::index_commit_us, self.commit);
+        if self.sync_reason.is_some() {
+            micros(Counter::index_sync_us, self.sync);
+            count(Counter::index_syncs, 1);
+            count(Counter::index_forced_syncs, u64::from(force));
+            count(
+                Counter::index_sync_failures,
+                u64::from(self.sync_error.is_some()),
+            );
+        }
+        count(Counter::index_long_waits, u64::from(wait.as_secs() > 0));
+        count(Counter::index_long_holds, u64::from(held.as_secs() > 0));
+        if matches!(self.operation, "publish" | "remote_publish") {
+            micros(Counter::index_publish_us, held);
+        }
     }
 }
 
@@ -1580,6 +1634,9 @@ impl DeferredClose {
 /// verified batch may supply names for deletion. Any unreadable remainder
 /// is unindexed and will be collected by the ordinary stray sweep.
 const UNLINK_BATCH: usize = 8192;
+// Bound the work when neither of the two overlap slots is available,
+// a process has few descriptors, or there are too many names to reserve.
+const RETIRE_BATCH: usize = 1024;
 
 #[derive(Default)]
 struct PendingUnlinks {
@@ -1607,47 +1664,122 @@ impl PendingUnlinks {
         Ok(())
     }
 
-    fn unlink(mut self, deferred: &mut DeferredClose) -> u64 {
-        let Ok(objects) = Directory::in_cache(&self.dir, "objects") else {
-            return 0;
-        };
-        let mut unlink = |records: &mut [[u8; 33]]| {
-            // Amortize openat across each shard, holding at most one shard
-            // descriptor. Sort only after verifying the spill checksum.
-            records.sort_unstable_by_key(|record| record[0]);
-            for group in records.chunk_by(|a, b| a[0] == b[0]) {
-                let Ok(shard) = objects.child(&format!("{:02x}", group[0][0])) else {
-                    continue;
-                };
-                for record in group {
-                    let (digest, packed) = record.split_first_chunk::<32>().unwrap();
-                    let hex = blake3::Hash::from(*digest).to_hex();
-                    let name = &hex[2..];
-                    if packed[0] == 0 {
-                        deferred.unlink(&shard, Path::new(name));
-                    } else {
-                        deferred.unlink(&shard, Path::new(&format!("{name}.zst")));
-                    }
-                }
-            }
-        };
-        unlink(&mut self.records);
-        let mut attempts = self.records.len() as u64;
+    fn batches(mut self, mut visit: impl FnMut(&mut Vec<[u8; 33]>)) {
+        visit(&mut self.records);
         if let Some(mut file) = self.spill
             && file.rewind().is_ok()
         {
-            self.records.resize(UNLINK_BATCH, [0; 33]);
             let mut checksum = [0; 32];
             while file.read_exact(&mut checksum).is_ok() {
+                self.records.resize(UNLINK_BATCH, [0; 33]);
                 let bytes = self.records.as_flattened_mut();
                 if file.read_exact(bytes).is_err() || blake3::hash(bytes).as_bytes() != &checksum {
                     break;
                 }
-                unlink(&mut self.records);
-                attempts += UNLINK_BATCH as u64;
+                visit(&mut self.records);
             }
         }
+    }
+
+    fn unlink(self, deferred: &mut DeferredClose) -> u64 {
+        let Ok(objects) = Directory::in_cache(&self.dir, "objects") else {
+            return 0;
+        };
+        let mut attempts = 0;
+        self.batches(|records| {
+            attempts += records.len() as u64;
+            Self::unlink_batch(&objects, records, deferred);
+        });
         attempts
+    }
+
+    fn unlink_batch(objects: &Directory, records: &mut [[u8; 33]], deferred: &mut DeferredClose) {
+        // Amortize openat across each shard, holding at most one shard
+        // descriptor. Sort only after verifying the spill checksum.
+        records.sort_unstable_by_key(|record| record[0]);
+        for group in records.chunk_by(|a, b| a[0] == b[0]) {
+            let Ok(shard) = objects.child(&format!("{:02x}", group[0][0])) else {
+                continue;
+            };
+            for record in group {
+                let (digest, packed) = record.split_first_chunk::<32>().unwrap();
+                let hex = blake3::Hash::from(*digest).to_hex();
+                let name = &hex[2..];
+                if packed[0] == 0 {
+                    deferred.unlink(&shard, Path::new(name));
+                } else {
+                    deferred.unlink(&shard, Path::new(&format!("{name}.zst")));
+                }
+            }
+        }
+    }
+
+    fn resume(self, env: &Env, stamps: &crate::stamps::StampCache) {
+        let dir = self.dir.clone();
+        self.batches(|records| {
+            // Bound even the fallback with no name reservations. One
+            // publication can retire many more names than a single batch.
+            for chunk in records.chunks(RETIRE_BATCH) {
+                Self::resume_batch(&dir, env, stamps, chunk);
+            }
+        });
+    }
+
+    fn resume_batch(dir: &Path, env: &Env, stamps: &crate::stamps::StampCache, chunk: &[[u8; 33]]) {
+        let requested = Instant::now();
+        let Ok((gate, contended)) = IndexLock::lock(dir) else {
+            return;
+        };
+        let acquired = Instant::now();
+        // Take a fresh snapshot under the same lease that a claimant
+        // holds. A row under either encoding protects both names.
+        // On any uncertainty leave the file for the normal stray sweep.
+        let Ok(ro) = env.begin_ro() else {
+            return;
+        };
+        let Ok(objects) = ro.open_db("objects") else {
+            return;
+        };
+        let mut records: Vec<_> = chunk
+            .iter()
+            .copied()
+            .filter(|record| matches!(ro.get(objects, &record[..32]), Ok(None)))
+            .collect();
+        drop(ro);
+        let mut timing = WriterTiming::new("retire", requested, acquired, acquired, contended);
+        let Ok(parent) = Directory::in_cache(dir, "objects") else {
+            return;
+        };
+        // While byte 1 is still held, either protect all remaining
+        // digests from adoption or finish deletion under this lease.
+        let handed_off = gate.defer(&records, &[]);
+        let start = Instant::now();
+        timing.phases.check = start.duration_since(acquired);
+        let mut deferred = DeferredClose::default();
+        Self::unlink_batch(&parent, &mut records, &mut deferred);
+        let unlink_time = start.elapsed();
+        drop(gate);
+        let released = if handed_off { start } else { Instant::now() };
+        timing.released = Some(released);
+        timing.deferred_closes = deferred.files.len();
+        let closing = Instant::now();
+        drop(deferred);
+        timing.close_time = closing.elapsed();
+        let unlinks = records.len() as u64;
+        if handed_off {
+            timing.deferred_unlinks = unlinks;
+            timing.deferred_time = unlink_time;
+        }
+        timing.removals = Some((
+            Removals {
+                unlinks,
+                unlink_time,
+                elapsed: unlink_time,
+                ..Default::default()
+            },
+            Removals::default(),
+        ));
+        timing.report(stamps, released, false);
     }
 }
 
@@ -1736,6 +1868,23 @@ impl Removals {
         }
         self.elapsed += started.elapsed();
         Ok(())
+    }
+
+    fn in_memory_names(&self) -> Option<&[[u8; 33]]> {
+        let files = self.files.as_deref()?;
+        files.spill.is_none().then_some(files.records.as_slice())
+    }
+
+    /// The commit succeeded but another writer may reclaim any of
+    /// these names before a later batch runs. Leave explicit GC under
+    /// its original lease. Only publication calls this helper.
+    fn split_large(&mut self, separate: &mut Vec<PendingUnlinks>) {
+        if self.unlinks > RETIRE_BATCH as u64
+            && let Some(files) = self.files.take()
+        {
+            self.unlinks = 0;
+            separate.push(*files);
+        }
     }
 
     fn unlink_committed(&mut self, deferred: &mut DeferredClose) {
@@ -2969,6 +3118,150 @@ mod tests {
         files.push(&[1; 32], false).unwrap();
         files.unlink(&mut DeferredClose::default());
         assert!(object_path(&cache, &[1; 32], false).exists());
+    }
+
+    #[test]
+    fn oversized_publications_recheck_names_under_separate_leases() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        fs::create_dir_all(dir.join("objects/01"))?;
+        let mut files = PendingUnlinks {
+            dir: dir.to_owned(),
+            ..Default::default()
+        };
+        let key = |n: usize| {
+            let mut digest = [1; 32];
+            digest[1..9].copy_from_slice(&(n as u64).to_le_bytes());
+            digest
+        };
+        for n in 0..=UNLINK_BATCH {
+            files.push(&key(n), n % 2 == 1)?;
+        }
+        for n in [0, 1, UNLINK_BATCH - 1, UNLINK_BATCH] {
+            fs::write(object_path(dir, &key(n), n % 2 == 1), b"retired")?;
+        }
+        // Simulate an intervening publisher reclaiming one raw and
+        // one packed name in separate blocks of the checked spill.
+        let mut writer = WriteGuard::begin(&env, dir, "publish")?;
+        for n in [0, UNLINK_BATCH - 1] {
+            let name = key(n);
+            let packed = n % 2 == 1;
+            let row = ObjectRow {
+                size: 7,
+                stored: 7,
+                refcount: 1,
+                packed,
+            };
+            writer.tx.put(tables.objects, &name, &row.encode())?;
+            fs::write(object_path(dir, &name, packed), b"adopted")?;
+        }
+        writer.commit_synced(&env, &stamps)?;
+        files.resume(&env, &stamps);
+        assert_eq!(fs::read(object_path(dir, &key(0), false))?, b"adopted");
+        assert_eq!(
+            fs::read(object_path(dir, &key(UNLINK_BATCH - 1), true))?,
+            b"adopted"
+        );
+        assert!(!object_path(dir, &key(1), true).exists());
+        assert!(!object_path(dir, &key(UNLINK_BATCH), false).exists());
+        let stats = stamps.index_writers();
+        assert_eq!(stats["publish"].writes, 1);
+        assert_eq!(stats["retire"].writes, 9);
+        let counts: HashMap<_, _> = stamps.read_counters().into_iter().collect();
+        assert_eq!(counts["index_writes"], 1);
+        assert_eq!(counts["index_unlinks"], UNLINK_BATCH as u64 - 1);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_publication_cannot_hold_the_writer_for_an_entire_unreserved_batch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, _) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        // Both slots for overlapping removals are in use by older
+        // publications. An ordinary commit must still get a turn.
+        let (one, _) = IndexLock::lock(dir)?;
+        assert!(one.defer(&[[10; 33]; 8], &[]));
+        let (two, _) = IndexLock::lock(dir)?;
+        assert!(two.defer(&[[20; 33]; 8], &[]));
+        let name = object_path(dir, &[1; 32], false);
+        fs::create_dir_all(name.parent().unwrap())?;
+        fs::write(&name, b"retire")?;
+        let mut files = PendingUnlinks {
+            dir: dir.to_owned(),
+            ..Default::default()
+        };
+        for n in 0usize..2048 {
+            files.push(blake3::hash(&n.to_le_bytes()).as_bytes(), false)?;
+        }
+        files.push(&[1; 32], false)?;
+        let mut writer = WriteGuard::begin(&env, dir, "publish")?;
+        writer.record_removals(
+            Removals {
+                entries: 1,
+                unlinks: 2049,
+                files: Some(Box::new(files)),
+                ..Default::default()
+            },
+            Removals::default(),
+        );
+        writer.commit_synced(&env, &stamps)?;
+        assert!(!name.exists());
+        let stats = stamps.index_writers();
+        assert_eq!(stats["retire"].writes, 3);
+        let counts: HashMap<_, _> = stamps.read_counters().into_iter().collect();
+        assert_eq!(counts["index_writes"], 1);
+        assert_eq!(counts["index_unlinks"], 2049);
+        assert_eq!(
+            counts.get("index_deferred_unlinks").copied().unwrap_or(0),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_committed_spills_retire_objects_in_batches() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, _) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        fs::create_dir_all(dir.join("objects/01"))?;
+        let name = object_path(dir, &[1; 32], false);
+        for commit in [false, true] {
+            let mut writer = WriteGuard::begin(&env, dir, "publish")?;
+            let mut files = PendingUnlinks {
+                dir: dir.to_owned(),
+                ..Default::default()
+            };
+            for n in 0..UNLINK_BATCH {
+                files.push(blake3::hash(&n.to_le_bytes()).as_bytes(), false)?;
+            }
+            files.push(&[1; 32], false)?;
+            fs::write(&name, b"original")?;
+            writer.record_removals(
+                Removals::default(),
+                Removals {
+                    entries: 1,
+                    unlinks: UNLINK_BATCH as u64 + 1,
+                    files: Some(Box::new(files)),
+                    ..Default::default()
+                },
+            );
+            if commit {
+                writer.commit_synced(&env, &stamps)?;
+                assert!(!name.exists());
+                assert_eq!(stamps.index_writers()["retire"].writes, 9);
+            } else {
+                drop(writer);
+                assert_eq!(fs::read(&name)?, b"original");
+                assert_eq!(stamps.index_writers()["retire"].writes, 0);
+            }
+        }
+        Ok(())
     }
 
     #[test]

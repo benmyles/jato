@@ -590,7 +590,8 @@ impl Server {
             let name = os(r.bytes()?);
             env.insert(name, os(r.bytes()?));
         }
-        let req = crate::scripts_cache::ScriptRequest {
+        let mut req = crate::scripts_cache::ScriptRequest {
+            bind_plan: true,
             cwd,
             binary,
             args,
@@ -600,6 +601,15 @@ impl Server {
         let mut store = self.store();
         let script_roots =
             crate::scripts_cache::script_roots(&req, self.roots.path(crate::roots::TARGET));
+        if let (Some(work), Some(package)) = (&self.roots.work, &script_roots.work)
+            && !package.resolved().starts_with(work.resolved())
+            && crate::command::in_cargo_sources(package.resolved(), &req.env)
+        {
+            // This association would be indexed by the dependency's
+            // directory. The project's direct compiler plans cannot
+            // look it up. Keep the full script result and observations.
+            req.bind_plan = false;
+        }
         let Some(binary_digest) = std::fs::metadata(&req.binary).ok().and_then(|meta| {
             store
                 .digest_known(&req.binary, observe::Stamp::of(&meta))

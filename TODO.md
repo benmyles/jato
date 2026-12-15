@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- [x] Let workers return after a grouped commit and bound large unreserved removals. Test previously reclaimed objects, both cleanup slots occupied, aborted commits and damaged batches.
+- [ ] Track publish and retire wait with concurrent whole-build replacements. Check the time through the last recorder as well as the other writers' waits.
+- [x] Retry a transient third metadata link once with a fresh check of every input. Split a single conflicting writer out of a publication group.
+- [ ] Compare time spent checking transient links against compilation time avoided on large projects. Measure persistent third links and mixed publication groups separately.
+- [x] Avoid writing workspace diagnostic bindings for external Cargo script hits and reserve replacement and capacity removals together when bounded.
+- [ ] Measure the last publisher's latency alongside the queue during sustained cache turnover. Track time in sync, commit, file removal and closing retired files separately.
+- [x] Reuse direct diagnostic and focused test results across unchanged parent directory steps. Check both the shared module and the intermediate directory even when the edit changes only the route.
+- [x] Omit unused metadata files for terminal binary diagnostics and avoid rewriting identical compiler option markers.
+- [x] Distinguish compiler failures from fallback during Cargo planning or build script staging.
+- [ ] Measure shared modules with many examples and integration tests, including edits to a module reached through more than one relative name.
+
 - [x] Keep absolute file lookups valid when another checkout still holds an identical copy. Exercise scripts, presence tests, file names observed by Rust and data under an existing target.
 - [x] Skip records from the earlier observer without counting a failed script or test lookup as damage.
 - [x] Preserve a caller’s open descriptors while passing compiler observations. Check the fast path with its preferred descriptor already in use.

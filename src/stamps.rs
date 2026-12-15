@@ -233,6 +233,14 @@ counters! {
     index_evict_extra_entries,
     index_deferred_unlinks,
     index_deferred_unlink_us,
+    diag_fb_targets,
+    diag_fb_build_script,
+    diag_fb_plan_graph,
+    diag_fb_other,
+    metadata_link_checks,
+    metadata_link_wait_us,
+    metadata_link_rechecks,
+    metadata_link_hits,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -525,6 +533,7 @@ const WRITERS: &[&str] = &[
     "strays",
     "remote_publish",
     "repair",
+    "retire",
 ];
 
 #[derive(Default, serde::Serialize)]
@@ -1417,6 +1426,14 @@ mod tests {
         assert_eq!(counter_slot("index_evict_extra_entries"), Some(162));
         assert_eq!(counter_slot("index_deferred_unlinks"), Some(163));
         assert_eq!(counter_slot("index_deferred_unlink_us"), Some(164));
+        assert_eq!(counter_slot("diag_fb_targets"), Some(165));
+        assert_eq!(counter_slot("diag_fb_build_script"), Some(166));
+        assert_eq!(counter_slot("diag_fb_plan_graph"), Some(167));
+        assert_eq!(counter_slot("diag_fb_other"), Some(168));
+        assert_eq!(counter_slot("metadata_link_checks"), Some(169));
+        assert_eq!(counter_slot("metadata_link_wait_us"), Some(170));
+        assert_eq!(counter_slot("metadata_link_rechecks"), Some(171));
+        assert_eq!(counter_slot("metadata_link_hits"), Some(172));
         assert_eq!(
             &WRITERS[..16],
             &[

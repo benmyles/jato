@@ -6050,15 +6050,19 @@ impl Store {
             // must retry after this writer has closed.
             // Stop at the first hard capacity breach. Even then we only
             // need to recover headroom once for the whole transaction.
-            if queued.limit != limit
-                || !wg.can_append()
-                || index::usage_rw(&wg.tx, &self.tables)? > limit
-            {
+            if !wg.can_append() || index::usage_rw(&wg.tx, &self.tables)? > limit {
                 break;
+            }
+            // A different limit or a claim for an object that is leaving
+            // this transaction disqualifies just this publication. Both
+            // checks precede any mutation by that worker. Keep checking
+            // its siblings under the same size and retirement bounds.
+            if queued.limit != limit {
+                continue;
             }
             wg.begin_next_publication();
             let Some(result) = (queued.apply)(self, &mut wg, &mut guard)? else {
-                break;
+                continue;
             };
             ensure!(
                 !matches!(result, Publication::Declined(_)),
@@ -6087,10 +6091,15 @@ impl Store {
             force = evicted.force_sync;
             wg.record_group_eviction(evicted);
         }
-        wg.finish(&self.env, &self.stamps, force, move || guard.commit())?;
-        for (reply, result) in replies {
-            let _ = reply.send(result);
-        }
+        wg.finish(&self.env, &self.stamps, force, move || {
+            guard.commit();
+            // The rows are visible and no rollback can touch the files.
+            // Wake joined workers before the periodic sync and cleanup.
+            // An aborted transaction drops these senders without a reply.
+            for (reply, result) in replies {
+                let _ = reply.send(result);
+            }
+        })?;
         Ok(first)
     }
 
@@ -8621,6 +8630,63 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_publication_can_hand_off_both_kinds_of_removal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::at(dir.path().join("cache"))?;
+        let detail = crate::command::encode_detail(0, b"", b"");
+        let mut keys = Vec::new();
+        let mut paths = Vec::new();
+        for group in [1u8, 2] {
+            let mut record = Manifest {
+                detail: *blake3::hash(&detail).as_bytes(),
+                ..Default::default()
+            };
+            let mut staged = Vec::new();
+            for i in 0..5 {
+                let name = format!("{group}-{i}");
+                let src = dir.path().join(&name);
+                fs::write(&src, [group, i].repeat(4096))?;
+                let file = store.stage(&src, &Roots::default())?;
+                paths.push(object_path(&store.dir, &file.digest, file.packed));
+                record.outputs.push(crate::manifest::Output {
+                    root: crate::roots::TARGET,
+                    path: name.into(),
+                    digest: file.digest,
+                    size: file.size,
+                    mode: file.mode,
+                    encoding: file.encoding,
+                });
+                staged.push(file);
+            }
+            keys.push(
+                store
+                    .commit("unit", &[group; 32], &record, &detail, 1, &mut staged)?
+                    .unwrap(),
+            );
+        }
+        for abort in [true, false] {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "publish")?;
+            let variants =
+                index::Removals::retire(&mut wg.tx, &store.tables, &store.dir, &keys[0])?;
+            let capacity =
+                index::Removals::retire(&mut wg.tx, &store.tables, &store.dir, &keys[1])?;
+            wg.record_removals(variants, capacity);
+            if abort {
+                drop(wg);
+                assert!(paths.iter().all(|p| p.exists()));
+            } else {
+                wg.commit_synced(&store.env, store.stamps())?;
+                assert!(paths.iter().all(|p| !p.exists()));
+            }
+        }
+        let counts = store.stats(false)?.counters;
+        assert_eq!(counts["index_unlinks"], 10);
+        assert_eq!(counts["index_deferred_unlinks"], 10);
+        Ok(())
+    }
+
     #[test]
     fn the_same_conditions_can_publish_new_files_and_detail_atomically() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -10220,6 +10286,7 @@ mod tests {
             Pending,
             HardLimit,
             ChangedBudget,
+            OneDifferentLimit,
             Independent,
             AbortReplacements,
         }
@@ -10232,6 +10299,7 @@ mod tests {
             (6, Pending),
             (6, HardLimit),
             (6, ChangedBudget),
+            (6, OneDifferentLimit),
             (6, Independent),
             (6, AbortReplacements),
         ] {
@@ -10342,9 +10410,14 @@ mod tests {
             let mut wanted = Vec::new();
             std::thread::scope(|scope| {
                 let gate = crate::ofd_lock::OfdLock::lock(&cache, "index-writer", 0).unwrap();
+                // Hold the leader after the transaction commits. A joined
+                // worker must already be able to read the published row
+                // before the leader starts the periodic sync or cleanup.
+                let (read, ready) = std::sync::mpsc::channel();
+                let mut wait = (case == Normal && count == 6).then_some(ready);
                 for id in 0..count {
                     let mut worker = store.for_worker();
-                    if case == ChangedBudget {
+                    if case == ChangedBudget || (case == OneDifferentLimit && id == 1) {
                         worker.env_limit = Some(4 * 1024 * 1024 + id as u64);
                     }
                     let (record, mut staged) = prepare(&mut worker, id);
@@ -10354,7 +10427,16 @@ mod tests {
                     let recipe = [id as u8; 32];
                     let key = record.encode_with_key(&recipe).unwrap().0;
                     wanted.push((recipe, key, file.digest, file.packed, invalid));
+                    let before_sync = wait.take();
+                    let read = read.clone();
                     let job = scope.spawn(move || {
+                        if let Some(ready) = before_sync {
+                            index::BEFORE_SYNC.set(Some(Box::new(move || {
+                                ready
+                                    .recv_timeout(Duration::from_secs(10))
+                                    .expect("joined publication still waiting for sync");
+                            })));
+                        }
                         let plans = [PlanWrite {
                             keys: vec![
                                 vec![id as u8],
@@ -10399,6 +10481,9 @@ mod tests {
                         } else {
                             assert!(matches!(result.unwrap(), CommitOutcome::Stored(k) if k==key));
                             assert!(worker.entry_still_present(&key));
+                            if id != 0 {
+                                let _ = read.send(());
+                            }
                         }
                     });
                     let started = std::time::Instant::now();
@@ -10422,10 +10507,13 @@ mod tests {
                 drop(gate);
             });
             let writers = store.stamps.index_writers();
-            // The first replacement can share with worker 1. Worker 2
-            // must wait for the pending deletion and try a new claim.
-            let expected = if fail || retire {
+            // A different limit or a claim for an object that this
+            // transaction retires should split off only that worker.
+            let isolated = retire || case == OneDifferentLimit;
+            let expected = if fail {
                 count - 1
+            } else if isolated {
+                2
             } else if split {
                 count
             } else {
@@ -10443,8 +10531,8 @@ mod tests {
             let joined = if fail { 0 } else { count - expected };
             let retries = if fail {
                 count
-            } else if retire {
-                count - 2
+            } else if isolated {
+                1
             } else if split {
                 count - 1
             } else {

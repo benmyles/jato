@@ -417,6 +417,7 @@ enum Changed {
     Contents,
     Entries,
     Links,
+    ExtraLink,
     Permissions,
     LinkTarget,
     Added,
@@ -431,6 +432,7 @@ pub(crate) struct InputMismatch {
     root: u8,
     kind: &'static str,
     change: Changed,
+    position: usize,
 }
 
 pub(crate) fn path_kind(path: &Path) -> &'static str {
@@ -459,7 +461,7 @@ pub(crate) fn root_name(root: u8) -> &'static str {
 }
 
 impl InputMismatch {
-    fn new(input: &Input, change: Changed) -> Self {
+    fn new(input: &Input, change: Changed, position: usize) -> Self {
         let kind = if matches!(input.state, State::Dir(..)) {
             "directory"
         } else {
@@ -469,6 +471,7 @@ impl InputMismatch {
             root: input.root,
             kind,
             change,
+            position,
         }
     }
 }
@@ -479,7 +482,7 @@ impl std::fmt::Display for InputMismatch {
         let change = match self.change {
             Changed::Contents => "contents",
             Changed::Entries => "entries",
-            Changed::Links => "hard_links",
+            Changed::Links | Changed::ExtraLink => "hard_links",
             Changed::Permissions => "permissions",
             Changed::LinkTarget => "symlink",
             Changed::Added => "added",
@@ -551,7 +554,7 @@ impl RebuildCauses {
         );
         if let Some((at, breadth)) = self.widest {
             let input = &manifest.inputs[at as usize];
-            let label = InputMismatch::new(input, Changed::Otherwise);
+            let label = InputMismatch::new(input, Changed::Otherwise, at as usize);
             line.push_str(&format!(
                 " widest_readers={breadth} widest_root={} widest_kind={}",
                 root_name(label.root),
@@ -1533,6 +1536,39 @@ impl<'a> Here<'a> {
         }
     }
 
+    /// Poll only the extra link that kept an otherwise plausible
+    /// compiler record from being reused. At most 31 ms of backoff.
+    /// Successful polling never establishes a hit. The caller must
+    /// check every input again, including all earlier source files.
+    pub(crate) fn recheck_metadata(&mut self, path: &Path) -> bool {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        for delay in [0, 1, 2, 4, 8, 16] {
+            if delay != 0 {
+                let remaining = Duration::from_millis(31).saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(delay)));
+            }
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
+            match meta.nlink() {
+                2 => {
+                    self.seen.clear();
+                    return true;
+                }
+                3 => (),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub fn into_seen(self) -> SeenCache {
         SeenCache(self.seen)
     }
@@ -1769,16 +1805,48 @@ impl Manifest {
         }
         // What is in the workspace changes most often, and what is outside
         // both roots least. Looking in that order finds a change soonest.
-        let by_root = |root: u8| self.inputs.iter().filter(move |input| input.root == root);
+        let by_root = |root: u8| {
+            self.inputs
+                .iter()
+                .enumerate()
+                .filter(move |(_, input)| input.root == root)
+        };
         let ordered = by_root(crate::roots::WORK)
             .chain(by_root(crate::roots::TARGET))
             .chain(by_root(crate::roots::ABSOLUTE))
             .chain(by_root(crate::roots::ORIGINAL));
-        for input in ordered {
+        for (position, input) in ordered {
             self.as_recorded(input, here, store)
-                .map_err(|(why, change)| (why, Some(InputMismatch::new(input, change))))?;
+                .map_err(|(why, change)| {
+                    (why, Some(InputMismatch::new(input, change, position)))
+                })?;
         }
         Ok(())
+    }
+
+    /// rustc can publish metadata to waiting compilers, temporarily give
+    /// it a third name while assembling an archive, and remove that name.
+    /// Select at most one candidate to check again. The link count is
+    /// still an input and the fresh check must verify the entire result.
+    pub(crate) fn pending_metadata(
+        &self,
+        here: &Here<'_>,
+        detail: Option<InputMismatch>,
+    ) -> Option<PathBuf> {
+        let InputMismatch {
+            root: crate::roots::TARGET,
+            kind: "rmeta",
+            change: Changed::ExtraLink,
+            position,
+        } = detail?
+        else {
+            return None;
+        };
+        let input = &self.inputs[position];
+        if input.link.is_some() || !matches!(input.state, State::File(_, _, 2)) {
+            return None;
+        }
+        here.roots.join(input.root, &input.path)
     }
 
     /// A plain Cargo may have acquired the target while a candidate was
@@ -1957,7 +2025,11 @@ impl Manifest {
             if let Some((pos, why, change)) = first_err {
                 return Err((
                     why,
-                    Some(InputMismatch::new(&self.inputs[wave[pos]], change)),
+                    Some(InputMismatch::new(
+                        &self.inputs[wave[pos]],
+                        change,
+                        wave[pos],
+                    )),
                 ));
             }
         }
@@ -2442,7 +2514,11 @@ impl Manifest {
                 if seen.links != *links {
                     return Err((
                         format!("the hard-link count of {} changed", path.display()),
-                        Changed::Links,
+                        if *links == 2 && seen.links == 3 {
+                            Changed::ExtraLink
+                        } else {
+                            Changed::Links
+                        },
                     ));
                 }
                 if seen.mode != *mode {
@@ -3041,7 +3117,11 @@ impl Manifest {
                 if seen.links != *links {
                     return Err((
                         format!("the hard-link count of {} changed", path.display()),
-                        Changed::Links,
+                        if *links == 2 && seen.links == 3 {
+                            Changed::ExtraLink
+                        } else {
+                            Changed::Links
+                        },
                     ));
                 }
                 if seen.mode != *mode {
@@ -3112,6 +3192,78 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_metadata_link_requires_a_fresh_source_check() {
+        use crate::roots::{Root, TARGET};
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("work");
+        let target = temp.path().join("out");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&work).unwrap();
+        let source = work.join("lib.rs");
+        let file = target.join("libdependency.rmeta");
+        let stage = target.join("archive");
+        fs::write(&source, b"original").unwrap();
+        fs::write(&file, b"metadata").unwrap();
+        fs::hard_link(&file, target.join("private")).unwrap();
+        let input = |root, path: &Path| {
+            let meta = fs::metadata(path).unwrap();
+            Input {
+                root,
+                path: path.file_name().unwrap().into(),
+                link: None,
+                state: State::File(
+                    crate::scan::digest_file(path, &[]).unwrap().0,
+                    crate::observe::file_mode(&meta),
+                    meta.nlink(),
+                ),
+            }
+        };
+        let mut manifest = Manifest::default();
+        manifest.inputs.push(input(TARGET, &file));
+        manifest.inputs.push(input(WORK, &source));
+        let roots = Roots {
+            work: Some(Root::at(work)),
+            target: Some(Root::at(target)),
+        };
+        let env = Env::new();
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        for parallel in [false, true] {
+            for edited in [false, true] {
+                fs::write(&source, b"original").unwrap();
+                fs::hard_link(&file, &stage).unwrap();
+                let mut here = Here::new(&roots, &env, &[], None, false);
+                here.compiler = true;
+                let (_, detail) = if parallel {
+                    manifest.holds_parallel(&mut here, &mut store)
+                } else {
+                    manifest.holds_detailed(&mut here, &mut store)
+                }
+                .unwrap_err();
+                assert_eq!(
+                    detail.unwrap().to_string(),
+                    "input mismatch root=target kind=rmeta change=hard_links"
+                );
+                let path = manifest.pending_metadata(&here, detail).unwrap();
+                assert_eq!(path, file);
+                if edited {
+                    fs::write(&source, b"different").unwrap();
+                }
+                fs::remove_file(&stage).unwrap();
+                assert!(here.recheck_metadata(&path));
+                let held = manifest.holds_detailed(&mut here, &mut store);
+                if edited {
+                    assert_eq!(held.unwrap_err().1.unwrap().change, Changed::Contents);
+                } else {
+                    held.unwrap();
+                }
+            }
+        }
+        fs::hard_link(&file, &stage).unwrap();
+        let mut here = Here::new(&roots, &env, &[], None, false);
+        assert!(!here.recheck_metadata(&file));
+    }
 
     #[test]
     fn a_target_file_and_its_absolute_name_need_different_digests() {

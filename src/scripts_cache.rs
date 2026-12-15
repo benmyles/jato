@@ -145,6 +145,9 @@ pub fn withdraw(cmd: &mut Command) {
 }
 
 pub struct ScriptRequest {
+    /// A compiler plan in the caller's workspace can consult a script
+    /// binding only under that workspace's name.
+    pub bind_plan: bool,
     pub cwd: PathBuf,
     pub binary: PathBuf,
     pub args: Vec<OsString>,
@@ -478,7 +481,11 @@ pub fn lookup(
         for key in forget {
             store.forget(key);
         }
+        // A script outside this workspace can have an earlier binding
+        // from its own build. Keep invalidation on both hits and misses
+        // even when there is no use for a new binding here.
         if let Some((outcome, manifest)) = &matched
+            && req.bind_plan
             && let Some(out) = script_plan_key(req, roots)
         {
             let value = plan_input_value(
@@ -498,7 +505,8 @@ pub fn lookup(
         } else if matched.is_some()
             && let Some((out, _)) = previous.take()
         {
-            // The restored output directory no longer resolves.
+            // We are not publishing a binding or the restored
+            // output directory no longer resolves.
             store.refresh_script_inputs(out, None);
         }
         if matched.is_some() || attempt > 0 || !store.has_remote() {
@@ -1126,12 +1134,15 @@ pub fn record(
     manifest.normalize();
     // Publish the script and its input lookup under one writer lease.
     // The next compiler must see the lookup before it prepares a plan.
-    let secondary = match script_plan_key(req, roots) {
-        Some(out) => RecordIndex::Script {
+    let secondary = if req.bind_plan
+        && let Some(out) = script_plan_key(req, roots)
+    {
+        RecordIndex::Script {
             out,
             stdout: *blake3::hash(stdout).as_bytes(),
-        },
-        None => RecordIndex::Plans(&[]),
+        }
+    } else {
+        RecordIndex::Plans(&[])
     };
     timing.next("publish");
     let committed = store.commit_with_missing(
@@ -1359,6 +1370,7 @@ mod tests {
             target: Some(crate::roots::Root::at(target.clone())),
         };
         let req = ScriptRequest {
+            bind_plan: true,
             cwd: work.clone(),
             binary: target.join("build-script-build"),
             args: vec![],
@@ -1424,5 +1436,27 @@ mod tests {
             forget_plan_inputs(&req, &roots, &store);
             assert_eq!(writes(&store), cleared);
         }
+
+        // The same package can be built on its own and later as an
+        // external dependency. A prior workspace binding must be retired
+        // even if this lookup will not install a new binding.
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &req.binary).unwrap();
+        let mut req = req;
+        assert!(lookup(&req, &roots, &recipe, &mut store).unwrap().is_some());
+        assert!(plan_inputs(&work, &out, &hash, &store).is_some());
+        req.bind_plan = false;
+        assert!(lookup(&req, &roots, &recipe, &mut store).unwrap().is_some());
+        assert!(plan_inputs(&work, &out, &hash, &store).is_none());
+        req.bind_plan = true;
+        assert!(lookup(&req, &roots, &recipe, &mut store).unwrap().is_some());
+        assert!(plan_inputs(&work, &out, &hash, &store).is_some());
+        req.bind_plan = false;
+        assert!(
+            lookup(&req, &roots, &[44; 32], &mut store)
+                .unwrap()
+                .is_none()
+        );
+        forget_plan_inputs(&req, &roots, &store);
+        assert!(plan_inputs(&work, &out, &hash, &store).is_none());
     }
 }

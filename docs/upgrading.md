@@ -1,5 +1,37 @@
 # Upgrading Jato
 
+## Compiler reuse and cache publication in 0.22.143
+
+### Large cache removals
+
+Compilers sharing a publication can resume as soon as the publisher commits their results. The publisher still performs any required sync and cleanup. A failed transaction sends no success replies.
+
+When a publication retires more than 1,024 files in a group and cannot reserve their names, Jato releases the index and checks each batch of up to 1,024 names under a new writer lock. Any file claimed in the meantime stays in place. An uncertain lookup leaves the file for a later sweep.
+
+In `jato stats --json`, `index_writers.retire.writes` counts those extra cleanup batches. Their wait and hold times contribute to the writer totals. They add no transactions to `index_writes`. Explicit garbage collection still finishes under its original lock.
+
+### Short-lived compiler metadata links
+
+While assembling an archive, rustc can give a dependency's metadata file a third name just as the next compiler starts. If all the compiler records miss, Jato may wait up to 31 ms for that link count to return to two. It then discards the old observations and checks the entire candidate again. A third link that remains prevents the hit.
+
+The counters `metadata_link_checks`, `metadata_link_wait_us`, `metadata_link_rechecks` and `metadata_link_hits` distinguish how often this happens, the total time spent waiting, the number of full rechecks and the number that restored a result.
+
+Queued publications that cannot share the current transaction can now retry individually while the other compatible writers continue to share it.
+
+### Fewer waits during publication
+
+Jato still records and verifies scripts from Cargo's registry and Git sources. For a package outside the workspace, it can now skip writing a second association that a local diagnostic plan would never read. Any older association is retired first.
+
+On Linux a publisher replacing an entry and trimming the cache can reserve the file names for both groups together. Once the database commit and any required sync are complete, another writer can publish unrelated results while the old files are removed. The same limit of two concurrent removers and 8,192 names per remover applies. If a group cannot be reserved, Jato checks and removes its files under the writer lock in batches of up to 1,024.
+
+### Shared source files
+
+A binary can include a shared module with `#[path = "../shared.rs"]`. Repeating `jato diag src/shared.rs` can now reuse the checked result for each binary that used that file. Focused tests can reuse the same kind of compiler observation.
+
+The directory before `..` matters. Jato checks each directory on the way to the source and the file itself. It declines to save the result if the route uses a symlink, a missing directory, a step outside the workspace or too many names to check. The compiler still decides what an edit means.
+
+In `jato stats`, `rustc_failed` previously counted every unrecognized reason for a diagnostic to fall back to Cargo. New fallbacks for target selection, build scripts and graph conflicts appear under `targets`, `build_script` and `plan_graph`. Unclassified reasons appear under `other`. Older cumulative counts retain their previous meaning.
+
 ## Absolute file names across checkouts in 0.22.142
 
 An absolute path in a copied source file or a build script can still name the original checkout. Earlier versions could reuse a result after checking only the copy. That could hide a compile error, miss a newly created file or change what a program prints for `file!()`.

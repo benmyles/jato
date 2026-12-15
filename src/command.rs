@@ -1746,7 +1746,32 @@ fn search(
         None
     };
     let mut skipped_pins = 0;
-    for (idx, candidate) in candidates.iter().enumerate() {
+    let mut retry: Option<(usize, PathBuf)> = None;
+    let mut attempts = candidates.iter().enumerate();
+    loop {
+        let (idx, candidate, again) = if let Some((i, c)) = attempts.next() {
+            (i, c, false)
+        } else if let Some((i, path)) = retry.take() {
+            // All alternatives have failed. Do this at most once, without
+            // an index transaction or a writer lease. Discard every earlier
+            // observation, including the source stamps.
+            let started = Instant::now();
+            let ready = here.recheck_metadata(&path);
+            let elapsed = started.elapsed().as_micros() as u64;
+            store.count("metadata_link_checks", 1);
+            store.count("metadata_link_wait_us", elapsed);
+            log(
+                job.name(),
+                format_args!("checking temporary metadata link ready={ready} elapsed_us={elapsed}"),
+            );
+            if !ready {
+                break;
+            }
+            store.count("metadata_link_rechecks", 1);
+            (i, &candidates[i], true)
+        } else {
+            break;
+        };
         // Read the first candidate for a precise miss reason. A location
         // hint can rule out an exact hit after that. Keep the full candidate
         // list for partial restores, which still verify and decode any
@@ -1819,7 +1844,16 @@ fn search(
         };
         let asked = Instant::now();
         if let Err((why, detail)) = manifest.holds_detailed(&mut here, store) {
-            if nearest.is_none() {
+            if !tree
+                && !job.tool
+                && here.compiler
+                && !again
+                && retry.is_none()
+                && let Some(path) = manifest.pending_metadata(&here, detail)
+            {
+                retry = Some((idx, path));
+            }
+            if nearest.is_none() || again {
                 nearest = Some(why);
                 input_mismatch = detail;
             }
@@ -1866,6 +1900,9 @@ fn search(
             continue;
         };
         store.count(job.counter("hit"), 1);
+        if again {
+            store.count("metadata_link_hits", 1);
+        }
         store.count("saved_ms", restored.cost_ms);
         store.count("restored_bytes", restored.bytes);
         if tree {
@@ -9352,15 +9389,19 @@ fn is_external_cargo_crate(job: &Job) -> bool {
     {
         return false;
     }
-    let cargo_home = job
-        .request
-        .env
+    in_cargo_sources(source, &job.request.env)
+}
+
+/// Registry sources and Git checkouts downloaded by Cargo. Used only
+/// to avoid optional work. Script and compiler inputs are always read
+/// and verified in the usual way.
+pub(crate) fn in_cargo_sources(source: &Path, caller: &Env) -> bool {
+    let cargo_home = caller
         .get(OsStr::new("CARGO_HOME"))
         .map(PathBuf::from)
         .or_else(|| env::var_os("CARGO_HOME").map(PathBuf::from))
         .or_else(|| {
-            job.request
-                .env
+            caller
                 .get(OsStr::new("HOME"))
                 .map(|h| PathBuf::from(h).join(".cargo"))
         })
