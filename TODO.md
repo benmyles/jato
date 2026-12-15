@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Wake waiting compilers after a successful publication, including a shared transaction. Keep the queue locked during any retry after a missing object or an abort.
+- [ ] Measure coalescing waits and the slowest caller over complete eviction cycles without an imposed delay. Check how much queued cleanup moves to subsequent publications.
+
 - [x] Preserve the error from a failed lookup through build, script, compiler, test and direct diagnostic reuse. Check permission changes, missing names, non-directory components and dangling links.
 - [x] Keep a binding generator’s watched Cargo target separate from an environment read by rustc. Exercise an edited header with a restored timestamp.
 - [ ] Measure how many direct plans are rejected by a watched environment variable supplied to the script only. Keep values and caller paths private.

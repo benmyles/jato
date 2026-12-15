@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Concurrent compilers in 0.22.164
+
+If two builds request the same compilation, a waiting compiler can verify and use the committed result while the publisher finishes syncing or removing old files. Its hit can appear in `JATO_LOG` before the publisher prints its final timing.
+
 ## Failed file searches and workspace libraries in 0.22.163
 
 Previous versions could reuse an answer to a permission failure after a directory became searchable but the file was missing. A program can distinguish those failures. Jato now checks which error a search returned, including when it followed a link. The first builds, tests and diagnostics after upgrading use new records. Leave existing target directories and the cache in place.

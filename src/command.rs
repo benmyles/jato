@@ -6791,18 +6791,29 @@ fn non_text_input(path: &Path, stamp: Option<Stamp>) -> bool {
         && file.metadata().is_ok_and(|m| Some(Stamp::of(&m)) == stamp)
 }
 
+/// A whole build brings its constituent commands. A compiler or tool
+/// may instead own a queue of peers waiting for this specific result.
+pub enum Recording<'a> {
+    Build(&'a Parts),
+    Unit(&'a mut Option<crate::ofd_lock::OfdLock>),
+}
+
 /// Turn what was observed into a cache entry. An error says why this run
-/// cannot be reused. `parts` holds the records of commands that ran inside
-/// this one under scopes of their own.
+/// cannot be reused.
 fn record(
     job: &Job,
     store: &mut Store,
     recipe: &Digest,
     ran: &Ran,
     report: &Report,
-    parts: Option<&Parts>,
+    recording: Recording<'_>,
     timing: &mut RecordMetrics,
 ) -> Result<Manifest, String> {
+    let mut no_queue = None;
+    let (parts, queue) = match recording {
+        Recording::Build(parts) => (Some(parts), &mut no_queue),
+        Recording::Unit(queue) => (None, queue),
+    };
     if let Some(why) = &report.incomplete {
         timing.tool_decline = crate::stamps::Counter::tool_declined_incomplete;
         return Err(why.clone());
@@ -9352,7 +9363,7 @@ fn record(
     timing.next("publish");
     let mut stored = Err("an output was evicted while it was being recorded".into());
     for attempt in 0..3 {
-        match store.commit_with_missing(
+        match store.commit_queued(
             producer,
             recipe,
             &manifest,
@@ -9360,6 +9371,7 @@ fn record(
             cost,
             &mut staged,
             secondary,
+            queue,
         ) {
             Ok(crate::cas::CommitOutcome::Stored(key)) => {
                 stored = Ok(Some(key));
@@ -10870,7 +10882,7 @@ pub fn finish(
     recipe: &Digest,
     ran: &Ran,
     report: &Report,
-    parts: Option<&Parts>,
+    recording: Recording<'_>,
 ) -> Result<Manifest, String> {
     if !ran.success {
         job.explain(&format!("failed with exit status {}", ran.code));
@@ -10882,7 +10894,7 @@ pub fn finish(
         begun,
         job.scope == Scope::Build || env::var_os("JATO_LOG").is_some(),
     );
-    let recorded = record(job, store, recipe, ran, report, parts, &mut timing);
+    let recorded = record(job, store, recipe, ran, report, recording, &mut timing);
     if timing.enabled {
         let kind = if job.scope == Scope::Build {
             "whole-build"
@@ -11067,7 +11079,7 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         drop(store);
         return passthrough(original(program, args));
     }
-    let lock = match before_running(&job, &mut store, &recipe, None) {
+    let mut lock = match before_running(&job, &mut store, &recipe, None) {
         (_, Some((outcome, _))) => return print(outcome),
         (lock, None) => lock,
     };
@@ -11192,7 +11204,14 @@ fn alone(mut job: Job, program: &OsStr, args: &[OsString]) -> Result<i32> {
         }
     };
     drop(place);
-    if let Ok(manifest) = finish(&job, &mut store, &recipe, &ran, &report, None) {
+    if let Ok(manifest) = finish(
+        &job,
+        &mut store,
+        &recipe,
+        &ran,
+        &report,
+        Recording::Unit(&mut lock),
+    ) {
         keep_state(
             &job,
             &mut store,

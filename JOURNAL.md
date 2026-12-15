@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.164
+
+A compiler waiting for another build's answer used to wait for the next index sync and cleanup too. Release the recipe lock once the result and its files are committed. Exercise first publications and refreshes under the sync hook. Check a group with a leader and followers, an aborted transaction and a publisher that has to stage a missing object again.
+
+Six paired trials of `bench/concurrent.py` started six builds of the same eight-library Git workspace per version in independent targets. Occupying cleanup slots for two seconds during the first probe exposed the delay. The median time from the first probe miss to the first hit fell from 2.88 s to 0.61 s. Median summed elapsed time for six callers fell from 37.40 s to 24.97 s. Median time to the last completion moved from 6.28 s to 6.10 s. The publisher still did the cleanup.
+
+Both versions ran together with alternating private caches. Each built program passed. Rust 1.100.1, unoptimized Jato, dev builds without debug or incremental code, one Cargo job per build, whole-build caching off. AMD EPYC 9354 with 64 logical CPUs, Linux 7.3.4, Btrfs, one-minute load 52 to 60.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 435 unit tests, 491 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.163
 
 In a private Cargo project, 0.22.153 kept reporting PermissionDenied after a directory became searchable. The file was missing. Preserve the lookup error on both manifest checks and in direct guards. Changing the permissions back and forth now agrees with a clean Cargo build. A passing test that distinguishes a non-directory component from a missing name runs again when the error changes.

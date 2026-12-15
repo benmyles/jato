@@ -5993,6 +5993,26 @@ impl Store {
         staged: &mut [Staged],
         secondary: RecordIndex<'_>,
     ) -> Result<CommitOutcome> {
+        self.commit_queued(
+            producer, recipe, record, detail, cost_ms, staged, secondary, &mut None,
+        )
+    }
+
+    /// A compiler holding the recipe queue can let go as soon as the
+    /// index names the result. Leave it held on any refusal or rollback
+    /// so the same caller can recover and restage missing objects.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_queued(
+        &mut self,
+        producer: &str,
+        recipe: &Digest,
+        record: &Manifest,
+        detail: &[u8],
+        cost_ms: u64,
+        staged: &mut [Staged],
+        secondary: RecordIndex<'_>,
+        queue: &mut Option<crate::ofd_lock::OfdLock>,
+    ) -> Result<CommitOutcome> {
         let (key, manifest) = record.encode_with_key(recipe)?;
         let limit = self.budget()?;
         let metadata_bytes = (manifest.len() + detail.len()) as u64;
@@ -6123,7 +6143,7 @@ impl Store {
             used: &self.used,
             noted: &self.noted,
         };
-        let result = self.submit(item)?;
+        let result = self.submit(item, queue)?;
         if let Publication::Declined(outcome) = result {
             return Ok(outcome);
         }
@@ -6173,7 +6193,11 @@ impl Store {
     /// An uncontended caller proceeds immediately. Peers in the same
     /// session can join only until the writer arrives. No worker hands
     /// over a private file, or returns to Cargo before a committed result.
-    fn submit(&self, item: Submission<'_>) -> Result<Publication> {
+    fn submit(
+        &self,
+        item: Submission<'_>,
+        queue: &mut Option<crate::ofd_lock::OfdLock>,
+    ) -> Result<Publication> {
         let mut others = Vec::new();
         #[cfg(target_os = "linux")]
         let mut hits = None;
@@ -6194,6 +6218,8 @@ impl Store {
             }) {
                 None => {
                     if let Ok(result) = completion.unwrap().recv() {
+                        // Joined replies are sent only after commit.
+                        drop(queue.take());
                         self.stamps
                             .add_counter(crate::stamps::Counter::index_publish_joined as usize, 1);
                         return Ok(result);
@@ -6225,7 +6251,7 @@ impl Store {
                 files: Files::Offered(&staged),
                 ..item
             };
-            let result = self.group(writer.take().unwrap(), attempt, others, plans);
+            let result = self.group(writer.take().unwrap(), attempt, others, plans, queue);
             #[cfg(target_os = "linux")]
             if let Some(hits) = hits {
                 // The writer and its rollback guard have both been released.
@@ -6266,7 +6292,8 @@ impl Store {
         let result = self.insert_submission(&mut wg, &mut guard, item)?;
         if !matches!(result, Publication::Declined(_)) {
             wg.finish(&self.env, &self.stamps, result.force(), move || {
-                guard.commit()
+                guard.commit();
+                drop(queue.take());
             })?;
         }
         Ok(result)
@@ -6278,6 +6305,7 @@ impl Store {
         leader: Submission<'_>,
         others: Vec<JointWrite>,
         restored: &[PlanWrite],
+        queue: &mut Option<crate::ofd_lock::OfdLock>,
     ) -> Result<Publication> {
         let mut guard = CommitGuard::new(&self.objects);
         let limit = leader.entry.limit;
@@ -6351,6 +6379,7 @@ impl Store {
         }
         wg.finish(&self.env, &self.stamps, force, move || {
             guard.commit();
+            drop(queue.take());
             // The rows are visible and no rollback can touch the files.
             // Wake joined workers before the periodic sync and cleanup.
             // An aborted transaction drops these senders without a reply.
@@ -10619,9 +10648,54 @@ mod tests {
         assert!(store.get_check_plan(&[1]).is_none());
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_waiting_compiler_can_read_the_published_recipe_before_sync_and_retirement() -> Result<()> {
+        use crate::ofd_lock::OfdLock;
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("index");
+        let mut store = Store::at(cache.clone())?;
+        let detail = crate::command::encode_detail(0, b"version", b"");
+        let entry = Manifest {
+            detail: *blake3::hash(&detail).as_bytes(),
+            ..Manifest::default()
+        };
+        let recipe = [7; 32];
+        let key = entry.encode_with_key(&recipe)?.0;
+        // Exercise both insertion and a refresh of the same result.
+        for _ in 0..2 {
+            let mut queue = Some(OfdLock::lock(&cache, "recipes", 17)?);
+            assert!(OfdLock::try_lock(&cache, "recipes", 17)?.is_none());
+            let reader = Store::at(cache.clone())?;
+            index::BEFORE_SYNC.set(Some(Box::new(move || {
+                let _turn = OfdLock::try_lock(&reader.dir, "recipes", 17)
+                    .unwrap()
+                    .expect("compiler still queued behind cleanup");
+                let found = reader.candidates(&recipe).unwrap();
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].key, key);
+            })));
+            let outcome = store.commit_queued(
+                "compiler probe",
+                &recipe,
+                &entry,
+                &detail,
+                3,
+                &mut [],
+                RecordIndex::Plans(&[]),
+                &mut queue,
+            )?;
+            assert!(matches!(outcome, CommitOutcome::Stored(k) if k == key));
+            assert!(queue.is_none());
+            assert!(index::BEFORE_SYNC.take().is_none());
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn waiting_publishers_share_the_commit_and_keep_each_private_file_on_abort() {
+        use crate::ofd_lock::OfdLock;
         #[derive(PartialEq, Debug)]
         enum Case {
             Normal,
@@ -10827,8 +10901,16 @@ mod tests {
                     let before_sync = wait.take();
                     let read = read.clone();
                     let job = scope.spawn(move || {
+                        let mut queue =
+                            Some(OfdLock::lock(&worker.dir, "recipes", id as i64).unwrap());
                         if let Some(ready) = before_sync {
+                            let dir = worker.dir.clone();
                             index::BEFORE_SYNC.set(Some(Box::new(move || {
+                                assert!(
+                                    OfdLock::try_lock(&dir, "recipes", id as i64)
+                                        .unwrap()
+                                        .is_some()
+                                );
                                 ready
                                     .recv_timeout(Duration::from_secs(10))
                                     .expect("joined publication still waiting for sync");
@@ -10855,7 +10937,7 @@ mod tests {
                         } else {
                             RecordIndex::Plans(&plans)
                         };
-                        let mut result = worker.commit_with_missing(
+                        let mut result = worker.commit_queued(
                             if state {
                                 "saved state"
                             } else {
@@ -10867,12 +10949,14 @@ mod tests {
                             20,
                             &mut staged,
                             secondary,
+                            &mut queue,
                         );
                         if retire && id == 2 && matches!(result, Ok(CommitOutcome::Missing(_))) {
+                            assert!(queue.is_some());
                             staged[0] = worker
                                 .stage(&record.outputs[0].path, &Roots::default())
                                 .unwrap();
-                            result = worker.commit_with_missing(
+                            result = worker.commit_queued(
                                 "Rust compiler",
                                 &recipe,
                                 &record,
@@ -10880,8 +10964,10 @@ mod tests {
                                 20,
                                 &mut staged,
                                 secondary,
+                                &mut queue,
                             );
                         }
+                        assert_eq!(queue.is_some(), invalid);
                         if invalid {
                             assert!(result.is_err());
                         } else {

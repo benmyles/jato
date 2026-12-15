@@ -980,65 +980,63 @@ impl Server {
                     let _ = wire::send(&mut stream, &[0]);
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     let _slot = self.acquire_recorder();
-                    let recorded =
-                        match command::finish(&job, &mut store, &recipe, &ran, &report, None) {
-                            Ok(manifest) => {
-                                self.used_unit(
-                                    &job,
-                                    &manifest,
-                                    cargo,
-                                    under,
-                                    enclosing_script,
-                                    before,
-                                );
-                                Some((report, manifest))
-                            }
-                            Err(why) => {
-                                self.declined_unit(&job, cargo, &report, &why);
-                                None
-                            }
-                        };
+                    let recorded = match command::finish(
+                        &job,
+                        &mut store,
+                        &recipe,
+                        &ran,
+                        &report,
+                        command::Recording::Unit(&mut lock),
+                    ) {
+                        Ok(manifest) => {
+                            self.used_unit(&job, &manifest, cargo, under, enclosing_script, before);
+                            Some((report, manifest))
+                        }
+                        Err(why) => {
+                            self.declined_unit(&job, cargo, &report, &why);
+                            None
+                        }
+                    };
                     drop(lock);
                     if let Some((report, manifest)) = recorded {
                         let left = command::Left::Seen(&report.state, &manifest);
                         command::keep_state(&job, &mut store, &recipe, left, Some(ran.millis));
                     }
                 } else {
-                    let recorded =
-                        match command::finish(&job, &mut store, &recipe, &ran, &report, None) {
-                            Ok(manifest) => {
-                                self.used_unit(
-                                    &job,
-                                    &manifest,
-                                    cargo,
-                                    under,
-                                    enclosing_script,
-                                    before,
-                                );
-                                Some((report, manifest))
+                    let recorded = match command::finish(
+                        &job,
+                        &mut store,
+                        &recipe,
+                        &ran,
+                        &report,
+                        command::Recording::Unit(&mut lock),
+                    ) {
+                        Ok(manifest) => {
+                            self.used_unit(&job, &manifest, cargo, under, enclosing_script, before);
+                            Some((report, manifest))
+                        }
+                        // A build goes on after a command that failed where
+                        // the failure was an answer: a build script asking
+                        // whether something compiles. And a build script's
+                        // compiler whose result cannot be kept did what it
+                        // did all the same. Either way it was the build's
+                        // doing, as it would have been without a record of
+                        // its own.
+                        Err(_) if job.tool || !ran.success => {
+                            if let Some((script_pid, _)) = enclosing_script {
+                                scopes.absorb_into(script_pid, report);
+                            } else {
+                                scopes.absorb(report, under);
                             }
-                            // A build goes on after a command that failed where
-                            // the failure was an answer: a build script asking
-                            // whether something compiles. And a build script's
-                            // compiler whose result cannot be kept did what it
-                            // did all the same. Either way it was the build's
-                            // doing, as it would have been without a record of
-                            // its own.
-                            Err(_) if job.tool || !ran.success => {
-                                if let Some((script_pid, _)) = enclosing_script {
-                                    scopes.absorb_into(script_pid, report);
-                                } else {
-                                    scopes.absorb(report, under);
-                                }
-                                None
-                            }
-                            // A Rust compilation that worked but cannot be
-                            // reused leaves nothing to say what it depended on.
-                            Err(why) => {
-                                self.declined_unit(&job, cargo, &report, &why);
-                                None
-                            }
-                        };
+                            None
+                        }
+                        // A Rust compilation that worked but cannot be
+                        // reused leaves nothing to say what it depended on.
+                        Err(why) => {
+                            self.declined_unit(&job, cargo, &report, &why);
+                            None
+                        }
+                    };
                     drop(lock);
                     let _ = wire::send(&mut stream, &[0]);
                     // Cargo has its answer and goes on. What the compiler
@@ -1175,9 +1173,14 @@ impl Server {
                             let _ = wire::send(&mut stream, &[0]);
                             let _ = stream.shutdown(std::net::Shutdown::Both);
                             let _slot = self.acquire_recorder();
-                            if let Ok(manifest) =
-                                command::finish(&job, &mut store, &recipe, &ran, &report, None)
-                            {
+                            if let Ok(manifest) = command::finish(
+                                &job,
+                                &mut store,
+                                &recipe,
+                                &ran,
+                                &report,
+                                command::Recording::Unit(&mut lock),
+                            ) {
                                 command::keep_state(
                                     &job,
                                     &mut store,
@@ -1188,8 +1191,14 @@ impl Server {
                             }
                             drop(lock);
                         } else {
-                            let recorded =
-                                command::finish(&job, &mut store, &recipe, &ran, &report, None);
+                            let recorded = command::finish(
+                                &job,
+                                &mut store,
+                                &recipe,
+                                &ran,
+                                &report,
+                                command::Recording::Unit(&mut lock),
+                            );
                             drop(lock);
                             let _ = wire::send(&mut stream, &[0]);
                             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -3153,7 +3162,14 @@ fn supervise_once(
         crate::why::build_event(name, reason);
         log(name, reason);
     } else if record_build {
-        let _ = command::finish(&job, &mut store, &recipe, &ran, &report, Some(&parts));
+        let _ = command::finish(
+            &job,
+            &mut store,
+            &recipe,
+            &ran,
+            &report,
+            command::Recording::Build(&parts),
+        );
     }
     after.mark("publish_build");
     let ready_exec = parts.ready_exec.take();
