@@ -11200,7 +11200,7 @@ fn diagnostic_timeout_includes_git_file_discovery() {
         &git,
         r#"#!/bin/sh
 case "$*" in
- *"$DELAY"*) echo "$DELAY" >called; exec sleep 12 ;;
+ *"$DELAY"*) echo "$DELAY" >"called-$DELAY"; exec sleep 12 ;;
  *status*) printf ' M src/main.rs\000' ;;
  *show-toplevel*) pwd ;;
 esac
@@ -11208,31 +11208,37 @@ esac
     );
     fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
     for (delay, tool) in [("status", "rustc"), ("show-toplevel", "clippy")] {
-        let started = std::time::Instant::now();
-        let out = p
-            .command()
-            .env("PATH", &path)
-            .env("DELAY", delay)
-            .args(["diag", "--json", "--timeout", "1", "--no-fallback"])
-            .args((tool == "clippy").then_some("--clippy"))
-            .output()
-            .unwrap();
-        assert_eq!(
-            fs::read_to_string(p.root.join("called")).unwrap().trim(),
-            delay
-        );
-        assert!(!out.status.success());
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(v["compiler_check"], "incomplete");
-        assert_eq!(v["mode"], "diagnostic-error");
-        assert!(
-            v["error"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("timed out after 1 s checking with {tool}")),
-            "{v}"
-        );
-        assert!(started.elapsed().as_secs() < 10, "{v}");
+        // On a busy host the first Git command can consume the entire
+        // budget before the second starts. Require a correct timeout
+        // even then, and exercise the intended command with more time.
+        let called = p.root.join(format!("called-{delay}"));
+        for timeout in ["1", "4"] {
+            let started = std::time::Instant::now();
+            let out = p
+                .command()
+                .env("PATH", &path)
+                .env("DELAY", delay)
+                .args(["diag", "--json", "--timeout", timeout, "--no-fallback"])
+                .args((tool == "clippy").then_some("--clippy"))
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["compiler_check"], "incomplete");
+            assert_eq!(v["mode"], "diagnostic-error");
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("timed out after {timeout} s checking with {tool}")),
+                "{v}"
+            );
+            assert!(started.elapsed().as_secs() < 10, "{v}");
+            if called.try_exists().unwrap() {
+                break;
+            }
+        }
+        assert_eq!(fs::read_to_string(called).unwrap().trim(), delay);
     }
 }
 
@@ -11347,9 +11353,20 @@ fn a_wave_of_diagnostics_verifies_compiler_marks_in_bounded_batches() {
     let first = writes();
     assert_eq!(
         first - before,
-        2,
-        "one write for the libraries and one for the application"
+        1,
+        "the libraries and the application fit in one write"
     );
+    assert!(
+        trace.contains("incremental probes pairs=1 verified=1 "),
+        "{trace}"
+    );
+    let again = p.temp.path().join("repeat.log");
+    let out = success(run(&args).env("JATO_LOG", &again));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "rustc-direct", "{v}");
+    let trace = fs::read_to_string(again).unwrap();
+    assert!(!trace.contains("incremental probes pairs="), "{trace}");
+    assert_eq!(writes(), first, "the full check should reuse both waves");
     write(
         p.root.join("part7/src/lib.rs"),
         "pub fn value()->u32 { false }",
@@ -24591,6 +24608,16 @@ fn direct_diagnostics_repair_unusable_shared_metadata_and_verdicts() {
     let unrelated = p.root.join("target/debug/deps/unrelated.d");
     write(&unrelated, "another package\n");
     assert_eq!(check(&p.root), (1, 1));
+    // The upstream payload is still verified. With a verdict for the
+    // leaf there is no compiler to search the private dependency tree.
+    let staged: Vec<_> = files_of(&p.temp.path().join("cache/diag"))
+        .into_iter()
+        .filter(|file| {
+            file.iter().nth(1) == Some(OsStr::new("deps"))
+                && file.extension() == Some(OsStr::new("rmeta"))
+        })
+        .collect();
+    assert!(staged.is_empty(), "unneeded metadata copies: {staged:?}");
     assert_eq!(sibling("reuse"), (1, 1));
     let shared = p.temp.path().join("cache/diag/shared");
     for path in files_of(&shared) {

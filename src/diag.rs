@@ -3884,8 +3884,47 @@ struct DiagIncProbe {
     commands: [(Command, bool); 2],
 }
 
+/// Probes need the local identity immediately. Only a later command
+/// needs the copy in the shared index. Group those copies across waves
+/// without keeping any scratch directories or compiler permits alive.
+#[derive(Default)]
+struct ProbeMarks {
+    records: Vec<(String, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl ProbeMarks {
+    fn push(&mut self, store: &Store, key: String, encoded: Vec<u8>) {
+        const MAX_BYTES: usize = 64 * 1024;
+        let size = key.len() + encoded.len();
+        if self.bytes + size > MAX_BYTES {
+            self.flush(store);
+        }
+        self.bytes += size;
+        self.records.push((key, encoded));
+        if self.records.len() == crate::cas::COMPILER_MARK_BATCH || self.bytes >= MAX_BYTES {
+            self.flush(store);
+        }
+    }
+
+    fn flush(&mut self, store: &Store) {
+        if self.records.is_empty() {
+            return;
+        }
+        let rows: Vec<_> = self
+            .records
+            .iter()
+            .map(|(key, value)| (key.as_bytes(), value.as_slice()))
+            .collect();
+        let _ = store.put_compiler_marks(&rows);
+        self.records.clear();
+        self.bytes = 0;
+    }
+}
+
 fn run_inc_probes(
     store: &Store,
+    marks: &mut ProbeMarks,
     probes: &mut Vec<DiagIncProbe>,
     identities: &mut HashMap<usize, IncIdentity>,
     budget: &DiagBudget,
@@ -3925,24 +3964,18 @@ fn run_inc_probes(
     .context("a diagnostic probe worker failed")?;
     budget.check_before_step()?;
     let size = probes.len();
-    let mut records = Vec::with_capacity(size);
     let mut verified = 0;
     for probe in probes.drain(..) {
         if probe.commands.iter().all(|(_, ok)| *ok)
             && let Some(id) = IncIdentity::from_probes(probe.dirs)
         {
             if let Some(encoded) = id.encode() {
-                records.push((probe.key, encoded));
+                marks.push(store, probe.key, encoded);
             }
             identities.insert(probe.idx, id);
             verified += 1;
         }
     }
-    let rows: Vec<_> = records
-        .iter()
-        .map(|(key, value)| (key.as_bytes(), value.as_slice()))
-        .collect();
-    let _ = store.put_compiler_marks(&rows);
     crate::command::log(
         "diag",
         format_args!(
@@ -4792,20 +4825,35 @@ fn diag_unit_fingerprint<'a>(
     Some(*h.finalize().as_bytes())
 }
 
+/// A downstream verdict only needs a verified digest. Keep no file
+/// descriptor across waves and check the source again when a compiler
+/// actually needs a private copy in its search path.
+struct CachedRmeta {
+    src: PathBuf,
+    size: u64,
+    digest: Digest,
+}
+
+impl CachedRmeta {
+    fn stage(&self, store: &Store, dst: &Path) -> Option<Digest> {
+        store.restore_diag_metadata(&self.src, dst, self.size, self.digest)?;
+        Some(self.digest)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_reuse_cached_rmeta(
     require_quiet: bool,
     meta_path: &Path,
     rmeta_src: &Path,
     expected_fp: Digest,
-    rmeta_dest: &Path,
     roots: (&Path, &Path),
     store: &Store,
     editor_buffers: &BTreeMap<PathBuf, String>,
     sources: &FingerprintedSources<'_>,
-) -> Option<Digest> {
+) -> Option<CachedRmeta> {
     let (workspace_root, effective_target) = roots;
-    let (meta, _) = DirectRecord::Metadata.load::<DiagRmetaMeta>(meta_path)?;
+    let (meta, _, access) = DirectRecord::Metadata.load::<DiagRmetaMeta>(meta_path)?;
     if meta.version != DIAG_RESULT_EPOCH
         || (require_quiet && !meta.quiet)
         || meta.fingerprint != expected_fp
@@ -4829,11 +4877,15 @@ fn try_reuse_cached_rmeta(
             return None;
         }
     }
-    store.restore_diag_metadata(rmeta_src, rmeta_dest, meta.rmeta_size, meta.rmeta_digest)?;
+    store.verified_overlay_file(rmeta_src, meta.rmeta_size, meta.rmeta_digest, None)?;
     // The sweeper groups the pair. Touching the payload on a hit would
     // invalidate the stamp we just verified and force another full hash.
-    crate::cas::touch_path_now(meta_path);
-    Some(meta.rmeta_digest)
+    access.refresh(OVERLAYS.max_age);
+    Some(CachedRmeta {
+        src: rmeta_src.to_owned(),
+        size: meta.rmeta_size,
+        digest: meta.rmeta_digest,
+    })
 }
 
 pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -4995,7 +5047,7 @@ fn try_reuse_cached_verdict(
     sources: &FingerprintedSources<'_>,
 ) -> Option<(bool, ParsedRustcDiags, Vec<PathBuf>)> {
     // Parse the original rustc bytes for this caller's paths and severity.
-    let (verdict, stderr) = DirectRecord::Verdict.load::<DiagVerdict>(verdict_path)?;
+    let (verdict, stderr, access) = DirectRecord::Verdict.load::<DiagVerdict>(verdict_path)?;
     if verdict.version != DIAG_RESULT_EPOCH
         || verdict.fingerprint != expected_fp
         || verdict
@@ -5038,7 +5090,7 @@ fn try_reuse_cached_verdict(
     if !verdict.success && !parsed.saw_filtered_error && !parsed.saw_other_error {
         return None;
     }
-    crate::cas::touch_path_now(verdict_path);
+    access.refresh(OVERLAYS.max_age);
     Some((verdict.success, parsed, covered))
 }
 
@@ -8850,6 +8902,7 @@ fn try_direct_diag(
     let mut any_other_failed = false;
     let mut covered_files: HashSet<PathBuf> = HashSet::new();
     let mut executed: BTreeSet<usize> = BTreeSet::new();
+    let mut pending_rmeta = Vec::new();
     let mut produced_rmeta: HashMap<String, PathBuf> = HashMap::new();
     let mut produced_rmeta_digests: HashMap<String, Digest> = HashMap::new();
     let mut total_rmeta_hits: u64 = 0;
@@ -8861,6 +8914,7 @@ fn try_direct_diag(
     let store_clones = store.supports_clones();
     let max_threads = thread::available_parallelism().map_or(8, |n| n.get());
 
+    let mut probe_marks = ProbeMarks::default();
     for wave in waves {
         budget.check_before_step()?;
 
@@ -8913,9 +8967,6 @@ fn try_direct_diag(
                     if plan.test_profile() {
                         return false;
                     }
-                    let stem_out_dir = overlay_deps.join(&plan.produced_stem);
-                    let _ = fs::create_dir_all(&stem_out_dir);
-                    let rmeta_dest = stem_out_dir.join(&plan.produced_rmeta_name);
                     let local_meta = overlay_cache.join(format!("{}.meta", plan.produced_stem));
                     let local_rmeta = overlay_cache.join(format!("{}.rmeta", plan.produced_stem));
                     let reused = try_reuse_cached_rmeta(
@@ -8923,7 +8974,6 @@ fn try_direct_diag(
                         &local_meta,
                         &local_rmeta,
                         fp,
-                        &rmeta_dest,
                         (workspace_root, &effective_target),
                         store,
                         editor_buffers,
@@ -8940,18 +8990,17 @@ fn try_direct_diag(
                             &shard.join(format!("{hex}.meta")),
                             &shard.join(format!("{hex}.rmeta")),
                             fp,
-                            &rmeta_dest,
                             (workspace_root, &effective_target),
                             store,
                             editor_buffers,
                             &sources,
                         )
                     });
-                    let Some(rmeta_digest) = reused else {
+                    let Some(cached) = reused else {
                         return false;
                     };
-                    produced_rmeta.insert(plan.produced_stem.clone(), rmeta_dest);
-                    produced_rmeta_digests.insert(plan.produced_stem.clone(), rmeta_digest);
+                    produced_rmeta_digests.insert(plan.produced_stem.clone(), cached.digest);
+                    pending_rmeta.push((idx, cached));
                     rmeta_hits += 1;
                     true
                 };
@@ -9029,6 +9078,21 @@ fn try_direct_diag(
             }
             continue;
         }
+        // Materialize the same per-stem search paths as an eager restore
+        // before allowing any compiler in this wave to start. A shared
+        // entry may have changed or been evicted since the earlier check.
+        for (idx, cached) in pending_rmeta.drain(..) {
+            let plan = plans[idx];
+            let dest = overlay_deps
+                .join(&plan.produced_stem)
+                .join(&plan.produced_rmeta_name);
+            if cached.stage(store, &dest).is_none() {
+                return Ok(DirectOutcome::fallback(
+                    "cached diagnostic metadata unavailable before compilation",
+                ));
+            }
+            produced_rmeta.insert(plan.produced_stem.clone(), dest);
+        }
         // Seed `overlay/inc/<inc_dir_name>` for crates in `to_compile` via
         // `.bin`-only copy-on-write reflinks from authenticated metadata-only
         // sources (exact/captured `options_mark`, metadata-only CAS `saved
@@ -9067,10 +9131,24 @@ fn try_direct_diag(
                 identities.insert(idx, id);
             }
             if pending.len() == 16 {
-                run_inc_probes(store, &mut pending, &mut identities, budget, max_threads)?;
+                run_inc_probes(
+                    store,
+                    &mut probe_marks,
+                    &mut pending,
+                    &mut identities,
+                    budget,
+                    max_threads,
+                )?;
             }
         }
-        run_inc_probes(store, &mut pending, &mut identities, budget, max_threads)?;
+        run_inc_probes(
+            store,
+            &mut probe_marks,
+            &mut pending,
+            &mut identities,
+            budget,
+            max_threads,
+        )?;
         // Preserve the wave's original order when touching the live overlay.
         for &idx in &to_compile {
             if let Some(id) = identities.remove(&idx)
@@ -9604,6 +9682,7 @@ fn try_direct_diag(
         }
     }
 
+    probe_marks.flush(store);
     let mut checked_pkgs: BTreeSet<String> = BTreeSet::new();
     let mut unchecked_pkgs: BTreeSet<String> = BTreeSet::new();
     let mut label_counts: HashMap<String, usize> = HashMap::new();
@@ -12021,7 +12100,6 @@ mod tests {
                 &sidecar,
                 &file,
                 fp,
-                &dest,
                 (root, root),
                 &store,
                 &BTreeMap::new(),
@@ -12029,7 +12107,9 @@ mod tests {
             )
         };
         for _ in 0..2 {
-            assert_eq!(hit(), Some(digest));
+            let cached = hit().unwrap();
+            assert_eq!(cached.digest, digest);
+            assert_eq!(cached.stage(&store, &dest), Some(digest));
             assert_eq!(fs::read(&dest).unwrap(), b"first");
             assert_eq!(Stamp::of(&fs::metadata(&file).unwrap()), saved);
             assert_eq!(store.stamps().get(&saved), Some(digest));
@@ -12040,8 +12120,10 @@ mod tests {
 
         // A same-size replacement with the old mtime must fail verification
         // without publishing the bad bytes over the previous destination.
+        let checked = hit().unwrap();
         write_atomic_bytes(&file, b"other").unwrap();
         File::open(&file).unwrap().set_modified(past).unwrap();
+        assert!(checked.stage(&store, &dest).is_none());
         assert!(hit().is_none());
         assert_eq!(fs::read(&dest).unwrap(), b"first");
         File::open(&sidecar).unwrap().set_modified(past).unwrap();
@@ -12305,12 +12387,12 @@ mod tests {
                 &meta,
                 &src,
                 fp,
-                &dst,
                 (&work, dir),
                 &store,
                 &BTreeMap::new(),
                 &FingerprintedSources::default(),
-            )
+            )?
+            .stage(&store, &dst)
         };
         assert_eq!(restore(&target), Some(recorded));
         fs::remove_file(&dst).unwrap();
@@ -14327,6 +14409,40 @@ exclude = ["crates/skipped"]
     }
 
     #[test]
+    fn diagnostic_probe_results_share_one_bounded_write_across_waves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let version = store.data_version();
+        let mut marks = ProbeMarks::default();
+        for idx in 0..65u8 {
+            marks.push(&store, format!("identity-{idx}"), vec![idx; 76]);
+        }
+        assert_eq!(store.data_version(), version);
+        marks.flush(&store);
+        marks.flush(&store);
+        assert_eq!(store.data_version(), version + 1);
+        for idx in 0..65u8 {
+            let key = format!("identity-{idx}");
+            let (_, bytes) = store
+                .get_aux(crate::index::AUX_KIND_MARK, key.as_bytes())
+                .unwrap();
+            assert_eq!(bytes, vec![idx; 76]);
+        }
+
+        for idx in 0..crate::cas::COMPILER_MARK_BATCH {
+            marks.push(&store, format!("item-{idx}"), vec![0; 8]);
+        }
+        assert!(marks.records.is_empty());
+        assert_eq!(store.data_version(), version + 2);
+        marks.push(&store, "large".into(), vec![1; 40 * 1024]);
+        marks.push(&store, "second".into(), vec![2; 40 * 1024]);
+        assert_eq!(marks.records.len(), 1);
+        assert_eq!(store.data_version(), version + 3);
+        marks.flush(&store);
+        assert_eq!(store.data_version(), version + 4);
+    }
+
+    #[test]
     fn failed_probe_does_not_poison_sibling_compiler_identities() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::at(tmp.path().join("cache")).unwrap();
@@ -14356,7 +14472,10 @@ exclude = ["crates/skipped"]
         }
         let mut ids = HashMap::new();
         let budget = DiagBudget::from_cli(Instant::now(), None, false);
-        run_inc_probes(&store, &mut probes, &mut ids, &budget, 4).unwrap();
+        let mut marks = ProbeMarks::default();
+        run_inc_probes(&store, &mut marks, &mut probes, &mut ids, &budget, 4).unwrap();
+        assert_eq!(marks.records.len(), 1);
+        marks.flush(&store);
         assert_eq!(ids.len(), 1);
         assert!(ids[&1].dir_name.starts_with("identity-"));
         assert!(
@@ -14396,7 +14515,15 @@ exclude = ["crates/skipped"]
         let mut ids = HashMap::new();
         let started = Instant::now();
         let budget = DiagBudget::from_cli(started, Some(1), false);
-        let err = run_inc_probes(&store, &mut probes, &mut ids, &budget, 2).unwrap_err();
+        let err = run_inc_probes(
+            &store,
+            &mut ProbeMarks::default(),
+            &mut probes,
+            &mut ids,
+            &budget,
+            2,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("timed out after 1 s"), "{err:#}");
         assert!(ids.is_empty());
         // Close the copies held by the parent. A surviving grandchild

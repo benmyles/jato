@@ -1,5 +1,27 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.157
+
+A one-second diagnostic budget could expire in Git status before the second command ran. Give each step a separate marker. Always check the timeout report, and if the intended step has not started, exercise it with a four-second budget. Verified both paths with an added 1.35 s delay in the first command.
+
+Keep the 16-pair probe limit separate from publication. Make each verified identity available immediately, discard the scratch directory and group only encoded records for later checks. Flush at 128 rows or 64 KiB, writing a larger record on its own. A busy writer still skips the optional update.
+
+Ran two paired trials of optimized Jato in separate Git workspaces on Linux 7.3.4 x86_64, Btrfs, 64 logical EPYC 9354 CPUs and rustc 1.100.1 at load 82–90. Each had a private target and cache, 65 libraries of 80 modules, incremental dev checks, no debug info and two Cargo jobs. Swapped the two positions. After learning the workspace and checking one package, the first direct workspace request verified 64 identities in five writes before and one after in both pairs. Elapsed time went from 3.13 to 3.13 seconds and from 10.07 to 7.43. Child CPU seconds were 7.64 and 7.65 in the first pair, 9.61 and 7.57 in the second. Both sides synced once in the second pair, taking 6.51 and 1.27 seconds, so the elapsed gain depends on storage load. Median focused edit times over eleven edits were 88 and 89 ms, then 111 and 108 ms. All deliberate type errors appeared and repairs passed.
+
+A matching leaf verdict used to discard a private copy of every upstream metadata file. Keep the verified digest and source path until a compiler needs the search paths. Recheck the copies before starting that wave and return to Cargo if the source vanished or changed. The regression checks for unused copies on a real workspace and for a same-size replacement between validation and use.
+
+Two paired trials started optimized Jato builds together in both orders, with separate Git workspaces, targets and stores. Each ran 32 diagnostic requests on 41 libraries with 24 modules per generated package, including three deliberate type errors. On Linux 7.3.4 x86_64, Btrfs, 64 logical EPYC 9354 CPUs and rustc 1.100.1, incremental dev, debug 0 and two Cargo jobs, one-minute load ranged from 96 to 131. In each trial eight unchanged workspace checks left zero copies instead of 320 in total. Median wall time went from 98 to 43 ms and from 1,198 to 157 ms. The 11 package edits per trial went from 104 to 102 ms and from 451 to 400 ms. The first wide direct check still needed the copies and took 1.65 versus 1.64 s and 13.54 versus 14.59 s. Host pressure varied substantially.
+
+A burst of unchanged checks rewrote the last-use timestamps of the same diagnostic and test records. Use the time from the already opened file. Refresh a verified hit after ten seconds or a quarter of the shortest relevant cleanup interval, whichever comes first. An unavailable timestamp or a clock moving backwards also triggers a refresh. Keep all digest, input and executable checks.
+
+Two paired trials on a 41-library Git workspace (24 modules each) ran optimized Jato against the previous implementation concurrently, reversing start order in the second trial. Across the last 48 warm `jato diag --json --workspace` calls of each 64-call trial, timestamp updates fell from 3,888 to 80 each time. Median wall times went from 38.61 to 36.34 ms and from 39.38 to 37.61 ms. Linux 7.3.4 x86_64, Btrfs, 64 logical EPYC 9354 CPUs, one-minute load 92–122, rustc 1.100.1, incremental dev with debug info off, two Cargo jobs and private caches.
+
+A small metadata file can wait for writeback when cloned. Across eight pairs on freshly written 4 KiB files, a clone took a median 7,486.5 µs and a byte copy took 18 µs (one-minute load 108–111). Copy at most 64 KiB directly, rejecting unexpected sizes. Keep staged-file checks and keep cloning larger files.
+
+Two paired optimized runs reversed start order. Each ran 24 return visits to six file selections in a 14-library Git workspace with an excluded path patch. All ran directly and reported the expected type error once per trial. Median wall time went from 170 to 161 ms and from 139.5 to 123 ms. CPU time was mixed. Linux 7.3.4 x86_64, Btrfs, 64 logical EPYC 9354 CPUs, one-minute load 96–112, rustc 1.100.1, incremental dev with debug info off, two Cargo jobs, three Jato jobs and private caches.
+
+The original test still expected two transactions. The revised test requires both sets of compiler probes to finish in one write and a repeat to need no probes. Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 427 unit tests, 480 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.156
 
 Switched an existing target to an empty cache on stable and nightly Rust. Across two Jato versions and both toolchains, Cargo described a missing build-script fingerprint. Watching the directory showed no rename, creation or removal. Cargo rewrote the same bytes. `jato why` and `JATO_LOG` now distinguish Jato’s request from a file disappearing on disk.

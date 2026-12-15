@@ -1,5 +1,15 @@
 # Upgrading Jato
 
+## Quicker diagnostic checks and test preparation in 0.22.157
+
+A direct `jato diag` can save the compiler identities it verifies for several groups of crates in one index transaction. The active check uses each identity immediately. If the index is busy, a later check can learn it again. Compiler admission limits and the checks on saved incremental state stay the same.
+
+Unchanged `jato diag` checks still verify upstream Rust metadata. They can now finish without copying that metadata into compiler search paths. When a compiler needs it, Jato checks the bytes again as it stages the private copies. Existing records remain usable.
+
+Jato still verifies every direct hit on diagnostics, metadata and test compilations. Hits within ten seconds normally share a last-use timestamp for cleanup. The interval shrinks for short cleanup settings. An old, missing or future timestamp gets a new one.
+
+When staging a compiler file up to 64 KiB for a direct check or test, Jato now copies its bytes. This avoids waiting for a filesystem clone of a recently written small file. Verification stays the same.
+
 ## Explaining fingerprint rechecks in 0.22.156
 
 `jato why` and `JATO_LOG` now explain when Jato asks Cargo to recheck existing fingerprints. The selection event retains its earlier prefix and read count. It reports `policy`, `verified_markers` and `build_script_reads` without paths. `policy=unverified` with `verified_markers=0` is typical after switching to an empty cache while keeping a target. Cargo can report its fingerprint as missing and then rewrite the file. Jato leaves the file in place when it requests this check.

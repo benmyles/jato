@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- [x] Copy small compiler files with bounded reads and writes. Check growth, truncation and both sides of the 64 KiB boundary.
+- [ ] Compare clone and copy costs for larger metadata on a busy filesystem with many overlapping workspaces.
+
+- [x] Use modification times already read for verified direct records to coalesce cleanup timestamp writes. Cover short and disabled retention settings, time errors and future timestamps.
+- [ ] Track cleanup of shared test compilations and diagnostics during long edit sessions with a small overlay byte budget.
+
+- [x] Defer diagnostic metadata copies until a compiler runs, verifying both the initial hit and the private copy. Test replacement with different bytes of the same size and an old timestamp.
+- [ ] Measure how many verified metadata files a single diagnostic compiler wave actually opens on wide graphs. Keep transitive search paths intact.
+
+- [x] Collect verified diagnostic compiler identities across dependency levels and publish them in bounded transactions. Keep failed probes out and release each compiler permit promptly.
+- [ ] Compare busy-writer skips and repeat probes on shared indexes. Separate time in probes, compiler admission and index sync.
+
 - [x] Explain fingerprint reads during Cargo selection, including nested builds and a fresh cache on an existing target.
 - [ ] Measure how often verified builds are unavailable when the cache changes between commands on one target. Count rechecks separately from calls Cargo makes because a file is genuinely absent.
 

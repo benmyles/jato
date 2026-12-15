@@ -27,6 +27,34 @@ pub(crate) enum DirectRecord {
     TestUnit,
 }
 
+/// Repeated hits only need an approximate last use for eviction. Use the
+/// timestamp from the opened record, never as evidence of a valid hit.
+pub(crate) struct RecordUse<'a> {
+    path: &'a Path,
+    modified: Option<SystemTime>,
+}
+
+impl RecordUse<'_> {
+    pub fn refresh(self, max_age: Duration) {
+        // These settings are constant for the command. A wide check can
+        // hit two records per crate on several worker threads.
+        static RETENTION: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+            sweep::incremental_grace()
+                .min(sweep::incremental_max_age().unwrap_or(Duration::MAX))
+                .min(sweep::sweep_interval())
+        });
+        self.refresh_at(SystemTime::now(), max_age.min(*RETENTION));
+    }
+
+    fn refresh_at(self, now: SystemTime, retention: Duration) {
+        let recent = self.modified.and_then(|t| now.duration_since(t).ok());
+        let window = Duration::from_secs(10).min(retention / 4);
+        if !recent.is_some_and(|age| age < window) {
+            crate::cas::touch_path_now(self.path);
+        }
+    }
+}
+
 impl DirectRecord {
     const LIMIT: usize = 16 << 20;
 
@@ -81,7 +109,10 @@ impl DirectRecord {
         }
     }
 
-    pub fn load<T: serde::de::DeserializeOwned>(self, path: &Path) -> Option<(T, Vec<u8>)> {
+    pub fn load<T: serde::de::DeserializeOwned>(
+        self,
+        path: &Path,
+    ) -> Option<(T, Vec<u8>, RecordUse<'_>)> {
         let mut file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -115,6 +146,10 @@ impl DirectRecord {
             return None;
         }
         let meta = serde_json::from_slice(metadata).ok()?;
+        let access = RecordUse {
+            path,
+            modified: file_meta.modified().ok(),
+        };
         let n = stderr.len();
         // Keep the decompression allocation for a long warning stream.
         // Most hits have no diagnostics, so don't keep a large metadata
@@ -122,9 +157,9 @@ impl DirectRecord {
         if n >= 4096 && n >= bytes.len() / 2 {
             bytes.copy_within(8 + len..8 + len + n, 0);
             bytes.truncate(n);
-            Some((meta, bytes))
+            Some((meta, bytes, access))
         } else {
-            Some((meta, stderr.to_vec()))
+            Some((meta, stderr.to_vec(), access))
         }
     }
 }
@@ -1193,7 +1228,7 @@ mod tests {
             let bytes = kind.encode(&meta, &diagnostics).unwrap();
             assert!(bytes.len() < diagnostics.len() / 4);
             fs::write(&path, &bytes).unwrap();
-            let (got, raw) = kind.load::<[u32; 3]>(&path).unwrap();
+            let (got, raw, _) = kind.load::<[u32; 3]>(&path).unwrap();
             assert_eq!(got, meta);
             assert_eq!(raw, diagnostics);
             assert!(DirectRecord::Metadata.load::<[u32; 3]>(&path).is_none());
@@ -1211,7 +1246,9 @@ mod tests {
         assert!(kind.encode(&meta, b"unexpected").is_none());
         let mut record = kind.encode(&meta, &[]).unwrap();
         fs::write(&path, &record).unwrap();
-        assert_eq!(kind.load::<[u32; 3]>(&path), Some((meta, Vec::new())));
+        let (loaded, raw, _) = kind.load::<[u32; 3]>(&path).unwrap();
+        assert_eq!(loaded, meta);
+        assert!(raw.is_empty());
         assert!(DirectRecord::TestUnit.load::<[u32; 3]>(&path).is_none());
         let link = dir.path().join("link");
         symlink(&path, &link).unwrap();
@@ -1222,6 +1259,46 @@ mod tests {
         record.extend_from_slice(blake3::hash(&record).as_bytes());
         fs::write(&path, record).unwrap();
         assert!(kind.load::<[u32; 3]>(&path).is_none());
+    }
+
+    #[test]
+    fn direct_records_coalesce_recent_hits_but_refresh_old_or_uncertain_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        let age = Duration::from_secs;
+        let now = SystemTime::UNIX_EPOCH + age(1_000_000);
+        let old = now - age(1);
+        for kind in [
+            DirectRecord::Verdict,
+            DirectRecord::Metadata,
+            DirectRecord::TestUnit,
+        ] {
+            fs::write(&path, kind.encode(&(), &[]).unwrap()).unwrap();
+            let reset = || fs::File::open(&path).unwrap().set_modified(old).unwrap();
+            let modified = || fs::metadata(&path).unwrap().modified().unwrap();
+            let read = || kind.load::<()>(&path).unwrap().2;
+
+            reset();
+            read().refresh_at(now, age(3600));
+            assert_eq!(modified(), old);
+            for (at, ttl) in [
+                (old + age(10), 3600),
+                (now, 4),
+                (now, 0),
+                (old - age(1), 3600),
+            ] {
+                reset();
+                read().refresh_at(at, age(ttl));
+                assert!(modified() > now);
+            }
+            reset();
+            RecordUse {
+                path: &path,
+                modified: None,
+            }
+            .refresh_at(now, age(3600));
+            assert!(modified() > now);
+        }
     }
 
     #[test]

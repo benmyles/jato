@@ -1209,6 +1209,8 @@ impl PlanRefresh {
     }
 }
 
+pub(crate) const COMPILER_MARK_BATCH: usize = 128;
+
 fn aux_operation(kind: u8, empty: bool) -> &'static str {
     match kind {
         index::AUX_KIND_MARK => "compiler_mark",
@@ -1540,8 +1542,7 @@ fn verified_table_clone(source: &Path, dest: &Path, output: &crate::manifest::Ou
     false
 }
 
-/// Atomically copy `src` to `dst`, using copy-on-write extent cloning (`FICLONE`)
-/// when the filesystem supports it and falling back to streaming copy otherwise.
+/// Atomically copy an overlay file. Keep large extents shared where possible.
 pub(crate) fn clone_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     let mut reader = File::open(src)?;
     stage_copy(&mut reader, dst, None)?
@@ -1563,7 +1564,21 @@ fn stage_copy(
     let mut temp = tempfile::Builder::new()
         .prefix(".jato-clone-")
         .tempfile_in(parent)?;
-    if clone_file(reader, temp.as_file()).is_err() {
+    // Cloning a newly written file can wait for writeback even if all its
+    // bytes are in the page cache. A kernel copy_file_range can do the
+    // same thing. Use bounded reads and writes for small overlay files.
+    let len = match expected {
+        Some(len) => len,
+        None => reader.metadata()?.len(),
+    };
+    if len <= 64 << 10 {
+        let mut bytes = vec![0; len as usize];
+        reader.read_exact(&mut bytes)?;
+        if reader.read(&mut [0])? != 0 {
+            return Err(io::Error::other("source grew during overlay copy"));
+        }
+        temp.as_file_mut().write_all(&bytes)?;
+    } else if clone_file(reader, temp.as_file()).is_err() {
         match expected {
             Some(len) => io::copy(&mut reader.take(len), temp.as_file_mut())?,
             None => io::copy(reader, temp.as_file_mut())?,
@@ -2588,7 +2603,7 @@ impl Store {
     /// Callers already have each compiler's verified mark. A busy
     /// or failed writer costs another probe on a later invocation.
     pub(crate) fn put_compiler_marks(&self, items: &[(&[u8], &[u8])]) -> Result<()> {
-        for batch in items.chunks(16) {
+        for batch in items.chunks(COMPILER_MARK_BATCH) {
             let kind = index::AUX_KIND_MARK;
             let Some(mut wg) =
                 WriteGuard::try_begin(&self.env, &self.dir, aux_operation(kind, false))?
@@ -2621,9 +2636,9 @@ impl Store {
         self.restore_verified_file(src, dst, size, digest, None)
     }
 
-    /// Even if a file already in the test overlay is right, the recorded
-    /// pair must still be intact. Check both against the record we opened.
-    pub(crate) fn verified_test_file(
+    /// Verify an overlay file or its cached source without writing a
+    /// copy. Even a hit that skips compilation must have intact inputs.
+    pub(crate) fn verified_overlay_file(
         &self,
         path: &Path,
         size: u64,
@@ -8181,6 +8196,30 @@ mod tests {
     }
 
     #[test]
+    fn overlay_copies_check_small_lengths_and_publish_only_complete_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input");
+        let dest = dir.path().join("nested/output");
+        let limit = 64 << 10;
+        for n in [0, 1, limit - 1, limit, limit + 1] {
+            let data: Vec<_> = (0..n).map(|x| (x % 251) as u8).collect();
+            fs::write(&src, &data).unwrap();
+            clone_or_copy_file(&src, &dest).unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), data);
+            let input = || File::open(&src).unwrap();
+            let private = stage_copy(&mut input(), &dest, Some(n as u64)).unwrap();
+            assert_eq!(fs::read(private.path()).unwrap(), data);
+            fs::write(&src, b"replacement").unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), data);
+            assert_eq!(fs::read(private.path()).unwrap(), data);
+            for wrong in [0, 10, 12, 65536] {
+                assert!(stage_copy(&mut input(), &dest, Some(wrong)).is_err());
+                assert_eq!(fs::read(&dest).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
     fn verified_metadata_checks_the_staged_bytes_even_with_a_matching_stamp() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = Store::at(tmp.path().join("cache")).unwrap();
@@ -8194,7 +8233,11 @@ mod tests {
         store
             .stamps()
             .put(&Stamp::of(&fs::metadata(&src).unwrap()), expected);
-        assert!(store.verified_test_file(&src, 5, expected, None).is_none());
+        assert!(
+            store
+                .verified_overlay_file(&src, 5, expected, None)
+                .is_none()
+        );
         assert!(
             store
                 .restore_diag_metadata(&src, &dst, 5, expected)

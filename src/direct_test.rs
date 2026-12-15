@@ -3024,8 +3024,8 @@ fn reuse_prior_unit(
         fs::remove_file(entry.path()).ok()?;
     }
     let check = |part: &CachedArtifact, mode: u32| {
-        store.verified_test_file(&dir.join(&part.name), part.size, part.digest, Some(mode))?;
-        store.verified_test_file(&unit.join(&part.name), part.size, part.digest, None)
+        store.verified_overlay_file(&dir.join(&part.name), part.size, part.digest, Some(mode))?;
+        store.verified_overlay_file(&unit.join(&part.name), part.size, part.digest, None)
     };
     check(&meta.primary, meta.primary_mode)?;
     if let Some(part) = &meta.rmeta {
@@ -3047,7 +3047,7 @@ fn try_reuse_cached_unit(
 ) -> Option<ReusedUnit> {
     let stamps = store.stamps();
     let record = unit_dir.join("unit.meta");
-    let (meta, stderr) = DirectRecord::TestUnit.load::<CachedBuildUnitMeta>(&record)?;
+    let (meta, stderr, access) = DirectRecord::TestUnit.load::<CachedBuildUnitMeta>(&record)?;
     if meta.version != UNIT_CACHE_VERSION
         || meta.fingerprint != expected_fp
         || meta
@@ -3115,7 +3115,7 @@ fn try_reuse_cached_unit(
     let dst_rmeta = rmeta.map(|part| dest_dir.join(&part.name));
     let dst_primary = dest_dir.join(primary);
 
-    crate::cas::touch_path_now(&record);
+    access.refresh(Duration::from_secs(overlay_max_age_secs()));
     Some(ReusedUnit {
         primary_path: dst_primary,
         rmeta_path: dst_rmeta,
