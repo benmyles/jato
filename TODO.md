@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Keep a Cargo directory probe separate from a superseded build script listing when the script came from a hit. Test additions, removals and an unrelated edit.
+- [ ] Measure how often retained directory readers still prevent reuse after a migration change. Compare a simple include with generated includes in a large workspace.
+
 - [x] Preserve both the script's initial absence check and the later compiler's read of the generated file after a script hit. Exercise a fresh target, a warm repeat and identical bytes already present.
 - [ ] Measure remaining refusals to store nested tool inputs after script hits. Check separate directories for probes, headers and compiler outputs.
 

@@ -33474,6 +33474,82 @@ fn concurrent_worktrees_retain_proc_macro_directory_listings_across_builds() {
 }
 
 #[test]
+fn a_replayed_script_can_replace_its_old_directory_listing_after_an_edit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf']\nresolver='2'\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\n",
+    );
+    // Cargo resolves a path through the directory for the include.
+    // Only the script needs the list of migration names.
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn value() -> String {
+            format!("{}:{}", include_str!("../../migrations/base.sql"), env!("NAMES"))
+        }"#,
+    );
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=../migrations");
+            let mut names: Vec<_> = std::fs::read_dir("../migrations").unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            println!("cargo:rustc-env=NAMES={}", names.join(","));
+        }"#,
+    );
+    let assets = p.root.join("migrations");
+    write(assets.join("base.sql"), "base");
+    write(assets.join("old.sql"), "old");
+    let command = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_SCRIPTS", "1").env("JATO_SEED", "0");
+        cmd
+    };
+    success(
+        command()
+            .env("CARGO_TARGET_DIR", p.temp.path().join("seed"))
+            .args(["build", "-p", "leaf"]),
+    );
+    let build = ["build", "-p", "app"];
+    let hits = p.count("script_hit");
+    let stored = p.count("build_stored");
+    success(command().args(build));
+    assert!(p.count("script_hit") > hits, "{}", p.stats());
+    assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
+
+    for (remove, expected) in [
+        (false, "base:added.sql,base.sql,old.sql\n"),
+        (true, "base:added.sql,base.sql\n"),
+    ] {
+        if remove {
+            fs::remove_file(assets.join("old.sql")).unwrap();
+        } else {
+            write(assets.join("added.sql"), "one");
+        }
+        let stored = p.count("build_stored");
+        success(command().args(build));
+        let program = p.root.join("target/debug/app");
+        assert_eq!(
+            success(&mut Command::new(&program)).stdout,
+            expected.as_bytes()
+        );
+        assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
+        write(p.root.join("web/index"), expected);
+        let hits = p.count("build_hit");
+        success(command().args(build));
+        assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+        assert_eq!(
+            success(&mut Command::new(&program)).stdout,
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn a_rebuilt_script_and_macro_can_record_a_new_directory_listing() {
     if !observes() || !has_git() {
         return;

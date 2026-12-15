@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Directory changes after a build script hit in 0.22.151
+
+Adding or removing a migration could leave Jato unable to save the next build. The build succeeded, but an unrelated edit could trigger the same work again. This happened when Cargo checked a directory on the way to an included file and a cached build script listed its entries.
+
+When the script runs again, Jato uses the new listing and keeps Cargo's directory check. If another retained part of the build listed the directory, that listing must still match. Existing records and targets remain usable.
+
 ## Build scripts that check for a file before generating it in 0.22.150
 
 A compiler can read a source file that a cached build script just supplied. Jato used to reject the whole build if that script had first checked that the file was absent. On a repeat in the same target the script could run again, see its own output and generate different code.

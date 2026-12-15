@@ -8123,7 +8123,10 @@ fn record(
         if let Some(start) = start {
             let base = &start.manifest;
             let replanned_set: HashSet<u32> = start.replanned.iter().copied().collect();
-            let mut carry = |position: u32, manifest: &mut Manifest| -> Result<Place, String> {
+            let mut carry = |position: u32,
+                             manifest: &mut Manifest,
+                             probe_only: bool|
+             -> Result<Place, String> {
                 let input = &base.inputs[position as usize];
                 let place = (input.root, input.path.clone());
                 // What Cargo planned this build with again is recorded as
@@ -8149,8 +8152,14 @@ fn record(
                     if let Some(state) = start.now.get(&position) {
                         input.state = state.clone();
                     }
-                    if matches!(input.state, State::Dir(Some(_), _)) {
-                        listed_earlier.insert(place.clone());
+                    if let State::Dir(Some(_), dir) = &input.state {
+                        if probe_only {
+                            // The script supplied the listing. Cargo only
+                            // asked about the directory itself.
+                            input.state = State::Dir(None, *dir);
+                        } else {
+                            listed_earlier.insert(place.clone());
+                        }
                     }
                     if input.root == roots::ORIGINAL
                         && matches!(input.state, State::Dir(None, _))
@@ -8196,7 +8205,7 @@ fn record(
                     ));
                 }
                 for &position in &part.inputs {
-                    carry(position, &mut manifest)?;
+                    carry(position, &mut manifest, false)?;
                 }
                 kept.push((
                     part,
@@ -8205,7 +8214,7 @@ fn record(
                 ));
             }
             for &position in &base.asked {
-                asked.insert(carry(position, &mut manifest)?);
+                asked.insert(carry(position, &mut manifest, false)?);
             }
             // A script that ran this time supplies its current observations,
             // including any new directory entries. Carry the earlier input
@@ -8251,12 +8260,16 @@ fn record(
                 let listed = f & F_OWN != 0;
                 let nowhere = !apart[pos_usize] && (f & F_ASKED == 0);
                 if listed || nowhere {
-                    if superseded_inputs.contains(&position)
-                        && (f & (F_CARGOS | F_READ | F_STRAYS)) == 0
-                    {
+                    // A replayed script may share a directory with a
+                    // Cargo stat. Retained compilers carried their own
+                    // observations above. Keep Cargo's probe, without
+                    // retaining a listing that only a replaced script saw.
+                    let probe_only =
+                        superseded_inputs.contains(&position) && f & (F_READ | F_STRAYS) == 0;
+                    if probe_only && f & F_CARGOS == 0 {
                         continue;
                     }
-                    let place = carry(position, &mut manifest)?;
+                    let place = carry(position, &mut manifest, probe_only)?;
                     // Who examined it then still stands, unless it was
                     // examined this time.
                     if !examined_now.contains(&place) {

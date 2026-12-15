@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.151
+
+A cached build script listed migrations and Cargo checked the directory while resolving an included file. The two observations shared one record. After a migration edit, carrying the old listing forward for Cargo prevented the new build from being saved. Keep the directory probe alone when the script ran again and no retained reader needs that listing.
+
+A small project reproduced the missing store after adding a migration. A separate 108-unit SQLx project added three migrations, rebuilt four units and reused all 927 output files after a web edit. Removing a migration also produced a reusable build.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 421 unit tests, 478 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.150
 
 A restored build script first looked for a header and then generated it. Jato treated a later compiler's read as a conflict, dropped the whole record and reran the script on an unchanged build. The script saw its own file and generated different code. Preserve the initial condition and the compiler edge when event order, bytes, mode and single link all agree. Decline ambiguous reads and subsequent replacements.
