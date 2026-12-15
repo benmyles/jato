@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.152
+
+A crate split across many codegen units often exceeded the 32-file limit for grouped publication. Allow fully prepared incremental sessions through 256 files and charge every file above 32 against the group budget. The 16 members together can add at most 256 extra files. Check 256 and 257 files, collisions and the original private files after abort.
+
+Paired private Git projects on Btrfs, EPYC 9354 with 64 logical CPUs, rustc 1.100.1, dev profile with incremental enabled, debug info off, 64 codegen units and three jobs per project. Each edit changed 12 libraries with 44 modules each. With repeated 65 ms writer holds and 2 ms gaps, seven edits at load 135–147 used 140 index writes before and 90 after. Median build times were 7.51 and 7.16 s. Without imposed waits, eight edits at load 99–107 used 207 writes each, with medians of 1.18 and 1.20 s. Both versions restored all 13 compiler results to fresh targets and every binary gave the expected answer.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 421 unit tests, 478 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.151
 
 A cached build script listed migrations and Cargo checked the directory while resolving an included file. The two observations shared one record. After a migration edit, carrying the old listing forward for Cargo prevented the new build from being saved. Keep the directory probe alone when the script ran again and no retained reader needs that listing.

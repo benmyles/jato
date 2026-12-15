@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Group larger saved sessions with waiting publications. Limit the combined file count and check refcounts at the boundary, after rollback and on independent retry.
+- [ ] Measure the fraction of larger sessions that join a waiting publication in mixed build and test workloads. Track retries and restored state separately.
+
 - [x] Keep a Cargo directory probe separate from a superseded build script listing when the script came from a hit. Test additions, removals and an unrelated edit.
 - [ ] Measure how often retained directory readers still prevent reuse after a migration change. Compare a simple include with generated includes in a large workspace.
 

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Saving larger incremental sessions in 0.22.152
+
+When several compilers finish together, Jato can record their incremental state in a single index transaction. A session can now join with up to 256 files if every object is ready. Larger groups still respect the one MiB transaction budget for queued metadata. A conflicting file or an oversized session goes through the individual writer. Existing compiler state and cache entries remain usable.
+
 ## Directory changes after a build script hit in 0.22.151
 
 Adding or removing a migration could leave Jato unable to save the next build. The build succeeded, but an unrelated edit could trigger the same work again. This happened when Cargo checked a directory on the way to an included file and a cached build script listed its entries.

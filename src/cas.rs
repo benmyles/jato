@@ -399,11 +399,18 @@ enum JointWrite {
 impl Submission<'_> {
     fn batch_size(&self) -> Option<usize> {
         let entry = self.entry;
+        let Files::Local(staged) = &self.files else {
+            return None;
+        };
+        let files = staged
+            .len()
+            .max(self.record.outputs.len() + self.record.saved.len());
+        let state = matches!(self.secondary, RecordIndex::State { .. });
+        let limit = if state { 256 } else { 32 };
         if entry.recheck
-            || !matches!(&self.files, Files::Local(staged) if staged.len()<=32)
             || self.record.build
-            || entry.linked.len() > 32 * 32 + 1
-            || self.record.outputs.len() + self.record.saved.len() > 32
+            || entry.linked.len() > limit * 32 + 1
+            || files > limit
             || self.noted.len() + self.used.len() > 256
             || self.counts.len() > 256
         {
@@ -425,11 +432,16 @@ impl Submission<'_> {
             }
             _ => return None,
         };
+        // Each of the sixteen slots allows up to 32 files.
+        // Charge larger sessions against the metadata budget as well,
+        // so all sixteen together add at most 256 more files.
+        let excess = files.saturating_sub(32) * (Batch::<JointWrite>::MAX_BYTES / 256);
         let bytes = self
             .detail
             .len()
             .saturating_add(entry.manifest.len())
-            .saturating_add(extra);
+            .saturating_add(extra)
+            .saturating_add(excess);
         (bytes <= Batch::<JointWrite>::MAX_BYTES).then_some(bytes)
     }
 
@@ -10493,6 +10505,8 @@ mod tests {
             ChangedBudget,
             OneDifferentLimit,
             PendingStateLink,
+            AtStateLimit,
+            AboveStateLimit,
             Independent,
             AbortReplacements,
         }
@@ -10507,12 +10521,21 @@ mod tests {
             (6, ChangedBudget),
             (6, OneDifferentLimit),
             (6, PendingStateLink),
+            (6, AtStateLimit),
+            (6, AboveStateLimit),
             (6, Independent),
             (6, AbortReplacements),
         ] {
             let retire = case == Replace;
             let independent = matches!(case, Independent | AbortReplacements);
             let fail = matches!(case, Abort | AbortReplacements);
+            // One file is already staged for every worker.
+            let extra_files = match case {
+                AtStateLimit => 255,
+                AboveStateLimit => 256,
+                _ if count == 18 || fail || independent => 48,
+                _ => 0,
+            };
             let split = matches!(case, HardLimit | ChangedBudget);
             let root = tempfile::tempdir().unwrap();
             let cache = root.path().join("index");
@@ -10581,7 +10604,7 @@ mod tests {
                     encoding: file.encoding,
                 });
                 record.detail = *blake3::hash(&detail).as_bytes();
-                (record, [file])
+                (record, vec![file])
             };
             let mut old_objects = Vec::new();
             if independent {
@@ -10637,6 +10660,22 @@ mod tests {
                     if state {
                         record.saved_at = 42;
                         record.saved = std::mem::take(&mut record.outputs);
+                        // A saved session with more than 32 files can
+                        // share a writer, including on abort and retry.
+                        for j in 0..extra_files {
+                            let path = root.path().join(format!("module-{j}.o"));
+                            fs::write(&path, format!("module {j}")).unwrap();
+                            let file = worker.stage(&path, &Roots::default()).unwrap();
+                            record.saved.push(crate::manifest::Output {
+                                root: crate::roots::ABSOLUTE,
+                                path,
+                                digest: file.digest,
+                                size: file.size,
+                                mode: file.mode,
+                                encoding: file.encoding,
+                            });
+                            staged.push(file);
+                        }
                         if independent {
                             earlier = worker.candidates(&[id as u8; 32]).unwrap();
                             assert_eq!(earlier.len(), 1);
@@ -10726,9 +10765,9 @@ mod tests {
                             }
                         }
                     });
-                    if pending_link {
-                        // This last worker must publish with its private
-                        // files. It cannot join the waiting batch.
+                    if pending_link || (state && case == AboveStateLimit) {
+                        // A missing link or a session above the file
+                        // limit makes this worker publish separately.
                         assert_eq!(id + 1, count);
                         continue;
                     }
@@ -10758,7 +10797,7 @@ mod tests {
             let isolated = retire || case == OneDifferentLimit;
             let expected = if fail {
                 count - 1
-            } else if isolated || case == PendingStateLink {
+            } else if isolated || matches!(case, PendingStateLink | AboveStateLimit) {
                 2
             } else if split {
                 count
@@ -10817,6 +10856,14 @@ mod tests {
                     (!invalid).then_some(if i == 0 || i == 3 { 2 } else { 1 })
                 );
                 if i == 5 {
+                    for j in 0..extra_files {
+                        let digest = blake3::hash(format!("module {j}").as_bytes());
+                        let row = ro
+                            .get(store.tables.objects, digest.as_bytes())
+                            .unwrap()
+                            .and_then(index::ObjectRow::decode);
+                        assert_eq!(row.map(|r| r.refcount), Some(1));
+                    }
                     let origin = store.get_aux(index::AUX_KIND_STATE_ORIGIN, &key);
                     if independent {
                         assert!(origin.is_none());
