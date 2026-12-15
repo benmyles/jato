@@ -178,14 +178,20 @@ impl std::fmt::Display for WritePhases {
     }
 }
 
-/// A top-level supervisor owns one target at a time. Collect only two
-/// maxima across its recorder threads. Neither the collector nor the
+/// A top-level supervisor owns one target at a time. Keep the maxima
+/// and totals across its recorder threads. Neither the collector nor the
 /// target report is touched until after releasing the writer lease.
 #[derive(Default)]
 struct WriterPeaks {
     leases: u64,
     total_wait_us: u128,
     total_held_us: u128,
+    retire_leases: u64,
+    retire_wait_us: u128,
+    retire_held_us: u128,
+    deferred_unlinks: u64,
+    deferred_unlink_us: u128,
+    close_us: u128,
     wait: Duration,
     waiter: &'static str,
     held: Duration,
@@ -201,6 +207,16 @@ impl WriterPeaks {
         self.leases += 1;
         self.total_wait_us += wait.as_micros();
         self.total_held_us += held.as_micros();
+        if sample.operation == "retire" {
+            self.retire_leases += 1;
+            self.retire_wait_us += wait.as_micros();
+            self.retire_held_us += held.as_micros();
+        }
+        // Unlinks in reserved batches and the last closes happen after
+        // the writer is released. Include both resumed and direct batches.
+        self.deferred_unlinks += sample.deferred_unlinks;
+        self.deferred_unlink_us += sample.deferred_time.as_micros();
+        self.close_us += sample.close_time.as_micros();
         if self.leases == 1 || wait > self.wait {
             self.wait = wait;
             self.waiter = sample.operation;
@@ -243,7 +259,7 @@ impl Drop for TargetWriters {
             crate::why::build_event(
                 "cargo",
                 &format!(
-                    "index leases={} max_wait_us={} waiter={} max_held_us={} holder={} {} commit_us={} sync_us={} unlink_us={} total_wait_us={} total_held_us={}",
+                    "index leases={} max_wait_us={} waiter={} max_held_us={} holder={} {} commit_us={} sync_us={} unlink_us={} total_wait_us={} total_held_us={} retire_leases={} retire_wait_us={} retire_held_us={} deferred_unlinks={} deferred_unlink_us={} close_us={}",
                     peaks.leases,
                     peaks.wait.as_micros(),
                     peaks.waiter,
@@ -255,6 +271,12 @@ impl Drop for TargetWriters {
                     peaks.unlink.as_micros(),
                     peaks.total_wait_us,
                     peaks.total_held_us,
+                    peaks.retire_leases,
+                    peaks.retire_wait_us,
+                    peaks.retire_held_us,
+                    peaks.deferred_unlinks,
+                    peaks.deferred_unlink_us,
+                    peaks.close_us,
                 ),
             );
         }
@@ -385,7 +407,7 @@ impl Drop for WriterTiming {
         }
         if let Some((variants, capacity)) = &self.removals {
             let detail = format!(
-                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={} max_entry_unlinks={} evict_rows={} evict_extra_rows={} evict_extended={} evict_extra_entries={} evict_resumed={} deferred_unlinks={} deferred_unlink_us={}",
+                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={} max_entry_unlinks={} evict_rows={} evict_extra_rows={} evict_extended={} evict_extra_entries={} evict_resumed={} deferred_unlinks={} deferred_unlink_us={} evict_deferred={}",
                 self.operation,
                 variants.elapsed.as_micros(),
                 variants.entries,
@@ -417,6 +439,7 @@ impl Drop for WriterTiming {
                 capacity.evict_resumed,
                 self.deferred_unlinks,
                 self.deferred_time.as_micros(),
+                capacity.evict_deferred,
             );
             crate::command::log("index-trim", &detail);
             if slow {
@@ -709,6 +732,7 @@ impl WriterTiming {
             count(Counter::index_evict_extra_rows, capacity.evict_extra_rows);
             count(Counter::index_evict_extended, capacity.evict_extended);
             count(Counter::index_evict_resumed, capacity.evict_resumed);
+            count(Counter::index_evict_deferred, capacity.evict_deferred);
             count(
                 Counter::index_evict_extra_entries,
                 capacity.evict_extra_entries,
@@ -1685,8 +1709,15 @@ impl PendingUnlinks {
         Ok(())
     }
 
-    fn batches(mut self, mut visit: impl FnMut(&mut Vec<[u8; 33]>)) {
-        visit(&mut self.records);
+    fn batches(mut self, mut visit: impl FnMut(&[[u8; 33]])) {
+        // Group each verified spill before dividing the ownership
+        // checks. Sorting only the short chunks reopens nearly every
+        // shard on each pass through a large replacement.
+        let mut ordered = |records: &mut [[u8; 33]]| {
+            records.sort_unstable_by_key(|record| record[0]);
+            visit(records);
+        };
+        ordered(&mut self.records);
         if let Some(mut file) = self.spill
             && file.rewind().is_ok()
         {
@@ -1697,7 +1728,7 @@ impl PendingUnlinks {
                 if file.read_exact(bytes).is_err() || blake3::hash(bytes).as_bytes() != &checksum {
                     break;
                 }
-                visit(&mut self.records);
+                ordered(&mut self.records);
             }
         }
     }
@@ -1716,21 +1747,16 @@ impl PendingUnlinks {
 
     fn unlink_batch(
         objects: &Directory,
-        records: &mut [[u8; 33]],
+        records: &[[u8; 33]],
         deferred: &mut DeferredClose,
         reserved: bool,
     ) {
-        // Sort only after verifying the spill checksum. Keep a single
-        // descriptor per worker, and only overlap large batches whose
-        // exact names stay reserved after releasing the index writer.
-        records.sort_unstable_by_key(|record| record[0]);
         // Reservations require a soft file descriptor limit of at least
-        // 128. At most two batches hold reservations at once.
+        // 128. Two regular slots and a retirement slot can overlap.
         let workers = if reserved && records.len() >= 1024 {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(4)
-                .min(records.len() / 512)
+            // A full retirement batch can use all four workers without
+            // taking another publication slot or another index lease.
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
         } else {
             1
         };
@@ -1817,7 +1843,7 @@ impl PendingUnlinks {
         let Ok(objects) = ro.open_db("objects") else {
             return;
         };
-        let mut records: Vec<_> = chunk
+        let records: Vec<_> = chunk
             .iter()
             .copied()
             .filter(|record| matches!(ro.get(objects, &record[..32]), Ok(None)))
@@ -1833,7 +1859,7 @@ impl PendingUnlinks {
         let start = Instant::now();
         timing.phases.check = start.duration_since(acquired);
         let mut deferred = DeferredClose::default();
-        Self::unlink_batch(&parent, &mut records, &mut deferred, handed_off);
+        Self::unlink_batch(&parent, &records, &mut deferred, handed_off);
         let unlink_time = start.elapsed();
         drop(gate);
         let released = if handed_off { start } else { Instant::now() };
@@ -1873,6 +1899,7 @@ pub struct Removals {
     evict_extra_rows: u64,
     evict_extended: u64,
     evict_resumed: u64,
+    evict_deferred: u64,
     evict_next: Option<[u8; 16]>,
     evict_extra_entries: u64,
     transferred: u64,
@@ -2289,6 +2316,7 @@ pub fn evict_entries(
 ) -> Result<Removals> {
     const PENDING: &[u8] = b"capacity_trim_limit";
     const NEXT: &[u8] = b"capacity_trim_next";
+    const PACE: &[u8] = b"capacity_trim_progress";
     let started = Instant::now();
     let mut result = Removals::default();
     let mut used = usage_rw(rw, tables)?;
@@ -2298,11 +2326,40 @@ pub fn evict_entries(
         if pending.is_some() {
             rw.del(tables.settings, PENDING)?;
             rw.del(tables.settings, NEXT)?;
+            rw.del(tables.settings, PACE)?;
         }
         result.elapsed = started.elapsed();
         return Ok(result);
     }
+    // Always honor the hard limit, filesystem headroom and explicit GC.
+    // A change in the limit starts a new cycle. While building a large
+    // cushion under contention, yield at most every other publication.
+    let cushion = effective_limit.saturating_sub(effective_target);
+    let margin = (cushion / 4).max(64 << 20);
+    let mut effective_target = effective_target;
+    let mut paced = false;
     if continuing {
+        if let Some(state) = rw.get(tables.settings, PACE)?.filter(|s| s.len() == 9) {
+            let left = u64::from_le_bytes(state[..8].try_into().unwrap());
+            let can_yield = state[8] == 1;
+            // Count removals toward a fixed goal even when queued
+            // publishers add new files. Still leave at least half
+            // of the usual cushion after a burst of large writes.
+            let highest = effective_target + cushion / 2;
+            effective_target = effective_target.max(used.saturating_sub(left).min(highest));
+            paced = true;
+            if contended && can_yield && effective_limit.saturating_sub(used) >= margin {
+                // Preserve the scan cursor. The next publisher will
+                // resume removal even if the queue never empties.
+                let mut paused = [0; 9];
+                paused[..8].copy_from_slice(&left.to_le_bytes());
+                rw.put(tables.settings, PACE, &paused)?;
+                result.pending = true;
+                result.evict_deferred = 1;
+                result.elapsed = started.elapsed();
+                return Ok(result);
+            }
+        }
         result.evict_next = rw
             .get(tables.settings, NEXT)?
             .and_then(|k| k.try_into().ok());
@@ -2353,6 +2410,14 @@ pub fn evict_entries(
         }
     } else if pending.is_some() {
         rw.del(tables.settings, PENDING)?;
+    }
+    if result.pending && (contended || paced) && cushion >= margin {
+        let mut progress = [0; 9];
+        progress[..8].copy_from_slice(&(used - effective_target).to_le_bytes());
+        progress[8] = u8::from(contended);
+        rw.put(tables.settings, PACE, &progress)?;
+    } else if pending.is_some() {
+        rw.del(tables.settings, PACE)?;
     }
     if result.pending
         && let Some(next) = result.evict_next
@@ -2613,6 +2678,106 @@ mod tests {
         assert_eq!((scripts.superseded, scripts.superseded_bytes), (1, 100));
         assert_eq!((units.superseded, units.superseded_bytes), (2, 203));
         assert_eq!((units.evicted, units.retired), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn contested_optional_trimming_keeps_the_hard_limit_and_makes_progress() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let mut rw = env.begin_rw()?;
+        // Charge large files without writing their payloads. One removal
+        // reaches the per-lease file budget on a contested publication.
+        let size = 2 << 20;
+        let cost = ENTRY_OVERHEAD + EVICT_UNLINKS * size;
+        for i in 0..32u64 {
+            let key = [i as u8; 32];
+            let id = insert_entry(&mut rw, &tables, &key, &key, i as i64, 1, &[], &[])?;
+            let mut files = Vec::new();
+            let mut new = NewObjects::default();
+            for j in 0..EVICT_UNLINKS {
+                let d = *blake3::hash(&(i * EVICT_UNLINKS + j).to_le_bytes()).as_bytes();
+                new.insert(&mut rw, &tables, &d, size, size, false)?;
+                files.push(d);
+            }
+            let linked = new
+                .link_entry_outputs(&mut rw, &tables, id, files.as_flattened())?
+                .unwrap();
+            assert_eq!(
+                linked
+                    .trim_recipe_variants(&mut rw, &tables, dir, &key, 1, None)?
+                    .entries,
+                0
+            );
+        }
+        let total = 32 * cost;
+        add_counter(&mut rw, &tables, b"bytes", total as i64)?;
+        let hard = total - cost;
+        let target = hard - 8 * cost;
+        let now = 100_000_000;
+
+        // While room is tight, progress on every publication even
+        // when the time doesn't advance at all.
+        let batches = 3;
+        for _ in 0..batches {
+            let trim = evict_entries(&mut rw, &tables, dir, hard, target, now, true)?;
+            assert_eq!(trim.entries, 1);
+            assert!(trim.pending);
+        }
+        let progress = b"capacity_trim_progress";
+        assert!(rw.exists(tables.settings, progress)?);
+        {
+            let idle = evict_entries(&mut rw, &tables, dir, hard, target, now, true)?;
+            assert_eq!(
+                idle.entries, 0,
+                "a queued writer started another optional batch"
+            );
+            assert!(idle.pending);
+            assert_eq!(idle.evict_rows, 0);
+            assert_eq!(idle.evict_deferred, 1);
+        }
+        // A contested publication follows even when time never advances.
+        let next = evict_entries(&mut rw, &tables, dir, hard, target, now, true)?;
+        assert_eq!(next.entries, 1);
+        assert!(next.pending);
+        // A new charge during the pause must not prolong the cycle.
+        add_counter(&mut rw, &tables, b"bytes", cost as i64)?;
+        let paused = evict_entries(&mut rw, &tables, dir, hard, target, now, true)?;
+        assert_eq!(paused.evict_deferred, 1);
+        let quiet = evict_entries(&mut rw, &tables, dir, hard, target, now, false)?;
+        assert_eq!(quiet.entries, 8 - batches);
+        assert!(!quiet.pending);
+        assert!(quiet.force_sync);
+        assert_eq!(usage_rw(&rw, &tables)?, target + cost);
+        assert!(!rw.exists(tables.settings, progress)?);
+        // A burst must restore the hard limit and leave a minimum
+        // cushion when the next idle writer finishes the cycle.
+        let hard = target;
+        let target = hard - 8 * cost;
+        for _ in 0..batches {
+            assert_eq!(
+                evict_entries(&mut rw, &tables, dir, hard, target, now, true)?.entries,
+                1
+            );
+        }
+        let skip = evict_entries(&mut rw, &tables, dir, hard, target, now, true)?;
+        assert_eq!(skip.evict_deferred, 1);
+        let next = evict_entries(&mut rw, &tables, dir, hard, target, now, true)?;
+        assert_eq!(next.entries, 1);
+        add_counter(&mut rw, &tables, b"bytes", ((batches + 2) * cost) as i64)?;
+        let forced = evict_entries(&mut rw, &tables, dir, hard, target, now, true)?;
+        assert_eq!(forced.entries, 2);
+        assert_eq!(usage_rw(&rw, &tables)?, hard);
+        assert!(forced.pending);
+        let finish = evict_entries(&mut rw, &tables, dir, hard, target, now, false)?;
+        assert_eq!(finish.entries, 4);
+        assert!(!finish.pending);
+        assert_eq!(usage_rw(&rw, &tables)?, target + 4 * cost);
+        let lower = target - 1;
+        let manual = evict_entries(&mut rw, &tables, dir, lower, lower, now, true)?;
+        assert!(!manual.pending);
+        assert!(usage_rw(&rw, &tables)? <= lower);
         Ok(())
     }
 
@@ -3351,6 +3516,46 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_retirement_batch_keeps_one_reservation_across_all_four_partitions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, _) = open_index(dir)?;
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        let mut names = Vec::new();
+        let mut files = PendingUnlinks {
+            dir: dir.to_owned(),
+            ..Default::default()
+        };
+        for n in 0..RETIRE_BATCH {
+            let mut key = *blake3::hash(&n.to_le_bytes()).as_bytes();
+            key[0] = 1;
+            let packed = n % 2 == 1;
+            let name = object_path(dir, &key, packed);
+            if n == 0 {
+                fs::create_dir_all(name.parent().unwrap())?;
+            }
+            // Exercise the first and last name of each worker's share.
+            let quarter = RETIRE_BATCH / 4;
+            if n.is_multiple_of(quarter) || n % quarter == quarter - 1 {
+                fs::write(&name, b"old")?;
+                names.push(name);
+            }
+            files.push(&key, packed)?;
+        }
+        files.resume(&env, &stamps);
+        assert_eq!(stamps.index_writers()["retire"].writes, 1);
+        for path in &names {
+            assert!(!path.exists());
+            fs::write(path, b"new")?;
+        }
+        for path in names {
+            assert_eq!(fs::read(path)?, b"new");
+        }
+        Ok(())
+    }
+
     #[test]
     fn reserved_unlinks_join_workers_before_reusing_names() -> Result<()> {
         use std::os::unix::fs::symlink;
@@ -3540,6 +3745,79 @@ mod tests {
             assert_eq!(counts["index_deferred_unlinks"], deferred);
         }
         Ok(())
+    }
+
+    #[test]
+    fn retirement_groups_shards_before_splitting_a_verified_spill() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut files = PendingUnlinks {
+            dir: tmp.path().to_owned(),
+            ..Default::default()
+        };
+        let n = UNLINK_BATCH + RETIRE_BATCH * 2;
+        for i in 0..n {
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            files.push(&digest, i % 2 != 0)?;
+        }
+        let mut seen = vec![false; n];
+        let mut groups = 0;
+        files.batches(|records| {
+            for chunk in records.chunks(RETIRE_BATCH) {
+                groups += chunk.chunk_by(|a, b| a[0] == b[0]).count();
+                for record in chunk {
+                    let i = u64::from_le_bytes(record[..8].try_into().unwrap()) as usize;
+                    assert!(!std::mem::replace(&mut seen[i], true));
+                    assert_eq!(record[32], (i % 2) as u8);
+                }
+            }
+        });
+        assert!(seen.into_iter().all(|used| used));
+        // Both verified buffers visit each shard once with this layout.
+        assert_eq!(groups, 2 * 256);
+        Ok(())
+    }
+
+    #[test]
+    fn writer_totals_include_cleanup_outside_the_longest_lease() {
+        let mut peaks = WriterPeaks::default();
+        let now = Instant::now();
+        for (operation, wait, held, count, unlink, close) in [
+            ("publish", 1, 52, 20, 11, 4),
+            ("retire", 8, 2, 41, 57, 8),
+            ("retire", 3, 4, 0, 0, 7),
+        ] {
+            let mut sample = WriterTiming::new(operation, now, now, now, true);
+            sample.deferred_unlinks = count;
+            sample.deferred_time = Duration::from_micros(unlink);
+            sample.close_time = Duration::from_micros(close);
+            peaks.observe(
+                &sample,
+                Duration::from_micros(wait),
+                Duration::from_micros(held),
+            );
+        }
+        assert_eq!((peaks.holder, peaks.waiter), ("publish", "retire"));
+        assert_eq!(
+            (peaks.leases, peaks.total_wait_us, peaks.total_held_us),
+            (3, 12, 58)
+        );
+        assert_eq!(
+            (
+                peaks.retire_leases,
+                peaks.retire_wait_us,
+                peaks.retire_held_us
+            ),
+            (2, 11, 6)
+        );
+        assert_eq!(
+            (
+                peaks.deferred_unlinks,
+                peaks.deferred_unlink_us,
+                peaks.close_us
+            ),
+            (61, 68, 19)
+        );
     }
 
     #[test]

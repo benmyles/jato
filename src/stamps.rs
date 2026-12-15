@@ -255,6 +255,7 @@ counters! {
     index_elapsed_syncs,
     index_commit_syncs,
     index_sync_retries,
+    index_evict_deferred,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -1628,6 +1629,7 @@ mod tests {
         assert_eq!(counter_slot("index_elapsed_syncs"), Some(184));
         assert_eq!(counter_slot("index_commit_syncs"), Some(185));
         assert_eq!(counter_slot("index_sync_retries"), Some(186));
+        assert_eq!(counter_slot("index_evict_deferred"), Some(187));
         assert_eq!(
             &WRITERS[..16],
             &[

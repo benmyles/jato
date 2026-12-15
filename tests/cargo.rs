@@ -610,6 +610,33 @@ fn quiet_builds_report_restore_phases_for_the_target_that_was_built() {
             "{peak}\n{log}"
         );
     }
+    let retired: Vec<_> = writers
+        .iter()
+        .filter(|line| line.contains("operation=retire "))
+        .collect();
+    assert_eq!(
+        recording_field(peak, "retire_leases="),
+        retired.len() as u64
+    );
+    for field in ["wait_us=", "held_us="] {
+        let total: u64 = retired
+            .iter()
+            .map(|line| recording_field(line, field))
+            .sum();
+        assert_eq!(
+            recording_field(peak, &format!("retire_{field}")),
+            total,
+            "{peak}"
+        );
+    }
+    for field in ["deferred_unlinks=", "deferred_unlink_us=", "close_us="] {
+        let total: u64 = log
+            .lines()
+            .filter(|line| line.contains("[index-trim] "))
+            .map(|line| recording_field(line, field))
+            .sum();
+        assert_eq!(recording_field(peak, field), total, "{peak}");
+    }
     // The new breakdown and the existing counters cover the same
     // commits in this private cache. Reading stats adds no writes.
     let stats = p.stats();

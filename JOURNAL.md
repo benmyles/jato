@@ -1,5 +1,25 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.159
+
+A build took 252 seconds to publish 18,740 outputs. Across the whole command, its writers waited 66 seconds and held the index for ten. The log had no totals for the time spent on file removal and closing files after releasing the writer. Report those separately, with the count, wait and hold times for retirement leases. A Cargo regression compares the summary with the log.
+
+Sort each verified spill by shard before splitting it into ownership checks. Four interleaved runs per implementation retired 18,740 private 4 KiB files per run, half in each naming scheme, in 19 leases. Shard opens fell from 4,722 to 801 every time. Median cleanup was 18.17 s before and 13.43 s after, with ranges of 0.62–22.66 and 0.70–52.38 s. The timing spread precludes a speed claim. The harness used unoptimized Rust 1.100.1 on Linux 7.3.4, Btrfs, 64 logical AMD EPYC 9354 CPUs, one-minute load 119–141.
+
+A resumed batch used one of the two shared slots while its dedicated slot stood idle. A second unrelated publication then had to keep the index writer or reacquire it for cleanup. A regression reproduced the failed handoff. Prefer the dedicated slot and retain the previous three-slot bound and digest locks. The test verifies that both unrelated publications can release their writer, a fourth cannot, and a conflicting name stays protected until the first batch exits.
+
+A resumed group of 1,024 objects could use only two of the four deletion workers. Use all four when available. Keep the queue bound and hold a single reservation until every thread exits. The test checks both storage names across worker boundaries and writes replacements after removal.
+
+On Btrfs, six synchronized three-way trials in separate private caches retired 4,096, 6,144 and 8,192 files of 4 KiB twice each, half with each naming scheme. Each trial used a different launch order. Four workers finished ahead of two six times. Median elapsed times were 8.44 s for two workers, 4.78 s for four with one reservation and 4.62 s for two pairs with two reservations. The single reservation leaves both ordinary publication slots available. Unoptimized Rust 1.100.1, Linux 7.3.4, 64 logical AMD EPYC 9354 CPUs, one-minute load 97–130. This measures cleanup alone.
+
+Under contention, reserve room first and then alternate optional batches with ordinary publications. Count progress against the amount to free at the start of the cycle. A surge of new content can still require additional cleanup to keep at least half the usual cushion. Explicit collection and filesystem pressure take precedence.
+
+Exercised the private index with 4,096 entries of eight 1 MiB objects each and 400 contended publications per sequence. Used accounting entries without writing payloads. In eleven sequences, three publications each inserted 1 to 562 entries instead of one. The longest consecutive run of trims in each sequence changed from 59–75 publications to 15–17. Including the idle drain, evictions fell from 15,059 to 14,292. The largest batch rose from 2,072 to 2,216 files. The hard limit required immediate removal on 49 publications instead of 44. A time-based delay had sometimes let cleanup grow with the queue.
+
+Also ran six simultaneous dev builds per version with `bench/concurrent.py` on Btrfs with rustc 1.100.1, EPYC 9354, 64 logical CPUs and load 115. Preloaded private caches with generated files from 48 packages and built and ran a program using eight smaller ones, one Cargo job per build with no incremental state or debuginfo. Three initial comparisons did not defer a batch. With a competing writer taking the private lock for 12 ms at a time, both builds of Jato removed four entries and 324 files across 116 writes. One publication skipped a batch. Summed writer wait was 4.38 s before and 3.53 s after, and wall time was 18.94 s and 18.66 s. One comparison on a busy host demonstrates the scheduling change, with little difference in wall time.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 432 unit tests, 481 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.158
 
 Moving an explicit watch directory away left the watcher attached to its old inode when Cargo checked during the gap. A replacement containing a compiler error went unnoticed until another edit inside the workspace. Watch external root names in their immediate parents, filter siblings before queuing and rebuild the recursive watches on replacement. The Cargo dependency alone recovered in the original reproduction. Both paths now have coverage, including a later edit and silence from the departed tree. A second reproduction swapped a symbolic link to an external directory. Watching the final link and its resolved path now follows the swap, then detects edits inside the new tree. The suite also changes a symbolic link to a file.

@@ -1,5 +1,15 @@
 # Upgrading Jato
 
+## Shared cache cleanup during builds in 0.22.159
+
+`jato why` adds retirement counts and timings at the end of the index line. `retire_wait_us` and `retire_held_us` are included in the writer totals. `deferred_unlink_us` and `close_us` cover work after the lock is released. A parser that expects the line to end after `total_held_us` should allow the extra fields.
+
+On Linux, a cleanup batch takes its own slot first. Two new publications can still reserve unrelated objects and release the index while removing files. No cache or configuration changes are needed.
+
+On Linux a batch of 1,024 reserved files can use up to four workers. The existing limits on concurrent reservations and open files still apply.
+
+Busy caches can give every other writer a turn between optional batches once enough space has been freed. The size limit and free-space check still apply to every publication. `jato stats` counts how often writers deferred an optional batch.
+
 ## Watch replacements and partial restore retries in 0.22.158
 
 When a directory named by `jato watch --watch` moves away, Jato now listens for a replacement under the old name. This requires permission to watch its parent. If that watch fails, Jato reports the limitation and continues monitoring the readable directory. Explicit file and directory watches also follow a replacement of the final symbolic link.

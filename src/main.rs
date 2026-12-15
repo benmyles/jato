@@ -1823,15 +1823,16 @@ fn report(stats: &cas::Stats) -> String {
             count("index_close_us") / 1000,
         );
     }
-    if count("index_evict_rows") > 0 {
+    if count("index_evict_rows") > 0 || count("index_evict_deferred") > 0 {
         let _ = writeln!(
             out,
-            "Eviction   {} candidates scored, {} extra in {} extended scans ({} resumed), {} evicted from those extra candidates",
+            "Eviction   {} candidates scored, {} extra in {} extended scans ({} resumed), {} evicted from those extra candidates, {} optional batches deferred",
             count("index_evict_rows"),
             count("index_evict_extra_rows"),
             count("index_evict_extended"),
             count("index_evict_resumed"),
             count("index_evict_extra_entries"),
+            count("index_evict_deferred"),
         );
     }
     if count("index_syncs") > 0 {
@@ -1879,6 +1880,7 @@ fn report(stats: &cas::Stats) -> String {
         "index_evict_extra_rows",
         "index_evict_extended",
         "index_evict_resumed",
+        "index_evict_deferred",
         "index_evict_extra_entries",
         "index_long_waits",
         "index_long_holds",

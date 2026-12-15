@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- [x] Give a waiting publisher a turn between optional cleanup batches. Check hard limits, reset on a budget change and continued progress even with a full queue.
+- [ ] Measure cleanup frequency, queue latency and capacity required by bursts across a full day of mixed builds.
+
+- [x] Use up to four workers for a full reserved batch without taking another cleanup slot. Test names on both sides of all worker boundaries.
+- [ ] Compare the time spent waiting for reserved names against the effect on other writes during concurrent builds on slower devices.
+
+- [x] Take the dedicated retirement slot first so two ordinary publications can release the writer while removing unrelated files.
+- [ ] Measure how often the two shared slots fill during bursts of large whole-build replacements on a busy cache.
+
+- [x] Group verified batches of retired objects by directory before dividing up the ownership checks. Include removal and close times in `jato why`.
+- [ ] Compare time spent removing objects, closing files and waiting for a writer during large builds across multiple busy filesystems.
+
 - [x] Retry the search once after the closest partial build fails a check before staging. Exercise loss of an object owned by one of two builds.
 - [ ] Count actual recoveries by failure reason and the number of compilations saved in busy workspaces. Compare lookup latency with the extra search disabled.
 

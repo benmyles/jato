@@ -262,9 +262,11 @@ impl IndexLock {
             let mut lock = Self::open(dir)?;
             let mut waited = false;
             if retiring && lock.objects().is_some() {
-                if !lock.try_byte(libc::F_WRLCK as _, 2)?
+                // Keep both ordinary publication slots free when the dedicated
+                // retirement slot can take the next ownership check.
+                if !lock.try_byte(libc::F_WRLCK as _, 4)?
+                    && !lock.try_byte(libc::F_WRLCK as _, 2)?
                     && !lock.try_byte(libc::F_WRLCK as _, 3)?
-                    && !lock.try_byte(libc::F_WRLCK as _, 4)?
                 {
                     waited = true;
                     fcntl_ofd(&lock.file, F_OFD_SETLKW, 4)?;
@@ -555,6 +557,26 @@ mod tests {
         drop(b);
         drop(other);
         assert!(IndexLock::try_lock(dir)?.is_some());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_resumed_batch_leaves_both_publication_slots_free() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let resumed = IndexLock::for_retirement(dir, 64)?.0;
+        assert!(resumed.defer(&[[1; 33]; 64], &[]));
+        let a = IndexLock::lock(dir)?.0;
+        assert!(a.defer(&[[2; 33]; 32], &[]));
+        let b = IndexLock::lock(dir)?.0;
+        assert!(b.defer(&[[3; 33]; 32], &[]));
+        let c = IndexLock::lock(dir)?.0;
+        assert!(!c.defer(&[[4; 33]; 32], &[]));
+        drop(a);
+        assert!(!c.defer(&[[1; 33]; 32], &[]));
+        drop(resumed);
+        assert!(c.defer(&[[1; 33]; 32], &[]));
         Ok(())
     }
 
