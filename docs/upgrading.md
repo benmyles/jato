@@ -1,5 +1,15 @@
 # Upgrading Jato
 
+## Git selection in 0.22.161
+
+If you relied on a passing `jato diag` after deleting or moving a Rust file while editing another package, run it again. Earlier versions could check only the package with a surviving edit. With automatic Git selection, Jato now asks Cargo which packages own all the changes and includes their test, example and benchmark targets when a source disappears. If it cannot assign every change, it checks the workspace. The file count covers surviving files only.
+
+Repeat that check as well if you changed a source symlink. Resolving the link could select the destination alone, or skip a dangling link. Jato now checks the package where Git saw the link change. Edits in a directory named `target` or containing an unrelated file named `CACHEDIR.TAG` also count. The cache directory signature still excludes generated files.
+
+If an explicit path crossed a symlink to a different package, repeat that diagnostic too. Supply the path where the module is included. Jato now uses that path to find the package for both file and directory arguments.
+
+An explicit directory with no Rust files now reports an incomplete check. Omit the directory argument to select files from Git.
+
 ## Command misses after eviction in 0.22.160
 
 `jato stats --json` adds `recipe_misses_1h` for each entry kind in `churn`. A miss counts if the lookup finds no local candidate and the last reason recorded for the same recipe was a capacity eviction within the past hour. The counter records requests, including those that later fail or get a remote hit. Temporary names and edits can make a new result differ even when the recipe matches. `reasked_1h` still counts only republications of an exact result. Eviction hints are bounded and can be overwritten.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Include the owner of a removed or renamed module when Git also lists edits in another package. Check both owners when a link points into another member. Use the importing package for a module named through a symbolic link in an explicit file or directory argument. Recognize generated directories by their cache tag and keep an empty directory selection separate from automatic discovery.
+- [ ] Measure the work to check deleted files in crates with many test targets. Investigate using previous observations to narrow coverage while accounting for changes to the module tree.
+
 - [x] Count empty command lookups after a recent eviction separately from exact republications. Test a recipe collision, stale and future hints and an ordinary compiler miss followed by a hit.
 - [ ] Measure empty lookups and exact republications per entry kind alongside compiler time over a shared cache cycle.
 

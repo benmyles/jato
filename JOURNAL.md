@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.161
+
+With edits in one package and a missing module in another, a bare diagnostic checked only the first and passed. The same happened when the second module became a dangling link or pointed into the first package. Keep the Git path to select its owner separately from the files a compiler can still read. Verify removals from test targets, a move between two members and both link changes against the compiler errors.
+
+Explicit diagnostic arguments could also follow a link into a second package and miss a broken call in the first one. Keep the name under the importing package for a file link and for a directory link in the requested path. Resolve a parent component after a link using the destination directory. Check the same edit with a file argument and a directory argument.
+
+A module called `target` and an unrelated `CACHEDIR.TAG` could hide two more errors. Look for the cache signature before skipping a directory. A request for an empty directory now stops with an incomplete check instead of reporting results from unrelated edits.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 433 unit tests, 486 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.160
 
 A repeated Cargo build had no exact compiler returns after clearing an isolated store. All twelve command recipes in a smaller reproduction matched, but rustc had asked about fresh temporary paths for archives, metadata and dynamic libraries. Preserve the exact observations and count demand separately on empty local lookups. Checking the existing explanation needs no writer or extra stored keys.

@@ -62,6 +62,8 @@ jato stats                # Check cache hits, replacements and disk usage
 
 If verbose Cargo reports a missing fingerprint on a warm target, check `jato why`. It tells you when Jato asked Cargo to recheck the file and how many markers it could verify.
 
+Run `jato diag` without a file list to check Rust edits from Git. If you remove a module, move it to another package or redirect a source symlink, Jato checks all targets of the affected packages. A source directory named `target` is included unless it carries a cache directory tag. This can catch references to the old module in a test. An explicit directory must contain Rust files. For a linked module, pass its path in the importing package to check that package.
+
 On a workspace check, `jato diag` verifies compiler options before importing saved state and groups small updates to the shared index.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use.
 A burst of hits on direct diagnostics and test compilations can share a last-use timestamp for up to ten seconds. That timestamp only affects cleanup.

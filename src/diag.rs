@@ -216,6 +216,8 @@ Options:
 
 When no FILE, -p, or --workspace is given, checks modified/untracked `.rs`
 files from `git status`, or the current crate's `.rs` files when clean.
+A deletion, rename or symlink change checks all targets of the affected packages.
+An explicit directory must contain Rust files.
 ";
 
 // ---- persisted CheckPlan schema --------------------------------------------
@@ -2200,8 +2202,23 @@ fn join_rustc_path(raw: &Path, workspace_root: &Path) -> PathBuf {
     }
 }
 
-/// True when `path` sits inside a Cargo target directory (`target/` or any
-/// ancestor containing `CACHEDIR.TAG`) under `workspace_root`.
+/// Cargo uses the standard cache directory signature. A Rust module
+/// can itself be named target or contain an unrelated file of this name.
+fn is_cache_directory(dir: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let tag = dir.join("CACHEDIR.TAG");
+    let mut prefix = [0; SIGNATURE.len()];
+    fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file())
+        && fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(tag)
+            .and_then(|mut f| f.read_exact(&mut prefix))
+            .is_ok()
+        && prefix == SIGNATURE
+}
+
 fn is_inside_cargo_target_dir(
     path: &Path,
     workspace_root: &Path,
@@ -2217,8 +2234,7 @@ fn is_inside_cargo_target_dir(
                 return true;
             }
         } else {
-            let is_target =
-                dir.file_name() == Some(OsStr::new("target")) || dir.join("CACHEDIR.TAG").is_file();
+            let is_target = is_cache_directory(dir);
             cache.insert(dir.to_path_buf(), is_target);
             if is_target {
                 return true;
@@ -3189,6 +3205,40 @@ fn resolve_manifest_path(cwd: &Path, raw: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(&abs).unwrap_or(abs))
 }
 
+/// A link (including a directory link) can name a module in a different
+/// package from its destination. Resolve the checkout, keeping Cargo's
+/// spelling beneath it. Resolve any prefix ending in .. first, since a
+/// symlink in that prefix can change the meaning of the parent.
+fn source_spelling(path: &Path) -> (PathBuf, bool) {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return (path.to_owned(), false);
+    };
+    if canon == path {
+        return (canon, false);
+    }
+    let spelling = path
+        .ancestors()
+        .find(|p| p.components().next_back() == Some(std::path::Component::ParentDir))
+        .and_then(|prefix| {
+            Some(
+                fs::canonicalize(prefix)
+                    .ok()?
+                    .join(path.strip_prefix(prefix).ok()?),
+            )
+        })
+        .unwrap_or_else(|| path.to_owned());
+    if canon != spelling
+        && let Some(root) = roots::workspace_above(&spelling)
+        && let Ok(real) = fs::canonicalize(&root)
+        && let Ok(suffix) = spelling.strip_prefix(root)
+    {
+        let name = real.join(suffix);
+        let linked = name != canon;
+        return (name, linked);
+    }
+    (canon, false)
+}
+
 fn resolve_workspace_root(hint: Option<&Path>) -> Result<PathBuf> {
     let start = match hint {
         Some(p) => {
@@ -3197,7 +3247,7 @@ fn resolve_workspace_root(hint: Option<&Path>) -> Result<PathBuf> {
             } else {
                 env::current_dir()?.join(p)
             };
-            let canon = fs::canonicalize(&abs).unwrap_or(abs);
+            let (canon, _) = source_spelling(&abs);
             if canon.is_file() {
                 canon.parent().unwrap_or(&canon).to_path_buf()
             } else {
@@ -3223,7 +3273,10 @@ fn nearest_crate_root(from: &Path) -> PathBuf {
     from.to_path_buf()
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, budget: &DiagBudget) -> Result<()> {
+/// Report source links as we walk so an ordinary directory selection
+/// needs no extra stat per file to identify links.
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, budget: &DiagBudget) -> Result<bool> {
+    let mut links = false;
     // The caller sorts the whole selection. Stream directory entries so
     // even one large directory can be interrupted by the same deadline.
     let entries =
@@ -3234,7 +3287,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, budget: &DiagBudget) -> 
         }
         let entry = entry?;
         let name = entry.file_name();
-        if name == "target" || name.as_bytes().starts_with(b".") {
+        if name.as_bytes().starts_with(b".") {
             continue;
         }
         let path = entry.path();
@@ -3242,48 +3295,83 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, budget: &DiagBudget) -> 
             .file_type()
             .with_context(|| format!("examining {}", path.display()))?;
         if ft.is_dir() {
-            if path.join("CACHEDIR.TAG").is_file() {
+            if is_cache_directory(&path) {
                 continue;
             }
-            collect_rs_files(&path, out, budget)?;
-        } else if ft.is_file() && path.extension().is_some_and(|e| e == "rs") {
-            out.push(fs::canonicalize(&path).unwrap_or(path));
+            links |= collect_rs_files(&path, out, budget)?;
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && (ft.is_file() || ft.is_symlink() && path.is_file())
+        {
+            links |= ft.is_symlink();
+            out.push(path);
         }
     }
-    Ok(())
+    Ok(links)
 }
 
-fn parse_git_porcelain_z(
-    stdout: &[u8],
-    repo_root: &Path,
-    workspace_root: &Path,
-) -> BTreeSet<PathBuf> {
-    let mut present = BTreeSet::new();
+#[derive(Default)]
+struct GitSources {
+    present: BTreeSet<PathBuf>,
+    // A path with no source, or one redirected to a different path,
+    // still needs a check of the package where Git saw the change.
+    owner_paths: BTreeSet<PathBuf>,
+}
+
+/// Depfiles can cover the destination of a symlink instead of its
+/// source and have no record of a deletion. Keep the compiler errors
+/// from the owner even when another edited file was covered.
+#[derive(Clone, Copy)]
+struct DiagnosticFiles<'a> {
+    present: &'a [PathBuf],
+    check_owners: bool,
+}
+
+fn parse_git_porcelain_z(stdout: &[u8], repo_root: &Path, workspace_root: &Path) -> GitSources {
+    let mut files = GitSources::default();
     let mut target_dir_cache: HashMap<PathBuf, bool> = HashMap::new();
     let mut entries = stdout.split(|&b| b == 0);
+    let mut include = |name: &[u8]| {
+        let path = repo_root.join(OsStr::from_bytes(name));
+        if path.extension() != Some(OsStr::new("rs"))
+            || !path.starts_with(workspace_root)
+            || is_inside_cargo_target_dir(&path, workspace_root, &mut target_dir_cache)
+        {
+            return;
+        }
+        if let Ok(canon) = fs::canonicalize(&path)
+            && canon.starts_with(workspace_root)
+            && canon.is_file()
+            && (canon == path
+                || !is_inside_cargo_target_dir(&canon, workspace_root, &mut target_dir_cache))
+        {
+            if canon != path {
+                files.owner_paths.insert(path);
+            }
+            files.present.insert(canon);
+        } else {
+            // Deleted paths, dangling links and links out of this
+            // workspace have no local file to check directly.
+            files.owner_paths.insert(path);
+        }
+    };
     while let Some(entry) = entries.next() {
         if entry.len() < 4 {
             continue;
         }
         let status = &entry[..2];
-        let path = repo_root.join(OsStr::from_bytes(&entry[3..]));
-        if path.extension() == Some(OsStr::new("rs"))
-            && path.starts_with(workspace_root)
-            && let Ok(canon) = fs::canonicalize(&path)
-            && canon.starts_with(workspace_root)
-            && canon.is_file()
-            && !is_inside_cargo_target_dir(&canon, workspace_root, &mut target_dir_cache)
+        include(&entry[3..]);
+        // With -z Git lists the destination first, then the old name.
+        if status.iter().any(|s| matches!(s, b'R' | b'C'))
+            && let Some(from) = entries.next()
+            && status.contains(&b'R')
         {
-            present.insert(canon);
-        }
-        if status.iter().any(|s| matches!(s, b'R' | b'C')) {
-            let _ = entries.next();
+            include(from);
         }
     }
-    present
+    files
 }
 
-fn git_modified_rs_files(workspace_root: &Path, budget: &DiagBudget) -> Option<BTreeSet<PathBuf>> {
+fn git_modified_rs_files(workspace_root: &Path, budget: &DiagBudget) -> Option<GitSources> {
     let git = |args: &[&str]| {
         let mut cmd = Command::new("git");
         cmd.args(args);
@@ -7663,7 +7751,7 @@ fn try_direct_diag(
     workspace_root: &Path,
     canon_cwd: &Path,
     manifest_path: Option<&Path>,
-    target_files: &[PathBuf],
+    files: DiagnosticFiles<'_>,
     packages: &[OsString],
     workspace_all: bool,
     all_targets: bool,
@@ -7675,6 +7763,7 @@ fn try_direct_diag(
     editor_buffers: &BTreeMap<PathBuf, String>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<DirectOutcome> {
+    let target_files = files.present;
     if !extra_args.is_empty() && !extra_args_are_lint_only(extra_args) {
         return Ok(DirectOutcome::fallback(
             "extra compiler flags require Cargo",
@@ -9718,7 +9807,7 @@ fn try_direct_diag(
         }
     }
     let halted_before_selected = selected.iter().any(|idx| !executed.contains(idx));
-    if any_failed && (!unchecked_pkgs.is_empty() || halted_before_selected) {
+    if any_failed && (files.check_owners || !unchecked_pkgs.is_empty() || halted_before_selected) {
         all_diags.extend(failed_other_errors);
     }
 
@@ -10666,7 +10755,7 @@ impl CargoCheckScope {
             scope.manifest_to_pkg.insert(canon, pkg.name.clone());
             if !files.is_empty() {
                 for target in &pkg.targets {
-                    // Explicit file arguments have already been resolved.
+                    // Explicit file arguments retain module symlinks.
                     // Match Cargo's spelling as well, without changing
                     // the path that rustc must use to resolve modules.
                     let path = &target.src_path;
@@ -11137,7 +11226,7 @@ fn run_cargo_diag(
     store: &mut Store,
     workspace_root: &Path,
     canon_cwd: &Path,
-    target_files: &[PathBuf],
+    files: DiagnosticFiles<'_>,
     explicit_packages: &[OsString],
     manifest_path: Option<&Path>,
     full_scope: bool,
@@ -11151,6 +11240,7 @@ fn run_cargo_diag(
     editor_buffers: &BTreeMap<PathBuf, String>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<DiagRunResult> {
+    let target_files = files.present;
     let mut unverified_files = Vec::new();
     let mut checked_packages: Vec<String> = Vec::new();
     let mut unchecked_packages: Vec<String> = Vec::new();
@@ -11316,7 +11406,11 @@ fn run_cargo_diag(
                 .map(|p| display_path(p, canon_cwd))
                 .collect();
         }
-        if res.failed && (!unchecked_packages.is_empty() || !unverified_files.is_empty()) {
+        if res.failed
+            && (files.check_owners
+                || !unchecked_packages.is_empty()
+                || !unverified_files.is_empty())
+        {
             res.diags.extend(res.other_errors);
             res.diags.sort();
             res.diags.dedup();
@@ -11601,6 +11695,8 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
         }
         payload
     };
+    let mut owner_paths = BTreeSet::new();
+    let mut linked_sources = false;
     let mut target_files: Vec<PathBuf> = Vec::new();
     let discovery = (|| -> Result<()> {
         for f in &files_arg {
@@ -11613,11 +11709,16 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             if !abs.exists() {
                 bail!("file not found: {}", f.display());
             }
-            let canon = fs::canonicalize(&abs).unwrap_or(abs);
-            if canon.is_dir() {
-                collect_rs_files(&canon, &mut target_files, &budget)?;
+            let (name, linked) = source_spelling(&abs);
+            linked_sources |= linked;
+            if name.is_dir() {
+                let before = target_files.len();
+                linked_sources |= collect_rs_files(&name, &mut target_files, &budget)?;
+                if target_files.len() == before {
+                    bail!("no Rust files found in {}", f.display());
+                }
             } else {
-                target_files.push(canon);
+                target_files.push(name);
             }
         }
 
@@ -11627,16 +11728,17 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             let modified = git_modified_rs_files(&workspace_root, &budget);
             budget.check_before_step()?;
             if let Some(modified) = modified
-                && !modified.is_empty()
+                && !(modified.present.is_empty() && modified.owner_paths.is_empty())
             {
-                target_files.extend(modified);
+                target_files.extend(modified.present);
+                owner_paths = modified.owner_paths;
             } else {
                 let fallback_dir = manifest_path
                     .as_deref()
                     .and_then(Path::parent)
                     .unwrap_or(&canon_cwd);
                 let crate_root = nearest_crate_root(fallback_dir);
-                collect_rs_files(&crate_root, &mut target_files, &budget)?;
+                linked_sources |= collect_rs_files(&crate_root, &mut target_files, &budget)?;
             }
         }
         target_files.sort();
@@ -11690,6 +11792,36 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
     let mut pending_fallback = None;
     let run_res: Result<DirectOutcome> = (|| {
         budget.check_before_step()?;
+        let files = DiagnosticFiles {
+            present: &target_files,
+            check_owners: !owner_paths.is_empty() || linked_sources,
+        };
+        if !owner_paths.is_empty() {
+            // Ask Cargo about ownership, including the other modified
+            // files. A missing module can belong to a test-only target.
+            let config = crate::overlay::direct_config(&workspace_root);
+            let inventory = verified_inventory(
+                &store,
+                &workspace_root,
+                manifest_path.as_deref(),
+                want_clippy,
+                config.as_ref(),
+                &budget,
+                InventoryUse::Diagnostic,
+            )?;
+            let changed: Vec<_> = owner_paths
+                .into_iter()
+                .chain(target_files.iter().cloned())
+                .collect();
+            let scope = CargoCheckScope::from_inventory(&inventory, &changed);
+            if scope.pkg_dir_by_file.len() == changed.len() {
+                packages.extend(scope.packages);
+            } else {
+                workspace_all = true;
+            }
+            all_targets = true;
+            budget.check_before_step()?;
+        }
         let fallback = if force_check {
             store.count("diag_fb_forced", 1);
             None
@@ -11700,7 +11832,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                     &workspace_root,
                     &canon_cwd,
                     manifest_path.as_deref(),
-                    &target_files,
+                    files,
                     &packages,
                     workspace_all,
                     all_targets,
@@ -11762,7 +11894,7 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             &mut store,
             &workspace_root,
             &canon_cwd,
-            &target_files,
+            files,
             &packages,
             manifest_path.as_deref(),
             force_check || workspace_all,
@@ -13127,7 +13259,11 @@ mod tests {
 
         let raw = b"RD src/gone.rs\0src/old.rs\0 M src/kept.rs\0";
         let got = parse_git_porcelain_z(raw, &ws, &ws);
-        assert_eq!(got, BTreeSet::from([kept]));
+        assert_eq!(got.present, BTreeSet::from([kept]));
+        assert_eq!(
+            got.owner_paths,
+            BTreeSet::from([ws.join("src/gone.rs"), ws.join("src/old.rs")])
+        );
     }
 
     #[test]
@@ -13573,7 +13709,24 @@ mod tests {
         );
         let raw = b"?? target-lint/debug/build/foo/out/gen.rs\0 M crates/a/src/lib.rs\0";
         let got = parse_git_porcelain_z(raw, &ws, &ws);
-        assert_eq!(got, BTreeSet::from([real_rs]));
+        assert_eq!(got.present, BTreeSet::from([real_rs]));
+        assert!(got.owner_paths.is_empty());
+
+        let file = ws.join("owned/target/mod.rs");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "pub fn f() {}").unwrap();
+        let tag = ws.join("owned/target/CACHEDIR.TAG");
+        let budget = DiagBudget::new(Instant::now(), None, Duration::from_secs(30), "rustc");
+        let list = || {
+            let mut out = Vec::new();
+            collect_rs_files(&ws.join("owned"), &mut out, &budget).unwrap();
+            out
+        };
+        assert_eq!(list(), vec![file.clone()]);
+        fs::write(&tag, "Signature: unfinished").unwrap();
+        assert_eq!(list(), vec![file]);
+        fs::write(&tag, "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        assert!(list().is_empty());
     }
 
     #[test]
@@ -14720,7 +14873,10 @@ exclude = ["crates/skipped"]
             &ws,
             &ws,
             None,
-            &[ws.join("app/src/lib.rs")],
+            DiagnosticFiles {
+                present: &[ws.join("app/src/lib.rs")],
+                check_owners: false,
+            },
             &[],
             false,
             false,

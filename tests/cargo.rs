@@ -11214,6 +11214,296 @@ fn builds_sharing_a_cache_take_turns_at_the_processors() {
 }
 
 #[test]
+fn diagnostic_git_selection_includes_the_package_that_lost_a_module() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let root = p.temp.path().join("members");
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['a', 'b', 'other']\nresolver='2'\n",
+    );
+    for member in ["a", "b", "other"] {
+        write(
+            root.join(member).join("Cargo.toml"),
+            &format!("[package]\nname='{member}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(root.join(member).join("src/lib.rs"), "pub fn same() {}\n");
+    }
+    write(root.join("b/src/lib.rs"), "pub mod lost;\n");
+    let lost = root.join("b/src/lost.rs");
+    write(&lost, "pub fn present() {}\n");
+    write(root.join(".gitignore"), "/target\n");
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "initial"]);
+    let diag = || {
+        p.command_in(&root)
+            .args(["diag", "--json"])
+            .output()
+            .unwrap()
+    };
+    let check = |out: &Output, code: i32| {
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    check(&diag(), 0);
+    let missing = |report: &serde_json::Value| {
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["code"] == "E0583"),
+            "{report}"
+        );
+    };
+    // A deletion on its own also needs its owner, even from another
+    // member. A file that is gone cannot have a coverage requirement.
+    fs::remove_file(&lost).unwrap();
+    let only = check(
+        &p.command_in(&root.join("a"))
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .args(["diag", "--json"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    missing(&only);
+    assert_eq!(only["packages"], serde_json::json!(["b"]), "{only}");
+    // An unrelated edit must not hide the compiler's E0583, even when
+    // the owner has a previously successful plan and no new source.
+    write(root.join("a/src/lib.rs"), "pub fn changed() {}\n");
+    let both = check(&diag(), 1);
+    missing(&both);
+    assert_eq!(both["packages"], serde_json::json!(["a", "b"]), "{both}");
+    // A staged rename names the destination first in Git's -z output.
+    write(&lost, "pub fn present() {}\n");
+    git(&root, &["mv", "b/src/lost.rs", "a/src/moved.rs"]);
+    write(root.join("a/src/lib.rs"), "pub mod moved;\n");
+    missing(&check(&diag(), 1));
+    write(root.join("b/src/lib.rs"), "pub fn fixed() {}\n");
+    let fixed = check(&diag(), 0);
+    assert_eq!(fixed["packages"], serde_json::json!(["a", "b"]), "{fixed}");
+
+    // A deleted file can be referenced exclusively by a dev target.
+    write(root.join("b/tests/check.rs"), "mod support;\n");
+    let helper = root.join("b/tests/support/mod.rs");
+    write(&helper, "");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "test helper"]);
+    fs::remove_file(helper).unwrap();
+    write(
+        root.join("a/src/lib.rs"),
+        "pub mod moved;\npub fn again() {}\n",
+    );
+    let tests = check(&diag(), 1);
+    missing(&tests);
+    assert_eq!(tests["packages"], serde_json::json!(["a", "b"]), "{tests}");
+    write(root.join("b/tests/check.rs"), "");
+    check(&diag(), 0);
+}
+
+#[test]
+fn diagnostic_empty_directory_does_not_pick_unrelated_git_changes() {
+    let p = Project::new();
+    commit_all(&p);
+    fs::create_dir(p.root.join("empty")).unwrap();
+    write(
+        p.root.join("src/main.rs"),
+        "compile_error!(\"unrelated source\");\n",
+    );
+    let out = p
+        .command()
+        .args(["diag", "--json", "empty"])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!out.status.success(), "{json}");
+    assert_eq!(json["compiler_check"], "incomplete", "{json}");
+    assert_eq!(json["files_checked"], 0);
+    assert!(json["error"].as_str().unwrap().contains("empty"), "{json}");
+}
+
+#[test]
+fn diagnostic_git_selection_keeps_source_modules_named_target() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let module = p.root.join("leaf/src/target/mod.rs");
+    let data = p.root.join("leaf/src/data/mod.rs");
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        "pub mod target; pub mod data;\n",
+    );
+    write(&module, "pub fn good() {}\n");
+    write(&data, "pub fn good() {}\n");
+    write(p.root.join("leaf/src/data/CACHEDIR.TAG"), "not a cache");
+    commit_all(&p);
+    write(p.root.join("src/main.rs"), "fn main() {}\n");
+    write(&module, "compile_error!(\"target module\");\n");
+    write(&data, "compile_error!(\"data module\");\n");
+    let out = p.command().args(["diag", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    for error in ["target module", "data module"] {
+        assert!(
+            v["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["message"] == error),
+            "{v}"
+        );
+    }
+}
+
+#[test]
+fn diagnostic_git_selection_checks_the_linking_crate_if_a_module_is_replaced() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}\n");
+    let linked = p.root.join("leaf/src/linked.rs");
+    write(&linked, "pub fn present() {}\n");
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        "pub mod value; mod linked; pub fn call(){linked::present()}\n",
+    );
+    commit_all(&p);
+    let diag = || p.command().args(["diag", "--json"]).output().unwrap();
+    let initial = diag();
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stdout)
+    );
+
+    // The file is valid on its own and belongs to another member.
+    // The crate that now uses it under a different name is broken.
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { println!(\"ok\"); }\n",
+    );
+    for (destination, expected) in [("../../src/main.rs", "E0425"), ("dangling.rs", "E0583")] {
+        fs::remove_file(&linked).unwrap();
+        std::os::unix::fs::symlink(destination, &linked).unwrap();
+        let out = diag();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert!(
+            v["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["code"] == expected),
+            "{v}"
+        );
+    }
+    fs::remove_file(&linked).unwrap();
+    write(linked, "pub fn present() {}\n");
+    assert!(diag().status.success());
+}
+
+#[test]
+fn diagnostic_explicit_symlink_uses_the_package_where_the_module_is_named() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let root = p.temp.path().join("modules");
+    write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['a','b']\nresolver='2'\n",
+    );
+    for member in ["a", "b"] {
+        write(
+            root.join(member).join("Cargo.toml"),
+            &format!("[package]\nname='{member}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+    }
+    write(root.join("a/src/lib.rs"), "pub fn old() {}\n");
+    write(
+        root.join("b/src/lib.rs"),
+        "pub mod child; pub fn call(){child::old()}\n",
+    );
+    let module = root.join("b/src/child/mod.rs");
+    fs::create_dir_all(module.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("../../../a/src/lib.rs", &module).unwrap();
+    let diag = |name: &str| {
+        let out = p
+            .command_in(&root)
+            .args(["diag", "--json", name])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), v)
+    };
+    success(p.command_in(&root).args(["check", "--workspace"]));
+    for name in ["b/src/child/mod.rs", "b/src/child"] {
+        let (code, v) = diag(name);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(v["packages"], serde_json::json!(["b"]), "{v}");
+        assert_eq!(v["files_checked"], 1, "{v}");
+    }
+    write(root.join("a/src/lib.rs"), "pub fn new() {}\n");
+    for name in ["b/src/child/mod.rs", "b/src/child"] {
+        let (code, v) = diag(name);
+        assert_eq!(code, Some(1), "{v}");
+        assert!(
+            v["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["code"] == "E0425"),
+            "{v}"
+        );
+    }
+    assert_eq!(diag("a/src/lib.rs").0, Some(0));
+
+    write(
+        root.join("b/src/lib.rs"),
+        "#[path=\"shared/lib.rs\"] pub mod child; pub fn call(){child::old()}\n",
+    );
+    std::os::unix::fs::symlink("../../a/src", root.join("b/src/shared")).unwrap();
+    for name in [
+        "b/src/shared/lib.rs",
+        "b/src/shared",
+        "a/../b/src/shared/lib.rs",
+    ] {
+        let (code, v) = diag(name);
+        assert_eq!(code, Some(1), "{v}");
+        assert_eq!(v["packages"], serde_json::json!(["b"]), "{v}");
+        assert!(
+            v["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["code"] == "E0425"),
+            "{v}"
+        );
+    }
+    // The parent of the destination directory is a/, not b/src/.
+    assert_eq!(diag("b/src/shared/../src/lib.rs").0, Some(0));
+}
+
+#[test]
 fn diagnostic_timeout_includes_git_file_discovery() {
     use std::os::unix::fs::PermissionsExt;
     let p = Project::new();
