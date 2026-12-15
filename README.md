@@ -14,7 +14,7 @@ If you’ve edited a crate, Jato can restore the parts that still match and let 
 
 | Task | How Jato helps |
 | --- | --- |
-| Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. |
+| Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. It can remember both workspace and package checks, including outside Git. |
 | Run a test suite | `jato test` can run test binaries in parallel and reuse passing results. Changing a test fixture makes the tests that read it run again. Jato never caches tests that use the network. |
 | Repeat a focused test | After a Rust edit, Jato can rebuild just the affected crates without waiting for Cargo’s build lock. |
 | Navigate code | With `jato rust-analyzer`, terminal queries can see unsaved edits in your editor. |

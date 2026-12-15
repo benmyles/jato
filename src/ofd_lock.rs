@@ -354,9 +354,9 @@ impl IndexLock {
         }
     }
 
-    /// Under byte 1 only a previously committed batch can still be
-    /// deleting objects. It cannot add new names. A conflicting
-    /// publication waits until the retiring writer releases byte 0.
+    /// Byte 1 excludes new reservations. An older batch may still be
+    /// unlinking this digest. Drain just that reservation when possible
+    /// and continue checking other digests until the writer is released.
     pub fn protect(&mut self, digest: &[u8; 32]) -> Result<()> {
         #[cfg(target_os = "linux")]
         if self.overlapping {
@@ -368,10 +368,21 @@ impl IndexLock {
                 l_pid: 0,
             };
             let available = self.objects().is_some_and(|pools| {
-                let fd = pools[Self::pool(digest)].as_raw_fd();
+                let pool = &pools[Self::pool(digest)];
                 // SAFETY: query is writable and the descriptor stays open.
-                let rc = unsafe { libc::fcntl(fd, libc::F_OFD_GETLK, &mut query) };
-                rc == 0 && query.l_type == libc::F_UNLCK as libc::c_short
+                let rc = unsafe { libc::fcntl(pool.as_raw_fd(), libc::F_OFD_GETLK, &mut query) };
+                if rc != 0 {
+                    return false;
+                }
+                if query.l_type == libc::F_UNLCK as libc::c_short {
+                    return true;
+                }
+                // A committed remover needs no further locks. Its range
+                // can include adjacent offsets, so wait on our byte only.
+                // No one can reserve it again while we still hold byte 1.
+                let at = Self::offset(digest);
+                fcntl_ofd(pool, F_OFD_SETLKW, at).is_ok()
+                    && fcntl_ofd_type(pool, F_OFD_SETLK, libc::F_UNLCK as _, at).is_ok()
             });
             if !available {
                 fcntl_ofd(&self.file, F_OFD_SETLKW, 0)?;
@@ -438,23 +449,33 @@ mod tests {
             next.protect(&digest)?;
         }
         assert!(next.overlapping);
+        // Two different names in the same lock pool. Keep the second
+        // cleanup alive while publishing the first name.
+        assert!(next.defer(&(34..=65).map(|n| [n; 33]).collect::<Vec<_>>(), &[]));
+        let mut publisher = IndexLock::lock(dir)?.0;
         let (ready, about_to_publish) = mpsc::sync_channel(0);
-        let (notify, published) = mpsc::sync_channel(0);
+        let (notify, published) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 ready.send(()).unwrap();
-                next.protect(&[2; 32]).unwrap();
-                assert!(!next.overlapping);
-                notify.send(()).unwrap();
+                for n in [2, 34] {
+                    publisher.protect(&[n; 32]).unwrap();
+                    notify.send(n).unwrap();
+                }
             });
             about_to_publish.recv().unwrap();
             let conflict = published.recv_timeout(Duration::from_millis(50));
             drop(retiring);
+            let first = published.recv_timeout(Duration::from_secs(10));
+            let second = published.recv_timeout(Duration::from_millis(50));
+            drop(next);
             assert_eq!(conflict, Err(mpsc::RecvTimeoutError::Timeout));
-            published.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(first, Ok(2), "waiting for unrelated names");
+            assert_eq!(second, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(published.recv_timeout(Duration::from_secs(10)), Ok(34));
         });
         assert!(OfdLock::try_lock(dir, "index-writer", 0)?.is_none());
-        drop(next);
+        drop(publisher);
         assert!(OfdLock::try_lock(dir, "index-writer", 0)?.is_some());
         Ok(())
     }

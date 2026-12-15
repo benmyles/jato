@@ -407,6 +407,16 @@ impl Submission<'_> {
             RecordIndex::Plans(plans) if plans.len() <= 2 => PlanWrite::size(plans),
             #[cfg(target_os = "linux")]
             RecordIndex::Script { .. } => 140,
+            // Saved sessions often produce the same objects concurrently.
+            // A collision can require installing the recorder's private
+            // copy while a peer's link is still unindexed. Keep that case
+            // out of the group so one file cannot abort every sibling.
+            RecordIndex::State { replace, origin }
+                if replace.len() <= VARIANTS && entry.prepared.len() == entry.private.len() =>
+            {
+                std::mem::size_of_val(replace)
+                    .saturating_add(origin.map_or(0, |path| path.as_os_str().len()))
+            }
             _ => return None,
         };
         let bytes = self
@@ -430,13 +440,29 @@ impl Submission<'_> {
             unreachable!()
         };
         let staged: Vec<_> = files.iter().map(OfferedFile::from).collect();
-        let (plans, script) = match self.secondary {
-            RecordIndex::Plans(plans) => (plans.to_vec(), None),
+        // Only the queued metadata crosses threads. A state recorder
+        // still owns its files until it sees the transaction's result.
+        enum OfferedIndex {
+            Plans(Vec<PlanWrite>),
             #[cfg(target_os = "linux")]
-            RecordIndex::Script { out, stdout } => {
-                (Vec::new(), Some(RecordIndex::Script { out, stdout }))
-            }
-            _ => unreachable!(),
+            Script {
+                out: Digest,
+                stdout: Digest,
+            },
+            State {
+                replace: Vec<Candidate>,
+                origin: Option<PathBuf>,
+            },
+        }
+        let index = match self.secondary {
+            RecordIndex::Plans(plans) => OfferedIndex::Plans(plans.to_vec()),
+            #[cfg(target_os = "linux")]
+            RecordIndex::Script { out, stdout } => OfferedIndex::Script { out, stdout },
+            RecordIndex::State { replace, origin } => OfferedIndex::State {
+                replace: replace.to_vec(),
+                origin: origin.map(Path::to_owned),
+            },
+            RecordIndex::Build { .. } => unreachable!(),
         };
         Box::new(move |store, wg, guard| {
             // Check every reference, including objects supplied by a
@@ -455,7 +481,18 @@ impl Submission<'_> {
                 },
                 entry: &entry,
                 files: Files::Offered(&staged),
-                secondary: script.unwrap_or(RecordIndex::Plans(&plans)),
+                secondary: match &index {
+                    OfferedIndex::Plans(plans) => RecordIndex::Plans(plans),
+                    #[cfg(target_os = "linux")]
+                    OfferedIndex::Script { out, stdout } => RecordIndex::Script {
+                        out: *out,
+                        stdout: *stdout,
+                    },
+                    OfferedIndex::State { replace, origin } => RecordIndex::State {
+                        replace,
+                        origin: origin.as_deref(),
+                    },
+                },
                 counts: &counts,
                 used: &used,
                 noted: &noted,
@@ -2693,14 +2730,18 @@ impl Store {
             for (request, _) in &batch.joined {
                 request.apply(self, &mut wg.tx)?;
             }
-            wg.commit_synced(&self.env, &self.stamps)
+            // The association is visible as soon as the transaction
+            // commits. A periodic sync can hold up the writer for
+            // seconds, during which the other compilers can run.
+            wg.finish(&self.env, &self.stamps, false, || {
+                for (_, done) in &batch.joined {
+                    let _ = done.send(());
+                }
+            })
         });
         match result {
             Ok(()) => {
                 let count = batch.joined.len() + 1;
-                for (_, done) in batch.joined {
-                    let _ = done.send(());
-                }
                 if count > 1 {
                     crate::command::log(
                         "diag-rec",
@@ -10287,6 +10328,7 @@ mod tests {
             HardLimit,
             ChangedBudget,
             OneDifferentLimit,
+            PendingStateLink,
             Independent,
             AbortReplacements,
         }
@@ -10300,6 +10342,7 @@ mod tests {
             (6, HardLimit),
             (6, ChangedBudget),
             (6, OneDifferentLimit),
+            (6, PendingStateLink),
             (6, Independent),
             (6, AbortReplacements),
         ] {
@@ -10420,9 +10463,33 @@ mod tests {
                     if case == ChangedBudget || (case == OneDifferentLimit && id == 1) {
                         worker.env_limit = Some(4 * 1024 * 1024 + id as u64);
                     }
-                    let (record, mut staged) = prepare(&mut worker, id);
+                    let (mut record, mut staged) = prepare(&mut worker, id);
+                    // A state renewal can join the same commit. Some callers
+                    // remember where to find a clone. The others replace
+                    // previous variants of just their own recipe.
+                    let state = id == 5;
+                    let origin = root.path().join("incremental");
+                    let mut earlier = Vec::new();
+                    if state {
+                        record.saved_at = 42;
+                        record.saved = std::mem::take(&mut record.outputs);
+                        if independent {
+                            earlier = worker.candidates(&[id as u8; 32]).unwrap();
+                            assert_eq!(earlier.len(), 1);
+                        }
+                    }
                     let detail = &detail;
                     let file = &staged[0];
+                    let pending_link = state && case == PendingStateLink;
+                    if pending_link {
+                        // Another process linked the object before our
+                        // writer arrived, but has not committed its row.
+                        let other = worker
+                            .stage(&root.path().join("file-5"), &Roots::default())
+                            .unwrap();
+                        assert_eq!(other.digest, file.digest);
+                        PreparedObject::link(&worker.objects, &cache, &other).unwrap();
+                    }
                     let invalid = fail && id == 4;
                     let recipe = [id as u8; 32];
                     let key = record.encode_with_key(&recipe).unwrap().0;
@@ -10445,7 +10512,12 @@ mod tests {
                             encoded: vec![id as u8; 27],
                             ..Default::default()
                         }];
-                        let secondary = if id == 1 {
+                        let secondary = if state {
+                            RecordIndex::State {
+                                replace: &earlier,
+                                origin: (!independent).then_some(origin.as_path()),
+                            }
+                        } else if id == 1 {
                             RecordIndex::Script {
                                 out: recipe,
                                 stdout: [35; 32],
@@ -10454,7 +10526,11 @@ mod tests {
                             RecordIndex::Plans(&plans)
                         };
                         let mut result = worker.commit_with_missing(
-                            "Rust compiler",
+                            if state {
+                                "saved state"
+                            } else {
+                                "Rust compiler"
+                            },
                             &recipe,
                             &record,
                             detail,
@@ -10486,6 +10562,12 @@ mod tests {
                             }
                         }
                     });
+                    if pending_link {
+                        // This last worker must publish with its private
+                        // files. It cannot join the waiting batch.
+                        assert_eq!(id + 1, count);
+                        continue;
+                    }
                     let started = std::time::Instant::now();
                     while shared
                         .waiting_units
@@ -10512,7 +10594,7 @@ mod tests {
             let isolated = retire || case == OneDifferentLimit;
             let expected = if fail {
                 count - 1
-            } else if isolated {
+            } else if isolated || case == PendingStateLink {
                 2
             } else if split {
                 count
@@ -10570,7 +10652,18 @@ mod tests {
                     row.map(|r| r.refcount),
                     (!invalid).then_some(if i == 0 || i == 3 { 2 } else { 1 })
                 );
-                if i == 1 {
+                if i == 5 {
+                    let origin = store.get_aux(index::AUX_KIND_STATE_ORIGIN, &key);
+                    if independent {
+                        assert!(origin.is_none());
+                        assert_eq!(store.candidates(&recipe).unwrap().len(), 1);
+                    } else {
+                        assert_eq!(
+                            origin.unwrap().1,
+                            root.path().join("incremental").as_os_str().as_bytes()
+                        );
+                    }
+                } else if i == 1 {
                     let (_, value) = store
                         .get_aux(index::AUX_KIND_SCRIPT_INPUTS, &recipe)
                         .unwrap();
@@ -10624,8 +10717,23 @@ mod tests {
             let initial = writes();
             std::thread::scope(|scope| {
                 let gate = OfdLock::lock(&dir, "index-writer", 0).unwrap();
+                // Stop the first writer just after commit. Joined plan
+                // readers must be able to finish before periodic sync.
+                let (read, ready) = std::sync::mpsc::channel();
+                let mut wait = (mixed && !fail).then_some(ready);
                 for (id, peer) in peers.into_iter().enumerate() {
+                    let before_sync = wait.take();
+                    let read = read.clone();
                     let worker = scope.spawn(move || {
+                        if let Some(ready) = before_sync {
+                            index::BEFORE_SYNC.set(Some(Box::new(move || {
+                                for _ in 1..count {
+                                    ready
+                                        .recv_timeout(Duration::from_secs(10))
+                                        .expect("joined plan reader still waiting for sync");
+                                }
+                            })));
+                        }
                         if mixed && (id % 2 == 1 || id == 0) {
                             let out = [id as u8; 32];
                             let value = (id % 4 == 1).then_some([id as u8; 96]);
@@ -10633,6 +10741,9 @@ mod tests {
                             let (_, actual) =
                                 peer.get_aux(index::AUX_KIND_SCRIPT_INPUTS, &out).unwrap();
                             assert_eq!(actual, value.map(|v| v.to_vec()).unwrap_or_default());
+                            if id != 0 && !fail {
+                                read.send(()).unwrap();
+                            }
                             return;
                         }
                         let invalid = fail && id == 2;
@@ -10658,6 +10769,9 @@ mod tests {
                             peer.get_check_plan(&[id as u8; 2]),
                             (!invalid).then(|| b"build".to_vec())
                         );
+                        if mixed && !fail {
+                            read.send(()).unwrap();
+                        }
                     });
                     let start = std::time::Instant::now();
                     while shared

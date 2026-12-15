@@ -241,12 +241,35 @@ counters! {
     metadata_link_wait_us,
     metadata_link_rechecks,
     metadata_link_hits,
+    diag_fb_selection,
+    diag_upstream_direct_artifact,
+    diag_upstream_transitive_artifact,
+    diag_upstream_unverified_artifact,
+    diag_upstream_external_path,
+    diag_upstream_missing_live_artifact,
+    diag_upstream_conflicting_digests,
+    diag_upstream_compiler_read,
 }
 
 // All v3 stores reserve and initially zero the full header page.
 // Extending the trailing array keeps every old offset and the first
 // digest bucket at byte 4096.
 const MAX_COUNTERS: usize = 256;
+/// Count one primary cause per Cargo pass, with the same labels as
+/// upstream_reason in a single diagnostic. Never key a counter by a path.
+pub(crate) const UPSTREAM_COUNTERS: &[(&str, &str)] = &[
+    ("direct_artifact", "diag_upstream_direct_artifact"),
+    ("transitive_artifact", "diag_upstream_transitive_artifact"),
+    ("unverified_artifact", "diag_upstream_unverified_artifact"),
+    ("external_path", "diag_upstream_external_path"),
+    (
+        "missing_live_artifact",
+        "diag_upstream_missing_live_artifact",
+    ),
+    ("conflicting_digests", "diag_upstream_conflicting_digests"),
+    ("compiler_read", "diag_upstream_compiler_read"),
+];
+
 // Producer codes are persisted in the index. Append only. Each group
 // grows down from the end of the reserved stamp counters so pre-existing
 // names, offsets and the first stamp bucket stay put.
@@ -1434,6 +1457,17 @@ mod tests {
         assert_eq!(counter_slot("metadata_link_wait_us"), Some(170));
         assert_eq!(counter_slot("metadata_link_rechecks"), Some(171));
         assert_eq!(counter_slot("metadata_link_hits"), Some(172));
+        assert_eq!(counter_slot("diag_fb_selection"), Some(173));
+        assert_eq!(counter_slot("diag_upstream_direct_artifact"), Some(174));
+        assert_eq!(counter_slot("diag_upstream_transitive_artifact"), Some(175));
+        assert_eq!(counter_slot("diag_upstream_unverified_artifact"), Some(176));
+        assert_eq!(counter_slot("diag_upstream_external_path"), Some(177));
+        assert_eq!(
+            counter_slot("diag_upstream_missing_live_artifact"),
+            Some(178)
+        );
+        assert_eq!(counter_slot("diag_upstream_conflicting_digests"), Some(179));
+        assert_eq!(counter_slot("diag_upstream_compiler_read"), Some(180));
         assert_eq!(
             &WRITERS[..16],
             &[

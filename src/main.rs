@@ -1424,6 +1424,7 @@ fn report(stats: &cas::Stats) -> String {
             ("diag_fb_uncovered", "uncovered"),
             ("diag_fb_forced", "forced"),
             ("diag_fb_targets", "targets"),
+            ("diag_fb_selection", "selection"),
             ("diag_fb_build_script", "build_script"),
             ("diag_fb_plan_graph", "plan_graph"),
             ("diag_fb_other", "other"),
@@ -1442,6 +1443,16 @@ fn report(stats: &cas::Stats) -> String {
                 .map(|(n, label)| format!("{label}={n}"))
                 .collect();
             let _ = writeln!(out, "           fallbacks: {}", summary.join(", "));
+            let upstream: Vec<_> = crate::stamps::UPSTREAM_COUNTERS
+                .iter()
+                .filter_map(|&(reason, key)| {
+                    let n = count(key);
+                    (n > 0).then(|| format!("{reason}={n}"))
+                })
+                .collect();
+            if !upstream.is_empty() {
+                let _ = writeln!(out, "           upstream plans ({})", upstream.join(", "));
+            }
         }
     }
     let direct_exec = count("direct_exec");

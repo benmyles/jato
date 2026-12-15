@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- [x] Preserve distinct verified diagnostic selections across a compiler hit and a shared library stem. Check both diagnostics and exit status after editing shared sources.
+- [x] Count upstream plan fallbacks by their first missing edge, separately from checks for which Cargo is disabled.
+- [x] Retain a bounded set of selected plans without Git. Verify each local key and exercise replacement at the cap.
+- [ ] Compare plan lookup and compiler times on large Git worktrees after switching among previously checked package sets. Track time spent on unrelated sources during a file check.
+- [x] Track intermediate compiler outputs in a script that checks and replaces an object. Keep checks of earlier files and failed compiler observations.
+- [ ] Measure the remaining initial file probes in native scripts across cold targets, warm repeats and package switches.
+
+- [x] Let compilers that shared an update of diagnostic plans or script bindings return at commit. Verify all joined requests before the steady sync starts.
+
+- [x] Let a small saved session join a waiting writer. Keep unclaimed private files out of group transactions and wait only on conflicting cleanup reservations.
+- [ ] Measure end-to-end build times with small and large saved sessions together. Compare cache write counts, retry counts and total compiler wait at the ordinary minimum duration.
+
 - [x] Let workers return after a grouped commit and bound large unreserved removals. Test previously reclaimed objects, both cleanup slots occupied, aborted commits and damaged batches.
 - [ ] Track publish and retire wait with concurrent whole-build replacements. Check the time through the last recorder as well as the other writers' waits.
 - [x] Retry a transient third metadata link once with a fresh check of every input. Split a single conflicting writer out of a publication group.

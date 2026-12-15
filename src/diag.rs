@@ -179,6 +179,7 @@ const DIAG_INC_OPTS_FILE: &str = ".jato-opts";
 const REJECTED_SESSION: &[u8] = b"rejected";
 const CHECK_PLAN_BIN_MAGIC: &[u8; 4] = crate::command::DIAG_PLAN_MAGIC;
 const REPO_GUARD_VARIANTS: usize = 48;
+const LOCAL_SELECTIONS: usize = 8;
 
 const SCOPE_WORKSPACE: u8 = 0;
 const SCOPE_REPO: u8 = 1;
@@ -988,7 +989,11 @@ impl CheckPlan {
         let plan = Self::decode_raw(raw, interest)?;
         let scope = *key.first()?;
         let matches = |id: &[u8; 16]| match scope {
-            SCOPE_WORKSPACE_V2 => key == plan_ws_key_v2(root, plan.is_clippy, id),
+            SCOPE_WORKSPACE_V2 => {
+                let local = plan_ws_key_v2(root, plan.is_clippy, id);
+                key == local
+                    || key.strip_prefix(local.as_slice()) == Some(plan.selection.as_slice())
+            }
             SCOPE_REPO_V2 => {
                 key == plan_repo_key_v2(
                     root,
@@ -1076,6 +1081,51 @@ fn plan_ws_key_v2(work: &Path, is_clippy: bool, pkey: &[u8; 16]) -> [u8; 50] {
     out[0..34].copy_from_slice(&pref);
     out[34..50].copy_from_slice(pkey);
     out
+}
+
+// Keep the ordinary workspace key for the first selection. Outside Git
+// there is no repository index to recover it from after a narrow check.
+// Only allocate a second slot on an actual collision. Include the full
+// selection digest in its key and validate it on every read.
+fn local_selection_key(base: &[u8; 50], selection: &Digest) -> Vec<u8> {
+    [base.as_slice(), selection.as_slice()].concat()
+}
+
+fn local_key_for_write(
+    store: &Store,
+    work: &Path,
+    base: &[u8; 50],
+    selection: &Digest,
+    deletes: &mut Vec<Vec<u8>>,
+) -> Vec<u8> {
+    if store
+        .get_check_plan(base)
+        .and_then(|blob| CheckPlan::decode_indexed(&blob, base, work))
+        .is_none_or(|p| p.selection == *selection)
+    {
+        return base.to_vec();
+    }
+    let key = local_selection_key(base, selection);
+    let others = store.plan_variants_for_write(base, &key, LOCAL_SELECTIONS);
+    if others.len() >= LOCAL_SELECTIONS {
+        let mut by_age = others
+            .into_iter()
+            .filter(|(k, _)| k != &key && k.as_slice() != base)
+            .map(|(k, bytes)| {
+                let raw = crate::wire::decompress_record(&bytes, 16 << 20).unwrap_or_default();
+                (CheckPlan::recorded_at_raw(&raw), k)
+            })
+            .collect::<Vec<_>>();
+        by_age.sort_unstable_by_key(|(t, _)| std::cmp::Reverse(*t));
+        // Leave room for the unsuffixed key and the new selection.
+        deletes.extend(
+            by_age
+                .into_iter()
+                .skip(LOCAL_SELECTIONS - 2)
+                .map(|(_, k)| k),
+        );
+    }
+    key
 }
 
 fn plan_repo_mode_prefix_v2(git_dir: &Path, is_clippy: bool) -> [u8; 34] {
@@ -1529,7 +1579,13 @@ fn prepare_check_plan(
                 encoded.len()
             ),
         );
-        write.keys.push(ws_key.to_vec());
+        write.keys.push(local_key_for_write(
+            store,
+            canon_work,
+            &ws_key,
+            &plan.selection,
+            &mut write.deletes,
+        ));
         write.encoded = encoded;
     }
 }
@@ -2945,6 +3001,16 @@ pub fn prepare_unit_plan(
         if let Some(existing) = store
             .get_check_plan(&ws_key)
             .and_then(|b| CheckPlan::decode_indexed(&b, &ws_key, &canon_work))
+            .map(|existing| {
+                if existing.selection == plan.selection {
+                    return existing;
+                }
+                let key = local_selection_key(&ws_key, &plan.selection);
+                store
+                    .get_check_plan(&key)
+                    .and_then(|b| CheckPlan::decode_indexed(&b, &key, &canon_work))
+                    .unwrap_or(existing)
+            })
         {
             if plan
                 .recorded_at_secs
@@ -2952,6 +3018,9 @@ pub fn prepare_unit_plan(
                 < 3600
                 && existing.target_alias == plan.target_alias
                 && existing.marker == plan.marker
+                // Even identical crate bytes can come from a newly
+                // observed package selection. Save its guard, too.
+                && existing.selection == plan.selection
                 && existing.supports_primary() == plan.supports_primary()
                 && existing.produced_rmeta_digest == plan.produced_rmeta_digest
                 && existing.is_metadata_only == plan.is_metadata_only
@@ -5672,6 +5741,7 @@ fn lookup_workspace_plans(
         want_clippy,
         editor_buffers,
         None,
+        &|| None,
     )
 }
 
@@ -5682,6 +5752,7 @@ fn lookup_candidates(
     want_clippy: bool,
     editor_buffers: &BTreeMap<PathBuf, String>,
     stems: Option<&HashSet<String>>,
+    requested: &dyn Fn() -> Option<Digest>,
 ) -> (Vec<LoadedPlan>, PlanLookup) {
     let now = now_secs();
     let stamps = store.stamps();
@@ -5756,8 +5827,23 @@ fn lookup_candidates(
             },
         );
         let has_transitive_deps = plan.target_deps.len() > plan.externs.len();
+        // A narrow check and a workspace check can produce the
+        // very same stem and bytes. Do not let a newer local plan
+        // hide a verified repository plan for the requested selection.
+        // Wait for the concurrent inventory only on such a collision.
+        let previous = best.get(&dedup_key);
+        let selection = if guards_valid
+            && plan.supports_primary()
+            && previous
+                .is_some_and(|p| p.guard_failure.is_none() && p.plan.selection != plan.selection)
+        {
+            requested()
+        } else {
+            None
+        };
         let rank = (
             guards_valid,
+            selection == Some(plan.selection),
             live_rmeta_matches,
             sources_match,
             !relocated,
@@ -5767,10 +5853,11 @@ fn lookup_candidates(
             plan.target_deps.len(),
             plan.recorded_at_secs,
         );
-        match best.get(&dedup_key) {
+        match previous {
             Some(prev)
                 if (
                     prev.guard_failure.is_none(),
+                    selection == Some(prev.plan.selection),
                     prev.live_rmeta_matches,
                     prev.sources_match,
                     !prev.relocated,
@@ -6248,7 +6335,9 @@ pub(crate) fn refresh_replanned_tests(
         }
         plan.recorded_at_secs = now;
         if let Ok(encoded) = plan.encode() {
-            writes.push((plan_ws_key_v2(work, false, &plan.plan_key_hash()), encoded));
+            // Retain the selection suffix of a local variant. Updating
+            // a lockfile guard cannot change its target or selection.
+            writes.push((key, encoded));
         }
     }
     let refs: Vec<_> = writes
@@ -7260,15 +7349,6 @@ fn try_direct_diag(
             "workspace or target path needs escaping",
         ));
     }
-    let load = || {
-        lookup_workspace_plans(
-            store,
-            workspace_root,
-            &effective_target,
-            want_clippy,
-            editor_buffers,
-        )
-    };
     let inventory = || {
         // Cargo metadata runs from the workspace root. A member may have
         // its own configuration, which applies to the diagnostic caller.
@@ -7306,20 +7386,34 @@ fn try_direct_diag(
     };
     // Ask Cargo for the live targets while validating a warm workspace.
     // A cold lookup may find nothing, so keep that query lazy.
-    let ((mut loaded, lookup), inventory_result) =
+    let inventory_result = std::sync::OnceLock::new();
+    let requested = || {
+        inventory_result
+            .get_or_init(inventory)
+            .as_ref()
+            .ok()
+            .and_then(|(_, selection, _, _)| *selection)
+    };
+    let load = || {
+        lookup_candidates(
+            store,
+            workspace_root,
+            &effective_target,
+            want_clippy,
+            editor_buffers,
+            None,
+            &requested,
+        )
+    };
+    let (mut loaded, lookup) =
         if store.has_check_plan_prefix(&plan_ws_prefix_v2(workspace_root, want_clippy)) {
             std::thread::scope(|scope| {
-                let pending = std::thread::Builder::new()
-                    .spawn_scoped(scope, inventory)
-                    .ok();
-                let plans = load();
-                (
-                    plans,
-                    pending.map(|task| task.join().expect("listing Cargo targets")),
-                )
+                // If no thread is available the first caller does the work.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, requested);
+                load()
             })
         } else {
-            (load(), None)
+            load()
         };
     trace.next("selection");
     if loaded.is_empty() {
@@ -7332,7 +7426,8 @@ fn try_direct_diag(
     // Existing plans witness individual compilations. Even a
     // complete set of matching inputs for one target cannot say
     // whether Cargo would have selected a sibling or a new member.
-    let Ok((meta, selection, query, exact_targets)) = inventory_result.unwrap_or_else(inventory)
+    let Ok((meta, selection, query, exact_targets)) =
+        inventory_result.into_inner().unwrap_or_else(inventory)
     else {
         return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
     };
@@ -7383,6 +7478,7 @@ fn try_direct_diag(
                 false,
                 editor_buffers,
                 Some(&wanted),
+                &|| None,
             );
             loaded.extend(upstream.into_iter().filter(|p| {
                 !p.plan.test_profile()
@@ -10572,6 +10668,7 @@ fn fallback_counter(reason: &str) -> &'static str {
         }
         "unmapped file or new target" => "diag_fb_unmapped",
         "missing test-harness CheckPlan" => "diag_fb_test_harness",
+        "Cargo feature selection changed" => "diag_fb_selection",
         "missing upstream workspace CheckPlan" => "diag_fb_upstream_plan",
         "proc-macro crate requires Cargo" => "diag_fb_proc_macro",
         "Clippy arguments require Cargo"
@@ -11160,6 +11257,13 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
                 skipped @ DirectOutcome::Fallback(_) if no_fallback => return Ok(skipped),
                 DirectOutcome::Fallback(fallback) => {
                     store.count(fallback_counter(fallback.reason), 1);
+                    if let Some(reason) = fallback.upstream_reason
+                        && let Some((_, key)) = crate::stamps::UPSTREAM_COUNTERS
+                            .iter()
+                            .find(|&&(label, _)| label == reason)
+                    {
+                        store.count(key, 1);
+                    }
                     crate::command::log(
                         "diag",
                         format_args!("Cargo fallback: {}", fallback.summary()),
@@ -11456,6 +11560,7 @@ mod tests {
     fn a_planning_fallback_is_not_a_compiler_failure() {
         for (message, name) in [
             ("could not verify Cargo targets", "targets"),
+            ("Cargo feature selection changed", "selection"),
             (
                 "Cargo must resolve the configured package environment",
                 "guard",
@@ -11897,6 +12002,41 @@ mod tests {
         plan.version = plan_version(&plan.env, &plan.required_overrides, &plan.args);
         let decoded = CheckPlan::decode(&plan.encode().unwrap()).unwrap();
         assert_eq!(decoded.args, plan.args);
+    }
+
+    #[test]
+    fn local_selection_slots_are_bounded_and_verify_the_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("work");
+        fs::create_dir(&ws).unwrap();
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let mut plan = example_plan(&ws);
+        let base = plan_ws_key_v2(&ws, plan.is_clippy, &plan.plan_key_hash());
+        let mut alternate = Vec::new();
+        for id in 0..=LOCAL_SELECTIONS {
+            plan.recorded_at_secs = 100 + id as u64;
+            plan.selection = [id as u8; 32];
+            store_check_plan(&store, &ws, &plan);
+            if id > 0 {
+                alternate = local_selection_key(&base, &plan.selection);
+                let bytes = store.get_check_plan(&alternate).unwrap();
+                let stored = CheckPlan::decode_indexed(&bytes, &alternate, &ws).unwrap();
+                assert_eq!(stored.selection, plan.selection);
+                let foreign = local_selection_key(&base, &[123; 32]);
+                assert!(CheckPlan::decode_indexed(&bytes, &foreign, &ws).is_none());
+            }
+        }
+        assert_eq!(store.list_check_plans(&base).len(), LOCAL_SELECTIONS);
+        assert!(store.get_check_plan(&base).is_some());
+        assert!(
+            store
+                .get_check_plan(&local_selection_key(&base, &[1; 32]))
+                .is_none()
+        );
+        let previous = store.list_check_plan_entries(&base);
+        store_check_plan(&store, &ws, &plan);
+        assert_eq!(store.list_check_plan_entries(&base), previous);
+        assert!(store.get_check_plan(&alternate).is_some());
     }
 
     #[test]
@@ -13288,6 +13428,7 @@ mod tests {
                 false,
                 &empty_bufs,
                 Some(&HashSet::from([stem.to_owned()])),
+                &|| None,
             )
             .0
         };

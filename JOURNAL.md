@@ -1,5 +1,39 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.144
+
+### Alternating diagnostic selections
+
+Checking a workspace, one file, then the workspace again could repeatedly send diagnostics back to Cargo. A compiler cache hit with matching output skipped the new package selection. When both selections were present, the candidate with the same stem and digest could hide the requested variant before ranking. Save the new selection and consult the verified inventory on a collision. Still require Cargo when the requested selection has never been observed.
+
+On x86_64 Linux with 64 logical EPYC 9354 CPUs, Btrfs, rustc 1.100.1 and load 105–129, ran the two debug builds without debug info side by side. Each used its own seven-package Git workspace with two Cargo jobs, incremental dev checks and a private store. Rotated between the workspace, one library file and two files for 14 edits per mode, including three E0308 failures. After the first three selections, direct completions rose from 1/11 to 11/11 in each mode. Median wall times in milliseconds went from 493 to 267 for check, 425 to 321 for Clippy and 801 to 318 for Clippy with `--no-deps`. Both builds detected all nine errors. These are single sequences on a busy host.
+
+A source tree without Git had only one local slot. On a collision give the additional plan a key that includes the complete selection digest and verify it on read. Keep the ordinary key and up to seven more selections per stem. When refreshing lockfile guards, update the exact verified slot.
+
+Repeated the same paired check without Git at load 94–102. After warm-up, direct completions rose from 0/11 to 11/11 in each mode. Median times in milliseconds were 180 and 59 for check, 358 and 268 for Clippy, and 399 and 178 for Clippy with `--no-deps`. Both versions reported the nine errors. The baseline for this pair already included the Git fix.
+
+Count a missing upstream plan once per Cargo fallback, under the reason for its first missing edge. Keep unavailable direct-only requests separate. Check the existing counter positions and the new labels.
+
+### Native build probes
+
+A compiler can produce an object that an assembler checks and removes before writing its replacement. Requiring that intermediate file in an empty target lost a whole build. Verify the order of the compiler replies and the enclosing script's observations. For separate tool records require the exact raw object, mode, single link and same script. Keep all original conditions. Exercise a script replacing a just-built object and four compiler invocations sharing one output, with the script cache on and off.
+
+Also ran the real `aws-lc-sys` 0.47.0 dependency with rustc 1.100.1 on the same host at load 85–97. Two separate Git projects used two Cargo jobs each in the incremental dev profile without debug info. Both builds restored the empty target, with normal observation and again with kernel observation and packed storage. Verified generated header bytes, program output on edits and undo, and the test result. In a populated target both still ran Cargo to verify a header that had been absent before generation.
+
+In one paired release-profile run on the same host, used nightly-2026-11-14, workspace feature unification, two jobs per Git checkout, incremental off and `JATO_NEAR=0`. At load 80–124 the two cold builds took 97.60 and 96.15 seconds. After cleaning each target the earlier build required `out/flag_check` and took 27.60 seconds. With the change Jato restored all 617 files in a command taking 1.51 seconds. Both programs printed the expected result. This case still needs a Cargo check of the prior header when the target is populated.
+
+### Shared writers
+
+After a grouped commit the compilers that refreshed diagnostic plans or script bindings still waited for the publisher to sync. Pause the writer just after commit and require all seven peers to read their rows before releasing it. This timed out before moving the replies to commit. Keep any aborted group on the independent retry path.
+
+A publication claiming an object under removal blocked until both concurrent removal batches finished. Stop two batches under different reservations and show that the publisher can safely claim the first object as soon as its owner finishes. Keep the second reservation effective and the exclusive fallback for failures.
+
+Allow a small saved session to join an existing publication when every private object is ready. Keep a collision with an unindexed file out of the group. Exercise both replacement and origin binding, a change to the budget, a failed commit and a concurrent link.
+
+On a shared x86_64 Linux host with 64 logical EPYC 9354 CPUs, Btrfs and rustc 1.100.1, ran four paired trials of `bench/concurrent.py` at load 125–138. Each side built two copies of a 13-crate Git workspace at once, with three Cargo jobs per copy, incremental dev profile, eight codegen units and debug info off. Used unoptimized Jato builds, separate caches, no whole builds and no minimum duration for saving state. Both sides saved 104 sessions and verified all programs. Publisher leases fell from 215 to 201, retries from four to zero and aggregate writer wait from 13.12 to 7.50 seconds. Median wall time was 5.88 seconds before and 5.96 after. The reduction in waits did not yield a measurable end-to-end gain here.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 410 unit tests, 462 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.143
 
 ### Cleanup after publication

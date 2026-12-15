@@ -583,9 +583,7 @@ impl<'env> WriteGuard<'env> {
             on_commit();
             timing.committed = true;
             #[cfg(all(test, target_os = "linux"))]
-            if timing.operation == "publish"
-                && let Some(check) = BEFORE_SYNC.take()
-            {
+            if let Some(check) = BEFORE_SYNC.take() {
                 check();
             }
             stamps.sync_if_due(force, |reason| {

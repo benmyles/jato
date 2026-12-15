@@ -8603,6 +8603,8 @@ fn main() {
         });
         assert!(Command::new("cc").args(["-c","tiny.c","-o"]).arg(&obj)
             .status().unwrap().success());
+        assert!(Command::new("cc").args(["-DAGAIN","-c","tiny.c","-o"]).arg(&obj)
+            .status().unwrap().success());
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=tiny.c");
@@ -8639,6 +8641,103 @@ fn main() {
         assert_eq!(p.count("script_hit"), hits);
         p.clean();
         assert_eq!(run().1, first);
+    }
+}
+
+#[test]
+fn a_script_replacing_what_its_compiler_just_made_can_start_empty() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(p.root.join("tiny.c"), "int generated;");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main(){
+    let obj=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("flag_check");
+    assert!(Command::new("cc").args(["-c","tiny.c","-o"]).arg(&obj).status().unwrap().success());
+    let generated=fs::metadata(&obj).unwrap().len()>0;
+    // Assemblers can remove an existing object before recreating it.
+    fs::remove_file(&obj).unwrap();
+    fs::write(&obj, b"done").unwrap();
+    println!("cargo:rustc-env=SEEN={generated}");
+    println!("cargo:rerun-if-changed=tiny.c");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}|{}",env!("OUT_DIR"),env!("SEEN"));}"#,
+        );
+        let run = || probe_build(&p, scripts, &["build", "-q"]);
+        let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+        let (out, seen) = run();
+        assert_eq!(seen, "true");
+        assert_eq!(fs::read(out.join("flag_check")).unwrap(), b"done");
+        assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
+        let hits = p.count("build_hit");
+        p.clean();
+        assert_eq!(run(), (out.clone(), seen));
+        assert_eq!(fs::read(out.join("flag_check")).unwrap(), b"done");
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "scripts {scripts}: {}",
+            why()
+        );
+    }
+}
+
+#[test]
+fn repeated_tools_can_replace_an_object_they_made_during_the_build() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        let source = p.root.join("tiny.c");
+        write(&source, "int generated = MODE;");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,path::PathBuf,process::Command};
+fn main(){
+    let obj=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("flag_check");
+    // The assembler can stat and unlink the previous output. Also
+    // exercise a cache hit between two fresh compiler calls.
+    for mode in ["-DMODE=1","-DMODE=2","-DMODE=1","-DMODE=3"] {
+        assert!(Command::new("cc").arg(mode).args(["-c","tiny.c","-o"]).arg(&obj)
+            .status().unwrap().success());
+    }
+    println!("cargo:rerun-if-changed=tiny.c");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}|done",env!("OUT_DIR"));}"#,
+        );
+        let run = || probe_build(&p, scripts, &["build", "-q"]);
+        let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+        let (out, seen) = run();
+        let object = out.join("flag_check");
+        let first = fs::read(&object).unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
+        let hits = p.count("build_hit");
+        p.clean();
+        assert_eq!(run(), (out.clone(), seen));
+        assert_eq!(fs::read(&object).unwrap(), first);
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "scripts {scripts}: {}",
+            why()
+        );
+        p.clean();
+        write(&source, "int changed = MODE;");
+        run();
+        assert_ne!(fs::read(object).unwrap(), first);
+        assert_eq!(p.count("build_hit"), hits + 1);
     }
 }
 
@@ -22900,6 +22999,71 @@ fn a_plain_diagnostic_does_not_use_the_test_profiles_debug_assertions() {
 }
 
 #[test]
+fn diagnostics_keep_the_requested_selection_when_the_same_stem_is_shared() {
+    if observes() {
+        same_stem_selection(true);
+        same_stem_selection(false);
+    }
+}
+
+fn same_stem_selection(git_checkout: bool) {
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['app','other']\n",
+    );
+    for name in ["app", "other"] {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='1.0.0'\nedition='2021'\n[features]\nextra=[]\n"
+            ),
+        );
+        write(
+            p.root.join(name).join("src/lib.rs"),
+            "pub fn value() -> u32 { 1 }",
+        );
+    }
+    if git_checkout {
+        git(&p.root, &["init", "-q"]);
+        git(&p.root, &["add", "Cargo.toml", "app", "other"]);
+        git(&p.root, &["commit", "-qm", "Workspace"]);
+    }
+    let source = p.root.join("app/src/lib.rs");
+    let diag = |args: &[&str]| {
+        let out = output_retry_etxtbsy(p.command().args(["diag", "--json"]).args(args));
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), report)
+    };
+    p.run(&["check", "--workspace"]);
+    let (code, first) = diag(&["app/src/lib.rs"]);
+    assert_eq!(code, Some(0), "{first}");
+    assert_eq!(
+        first["fallback_reason"], "Cargo feature selection changed",
+        "{first}"
+    );
+    // The narrow request recorded a second plan under the same stem.
+    // Give neither selection a source match when asking for them again.
+    write(&source, "pub fn value() -> u32 { 2 }");
+    for args in [&["--workspace"][..], &["app/src/lib.rs"]] {
+        let mut direct = vec!["--no-fallback"];
+        direct.extend_from_slice(args);
+        let (code, result) = diag(&direct);
+        assert_eq!(code, Some(0), "{result}");
+        assert_eq!(result["source"], "rustc-direct", "{result}");
+    }
+    write(&source, "pub fn value() -> u32 { false }");
+    for arg in ["--workspace", "app/src/lib.rs"] {
+        let (code, result) = diag(&["--no-fallback", arg]);
+        assert_eq!(code, Some(1), "{result}");
+        assert_eq!(result["source"], "rustc-direct", "{result}");
+        assert!(result.to_string().contains("E0308"), "{result}");
+    }
+    assert_eq!(p.count("diag_fb_selection"), 1);
+    assert_eq!(p.count("diag_fb_rustc_failed"), 0);
+}
+
+#[test]
 fn diagnostics_require_cargos_feature_selection_for_the_requested_packages() {
     if !observes() {
         return;
@@ -27850,6 +28014,8 @@ fn diag_relearns_a_fresh_excluded_dependency_by_library_name() {
         assert_eq!(v["upstream_crate"], "chrono_tz", "{v}");
         assert_eq!(v["upstream_reason"], "direct_artifact", "{v}");
         assert_eq!(v["upstream_count"], 2, "{v}");
+        // A refusal with --no-fallback has not asked Cargo to run.
+        assert_eq!(p.count("diag_upstream_direct_artifact"), 0);
         if !clippy {
             // Keeping the old timestamp must not let an invalid dependency pass.
             write(&src, "pub fn offset()->i32 { false }");
@@ -27864,9 +28030,20 @@ fn diag_relearns_a_fresh_excluded_dependency_by_library_name() {
             write(&src, "pub fn offset()->i32 { 2 }");
             make_old(&src);
         }
+        let before = p.count("diag_upstream_direct_artifact");
         let first = success(&mut diag());
         let v: Value = serde_json::from_slice(&first.stdout).unwrap();
         assert_eq!(v["upstream_crate"], "chrono_tz", "{v}");
+        assert_eq!(v["upstream_reason"], "direct_artifact", "{v}");
+        let n = p.count("diag_upstream_direct_artifact");
+        assert_eq!(n, before + 1);
+        assert_eq!(p.count("diag_fb_upstream_plan"), n);
+        let report = p.run(&["stats"]);
+        assert!(
+            String::from_utf8_lossy(&report.stdout).contains(&format!("direct_artifact={n}")),
+            "{report:?}"
+        );
+
         let next = success(diag().arg("--no-fallback"));
         let v: Value = serde_json::from_slice(&next.stdout).unwrap();
         assert_eq!(

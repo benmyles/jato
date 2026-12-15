@@ -790,6 +790,10 @@ pub fn record(
                 continue;
             }
             if !prior_absence.contains(&place)
+                && !(in_out_dir(path)
+                    && first_writes
+                        .get(&place)
+                        .is_some_and(|window| window.supplied_probe(access)))
                 && (access.exclusive_create
                     || access.tried_removal
                     || (access.temporary_output(&now) && in_out_dir(path))

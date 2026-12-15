@@ -1,5 +1,15 @@
 # Upgrading Jato
 
+## Package selections and compiler probes in 0.22.144
+
+After you check the workspace and then an individual package, Jato can retain both diagnostic plans even when the compiler produced identical files. Jato checks which packages Cargo selected before using a plan. The first check of a new combination can still need Cargo. Outside Git, Jato keeps up to eight selections per local target and compiler output stem.
+
+`jato stats` lists feature selection fallbacks under `selection`. The `upstream plans` line breaks down Cargo fallbacks for missing dependency plans by the same reason reported in `jato diag --json`. A fallback can involve several crates. Only the first reason counts, once per fallback. The JSON counters use `diag_fb_selection` and the `diag_upstream_` prefix.
+
+A build script can reuse a filename for several compiler probes. When Jato can verify that the earlier compiler in that script supplied the intermediate file, the build can start in an empty target. A file the script checked before the compiler ran still has to match.
+
+Compilers that share an update to diagnostic plans or script bindings can resume when the transaction commits, while the writer completes the sync. Small incremental sessions can also share a compiler cache transaction. If two cleanup batches are running, a publisher can reclaim its object as soon as the batch removing that object finishes. The other batch keeps its own reservations.
+
 ## Compiler reuse and cache publication in 0.22.143
 
 ### Large cache removals

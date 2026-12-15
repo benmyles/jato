@@ -204,6 +204,29 @@ impl ToolWindow {
         access.created && access.made != 0 && access.made <= self.before
     }
 
+    /// A script can stat a compiler output and truncate or unlink it
+    /// before writing a replacement. If the compiler had already finished
+    /// when the script first looked, both the stat and the unlink concern
+    /// the intermediate file. Keep the compiler's own conditions, including
+    /// any earlier probe of the same name.
+    pub fn supplied_probe(self, access: &Access) -> bool {
+        self.after != 0
+            && self.after < access.first
+            && access.probed
+            && access.first < access.made
+            && access.created
+            && access.kind == Kind::File
+            && access.links == 1
+            && access.link.is_none()
+            && access.origin.is_none()
+            && !access.read
+            && !access.updated
+            && !access.executed
+            && !access.removed
+            && !access.exclusive_create
+            && !access.appeared
+    }
+
     /// A nested tool can overwrite a name that its parent had already
     /// examined. Only a use strictly after the reply can be attributed
     /// to this output. A prior creation by the parent has its own guard.

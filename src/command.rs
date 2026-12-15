@@ -2803,7 +2803,7 @@ impl Parts {
             let (root, rest) = to.split(&absolute);
             Some((root, rest.to_owned()))
         };
-        if !cargo && under != 0 {
+        let nested_outputs = if !cargo && under != 0 {
             self.conditional_outputs.extend(
                 manifest
                     .inputs
@@ -2811,20 +2811,16 @@ impl Parts {
                     .filter(|i| i.script_condition())
                     .filter_map(|i| place(i.root, &i.path)),
             );
-            let guarded: HashSet<_> = manifest
-                .inputs
-                .iter()
-                .filter(|i| i.state.absent() || i.state.is_file())
-                .map(|i| (i.root, &i.path))
-                .collect();
-            self.conditional_outputs.extend(
+            Some(
                 manifest
                     .outputs
                     .iter()
-                    .filter(|o| guarded.contains(&(o.root, &o.path)))
-                    .filter_map(|o| place(o.root, &o.path)),
-            );
-        }
+                    .map(|out| (out.root, &out.path))
+                    .collect::<HashSet<_>>(),
+            )
+        } else {
+            None
+        };
 
         let text = |marked: &[u8]| -> Option<Vec<u8>> {
             Some(to.mark(&from.unmark(marked)?).into_owned())
@@ -2852,6 +2848,32 @@ impl Parts {
                 lost = true;
                 continue;
             };
+            if let Some(outputs) = &nested_outputs
+                && (input.state.is_file() || input.state.absent())
+                && outputs.contains(&(input.root, &input.path))
+            {
+                // An assembler can inspect a previous object before
+                // replacing it. Keep its condition on the tool record.
+                // For this build only, an earlier tool of the same script
+                // can supply that exact object. Any initial condition
+                // recorded by that earlier tool is still in force.
+                if input.root == roots::TARGET
+                    && at.0 == roots::TARGET
+                    && input.link.is_none()
+                    && let State::File(digest, mode, 1) = &input.state
+                    && let Some(old) = self.outputs.get(&at)
+                    && old.encoding == Encoding::Raw
+                    && old.digest == *digest
+                    && old.mode & 0o7777 == u32::from(*mode)
+                    && Manifest::is_build_script_out_path(&at.1)
+                    && let Some(writer) = self.scripted.iter().rev().find(|s| s.wrote.contains(&at))
+                    && writer.under == under
+                    && window.after_tool(writer.window)
+                {
+                    continue;
+                }
+                self.conditional_outputs.insert(at.clone());
+            }
             if !cargo
                 && under != 0
                 && window.before != 0
@@ -7268,6 +7290,16 @@ fn record(
         };
         if access.written && update.is_none() {
             if !prior_absence
+                && !(root == roots::TARGET
+                    && !access.stray
+                    && !access.own_read
+                    && !access.own_wrote
+                    && Manifest::is_build_script_out_path(rel)
+                    && tool.is_some_and(|child| {
+                        access.wrote == child.under
+                            && access.by.as_slice() == [child.under]
+                            && child.window.supplied_probe(access)
+                    }))
                 && (conditional
                     || (access.wrote != 0
                         && access.probed
@@ -11124,6 +11156,84 @@ mod tests {
         parts.remember_script_objects(&record, &roots, &roots);
         assert_eq!(parts.script_objects, HashSet::from([[2; 32]]));
         assert!(parts.outputs.is_empty());
+    }
+
+    #[test]
+    fn only_a_finished_tool_of_the_same_script_can_supply_a_replacement_probe() {
+        use observe::ToolWindow;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            work: Some(roots::Root::at(tmp.path().to_owned())),
+            target: Some(roots::Root::at(tmp.path().join("target"))),
+        };
+        let at = (
+            roots::TARGET,
+            PathBuf::from("debug/build/a-42/out/flag_check"),
+        );
+        let file = State::File([1; 32], 0o644, 1);
+        let build = |second, before, state, link: Option<Vec<u8>>, initial| {
+            let mut parts = Parts::default();
+            let mut record = Manifest::default();
+            record.outputs.push(Output {
+                root: at.0,
+                path: at.1.clone(),
+                size: 1,
+                digest: [1; 32],
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            });
+            let input = |state, link| Input {
+                root: at.0,
+                path: at.1.clone(),
+                state,
+                link,
+            };
+            if initial {
+                record.inputs.push(input(State::RequiresAbsence, None));
+            }
+            parts.add(
+                &record,
+                &roots,
+                &roots,
+                false,
+                1,
+                ToolWindow {
+                    before: 1,
+                    after: 4,
+                },
+            );
+            record.inputs = vec![input(state, link)];
+            record.outputs[0].digest = [2; 32];
+            parts.add(
+                &record,
+                &roots,
+                &roots,
+                false,
+                second,
+                ToolWindow { before, after: 8 },
+            );
+            parts
+        };
+        let supplied = build(1, 5, file.clone(), None, false);
+        assert!(supplied.inputs.is_empty());
+        assert!(supplied.conditional_outputs.is_empty());
+        let guarded = build(1, 5, file.clone(), None, true);
+        assert_eq!(guarded.inputs[&at].1, State::RequiresAbsence);
+        assert!(guarded.conditional_outputs.contains(&at));
+        assert!(guarded.differing.is_empty());
+        for unproven in [
+            build(2, 5, file.clone(), None, false),
+            build(1, 4, file.clone(), None, false),
+            build(1, 5, file, Some(b"link".to_vec()), false),
+            build(1, 5, State::File([2; 32], 0o644, 1), None, false),
+            build(1, 5, State::File([1; 32], 0o600, 1), None, false),
+            build(1, 5, State::File([1; 32], 0o644, 2), None, false),
+            build(1, 5, State::Update([1; 32], 0o644, 1), None, false),
+        ] {
+            assert!(unproven.inputs.contains_key(&at));
+            assert!(unproven.conditional_outputs.contains(&at));
+        }
     }
 
     #[test]
