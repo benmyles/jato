@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Keep a live build after losing compiler outputs or Cargo markers. Check borrowed libraries, missing siblings, generated headers and edits with older timestamps.
+- [x] Explain rejected partial restores and missing retained outputs by category, without additional paths or values.
+- [ ] Measure how often each placement check fails in populated targets. Separate missing files from changed files, lost records and mixed targets.
+- [ ] Measure recoveries across build, run, test, check and Clippy. Compare compiler requests and extra script runs with earlier versions.
+
 - [x] Honor diagnostic deadlines during source discovery, metadata admission and compiler probes. Cover a blocked Git command, a saturated slot, a stuck probe and a failed sibling. Report the selected tool on timeout.
 - [x] Verify compiler identities in bounded groups before seeding a diagnostic wave. Exercise one available compiler slot and a subsequent edit with an error.
 - [x] Record a small native index already read before an update open only with a verifiable initial stamp and an unchanged result. Distinguish changed or unsettled inputs.

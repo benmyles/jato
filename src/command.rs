@@ -4023,10 +4023,9 @@ pub fn start_from_cached(
             why.get_or_insert_with(|| reason.clone());
             continue;
         }
-        // A test selection verifies Cargo's starting units even in a warm
-        // target. A prior script can require an absent path which it then
-        // created. Never restore under that condition. If its entire build
-        // is still in place, let Cargo decide whether to keep that run.
+        // A prior script can require an absent path which it then
+        // created. Never restore under that condition. If the retained
+        // files still match, let Cargo decide whether to keep that run.
         let current_script = at == 0
             && elsewhere.is_none()
             && source_recipe == recipe
@@ -4041,11 +4040,15 @@ pub fn start_from_cached(
                 .rev()
                 .find(|(r, _)| r == recipe)
                 .is_some_and(|(_, key)| key == candidate.key);
-        if current_script
-            && let Ok(start) =
-                continue_live_edit(job, store, &mut manifest, &mut here, Reuse::LiveScript)
-        {
-            return Some(start);
+        if current_script {
+            match continue_live_edit(job, store, &mut manifest, &mut here, Reuse::LiveScript) {
+                Ok(start) => return Some(start),
+                Err(reason) => {
+                    let line = format!("live script continuation skipped reason={reason}");
+                    job.explain(&line);
+                    log(job.name(), line);
+                }
+            }
         }
         let save_seen = at + 1 < limit;
         let differences = match manifest.differences_with_seen(&mut here, store, MOST, save_seen) {
@@ -4152,61 +4155,11 @@ pub fn start_from_cached(
         return Some(rested);
     }
     let candidate = &candidates[at];
-    // What the compilers to be run again wrote is left out, and with it
-    // any copy Cargo made under another name: for a program, the copy is
-    // where Cargo looks.
-    let mut leave = vec![false; manifest.outputs.len()];
-    let mut owed = vec![false; manifest.outputs.len()];
-    let mut kept = script_outputs(&manifest);
-    // What was left out, by its bytes, and whether it is owed.
-    let mut gone: HashMap<Digest, bool> = HashMap::new();
-    for (at, (part, again)) in manifest.parts.iter().zip(&again).enumerate() {
-        let own = manifest.theirs.binary_search(&(at as u32)).is_err();
-        for &output in &part.outputs {
-            if *again {
-                leave[output as usize] = true;
-                owed[output as usize] = own;
-                *gone
-                    .entry(manifest.outputs[output as usize].digest)
-                    .or_default() |= own;
-            } else {
-                kept.insert(output);
-            }
-        }
-    }
-    for (at, output) in manifest.outputs.iter().enumerate() {
-        if output.size > 0
-            && !kept.contains(&(at as u32))
-            && let Some(own) = gone.get(&output.digest)
-        {
-            leave[at] = true;
-            owed[at] |= *own;
-        }
-        // With manifests that differ, what the earlier build wrote
-        // outside the target directory, a lock file for one, is not
-        // what this build would write there. The files that are there
-        // are the ones this build is of.
-        if !replanned.is_empty() && output.root != roots::TARGET {
-            leave[at] = true;
-            owed[at] = false;
-        }
-    }
-    // What a build script wrote that has to run again — either because an
-    // input it examined differs or because its own program is being rebuilt —
-    // is left out with its program: the script writes what it writes this
-    // time where nothing of the last time is.
-    let mut rerun: Vec<u32> = Vec::new();
-    for (script, again) in manifest.scripts.iter().zip(&scripts) {
-        if *again || leave[script.program as usize] {
-            rerun.push(script.program);
-            for &output in &script.outputs {
-                if !leave[output as usize] {
-                    leave[output as usize] = true;
-                    owed[output as usize] = false;
-                }
-            }
-        }
-    }
+    let Omissions {
+        mut leave,
+        owed,
+        rerun,
+    } = omissions(&manifest, &again, &scripts, !replanned.is_empty());
     let mut damaged = false;
     let how = crate::cas::Placing {
         build_tail: None,
@@ -4299,6 +4252,130 @@ pub fn start_from_cached(
         applied_paths: None,
         cost_ms: restored.cost_ms,
     })
+}
+
+/// An on-disk continuation and a partial restore must omit the same
+/// compiler outputs, Cargo copies and generated files.
+struct Omissions {
+    leave: Vec<bool>,
+    owed: Vec<bool>,
+    rerun: Vec<u32>,
+}
+
+impl Omissions {
+    fn compilers_only(&self, manifest: &Manifest) -> bool {
+        self.rerun.is_empty()
+            && manifest
+                .outputs
+                .iter()
+                .zip(&self.leave)
+                .all(|(o, left)| !*left || o.root == roots::TARGET)
+    }
+}
+
+/// Current targets only. Never restore a file from this record. If the
+/// missing name is a Cargo dep marker, leave it out of the verified set
+/// and require Cargo to make it again. A missing compiler file instead
+/// invalidates its producer and the compilers that consumed its outputs.
+fn leave_missing(
+    manifest: &Manifest,
+    stale: &Stale,
+    missing: &[usize],
+) -> Option<(Stale, Omissions)> {
+    let mut next = stale.clone();
+    for &index in missing {
+        let out = manifest.outputs.get(index)?;
+        let id = u32::try_from(index).ok()?;
+        if out.root == roots::TARGET
+            && in_profile(&out.path)
+            && manifest.ours.contains(&id)
+            && !manifest
+                .parts
+                .iter()
+                .any(|part| part.outputs.contains(&id) || part.reads.contains(&id))
+            && !manifest
+                .scripts
+                .iter()
+                .any(|script| script.program == id || script.outputs.contains(&id))
+            && !manifest
+                .inputs
+                .iter()
+                .any(|input| input.root == roots::TARGET && input.path == out.path)
+        {
+            continue;
+        }
+        next = manifest.without_compiler_file(&next, index)?;
+    }
+    let mut retry = omissions(manifest, &next.again, &next.scripts, false);
+    if !retry.compilers_only(manifest) {
+        return None;
+    }
+    for &index in missing {
+        // Including dependencies from another command. Withhold these
+        // names from the verified set. Start::unmade checks every one.
+        retry.leave[index] = true;
+        retry.owed[index] = true;
+    }
+    Some((next, retry))
+}
+
+fn omissions(manifest: &Manifest, again: &[bool], scripts: &[bool], replanned: bool) -> Omissions {
+    // What the compilers to be run again wrote is left out, and with it
+    // any copy Cargo made under another name: for a program, the copy is
+    // where Cargo looks.
+    let mut leave = vec![false; manifest.outputs.len()];
+    let mut owed = vec![false; manifest.outputs.len()];
+    let mut kept = script_outputs(manifest);
+    // What was left out, by its bytes, and whether it is owed.
+    let mut gone: HashMap<Digest, bool> = HashMap::new();
+    for (at, (part, again)) in manifest.parts.iter().zip(again).enumerate() {
+        let own = manifest.theirs.binary_search(&(at as u32)).is_err();
+        for &output in &part.outputs {
+            if *again {
+                leave[output as usize] = true;
+                owed[output as usize] = own;
+                *gone
+                    .entry(manifest.outputs[output as usize].digest)
+                    .or_default() |= own;
+            } else {
+                kept.insert(output);
+            }
+        }
+    }
+    for (at, output) in manifest.outputs.iter().enumerate() {
+        if output.size > 0
+            && !kept.contains(&(at as u32))
+            && let Some(own) = gone.get(&output.digest)
+        {
+            leave[at] = true;
+            owed[at] |= *own;
+        }
+        // With manifests that differ, what the earlier build wrote
+        // outside the target directory, a lock file for one, is not
+        // what this build would write there. The files that are there
+        // are the ones this build is of.
+        if replanned && output.root != roots::TARGET {
+            leave[at] = true;
+            owed[at] = false;
+        }
+    }
+    // What a build script wrote that has to run again — either because an
+    // input it examined differs or because its own program is being rebuilt —
+    // is left out with its program: the script writes what it writes this
+    // time where nothing of the last time is.
+    let mut rerun: Vec<u32> = Vec::new();
+    for (script, again) in manifest.scripts.iter().zip(scripts) {
+        if *again || leave[script.program as usize] {
+            rerun.push(script.program);
+            for &output in &script.outputs {
+                if !leave[output as usize] {
+                    leave[output as usize] = true;
+                    owed[output as usize] = false;
+                }
+            }
+        }
+    }
+    Omissions { leave, owed, rerun }
 }
 
 /// Continue an edited build in-place in an already-built target directory so
@@ -4590,7 +4667,7 @@ fn existing_script_paths(
 enum Reuse {
     Same,
     Other,
-    /// The same build, optionally with compiler-only test edits.
+    /// The same build, optionally with compiler-only edits.
     /// All scripts and their generated files must be intact.
     LiveScript,
 }
@@ -4667,18 +4744,24 @@ fn output_mismatch_fields(manifest: &Manifest, failure: crate::cas::OutputMismat
         }
     };
     let index = index as u32;
-    let producer = if manifest
+    let producer = if let Some(part) = manifest
         .parts
         .iter()
-        .any(|part| part.outputs.contains(&index))
+        .position(|part| part.outputs.contains(&index))
     {
-        "compiler"
+        if manifest.theirs.binary_search(&(part as u32)).is_ok() {
+            "compiler output_borrowed=true"
+        } else {
+            "compiler output_borrowed=false"
+        }
     } else if manifest
         .scripts
         .iter()
         .any(|script| script.outputs.contains(&index))
     {
         "script"
+    } else if manifest.ours.contains(&index) {
+        "cargo"
     } else {
         "other"
     };
@@ -4724,12 +4807,7 @@ fn continue_checked(
         }
     };
     timing.next("selection");
-    let Stale {
-        causes,
-        again,
-        scripts,
-        replanned,
-    } = match manifest.stale_parts(&differences, elsewhere.is_some()) {
+    let mut stale = match manifest.stale_parts(&differences, elsewhere.is_some()) {
         Ok(s) => s,
         Err((at, why)) => {
             if other {
@@ -4745,6 +4823,9 @@ fn continue_checked(
             return Err("left_to_cargo_non_compiler");
         }
     };
+    let Stale {
+        scripts, replanned, ..
+    } = &stale;
     if !manifest.removals_hold(&job.roots) {
         store.end_read();
         return Err("left_to_cargo_diverged");
@@ -4753,8 +4834,7 @@ fn continue_checked(
         && (elsewhere.is_some()
             || !replanned.is_empty()
             || scripts.iter().any(|s| *s)
-            || (other && differences.is_empty())
-            || (reuse == Reuse::LiveScript && !differences.is_empty() && !job.test_build()))
+            || (other && differences.is_empty()))
     {
         if other {
             log(
@@ -4787,58 +4867,8 @@ fn continue_checked(
         store.end_read();
         return Err("left_to_cargo_non_compiler");
     }
-    let count = again.iter().filter(|a| **a).count();
-    let mut leave = vec![false; manifest.outputs.len()];
-    let mut owed = vec![false; manifest.outputs.len()];
-    let mut kept = script_outputs(manifest);
-    let mut gone: HashMap<Digest, bool> = HashMap::new();
-    for (at, (part, again)) in manifest.parts.iter().zip(&again).enumerate() {
-        let own = manifest.theirs.binary_search(&(at as u32)).is_err();
-        for &output in &part.outputs {
-            if *again {
-                leave[output as usize] = true;
-                owed[output as usize] = own;
-                *gone
-                    .entry(manifest.outputs[output as usize].digest)
-                    .or_default() |= own;
-            } else {
-                kept.insert(output);
-            }
-        }
-    }
-    for (at, output) in manifest.outputs.iter().enumerate() {
-        if output.size > 0
-            && !kept.contains(&(at as u32))
-            && let Some(own) = gone.get(&output.digest)
-        {
-            leave[at] = true;
-            owed[at] |= *own;
-        }
-        if !replanned.is_empty() && output.root != roots::TARGET {
-            leave[at] = true;
-            owed[at] = false;
-        }
-    }
-    let mut rerun: Vec<u32> = Vec::new();
-    for (script, again) in manifest.scripts.iter().zip(&scripts) {
-        if *again || leave[script.program as usize] {
-            rerun.push(script.program);
-            for &output in &script.outputs {
-                if !leave[output as usize] {
-                    leave[output as usize] = true;
-                    owed[output as usize] = false;
-                }
-            }
-        }
-    }
-    if reuse != Reuse::Same
-        && (!rerun.is_empty()
-            || manifest
-                .outputs
-                .iter()
-                .zip(&leave)
-                .any(|(o, left)| *left && o.root != roots::TARGET))
-    {
+    let mut outputs = omissions(manifest, &stale.again, scripts, !replanned.is_empty());
+    if reuse != Reuse::Same && !outputs.compilers_only(manifest) {
         store.end_read();
         return Err("left_to_cargo_non_compiler");
     }
@@ -4861,10 +4891,75 @@ fn continue_checked(
         store.end_read();
         return Err("left_to_cargo_diverged");
     }
-    let live_tests = keep_live_tests(manifest, target, &mut leave);
-    // Every kept output must still match what the recorded build left on disk;
-    // otherwise an earlier unwatched edit diverged the target and we fall back.
-    let inputs_hold = manifest.target_holds(&job.roots, store, Some(&leave));
+    let mut live_tests = keep_live_tests(manifest, target, &mut outputs.leave);
+    let target_check = manifest.check_target(&job.roots, store, Some(&outputs.leave));
+    let inputs_hold = target_check.is_ok();
+    timing.next("check_outputs");
+    // Do not restore over a generated file the script originally saw
+    // missing. In an otherwise verified live build, let Cargo remake a
+    // few missing compiler files or dep markers. Bound the graph walks
+    // when the target is empty or has been substantially pruned.
+    const MAX_MISSING: usize = 16;
+    let mut missing = Vec::new();
+    let (mut mismatch, hashed) = if !inputs_hold {
+        (None, 0)
+    } else if reuse == Reuse::LiveScript {
+        let pending = std::sync::Mutex::new(&mut missing);
+        store.check_outputs(&manifest.outputs, &outputs.leave, &job.roots, |index| {
+            let mut list = pending.lock().unwrap();
+            if list.len() == MAX_MISSING {
+                return false;
+            }
+            list.push(index);
+            true
+        })
+    } else {
+        store.holds_all_parallel(&manifest.outputs, &outputs.leave, &job.roots)
+    };
+    if mismatch.is_none() && !missing.is_empty() {
+        missing.sort_unstable();
+        let failure = crate::cas::OutputMismatch {
+            index: Some(missing[0]),
+            change: "missing",
+        };
+        if let Some((next, mut retry)) = leave_missing(manifest, &stale, &missing) {
+            let line = format!(
+                "rechecking in-place with missing outputs missing_outputs={}{}",
+                missing.len(),
+                output_mismatch_fields(manifest, failure)
+            );
+            job.explain(&line);
+            log(job.name(), line);
+            live_tests = keep_live_tests(manifest, target, &mut retry.leave);
+            // The scan checked every retained output under these profile
+            // locks. The new plan may only remove files from that set.
+            if outputs
+                .leave
+                .iter()
+                .zip(&retry.leave)
+                .all(|(old, new)| !*old || *new)
+            {
+                outputs = retry;
+                stale = next;
+            } else {
+                mismatch = Some(failure);
+            }
+        } else {
+            mismatch = Some(failure);
+        }
+    }
+    let Stale {
+        again,
+        replanned,
+        causes,
+        ..
+    } = stale;
+    let count = again.iter().filter(|a| **a).count();
+    let Omissions {
+        leave,
+        mut owed,
+        rerun,
+    } = outputs;
     let applied_paths = if !other && differences.is_empty() && !leave.iter().any(|&skip| skip) {
         script_paths_stamp(&job.roots, manifest, existing)
     } else {
@@ -4891,27 +4986,24 @@ fn continue_checked(
             }
         }
     }
-    timing.next("check_outputs");
-    let (mismatch, hashed) = if inputs_hold {
-        store.holds_all_parallel(&manifest.outputs, &leave, &job.roots)
-    } else {
-        (None, 0)
-    };
     timing.next("cleanup");
     if !inputs_hold || mismatch.is_some() {
-        if reuse == Reuse::LiveScript {
-            store.end_read();
-            return Err("left_to_cargo_diverged");
-        }
-        let fields = mismatch
-            .map(|failure| output_mismatch_fields(manifest, failure))
-            .unwrap_or_default();
+        let fields = match target_check {
+            Err(input) => format!(" {input}"),
+            Ok(()) => mismatch
+                .map(|failure| output_mismatch_fields(manifest, failure))
+                .unwrap_or_default(),
+        };
         let line = format!(
             "in-place validation failed target_inputs_match={inputs_hold} output_hashed_bytes={hashed}{}{fields}",
             timing.fields
         );
         job.explain(&line);
         log(job.name(), line);
+        if reuse == Reuse::LiveScript {
+            store.end_read();
+            return Err("left_to_cargo_diverged");
+        }
         if !manifest.scripts.is_empty() && !manifest.target_outputs_avoid_symlinks(target) {
             store.end_read();
             return Err("left_to_cargo_other");
@@ -4976,7 +5068,10 @@ fn continue_checked(
         store.count("build_replanned", 1);
     }
     timing.next("done");
-    let line = if reuse == Reuse::LiveScript && differences.is_empty() {
+    let line = if reuse == Reuse::LiveScript
+        && differences.is_empty()
+        && !leave.iter().any(|skip| *skip)
+    {
         format!(
             "verified the current build in {} ms, leaving its generated files for Cargo",
             begun.elapsed().as_millis()

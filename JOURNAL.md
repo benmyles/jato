@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.148
+
+One missing compiler file in a retained test build could make Cargo run unrelated build scripts again. A script that looked for its previous header changed the result. Reproduced the change on build, run, test, check and Clippy. Recover up to sixteen absent compiler files and markers in the latest verified local selection. Require an owner, include affected consumers, verify every kept file and check the replacements after Cargo runs. A changed header still prevents this recovery. Explain refusals by stage and output kind without printing paths.
+
+Compared one dev prebuild and one test build in separate targets after a one-line library edit and removal of six outputs in a 52-crate Git worktree. Both ran together with three Cargo jobs each on Linux x86_64, Btrfs, 64 logical EPYC 9354 CPUs and rustc 1.100.1. At load 77–81, the test requested 52 compilers on 0.22.143 and six with the fix. Wall times were similar (0.83 and 0.87 seconds in one trial each). Only the fixed build matched plain Cargo on the generated value. The following edit used two compiler requests. Also checked a 49-crate history against clean builds and ran the selections in reverse order in another worktree.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 419 unit tests, 476 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.147
 
 A one-second diagnostic deadline did not cover a slow Git command, admission to a compiler slot or the compiler identity probes. A delayed Git status or repository-root lookup held the command for 6.48 or 5.01 seconds on a private Git fixture. The same waits returned incomplete verification in 1.01 seconds each after the change. Test both rustc and Clippy, reap blocked probe groups and keep a failed pair from losing a sibling’s verified result.

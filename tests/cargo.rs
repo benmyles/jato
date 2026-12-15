@@ -31574,6 +31574,309 @@ fn delegating_a_warm_build_does_not_queue_for_a_reason_counter() {
 }
 
 #[test]
+fn a_missing_library_keeps_the_script_result_on_a_compiler_only_edit() {
+    if !observes() {
+        return;
+    }
+    for subcommand in ["build", "run", "check", "clippy"] {
+        if subcommand == "clippy" && !has_matching_clippy() {
+            continue;
+        }
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+            let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("saw-header.rs");
+            let old = path.exists();
+            std::fs::write(path, format!("const OLD:bool={old};")).unwrap();
+            println!("cargo:rerun-if-changed=build.rs");
+        }"#,
+        );
+        let main = p.root.join("src/main.rs");
+        let edit = |n| {
+            write(
+                &main,
+                &format!(
+                    r#"
+            include!(concat!(env!("OUT_DIR"),"/saw-header.rs"));
+            fn main(){{println!("edit={n} header={{}} {{}}",OLD,leaf::value());}}
+        "#
+                ),
+            )
+        };
+        let build = || {
+            success(
+                p.command()
+                    .env("JATO_DIRECT_EXEC", "0")
+                    .args([subcommand, "--locked", "-q", "-p", "app"]),
+            )
+        };
+        success(
+            Command::new("cargo")
+                .current_dir(&p.root)
+                .args(["generate-lockfile", "--offline"]),
+        );
+        edit(1);
+        build();
+        let target = p.root.join("target");
+        let paths = files_of(&target);
+        let lib = paths
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|s| s.starts_with("libleaf-") && s.ends_with(".rmeta"))
+            })
+            .unwrap();
+        let header = target.join(
+            paths
+                .iter()
+                .find(|path| path.ends_with("saw-header.rs"))
+                .unwrap(),
+        );
+        assert_eq!(
+            fs::read_to_string(&header).unwrap(),
+            "const OLD:bool=false;"
+        );
+        fs::remove_file(target.join(lib)).unwrap();
+        edit(2);
+        make_old(&main);
+        let reply = build();
+        let report = p.run(&["why", "--target-dir", "target"]);
+        let log = String::from_utf8_lossy(&report.stdout);
+        assert_eq!(
+            fs::read_to_string(&header).unwrap(),
+            "const OLD:bool=false;",
+            "{subcommand}\n{log}"
+        );
+        assert!(target.join(lib).is_file(), "{subcommand}\n{log}");
+        assert!(
+            log.contains("missing_outputs=1") && log.contains("continuing in-place"),
+            "{subcommand}\n{log}"
+        );
+        if subcommand == "run" {
+            assert!(
+                String::from_utf8_lossy(&reply.stdout).contains("edit=2 header=false"),
+                "{reply:?}\n{log}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_warm_test_rechecks_a_missing_compiler_output() {
+    warm_test_gap(TestGap::Compiler);
+}
+
+#[test]
+fn a_warm_test_rechecks_a_missing_library_from_a_different_command() {
+    warm_test_gap(TestGap::Borrowed);
+}
+
+#[test]
+fn a_warm_test_can_lack_several_compiler_files_and_a_marker() {
+    warm_test_gap(TestGap::Several);
+}
+
+#[test]
+fn a_warm_test_rechecks_a_missing_cargo_marker() {
+    warm_test_gap(TestGap::Marker);
+}
+
+#[test]
+fn a_warm_test_refuses_an_unrelated_changed_output() {
+    warm_test_gap(TestGap::Changed);
+}
+
+enum TestGap {
+    Compiler,
+    Borrowed,
+    Several,
+    Marker,
+    Changed,
+}
+
+fn warm_test_gap(gap: TestGap) {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+        let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("private-name.h");
+        let present=path.exists();
+        std::fs::write(path, "header").unwrap();
+        println!("cargo:rustc-env=WAS_PRESENT={present}");
+        println!("cargo:rerun-if-changed=build.rs");
+    }"#,
+    );
+    let edit = |n: u8| {
+        write(
+            p.root.join("tests/separate.rs"),
+            &format!(
+                r#"#[test] fn edited(){{
+        assert!(leaf::value().starts_with("one:"));
+        println!("edit={{}} header={{}}",{n},env!("WAS_PRESENT"));
+    }}"#
+            ),
+        )
+    };
+    let trial = || {
+        success(
+            p.command()
+                .env("JATO_DIRECT_TEST", "0")
+                .env("JATO_DIRECT_EXEC", "0")
+                .env("JATO_CACHE_TESTS", "0")
+                .args([
+                    "test",
+                    "-p",
+                    "app",
+                    "--test",
+                    "separate",
+                    "--",
+                    "--nocapture",
+                ]),
+        )
+    };
+    edit(1);
+    if matches!(gap, TestGap::Borrowed) {
+        let manifest = p.root.join("Cargo.toml");
+        let mut text = fs::read_to_string(&manifest).unwrap();
+        text.push_str("\n[workspace]\nmembers=['leaf']\n");
+        write(manifest, &text);
+        success(
+            Command::new("cargo")
+                .current_dir(&p.root)
+                .args(["generate-lockfile", "--offline"]),
+        );
+        success(
+            p.command()
+                .env("JATO_DIRECT_TEST", "0")
+                .env("JATO_DIRECT_EXEC", "0")
+                .env("JATO_CACHE_TESTS", "0")
+                .env("CARGO_TARGET_DIR", p.root.join("prebuild"))
+                .args(["build", "-p", "leaf"]),
+        );
+    }
+    let first = trial();
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains("edit=1 header=false"),
+        "{first:?}"
+    );
+    if matches!(gap, TestGap::Borrowed) {
+        let report = p.run(&["why", "--target-dir", "target"]);
+        let log = String::from_utf8_lossy(&report.stdout);
+        assert!(
+            log.contains("seeding empty target from another command"),
+            "{log}"
+        );
+        edit(3);
+        let another = trial();
+        assert!(
+            String::from_utf8_lossy(&another.stdout).contains("edit=3 header=false"),
+            "{another:?}"
+        );
+    }
+    let target = p.root.join("target");
+    let lib = files_of(&target)
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|s| match gap {
+                    TestGap::Marker => s == "dep-lib-leaf",
+                    _ => s.starts_with("libleaf-") && s.ends_with(".rlib"),
+                })
+        })
+        .unwrap();
+    let mut removed = Vec::new();
+    if matches!(gap, TestGap::Several) {
+        for path in files_of(&target) {
+            if path.file_name().and_then(OsStr::to_str).is_some_and(|s| {
+                s == "dep-lib-leaf" || (s.starts_with("libleaf-") && s.ends_with(".rmeta"))
+            }) {
+                fs::remove_file(target.join(&path)).unwrap();
+                removed.push(path);
+            }
+        }
+        assert_eq!(removed.len(), 2);
+    }
+    fs::remove_file(target.join(&lib)).unwrap();
+    if matches!(gap, TestGap::Changed) {
+        let header = files_of(&target)
+            .into_iter()
+            .find(|p| p.ends_with("private-name.h"))
+            .unwrap();
+        fs::remove_file(target.join(&header)).unwrap();
+        write(target.join(header), "new header");
+    }
+    edit(2);
+    make_old(&p.root.join("tests/separate.rs"));
+    let next = trial();
+    let report = p.run(&["why", "--target-dir", "target"]);
+    let text = String::from_utf8_lossy(&report.stdout);
+    assert!(
+        String::from_utf8_lossy(&next.stdout).contains("edit=2 "),
+        "{next:?}\n{text}"
+    );
+    assert!(target.join(lib).is_file(), "{text}");
+    let check = |part: &str| {
+        let line = text
+            .lines()
+            .find(|l| l.contains(part))
+            .unwrap_or_else(|| panic!("missing {part}\n{text}"));
+        assert!(
+            !line.contains('/') && !line.contains("private-name"),
+            "{line}"
+        );
+    };
+    match gap {
+        TestGap::Changed => {
+            assert!(!text.contains("continuing in-place"), "{text}");
+            check(
+                "partial restore skipped reason=target_input input mismatch root=target kind=h change=added",
+            );
+            return;
+        }
+        TestGap::Several => {
+            check("missing_outputs=3");
+            assert!(text.contains("missing_producers=1"), "{text}");
+            assert!(
+                removed.iter().all(|file| target.join(file).is_file()),
+                "{text}"
+            );
+        }
+        TestGap::Compiler | TestGap::Borrowed => {
+            check(
+                "output_root=target output_kind=rlib output_change=missing output_producer=compiler",
+            );
+            assert!(text.contains("missing_outputs=1"), "{text}");
+            let borrowed = matches!(gap, TestGap::Borrowed);
+            check(&format!(
+                "output_producer=compiler output_borrowed={borrowed}"
+            ));
+        }
+        TestGap::Marker => check(
+            "output_root=target output_kind=dep_marker output_change=missing output_producer=cargo",
+        ),
+    }
+    check("rechecking in-place with missing outputs");
+    assert!(
+        text.contains("continuing in-place") && !text.contains("Cargo runs once more"),
+        "{text}"
+    );
+    assert!(
+        String::from_utf8_lossy(&next.stdout).contains("edit=2 header=false"),
+        "{next:?}"
+    );
+    assert!(
+        !text.contains("from the previous selection before Cargo runs"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_missing_retained_output_has_a_path_free_explanation() {
     if !observes() {
         return;

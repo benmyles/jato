@@ -536,6 +536,7 @@ pub struct Stale {
 pub(crate) struct RebuildCauses {
     inputs: usize,
     programs: usize,
+    missing: usize,
     pinned: usize,
     borrowed: usize,
     scripts: usize,
@@ -547,11 +548,15 @@ impl RebuildCauses {
         if count == 0 || (count == 1 && self.inputs == 1 && self.scripts == 0) {
             return None;
         }
-        let consumers = count - self.inputs - self.programs - self.pinned - self.borrowed;
+        let consumers =
+            count - self.inputs - self.programs - self.pinned - self.borrowed - self.missing;
         let mut line = format!(
             "compilations left out inputs={} script_programs={} location={} borrowed={} consumers={consumers} scripts_with_changed_inputs={}",
             self.inputs, self.programs, self.pinned, self.borrowed, self.scripts,
         );
+        if self.missing != 0 {
+            line.push_str(&format!(" missing_producers={}", self.missing));
+        }
         if let Some((at, breadth)) = self.widest {
             let input = &manifest.inputs[at as usize];
             let label = InputMismatch::new(input, Changed::Otherwise, at as usize);
@@ -1853,17 +1858,22 @@ impl Manifest {
     /// being selected. Recheck its external target inputs under Cargo's lock
     /// using fresh filesystem observations. A partial restore can leave a
     /// build script and its replaced input for Cargo to handle together.
-    pub fn target_holds(&self, roots: &Roots, store: &mut Store, leave: Option<&[bool]>) -> bool {
+    pub(crate) fn check_target(
+        &self,
+        roots: &Roots,
+        store: &mut Store,
+        leave: Option<&[bool]>,
+    ) -> Result<(), InputMismatch> {
         let env = Env::new();
         let mut here = Here::new(roots, &env, &[], None, false);
         self.inputs
             .iter()
             .enumerate()
             .filter(|(_, input)| input.root == crate::roots::TARGET)
-            .all(|(position, input)| {
-                if self.as_recorded(input, &mut here, store).is_ok() {
-                    return true;
-                }
+            .try_for_each(|(position, input)| {
+                let Err((_, change)) = self.as_recorded(input, &mut here, store) else {
+                    return Ok(());
+                };
                 // A changed executable in the target can be left to the
                 // scripts about to run again, but never to a retained reader.
                 let position = position as u32;
@@ -1874,15 +1884,18 @@ impl Manifest {
                     && let Some(leave) = leave
                 {
                     let mut scripts = self.scripts.iter().filter(|s| s.inputs.contains(&position));
-                    return scripts.next().is_some_and(|s| leave[s.program as usize])
+                    if scripts.next().is_some_and(|s| leave[s.program as usize])
                         && scripts.all(|s| leave[s.program as usize])
                         && !self
                             .parts
                             .iter()
                             .filter(|p| p.inputs.contains(&position))
-                            .any(|p| p.outputs.iter().any(|&o| !leave[o as usize]));
+                            .any(|p| p.outputs.iter().any(|&o| !leave[o as usize]))
+                    {
+                        return Ok(());
+                    }
                 }
-                false
+                Err(InputMismatch::new(input, change, position as usize))
             })
     }
 
@@ -2691,6 +2704,57 @@ impl Manifest {
         Ok(stale)
     }
 
+    /// When one local compiler file is missing, Cargo can regenerate its
+    /// producer and all consumers. Never infer ownership from a filename.
+    /// Require an observed chain into this selection before asking Cargo
+    /// to make another command's output again. A script must keep the
+    /// answers it observed in its current output directory.
+    pub(crate) fn without_compiler_file(&self, stale: &Stale, file: usize) -> Option<Stale> {
+        let output = self.outputs.get(file)?;
+        let index = u32::try_from(file).ok()?;
+        if output.root != crate::roots::TARGET
+            || self
+                .scripts
+                .iter()
+                .any(|s| s.program == index || s.outputs.contains(&index))
+        {
+            return None;
+        }
+        let mut writers = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.outputs.contains(&index));
+        let (writer, _) = writers.next()?;
+        if writers.next().is_some() || self.ours.contains(&index) {
+            return None;
+        }
+        // Another missing file may already have selected this producer.
+        if stale.again[writer] {
+            return Some(stale.clone());
+        }
+        // Compute this closure separately. A compiler already due to a
+        // source edit is evidence only if it also consumed this result.
+        let mut next = stale.clone();
+        next.again.fill(false);
+        next.again[writer] = true;
+        self.invalidate_consumers(&mut next);
+        if next.scripts.iter().any(|dirty| *dirty)
+            || !next
+                .again
+                .iter()
+                .enumerate()
+                .any(|(i, &dirty)| dirty && self.theirs.binary_search(&(i as u32)).is_err())
+        {
+            return None;
+        }
+        for (needed, prior) in next.again.iter_mut().zip(&stale.again) {
+            *needed |= *prior;
+        }
+        next.causes.missing += 1;
+        Some(next)
+    }
+
     /// A compiler that read a stale library cannot supply a finished binary,
     /// even when this Cargo selection never asks for that binary. Cargo may
     /// have copied an output to another path before a consumer opened it.
@@ -3192,6 +3256,61 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_compiler_files_need_an_observed_consumer_in_the_selection() {
+        let mut build = Manifest {
+            outputs: (0u8..4)
+                .map(|n| Output {
+                    root: crate::roots::TARGET,
+                    path: format!("debug/{n}").into(),
+                    digest: [n; 32],
+                    size: 1,
+                    mode: 0o644,
+                    encoding: Encoding::Raw,
+                })
+                .collect(),
+            parts: (0u32..4)
+                .map(|id| Part {
+                    reads: match id {
+                        1 => vec![0],
+                        2 => vec![1],
+                        _ => vec![],
+                    },
+                    outputs: vec![id],
+                    ..Default::default()
+                })
+                .collect(),
+            theirs: vec![0, 1, 3],
+            ..Default::default()
+        };
+        let mut stale = build.stale_parts(&[], false).unwrap();
+        stale.again[2] = true;
+        stale.causes.inputs = 1;
+        let retry = build.without_compiler_file(&stale, 0).unwrap();
+        assert_eq!(retry.again, [true, true, true, false]);
+        assert_eq!(retry.causes.missing, 1);
+        assert!(build.without_compiler_file(&stale, 3).is_none());
+        assert!(build.without_compiler_file(&stale, 4).is_none());
+        build.ours.push(0);
+        assert!(build.without_compiler_file(&stale, 0).is_none());
+        build.ours.clear();
+        build.outputs[0].root = crate::roots::WORK;
+        assert!(build.without_compiler_file(&stale, 0).is_none());
+        build.outputs[0].root = crate::roots::TARGET;
+        build.parts[1].outputs.push(0);
+        assert!(build.without_compiler_file(&stale, 0).is_none());
+        build.parts[1].outputs.pop();
+        build.scripts.push(Script {
+            program: 1,
+            ..Default::default()
+        });
+        let stale = build.stale_parts(&[], false).unwrap();
+        assert!(build.without_compiler_file(&stale, 0).is_none());
+        build.scripts[0].program = 3;
+        build.scripts[0].outputs.push(0);
+        assert!(build.without_compiler_file(&stale, 0).is_none());
+    }
 
     #[test]
     fn temporary_metadata_link_requires_a_fresh_source_check() {

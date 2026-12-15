@@ -4344,7 +4344,7 @@ impl Store {
         let locks = profiles.lock(target)?;
         if !manifest.target_outputs_avoid_symlinks(target)
             || !manifest.removals_hold(roots)
-            || !manifest.target_holds(roots, self, leave)
+            || manifest.check_target(roots, self, leave).is_err()
         {
             return Ok(None);
         }
@@ -4380,6 +4380,21 @@ impl Store {
             remap_out,
         } = how;
         let begun = std::time::Instant::now();
+        // Report the first failed placement check even when no file
+        // was written. Only use fixed labels, never the path or value.
+        let partial = tree && leave.is_some();
+        let decline = |reason: &'static str, mismatch: Option<crate::manifest::InputMismatch>| {
+            if partial {
+                let mut line = format!("partial restore skipped reason={reason}");
+                if let Some(input) = mismatch {
+                    line.push(' ');
+                    line.push_str(&input.to_string());
+                }
+                crate::command::log("cargo", &line);
+                crate::why::build_event("cargo", &line);
+            }
+            Ok(None)
+        };
         let mut dests = Vec::with_capacity(manifest.outputs.len());
         if let Some(dest) = remap_out
             && manifest.outputs.len() == 1
@@ -4389,7 +4404,7 @@ impl Store {
             for output in &manifest.outputs {
                 match roots.join(output.root, &output.path) {
                     Some(dest) => dests.push(dest),
-                    None => return Ok(None),
+                    None => return decline("output_root", None),
                 }
             }
         }
@@ -4416,18 +4431,18 @@ impl Store {
                     target.join(rel).display()
                 ),
             );
-            return Ok(None);
+            return decline("output_directory", None);
         }
         let profiles = tree.then(|| crate::target_lock::Profiles::manifest(manifest));
         let mut cargo_locks = crate::target_lock::CargoLocks::default();
         if !target_missing && let (Some(profiles), Some(target)) = (&profiles, target_root) {
             cargo_locks = profiles.lock(target)?;
-            if !manifest.target_holds(roots, self, leave.as_deref()) {
-                return Ok(None);
+            if let Err(mismatch) = manifest.check_target(roots, self, leave.as_deref()) {
+                return decline("target_input", Some(mismatch));
             }
         }
         if !manifest.removals_hold(roots) {
-            return Ok(None);
+            return decline("removed_name", None);
         }
         let live_tests = match (leave.as_deref_mut(), target_root) {
             (Some(omit), Some(target)) if !target_missing => {
@@ -4517,7 +4532,7 @@ impl Store {
                 .chain((0..dests.len()).filter(|&i| left(i)))
                 .any(|i| manifest.outputs[i].root == crate::roots::TARGET && dests[i].is_symlink())
         {
-            return Ok(None);
+            return decline("output_symlink", None);
         }
         // Consult ownership before unlinking a stale compiler output's Cargo
         // copy or replacing a live program with another selection's version.
@@ -4533,11 +4548,11 @@ impl Store {
         let mut preserved_programs = if inspect_programs {
             if manifest.unparsed_build_tail {
                 let Some(tail) = build_tail else {
-                    return Ok(None);
+                    return decline("missing_tail", None);
                 };
                 if manifest.decode_tail(tail).is_err() {
                     *damaged = true;
-                    return Ok(None);
+                    return decline("invalid_tail", None);
                 }
             }
             manifest.existing_borrowed_programs(roots, false)
@@ -4551,7 +4566,7 @@ impl Store {
             );
             crate::command::log("cargo", &why);
             crate::why::event("cargo", &why);
-            return Ok(None);
+            return decline("borrowed_program", None);
         }
         preserved_programs.extend(live_tests);
         let script_inputs = leave
@@ -4564,7 +4579,7 @@ impl Store {
             self.packed_objects(todo.iter().map(|&i| &manifest.outputs[i].digest))?
         else {
             *damaged |= self.entry_still_present(&candidate.key);
-            return Ok(None);
+            return decline("object_index", None);
         };
         let find_obj =
             |dir: &Path, digest: &Digest, packed: bool| -> io::Result<Option<(PathBuf, bool)>> {
@@ -4636,7 +4651,7 @@ impl Store {
                 if self.entry_still_present(&candidate.key) {
                     *damaged = true;
                 }
-                return Ok(None);
+                return decline("object_file", None);
             }
             for (&i, slot) in todo.iter().zip(slots) {
                 let out = &manifest.outputs[i];
@@ -4672,7 +4687,7 @@ impl Store {
                         if self.entry_still_present(&candidate.key) {
                             *damaged = true;
                         }
-                        return Ok(None);
+                        return decline("object_file", None);
                     }
                 }
             }
@@ -4689,11 +4704,11 @@ impl Store {
             }
         };
         let Some((detail, cost_ms)) = detail else {
-            return Ok(None);
+            return decline("entry_gone", None);
         };
         if blake3::hash(&detail).as_bytes() != &manifest.detail {
             *damaged = true;
-            return Ok(None);
+            return decline("detail_digest", None);
         }
         // For the test of a source edited while a build is put back:
         // say that the sources have been looked at, and wait to be told
@@ -4777,7 +4792,7 @@ impl Store {
                 let Some(locks) =
                     self.lock_new_target(manifest, roots, profiles, leave.as_deref())?
                 else {
-                    return Ok(None);
+                    return decline("target_changed", None);
                 };
                 locks
             };
@@ -5558,6 +5573,18 @@ impl Store {
         skip: &[bool],
         roots: &Roots,
     ) -> (Option<OutputMismatch>, u64) {
+        self.check_outputs(outputs, skip, roots, |_| false)
+    }
+
+    /// A caller may defer a missing file for a separate check, never
+    /// a file found with changed bytes, permissions or identity.
+    pub(crate) fn check_outputs(
+        &mut self,
+        outputs: &[crate::manifest::Output],
+        skip: &[bool],
+        roots: &Roots,
+        defer_missing: impl Fn(usize) -> bool + Sync,
+    ) -> (Option<OutputMismatch>, u64) {
         let checks: Vec<_> = (0..outputs.len())
             .filter(|&i| !skip.get(i).copied().unwrap_or(false))
             .collect();
@@ -5585,6 +5612,9 @@ impl Store {
                 };
                 hashed += h;
                 if let Err(change) = result {
+                    if change == "missing" && defer_missing(i) {
+                        continue;
+                    }
                     let _ = mismatch.set(OutputMismatch {
                         index: Some(i),
                         change,

@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Missing compiler files in 0.22.148
+
+A build script may look for a header and then create it. If a library later went missing, Jato could discard the entire starting build and ask Cargo to check every unit again. The extra script run could then see the header it made during the first build and generate different code.
+
+Jato can now keep a verified build in its original target when up to 16 retained files are missing. It checks the remaining inputs and outputs under Cargo’s profile locks. Only observed compiler outputs and Cargo’s own dependency markers qualify. A library from another command needs a recorded chain of readers into this selection. Jato leaves out the affected compiler outputs, asks Cargo to rebuild and checks that the missing files came back. Other changes, including edits to generated files, can still require a full recheck.
+
+Use `jato why --target-dir PATH` to see the number of missing files and the kind and producer of the first one. A declined partial restore now reports which check stopped it. The new fields contain categories only. Existing records remain compatible.
+
 ## Diagnostic deadlines and native tool indexes in 0.22.147
 
 An explicit `jato diag --timeout N` now covers Git file discovery, directory walks, waiting for a compiler slot and probing the compiler for compatible incremental state. A timeout reports incomplete verification and exits unsuccessfully. It can still take time to stop a child or finish a filesystem operation. Without an explicit timeout the slow-check notice remains advisory.
