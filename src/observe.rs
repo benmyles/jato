@@ -1300,6 +1300,8 @@ mod imp {
         nr::OPENAT2,
         nr::EXECVE,
         nr::EXECVEAT,
+        nr::NEWFSTATAT,
+        nr::STATX,
         nr::FACCESSAT,
         nr::FACCESSAT2,
         nr::GETDENTS64,
@@ -1450,28 +1452,17 @@ mod imp {
             prog.push(insn(JGE, 0, 0, 0x4000_0000));
         }
         let tests = prog.len();
-        // After the tests: 0 allow, 1-2 fstatat flags, 3-4 statx flags,
-        // 5 notify, 6 allow.
-        let tail = tests + ALWAYS.len() + nr::LEGACY.len() + 2;
-        let notify = tail + 5;
+        // AT_EMPTY_PATH permits an empty name. The same flag on a
+        // nonempty name still looks up that file. The observer reads
+        // the string before deciding which of the two happened.
+        let notify = tests + ALWAYS.len() + nr::LEGACY.len() + 1;
         for (i, call) in simple.enumerate() {
             let here = tests + i;
             prog.push(insn(JEQ, (notify - here - 1) as u8, 0, *call));
         }
-        let here = prog.len();
-        prog.push(insn(JEQ, (tail + 1 - here - 1) as u8, 0, nr::NEWFSTATAT));
-        let here = prog.len();
-        prog.push(insn(JEQ, (tail + 3 - here - 1) as u8, 0, nr::STATX));
-        debug_assert_eq!(prog.len(), tail);
         prog.push(insn(RET, 0, 0, RET_ALLOW));
-        // fstat is spelled as a stat of an empty path relative to a
-        // descriptor. It names no path and is by far the most frequent call.
-        prog.push(insn(LD_ABS, 0, 0, 16 + 8 * 3)); // newfstatat flags
-        prog.push(insn(JSET, 3, 2, AT_EMPTY_PATH));
-        prog.push(insn(LD_ABS, 0, 0, 16 + 8 * 2)); // statx flags
-        prog.push(insn(JSET, 1, 0, AT_EMPTY_PATH));
+        debug_assert_eq!(prog.len(), notify);
         prog.push(insn(RET, 0, 0, RET_USER_NOTIF));
-        prog.push(insn(RET, 0, 0, RET_ALLOW));
         // Another call table is reported, which marks the record incomplete.
         prog[1].jf = (notify - 1 - 1) as u8;
         if x32 {
@@ -2376,12 +2367,23 @@ mod imp {
             cargo_link: bool,
         ) -> Option<PathBuf> {
             let name = self.string(tid, name)?;
-            match self.resolve(tid, dirfd, &name) {
+            self.named_at(tid, dirfd, &name, how, cargo_link)
+        }
+
+        fn named_at(
+            &mut self,
+            tid: u32,
+            dirfd: i32,
+            name: &[u8],
+            how: Use,
+            cargo_link: bool,
+        ) -> Option<PathBuf> {
+            match self.resolve(tid, dirfd, name) {
                 Some(path) => {
                     let reading = matches!(how, Use::Read);
                     let absolute = (reading
                         || matches!(how, Use::Probe | Use::Write { read: true, .. }))
-                        && self.absolute_name(&name, dirfd != libc::AT_FDCWD, &path);
+                        && self.absolute_name(name, dirfd != libc::AT_FDCWD, &path);
                     self.touch_named(&path, how, absolute);
                     if cargo_link && self.others {
                         let placed = self.recorded_path(&path).unwrap_or_else(|| path.clone());
@@ -2524,9 +2526,15 @@ mod imp {
                 nr::READLINK => self.readlink(tid, CWD, a[0]),
                 nr::READLINKAT => self.readlink(tid, a[0] as i32, a[1]),
                 nr::STAT | nr::LSTAT | nr::ACCESS => self.at(tid, CWD, a[0], Use::Probe),
-                nr::NEWFSTATAT | nr::STATX | nr::FACCESSAT | nr::FACCESSAT2 => {
-                    self.at(tid, a[0] as i32, a[1], Use::Probe)
+                nr::NEWFSTATAT | nr::STATX => {
+                    let flags = if call == nr::STATX { a[2] } else { a[3] };
+                    if let Some(name) = self.string(tid, a[1])
+                        && (!name.is_empty() || flags as u32 & AT_EMPTY_PATH == 0)
+                    {
+                        self.named_at(tid, a[0] as i32, &name, Use::Probe, false);
+                    }
                 }
+                nr::FACCESSAT | nr::FACCESSAT2 => self.at(tid, a[0] as i32, a[1], Use::Probe),
                 nr::EXECVE => self.at(tid, CWD, a[0], Use::Execute),
                 nr::EXECVEAT => {
                     let name = self.string(tid, a[1]).unwrap_or_default();

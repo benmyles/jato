@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v19 arm64 open flags"
+    "jato build script v20 arm64 open flags"
 } else {
-    "jato build script v19"
+    "jato build script v20"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -336,7 +336,7 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
 /// it. A compiler plan needs the script's original inputs even when its only
 /// output was a rustc-env directive. Eviction simply makes Cargo run again.
 fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v5");
+    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v6");
     field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
     field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
     Some(*hash.finalize().as_bytes())

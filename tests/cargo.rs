@@ -5487,6 +5487,126 @@ fn status() -> String {
 }
 
 #[test]
+fn scripts_and_macros_keep_named_stat_probes_with_at_empty_path() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nprobe={path='probe'}\n",
+    );
+    write(
+        p.root.join("probe/Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        p.root.join("probe/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+        use std::ffi::{c_char,c_int,c_uint,c_void};
+        unsafe extern "C" {
+            fn statx(fd: c_int, name: *const c_char, flags: c_int, mask: c_uint, stat: *mut c_void) -> c_int;
+        }
+        #[proc_macro] pub fn present(_: TokenStream) -> TokenStream {
+            let mut buf = [0u64;64];
+            let name = b"macro-file\0";
+            let rc = unsafe { statx(-100,name.as_ptr().cast(),0x1000,0x7ff,buf.as_mut_ptr().cast()) };
+            (rc==0).to_string().parse().unwrap()
+        }"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"use std::ffi::{c_char,c_int,c_void};
+        unsafe extern "C" {
+            fn fstatat(fd: c_int, name: *const c_char, stat: *mut c_void, flags: c_int) -> c_int;
+        }
+        fn main(){
+            let dir = std::fs::File::open("data").unwrap();
+            let mut buf = [0u64;64];
+            let name = b"script-file\0";
+            use std::os::fd::AsRawFd;
+            let rc = unsafe { fstatat(dir.as_raw_fd(),name.as_ptr().cast(),buf.as_mut_ptr().cast(),0x1000) };
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=OBSERVED={}",rc==0);
+        }"#,
+    );
+    fs::create_dir(p.root.join("data")).unwrap();
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}:{}",env!("OBSERVED"),probe::present!());}"#,
+    );
+    let check = |expected: &[u8]| {
+        success(p.command().env("JATO_CACHE_SCRIPTS", "1").arg("build"));
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            expected
+        );
+        p.clean();
+    };
+    check(b"false:false");
+    let hits = p.count("build_hit");
+    check(b"false:false");
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    let first = p.root.join("data/script-file");
+    let second = p.root.join("macro-file");
+    write(&first, "a");
+    check(b"true:false");
+    write(&second, "b");
+    check(b"true:true");
+    fs::remove_file(&first).unwrap();
+    check(b"false:true");
+    fs::remove_file(&second).unwrap();
+    check(b"false:false");
+}
+
+#[test]
+fn a_nonempty_name_with_at_empty_path_is_still_a_test_input() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("src/lib.rs"),
+        r#"use std::ffi::{c_char,c_int,c_uint,c_void};
+        unsafe extern "C" {
+            fn fstatat(fd: c_int, name: *const c_char, stat: *mut c_void, flags: c_int) -> c_int;
+            fn statx(fd: c_int, name: *const c_char, flags: c_int, mask: c_uint, stat: *mut c_void) -> c_int;
+        }
+        #[test] fn ordinary_stat() {
+            let mut buf = [0u64;64];
+            let name = b"flag-fstatat\0";
+            assert_eq!(unsafe { fstatat(-100,name.as_ptr().cast(),buf.as_mut_ptr().cast(),0x1000) }, -1);
+        }
+        #[test] fn extended_stat() {
+            let mut buf = [0u64;64];
+            let name = b"flag-statx\0";
+            assert_eq!(unsafe { statx(-100,name.as_ptr().cast(),0x1000,0x7ff,buf.as_mut_ptr().cast()) }, -1);
+        }"#,
+    );
+    for (case, flag) in [
+        ("ordinary_stat", "flag-fstatat"),
+        ("extended_stat", "flag-statx"),
+    ] {
+        let run = || {
+            p.command()
+                .env("JATO_CACHE_TESTS", "1")
+                .args(["test", "--lib", case])
+                .output()
+                .unwrap()
+        };
+        let before = run();
+        assert!(before.status.success(), "{before:?}");
+        let hits = p.count("test_hit");
+        assert!(run().status.success());
+        assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+        write(p.root.join(flag), "new");
+        let changed = run();
+        assert_eq!(changed.status.code(), Some(101), "{case}: {changed:?}");
+        assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+    }
+}
+
+#[test]
 fn a_permission_probe_without_executing_the_file_is_also_a_test_input() {
     use std::os::unix::fs::PermissionsExt;
     if !observes() {
@@ -9406,7 +9526,9 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
     success(command(&third).args(["build"]));
     // Count only the renewal. The original absolute archive may have
     // changed in the first checkout, requiring its own application record.
-    let kept = p.stats()["entries"].as_u64().unwrap();
+    let before = p.stats();
+    let kept = before["entries"].as_u64().unwrap();
+    let old = &before["churn"]["saved state"];
     edit_leaf(&third, "renewed");
     let trace = p.temp.path().join("state-renewal.log");
     let out = success(
@@ -9464,6 +9586,20 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
         !log.contains("[index-writer] operation=retire "),
         "renewal requested a second writer"
     );
+    // These replacements released old state during publication. No
+    // capacity eviction or explicit retirement was required.
+    let stats = p.stats();
+    let state = &stats["churn"]["saved state"];
+    assert_eq!(
+        state["superseded"],
+        old["superseded"].as_u64().unwrap() + 2,
+        "{stats}"
+    );
+    assert!(
+        state["superseded_bytes"].as_u64().unwrap() > old["superseded_bytes"].as_u64().unwrap()
+    );
+    assert_eq!(state["evicted"], 0);
+    assert_eq!(state["retired"], 0);
     // Two crate results plus the continued whole build, and no extra state
     // entries (the older state lot was replaced in place).
     assert_eq!(
@@ -18285,6 +18421,9 @@ fn storage_admissions_charge_new_content_once_and_survive_eviction() {
     assert_eq!(after["churn"]["Rust compiler"]["evicted"], 2);
     assert_eq!(after["churn"]["unknown"]["evicted"], 0);
     assert_eq!(sum("reasked_1h"), 0);
+    for field in ["superseded", "superseded_bytes", "retired", "retired_bytes"] {
+        assert_eq!(sum(field), 0, "{field}");
+    }
     assert_eq!(after["stored_bytes"], 0);
     assert_eq!(after["counters"]["evicted_bytes"], before["stored_bytes"]);
     assert_eq!(
@@ -22996,6 +23135,61 @@ fn a_plain_diagnostic_does_not_use_the_test_profiles_debug_assertions() {
             );
         }
     }
+}
+
+#[test]
+fn focused_diagnostics_still_check_transitive_inputs_after_skipping_siblings() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['app','middle','base','unused']\n",
+    );
+    for (name, dep, body) in [
+        ("base", "", "1"),
+        ("middle", "base", "dependency::value()"),
+        ("app", "middle", "dependency::value()"),
+        ("unused", "", "0"),
+    ] {
+        let extra = if dep.is_empty() {
+            String::new()
+        } else {
+            format!("[dependencies]\ndependency={{package='{dep}',path='../{dep}'}}\n")
+        };
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{extra}"),
+        );
+        write(
+            p.root.join(name).join("src/lib.rs"),
+            &format!("pub fn value()->u32{{{body}}}"),
+        );
+    }
+    p.run(&["check", "--workspace"]);
+    let diag = |extra: &[&str]| {
+        output_retry_etxtbsy(
+            p.command()
+                .args(["diag", "--json", "-p", "app"])
+                .args(extra),
+        )
+    };
+    let warm = diag(&[]);
+    assert!(warm.status.success(), "{warm:?}");
+    write(
+        p.root.join("unused/src/lib.rs"),
+        "pub fn value()->u32{false}",
+    );
+    let pass = diag(&["--no-fallback"]);
+    assert!(pass.status.success(), "{pass:?}");
+    write(p.root.join("base/src/lib.rs"), "pub fn value()->bool{true}");
+    let fail = diag(&["--no-fallback"]);
+    assert_eq!(fail.status.code(), Some(1), "{fail:?}");
+    assert!(
+        String::from_utf8_lossy(&fail.stdout).contains("E0308"),
+        "{fail:?}"
+    );
 }
 
 #[test]

@@ -1856,13 +1856,33 @@ impl CompilerInputs {
         stamps: &crate::stamps::StampCache,
         editor: Option<&BTreeMap<PathBuf, String>>,
     ) -> bool {
+        self.holds_with_sources(
+            work,
+            target,
+            stamps,
+            editor,
+            &FingerprintedSources::default(),
+        )
+    }
+
+    fn holds_with_sources(
+        &self,
+        work: &Path,
+        target: &Path,
+        stamps: &crate::stamps::StampCache,
+        editor: Option<&BTreeMap<PathBuf, String>>,
+        sources: &FingerprintedSources<'_>,
+    ) -> bool {
         if self
             .location
             .is_some_and(|d| d != crate::overlay::location(work, target))
         {
             return false;
         }
-        for (guards, base) in [(&self.files, work), (&self.target, target)] {
+        for (guards, base, known) in [
+            (&self.files, work, Some(sources)),
+            (&self.target, target, None),
+        ] {
             for g in guards {
                 let path = base.join(&g.rel_path);
                 if base == target
@@ -1874,9 +1894,10 @@ impl CompilerInputs {
                     continue;
                 }
                 if editor.is_some_and(|bufs| bufs.contains_key(&path))
-                    || !g
-                        .current(&path, stamps)
-                        .is_ok_and(|digest| digest == g.digest)
+                    || !known.and_then(|s| s.matches_guard(g)).unwrap_or_else(|| {
+                        g.current(&path, stamps)
+                            .is_ok_and(|digest| digest == g.digest)
+                    })
                 {
                     crate::command::log(
                         "direct-input",
@@ -4500,9 +4521,68 @@ fn live_file_digest(
     digest_file_fast(&full, stamps)
 }
 
+/// The raw digest and the two observed attributes of one ordinary file.
+/// A compiler input, the unit fingerprint and a verdict's coverage list
+/// can all refer to the same source. Share an inspection only during the
+/// lookup for this plan, before any compiler runs.
+struct FingerprintedFile {
+    digest: Digest,
+    mode: u16,
+    links: u64,
+}
+
+#[derive(Default)]
+struct FingerprintedSources<'a> {
+    files: HashMap<&'a OsStr, FingerprintedFile>,
+}
+
+impl<'a> FingerprintedSources<'a> {
+    fn inspect(
+        &mut self,
+        work: &Path,
+        rel: &'a Path,
+        stamps: &crate::stamps::StampCache,
+        editor: &BTreeMap<PathBuf, String>,
+    ) -> Option<Digest> {
+        let path = work.join(rel);
+        if let Some(buf) = editor.get(&path) {
+            return Some(*blake3::hash(buf.as_bytes()).as_bytes());
+        }
+        // A link needs separate checks of its text and referent. Even
+        // identical bytes on disk cannot stand in for an editor buffer.
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() {
+            return meta.is_symlink().then(|| digest_file_fast(&path, stamps))?;
+        }
+        let digest = digest_stamped_file(&path, Stamp::of(&meta), stamps)?;
+        if self.files.len() < SourceDigests::MAX_SOURCES {
+            self.files.insert(
+                rel.as_os_str(),
+                FingerprintedFile {
+                    digest,
+                    mode: crate::observe::file_mode(&meta),
+                    links: meta.nlink(),
+                },
+            );
+        }
+        Some(digest)
+    }
+
+    fn matches_guard(&self, guard: &GuardFile) -> Option<bool> {
+        let file = self.files.get(guard.rel_path.as_os_str())?;
+        let digest = match guard.check {
+            GuardCheck::ObservedFile => guarded_file(file.digest, file.mode, file.links),
+            GuardCheck::Attributes => guarded_file([0; 32], file.mode, file.links),
+            _ => return None,
+        };
+        Some(guard.digest == Some(digest))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn diag_unit_fingerprint(
-    plan: &CheckPlan,
+fn diag_unit_fingerprint<'a>(
+    plan: &'a CheckPlan,
+    sources: &mut FingerprintedSources<'a>,
     workspace_root: &Path,
     effective_target: &Path,
     stamps: &crate::stamps::StampCache,
@@ -4574,7 +4654,7 @@ fn diag_unit_fingerprint(
     h.update(&(plan.sources.len() as u64).to_le_bytes());
     for src in &plan.sources {
         feed(&mut h, src.rel_path.as_os_str().as_bytes());
-        let d = live_file_digest(workspace_root, &src.rel_path, stamps, editor_buffers)?;
+        let d = sources.inspect(workspace_root, &src.rel_path, stamps, editor_buffers)?;
         h.update(&d);
     }
     h.update(&(plan.externs.len() as u64).to_le_bytes());
@@ -4651,6 +4731,7 @@ fn try_reuse_cached_rmeta(
     roots: (&Path, &Path),
     store: &Store,
     editor_buffers: &BTreeMap<PathBuf, String>,
+    sources: &FingerprintedSources<'_>,
 ) -> Option<Digest> {
     let (workspace_root, effective_target) = roots;
     let (meta, _) = DirectRecord::Metadata.load::<DiagRmetaMeta>(meta_path)?;
@@ -4660,11 +4741,12 @@ fn try_reuse_cached_rmeta(
         || meta
             .location
             .is_some_and(|loc| loc != crate::overlay::location(workspace_root, effective_target))
-        || !meta.observed.holds(
+        || !meta.observed.holds_with_sources(
             workspace_root,
             effective_target,
             store.stamps(),
             Some(editor_buffers),
+            sources,
         )
     {
         return None;
@@ -4839,6 +4921,7 @@ fn try_reuse_cached_verdict(
     source_label: &str,
     stamps: &crate::stamps::StampCache,
     editor_buffers: &BTreeMap<PathBuf, String>,
+    sources: &FingerprintedSources<'_>,
 ) -> Option<(bool, ParsedRustcDiags, Vec<PathBuf>)> {
     // Parse the original rustc bytes for this caller's paths and severity.
     let (verdict, stderr) = DirectRecord::Verdict.load::<DiagVerdict>(verdict_path)?;
@@ -4848,18 +4931,24 @@ fn try_reuse_cached_verdict(
             .location
             .is_some_and(|loc| loc != crate::overlay::location(workspace_root, effective_target))
         || verdict.dep_sources.is_empty()
-        || !verdict.observed.holds(
+        || !verdict.observed.holds_with_sources(
             workspace_root,
             effective_target,
             stamps,
             Some(editor_buffers),
+            sources,
         )
     {
         return None;
     }
     let mut covered = Vec::with_capacity(verdict.dep_sources.len());
     for (rel, expected_d) in &verdict.dep_sources {
-        if live_file_digest(workspace_root, rel, stamps, editor_buffers) != Some(*expected_d) {
+        let digest = sources
+            .files
+            .get(rel.as_os_str())
+            .map(|file| file.digest)
+            .or_else(|| live_file_digest(workspace_root, rel, stamps, editor_buffers));
+        if digest != Some(*expected_d) {
             return None;
         }
         covered.push(workspace_root.join(rel));
@@ -5585,6 +5674,9 @@ fn live_dependency_matches(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GuardFailure {
+    // The name still identifies a workspace artifact. Never let a plan
+    // that skipped its guards supply an answer.
+    OutsideSelection,
     Compiler,
     CargoEnvironment,
     Input(usize),
@@ -5697,8 +5789,15 @@ impl PlanLookup {
         root: &Path,
         now: u64,
         interest: PlanInterest<'_>,
+        remaining: &mut usize,
     ) -> Option<CheckPlan> {
-        let Some(plan) = CheckPlan::candidate(blob, key, root, interest) else {
+        let Some(plan) = crate::wire::decompress_record(blob, 16 << 20)
+            .ok()
+            .and_then(|raw| {
+                *remaining = remaining.saturating_sub(raw.len());
+                CheckPlan::decode_indexed_raw(&raw, key, root, interest)
+            })
+        else {
             self.rejected += 1;
             return None;
         };
@@ -5740,19 +5839,63 @@ fn lookup_workspace_plans(
         effective_target,
         want_clippy,
         editor_buffers,
-        None,
-        &|| None,
+        LookupScope::All,
+        &|| (None, None),
     )
 }
 
-fn lookup_candidates(
+// Use every candidate to find possible edges before checking any
+// source list. A changed or relocated variant can win a tie, so include
+// the dependencies of *all* variants of each reachable stem. The final
+// selection still uses Cargo's inventory and the normal guard checks.
+fn relevant_plans(
+    candidates: &[(CheckPlan, bool, bool)],
+    selection: Option<&Selection>,
+) -> Vec<bool> {
+    let Some(selection) = selection.filter(|s| !s.all && !s.packages.is_empty()) else {
+        return vec![true; candidates.len()];
+    };
+    let mut producers: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut stack = Vec::new();
+    for (idx, (plan, ..)) in candidates.iter().enumerate() {
+        producers.entry(&plan.produced_stem).or_default().push(idx);
+        if selection.packages.contains(&plan.package_name) {
+            stack.push(idx);
+        }
+    }
+    let mut relevant = vec![false; candidates.len()];
+    while let Some(idx) = stack.pop() {
+        if std::mem::replace(&mut relevant[idx], true) {
+            continue;
+        }
+        let plan = &candidates[idx].0;
+        for stem in plan.externs.iter().map(|dep| dep.stem.as_str()).chain(
+            plan.target_deps
+                .iter()
+                .filter_map(|dep| artifact_crate_name(&dep.rel_path).map(|(stem, _)| stem)),
+        ) {
+            if let Some(indices) = producers.remove(stem) {
+                stack.extend(indices);
+            }
+        }
+    }
+    relevant
+}
+
+enum LookupScope<'a> {
+    All,
+    Selected,
+    Upstream(&'a HashSet<String>),
+}
+
+fn lookup_candidates<'s>(
     store: &Store,
     workspace_root: &Path,
     effective_target: &Path,
     want_clippy: bool,
     editor_buffers: &BTreeMap<PathBuf, String>,
-    stems: Option<&HashSet<String>>,
-    requested: &dyn Fn() -> Option<Digest>,
+    scope: LookupScope<'_>,
+    requested: &dyn Fn() -> (Option<Digest>, Option<&'s Selection>),
 ) -> (Vec<LoadedPlan>, PlanLookup) {
     let now = now_secs();
     let stamps = store.stamps();
@@ -5777,29 +5920,19 @@ fn lookup_candidates(
         cache_source_stamps: editor_buffers.is_empty(),
         ..SharedGuards::default()
     };
-    // Rank while decoding so that the next variant can reuse the space
-    // occupied by a losing plan and its transitive dependencies.
     let mut metadata = LiveMetadata::default();
     let target_alias = Root::target(effective_target)
         .as_ref()
         .and_then(Root::alias_key);
-    let mut consider = |plan: CheckPlan, relocated: bool, metadata: &mut LiveMetadata| {
-        let guard_failure = if plan.target_alias == target_alias {
+    let mut consider = |plan: CheckPlan, relocated: bool, matched: bool, relevant: bool| {
+        let guard_failure = if !relevant {
+            Some(GuardFailure::OutsideSelection)
+        } else if plan.target_alias == target_alias {
             plan_guard_failure(&plan, workspace_root, stamps, relocated, Some(&mut shared))
         } else {
             Some(GuardFailure::CargoEnvironment)
         };
         let guards_valid = guard_failure.is_none();
-        // In a repository, a live artifact with no matching variant can
-        // recover a plan even when this candidate fails its guards.
-        let probe = git_dir.is_some() || (guards_valid && plan.produced_rmeta_digest.is_some());
-        let matched = probe
-            && metadata.matches(
-                plan.artifact_path(),
-                plan.produced_rmeta_digest,
-                effective_target,
-                stamps,
-            );
         let live_rmeta_matches = guards_valid && matched;
         let sources_match = guards_valid
             && !plan_sources_changed_cached(
@@ -5837,7 +5970,7 @@ fn lookup_candidates(
             && previous
                 .is_some_and(|p| p.guard_failure.is_none() && p.plan.selection != plan.selection)
         {
-            requested()
+            requested().0
         } else {
             None
         };
@@ -5881,7 +6014,34 @@ fn lookup_candidates(
             }
         }
     };
-    let interest = stems.map_or(PlanInterest::All, PlanInterest::Upstream);
+    // Hold at most one bounded batch while discovering upstream edges.
+    // Larger workspaces stream and rank all their plans as before.
+    let mut pending = Vec::new();
+    let (interest, mut remaining) = match scope {
+        LookupScope::All => (PlanInterest::All, 0),
+        LookupScope::Upstream(stems) => (PlanInterest::Upstream(stems), 0),
+        LookupScope::Selected => (PlanInterest::All, 16 << 20),
+    };
+    let mut submit =
+        |plan: CheckPlan, relocated: bool, metadata: &mut LiveMetadata, remaining: usize| {
+            // Even an unrelated plan can rescue a live artifact that outlasted
+            // a variant. Do that probe in encounter order, before filtering.
+            let matched = (git_dir.is_some() || plan.produced_rmeta_digest.is_some())
+                && metadata.matches(
+                    plan.artifact_path(),
+                    plan.produced_rmeta_digest,
+                    effective_target,
+                    stamps,
+                );
+            if remaining != 0 {
+                pending.push((plan, relocated, matched));
+            } else {
+                for (plan, relocated, matched) in pending.drain(..) {
+                    consider(plan, relocated, matched, true);
+                }
+                consider(plan, relocated, matched, true);
+            }
+        };
     let local = lookup.entries(
         store,
         &plan_ws_prefix_v2(workspace_root, want_clippy),
@@ -5889,14 +6049,16 @@ fn lookup_candidates(
     );
     lookup.local = local.len();
     for (key, blob) in local.into_iter().flatten() {
-        if let Some(plan) = lookup.decode(&blob, &key, workspace_root, now, interest) {
+        if let Some(plan) =
+            lookup.decode(&blob, &key, workspace_root, now, interest, &mut remaining)
+        {
             // A compiler writes one encoded record under both keys. A
             // local copy wins every tie, except that a relocated copy
             // may pass the guard for a missing gitignored Cargo.lock.
             if lock_hash.is_some() {
                 local_records.insert(blake3::hash(&blob));
             }
-            consider(plan, false, &mut metadata);
+            submit(plan, false, &mut metadata, remaining);
         }
     }
     if let Some(ref git_dir) = git_dir {
@@ -5919,11 +6081,11 @@ fn lookup_candidates(
         };
         lookup.repo = blobs.len();
         for (key, blob) in blobs.into_iter().flatten() {
-            if let Some(plan) = lookup.decode(&blob, &key, git_dir, now, interest) {
+            if let Some(plan) = lookup.decode(&blob, &key, git_dir, now, interest, &mut remaining) {
                 if workspace_root.join(&plan.crate_root).is_file()
                     && workspace_root.join(&plan.package_manifest).is_file()
                 {
-                    consider(plan, true, &mut metadata);
+                    submit(plan, true, &mut metadata, remaining);
                 } else {
                     lookup.absent += 1;
                 }
@@ -5941,8 +6103,17 @@ fn lookup_candidates(
                 && workspace_root.join(&plan.crate_root).is_file()
                 && workspace_root.join(&plan.package_manifest).is_file()
             {
-                consider(plan, true, &mut metadata);
+                // A recovered variant can introduce new dependency paths.
+                // Resume the streaming lookup before using its edges.
+                remaining = 0;
+                submit(plan, true, &mut metadata, remaining);
             }
+        }
+    }
+    if !pending.is_empty() {
+        let relevant = relevant_plans(&pending, requested().1);
+        for ((plan, relocated, matched), needed) in pending.into_iter().zip(relevant) {
+            consider(plan, relocated, matched, needed);
         }
     }
     (best.into_values().collect(), lookup)
@@ -7387,12 +7558,9 @@ fn try_direct_diag(
     // Ask Cargo for the live targets while validating a warm workspace.
     // A cold lookup may find nothing, so keep that query lazy.
     let inventory_result = std::sync::OnceLock::new();
-    let requested = || {
-        inventory_result
-            .get_or_init(inventory)
-            .as_ref()
-            .ok()
-            .and_then(|(_, selection, _, _)| *selection)
+    let requested = || match inventory_result.get_or_init(inventory) {
+        Ok((_, digest, query, _)) => (*digest, Some(query)),
+        Err(_) => (None, None),
     };
     let load = || {
         lookup_candidates(
@@ -7401,7 +7569,11 @@ fn try_direct_diag(
             &effective_target,
             want_clippy,
             editor_buffers,
-            None,
+            if workspace_all {
+                LookupScope::All
+            } else {
+                LookupScope::Selected
+            },
             &requested,
         )
     };
@@ -7477,8 +7649,8 @@ fn try_direct_diag(
                 &effective_target,
                 false,
                 editor_buffers,
-                Some(&wanted),
-                &|| None,
+                LookupScope::Upstream(&wanted),
+                &|| (None, None),
             );
             loaded.extend(upstream.into_iter().filter(|p| {
                 !p.plan.test_profile()
@@ -7996,6 +8168,9 @@ fn try_direct_diag(
     for &idx in &closure {
         if let Some(failure) = loaded[idx].guard_failure {
             return Ok(match failure {
+                GuardFailure::OutsideSelection => {
+                    DirectOutcome::fallback("additional upstream plan required")
+                }
                 GuardFailure::Compiler => DirectOutcome::fallback("compiler stamp changed"),
                 GuardFailure::CargoEnvironment => {
                     DirectOutcome::fallback("Cargo build environment changed")
@@ -8564,8 +8739,10 @@ fn try_direct_diag(
             } else {
                 &[]
             };
+            let mut sources = FingerprintedSources::default();
             let fp = diag_unit_fingerprint(
                 plan,
+                &mut sources,
                 workspace_root,
                 &effective_target,
                 stamps,
@@ -8600,6 +8777,7 @@ fn try_direct_diag(
                         (workspace_root, &effective_target),
                         store,
                         editor_buffers,
+                        &sources,
                     )
                     .or_else(|| {
                         if editor_overlay.is_some() {
@@ -8616,6 +8794,7 @@ fn try_direct_diag(
                             (workspace_root, &effective_target),
                             store,
                             editor_buffers,
+                            &sources,
                         )
                     });
                     let Some(rmeta_digest) = reused else {
@@ -8647,6 +8826,7 @@ fn try_direct_diag(
                         source_label,
                         stamps,
                         editor_buffers,
+                        &sources,
                     )
                     .or_else(|| {
                         if editor_overlay.is_some() {
@@ -8665,6 +8845,7 @@ fn try_direct_diag(
                             source_label,
                             stamps,
                             editor_buffers,
+                            &sources,
                         )
                     });
                     if let Some((success, parsed, covered)) = cached_verdict
@@ -11652,6 +11833,7 @@ mod tests {
                 (root, root),
                 &store,
                 &BTreeMap::new(),
+                &FingerprintedSources::default(),
             )
         };
         for _ in 0..2 {
@@ -11783,6 +11965,114 @@ mod tests {
     }
 
     #[test]
+    fn fingerprinted_sources_preserve_observed_attributes_and_exact_names() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = Store::at(root.join("cache")).unwrap();
+        let stamps = store.stamps();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let editor = BTreeMap::new();
+        let rel = Path::new("lib.rs");
+        let path = root.join(rel);
+        fs::write(&path, "source").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let digest = *blake3::hash(b"source").as_bytes();
+        let guard = |check| {
+            let mut g = GuardFile::observation(rel, check, None, None);
+            g.digest = g.current(&path, stamps).unwrap();
+            g
+        };
+        let file = guard(GuardCheck::ObservedFile);
+        let attrs = guard(GuardCheck::Attributes);
+        let inspect = || {
+            let mut sources = FingerprintedSources::default();
+            assert_eq!(sources.inspect(root, rel, stamps, &editor), Some(digest));
+            sources
+        };
+        let sources = inspect();
+        for g in [&file, &attrs] {
+            assert_eq!(sources.matches_guard(g), Some(true));
+            let mut other = g.clone();
+            other.rel_path = "./lib.rs".into();
+            assert_eq!(sources.matches_guard(&other), None);
+        }
+        assert_eq!(sources.matches_guard(&guard(GuardCheck::Contents)), None);
+        let checks = CompilerInputs {
+            files: vec![file.clone(), attrs.clone()],
+            ..Default::default()
+        };
+        assert!(checks.holds_with_sources(root, &target, stamps, None, &sources));
+        let target_checks = CompilerInputs {
+            target: vec![file.clone()],
+            ..Default::default()
+        };
+        assert!(!target_checks.holds_with_sources(root, &target, stamps, None, &sources));
+        let buffers = BTreeMap::from([(path.clone(), String::from("edit"))]);
+        let mut edited = FingerprintedSources::default();
+        assert_eq!(
+            edited.inspect(root, rel, stamps, &buffers),
+            Some(*blake3::hash(b"edit").as_bytes())
+        );
+        assert_eq!(edited.matches_guard(&file), None);
+        assert!(!checks.holds_with_sources(root, &target, stamps, Some(&buffers), &edited));
+
+        fs::hard_link(&path, root.join("alias")).unwrap();
+        assert_eq!(inspect().matches_guard(&file), Some(false));
+        fs::remove_file(root.join("alias")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(inspect().matches_guard(&attrs), Some(false));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&path, root.join("other")).unwrap();
+        symlink("other", &path).unwrap();
+        let linked = inspect();
+        assert_eq!(linked.matches_guard(&file), None);
+        assert!(!checks.holds_with_sources(root, &target, stamps, None, &linked));
+    }
+
+    #[test]
+    fn a_focused_lookup_includes_all_possible_upstream_variants() {
+        let new = |pkg: &str| {
+            let mut plan = example_plan(Path::new("root"));
+            plan.package_name = pkg.into();
+            plan.produced_stem = format!("lib{pkg}-0123456789abcdef");
+            plan
+        };
+        let mut app = new("app");
+        let middle = new("middle");
+        let mut other_middle = middle.clone();
+        let leaf = new("leaf");
+        app.externs.push(PlanExtern {
+            name: "alias".into(),
+            stem: middle.produced_stem.clone(),
+            target_rel: format!("deps/{}.rmeta", middle.produced_stem).into(),
+        });
+        other_middle.target_deps.push(TargetDep {
+            rel_path: format!("deps/{}.rlib", leaf.produced_stem).into(),
+            digest: [2; 32],
+            size: 0,
+            mode: 0o644,
+        });
+        let plans = [
+            (new("unrelated"), false, true),
+            (leaf, true, false),
+            (middle, false, true),
+            (app, false, true),
+            (other_middle, true, false),
+        ];
+        let mut selection = Selection::default();
+        selection.packages.insert("app".into());
+        assert_eq!(
+            relevant_plans(&plans, Some(&selection)),
+            [false, true, true, true, true]
+        );
+        selection.all = true;
+        assert_eq!(relevant_plans(&plans, Some(&selection)), [true; 5]);
+        assert_eq!(relevant_plans(&plans, None), [true; 5]);
+    }
+
+    #[test]
     fn direct_metadata_and_escaped_diagnostics_follow_the_original_target() {
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().join("work");
@@ -11827,6 +12117,7 @@ mod tests {
                 (&work, dir),
                 &store,
                 &BTreeMap::new(),
+                &FingerprintedSources::default(),
             )
         };
         assert_eq!(restore(&target), Some(recorded));
@@ -11868,6 +12159,7 @@ mod tests {
                 "test",
                 store.stamps(),
                 &BTreeMap::new(),
+                &FingerprintedSources::default(),
             )
         };
         assert!(lookup(&target).is_some());
@@ -13427,8 +13719,8 @@ mod tests {
                 &target,
                 false,
                 &empty_bufs,
-                Some(&HashSet::from([stem.to_owned()])),
-                &|| None,
+                LookupScope::Upstream(&HashSet::from([stem.to_owned()])),
+                &|| (None, None),
             )
             .0
         };

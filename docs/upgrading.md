@@ -1,5 +1,15 @@
 # Upgrading Jato
 
+## Named file checks, focused diagnostics and cache replacements in 0.22.145
+
+Earlier releases could miss a file check when a program passed a nonempty name to Linux `fstatat` or `statx` with `AT_EMPTY_PATH`. A test could keep passing after a file appeared. A build script or procedural macro could keep its previous answer.
+
+Jato now observes the name and retires older results and compiler plans that may lack that input. Expect extra work on the first build and diagnostic check. Keep your existing target and cache. Rerun any affected checks that were accepted by the previous version.
+
+A file or package check can skip validation of unrelated diagnostic plans. Jato follows all recorded dependency variants and verifies every plan it uses. Large selections may still scan the full workspace.
+
+The `Replaced` lines in `jato stats` break down removals by entry kind. In `jato stats --json`, each `churn` row has `superseded` and `superseded_bytes` for older entries displaced during publication, plus `retired` and `retired_bytes` for entries explicitly removed. The existing `evicted` and `evicted_bytes` fields count capacity evictions. An object shared by several entries counts only when the last reference goes away. These totals describe the cache charge. Filesystem space can change by a different amount.
+
 ## Package selections and compiler probes in 0.22.144
 
 After you check the workspace and then an individual package, Jato can retain both diagnostic plans even when the compiler produced identical files. Jato checks which packages Cargo selected before using a plan. The first check of a new combination can still need Cargo. Outside Git, Jato keeps up to eight selections per local target and compiler output stem.

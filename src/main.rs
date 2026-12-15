@@ -1525,6 +1525,13 @@ fn report(stats: &cas::Stats) -> String {
                 row.evicted, row.evicted_bytes, row.reasked_1h, row.published
             );
         }
+        if row.superseded > 0 || row.retired > 0 {
+            let _ = writeln!(
+                out,
+                "Replaced   {kind}  {} superseded ({} bytes), {} retired ({} bytes)",
+                row.superseded, row.superseded_bytes, row.retired, row.retired_bytes,
+            );
+        }
     }
     let _ = writeln!(
         out,

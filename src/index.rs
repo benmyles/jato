@@ -520,6 +520,13 @@ impl<'env> WriteGuard<'env> {
         assert!(self.can_append());
         if let Some((old_trim, old_capacity)) = self.timing.removals.take() {
             variants.elapsed += old_trim.elapsed;
+            if let Some(prior) = old_trim.by_kind {
+                if let Some(current) = &mut variants.by_kind {
+                    current.merge(&prior);
+                } else {
+                    variants.by_kind = Some(prior);
+                }
+            }
             variants.transferred += old_trim.transferred;
             variants.entries += old_trim.entries;
             variants.unlinks += old_trim.unlinks;
@@ -676,8 +683,17 @@ impl WriterTiming {
         micros(Counter::index_link_us, self.phases.link);
         micros(Counter::index_storage_us, self.phases.storage);
         if let Some((variants, capacity)) = &self.removals {
+            use crate::stamps::RemovalReason;
             if let Some(by_kind) = &capacity.by_kind {
-                by_kind.publish(stamps);
+                by_kind.publish(stamps, RemovalReason::Capacity);
+            }
+            if let Some(by_kind) = &variants.by_kind {
+                let cause = if self.operation == "retire" {
+                    RemovalReason::Retired
+                } else {
+                    RemovalReason::Superseded
+                };
+                by_kind.publish(stamps, cause);
             }
             let unlink = variants.unlink_time + capacity.unlink_time;
             // Each trim trace includes its post-commit unlinks. Split
@@ -1502,7 +1518,7 @@ fn remove_entry(
     tables: &Tables,
     key: &Digest,
     mut transferred: impl FnMut(&Digest) -> bool,
-    evictions: Option<&mut crate::stamps::Evictions>,
+    totals: Option<&mut crate::stamps::RemovalTotals>,
     mut orphan: impl FnMut(&Digest, &ObjectRow) -> Result<()>,
 ) -> Result<bool> {
     let Some(row) = rw.get(tables.entries, key)?.and_then(EntryRow::decode) else {
@@ -1576,8 +1592,8 @@ fn remove_entry(
     }
     add_counter(rw, tables, b"_entry_count", -1)?;
     add_counter(rw, tables, b"bytes", -(freed as i64))?;
-    if let Some(evictions) = evictions {
-        evictions.record(tag, freed);
+    if let Some(totals) = totals {
+        totals.record(tag, freed);
     }
     Ok(true)
 }
@@ -1798,7 +1814,7 @@ pub struct Removals {
     link_time: Duration,
     unlink_time: Duration,
     files: Option<Box<PendingUnlinks>>,
-    by_kind: Option<Box<crate::stamps::Evictions>>,
+    by_kind: Option<Box<crate::stamps::RemovalTotals>>,
 }
 
 impl Removals {
@@ -1824,7 +1840,7 @@ impl Removals {
             tables,
             key,
             transferred,
-            self.by_kind.as_deref_mut(),
+            Some(self.by_kind.get_or_insert_with(Box::default)),
             |digest, obj| {
                 let files = self.files.get_or_insert_with(|| {
                     Box::new(PendingUnlinks {
@@ -2195,7 +2211,6 @@ pub fn evict_entries(
         return Ok(result);
     }
     let before = used;
-    result.by_kind = Some(Box::default());
     while used > effective_target {
         let window = scan_eviction_batch(rw, tables, now_us, &mut result)?;
         let mut removed_any = false;
@@ -2454,8 +2469,16 @@ mod tests {
             for n in 0..16 {
                 pending.push(&[16 * i + n; 32], n % 2 == 0)?;
             }
+            let mut totals = crate::stamps::RemovalTotals::default();
+            let kind = if i == 0 {
+                "build script"
+            } else {
+                "Rust compiler"
+            };
+            totals.record(&[crate::stamps::producer_code(kind)], 100 + u64::from(i));
             wg.record_removals(
                 Removals {
+                    by_kind: Some(Box::new(totals)),
                     entries: 1,
                     unlinks: 16,
                     max_entry_unlinks: 16,
@@ -2478,6 +2501,14 @@ mod tests {
             (3, 48, 16)
         );
         assert_eq!(variants.files.as_ref().unwrap().records.len(), 48);
+        let stamps = crate::stamps::StampCache::open(dir)?;
+        wg.commit_synced(&env, &stamps)?;
+        let kinds = stamps.churn();
+        let scripts = &kinds["build script"];
+        let units = &kinds["Rust compiler"];
+        assert_eq!((scripts.superseded, scripts.superseded_bytes), (1, 100));
+        assert_eq!((units.superseded, units.superseded_bytes), (2, 203));
+        assert_eq!((units.evicted, units.retired), (0, 0));
         Ok(())
     }
 

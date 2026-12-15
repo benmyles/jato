@@ -1,5 +1,44 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.145
+
+### Named file checks
+
+Linux accepts a filename with `AT_EMPTY_PATH`. Jato skipped the call on the flag alone. A test that checked for an absent file returned its previous pass after the file appeared. This happened with both `fstatat` and `statx`, with library notes on and off. Observe the name before handling the empty case. Retire previous compiler, script, build, execution, plan and test records because they cannot say which probes were skipped.
+
+Verified 24 upgrades from 0.22.144 with build scripts, procedural macros and test binaries. Used empty and populated targets, ordinary paths and paths with spaces, script caching on and off, and default, kernel-only and packed runs. The upgraded binaries noticed each new file. Removing the files restored the expected successful results.
+
+On x86_64 Linux with 64 logical EPYC 9354 CPUs, Btrfs, rustc 1.100.1 and load 99–105, alternated Cargo with optimized 0.22.144 and 0.22.145 in a 32-module Git project. Used private targets and stores, one job, a nonincremental dev test build and eight edits after warm-up. Verified that Cargo ran both compilations and ran the resulting integration test after every edit. Median build times were 390 ms with Cargo, 521 ms with 0.22.144 and 526 ms with 0.22.145. This sample includes other host activity and does not isolate the cost of the extra metadata observations.
+
+In a separate 49-crate Git workspace, compared 507 files against a clean build after each of three changes. A backdated source edit, a build-script change and a manifest edit all matched. Also checked a second worktree with the commands in a different order and switched commits both ways.
+
+Built the real `aws-lc-sys` 0.47.0 dependency before and after upgrading. Both builds recorded. Checked the generated header and exercised source edits, undo and test execution. On a populated target, Cargo still had to validate the script that checked for absent paths before creating its headers. The repeated build kept all 14 compilations.
+
+### Focused diagnostics
+
+One package could pay for the guards and sources of every unrelated candidate in its workspace. Follow compiler arguments and observed target inputs through every upstream variant before checking guards. Preserve other names for local dependency detection. An unchecked plan cannot answer a request. Stream the full lookup if decoded plans reach 16 MiB or metadata recovery adds candidates.
+
+Use a regular source's fingerprint, mode and hard link count for the matching observations and coverage check of that one plan. Check symlinks, target inputs and editor buffers separately. A warm 13-package Git workspace with 20 modules per package needed 1,307 statx calls under strace, down from 1,874 on the same request before sharing these checks.
+
+On the same machine, paired two optimized binaries in separate Git workspaces with 65 libraries of 80 modules, private stores, incremental dev checks without debug information and two Cargo jobs each. After three warm-up steps, all 29 calls to `jato diag --json` stayed direct and caught three deliberate E0308 errors. Each pair started together for every step.
+
+| Median wall time in ms | Warm package (7) | Package edits (11) | Warm workspace (8) |
+| --- | ---: | ---: | ---: |
+| 0.22.144, load 97–105 | 164 | 132 | 179 |
+| 0.22.145 in that pair | 85 | 89 | 145 |
+| Cargo check, load 96–106 | 36 | 79 | 77 |
+| 0.22.145 in the Cargo pair | 20 | 93 | 152 |
+
+The initial workspace check in the Cargo pair took 1.73 s with Cargo and 23.59 s with Jato. Jato spent 6.79 s in index syncs including 4.60 s in the final publication. Its first direct workspace repeat spent 20.18 s running the dependency waves before the verdict cache was warm. These single sequences varied under concurrent filesystem load.
+
+### Cache replacements
+
+Report old variants and saved compiler sessions removed on publication separately from capacity evictions and explicit retirements. Count only committed removals and charge shared objects to the last reference. Keep the existing stamp and counter offsets. Verify grouped publication, rollback and a real state renewal across checkouts.
+
+The first Rust 1.89 suite stored all 13 compiler results in the simultaneous publication test but declined the whole build. Two observations of a temporary rustc directory disagreed. The refusal did not recur in 16 isolated runs or 24 instrumented runs alongside two other compiler tests. Kept the consistency check and the original assertion.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 412 unit tests, 465 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.144
 
 ### Alternating diagnostic selections

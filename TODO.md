@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- [x] Observe names passed to `fstatat` and `statx` with `AT_EMPTY_PATH`. Check passing tests, scripts and macros before and after a file appears.
+- [ ] Measure the extra cost of observing descriptor-only metadata calls. Keep the kernel and library paths equivalent when a filename accompanies the flag.
+- [x] Restrict focused diagnostic guard checks to candidates reachable through recorded upstream variants. Reject an unchecked plan if another edge needs it.
+- [x] Share a source inspection across one fingerprint, its observed inputs and verdict coverage. Preserve symlink, permission, editor and hard link checks.
+- [x] Count entries displaced by publication separately from capacity evictions and explicit retirements, including replaced compiler sessions.
+- [ ] Measure workspace plan lookup and verdict replay with a wide dependency graph. Bring cold startup and warm workspace checks closer to Cargo while retaining observed input checks.
+- [ ] Compare replacement bytes and capacity evictions by entry kind on a busy cache. Measure how often discarded variants would have been used again.
+- [ ] Reproduce the Rust 1.89 temporary directory conflict during simultaneous compiler publications. Track which process looked for the directory before another used it.
+
 - [x] Preserve distinct verified diagnostic selections across a compiler hit and a shared library stem. Check both diagnostics and exit status after editing shared sources.
 - [x] Count upstream plan fallbacks by their first missing edge, separately from checks for which Cargo is disabled.
 - [x] Retain a bounded set of selected plans without Git. Verify each local key and exercise replacement at the cap.

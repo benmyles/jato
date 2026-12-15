@@ -8665,7 +8665,18 @@ mod tests {
         assert_eq!(counts["index_unlinks"], 16);
         assert_eq!(counts["index_deferred_unlinks"], 16);
         assert_eq!(counts.get("index_unlink_us").copied().unwrap_or(0), 0);
+        let rows = store.stamps.churn();
+        let old = &rows["unknown"];
+        assert_eq!(old.superseded, 2);
+        assert!(old.superseded_bytes > 2 * ENTRY_OVERHEAD);
+        assert_eq!((old.retired, old.evicted), (0, 0));
+        let charge = store.stats(false)?.stored_bytes;
         store.retire(&key.unwrap());
+        let rows = store.stamps.churn();
+        let last = &rows["unknown"];
+        assert_eq!(last.superseded_bytes, old.superseded_bytes);
+        assert_eq!((last.retired, last.evicted), (1, 0));
+        assert_eq!(last.retired_bytes, charge);
         assert!(prior.iter().all(|p| !p.exists()));
         assert_eq!(store.stats(false)?.counters["index_deferred_unlinks"], 16);
         Ok(())
@@ -12186,7 +12197,24 @@ mod tests {
             Ok(wg)
         };
         drop(evict()?);
-        assert!(store.stamps.churn().values().all(|c| c.evicted == 0));
+        // Rollback of a grouped replacement must not report retirements.
+        let replace = || -> Result<_> {
+            let mut wg = WriteGuard::begin(&store.env, &store.dir, "publish")?;
+            for i in 0..3 {
+                let old = index::Removals::retire(&mut wg.tx, tables, &store.dir, &[i; 32])?;
+                assert_eq!(old.entries, 1);
+                wg.record_removals(old, Default::default());
+            }
+            Ok(wg)
+        };
+        drop(replace()?);
+        assert!(
+            store
+                .stamps
+                .churn()
+                .values()
+                .all(|c| c.evicted == 0 && c.superseded == 0 && c.retired == 0)
+        );
         evict()?.commit_synced(&store.env, &store.stamps)?;
         let kinds = store.stamps.churn();
         for (name, charged) in [
@@ -12196,6 +12224,8 @@ mod tests {
         ] {
             assert_eq!(kinds[name].evicted, 1);
             assert_eq!(kinds[name].evicted_bytes, charged);
+            assert_eq!(kinds[name].superseded_bytes, 0);
+            assert_eq!(kinds[name].retired_bytes, 0);
         }
         Ok(())
     }

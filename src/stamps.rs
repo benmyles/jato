@@ -301,9 +301,9 @@ pub(crate) fn producer_code(producer: &str) -> u8 {
 }
 
 #[derive(Default, Debug)]
-pub(crate) struct Evictions([(u64, u64); PRODUCERS.len()]);
+pub(crate) struct RemovalTotals([(u64, u64); PRODUCERS.len()]);
 
-impl Evictions {
+impl RemovalTotals {
     pub fn record(&mut self, tag: &[u8], bytes: u64) {
         let code = match tag {
             [code] if (*code as usize) < PRODUCERS.len() => *code as usize,
@@ -313,15 +313,46 @@ impl Evictions {
         self.0[code].1 += bytes;
     }
 
-    pub fn publish(&self, stamps: &StampCache) {
-        for (code, &(entries, bytes)) in self.0.iter().enumerate() {
-            if entries > 0 {
-                let start = churn_start(code);
-                stamps.add_counter(start + 2, entries);
-                stamps.add_counter(start + 3, bytes);
-            }
+    pub fn merge(&mut self, earlier: &Self) {
+        for (total, prior) in self.0.iter_mut().zip(&earlier.0) {
+            total.0 += prior.0;
+            total.1 += prior.1;
         }
     }
+
+    pub fn publish(&self, stamps: &StampCache, reason: RemovalReason) {
+        let header = stamps.header();
+        for (code, &(entries, bytes)) in self.0.iter().enumerate() {
+            if entries == 0 {
+                continue;
+            }
+            let group = &header.removals[code];
+            let (count, charge) = match reason {
+                RemovalReason::Capacity => {
+                    let start = churn_start(code);
+                    (&header.counters[start + 2], &header.counters[start + 3])
+                }
+                RemovalReason::Superseded => (&group.superseded, &group.superseded_bytes),
+                RemovalReason::Retired => (&group.retired, &group.retired_bytes),
+            };
+            count.fetch_add(entries, Ordering::Relaxed);
+            charge.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) enum RemovalReason {
+    Capacity,
+    Superseded,
+    Retired,
+}
+
+#[repr(C)]
+struct RemovalCounters {
+    superseded: AtomicU64,
+    superseded_bytes: AtomicU64,
+    retired: AtomicU64,
+    retired_bytes: AtomicU64,
 }
 
 #[derive(serde::Serialize)]
@@ -330,6 +361,10 @@ pub(crate) struct Churn {
     pub reasked_1h: u64,
     pub evicted: u64,
     pub evicted_bytes: u64,
+    pub superseded: u64,
+    pub superseded_bytes: u64,
+    pub retired: u64,
+    pub retired_bytes: u64,
 }
 
 #[cfg(test)]
@@ -583,6 +618,11 @@ struct WriterCounters {
     unlink_us: AtomicU64,
 }
 
+// Keep the first 17 writer groups in place. Reserve enough room for
+// more before the per-producer removal counters in the zeroed v3 page.
+const WRITER_SLOTS: usize = 24;
+const _: () = assert!(WRITERS.len() <= WRITER_SLOTS);
+
 #[repr(C)]
 struct Header {
     magic: AtomicU64,
@@ -593,12 +633,15 @@ struct Header {
     txns_since_sync: AtomicU64,
     /// Lock-free monotonic telemetry counters shared across all processes.
     counters: [AtomicU64; MAX_COUNTERS],
-    writers: [WriterCounters; WRITERS.len()],
+    writers: [WriterCounters; WRITER_SLOTS],
+    removals: [RemovalCounters; PRODUCERS.len()],
 }
 
 const _: () = assert!(std::mem::offset_of!(Header, counters) == 32);
 const _: () = assert!(std::mem::offset_of!(Header, writers) == 2112);
 const _: () = assert!(std::mem::size_of::<WriterCounters>() == 64);
+const _: () = assert!(std::mem::offset_of!(Header, removals) == 3648);
+const _: () = assert!(std::mem::size_of::<RemovalCounters>() == 32);
 const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
 
 type CacheRegKey = (u64, u64, String);
@@ -960,6 +1003,7 @@ impl StampCache {
             .map(|(code, &name)| {
                 let start = churn_start(code);
                 let read = |offset: usize| counters[start + offset].load(Ordering::Relaxed);
+                let group = &self.header().removals[code];
                 (
                     name,
                     Churn {
@@ -967,6 +1011,10 @@ impl StampCache {
                         reasked_1h: read(1),
                         evicted: read(2),
                         evicted_bytes: read(3),
+                        superseded: group.superseded.load(Ordering::Relaxed),
+                        superseded_bytes: group.superseded_bytes.load(Ordering::Relaxed),
+                        retired: group.retired.load(Ordering::Relaxed),
+                        retired_bytes: group.retired_bytes.load(Ordering::Relaxed),
                     },
                 )
             })
