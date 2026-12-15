@@ -80,6 +80,13 @@ impl WorkspaceUse {
         hash.update(&meta.dev().to_le_bytes());
         hash.update(&meta.ino().to_le_bytes());
         hash.update(work.as_os_str().as_encoded_bytes());
+        // Cargo cannot see process environment reads in procedural macros.
+        // After a declared value changes, even files whose times predate
+        // the last build need the same checks as a change of workspace.
+        let declared = crate::command::current_declared_env();
+        if let Some(key) = declared {
+            hash.update(&key);
+        }
         let id = *hash.finalize().as_bytes();
         match OpenOptions::new()
             .read(true)
@@ -101,7 +108,7 @@ impl WorkspaceUse {
             // private. A populated external target has no such indication.
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
-                    && (target.starts_with(work)
+                    && ((declared.is_none() && target.starts_with(work))
                         || crate::command::target_dir_is_empty(target)) =>
             {
                 Self::New(id)

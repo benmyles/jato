@@ -1081,7 +1081,8 @@ fn record_test(
         });
         manifest.which.push((name.as_bytes().to_vec(), found));
     }
-    // Record LD_LIBRARY_PATH using loader-equivalence semantics.
+    // The test recipe already includes the literal search path.
+    manifest.loader_only = true;
     let lib_var = crate::manifest::LIBRARY_PATH;
     let lib_val = req
         .env

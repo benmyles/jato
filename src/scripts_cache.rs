@@ -309,17 +309,8 @@ pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest)
         field(&mut hash, name.as_bytes());
         field(&mut hash, &roots.mark_os(value));
     }
-    if let Some(extra) = req.env.get(OsStr::new("JATO_KEY_ENV")) {
-        for name in extra.as_bytes().split(|b| *b == b',') {
-            if name.is_empty() {
-                continue;
-            }
-            field(&mut hash, name);
-            match req.env.get(OsStr::from_bytes(name)) {
-                Some(value) => field(&mut hash, &roots.mark_os(value)),
-                None => field(&mut hash, b"\0unset"),
-            }
-        }
+    if let Some(key) = command::declared_env_key(&req.env) {
+        field(&mut hash, &key);
     }
     field(&mut hash, &umask().to_le_bytes());
     *hash.finalize().as_bytes()
@@ -996,23 +987,22 @@ pub fn record(
         manifest.which.push((name.as_bytes().to_vec(), found));
     }
 
-    // Record LD_LIBRARY_PATH using loader-equivalence semantics, plus every
-    // `cargo:rerun-if-env-changed=<VAR>` variable the build script emitted.
+    // Cargo exposes the search list to scripts too. A script that
+    // declares it needs the string, even when the same libraries load.
     let lib_var = crate::manifest::LIBRARY_PATH;
-    let lib_val = req
-        .env
-        .get(OsStr::from_bytes(lib_var))
-        .map(|v| roots.mark_os(v).into_owned());
-    manifest.env.push((lib_var.to_vec(), lib_val));
-    for name in command::script_env_deps(stdout) {
-        if !manifest.env.iter().any(|(n, _)| *n == name) {
-            let value = req
-                .env
-                .get(OsStr::from_bytes(&name))
-                .map(|v| roots.mark_os(v).into_owned());
-            manifest.env.push((name, value));
-        }
+    let mut watched = command::script_env_deps(stdout);
+    manifest.loader_only = !watched.iter().any(|n| n == lib_var);
+    if manifest.loader_only {
+        watched.push(lib_var.to_vec());
     }
+    for name in watched {
+        let value = req
+            .env
+            .get(OsStr::from_bytes(&name))
+            .map(|v| roots.mark_os(v).into_owned());
+        manifest.env.push((name, value));
+    }
+    manifest.pin_watched_env(roots);
 
     // Record twins for files beside the workspace so checkout-adjacent files
     // cannot cross-contaminate.

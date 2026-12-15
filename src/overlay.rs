@@ -474,7 +474,11 @@ impl PackageMarker {
 
 pub(crate) fn hash_compiler_env(h: &mut blake3::Hasher, defaults: &[Vec<u8>]) {
     h.update(crate::command::DIRECT_PACKAGE_EPOCH);
+    crate::command::hash_direct_paths(h);
     h.update(&inherited().1);
+    if let Some(key) = crate::command::current_declared_env() {
+        h.update(&key);
+    }
     h.update(&(defaults.len() as u64).to_le_bytes());
     for name in defaults {
         crate::command::field(h, name);

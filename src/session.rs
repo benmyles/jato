@@ -363,6 +363,7 @@ enum Mode {
 
 struct Server {
     mode: Mode,
+    record_check_plans: bool,
     roots: Roots,
     /// The process Cargo was started in.
     cargo: u32,
@@ -806,6 +807,7 @@ impl Server {
         } else {
             Job::unit(request, self.roots.path(crate::roots::TARGET))
         };
+        job.record_check_plan = cargo && self.record_check_plans;
         let mut store = self.store();
         // Cargo opens RUSTC_WRAPPER again for each compiler. An install can
         // replace it while this supervisor is still running. Only ask our
@@ -1736,6 +1738,7 @@ fn prepare_session(
     // Escaped targets and targets with old unverified executables need
     // their fingerprints checked even in the original workspace.
     if only_if_verification_required
+        && !command::declares_env(&request.env)
         && (dirs.target.is_none() || roots.target.is_some())
         && !dirs.target.as_deref().is_some_and(|target| {
             let dir = canonical_target(target);
@@ -1922,7 +1925,7 @@ fn lock_target(
                 }
                 crate::why::build_event(
                     name,
-                    "checking Cargo freshness in a target shared between workspaces",
+                    "checking Cargo freshness in a target shared between workspaces or declared environments",
                 );
                 prepared.require_shared_target_checks();
                 None
@@ -1988,13 +1991,46 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     // Collect script and nested compiler observations for diagnostic plans
     // even when whole-build reuse is disabled.
     let disabled = std::env::var_os("JATO_WHOLE_BUILDS").is_some_and(|v| v == "0");
-    let only_verify = disabled
-        && !crate::subcommand(&cmd.get_args().map(OsStr::to_owned).collect::<Vec<_>>())
-            .is_some_and(|(_, sub)| matches!(sub, "check" | "c" | "clippy"));
+    let (units_only, only_verify) = if disabled {
+        let args: Vec<_> = cmd.get_args().map(OsStr::to_owned).collect();
+        match crate::subcommand(&args).map(|(_, sub)| sub) {
+            Some("build" | "b") => (true, false),
+            Some("check" | "c" | "clippy") => (false, false),
+            _ => (false, true),
+        }
+    } else {
+        (false, false)
+    };
     let Some(mut prepared) = prepare_session(&cmd, name, only_verify)? else {
         return command::passthrough(cmd);
     };
     let target_lock = lock_target(&mut prepared, name, begun)?;
+    // Record compiler plans in the parent even when Cargo itself is
+    // unwatched. Cargo can change the wrapper's library search list.
+    // Keep watching a first build in an external target as before:
+    // the observer can reuse scripts there and track nested compilers.
+    let first_external = target_lock.as_ref().is_some_and(|target| {
+        target.owner.is_some()
+            && prepared
+                .dirs
+                .work
+                .as_ref()
+                .is_some_and(|work| !target.canonical.starts_with(work))
+    });
+    if units_only
+        && !first_external
+        && !prepared.job.verify_target_units()
+        && !target_lock.as_ref().is_some_and(|t| t.unmarked)
+        && !learn_plans(target_lock.as_ref())
+    {
+        return supervise_unwatched(
+            cmd,
+            prepared.job,
+            prepared.store,
+            target_lock.as_ref(),
+            None,
+        );
+    }
     if disabled
         || target_lock.as_ref().is_some_and(|t| t.unmarked)
         || learn_plans(target_lock.as_ref())
@@ -2269,7 +2305,13 @@ fn supervise_unwatched(
             }
         };
     cmd.env("JATO_SESSION", &socket);
-    if let Some(target) = job.roots.path(crate::roots::TARGET) {
+    // When only compiler caching is requested, keep the stand-ins
+    // in PATH. Watching the script on its own strips them to avoid
+    // a nested observer, so the native compilers could never hit.
+    if (fresh_incremental.is_some()
+        || std::env::var_os("JATO_WHOLE_BUILDS").is_none_or(|v| v != "0"))
+        && let Some(target) = job.roots.path(crate::roots::TARGET)
+    {
         crate::scripts_cache::offer(&mut cmd, &store.dir, target);
     }
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
@@ -2290,6 +2332,7 @@ fn supervise_unwatched(
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let server = Arc::new(Server {
+        record_check_plans: crate::diag::can_record_plans(&job.request.args),
         mode: Mode::Unwatched {
             cargo_exe,
             fresh_incremental,
@@ -2793,7 +2836,10 @@ fn supervise_once(
                 verified: command::shared_guards(start.as_ref(), job.clippy_no_deps()),
             })
         } else if can_recheck
-            && (escaped || job.mixed_target.is_some() || (early && !job.test_build()))
+            && (escaped
+                || job.mixed_target.is_some()
+                || job.declares_env()
+                || (early && !job.test_build()))
         {
             let paths = command::shared_guards(start.as_ref(), job.clippy_no_deps());
             if matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))) {
@@ -2859,6 +2905,7 @@ fn supervise_once(
         .as_ref()
         .and_then(|s| s.prior_launch(&store, &job.roots));
     let server = Arc::new(Server {
+        record_check_plans: crate::diag::can_record_plans(&job.request.args),
         mode: Mode::Watched {
             scopes: session.scopes(),
             parts: Box::new(Mutex::new(Parts::starting_from(start))),

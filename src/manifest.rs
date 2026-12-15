@@ -441,6 +441,9 @@ pub struct Manifest {
     pub walks: Vec<Walk>,
     /// Environment variables the result depends on, with roots marked.
     pub env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The loader may find the same libraries on a different search
+    /// path. A program that also examined the string cannot use that rule.
+    pub loader_only: bool,
     /// Program names looked up on PATH, and where each was found.
     pub which: Vec<(Vec<u8>, Option<Place>)>,
     /// Roots whose location the outputs contain.
@@ -627,8 +630,23 @@ impl Manifest {
         self.removed.dedup();
     }
 
+    // Older readers interpreted these literally or skipped the .d file.
+    // Keep all ordinary manifests, including entries without any env reads.
+    fn needs_dep_info_epoch(&self) -> bool {
+        self.env
+            .iter()
+            .any(|(name, _)| memchr::memchr3(b'\\', b'\n', b'\r', name).is_some())
+            || self
+                .outputs
+                .iter()
+                .any(|out| out.size > 8 << 20 && out.path.extension() == Some(OsStr::new("d")))
+    }
+
     fn conditions(&self) -> Vec<u8> {
         let mut w = Writer(Vec::with_capacity(self.inputs.len() * 96));
+        if self.needs_dep_info_epoch() {
+            w.0.extend_from_slice(crate::command::DEP_INFO_ENV_EPOCH);
+        }
         w.number(self.inputs.len() as u64);
         for input in &self.inputs {
             w.path(input.root, &input.path);
@@ -682,6 +700,11 @@ impl Manifest {
         w.number(self.env.len() as u64);
         for (name, value) in &self.env {
             w.bytes(name);
+            // Older readers reject this non-optional tag. Old entries
+            // retain their exact comparison on an explicitly read value.
+            if self.loader_only && name == LIBRARY_PATH {
+                w.0.push(2);
+            }
             w.optional(value.as_deref());
         }
         w.number(self.which.len() as u64);
@@ -857,6 +880,7 @@ impl Manifest {
         let raw = crate::wire::decompress_record(stored, MAX_MANIFEST)?;
         if let Some(roots) = roots
             && raw.len() >= 16_384
+            && !raw.starts_with(crate::command::DEP_INFO_ENV_EPOCH)
             && let Some(why) = Self::check_pins_zero_alloc(&raw, recipe, expected, roots)?
         {
             return Ok(ReuseDecode::PinnedOut(why, raw));
@@ -868,6 +892,15 @@ impl Manifest {
         let tail = raw[out_end..].to_vec();
         m.unparsed_build_tail = tail.iter().any(|&b| b != 0);
         Ok(ReuseDecode::Core(Box::new(m), tail))
+    }
+
+    fn read_env<'a>(r: &mut Reader<'a>, name: &[u8]) -> Result<(Option<&'a [u8]>, bool)> {
+        let loader_only = r.0.first() == Some(&2);
+        if loader_only {
+            ensure!(name == LIBRARY_PATH, "invalid loader search path");
+            r.byte()?;
+        }
+        Ok((r.optional()?, loader_only))
     }
 
     /// Zero-allocation scan of a decompressed manifest to verify its key and
@@ -890,8 +923,8 @@ impl Manifest {
             let _ = State::decode(&mut r)?;
         }
         for _ in 0..r.count()? {
-            let _ = r.bytes()?;
-            let _ = r.optional()?;
+            let name = r.bytes()?;
+            let _ = Self::read_env(&mut r, name)?;
         }
         for _ in 0..r.count()? {
             let _ = r.bytes()?;
@@ -974,7 +1007,8 @@ impl Manifest {
     }
 
     fn decode_core_from_raw(raw: &[u8]) -> Result<(Self, usize, usize)> {
-        let mut r = Reader(raw);
+        let tagged = raw.strip_prefix(crate::command::DEP_INFO_ENV_EPOCH);
+        let mut r = Reader(tagged.unwrap_or(raw));
         let mut m = Manifest::default();
         let n_inputs = r.count()?;
         m.inputs.reserve(n_inputs.min(200_000));
@@ -991,7 +1025,15 @@ impl Manifest {
         }
         for _ in 0..r.count()? {
             let name = r.bytes()?.to_vec();
-            m.env.push((name, r.optional()?.map(<[u8]>::to_vec)));
+            let (value, loader_only) = Self::read_env(&mut r, &name)?;
+            if name == LIBRARY_PATH {
+                ensure!(
+                    !m.env.iter().any(|(n, _)| n == LIBRARY_PATH),
+                    "duplicate loader search path"
+                );
+                m.loader_only = loader_only;
+            }
+            m.env.push((name, value.map(<[u8]>::to_vec)));
         }
         for _ in 0..r.count()? {
             let name = r.bytes()?.to_vec();
@@ -1040,6 +1082,10 @@ impl Manifest {
                 encoding: Encoding::from_byte(r.byte()?)?,
             });
         }
+        ensure!(
+            tagged.is_some() == m.needs_dep_info_epoch(),
+            "unverified dep-info environment"
+        );
         for _ in 0..r.count()? {
             m.removed.push(r.path()?);
         }
@@ -1195,6 +1241,9 @@ pub struct Here<'a> {
     pub path: &'a [PathBuf],
     pub width: Option<u16>,
     pub ansi: bool,
+    /// Earlier compiler records always pinned paths read by env!, but
+    /// omitted pins for the loader's own search list.
+    pub compiler: bool,
     /// What each path was found to be, kept across the candidates of one
     /// lookup so no file is examined twice.
     seen: HashMap<PathBuf, Seen>,
@@ -1238,6 +1287,7 @@ impl<'a> Here<'a> {
             path,
             width,
             ansi,
+            compiler: false,
             seen: HashMap::new(),
         }
     }
@@ -1256,6 +1306,7 @@ impl<'a> Here<'a> {
             path,
             width,
             ansi,
+            compiler: false,
             seen: seen.0,
         }
     }
@@ -2374,6 +2425,29 @@ impl Manifest {
         self.settled_anywhere(here)
     }
 
+    /// A script can turn a watched path into a number or a hash. Preserve
+    /// its literal location even if no output contains the path as text.
+    pub fn pin_watched_env(&mut self, roots: &Roots) -> bool {
+        let mut any = false;
+        for (name, value) in &self.env {
+            if self.loader_only && name == LIBRARY_PATH {
+                continue;
+            }
+            let Some(value) = value else { continue };
+            for id in [WORK, crate::roots::TARGET] {
+                if crate::roots::marks_root(value, id)
+                    && let Some(path) = roots.path(id)
+                {
+                    any = true;
+                    if !self.pins.iter().any(|(known, _)| *known == id) {
+                        self.pins.push((id, path.to_owned()));
+                    }
+                }
+            }
+        }
+        any
+    }
+
     /// Whether this is where the result's output says it was made.
     pub fn placed(&self, roots: &Roots) -> Result<(), String> {
         for (root, recorded) in &self.pins {
@@ -2409,9 +2483,26 @@ impl Manifest {
             let variable = OsStr::from_bytes(name);
             let current = here.env.get(variable).map(|v| here.roots.mark_os(v));
             if current.as_deref() == recorded.as_deref() {
+                // Legacy script and whole-build records marked watched
+                // paths without pinning them. This check also applies
+                // when selecting the portable parts of an earlier build.
+                if !(name == LIBRARY_PATH && (self.loader_only || here.compiler))
+                    && let Some(value) = recorded
+                    && [WORK, crate::roots::TARGET].into_iter().any(|id| {
+                        crate::roots::marks_root(value, id)
+                            && !self.pins.iter().any(|(known, path)| {
+                                *known == id && Some(path.as_path()) == here.roots.path(id)
+                            })
+                    })
+                {
+                    return Err(format!(
+                        "the environment variable {} needs its original location",
+                        variable.to_string_lossy()
+                    ));
+                }
                 continue;
             }
-            if name == LIBRARY_PATH {
+            if name == LIBRARY_PATH && self.loader_only {
                 self.libraries_found_alike(recorded.as_deref(), here)?;
                 continue;
             }
@@ -2850,6 +2941,70 @@ mod tests {
     }
 
     #[test]
+    fn loader_only_paths_and_watched_strings_have_distinct_keys() {
+        use crate::roots::{Root, TARGET};
+        let recipe = [41; 32];
+        let roots = Roots {
+            work: Some(Root::at("/repo".into())),
+            target: Some(Root::at("/target".into())),
+        };
+        let dir = OsStr::new("/target/lib:/repo/native");
+        let marked = roots.mark_os(dir).into_owned();
+        let name = OsStr::from_bytes(LIBRARY_PATH);
+        let env: Env = [(name.to_owned(), dir.to_owned())].into_iter().collect();
+        let mut here = Here::new(&roots, &env, &[], None, false);
+        let mut m = Manifest {
+            env: vec![(LIBRARY_PATH.to_vec(), Some(marked.clone()))],
+            ..Manifest::default()
+        };
+        let (legacy, bytes) = m.encode_with_key(&recipe).unwrap();
+        let old = Manifest::decode_verified(&bytes, &recipe, &legacy).unwrap();
+        assert!(old.settled(&mut here).is_err());
+        // Compiler dep-info has had literal guards since before this
+        // format. Its old implicit search list is safe on an exact match.
+        here.compiler = true;
+        assert!(old.settled(&mut here).is_ok());
+        here.compiler = false;
+        m.loader_only = true;
+        assert!(!m.pin_watched_env(&roots));
+        let (key, bytes) = m.encode_with_key(&recipe).unwrap();
+        assert_ne!(key, legacy);
+        let raw = crate::wire::decompress_record(&bytes, MAX_MANIFEST).unwrap();
+        assert!(
+            Manifest::check_pins_zero_alloc(&raw, &recipe, &key, &roots)
+                .unwrap()
+                .is_none()
+        );
+        let loaded = Manifest::decode_verified(&bytes, &recipe, &key).unwrap();
+        assert!(loaded.loader_only);
+        assert!(loaded.settled(&mut here).is_ok());
+        assert!(Manifest::decode_verified(&bytes, &recipe, &legacy).is_err());
+        m.loader_only = false;
+        assert!(m.pin_watched_env(&roots));
+        assert!(m.settled(&mut here).is_ok());
+        let other = Roots {
+            work: Some(Root::at("/repo".into())),
+            target: Some(Root::at("/other".into())),
+        };
+        let changed: Env = [(name.to_owned(), "/other/lib:/repo/native".into())]
+            .into_iter()
+            .collect();
+        let mut moved = Here::new(&other, &changed, &[], None, false);
+        assert!(m.settled_anywhere(&mut moved).is_err());
+        assert!(loaded.settled(&mut moved).is_ok());
+        m.pins.retain(|(id, _)| *id != TARGET);
+        assert!(m.settled_anywhere(&mut here).is_err());
+        m.env = vec![(b"WATCHED".to_vec(), Some(marked))];
+        let literal: Env = [("WATCHED".into(), dir.to_owned())].into_iter().collect();
+        here = Here::new(&roots, &literal, &[], None, false);
+        assert!(m.settled(&mut here).is_err());
+        assert!(m.pin_watched_env(&roots));
+        assert!(m.settled(&mut here).is_ok());
+        assert!(Manifest::read_env(&mut Reader(&[2, 0]), b"WATCHED").is_err());
+        assert!(Manifest::read_env(&mut Reader(&[2, 2]), LIBRARY_PATH).is_err());
+    }
+
+    #[test]
     fn a_library_path_is_known_by_what_the_loader_finds_along_it() {
         use crate::roots::{ABSOLUTE, Root, TARGET};
         let temp = tempfile::tempdir().unwrap();
@@ -3098,6 +3253,7 @@ mod tests {
                     state: State::Update([2; 32], 0o600, 1),
                 },
             ],
+            loader_only: false,
             env: vec![(b"B".to_vec(), None), (b"A".to_vec(), Some(b"1".to_vec()))],
             which: vec![(b"cc".to_vec(), Some((0, "/usr/bin/cc".into())))],
             pins: vec![(1, "/home/a/ws".into())],
@@ -3381,6 +3537,51 @@ mod tests {
                 .stale_parts(&[other(7)], false)
                 .map_err(|(at, _)| at),
             Err(7)
+        );
+    }
+
+    #[test]
+    fn dep_info_epoch_rejects_older_unguarded_records_on_both_paths() {
+        let recipe = [19u8; 32];
+        for name in [None, Some(b"X\\n".to_vec()), Some(b"X\n".to_vec())] {
+            let mut m = Manifest::default();
+            if let Some(name) = name {
+                m.env.push((name, None));
+            } else {
+                m.outputs.push(Output {
+                    root: 2,
+                    path: "file.d".into(),
+                    size: (8 << 20) + 1,
+                    mode: 0o644,
+                    encoding: Encoding::Raw,
+                    digest: [4; 32],
+                });
+            }
+            let (key, stored) = m.encode_with_key(&recipe).unwrap();
+            let raw = crate::wire::decompress_record(&stored, MAX_MANIFEST).unwrap();
+            let before = raw
+                .strip_prefix(crate::command::DEP_INFO_ENV_EPOCH)
+                .unwrap();
+            let cond = m.conditions();
+            let old_key = m.key_from_conditions(
+                &recipe,
+                cond.strip_prefix(crate::command::DEP_INFO_ENV_EPOCH)
+                    .unwrap(),
+            );
+            let older = zstd::bulk::compress(before, 1).unwrap();
+            assert!(Manifest::decode_verified(&older, &recipe, &old_key).is_err());
+            assert!(Manifest::decode_for_reuse(&older, &recipe, &old_key, None).is_err());
+            assert!(Manifest::decode_verified(&stored, &recipe, &key).is_ok());
+            assert!(matches!(
+                Manifest::decode_for_reuse(&stored, &recipe, &key, None),
+                Ok(ReuseDecode::Core(..))
+            ));
+        }
+        let normal = Manifest::default();
+        assert!(
+            !normal
+                .conditions()
+                .starts_with(crate::command::DEP_INFO_ENV_EPOCH)
         );
     }
 

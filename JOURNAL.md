@@ -1,5 +1,31 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.135
+
+An unchanged procedural macro read a declared variable and compiled its length into an executable. Eight of 14 builds returned the previous length after changing target or value. Hash the literal names and values for declared compiler variables, guard whole builds and target history with their locations, and ask Cargo to recheck a populated target when the declaration changes. The same sequence passed with whole builds on and off. A direct diagnostic with a changed value reached Cargo and caught the array length error.
+
+A backslash or newline in an environment name left the compiler watching the wrong variable. A 13,963,764-byte dependency file skipped the check entirely. Read the whole file through a bounded buffer and unescape names. Decline recording for unsupported records, oversized comments, files over 64 MiB or a file that changes while read. Version affected manifest conditions independently so ordinary builds keep their results.
+
+A build script used the length of a watched path. Moving the path with the checkout or target returned the old length in five of 24 builds. Pin both roots for script and whole-build inputs and refuse earlier entries missing those guards. Distinguish the loader’s implicit search list from a compiler or script reading the same variable as data. Two empty directories loaded identical libraries, yet changing their names left three stale results in 18 builds.
+
+Two direct modes also compiled edited sources with their previous search paths. In one fixture, seven of 72 checks returned the wrong result across direct diagnostics, tests, Jato checks and a plain Cargo control. Include the caller’s search paths and home directory in the direct plan and result keys. All three sequences passed after the changes.
+
+A fresh target could still pick up a stale executable. Lookup rejected the requested build, then a second search seeded Cargo from a different command with the old search path. Check the caller’s library path on those records too. Retire old whole-build records and target histories because a stale seed can have been recorded again.
+
+The compiler wrapper removes the C tool directory Jato prepends to Cargo’s PATH. Comparing the two strings lost the dependency of a source reading PATH. Both an in-place hit and an empty-target restore printed the value from the first build. Check PATH when a compiler reads it and keep caller values that another crate overrides.
+
+The PATH probe then passed with both empty and populated targets. Plain Cargo 1.100.1 also kept the previous LD_LIBRARY_PATH in a populated target when no source changed. With whole builds disabled Cargo made the same decision before invoking any compiler. With whole builds enabled Jato verified the new value and rebuilt.
+
+A leaf build script overrode a variable used by the app. Both a warm build and an empty-target restore returned the earlier app value. All six combinations agreed with plain Cargo after preserving the caller’s dependency. Declaring LD_LIBRARY_PATH explicitly also refreshed the populated target in the delegated case.
+
+A Cargo configuration supplied a declared macro input absent from the shell. Nine of 30 builds printed the old length after changing the configuration. Recheck populated targets and avoid seeding from another command for declared inputs. All 30 passed. On Rust 1.89, Cargo’s own library path additions hid a usable diagnostic plan. Record the caller’s environment in the parent even for a build with whole builds disabled.
+
+Plain diagnostics missed a type error after a successful check or build with a temporary configuration, a feature switch or a release profile. Only learn diagnostic plans when the supervisor recognizes a compatible Cargo invocation and Cargo started the compiler. Skip learning on unsupported options even when the compiler result comes from cache.
+
+The compiler-only build supervisor initially watched a script separately. That hid the native compiler wrappers, so the next check missed the compiled C object. Keep compiler wrappers active for ordinary builds and preserve observation of a new external target. The build-to-check and check-to-build cases both hit again.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 381 unit tests, 424 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-14 · Jato 0.22.134
 
 A changed test can introduce an environment read that embeds no path in the final binary. Keep the result local when the new dependency information, observed inputs, diagnostics or output require its original roots. A negative path scan returns one false flag per root. Reading that list as a match for every test had disabled reuse of portable edits in another worktree.

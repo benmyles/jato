@@ -1114,6 +1114,268 @@ fn another_target_directory_and_another_checkout_share_results() {
 }
 
 #[test]
+fn a_script_can_fold_the_location_of_a_watched_variable() {
+    if !observes() {
+        return;
+    }
+    for (whole, scripts) in [("1", "0"), ("0", "1"), ("1", "1")] {
+        let p = Project::whole();
+        let first = &p.root;
+        let other = p.temp.path().join("longer checkout");
+        for root in [first, &other] {
+            write(
+                root.join("Cargo.toml"),
+                "[package]\nname='watched'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            write(
+                root.join("build.rs"),
+                r#"fn main() {
+                println!("cargo:rerun-if-env-changed=WATCHED_LOCATION");
+                println!("cargo:rerun-if-changed=build.rs");
+                println!("cargo:rustc-env=LENGTH={}",std::env::var_os("WATCHED_LOCATION").unwrap().len());
+            }"#,
+            );
+            write(
+                root.join("src/main.rs"),
+                r#"fn main(){print!("{}",env!("LENGTH"));}"#,
+            );
+        }
+        success(p.command_in(first).args(["cargo", "generate-lockfile"]));
+        fs::copy(first.join("Cargo.lock"), other.join("Cargo.lock")).unwrap();
+        let run = |root: &Path, target: &Path| {
+            let location = std::env::join_paths([root, target]).unwrap();
+            success(
+                p.command_in(root)
+                    .env("JATO_WHOLE_BUILDS", whole)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("CARGO_TARGET_DIR", target)
+                    .env("WATCHED_LOCATION", &location)
+                    .args(["build", "-q"]),
+            );
+            let out = success(&mut Command::new(target.join("debug/watched")));
+            assert_eq!(
+                out.stdout,
+                location.len().to_string().as_bytes(),
+                "{whole} {scripts} {target:?}"
+            );
+        };
+        let a = p.temp.path().join("first");
+        let b = p.temp.path().join("second target");
+        run(first, &a);
+        run(first, &b);
+        fs::rename(&b, p.temp.path().join("previous")).unwrap();
+        run(&other, &b);
+        run(&other, &b);
+    }
+}
+
+#[test]
+fn a_watched_loader_search_list_is_also_a_literal_input() {
+    if !observes() {
+        return;
+    }
+    for script in [false, true] {
+        for whole in ["0", "1"] {
+            let p = Project::whole();
+            write(
+                p.root.join("Cargo.toml"),
+                "[package]\nname='watched'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            let src = if script {
+                write(
+                    p.root.join("build.rs"),
+                    r#"fn main(){
+                    println!("cargo:rerun-if-env-changed=LD_LIBRARY_PATH");
+                    println!("cargo:rerun-if-changed=build.rs");
+                    println!("cargo:rustc-env=PROBE={}",std::env::var("LD_LIBRARY_PATH").unwrap().contains("jato_second_empty_dir"));
+                }"#,
+                );
+                r#"fn main(){print!("{}",env!("PROBE"));}"#
+            } else {
+                r#"fn main(){print!("{}",env!("LD_LIBRARY_PATH").contains("jato_second_empty_dir"));}"#
+            };
+            write(p.root.join("src/main.rs"), src);
+            success(p.command().args(["cargo", "generate-lockfile"]));
+            let target = p.root.join("target");
+            for (i, name) in [
+                "jato_first_empty_dir",
+                "jato_second_empty_dir",
+                "jato_first_empty_dir",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let dir = p.temp.path().join(name);
+                fs::create_dir_all(&dir).unwrap();
+                let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+                let path = std::env::join_paths(
+                    std::iter::once(dir).chain(std::env::split_paths(&inherited)),
+                )
+                .unwrap();
+                success(
+                    p.command()
+                        .env("JATO_WHOLE_BUILDS", whole)
+                        .env("JATO_CACHE_SCRIPTS", "1")
+                        .env("LD_LIBRARY_PATH", path)
+                        .args(["build", "-q"]),
+                );
+                let out = success(&mut Command::new(target.join("debug/watched")));
+                assert_eq!(
+                    out.stdout,
+                    (i == 1).to_string().as_bytes(),
+                    "script={script} whole={whole} step={i}"
+                );
+                fs::rename(&target, p.temp.path().join(format!("old-{i}"))).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_build_tracks_literal_path_after_removing_tool_stand_ins() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='search'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("PATH").contains("jato_new_search_dir"));}"#,
+    );
+    success(p.command().args(["cargo", "generate-lockfile"]));
+    let target = p.root.join("target");
+    let inherited = std::env::var_os("PATH").unwrap();
+    for (step, changed) in [false, true, false, true].into_iter().enumerate() {
+        let name = if changed {
+            "jato_new_search_dir"
+        } else {
+            "jato_first_search_dir"
+        };
+        let dir = p.temp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let path =
+            std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&inherited)))
+                .unwrap();
+        success(
+            p.command()
+                .env("PATH", path)
+                .env("JATO_TOOLS", "1")
+                .args(["build", "-q"]),
+        );
+        let out = success(&mut Command::new(target.join("debug/search")));
+        assert_eq!(out.stdout, changed.to_string().as_bytes(), "step={step}");
+        if step == 1 {
+            fs::rename(&target, p.temp.path().join("old-target")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_script_override_cannot_hide_another_crates_caller_variable() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("leaf/build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=MIXED=script");
+        }"#,
+    );
+    write(
+        p.root.join("leaf/src/lib.rs"),
+        r#"pub fn data() -> &'static str { env!("MIXED") }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {print!("{}/{}",env!("MIXED"),leaf::data());}"#,
+    );
+    success(p.command().args(["cargo", "generate-lockfile"]));
+    let target = p.root.join("target");
+    for (step, value) in ["a", "b", "c", "a"].into_iter().enumerate() {
+        success(p.command().env("MIXED", value).args(["build", "-q"]));
+        let out = success(&mut Command::new(target.join("debug/app")));
+        assert_eq!(
+            out.stdout,
+            format!("{value}/script").as_bytes(),
+            "step={step}"
+        );
+        if step == 1 {
+            fs::rename(&target, p.temp.path().join("old-target")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn edited_direct_targets_use_the_current_search_paths() {
+    if !observes() {
+        return;
+    }
+    for name in ["LD_LIBRARY_PATH", "PATH"] {
+        for diag in [false, true] {
+            let p = Project::whole();
+            write(
+                p.root.join("Cargo.toml"),
+                "[package]\nname='search'\nversion='0.1.0'\nedition='2021'\nautobins=false\n",
+            );
+            let src = r#"const V:&[u8]=env!("SEARCH_LIST").as_bytes();
+const fn changed() -> bool {
+    let needle=b"jato_search_changed";
+    let mut i=0;
+    while i+needle.len() <= V.len() {
+        let mut j=0;
+        while j<needle.len() && V[i+j]==needle[j] { j+=1; }
+        if j==needle.len() { return true }
+        i+=1;
+    }
+    false
+}
+const _:()=assert!(!changed(),"changed list");
+#[test] fn check_list(){assert!(!changed());}
+"#
+            .replace("SEARCH_LIST", name);
+            let run = |dir: &str, edit: u8| {
+                write(p.root.join("src/lib.rs"), &format!("{src}// {edit}\n"));
+                let marker = p.temp.path().join(dir);
+                fs::create_dir_all(&marker).unwrap();
+                let inherited = std::env::var_os(name).unwrap_or_default();
+                let path = std::env::join_paths(
+                    std::iter::once(marker).chain(std::env::split_paths(&inherited)),
+                )
+                .unwrap();
+                let mut cmd = p.command();
+                cmd.env(name, path)
+                    .env("JATO_CACHE_TESTS", "0")
+                    .env("JATO_DIRECT_TEST", "1")
+                    .env("JATO_DIRECT_EXEC", "1");
+                if diag {
+                    cmd.args(["diag", "--json", "-p", "search"]);
+                } else {
+                    cmd.args(["test", "-q", "-p", "search", "--lib", "check_list"]);
+                }
+                cmd.output().unwrap()
+            };
+            let ok = run("first", 0);
+            assert!(ok.status.success(), "{ok:?}");
+            let change = run("jato_search_changed", 1);
+            assert!(
+                !change.status.success()
+                    && [&change.stdout[..], &change.stderr[..]]
+                        .into_iter()
+                        .any(|bytes| String::from_utf8_lossy(bytes).contains("changed list")),
+                "{name} {diag} {change:?}"
+            );
+            let back = run("first", 2);
+            assert!(back.status.success(), "{back:?}");
+        }
+    }
+}
+
+#[test]
 fn folded_compiler_environment_paths_follow_both_roots() {
     if !observes() {
         return;
@@ -7310,6 +7572,7 @@ fn what_a_build_script_compiled_for_a_check_is_there_for_a_build() {
     let q = Project::new();
     compile_c(&q.root);
     q.run(&["build"]);
+    assert_eq!(q.count("tool_stored"), 1, "{}", q.stats());
     success(
         q.command()
             .env("CARGO_TARGET_DIR", q.temp.path().join("checked"))
@@ -9172,6 +9435,190 @@ fn what_a_proc_macro_reads_is_an_input_of_the_crate_using_it() {
 }
 
 #[test]
+fn compiler_environment_names_are_checked_after_unescaping() {
+    if !observes() {
+        return;
+    }
+    for whole in ["0", "1"] {
+        let p = Project::new();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='variables'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){
+            print!("{}:{}:{}",env!("BUILD\\VAR"),env!("BUILD\nVAR"),env!("BUILD\rVAR"));
+        }"#,
+        );
+        for (slash, newline, cr) in [
+            ("a", "b", "c"),
+            ("a", "z", "c"),
+            ("x", "z", "c"),
+            ("x", "z", "y"),
+            ("a", "b", "c"),
+        ] {
+            p.clean();
+            success(
+                p.command()
+                    .env("JATO_WHOLE_BUILDS", whole)
+                    .env("BUILD\\VAR", slash)
+                    .env("BUILD\nVAR", newline)
+                    .env("BUILD\rVAR", cr)
+                    .args(["build", "-q"]),
+            );
+            let out = success(&mut Command::new(p.root.join("target/debug/variables")));
+            assert_eq!(
+                out.stdout,
+                format!("{slash}:{newline}:{cr}").as_bytes(),
+                "whole={whole}"
+            );
+        }
+        assert!(p.hits() + p.count("build_hit") > 0, "{}", p.stats());
+    }
+}
+
+#[test]
+fn large_dependency_lists_still_check_each_compiler_variable() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='many'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    // Real rustc lists each file beside its outputs and in its own rule.
+    // Leave a var after the long prerequisite lines, beyond the old 8 MiB
+    // whole-file read limit, with the same target root on every attempt.
+    let folder = (0..11)
+        .map(|_| "p".repeat(240))
+        .collect::<Vec<_>>()
+        .join("/");
+    let dir = p.root.join("src").join(&folder);
+    fs::create_dir_all(&dir).unwrap();
+    let mut source = String::new();
+    for i in 0..1650 {
+        fs::write(dir.join(i.to_string()), "").unwrap();
+        source.push_str(&format!(
+            "const _: &str = include_str!(\"{folder}/{i}\");\n"
+        ));
+    }
+    source.push_str("fn main(){print!(\"{}\",env!(\"LEAF_ENV\"));}\n");
+    write(p.root.join("src/main.rs"), &source);
+    for value in ["first", "second", "first"] {
+        p.clean();
+        success(p.command().env("LEAF_ENV", value).args(["build", "-q"]));
+        let out = success(&mut Command::new(p.root.join("target/debug/many")));
+        assert_eq!(out.stdout, value.as_bytes());
+    }
+    assert_eq!(p.hits(), 1, "{}", p.stats());
+}
+
+#[test]
+fn a_declared_compiler_variable_keeps_the_exact_path_spelling() {
+    if !observes() {
+        return;
+    }
+    for whole in ["0", "1"] {
+        let p = Project::whole();
+        add_macros(&p.root);
+        write(
+            p.root.join("macros/src/lib.rs"),
+            r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn width(_:TokenStream) -> TokenStream {
+    std::env::var_os("MACRO_SETTING").unwrap().len().to_string().parse().unwrap()
+}"#,
+        );
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() { println!("{}", macros::width!()); }"#,
+        );
+        // No path survives in the executable. The number still depends on it.
+        for (name, suffix) in [
+            ("one", "file"),
+            ("a longer target", "file"),
+            ("one", "file"),
+            ("one", "different spelling"),
+            ("one", "different spelling"),
+            ("one", "file"),
+        ] {
+            let target = p.temp.path().join(name);
+            let setting = target.join(suffix);
+            success(
+                p.command()
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("JATO_WHOLE_BUILDS", whole)
+                    .env("JATO_KEY_ENV", "MACRO_SETTING")
+                    .env("MACRO_SETTING", &setting)
+                    .args(["build", "-q"]),
+            );
+            let out = success(&mut Command::new(target.join("debug/app")));
+            assert_eq!(
+                out.stdout,
+                format!("{}\n", setting.as_os_str().len()).as_bytes(),
+                "whole={whole}, target={name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_declared_compiler_variable_can_come_from_cargo_configuration() {
+    if !observes() {
+        return;
+    }
+    for whole in ["0", "1"] {
+        let p = Project::whole();
+        add_macros(&p.root);
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main() { print!("{}", macros::setting!()); }"#,
+        );
+        let set = |value: &str| {
+            write(
+                p.root.join(".cargo/config.toml"),
+                &format!("[env]\nMACRO_SETTING='{value}'\n"),
+            )
+        };
+        let build = |expected: &str, extra: &[&str]| {
+            success(
+                p.command()
+                    .env("JATO_WHOLE_BUILDS", whole)
+                    .env("JATO_KEY_ENV", "MACRO_SETTING")
+                    .env_remove("MACRO_SETTING")
+                    .args(["build", "-q"])
+                    .args(extra),
+            );
+            let out = success(&mut Command::new(p.root.join("target/debug/app")));
+            assert_eq!(
+                out.stdout,
+                expected.as_bytes(),
+                "whole={whole}, extra={extra:?}"
+            );
+        };
+        set("first");
+        build("first", &[]);
+        set("revised");
+        build("revised", &[]);
+        // The next two builds have identical sources, configuration files,
+        // target, and shell. Only Cargo knows the new compiler environment.
+        build("cli", &["--config", "env.MACRO_SETTING='cli'"]);
+        build("second", &["--config", "env.MACRO_SETTING='second'"]);
+        build("revised", &[]);
+    }
+}
+
+#[test]
 fn a_variable_a_proc_macro_reads_can_be_declared() {
     if !observes() {
         return;
@@ -9201,8 +9648,10 @@ fn a_variable_a_proc_macro_reads_can_be_declared() {
     };
     assert_eq!(run("a"), "a\n");
     assert_eq!(run("b"), "b\n");
-    let (hits, _) = p.during(|| assert_eq!(run("a"), "a\n"));
-    assert_eq!(hits, 1);
+    let (hits, misses) = p.during(|| assert_eq!(run("a"), "a\n"));
+    // A change of declared inputs also rechecks the procedural macro
+    // itself. Both the macro and the binary can now use their entries.
+    assert_eq!((hits, misses), (2, 0));
 }
 
 #[test]
@@ -18232,6 +18681,57 @@ rustflags = ["--cfg", "inherited_flags"]"#,
     ] {
         let failure = output_retry_etxtbsy(run().env_remove("RUSTC").env(key, value));
         assert!(!failure.status.success(), "{key}: {failure:?}");
+    }
+}
+
+#[test]
+fn diagnostics_do_not_inherit_a_previous_commands_temporary_settings() {
+    if !observes() {
+        return;
+    }
+    for (project, options) in [
+        (
+            Project::whole(),
+            &[
+                "check",
+                "--config",
+                r#"build.rustflags=["--cfg","temporary"]"#,
+            ][..],
+        ),
+        (Project::new(), &["build", "--features", "bonus"][..]),
+        (Project::whole(), &["check", "--profile=release"][..]),
+    ] {
+        write(
+            project.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\nautobins=false\n[features]\nbonus=[]\n",
+        );
+        write(
+            project.root.join("src/lib.rs"),
+            r#"const SIZE: usize = if cfg!(any(temporary, feature="bonus", not(debug_assertions))) {2} else {1};
+const _: [();2] = [();SIZE];"#,
+        );
+        let run = || {
+            let mut command = project.command();
+            command
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env_remove("CARGO_BUILD_RUSTFLAGS")
+                .env_remove("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS")
+                .env_remove("CARGO_PROFILE_DEV_DEBUG_ASSERTIONS");
+            command
+        };
+        success(run().args(options));
+        let diag = output_retry_etxtbsy(run().args(["diag", "--json", "-p", "app"]));
+        assert_eq!(diag.status.code(), Some(1), "{options:?}: {diag:?}");
+        assert!(
+            String::from_utf8_lossy(&diag.stdout).contains("E0308"),
+            "{options:?}: {diag:?}"
+        );
+        let check = output_retry_etxtbsy(run().args(["check", "-p", "app"]));
+        assert!(
+            !check.status.success() && String::from_utf8_lossy(&check.stderr).contains("E0308"),
+            "{options:?}: {check:?}"
+        );
     }
 }
 

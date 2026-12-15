@@ -59,10 +59,11 @@ pub(crate) fn poll_until(
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// Record readlink probes and directory permissions throughout a build.
+/// Earlier builds could seed Cargo with an artifact compiled against
+/// a different literal search path and then record the stale artifact.
 macro_rules! whole_build_version {
     () => {
-        "v37"
+        "v38"
     };
 }
 
@@ -82,11 +83,11 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v8";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v9";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v10";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v11";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
 pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v3";
@@ -106,7 +107,7 @@ pub(crate) const DIAG_EXTERN_EPOCH: u32 = 29;
 // even when the dependency has changed its library name.
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v3";
 /// Include the caller's Cargo configuration search through Cargo home.
-pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v3";
+pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// Direct results keep checked metadata with a separate diagnostic byte stream.
 pub(crate) const DIAG_RESULT_EPOCH: u32 = 9;
 /// A cached test unit describes the complete pair and their sizes.
@@ -140,6 +141,10 @@ const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     concat!("jato whole test build ", whole_build_version!())
 };
+/// Previously a compiler's large dep-info file could lose its environment
+/// checks, and escaped names were checked literally. Separate just those
+/// records. The prefix is an impossible input count for a bounded manifest.
+pub(crate) const DEP_INFO_ENV_EPOCH: &[u8] = b"\xff\xff\xff\xff\x0fJDE1";
 /// Opt-in incremental records have their own epoch. Other commands keep their
 /// existing recipes when an experimental selection hint changes.
 pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state variants v1";
@@ -251,15 +256,75 @@ pub fn umask() -> u32 {
     })
 }
 
+pub(crate) fn declares_env(env: &Env) -> bool {
+    env.get(OsStr::new("JATO_KEY_ENV"))
+        .is_some_and(|list| list.as_bytes().iter().any(|&b| b != b','))
+}
+
+/// Extra variables can be read by a proc macro without appearing in
+/// dep-info. A program can turn even a path into a number. Do not mark
+/// these values with roots, or include them in the recipe comparison log.
+/// Leave the ordinary Cargo and compiler recipes alone.
+pub(crate) fn declared_env_key(env: &Env) -> Option<Digest> {
+    const DECLARED_ENV_EPOCH: &str = "jato literal declared compiler variables v1";
+    let extra = env.get(OsStr::new("JATO_KEY_ENV"))?;
+    let mut names = extra
+        .as_bytes()
+        .split(|b| *b == b',')
+        .filter(|name| !name.is_empty())
+        .peekable();
+    names.peek()?;
+    let mut hash = blake3::Hasher::new_derive_key(DECLARED_ENV_EPOCH);
+    for name in names {
+        field(&mut hash, name);
+        match env.get(OsStr::from_bytes(name)) {
+            Some(value) => field(&mut hash, value.as_bytes()),
+            None => field(&mut hash, b"\0unset"),
+        }
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
+/// Cargo can supply the declared variable itself (e.g. OUT_DIR). The
+/// compiler sees its exact value, but a whole build sees only the caller's
+/// environment. Do not transfer these builds across different roots.
+fn declared_build_key(key: Digest, roots: &Roots) -> Digest {
+    let mut hash = blake3::Hasher::new_derive_key("jato declared build locations v1");
+    hash.update(&key);
+    for path in [roots.path(roots::WORK), roots.path(roots::TARGET)] {
+        field(&mut hash, path.map_or(b"", |p| p.as_os_str().as_bytes()));
+    }
+    *hash.finalize().as_bytes()
+}
+
+pub(crate) fn current_declared_env() -> Option<Digest> {
+    env::var_os("JATO_KEY_ENV")?;
+    declared_env_key(&own_environment().collect())
+}
+
 pub fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
     hash.update(&(bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
+}
+
+// Direct plans reproduce these compiler variables from the Cargo run.
+// They can become literal env! inputs on the next edit. A search path
+// resolving the same programs or libraries cannot certify the string.
+pub(crate) fn hash_direct_paths(h: &mut blake3::Hasher) {
+    for name in ["PATH", "LD_LIBRARY_PATH", "HOME"] {
+        let value = env::var_os(name);
+        h.update(&[u8::from(value.is_some())]);
+        if let Some(value) = value {
+            field(h, value.as_bytes());
+        }
+    }
 }
 
 /// Hash Cargo's caller-side overrides before Cargo consumes them. A compiler
 /// may never see the original environment, even when it changes the arguments.
 /// Used by direct diagnostics and test selections.
 pub(crate) fn hash_cargo_build_env(h: &mut blake3::Hasher) {
+    hash_direct_paths(h);
     let mut env_affecting: Vec<(Vec<u8>, Vec<u8>)> = env::vars_os()
         .filter_map(|(k, v)| {
             let kb = k.as_bytes();
@@ -279,6 +344,9 @@ pub(crate) fn hash_cargo_build_env(h: &mut blake3::Hasher) {
             relevant.then(|| (kb.to_vec(), v.as_bytes().to_vec()))
         })
         .collect();
+    if let Some(key) = current_declared_env() {
+        field(h, &key);
+    }
     env_affecting.sort();
     h.update(&(env_affecting.len() as u64).to_le_bytes());
     for (k, v) in env_affecting {
@@ -684,6 +752,9 @@ pub struct Job {
     pub facts: Facts,
     pub roots: Roots,
     pub scope: Scope,
+    /// True only for compilers of a supervised Cargo command with
+    /// settings a plain diagnostic can use.
+    pub(crate) record_check_plan: bool,
     /// Whether the compiler is told to write the roots' aliases in place of
     /// their real locations.
     remap: bool,
@@ -755,6 +826,7 @@ impl Job {
             roots,
             scope: Scope::Unit,
             mixed_target: None,
+            record_check_plan: false,
             remap,
             descriptor: true,
             mount: None,
@@ -846,6 +918,7 @@ impl Job {
             roots,
             scope: Scope::Unit,
             mixed_target: None,
+            record_check_plan: false,
             remap,
             descriptor: false,
             mount: None,
@@ -868,6 +941,7 @@ impl Job {
             roots,
             scope: Scope::Build,
             mixed_target: None,
+            record_check_plan: false,
             remap: false,
             descriptor: false,
             mount: None,
@@ -956,8 +1030,16 @@ impl Job {
     /// on a miss; an exact current-epoch whole hit has already proved them.
     pub fn verify_target_units(&self) -> bool {
         self.test_build()
+            || self.declares_env()
             || self.mixed_target.is_some()
             || self.roots.path(roots::TARGET).is_some_and(legacy_target)
+    }
+
+    // Cargo can supply a declared value through config, even when it is
+    // unset in the shell. A command with other arguments can therefore
+    // leave matching Cargo fingerprints and a different macro result.
+    pub(crate) fn declares_env(&self) -> bool {
+        declares_env(&self.request.env)
     }
 
     pub fn recipe(&self) -> Digest {
@@ -1051,17 +1133,12 @@ impl Job {
                 field(&mut hash, &roots.mark_os(value));
             }
         }
-        if let Some(extra) = self.request.env.get(OsStr::new("JATO_KEY_ENV")) {
-            for name in extra.as_bytes().split(|b| *b == b',') {
-                if name.is_empty() {
-                    continue;
-                }
-                field(&mut hash, name);
-                match self.request.env.get(OsStr::from_bytes(name)) {
-                    Some(value) => field(&mut hash, &roots.mark_os(value)),
-                    None => field(&mut hash, b"\0unset"),
-                }
-            }
+        if let Some(key) = declared_env_key(&self.request.env) {
+            let key = match self.scope {
+                Scope::Unit => key,
+                Scope::Build => declared_build_key(key, roots),
+            };
+            field(&mut hash, blake3::Hash::from(key).to_hex().as_bytes());
         }
         // Output files get their permissions from the mask.
         field(&mut hash, &umask().to_le_bytes());
@@ -1619,6 +1696,7 @@ fn search(
         job.facts.ansi,
         seen,
     );
+    here.compiler = job.scope == Scope::Unit;
     let mut nearest = None;
     // Taken before anything is looked at: a source edited while a build
     // is being put back is newer than the build.
@@ -2198,14 +2276,66 @@ fn cargo_depfile_names(depfile: &Path, artifacts: &[PathBuf]) -> bool {
     })
 }
 
-/// Environment variables the compiler says the crate reads.
-fn env_deps(dep_info: &[u8]) -> Vec<Vec<u8>> {
-    dep_info
-        .split(|b| *b == b'\n')
-        .filter_map(|line| line.strip_prefix(b"# env-dep:"))
-        .map(|rest| rest[..memchr::memchr(b'=', rest).unwrap_or(rest.len())].to_vec())
-        .filter(|name| !name.is_empty())
-        .collect()
+/// Extra conditions rustc puts in its observed .d output. The Make
+/// prerequisites before them can span megabytes. Skip those lines without
+/// collecting them. Missing the end must never mean "no environment reads".
+fn env_deps(path: &Path) -> Result<Vec<Vec<u8>>> {
+    use std::io::BufRead;
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX_SIZE: u64 = 64 << 20;
+    const MAX_LINE: u64 = 256 << 10;
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= MAX_SIZE,
+        "unsupported dep-info file"
+    );
+    let mut input = io::BufReader::with_capacity(
+        meta.len().clamp(1, 64 << 10) as usize,
+        file.take(meta.len() + 1),
+    );
+    let mut names = Vec::new();
+    let mut line = Vec::new();
+    let mut read = 0;
+    while let Some(first) = input.fill_buf()?.first() {
+        if *first != b'#' {
+            read += input.skip_until(b'\n')? as u64;
+            continue;
+        }
+        line.clear();
+        let size = input.by_ref().take(MAX_LINE).read_until(b'\n', &mut line)? as u64;
+        anyhow::ensure!(size < MAX_LINE, "oversized dep-info comment");
+        read += size;
+        let Some(rest) = line.strip_prefix(b"# env-dep:") else {
+            continue;
+        };
+        let mut name = Vec::new();
+        let mut bytes = rest.iter().copied();
+        while let Some(ch) = bytes.next() {
+            match ch {
+                b'=' | b'\n' => break,
+                b'\\' => name.push(match bytes.next() {
+                    Some(b'n') => b'\n',
+                    Some(b'r') => b'\r',
+                    Some(b'\\') => b'\\',
+                    _ => anyhow::bail!("unknown env-dep escape"),
+                }),
+                _ => name.push(ch),
+            }
+        }
+        if !name.is_empty() {
+            anyhow::ensure!(names.len() < 65536, "too many env-dep records");
+            names.push(name);
+        }
+    }
+    anyhow::ensure!(
+        read == meta.len() && Stamp::of(&meta) == Stamp::of(&input.get_ref().get_ref().metadata()?),
+        "dep-info changed while reading"
+    );
+    Ok(names)
 }
 
 /// How to refer to the program with this command line when saying why a
@@ -4765,6 +4895,19 @@ fn builds_here(roots: &Roots) -> Vec<(Digest, Digest)> {
     parse_builds(&read_build_history(target, roots))
 }
 
+fn history_identity(roots: &Roots) -> Option<Digest> {
+    let links = roots.link_identity();
+    let Some(key) = current_declared_env() else {
+        return links;
+    };
+    let mut hash = blake3::Hasher::new_derive_key("jato declared build history v1");
+    hash.update(&declared_build_key(key, roots));
+    if let Some(links) = links {
+        hash.update(&links);
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
 fn read_build_history(target: &Path, roots: &Roots) -> String {
     // A target can be supplied by another command. Read at most our
     // own fixed-size list of hexadecimal pairs, never a device or pipe.
@@ -4789,7 +4932,7 @@ fn read_build_history(target: &Path, roots: &Roots) -> String {
     }
     // Cross-command reuse takes a recipe straight from this target, so
     // it must verify the same link resolution as ordinary lookup.
-    if let Some(identity) = roots.link_identity() {
+    if let Some(identity) = history_identity(roots) {
         let first = format!("@{}\n", blake3::Hash::from(identity).to_hex());
         if !text.starts_with(&first) {
             return String::new();
@@ -4840,7 +4983,7 @@ pub fn note_build(roots: &Roots, recipe: &Digest, key: &Digest) {
     if text == previous.as_bytes() {
         return;
     }
-    if let Some(identity) = roots.link_identity() {
+    if let Some(identity) = history_identity(roots) {
         let mut with_root = format!("@{}\n", blake3::Hash::from(identity).to_hex()).into_bytes();
         with_root.extend_from_slice(&text);
         text = with_root;
@@ -4972,6 +5115,9 @@ fn rest_on_over_stale(
     here: &mut Here<'_>,
     begun: Instant,
 ) -> Option<Start> {
+    if job.declares_env() {
+        return None;
+    }
     let recent = builds_here(&job.roots);
     if recent.is_empty() {
         return None;
@@ -5139,6 +5285,9 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         return None;
     }
     let begun = Instant::now();
+    if job.declares_env() {
+        return None;
+    }
     let recent = builds_here(&job.roots);
     if recent.is_empty() {
         return None;
@@ -5262,6 +5411,9 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
 fn build_profile_tag(job: &Job) -> (Digest, u8) {
     let mut hash = blake3::Hasher::new_derive_key("jato build profile v1");
     field(&mut hash, EPOCH.as_bytes());
+    if let Some(key) = declared_env_key(&job.request.env) {
+        field(&mut hash, &declared_build_key(key, &job.roots));
+    }
     if let Some(identity) = job.roots.link_identity() {
         field(&mut hash, &identity);
     }
@@ -5492,6 +5644,9 @@ fn seed_from_in_read(
     here: &mut Here<'_>,
     begun: Instant,
 ) -> Option<Start> {
+    if job.declares_env() {
+        return None;
+    }
     let (env_tag, my_kind) = build_profile_tag(job);
     let candidates = store.whole_builds(&env_tag, recipe).unwrap_or_default();
     if candidates.is_empty() {
@@ -7237,11 +7392,15 @@ fn record(
     }
     if job.scope == Scope::Unit {
         for (_, _, path) in &outputs {
-            if path.extension() == Some(OsStr::new("d"))
-                && fs::metadata(path).is_ok_and(|m| m.len() <= 8 << 20)
-                && let Ok(text) = fs::read(path)
-            {
-                for name in env_deps(&text) {
+            if path.extension() == Some(OsStr::new("d")) {
+                let names = env_deps(path).map_err(|e| {
+                    format!(
+                        "{} wrote dep-info at {} whose environment could not be checked: {e}",
+                        job.name(),
+                        path.display()
+                    )
+                })?;
+                for name in names {
                     let value = job
                         .request
                         .env
@@ -7281,6 +7440,7 @@ fn record(
         if !manifest.env.iter().any(|(known, _)| known == name) {
             let value = job.request.env.get(OsStr::from_bytes(name));
             let value = value.map(|v| roots.mark_os(v).into_owned());
+            manifest.loader_only = true;
             manifest.env.push((name.to_vec(), value));
         }
         let rendered = if job.facts.json {
@@ -7706,12 +7866,14 @@ fn record(
             }
         }
         // A variable a compiler read with the value this command was
-        // started with is this command's to depend on. Any other value was
-        // given to the compiler by Cargo, from what Cargo itself read.
+        // started with is this command's to depend on. Keep it even if
+        // Cargo supplied a different value to another compiler. PATH is
+        // special: we offer Cargo the stand-ins, then remove them before
+        // starting rustc. A crate reading the path depends on both.
         for (name, values) in &parts.env {
             let ours = job.request.env.get(OsStr::from_bytes(name));
             let ours = ours.map(|v| roots.mark_os(v).into_owned());
-            if values.len() == 1 && values.contains(&ours) {
+            if values.contains(&ours) || name == b"PATH" {
                 manifest.env.push((name.clone(), ours));
             }
         }
@@ -7892,6 +8054,11 @@ fn record(
                 }
             }
         }
+        // Cargo prefixes LD_LIBRARY_PATH before starting compilers.
+        // The literal value they saw need not match our caller's. The
+        // recipe already checks it, but a seed or target history entry
+        // can come from a different recipe. Check it there too.
+        watched.insert(crate::manifest::LIBRARY_PATH.to_vec());
         for name in watched {
             if !manifest.env.iter().any(|(n, _)| *n == name) {
                 let value = job.request.env.get(OsStr::from_bytes(&name));
@@ -7899,6 +8066,7 @@ fn record(
                 manifest.env.push((name, value));
             }
         }
+        unplaced |= manifest.pin_watched_env(roots);
     }
     if let Some(target) = roots.path(roots::TARGET)
         && let Err(rel) = crate::target_cleanup::check_parents(
@@ -10585,6 +10753,35 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dep_info_reads_bounded_comments_across_buffers_and_refuses_truncation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("unit.d");
+        let mut contents = vec![b'x'; (64 << 10) - 6];
+        contents.extend_from_slice(b"\n# env-dep:A\\r\\n\\\\B=value\\ntext\n# env-dep:ABSENT");
+        fs::write(&path, &contents).unwrap();
+        assert_eq!(
+            env_deps(&path).unwrap(),
+            [b"A\r\n\\B".to_vec(), b"ABSENT".to_vec()]
+        );
+
+        for bad in [b"# env-dep:UNKNOWN\\z".as_slice(), b"# env-dep:END\\"] {
+            fs::write(&path, bad).unwrap();
+            assert!(env_deps(&path).is_err());
+        }
+        let mut huge = b"# env-dep:KEY=".to_vec();
+        huge.resize(256 << 10, b'v');
+        huge.extend_from_slice(b"\n# env-dep:LATER\n");
+        fs::write(&path, &huge).unwrap();
+        assert!(env_deps(&path).is_err());
+        fs::File::create(&path)
+            .unwrap()
+            .set_len((64 << 20) + 1)
+            .unwrap();
+        assert!(env_deps(&path).is_err());
+        assert!(env_deps(tmp.path()).is_err());
+    }
 
     #[test]
     fn concurrent_eviction_reuses_only_missing_slots_and_checks_the_bytes() {

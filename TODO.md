@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- [x] Recheck declared variables supplied by Cargo configuration on a warm target and after switching commands.
+- [x] Separate the caller’s search paths from Cargo’s additions when learning a plan from a compiler-only build.
+- [x] Keep command-line configuration, feature switches and alternate profiles out of plain diagnostic plans.
+- [ ] Compare feature unification in ordinary package and workspace selections and verify default diagnostics when they differ.
+- [x] Keep exact spellings of declared macro settings across target changes, warm builds and diagnostic retries. Exercise a macro that stores only the length.
+- [x] Stream large dependency files, reject incomplete reads and unescape compiler environment names. Test a split record, a missing final newline, escaped names and oversized inputs.
+- [ ] Measure freshness work after changing a declared variable in a project with several profiles and target selections.
+- [x] Guard paths observed through build script directives and distinguish a library search list used as data. Test both cache layers with moved roots and the same libraries.
+- [x] Check direct test and diagnostic verdicts after search path changes and source edits.
+- [ ] Measure direct plan refreshes when crossing shells with different tool paths.
+- [x] Check the caller’s library search path on builds used to fill an empty target for a different command.
+- [x] Check a compiler’s literal PATH even when Cargo sees an extra directory of C tool wrappers.
+- [x] Keep the caller’s environment dependency when a leaf build script overrides the same variable.
+
 - [x] Verify both files in a direct library result and publish them together. Cover a missing partner, damaged metadata, corrupt messages, oversized records and a long warning stream.
 - [x] Share portable edits across worktrees after checking all path flags. Bind newly location-dependent direct results to the workspace and target.
 - [ ] Measure direct test reuse after switching worktrees in larger projects. Separate compiler reuse, linking and actual test time.

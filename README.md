@@ -6,6 +6,22 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Compiler environment changes in 0.22.135
+
+List variables a procedural macro reads outside Cargo’s tracking in `JATO_KEY_ENV`, separated by commas. Jato now compares their exact values, including paths. A changed setting triggers a freshness check even when the source and target directory stay the same. This also applies with `JATO_WHOLE_BUILDS=0`.
+
+Cargo can supply a declared variable through configuration even when it is absent from your shell. Commands with `JATO_KEY_ENV` recheck populated targets on a miss and skip seeds from different commands.
+
+If you relied on a plain `jato diag` after a command with feature switches, a release or custom profile, a different compilation target or temporary `--config` settings, repeat the diagnostic. It could silently use those settings. Jato now learns plans for plain diagnostics only from supervised commands with compatible options. Those other builds keep their regular compiler caching.
+
+Jato checks compiler environment dependencies even after a large list of included files. It recognizes escaped names and declines to cache a compilation if it cannot check the complete dependency list.
+
+A variable declared through `cargo:rerun-if-env-changed` can change when its path moves with the target or workspace. Jato now checks that location even when the build script only used the length of the path. Compiler and script results can still share different library search lists when only the loader used them and it would find the same libraries. Explicit reads of `LD_LIBRARY_PATH` require the same value. The first direct diagnostic or focused test after upgrading or changing `PATH`, `LD_LIBRARY_PATH` or `HOME` can need Cargo to learn a fresh plan.
+
+The first command after upgrading can return to Cargo. This version retires earlier whole builds, including seeds from other selections, because some contain a result from an earlier search path. It keeps target directories and ordinary compiler entries.
+
+A crate using `env!("PATH")` now gets a fresh build if the search string changes, even when it selects the same tools. With whole builds disabled, Cargo can still consider a populated target fresh after only `LD_LIBRARY_PATH` changes. If your sources consume that string, list it in `JATO_KEY_ENV` to request a recheck. A build script overriding a variable for one package no longer hides a change to the caller’s value in another package.
+
 ## Edited tests and compiler warnings in 0.22.134
 
 A focused test can now reuse an edited compilation from another worktree when its inputs, artifacts and diagnostics permit it. If the compiler plan requires a library and its metadata, Jato verifies both files before making either available. An edit that adds a location-dependent input or warning keeps the result at the original location.

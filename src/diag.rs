@@ -79,6 +79,76 @@ fn plan_version(env: &[(Vec<u8>, Vec<u8>)], overrides: &[Vec<u8>], args: &[Vec<u
     }
 }
 
+/// A plain diagnostic can't request a different Cargo profile, target,
+/// feature set or command-line configuration. Don't let such a build
+/// replace the ordinary plan, even on a compiler cache hit. Only accept
+/// options whose effect is already handled by the diagnostic selection.
+/// This gates learning plans, never what the compiler is observed to read.
+pub(crate) fn can_record_plans(args: &[OsString]) -> bool {
+    let Some((at, sub)) = crate::subcommand(args) else {
+        return false;
+    };
+    if !matches!(sub, "build" | "b" | "check" | "c" | "test" | "t" | "clippy") {
+        return false;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        if i == at {
+            i += 1;
+            continue;
+        }
+        let Some(word) = args[i].to_str() else {
+            return false;
+        };
+        i += 1;
+        if word == "--" {
+            return sub == "clippy" && extra_args_are_lint_only(&args[i..]);
+        }
+        if matches!(
+            word,
+            "--all-features"
+                | "--no-default-features"
+                | "--release"
+                | "-r"
+                | "--ignore-rust-version"
+        ) {
+            return false;
+        }
+        if crate::ALONE.contains(&word) || word == "--no-deps" {
+            continue;
+        }
+        // In a compact argument like -qr or -qFextra the second flag
+        // still changes the compilation. Accept only simple -jN and -pNAME.
+        if word.len() > 2 && (word.starts_with("-j") || word.starts_with("-p")) {
+            continue;
+        }
+        let option = word.split_once('=').map_or(word, |(k, _)| k);
+        if !matches!(
+            option,
+            "-p" | "--package"
+                | "--exclude"
+                | "-j"
+                | "--jobs"
+                | "--bin"
+                | "--example"
+                | "--test"
+                | "--bench"
+                | "--target-dir"
+                | "--message-format"
+                | "--color"
+        ) {
+            return false;
+        }
+        if option == word {
+            if i == at || i == args.len() || args[i].as_encoded_bytes().starts_with(b"-") {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
 fn cargo_build_env() -> Digest {
     let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_ENV_EPOCH);
     if let Some(config) = std::env::current_dir()
@@ -2202,7 +2272,8 @@ pub fn prepare_unit_plan(
     // Validation still takes a fresh snapshot on each load. Watch starts
     // a new Jato process for every command.
     static RECORDED_ENV: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
-    if job.scope != Scope::Unit
+    if !job.record_check_plan
+        || job.scope != Scope::Unit
         || job.tool
         || !job.facts.compiles()
         || job.facts.reads_stdin
@@ -12728,6 +12799,47 @@ exclude = ["crates/skipped"]
         assert!(!found_all.incomplete);
         assert!(found_all.contains("alpha_core"), "{found_all:?}");
         assert!(found_all.contains("skipped_lib"), "{found_all:?}");
+    }
+
+    #[test]
+    fn diagnostic_learning_requires_plain_cargo_settings() {
+        let allowed = |s: &str| {
+            can_record_plans(
+                &s.split_ascii_whitespace()
+                    .map(OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for command in [
+            "check --all-targets -p app --color always",
+            "check --workspace --exclude helper --locked -j2",
+            "build --bin cli --target-dir=other -papp",
+            "clippy --no-deps --message-format=json -- -D warnings",
+        ] {
+            assert!(allowed(command), "{command}");
+        }
+        for command in [
+            "check -qFextra",
+            "build -F extra",
+            "check --features=x",
+            "check --all-features",
+            "build --no-default-features",
+            "build -qr",
+            "check --release",
+            "build --profile custom",
+            "check --target=other",
+            "--config a.toml build",
+            "check --config=a.toml",
+            "+stable check",
+            "bench --no-run",
+            "rustc -- --cfg a",
+            "clippy -- --cfg one",
+            "check -Zunstable-options",
+            "check -j --features x",
+            "check --unknown",
+        ] {
+            assert!(!allowed(command), "{command}");
+        }
     }
 
     #[test]
