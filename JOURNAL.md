@@ -24,6 +24,10 @@ When only a compiler’s observed metadata dependency has changed, run a fresh d
 
 Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 401 unit tests, 454 Cargo tests and 40 fresh mount checks. Rust 1.89 and a separate default suite with private target mounts disabled passed. All four skill installer checks passed.
 
+Both CI hosts then reported one missed incremental seed. Locally the cross-worktree test had used the pinned nightly even with mounts off. Exercise a second check with the ordinary compiler and no mount. After removing the original target, a changed upstream signature must still produce E0061 in the second worktree. Skip cached diagnostics and compiler outputs when the old metadata path fails validation. For a metadata check with only Rust library dependencies, let the compiler validate saved queries after the old target is gone. Keep a fresh session if the old target survives or the compiler loaded a procedural macro.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 401 unit tests, 455 Cargo tests and 40 fresh mount checks. Rust 1.89 and all four skill installer checks passed.
+
 ## 2026-12-15 · README
 
 Added the Redline pixel art banner and rewrote the introduction around a check in a fresh worktree. Verified the x86_64 release checksum and ran the CLI in two worktrees with separate targets and a private cache. The second check restored the complete build. Confirmed that changing a file a test read invalidated a cached pass. The opening now covers parallel tests and shared rust-analyzer alongside build reuse.

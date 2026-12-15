@@ -24237,6 +24237,15 @@ fn diag_relocated_plan_respects_live_upstream_divergent_worktrees_and_lockfile_r
 
 #[test]
 fn diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich() {
+    check_cross_worktree_seed(false);
+}
+
+#[test]
+fn diag_seeds_the_stable_compiler_without_a_target_mount() {
+    check_cross_worktree_seed(true);
+}
+
+fn check_cross_worktree_seed(unmounted: bool) {
     let temp = tempfile::TempDir::new().unwrap();
     let wt1 = temp.path().join("wt1");
     let wt2 = temp.path().join("wt2");
@@ -24287,7 +24296,11 @@ fn diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich()
     // `jato diag` invocation tees its stderr to `inc_log` while `-Zincremental-info
     // -Zincremental-verify-ich` verifies every reused incremental query and reports
     // if the compiler ever turns a seeded session down (`ignoring cache`).
-    let nightly = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from);
+    let nightly = if unmounted {
+        None
+    } else {
+        std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from)
+    };
     let inc_log = temp.path().join("nightly-inc.log");
     let wrapped_rustc = nightly.as_ref().map(|real| {
         let p = temp.path().join("log-rustc");
@@ -24372,6 +24385,9 @@ fn diag_seeds_incremental_state_across_worktrees_and_verifies_with_nightly_ich()
             .env_remove("JATO_REMOTE")
             .env_remove("JATO_DISABLE")
             .args(args);
+        if unmounted {
+            cmd.env("JATO_MOUNT", "0");
+        }
         if let (Some(cargo), Some(rustc)) = (&nightly_cargo, &wrapped_rustc) {
             cmd.env("CARGO", cargo)
                 .env("RUSTC", rustc)

@@ -6041,6 +6041,27 @@ impl SharedGuards {
     }
 }
 
+// Without a target mount, rustc can also examine the canonical
+// --extern name. When the original target is gone, a new compiler
+// still runs against the relocated dependencies and checks the saved
+// queries itself. Never reuse a verdict or an output for this case.
+// Keep a fresh session for a replaced target or a loaded macro, which
+// can read the old name outside rustc's dependency tracking.
+fn can_seed_without_original_target(plan: &CheckPlan, target: &Path) -> bool {
+    let library = |path: &Path| {
+        matches!(
+            path.extension().and_then(OsStr::to_str),
+            Some("rmeta" | "rlib")
+        )
+    };
+    plan.captured_target_dir != target
+        && plan.is_metadata_only
+        && plan.target_deps.iter().all(|dep| library(&dep.rel_path))
+        && plan.externs.iter().all(|dep| library(&dep.target_rel))
+        && fs::symlink_metadata(&plan.captured_target_dir)
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
 // A compiler can canonicalize --extern to an absolute name. After
 // another Cargo selection replaces that metadata the old observation
 // no longer proves anything. A direct compiler can take a new one,
@@ -7302,9 +7323,13 @@ fn try_direct_diag(
     }
     // The ranked candidates already own all arguments, dependencies and sources.
     let mut reobserve = BTreeSet::new();
+    let mut fresh_incremental = BTreeSet::new();
     for (idx, item) in loaded.iter_mut().enumerate() {
         if recheck_metadata_guard(item, workspace_root, store.stamps()) {
             reobserve.insert(idx);
+            if !can_seed_without_original_target(&item.plan, &effective_target) {
+                fresh_incremental.insert(idx);
+            }
         }
     }
     let plans: Vec<&CheckPlan> = loaded.iter().map(|l| &l.plan).collect();
@@ -8516,7 +8541,7 @@ fn try_direct_diag(
         let mut seeded_stems: HashSet<&str> = HashSet::new();
         let mut inc_dir_by_stem: HashMap<String, String> = HashMap::new();
         for &idx in &to_compile {
-            if reobserve.contains(&idx) {
+            if fresh_incremental.contains(&idx) {
                 continue;
             }
             let plan = plans[idx];
@@ -8831,7 +8856,7 @@ fn try_direct_diag(
         };
 
         let run_one = |idx: usize| -> Result<WaveItemResult> {
-            if reobserve.contains(&idx) {
+            if fresh_incremental.contains(&idx) {
                 return compile(idx, Some(tempfile::tempdir_in(&overlay_deps)?));
             }
             let first = compile(idx, None)?;

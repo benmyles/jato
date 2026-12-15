@@ -7,6 +7,7 @@
 - [x] Preserve a caller’s open descriptors while passing compiler observations. Check the fast path with its preferred descriptor already in use.
 - [x] Compare link queries, directory changes, descriptor reads and edits to sources using procedural macros with independent Cargo builds.
 - [x] Keep raw and relocated file digests separate during candidate checks. Exercise an unmounted build after deleting the original checkout and after replacing a path dependency’s metadata.
+- [x] Seed a direct dependency check from saved queries after deleting the original unmounted target. Require the signature error on both stable and the pinned nightly.
 - [ ] Measure how often rustc canonicalizes dependency archives on hosts without mounts. Test any improvement with a literal absolute read of that same archive.
 - [ ] Measure the cost of location checks for generated source and native tools on a multi-package build. Find cases where the observer can establish an equivalent file name across checkouts without trusting an equal digest alone.
 

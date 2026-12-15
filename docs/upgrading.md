@@ -8,7 +8,7 @@ Jato keeps track of the names it observes before resolving them. This includes r
 
 A build can use a script that fails to find a link, or a procedural macro that checks a source file’s type. A new link at the original path invalidates that result. An ordinary edit to that source can still use direct diagnostics in the same checkout. Build scripts retain their full content checks.
 
-On hosts without private target mounts, rustc sometimes opens a dependency by its original absolute name. The same file can also be read by `include_bytes!`. If you remove the old target, Jato may need to rebuild the consumer. It can still restore the dependency itself.
+On hosts without private target mounts, rustc sometimes opens a dependency by its original absolute name. The same file can also be read by `include_bytes!`. If you remove the old target, Jato may need to rebuild the consumer. It can still restore the dependency itself. For a direct check in a second worktree, Jato runs the compiler again if it cannot verify the metadata at its original path. After the first target has been removed, rustc can still check and reuse saved queries for ordinary Rust libraries.
 
 Jato also keeps the compiler’s target directory and its communication sockets on separate file descriptors. This fixes a rare `Bad file descriptor` error when many files are already open.
 
