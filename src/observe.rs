@@ -85,6 +85,50 @@ pub enum Kind {
     Dir,
     Other,
     Absent,
+    Failed(LookupError),
+}
+
+/// Failure to resolve a name can be an input in its own right. Keep
+/// these separate from ENOENT, including when following a symlink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LookupError {
+    Denied = 1,
+    NotDirectory = 2,
+    Loop = 3,
+    Prohibited = 4,
+    TooLong = 5,
+}
+
+impl LookupError {
+    pub fn decode(tag: u8) -> anyhow::Result<Self> {
+        Ok(match tag {
+            1 => Self::Denied,
+            2 => Self::NotDirectory,
+            3 => Self::Loop,
+            4 => Self::Prohibited,
+            5 => Self::TooLong,
+            _ => anyhow::bail!("invalid lookup failure"),
+        })
+    }
+}
+
+impl Kind {
+    pub fn lookup_error(e: &io::Error) -> Option<Self> {
+        Some(match e.raw_os_error()? {
+            libc::ENOENT => Self::Absent,
+            libc::EACCES => Self::Failed(LookupError::Denied),
+            libc::ENOTDIR => Self::Failed(LookupError::NotDirectory),
+            libc::ELOOP => Self::Failed(LookupError::Loop),
+            libc::EPERM => Self::Failed(LookupError::Prohibited),
+            libc::ENAMETOOLONG => Self::Failed(LookupError::TooLong),
+            _ => return None,
+        })
+    }
+
+    pub fn missing(self) -> bool {
+        matches!(self, Self::Absent | Self::Failed(_))
+    }
 }
 
 pub fn kind_of(meta: &fs::Metadata) -> Kind {
@@ -283,6 +327,25 @@ impl ToolWindow {
 }
 
 impl Access {
+    /// Recheck the exact failure before publishing, or at compiler
+    /// exit for a unit recorded asynchronously. An intermediate link
+    /// cannot make a changed error equivalent to the old lookup.
+    pub fn same_miss(&self, path: &Path, now: &io::Result<fs::Metadata>) -> bool {
+        let error = match (now, &self.link) {
+            (Err(e), None) => Kind::lookup_error(e),
+            (Ok(meta), Some(link))
+                if meta.is_symlink() && fs::read_link(path).is_ok_and(|to| to == *link) =>
+            {
+                fs::metadata(path)
+                    .err()
+                    .as_ref()
+                    .and_then(Kind::lookup_error)
+            }
+            _ => None,
+        };
+        error == Some(self.kind)
+    }
+
     /// Cargo walks manifests and targets by their actual location. The
     /// caller outside Cargo may instead have used a fixed path.
     pub fn absolute_input(&self, root: u8, cargo: bool, compiler: bool) -> bool {
@@ -295,7 +358,7 @@ impl Access {
                     || self.absolute_link
                         && (!compiler
                             || self.link.is_some()
-                            || self.kind == Kind::Absent
+                            || self.kind.missing()
                             || self.kind == Kind::File && self.link_only)
             }
     }
@@ -594,8 +657,12 @@ impl Report {
                 Kind::Dir => 1,
                 Kind::Other => 2,
                 Kind::Absent => 3,
+                Kind::Failed(_) => 4,
             };
             w.0.push(kind_byte);
+            if let Kind::Failed(code) = a.kind {
+                w.0.push(code as u8);
+            }
             let mut flags: u32 = 0;
             if a.read {
                 flags |= 1 << 0;
@@ -743,6 +810,7 @@ impl Report {
                 1 => Kind::Dir,
                 2 => Kind::Other,
                 3 => Kind::Absent,
+                4 => Kind::Failed(LookupError::decode(r.byte()?)?),
                 _ => anyhow::bail!("invalid access kind"),
             };
             let flags = r.number()? as u32;
@@ -2099,30 +2167,41 @@ mod imp {
             }
             // lstat tells a link from what it leads to. Only links cost a
             // second call. Opening a directory does not examine its entries.
-            let (kind, stamp, links, mode, link) =
-                match checked.unwrap_or_else(|| fs::symlink_metadata(path)) {
-                    Ok(m) if m.file_type().is_symlink() => {
-                        let link = fs::read_link(path).ok();
-                        match fs::metadata(path) {
-                            Ok(m) => (
-                                kind_of(&m),
-                                Some(Stamp::of(&m)),
-                                m.nlink(),
-                                file_mode(&m),
-                                link,
-                            ),
-                            Err(_) => (Kind::Absent, None, 0, 0, link),
+            let (kind, stamp, links, mode, link) = match checked
+                .unwrap_or_else(|| fs::symlink_metadata(path))
+            {
+                Ok(m) if m.file_type().is_symlink() => {
+                    let link = fs::read_link(path).ok();
+                    match fs::metadata(path) {
+                        Ok(m) => (
+                            kind_of(&m),
+                            Some(Stamp::of(&m)),
+                            m.nlink(),
+                            file_mode(&m),
+                            link,
+                        ),
+                        Err(e) => {
+                            let Some(kind) = Kind::lookup_error(&e) else {
+                                return self.incomplete("could not verify a failed path lookup");
+                            };
+                            (kind, None, 0, 0, link)
                         }
                     }
-                    Ok(m) => (
-                        kind_of(&m),
-                        Some(Stamp::of(&m)),
-                        m.nlink(),
-                        file_mode(&m),
-                        None,
-                    ),
-                    Err(_) => (Kind::Absent, None, 0, 0, None),
-                };
+                }
+                Ok(m) => (
+                    kind_of(&m),
+                    Some(Stamp::of(&m)),
+                    m.nlink(),
+                    file_mode(&m),
+                    None,
+                ),
+                Err(e) => {
+                    let Some(kind) = Kind::lookup_error(&e) else {
+                        return self.incomplete("could not verify a failed path lookup");
+                    };
+                    (kind, None, 0, 0, None)
+                }
+            };
             let listing = if matches!(how, Use::List)
                 && kind == Kind::Dir
                 && !self.config.unlisted.iter().any(|p| p == path)
@@ -2233,9 +2312,9 @@ mod imp {
                         access.appeared = true;
                     }
                 }
-                Use::Read | Use::Execute if access.kind == Kind::Absent && !access.written => {
+                Use::Read | Use::Execute if access.kind.missing() && !access.written => {
                     access.probed = true;
-                    access.appeared |= fs::symlink_metadata(path).is_ok();
+                    access.appeared |= !access.same_miss(path, &fs::symlink_metadata(path));
                 }
                 Use::Read if !access.created => access.read = true,
                 Use::Probe | Use::ReadLink if !access.created => access.probed = true,

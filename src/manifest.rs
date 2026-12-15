@@ -38,6 +38,8 @@ impl Directory {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Absent,
+    /// A stable lookup error other than ENOENT.
+    Failed(crate::observe::LookupError),
     /// A script probe, unlink or exclusive create observed a free name.
     /// An identical output would change the answer to that operation.
     RequiresAbsence,
@@ -65,6 +67,7 @@ impl State {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         Ok(match r.byte()? {
             0 => State::Absent,
+            14 => State::Failed(crate::observe::LookupError::decode(r.byte()?)?),
             1 => State::directory(None, u16::MAX),
             2 => State::directory(Some(r.digest()?), u16::MAX),
             tag @ 11..=13 => {
@@ -823,6 +826,7 @@ impl Manifest {
             w.optional(input.link.as_deref());
             match &input.state {
                 State::Absent => w.0.push(0),
+                State::Failed(cause) => w.0.extend_from_slice(&[14, *cause as u8]),
                 State::Dir(names, dir) => {
                     if dir.mode == u16::MAX {
                         w.0.push(if names.is_some() { 2 } else { 1 });
@@ -1582,58 +1586,7 @@ impl<'a> Here<'a> {
         if let Some(seen) = self.seen.get(path) {
             return Ok(seen.clone());
         }
-        // Not there, or in a place this user may not look, which is the
-        // same to a command run by this user and is recorded the same.
-        let absent = |e: &io::Error| {
-            matches!(
-                e.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::NotADirectory
-                    | io::ErrorKind::PermissionDenied
-            )
-        };
-        let seen = match fs::symlink_metadata(path) {
-            Err(e) if absent(&e) => Seen {
-                link: None,
-                kind: Kind::Absent,
-                stamp: None,
-                mode: 0,
-                links: 0,
-                digest: None,
-            },
-            Err(e) => return Err(e),
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let target = fs::read_link(path)?;
-                let link = Some(self.roots.mark_os(target.as_os_str()).into_owned());
-                match fs::metadata(path) {
-                    Ok(meta) => Seen {
-                        link,
-                        kind: kind_of(&meta),
-                        stamp: Some(Stamp::of(&meta)),
-                        mode: crate::observe::file_mode(&meta),
-                        links: meta.nlink(),
-                        digest: None,
-                    },
-                    Err(e) if absent(&e) => Seen {
-                        link,
-                        kind: Kind::Absent,
-                        stamp: None,
-                        mode: 0,
-                        links: 0,
-                        digest: None,
-                    },
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(meta) => Seen {
-                link: None,
-                kind: kind_of(&meta),
-                stamp: Some(Stamp::of(&meta)),
-                mode: crate::observe::file_mode(&meta),
-                links: meta.nlink(),
-                digest: None,
-            },
-        };
+        let seen = inspect(path, self.roots)?;
         self.seen.insert(path.to_owned(), seen.clone());
         Ok(seen)
     }
@@ -1683,58 +1636,37 @@ fn list_excluding(dir: &Path, own: impl Fn(&OsStr) -> bool) -> io::Result<Digest
     Ok(listing_digest(names))
 }
 
-fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
-    let absent = |e: &io::Error| {
-        matches!(
-            e.kind(),
-            io::ErrorKind::NotFound
-                | io::ErrorKind::NotADirectory
-                | io::ErrorKind::PermissionDenied
-        )
-    };
-    match fs::symlink_metadata(path) {
-        Err(e) if absent(&e) => Ok(Seen {
-            link: None,
-            kind: Kind::Absent,
-            stamp: None,
-            mode: 0,
-            links: 0,
-            digest: None,
-        }),
-        Err(e) => Err(format!("{} cannot be examined: {e}", path.display())),
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let target = fs::read_link(path)
-                .map_err(|e| format!("{} cannot be examined: {e}", path.display()))?;
-            let link = Some(roots.mark_os(target.as_os_str()).into_owned());
-            match fs::metadata(path) {
-                Ok(meta) => Ok(Seen {
-                    link,
-                    kind: kind_of(&meta),
-                    stamp: Some(Stamp::of(&meta)),
-                    mode: crate::observe::file_mode(&meta),
-                    links: meta.nlink(),
-                    digest: None,
-                }),
-                Err(e) if absent(&e) => Ok(Seen {
-                    link,
-                    kind: Kind::Absent,
-                    stamp: None,
-                    mode: 0,
-                    links: 0,
-                    digest: None,
-                }),
-                Err(e) => Err(format!("{} cannot be examined: {e}", path.display())),
-            }
+fn inspect(path: &Path, roots: &Roots) -> io::Result<Seen> {
+    let (meta, link) = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_symlink() => {
+            let target = fs::read_link(path)?;
+            let link = roots.mark_os(target.as_os_str()).into_owned();
+            (fs::metadata(path), Some(link))
         }
-        Ok(meta) => Ok(Seen {
-            link: None,
+        other => (other, None),
+    };
+    Ok(match meta {
+        Ok(meta) => Seen {
+            link,
             kind: kind_of(&meta),
             stamp: Some(Stamp::of(&meta)),
             mode: crate::observe::file_mode(&meta),
             links: meta.nlink(),
             digest: None,
-        }),
-    }
+        },
+        Err(e) => Seen {
+            link,
+            kind: Kind::lookup_error(&e).ok_or(e)?,
+            stamp: None,
+            mode: 0,
+            links: 0,
+            digest: None,
+        },
+    })
+}
+
+fn examine_readonly(path: &Path, roots: &Roots) -> Result<Seen, String> {
+    inspect(path, roots).map_err(|e| format!("{} cannot be examined: {e}", path.display()))
 }
 
 impl Manifest {
@@ -2463,6 +2395,14 @@ impl Manifest {
                     path.display()
                 ))
             }
+            (State::Failed(a), Kind::Failed(b)) if *a == b => {
+                push_seen(seen);
+                Ok(())
+            }
+            (State::Failed(_), _) | (_, Kind::Failed(_)) => {
+                push_seen(seen);
+                other(format!("{} lookup result changed", path.display()))
+            }
             (State::Absent | State::RequiresAbsence, Kind::Absent) => {
                 push_seen(seen);
                 Ok(())
@@ -3139,6 +3079,10 @@ impl Manifest {
                 "{} needs its build script to run again",
                 path.display()
             )),
+            (State::Failed(a), Kind::Failed(b)) if *a == b => Ok(()),
+            (State::Failed(_), _) | (_, Kind::Failed(_)) => {
+                other(format!("{} lookup result changed", path.display()))
+            }
             (State::Absent | State::RequiresAbsence, Kind::Absent) => Ok(()),
             (State::Absent, Kind::File) => {
                 if let Some(out) = self.own_output_found_absent(input)

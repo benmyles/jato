@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- [x] Preserve the error from a failed lookup through build, script, compiler, test and direct diagnostic reuse. Check permission changes, missing names, non-directory components and dangling links.
+- [x] Keep a binding generator’s watched Cargo target separate from an environment read by rustc. Exercise an edited header with a restored timestamp.
+- [ ] Measure how many direct plans are rejected by a watched environment variable supplied to the script only. Keep values and caller paths private.
+
+- [x] Learn a missing workspace library and the inputs of its build script while Cargo checks its consumer. Exercise both a package selection and a file with a renamed dependency.
+- [ ] Measure additional compiler probes during diagnostic recovery in workspaces with many build scripts. Compare against the number of repeat Cargo fallbacks avoided.
+
 - [x] Recheck vacated cleanup slots at the front of a queue outside the writer. Report the wait separately and verify that two queued batches can proceed while the writer is occupied.
 - [ ] Compare cleanup slot wait, index writer hold and build elapsed time during capacity trims with similar numbers of files. Track pressure on publishers that also use the shared slots.
 

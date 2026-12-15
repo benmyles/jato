@@ -277,12 +277,12 @@ pub fn ask(session: &OsStr, program: &OsStr, args: &[OsString], tool: bool) -> R
             drop(place);
             if async_ok && ran.success && report.incomplete.is_none() && !report.network {
                 for (path, access) in &mut report.paths {
-                    if access.kind == crate::observe::Kind::Absent
+                    if access.kind.missing()
                         && !access.written
                         && !access.removed
                         && !access.created
                         && !access.appeared
-                        && std::fs::metadata(path).is_ok()
+                        && !access.same_miss(path, &std::fs::symlink_metadata(path))
                     {
                         access.appeared = true;
                     }
@@ -966,12 +966,12 @@ impl Server {
                     // crates cannot cause spurious "appeared while it ran"
                     // rejections while this unit stages in the background.
                     for (path, access) in &mut report.paths {
-                        if access.kind == crate::observe::Kind::Absent
+                        if access.kind.missing()
                             && !access.written
                             && !access.removed
                             && !access.created
                             && !access.appeared
-                            && std::fs::metadata(path).is_ok()
+                            && !access.same_miss(path, &std::fs::symlink_metadata(path))
                         {
                             access.appeared = true;
                         }

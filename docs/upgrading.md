@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Failed file searches and workspace libraries in 0.22.163
+
+Previous versions could reuse an answer to a permission failure after a directory became searchable but the file was missing. A program can distinguish those failures. Jato now checks which error a search returned, including when it followed a link. The first builds, tests and diagnostics after upgrading use new records. Leave existing target directories and the cache in place.
+
+For a build script that searches for native libraries, Jato checks the visible metadata of an unreadable file and detects when the file becomes readable. Direct checks track the script's Cargo-supplied `TARGET` and `HOST` through the compiler, Cargo configuration and target selection. A Rust source that uses `env!("TARGET")` still depends on the value it received.
+
+When an initial diagnostic needs Cargo and a workspace library lacks a plan for its build script, Jato can ask for that observation at the same time. This can save another Cargo fallback on the next edit. The request cannot add packages or change features.
+
 ## Cleanup slot waits in 0.22.162
 
 The index summary in `jato why` adds `retire_slot_wait_us`, a part of `retire_wait_us`. The corresponding `[index-writer]` line for `operation=retire` includes `slot_wait_us`. For totals across processes use `index_retire_slot_waits` and `index_retire_slot_wait_us` in the counters from `jato stats --json`.

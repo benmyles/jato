@@ -23,7 +23,7 @@ use crate::cas::{Store, cache_dir};
 use crate::command::{Job, Scope};
 use crate::discovery::WorkspaceDiscovery;
 use crate::manifest::{Manifest, State};
-use crate::observe::{Report, Stamp};
+use crate::observe::{Kind, Report, Stamp};
 use crate::ofd_lock::{OfdLock, key_offset};
 use crate::overlay::{DirectRecord, IncIdentity};
 use crate::roots::{self, Root, Roots};
@@ -1750,7 +1750,6 @@ impl CompilerInputs {
         target: &Path,
         stamps: &crate::stamps::StampCache,
     ) -> Option<Self> {
-        use crate::observe::Kind;
         if report.incomplete.is_some()
             || report.network
             || !report.sockets.is_empty()
@@ -1823,6 +1822,7 @@ impl CompilerInputs {
             };
             let (check, digest) = match a.kind {
                 Kind::Absent => (GuardCheck::Observed, None),
+                Kind::Failed(cause) => GuardFile::lookup_failure(cause),
                 Kind::Dir => {
                     GuardFile::directory(a.listing.map(crate::observe::listing_digest), a.mode)
                 }
@@ -1930,6 +1930,13 @@ impl GuardFile {
             check,
             digest: Self::with_link(digest, link),
         }
+    }
+
+    pub(crate) fn lookup_failure(
+        cause: crate::observe::LookupError,
+    ) -> (GuardCheck, Option<Digest>) {
+        let digest = blake3::derive_key("jato observed lookup failure v1", &[cause as u8]);
+        (GuardCheck::Observed, Some(digest))
     }
 
     pub(crate) fn directory(names: Option<Digest>, mode: u16) -> (GuardCheck, Option<Digest>) {
@@ -2040,32 +2047,44 @@ impl GuardFile {
                 let names = crate::manifest::list(path, &[])?;
                 Ok(Self::directory(Some(names), crate::observe::file_mode(&meta)).1)
             }
-            Ok(meta) if meta.is_file() => digest_stamped_file(path, Stamp::of(&meta), stamps)
-                .map(|digest| {
-                    Some(
-                        if matches!(
-                            self.check,
-                            GuardCheck::Program | GuardCheck::ObservedFile | GuardCheck::Update
-                        ) {
-                            guarded_file(
-                                digest,
-                                crate::observe::file_mode(&meta),
-                                std::os::unix::fs::MetadataExt::nlink(&meta),
-                            )
-                        } else {
-                            digest
-                        },
-                    )
-                })
-                .ok_or_else(|| io::Error::other("cannot hash guard")),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(None)
+            Ok(meta) if meta.is_file() => {
+                let stamp = Stamp::of(&meta);
+                let digest = match try_digest_stamped_file(path, stamp, stamps) {
+                    // As in Store::digest_seen, an observed script can
+                    // stat a file while searching for a library without
+                    // having permission to read it. Never cache this as a
+                    // byte digest or accept it for programs or sources.
+                    Err(e)
+                        if self.check == GuardCheck::ObservedFile
+                            && e.kind() == io::ErrorKind::PermissionDenied
+                            && Stamp::of(&fs::metadata(path)?) == stamp =>
+                    {
+                        crate::cas::unreadable_digest(stamp)
+                    }
+                    other => other?,
+                };
+                Ok(Some(
+                    if matches!(
+                        self.check,
+                        GuardCheck::Program | GuardCheck::ObservedFile | GuardCheck::Update
+                    ) {
+                        guarded_file(
+                            digest,
+                            crate::observe::file_mode(&meta),
+                            std::os::unix::fs::MetadataExt::nlink(&meta),
+                        )
+                    } else {
+                        digest
+                    },
+                ))
             }
+            Err(err) => match Kind::lookup_error(&err) {
+                Some(Kind::Absent) => Ok(None),
+                Some(Kind::Failed(cause)) if self.check == GuardCheck::Observed => {
+                    Ok(Self::lookup_failure(cause).1)
+                }
+                _ => Err(err),
+            },
             _ => Err(io::Error::other("unreadable plan input")),
         }
     }
@@ -2141,6 +2160,7 @@ pub(crate) fn observed_plan_guards(
             };
             let (check, digest) = match input.state {
                 State::Absent | State::RequiresAbsence => (GuardCheck::Observed, None),
+                State::Failed(cause) => GuardFile::lookup_failure(cause),
                 State::Dir(names, dir) => GuardFile::directory(names, dir.mode),
                 State::Program(hash, mode, links) => {
                     (GuardCheck::Program, Some(guarded_file(hash, mode, links)))
@@ -3124,15 +3144,25 @@ pub(crate) fn digest_stamped_file(
     stamp: Stamp,
     stamps: &crate::stamps::StampCache,
 ) -> Option<Digest> {
+    try_digest_stamped_file(path, stamp, stamps).ok()
+}
+
+fn try_digest_stamped_file(
+    path: &Path,
+    stamp: Stamp,
+    stamps: &crate::stamps::StampCache,
+) -> io::Result<Digest> {
     if let Some(d) = stamps.get(&stamp) {
-        return Some(d);
+        return Ok(d);
     }
-    let (digest, read, _) = scan::digest_file(path, &[]).ok()?;
+    let (digest, read, _) = scan::digest_file(path, &[])?;
     if stamp != read {
-        return None;
+        return Err(io::Error::other(
+            "file changed while hashing a diagnostic input",
+        ));
     }
     stamps.put(&read, digest);
-    Some(digest)
+    Ok(digest)
 }
 
 // ---- structured output types -----------------------------------------------
@@ -5329,12 +5359,13 @@ pub(crate) struct LocalCrates {
 }
 
 impl LocalCrates {
-    /// A fresh path override can outlive the observations needed for
-    /// its library plan. Ask Cargo about it during the primary fallback
-    /// instead of discovering the missing plan on the next edit. Neither
-    /// a name nor a declaration supplies evidence for a cache hit.
-    fn missing_overrides(&self, plans: &[&CheckPlan]) -> Vec<String> {
+    /// A fresh path override or a library with a build script can outlive
+    /// its plan (including the observation of its script). Ask Cargo to
+    /// revisit it during the primary fallback if it belongs to this check.
+    /// Names never establish a hit or extend Cargo's package selection.
+    fn missing_libraries(&self, plans: &[&CheckPlan], meta: &WorkspaceMetadata) -> Vec<String> {
         let mut names: BTreeSet<_> = self.opaque.intersection(&self.local).cloned().collect();
+        names.extend(meta.scripted_libraries.iter().cloned());
         if names.is_empty() {
             return Vec::new();
         }
@@ -5720,7 +5751,7 @@ const PLAN_REQUEST_LIMIT: usize = 16 * 1024;
 enum PlanRecovery {
     Primary {
         missing: Option<BTreeSet<String>>,
-        overrides: Vec<String>,
+        extra: Vec<String>,
     },
     // A dependency need not be in Cargo's primary package selection.
     // Ask about its library fingerprint only when Cargo selects it.
@@ -5733,15 +5764,15 @@ enum PlanRecovery {
 impl PlanRecovery {
     fn names<'a>(&'a self, selected: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         match self {
-            Self::Primary { missing, overrides } => {
+            Self::Primary { missing, extra } => {
                 let mut names: Vec<_> = selected
                     .filter(|name| missing.as_ref().is_none_or(|m| m.contains(*name)))
                     .collect();
-                if !names.is_empty() && !overrides.is_empty() {
+                if !names.is_empty() && !extra.is_empty() {
                     // Extra hints must never crowd the requested packages
                     // out of the bounded message to the supervisor.
                     let primary = names.len();
-                    names.extend(overrides.iter().map(String::as_str));
+                    names.extend(extra.iter().map(String::as_str));
                     if serde_json::to_vec(&names).is_ok_and(|v| v.len() <= PLAN_REQUEST_LIMIT) {
                         names.sort_unstable();
                         names.dedup();
@@ -5869,12 +5900,12 @@ impl DirectOutcome {
     fn missing_plans(
         reason: &'static str,
         names: impl IntoIterator<Item = String>,
-        overrides: Vec<String>,
+        extra: Vec<String>,
     ) -> Self {
         Self::Fallback(DiagFallback {
             recovery: Some(PlanRecovery::Primary {
                 missing: Some(names.into_iter().collect()),
-                overrides,
+                extra,
             }),
             ..DiagFallback::new(reason)
         })
@@ -5887,7 +5918,7 @@ impl DirectOutcome {
             recovery: Some(match name {
                 None | Some("local path dependency") => PlanRecovery::Primary {
                     missing: None,
-                    overrides: Vec::new(),
+                    extra: Vec::new(),
                 },
                 Some(lib) => PlanRecovery::Libraries {
                     names: vec![lib.to_owned()],
@@ -7865,16 +7896,23 @@ fn try_direct_diag(
             plan_lookup: Some(Box::new(lookup)),
             recovery: Some(PlanRecovery::Primary {
                 missing: None,
-                overrides: if crate::command::target_dir_is_empty(&effective_target) {
+                extra: if crate::command::target_dir_is_empty(&effective_target) {
                     Vec::new()
                 } else {
+                    // Cold stores may still have a populated target.
+                    // Reuse the in-flight inventory if lookup needed it.
+                    let meta = inventory_result
+                        .into_inner()
+                        .unwrap_or_else(inventory)
+                        .map(|(m, ..)| m)
+                        .unwrap_or_default();
                     discover_local_repo_crates(
                         workspace_root,
                         &cfg.local_paths,
                         std::iter::empty(),
-                        &BTreeMap::new(),
+                        &meta.declarations,
                     )
-                    .missing_overrides(&[])
+                    .missing_libraries(&[], &meta)
                 },
             }),
             ..DiagFallback::new("no recorded CheckPlan")
@@ -8217,7 +8255,7 @@ fn try_direct_diag(
         return Ok(DirectOutcome::missing_plans(
             reason,
             missing,
-            declared().missing_overrides(&plans),
+            declared().missing_libraries(&plans, &meta),
         ));
     }
     if selected.is_empty() {
@@ -8233,7 +8271,7 @@ fn try_direct_diag(
                 .iter()
                 .filter(|&&idx| Some(plans[idx].selection) != selection)
                 .map(|&idx| plans[idx].package_name.clone()),
-            declared().missing_overrides(&plans),
+            declared().missing_libraries(&plans, &meta),
         ));
     }
 
@@ -8258,7 +8296,7 @@ fn try_direct_diag(
                 .map(|&idx| plans[idx])
                 .filter(|p| !p.supports_primary())
                 .map(|p| p.package_name.clone()),
-            declared().missing_overrides(&plans),
+            declared().missing_libraries(&plans, &meta),
         ));
     }
 
@@ -9970,6 +10008,8 @@ struct CargoCheckScope {
 
 #[derive(Default)]
 struct WorkspaceMetadata {
+    // Package and crate names for recovering missing observations.
+    scripted_libraries: BTreeSet<String>,
     declarations: BTreeMap<PathBuf, Declarations>,
     manifest_to_pkg: HashMap<PathBuf, String>,
     all_pkgs: BTreeSet<String>,
@@ -10612,7 +10652,19 @@ fn inventory_metadata(inventory: CargoInventory) -> Result<WorkspaceMetadata> {
         let mut def = BTreeSet::new();
         let mut non_def = BTreeSet::new();
         collect_pkg_metadata_targets(&pkg, &mut def, &mut non_def, &mut ws.roots)?;
+        let has_script = pkg
+            .targets
+            .iter()
+            .any(|t| t.kind.iter().any(|k| k == "custom-build"));
         for t in pkg.targets {
+            if has_script
+                && t.kind
+                    .iter()
+                    .any(|k| matches!(k.as_str(), "lib" | "rlib" | "dylib" | "proc-macro"))
+            {
+                ws.scripted_libraries.insert(pkg.name.replace('-', "_"));
+                ws.scripted_libraries.insert(t.name.replace('-', "_"));
+            }
             let kind = t
                 .kind
                 .into_iter()
@@ -13386,6 +13438,17 @@ mod tests {
         assert!(cache.current(&guard, root, stamps).is_err());
         guard.check = GuardCheck::Contents;
         guard.rel_path = "Cargo.toml/".into();
+        // A content guard cannot verify a lookup through a non-directory.
+        // Do not remember that error as a nonexistent file.
+        assert_eq!(
+            cache
+                .current(&guard, root, stamps)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+        assert_eq!(cache.contents.len(), 1);
+        guard.rel_path = "absent".into();
         assert_eq!(cache.current(&guard, root, stamps).unwrap(), None);
         assert_eq!(cache.contents.len(), 2);
 
@@ -13469,8 +13532,11 @@ mod tests {
         assert_eq!(read("data"), top);
         assert_eq!(read("crates/../data"), top);
         assert_eq!(read("missing/../data"), None);
-        assert_eq!(read("data/../data"), None);
-        assert_eq!(read("crates/../data/"), None);
+        let not_dir = GuardFile::lookup_failure(crate::observe::LookupError::NotDirectory).1;
+        assert!(not_dir.is_some());
+        assert_ne!(not_dir, top);
+        assert_eq!(read("data/../data"), not_dir);
+        assert_eq!(read("crates/../data/"), not_dir);
         let other = read("alias/../data");
         assert!(other.is_some());
         assert_ne!(top, other);
@@ -14280,20 +14346,23 @@ dep = { package = "widgets", path = "../sibling" }
         crates.opaque.insert("outside".into());
         let mut lib = example_plan(Path::new("workspace"));
         lib.crate_name = "lib_name".into();
-        let overrides = crates.missing_overrides(&[&lib]);
-        assert_eq!(overrides, ["fresh"]);
+        let mut meta = WorkspaceMetadata::default();
+        meta.scripted_libraries
+            .extend(["lib_name".to_owned(), "needs_script".to_owned()]);
+        let extra = crates.missing_libraries(&[&lib], &meta);
+        assert_eq!(extra, ["fresh", "needs_script"]);
         let request = PlanRecovery::Primary {
             missing: Some(BTreeSet::from(["consumer".to_owned()])),
-            overrides,
+            extra,
         };
         assert!(request.names(["other"].into_iter()).is_empty());
         assert_eq!(
             request.names(["other", "consumer"].into_iter()),
-            ["consumer", "fresh"]
+            ["consumer", "fresh", "needs_script"]
         );
         let oversized = PlanRecovery::Primary {
             missing: None,
-            overrides: vec!["x".repeat(PLAN_REQUEST_LIMIT)],
+            extra: vec!["x".repeat(PLAN_REQUEST_LIMIT)],
         };
         assert_eq!(oversized.names(["consumer"].into_iter()), ["consumer"]);
     }

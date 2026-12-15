@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v20 arm64 open flags"
+    "jato build script v21 arm64 open flags"
 } else {
-    "jato build script v20"
+    "jato build script v21"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -336,7 +336,7 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
 /// it. A compiler plan needs the script's original inputs even when its only
 /// output was a rustc-env directive. Eviction simply makes Cargo run again.
 fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v6");
+    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v7");
     field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
     field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
     Some(*hash.finalize().as_bytes())
@@ -873,10 +873,11 @@ pub fn record(
             continue;
         }
         let state = match access.kind {
-            Kind::Absent if access.appeared || (now.is_ok() && fs::metadata(path).is_ok()) => {
+            Kind::Absent | Kind::Failed(_) if access.appeared || !access.same_miss(path, &now) => {
                 return Err(format!("{} appeared while it ran", path.display()));
             }
             Kind::Absent => State::Absent,
+            Kind::Failed(cause) => State::Failed(cause),
             Kind::Dir => {
                 if let Some(names) = &access.listing {
                     listings.insert(place.clone(), names.clone());

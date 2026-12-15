@@ -4056,7 +4056,7 @@ fn holds_marked(
     (matches, stamp.size)
 }
 
-fn unreadable_digest(stamp: Stamp) -> Digest {
+pub(crate) fn unreadable_digest(stamp: Stamp) -> Digest {
     let mut hash = blake3::Hasher::new_derive_key("jato file that may not be read v1");
     hash.update(&stamp.size.to_le_bytes());
     hash.update(&stamp.mtime.to_le_bytes());

@@ -5586,6 +5586,71 @@ fn hard_links_seen_by_scripts_and_macros_are_compilation_inputs() {
 }
 
 #[test]
+fn builds_and_tests_keep_the_error_from_a_lookup_through_a_link() {
+    use std::os::unix::fs::symlink;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let parent = p.temp.path().join("blocked");
+    write(&parent, "ordinary file");
+    symlink(parent.join("item"), p.root.join("selection")).unwrap();
+    let src = r#"fn status() -> std::io::ErrorKind {
+        std::fs::metadata("selection").unwrap_err().kind()
+    }"#;
+    write(
+        p.root.join("src/lib.rs"),
+        &format!(
+            r#"{src}
+        #[test] fn check() {{
+            assert_eq!(status(),std::io::ErrorKind::NotADirectory);
+        }}"#
+        ),
+    );
+    let run = |args: &[&str]| {
+        output_retry_etxtbsy(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_CACHE_TESTS", "1")
+                .args(args),
+        )
+    };
+    let test = || run(&["test", "--lib"]);
+    assert!(test().status.success());
+    let hits = p.count("test_hit");
+    assert!(test().status.success());
+    assert_eq!(p.count("test_hit"), hits + 1, "{}", p.stats());
+    fs::remove_file(&parent).unwrap();
+    assert_eq!(test().status.code(), Some(101));
+    assert_eq!(p.count("test_hit"), hits + 1);
+
+    write(
+        p.root.join("build.rs"),
+        &format!(
+            r#"{src}
+        fn main() {{ println!("cargo:rustc-env=LOOKUP={{:?}}", status()); }}"#
+        ),
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}",env!("LOOKUP"));}"#,
+    );
+    let build = |expected: &[u8]| {
+        p.clean();
+        let result = run(&["run", "-q"]);
+        assert_eq!(result.stdout, expected, "{result:?}");
+    };
+    build(b"NotFound");
+    let hits = p.count("build_hit");
+    build(b"NotFound");
+    assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
+    write(&parent, "ordinary file");
+    build(b"NotADirectory");
+    fs::remove_file(&parent).unwrap();
+    build(b"NotFound");
+}
+
+#[test]
 fn directory_permissions_and_link_names_are_build_and_test_inputs() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     if !observes() {
@@ -8147,6 +8212,227 @@ fn a_c_compiler_configured_behind_another_cache_is_named_alone() {
         found(command().env("JATO_DISABLE", "1")).unwrap(),
         "ccache cc|g++\n"
     );
+}
+
+#[test]
+fn direct_diagnostics_separate_cargo_script_targets_from_the_callers_target() {
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"
+            fn main() {
+                // A bindings generator asks Cargo to rerun when these
+                // inputs change. Only the third comes from the caller.
+                for var in ["TARGET","HOST","GENERATOR_MODE"] {
+                    println!("cargo:rerun-if-env-changed={var}");
+                }
+                let target = std::env::var("TARGET").unwrap();
+                assert_ne!(target,"abc");
+                println!("cargo:rustc-env=SCRIPT_TARGET={target}");
+                println!("cargo:rustc-env=GEN_MODE={}",std::env::var("GENERATOR_MODE").unwrap());
+            }
+        "#,
+        );
+        let main = p.root.join("src/main.rs");
+        let source = r#"const _: () = assert!(env!("SCRIPT_TARGET").len()>3);
+            const _: [();3]=[();env!("TARGET").len()];
+            const _: [();1]=[();env!("GEN_MODE").len()];
+            fn main() {}"#;
+        write(&main, source);
+        let diag = || {
+            let mut cmd = p.command();
+            cmd.args(["diag", "--json", "src/main.rs"])
+                .env("TARGET", "abc")
+                .env_remove("HOST")
+                .env("GENERATOR_MODE", "a");
+            if clippy {
+                cmd.args(["--clippy", "--no-deps"]);
+            }
+            cmd
+        };
+        success(&mut diag());
+        write(&main, &format!("{source}\n// an edit\n"));
+        let direct = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        let report: Value = serde_json::from_slice(&direct.stdout).unwrap();
+        assert!(direct.status.success(), "{report}");
+        assert_eq!(
+            report["source"],
+            if clippy {
+                "clippy-direct"
+            } else {
+                "rustc-direct"
+            },
+            "{report}"
+        );
+
+        for (name, value) in [("TARGET", "longer"), ("GENERATOR_MODE", "ab")] {
+            let change = output_retry_etxtbsy(diag().env(name, value).arg("--no-fallback"));
+            assert_eq!(change.status.code(), Some(2), "{name}: {change:?}");
+        }
+        let changed = output_retry_etxtbsy(diag().env("TARGET", "longer"));
+        assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+        assert!(
+            String::from_utf8_lossy(&changed.stdout).contains("E0308"),
+            "{changed:?}"
+        );
+    }
+}
+
+#[test]
+fn diagnostic_search_preserves_a_denied_lookup_when_the_name_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let p = Project::whole();
+        let private = p.temp.path().join("other/private");
+        fs::create_dir_all(&private).unwrap();
+        let library = private.join("library.so");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+        if fs::metadata(&library).unwrap_err().kind() != std::io::ErrorKind::PermissionDenied {
+            return;
+        }
+        write(
+            p.root.join("build.rs"),
+            &format!(
+                r#"
+            fn main() {{
+                let name = {library:?};
+                let blocked = std::fs::metadata(name).unwrap_err().kind() == std::io::ErrorKind::PermissionDenied;
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("found.rs");
+                std::fs::write(out, format!("const DENIED: usize = {{}};", blocked as usize)).unwrap();
+            }}
+        "#
+            ),
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"include!(concat!(env!("OUT_DIR"),"/found.rs"));
+            const _: [();1] = [();DENIED];
+            fn main() {}"#,
+        );
+        let diag = || {
+            let mut cmd = p.command();
+            cmd.args(["diag", "--json", "src/main.rs"]);
+            if clippy {
+                cmd.args(["--clippy", "--no-deps"]);
+            }
+            cmd
+        };
+        success(&mut diag());
+        let direct = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let stale = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        assert_eq!(stale.status.code(), Some(2), "{stale:?}");
+        let changed = output_retry_etxtbsy(&mut diag());
+        assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+        assert!(
+            String::from_utf8_lossy(&changed.stdout).contains("E0308"),
+            "{changed:?}"
+        );
+        let report: Value = serde_json::from_slice(&direct.stdout).unwrap();
+        assert!(direct.status.success(), "{report}");
+        assert_eq!(
+            report["source"],
+            if clippy {
+                "clippy-direct"
+            } else {
+                "rustc-direct"
+            },
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn diagnostics_track_an_unreadable_library_seen_through_a_build_script_link() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let p = Project::whole();
+        let kept = p.temp.path().join("elsewhere/private");
+        let link = kept.with_file_name("link");
+        write(&kept, "data");
+        std::os::unix::fs::symlink(&kept, &link).unwrap();
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&kept).is_ok() {
+            return; // A privileged test process can still read this file.
+        }
+        write(
+            p.root.join("build.rs"),
+            &format!(
+                r#"
+            fn main() {{
+                let input = {link:?};
+                println!("cargo:rerun-if-changed={{input}}");
+                let mut size = std::fs::metadata(input).unwrap().len();
+                if std::fs::File::open(input).is_ok() {{ size += 1; }}
+                let file = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("observed.rs");
+                std::fs::write(file, format!("const SIZE: usize = {{size}};")).unwrap();
+            }}
+        "#
+            ),
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"include!(concat!(env!("OUT_DIR"),"/observed.rs"));
+            const _: [();4] = [();SIZE];
+            fn main() {}"#,
+        );
+        let diag = || {
+            let mut cmd = p.command();
+            cmd.args(["diag", "--json", "src/main.rs"]);
+            if clippy {
+                cmd.args(["--clippy", "--no-deps"]);
+            }
+            cmd
+        };
+        success(&mut diag());
+        let direct = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        let report: Value = serde_json::from_slice(&direct.stdout).unwrap();
+        assert!(direct.status.success(), "{report}");
+        assert_eq!(
+            report["source"],
+            if clippy {
+                "clippy-direct"
+            } else {
+                "rustc-direct"
+            },
+            "{report}"
+        );
+
+        // Read permission can change even when the bytes stay identical.
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o600)).unwrap();
+        let stale = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        assert_eq!(stale.status.code(), Some(2), "{stale:?}");
+        // The file is inaccessible again, but its visible size changed.
+        write(&kept, "larger");
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o000)).unwrap();
+        let stale = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        assert_eq!(stale.status.code(), Some(2), "{stale:?}");
+        let changed = output_retry_etxtbsy(&mut diag());
+        assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+        assert!(
+            String::from_utf8_lossy(&changed.stdout).contains("E0308"),
+            "{changed:?}"
+        );
+    }
 }
 
 #[test]
@@ -29016,6 +29302,15 @@ fn unrelated_registry_crates_keep_local_edits_direct() {
 
 #[test]
 fn one_diagnostic_learns_a_patched_library_with_its_new_consumer() {
+    diagnostic_learns_scripted_dependency(false);
+}
+
+#[test]
+fn one_diagnostic_learns_a_workspace_library_with_its_new_consumer() {
+    diagnostic_learns_scripted_dependency(true);
+}
+
+fn diagnostic_learns_scripted_dependency(member: bool) {
     if !observes() {
         return;
     }
@@ -29029,21 +29324,38 @@ fn one_diagnostic_learns_a_patched_library_with_its_new_consumer() {
             continue;
         }
         let p = Project::whole();
+        let (workspace, dependency) = if member {
+            (
+                "members=['calendar','client','vendor/zones']",
+                "path='../vendor/zones'",
+            )
+        } else {
+            (
+                "members=['calendar','client']\nexclude=['vendor/zones']\n[patch.crates-io]\nzone-table={path='vendor/zones'}",
+                "version='0.10'",
+            )
+        };
         write(
             p.root.join("Cargo.toml"),
-            "[workspace]\nresolver='2'\nmembers=['calendar','client']\nexclude=['vendor/zones']\n[patch.crates-io]\nzone-table={path='vendor/zones'}\n",
+            &format!("[workspace]\nresolver='2'\n{workspace}\n"),
         );
         for name in ["calendar", "client"] {
             write(
                 p.root.join(name).join("Cargo.toml"),
                 &format!(
-                    "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlocal={{ package='zone-table', version='0.10' }}\n"
+                    "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlocal={{ package='zone-table', {dependency} }}\n"
                 ),
             );
             write(
                 p.root.join(name).join("src/lib.rs"),
                 "pub fn value()->i32 { local::offset() }",
             );
+            if member {
+                write(
+                    p.root.join(name).join("build.rs"),
+                    r#"fn main(){println!("cargo:rerun-if-changed=build.rs");}"#,
+                );
+            }
         }
         let lib = p.root.join("vendor/zones");
         write(
@@ -29072,9 +29384,17 @@ fn one_diagnostic_learns_a_patched_library_with_its_new_consumer() {
         success(&mut initial);
         let diag = || {
             let mut cmd = p.command();
-            cmd.args(["diag", "--json", "client/src/lib.rs"]);
+            cmd.args(["diag", "--json"]);
+            if member && !both {
+                cmd.args(["-p", "client"]);
+            } else {
+                cmd.arg("client/src/lib.rs");
+            }
             if clippy {
                 cmd.arg("--clippy");
+                if member {
+                    cmd.arg("--no-deps");
+                }
             }
             cmd
         };

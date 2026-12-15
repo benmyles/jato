@@ -165,6 +165,7 @@ impl WorkspaceDiscovery {
                     GuardFile::directory(access.listing.map(observe::listing_digest), access.mode)
                 }
                 Kind::Absent => (GuardCheck::Observed, None),
+                Kind::Failed(cause) => GuardFile::lookup_failure(cause),
                 Kind::Other => return None,
             };
             if matches!(check, GuardCheck::Contents)

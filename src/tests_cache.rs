@@ -976,13 +976,14 @@ fn record_test(
         }
         let (root, rel) = roots.split(path);
         let state = match access.kind {
-            Kind::Absent if access.appeared || (now.is_ok() && fs::metadata(path).is_ok()) => {
+            Kind::Absent | Kind::Failed(_) if access.appeared || !access.same_miss(path, &now) => {
                 return Err((
                     "test_input",
                     format!("{} appeared while it ran", path.display()),
                 ));
             }
             Kind::Absent => State::Absent,
+            Kind::Failed(cause) => State::Failed(cause),
             Kind::Dir => {
                 let listed = access
                     .listing

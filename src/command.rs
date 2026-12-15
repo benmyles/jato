@@ -59,12 +59,12 @@ pub(crate) fn poll_until(
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// Before named fstatat and statx probes with AT_EMPTY_PATH were
-/// observed, a program could rely on a file missing from its record.
-/// No earlier observation can prove that a command made no such call.
+/// Older observations did not distinguish a missing file from a
+/// permission failure or a non-directory component. Any recorded
+/// command could include one of these searches.
 macro_rules! whole_build_version {
     () => {
-        "v40"
+        "v41"
     };
 }
 
@@ -84,45 +84,45 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v10";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v11";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v13";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v14";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
-pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v4";
+pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v5";
 // Retire all compiler plan variants together. A macro or a build
-// script could have depended on a previously unrecorded file probe.
-pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 36;
+// script could have distinguished a failed lookup from ENOENT.
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 42;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 37;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 43;
 // Check-only integration binaries can have non-path compiler values.
-pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 38;
+pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 44;
 // Keep Cargo’s unused dependency reporting mode with the compiler arguments.
-pub(crate) const DIAG_EXTERN_EPOCH: u32 = 39;
+pub(crate) const DIAG_EXTERN_EPOCH: u32 = 45;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
-pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v4";
+pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// Direct results keep checked metadata with a separate diagnostic byte stream.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 11;
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 12;
 /// A cached test unit describes the complete pair and their sizes.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 11;
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 12;
 /// Observed Cargo membership and targets for direct diagnostics.
-pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v8";
+pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
 pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v2";
 pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
 // Linked plans also carry observations made by the compiler.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 40;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 41;
+pub(crate) const TEST_PLAN_EPOCH: u32 = 46;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 47;
 // Only bindings requiring live overrides use this format.
-pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
+pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 6;
 // Execution records include the observed toolchain library directory
 // and distinguish a rustup launch from a standalone Cargo.
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
@@ -131,9 +131,9 @@ pub(crate) const EXEC_APPLIED_EPOCH: &[u8; 4] = b"JEX4";
 // Test results include conditional writes, temporary path probes and
 // the names of abstract sockets that must still be available.
 pub(crate) const TEST_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato test result v19 arm64 open flags"
+    "jato test result v20 arm64 open flags"
 } else {
-    "jato test result v19"
+    "jato test result v20"
 };
 // Both kinds of whole build can contain a script's verified inputs.
 const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
@@ -161,9 +161,9 @@ pub(crate) const RANKED_STATE_EPOCH: &str = "jato observed incremental state var
 pub(crate) const REDIRECTED_OUT_DIR_EPOCH: u8 = 3;
 /// A compiler or macro can observe missing files and socket availability.
 const UNIT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato command v23 arm64 open flags"
+    "jato command v24 arm64 open flags"
 } else {
-    "jato command v23"
+    "jato command v24"
 };
 /// Where the workspace and target directory appear to be in compiled output.
 /// A debugger started in the workspace resolves these to the real files.
@@ -7732,15 +7732,14 @@ fn record(
             // missing still: a program that says what it is about to ask
             // has asked a moment later, and the answer may have changed in
             // between.
-            // A link that leads nowhere, or nowhere this user may go, was
-            // missing in the same sense and is still.
-            Kind::Absent
+            Kind::Absent | Kind::Failed(_)
                 if access.appeared
-                    || (!report.absent_verified && now.is_ok() && fs::metadata(path).is_ok()) =>
+                    || (!report.absent_verified && !access.same_miss(path, &now)) =>
             {
                 return Err(format!("{} appeared while it ran", path.display()));
             }
             Kind::Absent => State::Absent,
+            Kind::Failed(cause) => State::Failed(cause),
             // The compiler was told to search this directory. What it took
             // from there is recorded; that the directory exists adds nothing.
             Kind::Dir if listing.is_none() && job.facts.search.contains(path) => continue,

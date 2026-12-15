@@ -694,7 +694,12 @@ pub(crate) fn watched_env(
             !from_cargo && !script.contains(k)
         })
         .cloned()
-        .chain(script_env)
+        // Cargo supplies these two values to build scripts. Target
+        // selection and the toolchain are part of the plan. A same-named
+        // env! in the compiled crate still watches the caller above.
+        .chain(script_env.into_iter().filter(|(name, value)| {
+            !matches!(name.as_slice(), b"TARGET" | b"HOST") || value.is_none()
+        }))
         .collect()
 }
 

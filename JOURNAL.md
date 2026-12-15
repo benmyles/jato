@@ -1,5 +1,19 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.163
+
+In a private Cargo project, 0.22.153 kept reporting PermissionDenied after a directory became searchable. The file was missing. Preserve the lookup error on both manifest checks and in direct guards. Changing the permissions back and forth now agrees with a clean Cargo build. A passing test that distinguishes a non-directory component from a missing name runs again when the error changes.
+
+A second fixture uses a three-member workspace, a static archive and bindgen 0.72. The script could stat a library it could not read, search inaccessible directories and request a rerun on changes to TARGET. Verify those observations separately. Direct Clippy now handles two edits to the consumer. Changing the header and restoring its timestamp sends the command to Cargo, which reports E0061.
+
+A library in the workspace could stay fresh in Cargo after losing the observation of its build script. A check that learned the consumer would then send the very next edit through Cargo to learn the library. Include missing libraries with build scripts in the existing request, using Cargo's inventory. Cargo still picks the units. Neither a name nor a timestamp can supply the observation.
+
+In six private workspaces with warm targets, the first edit needed Cargo twice before this change and never afterwards. Both improvements were checks. The four Clippy cases ran directly on both versions. A separate test renames the library and backdates an input to its build script. Direct checking steps aside and Cargo reports the resulting type error.
+
+Alternated Cargo and optimized Jato before and after the change on a private 32-module Git project with rustc 1.100.1. Each edit rebuilt the library and its integration test, which then ran and checked the value. With one job, dev profile and incremental compilation off, median build times over twelve edits after warm-up were 269, 416 and 422 ms. With a script making 4,096 readlink calls per edit the medians were 387, 938 and 886 ms. Linux 7.3.4 on Btrfs, AMD EPYC 9354, 64 logical CPUs, load 62–75. The measurements include other builds on the host.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 434 unit tests, 491 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.162
 
 When all cleanup slots were in use, every waiting batch slept on the same one. Even after the other two became free the whole queue could run serially. Use one more byte of the lock file to let each waiting batch try all three at the front of the queue. Release that byte before trying to enter the index. The same object reservations still protect each name.
