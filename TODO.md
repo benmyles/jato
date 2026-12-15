@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [x] Keep absolute file lookups valid when another checkout still holds an identical copy. Exercise scripts, presence tests, file names observed by Rust and data under an existing target.
+- [x] Skip records from the earlier observer without counting a failed script or test lookup as damage.
+- [x] Preserve a caller’s open descriptors while passing compiler observations. Check the fast path with its preferred descriptor already in use.
+- [x] Compare link queries, directory changes, descriptor reads and edits to sources using procedural macros with independent Cargo builds.
+- [ ] Measure the cost of location checks for generated source and native tools on a multi-package build. Find cases where the observer can establish an equivalent file name across checkouts without trusting an equal digest alone.
+
 - [x] Give the README a Jato banner, a comparison with Cargo and Kache, and a short install and usage guide.
 - [x] Read and publish from processes with equal PIDs in different Linux namespaces. Test immediate replacement after a crash under `JATO_TEST_PID_NAMESPACES=1`.
 - [x] Allow unrelated index writes while a publishing process removes reserved object names. Exercise simultaneous retirements, a waiting publication, a replacement with retained bytes, an older writer and optional updates.

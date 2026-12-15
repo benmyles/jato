@@ -50,7 +50,7 @@ pub const ASKED: u8 = 1;
 /// which is empty for a name that says everything, and the name.
 ///
 /// ```text
-/// u16 length of the whole note   u8 kind   u8 zero   u32 process
+/// u16 length of the whole note   u8 kind   u8 directory fd   u32 process
 /// u16 length of the directory    the directory       the name
 /// ```
 pub const HEADER: usize = 10;

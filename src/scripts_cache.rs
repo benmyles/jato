@@ -410,9 +410,10 @@ pub fn lookup(
             let mut decoded: Vec<(_, Manifest, bool)> = Vec::with_capacity(candidates.len());
             for candidate in &candidates {
                 let stored = store.record(candidate).unwrap_or_default();
-                let manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key) {
-                    Ok(m) => m,
-                    _ => {
+                let manifest = match Manifest::decode_candidate(&stored, recipe, &candidate.key) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => continue,
+                    Err(_) => {
                         forget.push(candidate.rejected(None));
                         continue;
                     }
@@ -626,7 +627,11 @@ pub fn record(
             let Some(abs) = child_roots.join(input.root, &input.path) else {
                 return Err("child compiler input could not be located".into());
             };
-            let (root, rel) = roots.split(&abs);
+            let (root, rel) = if input.root == roots::ORIGINAL {
+                (roots::ORIGINAL, abs.as_path())
+            } else {
+                roots.split(&abs)
+            };
             let place = (root, rel.to_owned());
             let link = match &input.link {
                 Some(link) => {
@@ -748,6 +753,13 @@ pub fn record(
             continue;
         }
         let (root, rel) = roots.split(path);
+        let anchored = access.absolute_input(root, false, false);
+        if anchored
+            && !access.can_check_both(root, path, roots)
+            && let Some(base) = roots.path(root)
+        {
+            child_pins.insert((root, base.to_owned()));
+        }
         let place = (root, rel.to_owned());
         let now = fs::symlink_metadata(path);
         if !access.written && prior_absence.contains(&place) {
@@ -881,6 +893,22 @@ pub fn record(
             }
             Kind::Other => continue,
         };
+        if anchored && access.can_check_both(root, path, roots) {
+            let mut original = state.clone();
+            if root == roots::TARGET
+                && let State::File(digest, _, _) = &mut original
+            {
+                *digest = store
+                    .digest_seen(path, access.stamp.unwrap())
+                    .map_err(|e| format!("could not verify {}: {e}", path.display()))?;
+            }
+            manifest.inputs.push(Input {
+                root: roots::ORIGINAL,
+                path: path.to_owned(),
+                link: None,
+                state: original,
+            });
+        }
         manifest.inputs.push(Input {
             root,
             path: rel.to_owned(),
@@ -1094,6 +1122,7 @@ pub fn record(
     timing.next("prepare");
     let detail = encode_detail(0, &roots.mark(stdout), &roots.mark(stderr));
     manifest.detail = *blake3::hash(&detail).as_bytes();
+    manifest.supplied_in_target(roots, &made);
     manifest.normalize();
     // Publish the script and its input lookup under one writer lease.
     // The next compiler must see the lookup before it prepares a plan.

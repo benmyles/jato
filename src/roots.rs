@@ -101,6 +101,9 @@ fn lexical(path: &Path) -> PathBuf {
 pub const ABSOLUTE: u8 = 0;
 pub const WORK: u8 = 1;
 pub const TARGET: u8 = 2;
+/// An extra absolute condition paired with a relative input. Retain
+/// this spelling even in another checkout. Only inputs may use it.
+pub const ORIGINAL: u8 = 3;
 
 /// Stands for a root in stored text. Text never contains a NUL.
 const MARKS: [&[u8]; 3] = [b"", b"\0jato:work\0", b"\0jato:target\0"];
@@ -531,7 +534,7 @@ impl Roots {
     }
 
     pub fn join(&self, id: u8, rest: &Path) -> Option<PathBuf> {
-        if id == ABSOLUTE {
+        if matches!(id, ABSOLUTE | ORIGINAL) {
             return Some(rest.to_owned());
         }
         let root = &self.root(id)?.path;
@@ -546,7 +549,7 @@ impl Roots {
     /// Returns `false` if `id` names a root this `Roots` lacks.
     pub fn join_into(&self, id: u8, rest: &Path, buf: &mut PathBuf) -> bool {
         buf.clear();
-        if id == ABSOLUTE {
+        if matches!(id, ABSOLUTE | ORIGINAL) {
             buf.push(rest);
             return true;
         }

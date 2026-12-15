@@ -30,6 +30,8 @@ cargo install --locked --git https://github.com/benmyles/jato
 
 [Linux binaries](https://github.com/benmyles/jato/releases/latest) are available for x86_64 and ARM64 with glibc 2.35 or newer. Verify the archive against `SHA256SUMS`, then put the `jato` executable on your `PATH`.
 
+See the [upgrade notes](docs/upgrading.md) for changes that may require repeating a check.
+
 ## Usage
 
 Replace `cargo` with `jato` and keep your usual flags.

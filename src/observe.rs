@@ -118,6 +118,15 @@ pub struct Access {
     /// A second lookup at any time, including when the path was first
     /// examined by the dynamic loader before the compiler started.
     pub repeated: bool,
+    /// The process opened or probed this name from the filesystem root,
+    /// independently of its working directory and directory descriptors.
+    pub absolute_lookup: bool,
+    /// Keep readlink separate. The compiler canonicalizes relative
+    /// sources with absolute link probes on each path component.
+    pub absolute_link: bool,
+    /// An absolute lookup by a child, even if Cargo also used the same
+    /// path. Cargo's own manifest and target discovery uses real paths.
+    pub absolute_child: bool,
     /// Names and entry types at the first enumeration, excluding own writes.
     pub listing: Option<Vec<ListedEntry>>,
     pub executed: bool,
@@ -251,6 +260,37 @@ impl ToolWindow {
 }
 
 impl Access {
+    /// Cargo walks manifests and targets by their actual location. The
+    /// caller outside Cargo may instead have used a fixed path.
+    pub fn absolute_input(&self, root: u8, cargo: bool, compiler: bool) -> bool {
+        matches!(root, crate::roots::WORK | crate::roots::TARGET)
+            && !self.created
+            && if cargo {
+                self.absolute_child
+            } else {
+                self.absolute_lookup
+                    || self.absolute_link
+                        && (!compiler
+                            || self.link.is_some()
+                            || self.kind == Kind::Absent
+                            || self.kind == Kind::File && self.link_only)
+            }
+    }
+
+    /// A listing away from the target and its ancestors can be
+    /// checked under both names. Otherwise each check would have
+    /// to exclude a different set of the command's own outputs.
+    pub fn can_check_both(&self, root: u8, path: &Path, roots: &crate::roots::Roots) -> bool {
+        self.link.is_none()
+            && (self.listing.is_none()
+                || (root == crate::roots::WORK
+                    && roots
+                        .path(crate::roots::TARGET)
+                        .is_none_or(|t| !t.starts_with(path))))
+            && !self.written
+            && !self.removed
+    }
+
     /// Opening a file read-write need not change it. If the metadata
     /// still matches, explain which evidence was missing.
     pub(crate) fn read_write_decline(
@@ -334,6 +374,9 @@ impl Access {
                 whole.made = later.made;
             }
         }
+        whole.absolute_lookup |= later.absolute_lookup;
+        whole.absolute_link |= later.absolute_link;
+        whole.absolute_child |= later.absolute_child;
         whole.link_only &= later.link_only;
         whole.repeated = true;
         whole.executed |= later.executed;
@@ -594,6 +637,15 @@ impl Report {
             if a.repeated {
                 flags |= 1 << 20;
             }
+            if a.absolute_lookup {
+                flags |= 1 << 21;
+            }
+            if a.absolute_link {
+                flags |= 1 << 23;
+            }
+            if a.absolute_child {
+                flags |= 1 << 22;
+            }
             w.number(u64::from(flags));
             if let Some(s) = a.stamp {
                 w.number(s.dev);
@@ -726,6 +778,9 @@ impl Report {
                     probed: flags & (1 << 1) != 0,
                     link_only: flags & (1 << 19) != 0,
                     repeated: flags & (1 << 20) != 0,
+                    absolute_lookup: flags & (1 << 21) != 0,
+                    absolute_link: flags & (1 << 23) != 0,
+                    absolute_child: flags & (1 << 22) != 0,
                     listing,
                     executed: flags & (1 << 2) != 0,
                     written: flags & (1 << 3) != 0,
@@ -1109,9 +1164,8 @@ mod imp {
         #[cfg(target_arch = "x86_64")]
         assert!(nr::MKNOD as i64 == libc::SYS_mknod as i64);
     };
-    /// The descriptor a watched program is given the socket for its notes
-    /// on.
-    const NOTES_FD: RawFd = 217;
+    /// Preferred descriptor for the watched program's notes socket.
+    pub(super) const NOTES_FD: RawFd = 217;
 
     const RET_USER_NOTIF: u32 = 0x7fc0_0000;
     const RET_ALLOW: u32 = 0x7fff_0000;
@@ -1211,10 +1265,14 @@ mod imp {
     const RET: u16 = 0x06; // BPF_RET | BPF_K
     const AT_EMPTY_PATH: u32 = 0x1000;
 
+    const CHDIR: u32 = libc::SYS_chdir as u32;
+    const FCHDIR: u32 = libc::SYS_fchdir as u32;
     const SOCKET: u32 = libc::SYS_socket as u32;
     const SOCKETPAIR: u32 = libc::SYS_socketpair as u32;
     /// Calls reported whatever their arguments.
     const ALWAYS: &[u32] = &[
+        CHDIR,
+        FCHDIR,
         nr::OPENAT,
         nr::OPENAT2,
         nr::EXECVE,
@@ -1575,6 +1633,10 @@ mod imp {
         starting: Option<PathBuf>,
         /// Read of a pre-existing marker by the current system call.
         marker_read: Option<PathBuf>,
+        /// A descendant can inherit an absolute working directory.
+        /// Keep this sticky since relative chdir and thread sharing
+        /// can change the base again without a new absolute spelling.
+        fixed_cwd: bool,
     }
 
     /// The command line of the program a thread belongs to, for telling
@@ -1857,6 +1919,39 @@ mod imp {
         }
 
         fn touch_ref(&mut self, path: &Path, how: Use) {
+            self.touch_named(path, how, false);
+        }
+
+        fn outside_mount(&self, name: &[u8]) -> bool {
+            self.config
+                .mount
+                .as_ref()
+                .is_none_or(|(mp, _)| !Path::new(OsStr::from_bytes(name)).starts_with(mp))
+        }
+
+        /// Openat may be relative to a directory opened by absolute
+        /// name. Treat the resolved name as a second condition too.
+        fn absolute_name(&self, name: &[u8], directory_fd: bool, path: &Path) -> bool {
+            if name.first() != Some(&b'/') {
+                return directory_fd || self.fixed_cwd;
+            }
+            if name.starts_with(b"/proc/self/cwd/") {
+                return self.fixed_cwd;
+            }
+            // A script can reuse the same descriptor number for its
+            // own directory. Check where the observed name resolved.
+            if let Some(rest) = name.strip_prefix(b"/proc/self/fd/219/")
+                && let Some(target) = self.config.roots.path(crate::roots::TARGET)
+                && path
+                    .strip_prefix(target)
+                    .is_ok_and(|p| p == Path::new(OsStr::from_bytes(rest)))
+            {
+                return false;
+            }
+            self.outside_mount(name)
+        }
+
+        fn touch_named(&mut self, path: &Path, how: Use, absolute: bool) {
             let mapped = self.recorded_path(path);
             let path = mapped.as_deref().unwrap_or(path);
             if self.config.test_event_limit.is_some()
@@ -1929,6 +2024,9 @@ mod imp {
             let mut need_listing = false;
             if let Some(access) = self.report.paths.get_mut(path) {
                 access.repeated = true;
+                access.absolute_link |= absolute && matches!(how, Use::ReadLink);
+                access.absolute_lookup |= absolute && !matches!(how, Use::ReadLink);
+                access.absolute_child |= absolute && others;
                 if matches!(how, Use::List)
                     && access.listing.is_none()
                     && !access.created
@@ -2026,6 +2124,9 @@ mod imp {
                 read: false,
                 probed: false,
                 link_only: matches!(how, Use::ReadLink),
+                absolute_lookup: absolute && !matches!(how, Use::ReadLink),
+                absolute_link: absolute && matches!(how, Use::ReadLink),
+                absolute_child: absolute && others,
                 repeated: false,
                 listing: None,
                 executed: false,
@@ -2232,7 +2333,8 @@ mod imp {
                 return;
             }
             if let Some(path) = self.resolve(tid, dirfd, &name) {
-                self.touch_ref(&path, Use::ReadLink);
+                let absolute = self.absolute_name(&name, dirfd != libc::AT_FDCWD, &path);
+                self.touch_named(&path, Use::ReadLink, absolute);
             } else {
                 self.lost(tid, "a symbolic link path could not be resolved");
             }
@@ -2254,7 +2356,10 @@ mod imp {
             match self.resolve(tid, dirfd, &name) {
                 Some(path) => {
                     let reading = matches!(how, Use::Read);
-                    self.touch_ref(&path, how);
+                    let absolute = (reading
+                        || matches!(how, Use::Probe | Use::Write { read: true, .. }))
+                        && self.absolute_name(&name, dirfd != libc::AT_FDCWD, &path);
+                    self.touch_named(&path, how, absolute);
                     if cargo_link && self.others {
                         let placed = self.recorded_path(&path).unwrap_or_else(|| path.clone());
                         self.report.cargo_links.insert(placed);
@@ -2364,6 +2469,24 @@ mod imp {
                 read: false,
             };
             match call {
+                CHDIR | FCHDIR if !cargo => {
+                    let (fd, name) = if call == FCHDIR {
+                        (a[0] as i32, Vec::new())
+                    } else {
+                        let Some(name) = self.string(tid, a[0]) else {
+                            return;
+                        };
+                        (CWD, name)
+                    };
+                    if let Some(path) = self.resolve(tid, fd, &name) {
+                        let absolute = self.absolute_name(&name, fd != CWD, &path);
+                        self.fixed_cwd |= absolute;
+                        self.touch_named(&path, Use::Probe, absolute);
+                    } else {
+                        self.lost(tid, "a working directory could not be resolved");
+                    }
+                }
+                CHDIR | FCHDIR => (),
                 nr::OPENAT => self.open(tid, a[0] as i32, a[1], a[2], cargo),
                 nr::OPEN => self.open(tid, CWD, a[0], a[1], cargo),
                 nr::CREAT => self.at(tid, CWD, a[0], replace),
@@ -2961,6 +3084,8 @@ mod imp {
                     | nr::MKDIRAT
                     | nr::MKNOD
                     | nr::MKNODAT
+                    | CHDIR
+                    | FCHDIR
                     | nr::OPENAT2 => true,
                     _ => false,
                 };
@@ -3200,7 +3325,8 @@ mod imp {
                 tracker.others = others;
                 tracker.under = under;
                 tracker.report.noted += 1;
-                tracker.touch_ref(path, how());
+                // The shim supplies a directory only for a relative name.
+                tracker.touch_named(path, how(), tracker.absolute_name(name, note[3] != 0, path));
             };
             match scope {
                 Some(Some(root)) => match self.scopes.get_mut(&root) {
@@ -3452,6 +3578,7 @@ mod imp {
                         under: 0,
                         starting: None,
                         marker_read: None,
+                        fixed_cwd: false,
                     },
                 ),
             );
@@ -3482,6 +3609,7 @@ mod imp {
                         under: 0,
                         starting: None,
                         marker_read: None,
+                        fixed_cwd: false,
                     },
                 ),
             );
@@ -3602,6 +3730,13 @@ mod imp {
         if made != 0 {
             return Err(io::Error::last_os_error());
         }
+        // A compiler can inherit its target on HELD_FD in an earlier
+        // pre_exec hook. Neither the listener handoff nor the notes
+        // socket may use that number in the child. Only the socket
+        // pairs are symmetric. Keep the wake pipe in its original order.
+        if kind != 0 && fds[1] == crate::command::HELD_FD {
+            fds.swap(0, 1);
+        }
         Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
     }
 
@@ -3616,20 +3751,20 @@ mod imp {
         let (wake_read, wake) = pair(0)?;
         let child_sock = theirs.as_raw_fd();
         // A socket for the command's notes of what it reads, and the
-        // library that writes them, where there is one and the descriptor
-        // for it is free.
-        let free = unsafe { libc::fcntl(NOTES_FD, libc::F_GETFD) } == -1;
+        // library that writes them, where there is one.
         let notes = config
             .fast
             .as_ref()
-            .filter(|_| free)
             .and_then(|library| Some((library, pair(libc::SOCK_DGRAM).ok()?)));
         let (reading, writing) = match notes {
             Some((library, (reading, writing))) => {
-                // A shell may limit the process to fewer than 218 open
-                // descriptors. The shim already accepts the socket number,
-                // so in that case pass the socket on its original number.
-                let fd = if crate::command::descriptor_fits(NOTES_FD) {
+                // Never replace a descriptor that belongs to the caller.
+                // A small open-file limit or another simultaneous build
+                // may put the usual number out of reach. Keep the socket's
+                // own number then.
+                let fd = if crate::command::descriptor_fits(NOTES_FD)
+                    && unsafe { libc::fcntl(NOTES_FD, libc::F_GETFD) } == -1
+                {
                     NOTES_FD
                 } else {
                     writing.as_raw_fd()
@@ -3725,6 +3860,7 @@ mod imp {
                 under: 0,
                 starting: None,
                 marker_read: None,
+                fixed_cwd: false,
             },
             scopes: HashMap::new(),
             owner: HashMap::new(),
@@ -4118,6 +4254,9 @@ mod tests {
             exclusive_create: false,
             replaced_alone: false,
             linked_to_state: false,
+            absolute_lookup: false,
+            absolute_link: false,
+            absolute_child: false,
             first,
             made: 0,
         }
@@ -4311,6 +4450,9 @@ mod tests {
                 exclusive_create: true,
                 replaced_alone: true,
                 linked_to_state: true,
+                absolute_lookup: true,
+                absolute_link: true,
+                absolute_child: true,
                 first: 10,
                 made: 20,
             },
@@ -4348,6 +4490,9 @@ mod tests {
         assert_eq!(a.wrote, b.wrote);
         assert_eq!((a.first, a.made), (b.first, b.made));
         assert_eq!(a.repeated, b.repeated);
+        assert_eq!(a.absolute_lookup, b.absolute_lookup);
+        assert_eq!(a.absolute_child, b.absolute_child);
+        assert_eq!(a.absolute_link, b.absolute_link);
         assert_eq!(
             (
                 a.read, a.probed, a.executed, a.written, a.created, a.updated, a.removed,
@@ -4378,6 +4523,100 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn the_listener_leaves_room_for_the_compilers_directory() {
+        use crate::command::HELD_FD;
+        use std::os::fd::AsRawFd;
+        if !crate::command::descriptor_fits(HELD_FD + 32) || !available() {
+            return;
+        }
+        const FLAG: &str = "JATO_TEST_COLLIDING_LISTENER";
+        if std::env::var_os(FLAG).is_none() {
+            // Only occupy descriptor numbers in a fresh test process.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("observe::tests::the_listener_leaves_room_for_the_compilers_directory")
+                .env(FLAG, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("input.rs"), "pub fn test() {}").unwrap();
+        let mut cmd = Command::new("rustc");
+        cmd.args(["--crate-type=lib", "--emit=metadata", "--out-dir"])
+            .arg(&root)
+            .arg(format!("/proc/self/fd/{HELD_FD}/input.rs"));
+        crate::command::hold(&mut cmd, &root).unwrap();
+        let cfg = Config {
+            roots: crate::roots::Roots::default(),
+            test_event_limit: None,
+            fast: None,
+            ignore: Vec::new(),
+            unlisted: Vec::new(),
+            state: None,
+            programs_in: None,
+            mount: None,
+            recheck: None,
+            predecessors: None,
+        };
+        let mut held = Vec::new();
+        loop {
+            let file = fs::File::open("/dev/null").unwrap();
+            let fd = file.as_raw_fd();
+            held.push(file);
+            if fd >= HELD_FD - 2 {
+                assert_eq!(fd, HELD_FD - 2);
+                break;
+            }
+        }
+        // The second endpoint of the next socket pair will have the
+        // directory's number. Its peer is equally good for the child.
+        let (mut child, session) = spawn(&mut cmd, cfg).unwrap();
+        drop(held);
+        assert!(child.wait().unwrap().success());
+        let report = session.finish();
+        assert!(
+            report
+                .paths
+                .get(&root.join("libinput.rmeta"))
+                .is_some_and(|a| a.written)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_inherited_descriptor_keeps_the_state_fast_path() {
+        if !crate::command::descriptor_fits(imp::NOTES_FD) {
+            return;
+        }
+        // Occupy the preferred number in a child, never in the process
+        // running other tests. Its Python command must still see stdin
+        // there and benefit from the shim on a different number.
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .arg("--exact")
+            .arg("observe::tests::state_subdir_fast_path_skips_kernel_traps_and_matches_unnoted_records")
+            .env("JATO_TEST_OCCUPIED_DESCRIPTOR", imp::NOTES_FD.to_string())
+            .stdin(std::process::Stdio::null());
+        // SAFETY: the only operation before exec is dup2.
+        unsafe {
+            child.pre_exec(|| crate::command::inherit_descriptor(0, imp::NOTES_FD));
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn state_subdir_fast_path_skips_kernel_traps_and_matches_unnoted_records() {
         if !available() {
             return;
@@ -4397,6 +4636,8 @@ mod tests {
         let script = r#"
 import os, sys
 work, state = sys.argv[1], sys.argv[2]
+if occupied := os.getenv("JATO_TEST_OCCUPIED_DESCRIPTOR"):
+    assert os.path.samestat(os.fstat(int(occupied)), os.stat(os.devnull))
 crate_dir = os.path.join(state, "crate-abc123")
 os.makedirs(crate_dir, exist_ok=True)
 sess = os.path.join(crate_dir, "s-working")

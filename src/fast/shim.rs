@@ -421,7 +421,7 @@ unsafe fn note(kind: u8, dirfd: c_int, name: *const c_char) -> bool {
     let process = unsafe { call(nr::GETPID, [0; 6]) } as u32;
     buffer[0..2].copy_from_slice(&(used as u16).to_le_bytes());
     buffer[2] = kind;
-    buffer[3] = 0;
+    buffer[3] = u8::from(dirfd != AT_FDCWD);
     buffer[4..8].copy_from_slice(&process.to_le_bytes());
     buffer[8..10].copy_from_slice(&(directory as u16).to_le_bytes());
     if !unsafe { still_the_socket(fd) } {

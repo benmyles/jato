@@ -295,6 +295,19 @@ pub struct Input {
     pub state: State,
 }
 
+/// Output and removal paths still use Reader::path, which rejects
+/// ORIGINAL. A second witness cannot be resolved from the caller's cwd.
+fn input_path<'a>(r: &mut Reader<'a>) -> Result<(u8, &'a Path)> {
+    let root = r.byte()?;
+    ensure!(root <= crate::roots::ORIGINAL, "unknown root");
+    let path = Path::new(OsStr::from_bytes(r.bytes()?));
+    ensure!(
+        root != crate::roots::ORIGINAL || path.is_absolute(),
+        "relative original path"
+    );
+    Ok((root, path))
+}
+
 impl Input {
     /// Putting generated files back also creates their parents. That
     /// cannot discharge a condition on the parent before a script ran.
@@ -549,9 +562,30 @@ impl RebuildCauses {
     }
 }
 
+/// This is an old format, not a damaged entry. The previous observer
+/// forgot whether the process started a lookup at the filesystem root.
+#[derive(Debug)]
+pub(crate) struct OldRootLookups;
+
+impl std::fmt::Display for OldRootLookups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("its record predates absolute input checks")
+    }
+}
+
+fn check_root_epoch(tagged: bool, has_root: bool) -> Result<()> {
+    ensure!(tagged || !has_root, OldRootLookups);
+    ensure!(!tagged || has_root, "unexpected root lookup tag");
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Manifest {
     pub inputs: Vec<Input>,
+    /// The exact target in which a part supplied an original file or
+    /// probed an unlisted directory. The latter still needs a producer
+    /// in this record before the directory can be restored from nothing.
+    pub origin_targets: HashMap<PathBuf, PathBuf>,
     pub walks: Vec<Walk>,
     /// Environment variables the result depends on, with roots marked.
     pub env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
@@ -761,9 +795,23 @@ impl Manifest {
         if self.needs_dep_info_epoch() {
             w.0.extend_from_slice(crate::command::DEP_INFO_ENV_EPOCH);
         }
+        if self
+            .inputs
+            .iter()
+            .any(|input| input.root != crate::roots::ABSOLUTE)
+        {
+            w.0.extend_from_slice(crate::command::ROOT_LOOKUP_EPOCH);
+        }
         w.number(self.inputs.len() as u64);
         for input in &self.inputs {
             w.path(input.root, &input.path);
+            if input.root == crate::roots::ORIGINAL {
+                w.optional(
+                    self.origin_targets
+                        .get(&input.path)
+                        .map(|p| p.as_os_str().as_bytes()),
+                );
+            }
             w.optional(input.link.as_deref());
             match &input.state {
                 State::Absent => w.0.push(0),
@@ -977,6 +1025,21 @@ impl Manifest {
         Ok(m)
     }
 
+    /// Scripts and test runs have their own recipes. Like a compiler
+    /// lookup, skip earlier records whose absolute names are unknown
+    /// without treating them as corrupt or taking the index writer.
+    pub fn decode_candidate(
+        stored: &[u8],
+        recipe: &Digest,
+        expected: &Digest,
+    ) -> Result<Option<Self>> {
+        match Self::decode_verified(stored, recipe, expected) {
+            Ok(manifest) => Ok(Some(manifest)),
+            Err(e) if e.is::<OldRootLookups>() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Fast decode for `reuse` lookups:
     /// - For large manifests when `roots` is given, scans `inputs..pins`
     ///   without allocating and verifies the manifest key; if any pin names
@@ -1027,15 +1090,20 @@ impl Manifest {
         expected: &Digest,
         roots: &Roots,
     ) -> Result<Option<String>> {
-        let mut r = Reader(raw);
+        let work = raw.strip_prefix(crate::command::ROOT_LOOKUP_EPOCH);
+        let mut r = Reader(work.unwrap_or(raw));
         let n_inputs = r.count()?;
+        let mut root_input = false;
         for _ in 0..n_inputs {
-            let root = r.byte()?;
-            ensure!(root <= crate::roots::TARGET, "unknown root");
-            let _ = r.bytes()?;
+            let (root, _) = input_path(&mut r)?;
+            if root == crate::roots::ORIGINAL {
+                let _ = r.optional()?;
+            }
+            root_input |= root != crate::roots::ABSOLUTE;
             let _ = r.optional()?;
             let _ = State::decode(&mut r)?;
         }
+        check_root_epoch(work.is_some(), root_input)?;
         for _ in 0..r.count()? {
             let name = r.bytes()?;
             let _ = Self::read_env(&mut r, name)?;
@@ -1122,14 +1190,32 @@ impl Manifest {
 
     fn decode_core_from_raw(raw: &[u8]) -> Result<(Self, usize, usize)> {
         let tagged = raw.strip_prefix(crate::command::DEP_INFO_ENV_EPOCH);
-        let mut r = Reader(tagged.unwrap_or(raw));
+        let rest = tagged.unwrap_or(raw);
+        let work = rest.strip_prefix(crate::command::ROOT_LOOKUP_EPOCH);
+        let mut r = Reader(work.unwrap_or(rest));
         let mut m = Manifest::default();
         let n_inputs = r.count()?;
+        let mut root_input = false;
         m.inputs.reserve(n_inputs.min(200_000));
         for _ in 0..n_inputs {
-            let (root, path) = r.path()?;
+            let (root, path) = input_path(&mut r)?;
+            if root == crate::roots::ORIGINAL
+                && let Some(value) = r.optional()?
+            {
+                let target = Path::new(OsStr::from_bytes(value));
+                ensure!(
+                    target.is_absolute()
+                        && path.strip_prefix(target).is_ok_and(|rel| !rel
+                            .components()
+                            .any(|c| c == std::path::Component::ParentDir)),
+                    "bad supplied path"
+                );
+                m.origin_targets.insert(path.to_owned(), target.to_owned());
+            }
+            let path = path.to_owned();
             let link = r.optional()?.map(<[u8]>::to_vec);
             let state = State::decode(&mut r)?;
+            root_input |= root != crate::roots::ABSOLUTE;
             m.inputs.push(Input {
                 root,
                 path,
@@ -1196,6 +1282,7 @@ impl Manifest {
                 encoding: Encoding::from_byte(r.byte()?)?,
             });
         }
+        check_root_epoch(work.is_some(), root_input)?;
         ensure!(
             tagged.is_some() == m.needs_dep_info_epoch(),
             "unverified dep-info environment"
@@ -1664,7 +1751,8 @@ impl Manifest {
         let by_root = |root: u8| self.inputs.iter().filter(move |input| input.root == root);
         let ordered = by_root(crate::roots::WORK)
             .chain(by_root(crate::roots::TARGET))
-            .chain(by_root(crate::roots::ABSOLUTE));
+            .chain(by_root(crate::roots::ABSOLUTE))
+            .chain(by_root(crate::roots::ORIGINAL));
         for input in ordered {
             self.as_recorded(input, here, store)
                 .map_err(|(why, change)| (why, Some(InputMismatch::new(input, change))))?;
@@ -1757,7 +1845,11 @@ impl Manifest {
                 work_wave.push(i);
             }
         }
-        for root in [crate::roots::TARGET, crate::roots::ABSOLUTE] {
+        for root in [
+            crate::roots::TARGET,
+            crate::roots::ABSOLUTE,
+            crate::roots::ORIGINAL,
+        ] {
             for (i, input) in self.inputs.iter().enumerate() {
                 if input.root == root {
                     rest_wave.push(i);
@@ -2054,6 +2146,59 @@ impl Manifest {
             || !self.scripts.is_empty()
     }
 
+    /// Keep a script's target-directory probes separate from the
+    /// outputs of its parent. A standalone script hit must check the
+    /// original directory, even if a later whole build can make it.
+    pub fn supplied_in_target(&mut self, roots: &Roots, made: &HashSet<Place>) {
+        let Some(target) = roots.path(crate::roots::TARGET) else {
+            return;
+        };
+        for input in &self.inputs {
+            if input.root == crate::roots::ORIGINAL
+                && let Ok(rel) = input.path.strip_prefix(target)
+                && !rel
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                && (matches!(input.state, State::Dir(None, _))
+                    || matches!(input.state, State::File(..))
+                        && made.contains(&(crate::roots::TARGET, rel.to_owned())))
+            {
+                self.origin_targets
+                    .entry(input.path.clone())
+                    .or_insert_with(|| target.to_owned());
+            }
+        }
+    }
+
+    fn supplied_here(&self, input: &Input, roots: &Roots) -> bool {
+        if input.root != crate::roots::ORIGINAL || input.link.is_some() {
+            return false;
+        }
+        let Some(target) = self.origin_targets.get(&input.path) else {
+            return false;
+        };
+        if Some(target.as_path()) != roots.path(crate::roots::TARGET) {
+            return false;
+        }
+        match &input.state {
+            State::File(..) => true,
+            State::Dir(None, _) => {
+                let Ok(rel) = input.path.strip_prefix(target) else {
+                    return false;
+                };
+                // Outputs are sorted by root and path. A directory
+                // probe is covered only by a file below that directory.
+                let at = self
+                    .outputs
+                    .partition_point(|o| (o.root, o.path.as_path()) <= (crate::roots::TARGET, rel));
+                self.outputs
+                    .get(at)
+                    .is_some_and(|o| o.root == crate::roots::TARGET && o.path.starts_with(rel))
+            }
+            _ => false,
+        }
+    }
+
     fn is_legacy_own_jato_input(&self, input: &Input, joined: &Path) -> bool {
         self.is_build_manifest()
             && (input.root == crate::roots::ABSOLUTE
@@ -2171,7 +2316,7 @@ impl Manifest {
             return other("it was recorded with a target directory this command lacks".into());
         }
         let path: &Path = path_buf.as_path();
-        if self.is_legacy_own_jato_input(input, path) {
+        if self.supplied_here(input, roots) || self.is_legacy_own_jato_input(input, path) {
             return Ok(());
         }
         let from_prior = prior_seen.contains_key(path);
@@ -2807,7 +2952,7 @@ impl Manifest {
         let Some(path) = here.roots.join(input.root, &input.path) else {
             return other("it was recorded with a target directory this command lacks".into());
         };
-        if self.is_legacy_own_jato_input(input, &path) {
+        if self.supplied_here(input, here.roots) || self.is_legacy_own_jato_input(input, &path) {
             return Ok(());
         }
         let seen = match here.examine(&path) {
@@ -3426,6 +3571,7 @@ mod tests {
     #[test]
     fn a_manifest_survives_storage_and_its_key_ignores_what_it_wrote() {
         let mut m = Manifest {
+            origin_targets: HashMap::new(),
             inputs: vec![
                 Input {
                     root: 1,
@@ -3818,6 +3964,132 @@ mod tests {
                 .conditions()
                 .starts_with(crate::command::DEP_INFO_ENV_EPOCH)
         );
+    }
+
+    #[test]
+    fn absolute_directory_probes_follow_their_own_target_and_outputs() {
+        use crate::roots::{ORIGINAL, Root, TARGET};
+        let roots = |target: &str| Roots {
+            work: None,
+            target: Some(Root::at(PathBuf::from(target))),
+        };
+        let here = roots("/first/target");
+        let there = roots("/second/target");
+        let probe = Input {
+            root: ORIGINAL,
+            path: "/first/target/debug/deps".into(),
+            link: None,
+            state: State::directory(None, 0o755),
+        };
+        let mut m = Manifest::default();
+        m.inputs.push(probe.clone());
+        m.supplied_in_target(&here, &HashSet::new());
+        assert!(!m.supplied_here(&probe, &here));
+        let file = |name: &str| Output {
+            root: TARGET,
+            path: name.into(),
+            digest: [2; 32],
+            size: 8,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        m.outputs.push(file("debug/deps-other/a.rlib"));
+        assert!(!m.supplied_here(&probe, &here));
+        m.outputs.push(file("debug/deps/a.rlib"));
+        // Exercise the no-allocation scan as well as the full reader.
+        for i in 0..800 {
+            m.inputs.push(Input {
+                root: ORIGINAL,
+                path: format!("/first/src/input-{i:04}.rs").into(),
+                link: None,
+                state: State::Absent,
+            });
+        }
+        m.normalize();
+        let recipe = [42; 32];
+        let (key, bytes) = m.encode_with_key(&recipe).unwrap();
+        let mut loaded = Manifest::decode_verified(&bytes, &recipe, &key).unwrap();
+        assert_eq!(loaded.verified_key.take(), Some(key));
+        assert_eq!(loaded, m);
+        assert!(Manifest::decode_for_reuse(&bytes, &recipe, &key, Some(&here)).is_ok());
+        assert!(loaded.supplied_here(&probe, &here));
+        assert!(!loaded.supplied_here(&probe, &there));
+        let mut listing = probe.clone();
+        listing.state = State::directory(Some([5; 32]), 0o755);
+        assert!(!loaded.supplied_here(&listing, &here));
+        let mut invalid = m;
+        invalid
+            .origin_targets
+            .insert(probe.path, "/other/target".into());
+        assert!(Manifest::decode(&invalid.encode().unwrap()).is_err());
+    }
+
+    #[test]
+    fn root_lookups_retire_only_records_with_relative_inputs() {
+        use crate::command::ROOT_LOOKUP_EPOCH;
+        let recipe = [71; 32];
+        let mut manifest = Manifest::default();
+        manifest.inputs.push(Input {
+            root: crate::roots::ABSOLUTE,
+            path: "/outside/file".into(),
+            link: None,
+            state: State::Absent,
+        });
+        let (key, bytes) = manifest.encode_with_key(&recipe).unwrap();
+        assert!(!manifest.conditions().starts_with(ROOT_LOOKUP_EPOCH));
+        Manifest::decode_verified(&bytes, &recipe, &key).unwrap();
+
+        // Make a valid old key for untagged workspace observations. Both
+        // the full decoder and the early location check must reject it.
+        let roots = Roots {
+            work: None,
+            target: None,
+        };
+        for i in 0..800 {
+            manifest.inputs.push(Input {
+                root: WORK,
+                path: format!("crates/dependency-{i}/src/lib.rs").into(),
+                link: None,
+                state: State::Absent,
+            });
+        }
+        for escaped in [false, true] {
+            if escaped {
+                manifest.env.push((b"X\\n".to_vec(), None));
+            }
+            let (key, bytes) = manifest.encode_with_key(&recipe).unwrap();
+            let raw = crate::wire::decompress_record(&bytes, MAX_MANIFEST).unwrap();
+            let prior = |mut buf: Vec<u8>| {
+                let pos = if escaped {
+                    crate::command::DEP_INFO_ENV_EPOCH.len()
+                } else {
+                    0
+                };
+                assert!(buf[pos..].starts_with(ROOT_LOOKUP_EPOCH));
+                buf.drain(pos..pos + ROOT_LOOKUP_EPOCH.len());
+                buf
+            };
+            let old_key = manifest.key_from_conditions(&recipe, &prior(manifest.conditions()));
+            let bytes_before = zstd::bulk::compress(&prior(raw), 1).unwrap();
+            let old = Manifest::decode_verified(&bytes_before, &recipe, &old_key);
+            assert!(old.is_err_and(|e| e.is::<OldRootLookups>()));
+            assert!(
+                Manifest::decode_candidate(&bytes_before, &recipe, &old_key)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                Manifest::decode_candidate(&bytes, &recipe, &key)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(Manifest::decode_candidate(&bytes, &recipe, &old_key).is_err());
+            for placement in [None, Some(&roots)] {
+                let old = Manifest::decode_for_reuse(&bytes_before, &recipe, &old_key, placement);
+                assert!(old.is_err_and(|e| e.is::<OldRootLookups>()));
+                assert!(Manifest::decode_for_reuse(&bytes, &recipe, &key, placement).is_ok());
+            }
+        }
     }
 
     #[test]

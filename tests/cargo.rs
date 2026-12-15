@@ -1440,6 +1440,419 @@ fn folded_compiler_environment_paths_follow_both_roots() {
 }
 
 #[test]
+fn absolute_target_probes_keep_the_original_answer_as_a_condition() {
+    if !observes() {
+        return;
+    }
+    for (whole, scripts, directory) in [(false, "1", false), (true, "1", true), (true, "0", false)]
+    {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let other = p.temp.path().join("another");
+        populate(&other);
+        let parent = p.root.parent().unwrap();
+        let item = p.root.join("target/external");
+        let script = format!(
+            r#"
+            fn main() {{
+                println!("cargo:rerun-if-changed=build.rs");
+                let dir = std::path::Path::new(std::hint::black_box({parent:?}));
+                let input = dir.join("project/target/external");
+                let ok = if {directory} {{ input.is_dir() }} else {{ !input.exists() }};
+                assert!(ok, "changed absolute probe");
+            }}
+        "#
+        );
+        for root in [&p.root, &other] {
+            write(root.join("build.rs"), &script);
+            success(p.command_in(root).args(["cargo", "generate-lockfile"]));
+            if directory {
+                fs::create_dir_all(root.join("target/external")).unwrap();
+            }
+        }
+        let check = |root: &Path| {
+            let mut cmd = p.command_in(root);
+            cmd.env("JATO_CACHE_SCRIPTS", scripts)
+                .args(["check", "--locked"]);
+            cmd
+        };
+        success(&mut check(&p.root));
+        if directory {
+            fs::remove_dir(&item).unwrap();
+        }
+        write(&item, "changed");
+        let out = check(&other).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("changed absolute probe"),
+            "whole={whole} scripts={scripts} dir={directory}: {err}"
+        );
+    }
+}
+
+#[test]
+fn an_absolute_listing_checks_the_names_in_the_original_directory() {
+    if !observes() {
+        return;
+    }
+    for (whole, scripts, read_file) in [
+        (false, "1", false),
+        (true, "1", false),
+        (true, "0", false),
+        (true, "1", true),
+        (false, "1", true),
+    ] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let other = p.temp.path().join("other");
+        populate(&other);
+        let parent = p.root.parent().unwrap();
+        let script = format!(
+            r#"
+            fn main() {{
+                println!("cargo:rerun-if-changed=build.rs");
+                let base = std::path::Path::new(std::hint::black_box({parent:?}));
+                let data = base.join("project/target/inputs");
+                let ok = if {read_file} {{
+                    std::fs::read_to_string(data.join("file")).unwrap() == "first"
+                }} else {{
+                    std::fs::read_dir(data).unwrap().count() == 1
+                }};
+                assert!(ok, "changed absolute condition");
+            }}
+        "#
+        );
+        for root in [&p.root, &other] {
+            write(root.join("build.rs"), &script);
+            write(root.join("target/inputs/file"), "first");
+            success(p.command_in(root).args(["cargo", "generate-lockfile"]));
+        }
+        let check = |root: &Path| {
+            let mut cmd = p.command_in(root);
+            cmd.env("JATO_CACHE_SCRIPTS", scripts)
+                .args(["check", "--locked"]);
+            cmd
+        };
+        success(&mut check(&p.root));
+        let changed = if read_file { "file" } else { "new-entry" };
+        write(p.root.join("target/inputs").join(changed), "second");
+        let out = check(&other).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("changed absolute condition"),
+            "whole={whole} scripts={scripts} read_file={read_file}: {err}"
+        );
+    }
+}
+
+#[test]
+fn an_absolute_input_under_target_is_not_a_relative_prerequisite() {
+    if !observes() {
+        return;
+    }
+    for whole in [false, true] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let first = p.root.join("target");
+        let other = p.temp.path().join("other build");
+        let source = first.join("local.rs");
+        for target in [&first, &other] {
+            write(target.join("local.rs"), "pub const VALUE: u8 = 1;");
+        }
+        write(p.root.join("src/lib.rs"), &format!("include!({source:?});"));
+        let args = ["check", "--lib"];
+        success(p.command().args(args));
+        success(p.command().args(args));
+        // The second target satisfies the old relative condition, but it
+        // is not where the compiler will read the included file.
+        write(&source, "pub const VALUE: u8 = false;");
+        let out = p
+            .command()
+            .env("CARGO_TARGET_DIR", &other)
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("E0308"),
+            "whole={whole}: {err}"
+        );
+    }
+}
+
+fn absolute_script_case(setup: impl Fn(&Path), read: &str, change: impl Fn(&Path)) {
+    if !observes() {
+        return;
+    }
+    for (whole, scripts) in [(false, "1"), (true, "1"), (true, "0")] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let other = p.temp.path().join("other");
+        populate(&other);
+        let base = p.root.parent().unwrap();
+        // The binary does not name the first checkout. It constructs
+        // the path at run time, and Cargo itself only watches build.rs.
+        let script = format!(
+            r#"
+            fn main() {{
+                println!("cargo:rerun-if-changed=build.rs");
+                let base = std::path::Path::new(std::hint::black_box({base:?}));
+                let p = base.join("project/input");
+                {read}
+            }}
+        "#
+        );
+        for root in [&p.root, &other] {
+            write(
+                root.join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            write(root.join("src/lib.rs"), "pub fn f() {}");
+            write(root.join("build.rs"), &script);
+            setup(&root.join("input"));
+            success(p.command_in(root).args(["cargo", "generate-lockfile"]));
+        }
+        let check = |root: &Path| {
+            let mut cmd = p.command_in(root);
+            cmd.env("JATO_CACHE_SCRIPTS", scripts)
+                .args(["check", "--lib", "--locked"]);
+            cmd
+        };
+        success(&mut check(&p.root));
+        success(&mut check(&p.root));
+        change(&p.root.join("input"));
+        let out = check(&other).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("changed absolute input"),
+            "whole={whole} scripts={scripts}: {err}"
+        );
+    }
+}
+
+#[test]
+fn an_absolute_script_input_stays_in_the_original_checkout() {
+    absolute_script_case(
+        |p| write(p, "first"),
+        r#"assert_eq!(std::fs::read_to_string(p).unwrap(), "first", "changed absolute input");"#,
+        |p| write(p, "second"),
+    );
+}
+
+#[test]
+fn absolute_read_write_opens_keep_their_first_input() {
+    absolute_script_case(
+        |p| write(p, "first"),
+        r#"use std::io::Read;
+            let mut data = String::new();
+            std::fs::OpenOptions::new().read(true).write(true).open(p).unwrap()
+                .read_to_string(&mut data).unwrap();
+            assert_eq!(data, "first", "changed absolute input");"#,
+        |p| write(p, "second"),
+    );
+}
+
+#[test]
+fn absolute_script_link_probes_include_non_links_and_missing_names() {
+    use std::os::unix::fs::symlink;
+    absolute_script_case(
+        |p| symlink("first", p).unwrap(),
+        r#"assert_eq!(std::fs::read_link(p).unwrap(), std::path::Path::new("first"), "changed absolute input");"#,
+        |p| {
+            fs::remove_file(p).unwrap();
+            symlink("second", p).unwrap();
+        },
+    );
+    // A failed readlink is meaningful too. The relative read of the
+    // same file must not swallow the absolute lookup by the script.
+    absolute_script_case(
+        |p| write(p, "first"),
+        r#"let _ = std::fs::read("input").unwrap();
+            assert!(std::fs::read_link(p).is_err(), "changed absolute input");"#,
+        |p| {
+            fs::remove_file(p).unwrap();
+            symlink("src/lib.rs", p).unwrap();
+        },
+    );
+    absolute_script_case(
+        |_| (),
+        r#"assert!(std::fs::read_link(p).is_err(), "changed absolute input");"#,
+        |p| symlink("src/lib.rs", p).unwrap(),
+    );
+}
+
+#[test]
+fn directory_descriptor_reads_keep_the_original_directory() {
+    for read in [
+        r#"use std::os::fd::AsRawFd;
+            let dir = std::fs::File::open(p).unwrap();
+            let file = format!("/proc/self/fd/{}/data",dir.as_raw_fd());
+            assert_eq!(std::fs::read_to_string(file).unwrap(),"first", "changed absolute input");"#,
+        r#"use std::os::fd::{AsRawFd, FromRawFd};
+            use std::io::Read;
+            unsafe extern "C" { fn openat(fd:i32,path:*const std::ffi::c_char,flags:i32,...)->i32; }
+            let dir = std::fs::File::open(p).unwrap();
+            let fd = unsafe {openat(dir.as_raw_fd(),c"data".as_ptr(),0)};
+            assert!(fd>=0);
+            let mut file = unsafe {std::fs::File::from_raw_fd(fd)};
+            let mut data = String::new();
+            file.read_to_string(&mut data).unwrap();
+            assert_eq!(data, "first","changed absolute input");"#,
+    ] {
+        absolute_script_case(
+            |p| write(p.join("data"), "first"),
+            read,
+            |p| write(p.join("data"), "second"),
+        );
+    }
+}
+
+#[test]
+fn absolute_working_directories_follow_relative_reads() {
+    for read in [
+        r#"std::env::set_current_dir(p).unwrap();
+           assert_eq!(std::fs::read_to_string("data").unwrap(), "first", "changed absolute input");"#,
+        r#"use std::os::fd::AsRawFd;
+           let dir = std::fs::File::open(p).unwrap();
+           unsafe extern "C" { fn fchdir(fd:i32)->i32; }
+           assert_eq!(unsafe{fchdir(dir.as_raw_fd())},0);
+           assert_eq!(std::fs::read_to_string("/proc/self/cwd/data").unwrap(), "first", "changed absolute input");"#,
+        r#"use std::os::fd::AsRawFd;
+           let dir = std::fs::File::open(p).unwrap();
+           unsafe extern "C" { fn dup2(fd:i32,other:i32)->i32; }
+           assert_eq!(unsafe{dup2(dir.as_raw_fd(),219)},219);
+           assert_eq!(std::fs::read_to_string("/proc/self/fd/219/data").unwrap(), "first", "changed absolute input");"#,
+    ] {
+        absolute_script_case(
+            |p| write(p.join("data"), "first"),
+            read,
+            |p| write(p.join("data"), "second"),
+        );
+    }
+}
+
+#[test]
+fn file_macro_in_an_absolute_include_keeps_the_compilers_path() {
+    if !observes() {
+        return;
+    }
+    for whole in [false, true] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let second = p.temp.path().join("copy");
+        let file = p.root.join("src/origin.rs");
+        for root in [&p.root, &second] {
+            write(
+                root.join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            write(
+                root.join("src/origin.rs"),
+                "fn origin() -> &'static str { file!() }\n",
+            );
+            write(
+                root.join("src/main.rs"),
+                &format!("include!({file:?}); fn main() {{ println!(\"{{}}\", origin()); }}"),
+            );
+            success(p.command_in(root).args(["cargo", "generate-lockfile"]));
+        }
+        let args = ["run", "--locked", "-q"];
+        let first = success(p.command().args(args));
+        let next = success(p.command_in(&second).args(args));
+        let fresh = success(
+            p.command_in(&second)
+                .env("CARGO_TARGET_DIR", p.temp.path().join("fresh-target"))
+                .env("JATO_CACHE_DIR", p.temp.path().join("fresh-cache"))
+                .args(args),
+        );
+        assert_eq!(next.stdout, fresh.stdout, "whole={whole}");
+        assert_eq!(
+            String::from_utf8(next.stdout).unwrap().trim_end(),
+            file.to_str().unwrap()
+        );
+        assert_ne!(first.stdout, fresh.stdout);
+    }
+}
+
+#[test]
+fn an_absolute_include_keeps_the_worktree_rustc_actually_read() {
+    if !observes() || !has_git() {
+        return;
+    }
+    for whole in [false, true] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let second = p.temp.path().join("another-checkout");
+        let source = p.root.join("src/same.rs");
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(&source, "pub const NUMBER: u8 = 1;");
+        let code = if whole {
+            format!(
+                "include!(concat!({:?}, \"/same.rs\"));",
+                source.parent().unwrap()
+            )
+        } else {
+            format!("#[path={source:?}] mod data; pub use data::NUMBER;")
+        };
+        write(p.root.join("src/lib.rs"), &code);
+        success(p.command().args(["cargo", "generate-lockfile"]));
+        git(&p.root, &["init", "-q"]);
+        git(&p.root, &["add", "."]);
+        git(&p.root, &["commit", "-qm", "initial"]);
+        git(
+            &p.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                second.to_str().unwrap(),
+            ],
+        );
+        let args = ["check", "--locked", "--lib"];
+        success(p.command().args(args));
+        p.clean();
+        success(p.command().args(args));
+        let hits = if whole {
+            p.count("build_hit")
+        } else {
+            p.hits()
+        };
+        assert!(hits > 0, "{}", p.stats());
+        // The same source and relative file in the second checkout are
+        // unchanged. Only the absolute name used by both has changed.
+        write(&source, "pub const NUMBER: u8 = false;");
+        let result = p.command_in(&second).args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && err.contains("E0308"),
+            "whole={whole}: {err}"
+        );
+    }
+}
+
+#[test]
 fn a_folded_manifest_directory_is_specific_to_the_checkout() {
     if !observes() {
         return;
@@ -5076,7 +5489,9 @@ fn a_file_a_build_script_writes_that_names_its_checkout_is_the_same_file_in_anot
         return;
     }
     // The script writes source that names a file by its full path, as
-    // generated code does. The crate that includes it is compiled once.
+    // generated code does. Its text is relocatable, but rustc also
+    // opened a second file using an absolute name. It could have come
+    // from a literal that continues to name the original checkout.
     let p = Project::new();
     let ready = |root: &Path| {
         write(
@@ -5106,6 +5521,14 @@ fn a_file_a_build_script_writes_that_names_its_checkout_is_the_same_file_in_anot
     populate(&second);
     ready(&second);
     fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+    let (hits, misses) = p.during(|| {
+        let out = success(p.command_in(&second).args(["run", "-q"]));
+        assert_eq!(out.stdout, b"one one:none\n");
+    });
+    assert_eq!((hits, misses), (2, 1), "{}", p.stats());
+    // The generated text and its absolute input still work for a
+    // compiler restore in that checkout.
+    fs::remove_dir_all(second.join("target")).unwrap();
     let (hits, misses) = p.during(|| {
         let out = success(p.command_in(&second).args(["run", "-q"]));
         assert_eq!(out.stdout, b"one one:none\n");
@@ -9421,6 +9844,57 @@ fn a_macro_can_observe_a_missing_file_before_creating_and_removing_it() {
     write(p.root.join("fixture"), "present");
     assert_eq!(p.run(&["run", "-q"]).stdout, b"true\n");
     assert!(!p.root.join("fixture").exists());
+}
+
+#[test]
+fn an_absolute_macro_link_probe_is_distinct_from_rustcs_source_read() {
+    if !observes() {
+        return;
+    }
+    for whole in [false, true] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let other = p.temp.path().join("copy");
+        populate(&other);
+        let base = p.root.parent().unwrap();
+        let code = format!(
+            r#"
+        use proc_macro::TokenStream;
+        #[proc_macro]
+        pub fn probe(_:TokenStream)->TokenStream {{
+            let base=std::path::Path::new(std::hint::black_box({base:?}));
+            assert!(std::fs::read_link(base.join("project/src/lib.rs")).is_err(), "macro saw a link");
+            TokenStream::new()
+        }}"#
+        );
+        for root in [&p.root, &other] {
+            add_macros(root);
+            write(root.join("macros/src/lib.rs"), &code);
+            write(
+                root.join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+            );
+            write(root.join("src/lib.rs"), "macros::probe!();");
+            success(p.command_in(root).args(["cargo", "generate-lockfile"]));
+        }
+        success(p.command_in(&p.root).args(["check", "--lib", "--locked"]));
+        let path = p.root.join("src/lib.rs");
+        fs::rename(&path, p.root.join("src/real.rs")).unwrap();
+        std::os::unix::fs::symlink("real.rs", path).unwrap();
+        let out = p
+            .command_in(&other)
+            .args(["check", "--lib", "--locked"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("macro saw a link"),
+            "whole={whole}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -27581,6 +28055,54 @@ fn moving_preexisting_outside_file_into_temp_dir_must_not_cache() {
     );
     assert!(!victim.exists());
     assert_eq!(p.count("test_side_effect"), se_before + 1, "{}", p.stats());
+}
+
+#[test]
+fn link_checks_do_not_send_ordinary_macro_source_edits_back_to_cargo() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    add_macros(&p.root);
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+    );
+    fs::remove_file(p.root.join("src/main.rs")).unwrap();
+    let source = p.root.join("src/lib.rs");
+    let base = p.root.parent().unwrap();
+    write(
+        p.root.join("macros/src/lib.rs"),
+        &format!(
+            r#"
+        use proc_macro::TokenStream;
+        #[proc_macro] pub fn probe(t:TokenStream)->TokenStream {{
+            let base=std::path::Path::new(std::hint::black_box({base:?}));
+            assert!(std::fs::read_link(base.join("project/src/lib.rs")).is_err());
+            t
+        }}"#
+        ),
+    );
+    write(&source, "pub const VALUE:u8 = macros::probe!(0);");
+    git(&p.root, &["init", "-q"]);
+    success(p.command().args(["diag", "--json", "-p", "app"]));
+    let check = || {
+        output_retry_etxtbsy(
+            p.command()
+                .args(["diag", "--no-fallback", "--json", "-p", "app"]),
+        )
+    };
+    for (text, exit) in [("1", 0), ("false", 1)] {
+        write(
+            &source,
+            &format!("pub const VALUE:u8 = macros::probe!({text});"),
+        );
+        let out = check();
+        let reply = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        assert!(reply.contains("rustc-direct"), "{reply}");
+        assert_eq!(reply.contains("E0308"), exit == 1, "{reply}");
+    }
 }
 
 #[test]

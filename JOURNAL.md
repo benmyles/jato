@@ -1,5 +1,25 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.142
+
+A second checkout containing the same absolute include as the first passed after the referenced source acquired a type error. This affected both whole builds and individual compiler results. Reproduced with `include!`, `include_str!`, `concat!` and `#[path]`. A script could construct a path at runtime and get the wrong result even when it only asked whether a file or directory existed.
+
+Record absolute accesses before resolving the name, keeping Cargo’s own package discovery separate from its children. Verify both paths where possible. Preserve original names in a containing build, skip only the redundant search above the workspace for these inputs, and let an identified script run again on a location change. Retire records with rooted inputs and the earlier whole builds and diagnostic plans.
+
+Even checking both copies let a program using `file!()` print a different name from a fresh compile in the new checkout. A compiler can also fold that name into a constant. Require the original location for those compiler inputs. The generated-source test now expects two hits and one compile across checkouts, then three hits after removing the second target. The generated text remains portable.
+
+A second group of copies hid changes behind a symlink query, a read-write open, a directory descriptor or a change of working directory. Carry observed lookups through child records. A standalone probe of a target directory still has to find it. A whole build in that exact target can supply it with an output below it. Verify directory listings separately from directory existence.
+
+A procedural macro can ask whether the source rustc just read is a link. Record that question even when it failed. A guard on the file’s old contents also sent ordinary edits back through Cargo. For a compiler with the same verified workspace input, keep the absolute link and attribute checks, then let direct diagnostics check the edited source. Both the clean edit and the edit with a type error used rustc directly in a two-package test.
+
+Skip incompatible script and test records without retiring them as damage. Exercise rejection of the old format alongside key verification for current candidates.
+
+When the caller had already opened descriptor 217, the compiler could lose fast observation. Hand over the socket’s own descriptor in that case, keeping the caller’s file open. Exercise the collision in a child process.
+
+With the next socket pair on descriptors 218 and 219, a real rustc launch failed with `Bad file descriptor`. Installing the target directory on 219 had replaced the endpoint needed to start observation. Hand the child the other endpoint of either socket pair when necessary. The same test now starts rustc and observes its metadata output.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 400 unit tests, 451 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-15 · README
 
 Added the Redline pixel art banner and rewrote the introduction around a check in a fresh worktree. Verified the x86_64 release checksum and ran the CLI in two worktrees with separate targets and a private cache. The second check restored the complete build. Confirmed that changing a file a test read invalidated a cached pass. The opening now covers parallel tests and shared rust-analyzer alongside build reuse.

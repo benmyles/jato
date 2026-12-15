@@ -712,10 +712,11 @@ fn lookup_test(
             let mut here = Here::new(roots, &req.env, &path, None, false);
             for candidate in &candidates {
                 let stored = store.record(candidate).unwrap_or_default();
-                let mut manifest = match Manifest::decode_verified(&stored, recipe, &candidate.key)
+                let mut manifest = match Manifest::decode_candidate(&stored, recipe, &candidate.key)
                 {
-                    Ok(m) => m,
-                    _ => {
+                    Ok(Some(m)) => m,
+                    Ok(None) => continue,
+                    Err(_) => {
                         forget.push(candidate.rejected(None));
                         continue;
                     }

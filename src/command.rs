@@ -59,11 +59,11 @@ pub(crate) fn poll_until(
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// Earlier builds could seed Cargo with an artifact compiled against
-/// a different literal search path and then record the stale artifact.
+/// Earlier builds could treat an absolute compiler lookup in the
+/// workspace as relative when checking a copy of the same sources.
 macro_rules! whole_build_version {
     () => {
-        "v38"
+        "v39"
     };
 }
 
@@ -83,43 +83,44 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v9";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v10";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v11";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v12";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
 pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v3";
-// Guard the name itself as well as its referent, even for an absent input.
-pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 26;
+// Both kinds of compiler plan must remember the new location pins,
+// even for an absent input. Prior versions 24 through 29 could omit them.
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 32;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
 // Other compiler and whole-build records keep their existing meaning.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 27;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 33;
 // Check-only integration binaries can have non-path compiler values.
-pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 28;
+pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 34;
 // Keep Cargo’s unused dependency reporting mode with the compiler arguments.
-pub(crate) const DIAG_EXTERN_EPOCH: u32 = 29;
+pub(crate) const DIAG_EXTERN_EPOCH: u32 = 35;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v3";
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// Direct results keep checked metadata with a separate diagnostic byte stream.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 9;
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 10;
 /// A cached test unit describes the complete pair and their sizes.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 9;
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 10;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v7";
 /// A plan can only answer diagnostics in the same Cargo feature context.
 pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v1";
 pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
 // Linked plans must also distinguish new and dangling symlinks.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 24;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 25;
+pub(crate) const TEST_PLAN_EPOCH: u32 = 30;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 31;
 // Only bindings requiring live overrides use this format.
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 5;
 // Execution records include the observed toolchain library directory
@@ -144,6 +145,10 @@ const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
 } else {
     concat!("jato whole test build ", whole_build_version!())
 };
+/// Older manifests could rebase an absolute input onto a new root.
+/// Keep results with no inputs relative to either root. As with the
+/// dep-info tag below, a bounded input count cannot start this way.
+pub(crate) const ROOT_LOOKUP_EPOCH: &[u8] = b"\xff\xff\xff\xff\x0fJAW1";
 /// Previously a compiler's large dep-info file could lose its environment
 /// checks, and escaped names were checked literally. Separate just those
 /// records. The prefix is an impossible input count for a bounded manifest.
@@ -1755,6 +1760,10 @@ fn search(
                     continue;
                 }
                 Ok(crate::manifest::ReuseDecode::Core(manifest, tail)) => (*manifest, Some(tail)),
+                Err(e) if e.is::<crate::manifest::OldRootLookups>() => {
+                    nearest.get_or_insert_with(|| e.to_string());
+                    continue;
+                }
                 Err(_) => {
                     nearest.get_or_insert("its record is unreadable".to_owned());
                     forget.push(candidate.rejected(None));
@@ -2466,6 +2475,8 @@ struct Scripted {
 #[derive(Default)]
 pub struct Parts {
     inputs: HashMap<Place, (Option<Vec<u8>>, State)>,
+    /// Target directory probes made in a part we answered by a hit.
+    directory_targets: HashMap<PathBuf, PathBuf>,
     /// Every value each variable had for a command that read it.
     env: BTreeMap<Vec<u8>, BTreeSet<Option<Vec<u8>>>>,
     which: BTreeMap<Vec<u8>, Option<Place>>,
@@ -2757,7 +2768,22 @@ impl Parts {
         let apart = cargo && !manifest.outputs.is_empty();
         let mut examined = Vec::with_capacity(manifest.inputs.len());
         for input in &manifest.inputs {
-            let Some(at) = place(input.root, &input.path) else {
+            if input.root == roots::ORIGINAL
+                && matches!(input.state, State::Dir(None, _))
+                && from.path(roots::TARGET) == to.path(roots::TARGET)
+                && let Some(target) = manifest.origin_targets.get(&input.path)
+            {
+                self.directory_targets
+                    .insert(input.path.clone(), target.clone());
+            }
+            // A hit from an earlier checkout can have both the current
+            // path and a second condition on its original spelling.
+            let at = if input.root == roots::ORIGINAL {
+                Some((input.root, input.path.clone()))
+            } else {
+                place(input.root, &input.path)
+            };
+            let Some(at) = at else {
                 lost = true;
                 continue;
             };
@@ -6470,6 +6496,25 @@ impl RecordMetrics {
     }
 }
 
+/// Check only a bounded prefix of the observed input, on the
+/// very inode the compiler saw. A truncated character is inconclusive.
+fn non_text_input(path: &Path, stamp: Option<Stamp>) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut buf = [0; 4096];
+    let Ok(mut file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(count) = file.read(&mut buf) else {
+        return false;
+    };
+    std::str::from_utf8(&buf[..count]).is_err_and(|e| e.error_len().is_some())
+        && file.metadata().is_ok_and(|m| Some(Stamp::of(&m)) == stamp)
+}
+
 /// Turn what was observed into a cache entry. An error says why this run
 /// cannot be reused. `parts` holds the records of commands that ran inside
 /// this one under scopes of their own.
@@ -6523,6 +6568,8 @@ fn record(
     };
     let roots = &job.roots;
     let mut manifest = Manifest::default();
+    let mut bound_input = false;
+    let mut bound_scripts = HashSet::<u16>::new();
     let mut outputs: Vec<(u8, PathBuf, PathBuf)> = Vec::new();
     // A compiler and its linker rewrite their outputs completely. Some
     // do so in the file an earlier build left, or after moving it aside.
@@ -6776,6 +6823,20 @@ fn record(
         .chain(crate::roots::own_jato_paths().iter().cloned())
         .collect();
     let mut paths: Vec<_> = report.paths.iter().collect();
+    // A proc macro runs in the compiler and can ask readlink about a
+    // file which rustc also opened normally. Include transitive macros,
+    // whose names do not occur in this compiler's command line.
+    let plugins = job.scope == Scope::Unit
+        && paths.iter().any(|(path, a)| {
+            a.kind == Kind::File
+                && a.read
+                && !a.created
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext == "so" || ext == "dylib")
+                && (matches!(roots.split(path).0, roots::WORK | roots::TARGET)
+                    || job.facts.externs.contains(*path))
+        });
     paths.sort_by_key(|(path, _)| *path);
     // For whole builds with tens of thousands of observed paths, parallelize
     // symlink_metadata / metadata / lock-free stamp lookup / digest / Cargo
@@ -6995,6 +7056,58 @@ fn record(
             continue;
         }
         let (root, rel) = roots.split(path);
+        // A generated file can use the current checkout's absolute
+        // name, while a literal in source can keep using the old one.
+        // Verify the original path too whenever it takes the same
+        // form as the relative input. Pin other uses to their root.
+        let anchored = access.absolute_input(root, job.scope == Scope::Build, !plugins);
+        // An absolute file can supply file!() or a constant folded
+        // from it. A clean rustc in a copy would no longer remap the
+        // original path. Equal file contents cannot prove equal outputs.
+        // For a tool's observed main input, require its exact path to
+        // move with the invocation as well as checking both files.
+        let tool_path = anchored
+            && job.tool
+            && access.kind == Kind::File
+            && access.link.is_none()
+            && !access.written
+            && !access.removed
+            && job.request.args.iter().any(|a| a == path.as_os_str());
+        // The same path may be an absolute source included in the
+        // crate. A binary dependency whose bytes we observed and which
+        // cannot be Rust text needs both content checks, but cannot
+        // contribute a file!() expansion through an included source.
+        let binary_dependency = anchored
+            && root == roots::TARGET
+            && access.kind == Kind::File
+            && access.can_check_both(root, path, roots)
+            && job.facts.externs.contains(path)
+            && non_text_input(path, access.stamp);
+        let both = anchored
+            && (tool_path
+                || (plugins
+                    && access.absolute_link
+                    && !access.absolute_lookup
+                    && access.can_check_both(root, path, roots))
+                || binary_dependency
+                || (access.can_check_both(root, path, roots)
+                    && (job.scope == Scope::Build || access.kind != Kind::File)));
+        if anchored
+            && !both
+            && let Some(base) = roots.path(root)
+        {
+            if !manifest.pins.iter().any(|(id, _)| *id == root) {
+                let which = if root == roots::WORK {
+                    "workspace"
+                } else {
+                    "target"
+                };
+                log(job.name(), format_args!("observed absolute {which} input"));
+                manifest.pins.push((root, base.to_owned()));
+            }
+            bound_input |= access.by.is_empty() || access.stray;
+            bound_scripts.extend(access.by.iter().copied());
+        }
         let prep = prepped.get_mut(idx).and_then(Option::take);
         let (now, prep_digest, prep_watched, prep_dep_err) = match prep {
             Some(p) => (p.now, p.file_digest, Some(p.watched), p.dep_error),
@@ -7424,6 +7537,24 @@ fn record(
             }
         }
         examined_now.insert((root, rel.to_owned()));
+        if both {
+            let mut original = state.clone();
+            if root == roots::TARGET
+                && let State::File(digest, _, _) = &mut original
+            {
+                // TARGET text is checked with marks for the roots.
+                // The original name must still hold the original bytes.
+                *digest = store
+                    .digest_seen(path, access.stamp.unwrap())
+                    .map_err(|e| format!("could not check {}: {e}", path.display()))?;
+            }
+            manifest.inputs.push(Input {
+                root: roots::ORIGINAL,
+                path: path.to_owned(),
+                link: None,
+                state: original,
+            });
+        }
         manifest.inputs.push(Input {
             root,
             path: rel.to_owned(),
@@ -7616,7 +7747,10 @@ fn record(
     // output of a build this one started from, is no compiler's of
     // Cargo's that could be run again alone.
     let mut named_here: Vec<Digest> = Vec::new();
-    let mut unplaced = false;
+    // A path used by a build script or stray child need not occur
+    // anywhere in the output bytes. Do not start from this build
+    // elsewhere by merely omitting the outputs that name a root.
+    let mut unplaced = bound_input;
     let mut listed_earlier: HashSet<Place> = HashSet::new();
     let mut carried_meta: HashMap<Place, fs::Metadata> = HashMap::new();
     if let Some(parts) = parts {
@@ -7716,6 +7850,14 @@ fn record(
                 }
             }
             if prior_absence || conditional_outputs.contains(place) || !was_made(place) {
+                if place.0 == roots::ORIGINAL
+                    && matches!(state, State::Dir(None, _))
+                    && let Some(target) = parts.directory_targets.get(&place.1)
+                {
+                    manifest
+                        .origin_targets
+                        .insert(place.1.clone(), target.clone());
+                }
                 merge(
                     &mut manifest.inputs,
                     Input {
@@ -7767,6 +7909,15 @@ fn record(
                     }
                     if matches!(input.state, State::Dir(Some(_), _)) {
                         listed_earlier.insert(place.clone());
+                    }
+                    if input.root == roots::ORIGINAL
+                        && matches!(input.state, State::Dir(None, _))
+                        && let Some(target) = base.origin_targets.get(&input.path)
+                    {
+                        manifest
+                            .origin_targets
+                            .entry(input.path.clone())
+                            .or_insert_with(|| target.clone());
                     }
                     merge(&mut manifest.inputs, input)?;
                 }
@@ -8477,6 +8628,7 @@ fn record(
         &roots.mark(&demount(stderr, mounted)),
     );
     manifest.detail = *blake3::hash(&detail).as_bytes();
+    manifest.supplied_in_target(roots, &made);
     manifest.normalize();
     if job.scope == Scope::Build
         && let Some(parts) = parts
@@ -8671,7 +8823,7 @@ fn record(
             let (examined, wrote) = &scripts_did[number as usize - 1];
             let mut inputs: Vec<u32> = examined.iter().filter_map(own_at).collect();
             let mut outputs: Vec<u32> = wrote.iter().filter_map(output_at).collect();
-            let mut script_names = false;
+            let mut script_names = bound_scripts.contains(&number);
             for Scripted {
                 under,
                 numbers,

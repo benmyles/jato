@@ -2026,7 +2026,7 @@ pub(crate) fn observed_plan_guards(
             // A dependency can read an absolute include or a procedural
             // macro fixture outside the checkout. The recorded unit's
             // workspace sources alone cannot prove it fresh.
-            if input.root != roots::WORK && input.root != roots::ABSOLUTE {
+            if input.root == roots::TARGET {
                 continue;
             }
             if input.path.components().any(|c| c.as_os_str() == ".git")
@@ -2038,6 +2038,28 @@ pub(crate) fn observed_plan_guards(
                 return None;
             }
             let path = work.join(&input.path);
+            // A compiler's absolute link check can name the very
+            // source it opened relative to this workspace. Keep the
+            // absolute guard on type, mode, link count and link text,
+            // but let the verified source drive the edit. No such
+            // relaxation for scripts, other checkouts or target files.
+            let same_source = || {
+                input.root == roots::ORIGINAL
+                    && input.link.is_none()
+                    && input.path.strip_prefix(work).is_ok_and(|rel| {
+                        !rel.components()
+                            .any(|c| c == std::path::Component::ParentDir)
+                            && record
+                                .inputs
+                                .binary_search_by(|item| {
+                                    (item.root, item.path.as_path()).cmp(&(roots::WORK, rel))
+                                })
+                                .is_ok_and(|n| {
+                                    record.inputs[n].state == input.state
+                                        && record.inputs[n].link.is_none()
+                                })
+                    })
+            };
             let (check, digest) = match input.state {
                 State::Absent | State::RequiresAbsence => (GuardCheck::Observed, None),
                 State::Dir(names, dir) => GuardFile::directory(names, dir.mode),
@@ -2047,10 +2069,16 @@ pub(crate) fn observed_plan_guards(
                 State::Update(hash, mode, links) => {
                     (GuardCheck::Update, Some(guarded_file(hash, mode, links)))
                 }
-                State::File(hash, mode, links) if is_script || input.root == roots::ABSOLUTE => (
-                    GuardCheck::ObservedFile,
-                    Some(guarded_file(hash, mode, links)),
-                ),
+                State::File(hash, mode, links)
+                    if is_script
+                        || input.root == roots::ABSOLUTE
+                        || input.root == roots::ORIGINAL && !same_source() =>
+                {
+                    (
+                        GuardCheck::ObservedFile,
+                        Some(guarded_file(hash, mode, links)),
+                    )
+                }
                 // A macro may inspect a fixture's metadata. Source edits
                 // alone must still be able to use this plan.
                 State::File(_, mode, links) => (
