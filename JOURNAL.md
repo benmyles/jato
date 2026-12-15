@@ -2,7 +2,7 @@
 
 ## 2026-12-15 · README
 
-Added the Redline pixel art banner and rewrote the introduction around a check in a fresh worktree. Verified the x86_64 release checksum and ran the CLI in two worktrees with separate targets and a private cache. The second check restored the complete build.
+Added the Redline pixel art banner and rewrote the introduction around a check in a fresh worktree. Verified the x86_64 release checksum and ran the CLI in two worktrees with separate targets and a private cache. The second check restored the complete build. Confirmed that changing a file a test read invalidated a cached pass. The opening now covers parallel tests and shared rust-analyzer alongside build reuse.
 
 ## 2026-12-15 · Jato 0.22.141
 
