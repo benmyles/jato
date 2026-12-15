@@ -593,16 +593,22 @@ pub fn record(
     let mut prior_absence = HashSet::new();
     let mut scratch_outputs = HashSet::new();
     let mut first_writes = HashMap::new();
-    for (child_manifest, child_roots, window) in &children.parts {
+    let mut prior_files = HashSet::new();
+    for (index, (child_manifest, child_roots, window)) in children.parts.iter().enumerate() {
         for out in &child_manifest.outputs {
             let Some(abs) = child_roots.join(out.root, &out.path) else {
                 return Err("child compiler output could not be located".into());
             };
             let (r, rel) = roots.split(&abs);
             let place = (r, rel.to_owned());
-            let first = first_writes.entry(place.clone()).or_insert(*window);
-            if window.after < first.after {
-                *first = *window;
+            let first = first_writes
+                .entry(place.clone())
+                .or_insert((*window, Some(index)));
+            if first.1 != Some(index) {
+                first.1 = None;
+            }
+            if window.after < first.0.after {
+                first.0 = *window;
             }
             if let Some(access) = report.paths.get(&abs) {
                 if window.prior_absence(access, &abs, &req.binary)? {
@@ -633,7 +639,7 @@ pub fn record(
             }
         }
     }
-    for (child_manifest, child_roots, window) in &children.parts {
+    for (index, (child_manifest, child_roots, window)) in children.parts.iter().enumerate() {
         for input in &child_manifest.inputs {
             let Some(abs) = child_roots.join(input.root, &input.path) else {
                 return Err("child compiler input could not be located".into());
@@ -680,17 +686,32 @@ pub fn record(
             }
             // Two compiler commands may be the only users of a path.
             // In that case the script's own report has no access for it.
-            if let Some(writer) = first_writes.get(&place)
+            if let Some((writer, only)) = first_writes.get(&place)
                 && !window.after_tool(*writer)
             {
                 if input.state.absent() && link.is_none() {
                     prior_absence.insert(place);
                     continue;
                 }
-                return Err(format!(
-                    "a nested compiler replaced an earlier input at {}",
-                    abs.display()
-                ));
+                // An assembler can probe its own destination. Preserve
+                // the exact condition of the single tool that performed
+                // this replacement. An earlier reader or another writer
+                // cannot establish this ordering.
+                if *only == Some(index)
+                    && matches!(input.state, State::File(_, _, 1))
+                    && link.is_none()
+                    && input.root == roots::TARGET
+                    && place.0 == roots::TARGET
+                    && Manifest::is_build_script_out_path(&place.1)
+                    && output_set.contains(&place)
+                {
+                    prior_files.insert(place.clone());
+                } else {
+                    return Err(format!(
+                        "a nested compiler replaced an earlier input at {}",
+                        abs.display()
+                    ));
+                }
             }
             if let Some((prior_link, state)) = child_inputs.get_mut(&place) {
                 if *prior_link != link || !state.merge(&input.state) {
@@ -796,7 +817,7 @@ pub fn record(
                 && !(in_out_dir(path)
                     && first_writes
                         .get(&place)
-                        .is_some_and(|window| window.supplied_probe(access)))
+                        .is_some_and(|(window, _)| window.supplied_probe(access)))
                 && (access.exclusive_create
                     || access.tried_removal
                     || (access.temporary_output(&now) && in_out_dir(path))
@@ -962,7 +983,7 @@ pub fn record(
         }
     }
     for (place, (link, state)) in child_inputs {
-        if !was_made(&place) && have.insert(place.clone()) {
+        if (prior_files.contains(&place) || !was_made(&place)) && have.insert(place.clone()) {
             manifest.inputs.push(Input {
                 root: place.0,
                 path: place.1,

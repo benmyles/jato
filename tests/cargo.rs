@@ -9402,6 +9402,138 @@ fn main(){
 }
 
 #[test]
+fn a_warm_tool_running_in_out_dir_keeps_the_initial_probe_for_its_caller() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        let target = p.temp.path().join("external-target");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main(){
+    let dir=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj=dir.join("flag_check");
+    let src=dir.join("flag_check.c");
+    fs::write(&src, "int generated;").unwrap();
+    // In a dependency's build script the package need not contain
+    // the directory the compiler runs in.
+    for option in ["-DONE","-DTWO","-DONE"] {
+        assert!(Command::new("cc").current_dir(&dir).arg(option)
+            .arg("-o").arg(&obj).arg("-c").arg(&src).status().unwrap().success());
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+}"#,
+        );
+        let run = |cache: &str| {
+            success(
+                p.command()
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                    .env("JATO_NEAR", "0")
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .args(["build", "-q"]),
+            );
+        };
+        let why = || {
+            String::from_utf8(
+                success(p.command().args(["why", "--target-dir"]).arg(&target)).stdout,
+            )
+            .unwrap()
+        };
+        run("earlier");
+        run("cache");
+        assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
+        if scripts == "1" {
+            assert_eq!(p.count("script_stored"), 1, "{}", why());
+        }
+        run("cache");
+        assert_eq!(p.count("build_hit"), 1, "scripts {scripts}: {}", why());
+    }
+}
+
+#[test]
+fn a_warm_assembler_output_is_verified_before_its_first_replacement() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(p.root.join("large.s"), ".data\n.space 2000000,7\n");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,path::PathBuf,process::Command};
+fn main() {
+    let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let obj=out.join("large.o");
+    assert!(Command::new("cc").args(["-c","large.s","-o"]).arg(&obj).status().unwrap().success());
+    println!("cargo:rerun-if-changed=large.s");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}|done",env!("OUT_DIR"));}"#,
+        );
+        let args = ["build", "-q"];
+        success(
+            p.command()
+                .env("JATO_CACHE_DIR", p.temp.path().join("earlier"))
+                .env("JATO_CACHE_SCRIPTS", scripts)
+                .args(args),
+        );
+        let run = || probe_build(&p, scripts, &args);
+        let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+        let (out, _) = run();
+        let object = out.join("large.o");
+        let bytes = fs::read(&object).unwrap();
+        assert!(bytes.len() >= 2000000);
+        assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
+        if scripts == "1" {
+            assert!(p.count("script_stored") > 0, "{}", why());
+        }
+        let hits = p.count("build_hit");
+        run();
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "scripts {scripts}: {}",
+            why()
+        );
+        // A different object of the same size cannot answer that probe.
+        let mut changed = bytes.clone();
+        changed[1000000] ^= 1;
+        fs::write(&object, &changed).unwrap();
+        // Make Cargo run the script again, retaining just the probed file.
+        // A fresh Cargo fingerprint alone would leave this object untouched.
+        let saved = p.temp.path().join("retained");
+        fs::rename(&out, &saved).unwrap();
+        p.clean();
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::rename(&saved, &out).unwrap();
+        let script_hits = p.count("script_hit");
+        run();
+        assert_eq!(
+            p.count("script_hit"),
+            script_hits,
+            "scripts {scripts}: {}",
+            why()
+        );
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "scripts {scripts}: {}",
+            why()
+        );
+        assert!(
+            fs::read(&object).unwrap() == bytes,
+            "scripts {scripts}: {}",
+            why()
+        );
+    }
+}
+
+#[test]
 fn a_script_can_guard_a_header_and_object_probed_before_writing() {
     if !observes() {
         return;

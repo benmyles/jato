@@ -3837,7 +3837,7 @@ fn read_stamped_bytes(file: &File, stamp: Stamp) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Preserve the stamp of a small generated file at the last point where
+/// Preserve the digest of a generated file at the last point where
 /// its bytes are still accessible. The script is stopped on the syscall
 /// that would overwrite or unlink it. Limit extra reads across all script
 /// and compiler scopes of a single build, including failed attempts.
@@ -3847,6 +3847,7 @@ pub(crate) struct Predecessors {
     pub(crate) started: SystemTime,
     stamps: StampCache,
     remaining: Arc<std::sync::atomic::AtomicUsize>,
+    outputs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Predecessors {
@@ -3856,26 +3857,37 @@ impl Predecessors {
             #[cfg(target_os = "linux")]
             started: SystemTime::now(),
             remaining: Arc::new(std::sync::atomic::AtomicUsize::new(4 << 20)),
+            // A native library can have hundreds of object files.
+            // Keep replacements separate from external index updates.
+            outputs: Arc::new(std::sync::atomic::AtomicUsize::new(32 << 20)),
         }
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn capture(&self, roots: &Roots, path: &Path, stamp: Stamp) -> Option<Digest> {
-        if stamp.size > 128 * 1024 || !stamp_at_rest(stamp) {
+        if stamp.size > 16 << 20 || !stamp_at_rest(stamp) {
             return None;
         }
-        let (root, rel) = roots.split(path);
-        if root != crate::roots::TARGET || !Manifest::is_build_script_out_path(rel) {
+        // A compiler can run inside OUT_DIR, with that directory as
+        // its own working root. Its caller still needs the initial
+        // digest when the compiler's observations return to the script.
+        let target = roots.path(crate::roots::TARGET)?;
+        let rel = path.strip_prefix(target).ok()?;
+        if !Manifest::is_build_script_out_path(rel) {
             return None;
         }
         if let Some(digest) = self.stamps.get(&stamp) {
             return Some(digest);
         }
-        self.snapshot(stamp, 1, || {
-            crate::target_cleanup::Target::open(roots.path(root)?)
+        let digest = self.snapshot(&self.outputs, stamp, 1, || {
+            crate::target_cleanup::Target::open(target)
                 .and_then(|root| root.open_predecessor(path))
                 .ok()
-        })
+        })?;
+        // The enclosing script and the compiler can see the very same
+        // replacement. Share the verified raw bytes under the old stamp.
+        self.stamps.put(&stamp, digest);
+        Some(digest)
     }
 
     /// An existing file opened for update can stay an input. Inspect it
@@ -3896,12 +3908,13 @@ impl Predecessors {
         {
             return None;
         }
-        self.snapshot(stamp, 3, || open_for_snapshot(path))
+        self.snapshot(&self.remaining, stamp, 3, || open_for_snapshot(path))
     }
 
     #[cfg(target_os = "linux")]
     fn snapshot(
         &self,
+        remaining: &std::sync::atomic::AtomicUsize,
         stamp: Stamp,
         reads: usize,
         open: impl FnOnce() -> Option<File>,
@@ -3912,13 +3925,10 @@ impl Predecessors {
         // even for empty files. A tiny index that the script and build
         // both recheck need not consume three full pages.
         let charge = (reads * stamp.size as usize).max(4096);
-        let mut left = self.remaining.load(Relaxed);
+        let mut left = remaining.load(Relaxed);
         loop {
             let next = left.checked_sub(charge)?;
-            match self
-                .remaining
-                .compare_exchange_weak(left, next, Relaxed, Relaxed)
-            {
+            match remaining.compare_exchange_weak(left, next, Relaxed, Relaxed) {
                 Ok(_) => break,
                 Err(available) => left = available,
             }
@@ -3951,9 +3961,15 @@ fn hash_snapshot(stamps: &StampCache, file: File, stamp: Stamp) -> Option<Digest
     if !meta.is_file() || Stamp::of(&meta) != stamp {
         return None;
     }
-    let bytes = read_stamped_bytes(&file, stamp).ok()?;
+    // Stream archives instead of allocating their full size on the observer.
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader((&file).take(stamp.size.saturating_add(1)))
+        .ok()?;
+    if hash.count() != stamp.size || Stamp::of(&file.metadata().ok()?) != stamp {
+        return None;
+    }
     stamps.add_counter(crate::stamps::Counter::hashed_bytes as usize, stamp.size);
-    Some(*blake3::hash(&bytes).as_bytes())
+    Some(*hash.finalize().as_bytes())
 }
 
 /// The first read has reserved space for this one. Never accept a cached
@@ -8003,7 +8019,7 @@ mod tests {
         let small = out.join("empty");
         let stamp = Stamp::default();
         let big = Stamp {
-            size: 128 * 1024 + 1,
+            size: (16 << 20) + 1,
             ..stamp
         };
         assert_eq!(worker.capture(&roots, &small, big), None);
@@ -8015,13 +8031,25 @@ mod tests {
             worker.capture(&roots, &tmp.path().join("elsewhere"), stamp),
             None
         );
+        assert_eq!(probes.outputs.load(Relaxed), 32 << 20);
+
+        let object = out.join("object.o");
+        let bytes = vec![7; 2 << 20];
+        fs::write(&object, &bytes).unwrap();
+        crate::stamps::wait_for_stable_stamp(&object);
+        let stable = Stamp::of(&fs::metadata(&object).unwrap());
+        let digest = Some(*blake3::hash(&bytes).as_bytes());
+        assert_eq!(worker.capture(&roots, &object, stable), digest);
+        assert_eq!(probes.outputs.load(Relaxed), 30 << 20);
+        assert_eq!(probes.capture(&roots, &object, stable), digest);
+        assert_eq!(probes.outputs.load(Relaxed), 30 << 20);
         assert_eq!(probes.remaining.load(Relaxed), 4 << 20);
 
         // Each failed open spends its share too. A stale or missing
         // file cannot let many scripts exceed the shared read budget.
-        probes.remaining.store(4096, Relaxed);
+        probes.outputs.store(4096, Relaxed);
         assert_eq!(worker.capture(&roots, &small, stamp), None);
-        assert_eq!(probes.remaining.load(Relaxed), 0);
+        assert_eq!(probes.outputs.load(Relaxed), 0);
         assert_eq!(probes.capture(&roots, &small, stamp), None);
 
         let external = tmp.path().join("external");

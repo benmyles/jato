@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Native build scripts in 0.22.165
+
+Jato can record more builds that replace existing objects and archives, including when a compiler runs inside `OUT_DIR`. To verify the old files, it reads at most 16 MiB per file and budgets 32 MiB per build. A command that changed a file it read still runs again. No cache or target reset is needed.
+
 ## Concurrent compilers in 0.22.164
 
 If two builds request the same compilation, a waiting compiler can verify and use the committed result while the publisher finishes syncing or removing old files. Its hit can appear in `JATO_LOG` before the publisher prints its final timing.

@@ -14,7 +14,7 @@ If you’ve edited a crate, Jato can restore the parts that still match and let 
 
 If an object is missing before that restore starts, Jato checks for another usable build of the same command.
 
-A cached script can supply generated source to a later compiler while keeping its original check for a missing file. When the script lists a directory, adding or removing an entry can rerun that script. Jato can save the updated build for the next edit.
+A cached script can supply generated source to a later compiler while keeping its original check for a missing file. When the script lists a directory, adding or removing an entry can rerun that script. Jato can save the updated build for the next edit. It can also verify an existing object that an assembler checked before replacing. A change to the old object prevents reuse even if its size stays the same.
 
 | Task | How Jato helps |
 | --- | --- |

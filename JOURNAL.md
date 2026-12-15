@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.165
+
+On a second build, a C compiler running in the output directory treated its object as local to that command. Its caller lost the initial digest. Other objects and archives exceeded the snapshot limit. Follow the target directory when capturing the old file, stream it under a separate budget and retain the condition of a single nested writer. The assembly tests failed before the change. They check a warm target with an empty cache, an object changed without changing size, and repeated probes in an external target.
+
+A private Git project built aws-lc-sys 0.47.0 with nightly-2026-11-14, two Cargo jobs, unoptimized Jato on Linux x86_64, 64 logical CPUs (EPYC 9354) and Btrfs. Each profile switched to a new cache twice without changing its target, once before and once after a Rust edit. Each time the first build stored and the unchanged repeat restored all outputs in place. Repeat wall times were 40 and 50 ms for release with earlier-build selection disabled, 50 and 50 ms for dev with debug information and default selection. One-minute load ranged from 41 to 51. Each invocation ran and checked the resulting program. The largest debug archive was 14,521,522 bytes. These checks cover the small project, with other builds running on the host.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 435 unit tests, 493 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.164
 
 A compiler waiting for another build's answer used to wait for the next index sync and cleanup too. Release the recipe lock once the result and its files are committed. Exercise first publications and refreshes under the sync hook. Check a group with a leader and followers, an aborted transaction and a publisher that has to stage a missing object again.

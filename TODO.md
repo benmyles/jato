@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Preserve the initial file condition when an assembler probes an existing output, including a tool working inside the output directory. Limit reads across scripts and share verified digests.
+- [ ] Measure refusals and bytes checked for native archives on larger debug builds and cross builds. Count the cases that exceed each read limit separately.
+
 - [x] Wake waiting compilers after a successful publication, including a shared transaction. Keep the queue locked during any retry after a missing object or an abort.
 - [ ] Measure coalescing waits and the slowest caller over complete eviction cycles without an imposed delay. Check how much queued cleanup moves to subsequent publications.
 
