@@ -28469,6 +28469,113 @@ fn unrelated_registry_crates_keep_local_edits_direct() {
 }
 
 #[test]
+fn one_diagnostic_learns_a_patched_library_with_its_new_consumer() {
+    if !observes() {
+        return;
+    }
+    for (warm, clippy, both) in [
+        ("check", false, false),
+        ("check", false, true),
+        ("clippy", true, false),
+        ("check", true, false),
+    ] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['calendar','client']\nexclude=['vendor/zones']\n[patch.crates-io]\nzone-table={path='vendor/zones'}\n",
+        );
+        for name in ["calendar", "client"] {
+            write(
+                p.root.join(name).join("Cargo.toml"),
+                &format!(
+                    "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlocal={{ package='zone-table', version='0.10' }}\n"
+                ),
+            );
+            write(
+                p.root.join(name).join("src/lib.rs"),
+                "pub fn value()->i32 { local::offset() }",
+            );
+        }
+        let lib = p.root.join("vendor/zones");
+        write(
+            lib.join("Cargo.toml"),
+            "[package]\nname='zone-table'\nversion='0.10.4'\nedition='2021'\n[lib]\nname='chrono_tz'\n",
+        );
+        write(lib.join("zone.txt"), "10");
+        write(
+            lib.join("build.rs"),
+            r#"fn main() {
+            println!("cargo:rerun-if-changed=zone.txt");
+            println!("cargo:rustc-env=ZONE={}",std::fs::read_to_string("zone.txt").unwrap());
+        }"#,
+        );
+        write(
+            lib.join("src/lib.rs"),
+            r#"const _: [();2]=[();env!("ZONE").len()]; pub fn offset()->i32 { env!("ZONE").parse().unwrap() }"#,
+        );
+        let mut initial = p.command();
+        initial
+            .env("JATO_CACHE_SCRIPTS", "0")
+            .args([warm, "-p", "calendar"]);
+        if both {
+            initial.args(["-p", "client"]);
+        }
+        success(&mut initial);
+        let diag = || {
+            let mut cmd = p.command();
+            cmd.args(["diag", "--json", "client/src/lib.rs"]);
+            if clippy {
+                cmd.arg("--clippy");
+            }
+            cmd
+        };
+        let first = success(&mut diag());
+        let result: Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert_eq!(
+            result["source"],
+            if clippy {
+                "cargo-clippy"
+            } else {
+                "cargo-check"
+            },
+            "{result}"
+        );
+        write(
+            p.root.join("client/src/lib.rs"),
+            "pub fn value()->i32 { local::offset()+1 }",
+        );
+        let out = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        let second: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            out.status.success(),
+            "{warm} {clippy} {both}: {result} {second}"
+        );
+        assert_eq!(
+            second["source"],
+            if clippy {
+                "clippy-direct"
+            } else {
+                "rustc-direct"
+            },
+            "{second}"
+        );
+        write(lib.join("zone.txt"), "111");
+        make_old(&lib.join("zone.txt"));
+        let changed = output_retry_etxtbsy(diag().arg("--no-fallback"));
+        assert_eq!(changed.status.code(), Some(2), "{changed:?}");
+        let full = output_retry_etxtbsy(&mut diag());
+        assert!(!full.status.success(), "{full:?}");
+        assert!(
+            String::from_utf8_lossy(&full.stdout).contains("E0308"),
+            "{full:?}"
+        );
+    }
+}
+
+#[test]
 fn diag_recovers_a_patched_library_after_its_script_observation_is_lost() {
     if !observes() {
         return;

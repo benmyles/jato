@@ -16,7 +16,7 @@ A cached script can supply generated source to a later compiler while keeping it
 
 | Task | How Jato helps |
 | --- | --- |
-| Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. Focused checks can skip unrelated crates while verifying the full dependency chain. |
+| Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. Focused checks can skip unrelated crates while verifying the full dependency chain. When Cargo has to check a package, Jato can learn a missing local patch in the same pass. |
 | Run a test suite | `jato test` can run test binaries in parallel and reuse passing results. A change to a fixture can invalidate even a test that only checked whether it existed. Jato never caches tests that use the network. |
 | Repeat a focused test | After a Rust edit, Jato can rebuild just the affected crates without waiting for Cargo’s build lock. |
 | Navigate code | With `jato rust-analyzer`, terminal queries can see unsaved edits in your editor. |

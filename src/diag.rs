@@ -5189,6 +5189,24 @@ pub(crate) struct LocalCrates {
 }
 
 impl LocalCrates {
+    /// A fresh path override can outlive the observations needed for
+    /// its library plan. Ask Cargo about it during the primary fallback
+    /// instead of discovering the missing plan on the next edit. Neither
+    /// a name nor a declaration supplies evidence for a cache hit.
+    fn missing_overrides(&self, plans: &[&CheckPlan]) -> Vec<String> {
+        let mut names: BTreeSet<_> = self.opaque.intersection(&self.local).cloned().collect();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        for plan in plans {
+            if !plan.test_profile() && matches!(plan.target_kind.as_str(), "lib" | "proc-macro") {
+                names.remove(plan.crate_name.as_str());
+                names.remove(&plan.package_name.replace('-', "_"));
+            }
+        }
+        names.into_iter().collect()
+    }
+
     pub(crate) fn only_local_edges(&self, name: &str) -> bool {
         !self.incomplete
             && !self.opaque_unknown
@@ -5555,11 +5573,15 @@ struct GuardMismatch {
     kind: String,
 }
 
+const PLAN_REQUEST_LIMIT: usize = 16 * 1024;
+
 // Only Cargo knows which units are selected. These names can ask it
 // to revisit a fresh check, never establish that a plan is reusable.
 enum PlanRecovery {
-    Selected,
-    Only(BTreeSet<String>),
+    Primary {
+        missing: Option<BTreeSet<String>>,
+        overrides: Vec<String>,
+    },
     // A dependency need not be in Cargo's primary package selection.
     // Ask about its library fingerprint only when Cargo selects it.
     Libraries {
@@ -5571,11 +5593,27 @@ enum PlanRecovery {
 impl PlanRecovery {
     fn names<'a>(&'a self, selected: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         match self {
-            Self::Selected => selected.collect(),
+            Self::Primary { missing, overrides } => {
+                let mut names: Vec<_> = selected
+                    .filter(|name| missing.as_ref().is_none_or(|m| m.contains(*name)))
+                    .collect();
+                if !names.is_empty() && !overrides.is_empty() {
+                    // Extra hints must never crowd the requested packages
+                    // out of the bounded message to the supervisor.
+                    let primary = names.len();
+                    names.extend(overrides.iter().map(String::as_str));
+                    if serde_json::to_vec(&names).is_ok_and(|v| v.len() <= PLAN_REQUEST_LIMIT) {
+                        names.sort_unstable();
+                        names.dedup();
+                    } else {
+                        names.truncate(primary);
+                    }
+                }
+                names
+            }
             Self::Libraries { names, packages } => {
                 names.iter().chain(packages).map(String::as_str).collect()
             }
-            Self::Only(missing) => selected.filter(|name| missing.contains(*name)).collect(),
         }
     }
 }
@@ -5688,9 +5726,16 @@ impl DirectOutcome {
         Self::Fallback(DiagFallback::new(reason))
     }
 
-    fn missing_plans(reason: &'static str, names: impl IntoIterator<Item = String>) -> Self {
+    fn missing_plans(
+        reason: &'static str,
+        names: impl IntoIterator<Item = String>,
+        overrides: Vec<String>,
+    ) -> Self {
         Self::Fallback(DiagFallback {
-            recovery: Some(PlanRecovery::Only(names.into_iter().collect())),
+            recovery: Some(PlanRecovery::Primary {
+                missing: Some(names.into_iter().collect()),
+                overrides,
+            }),
             ..DiagFallback::new(reason)
         })
     }
@@ -5700,7 +5745,10 @@ impl DirectOutcome {
             upstream_crate: name.map(str::to_owned),
             upstream_reason: Some(reason),
             recovery: Some(match name {
-                None | Some("local path dependency") => PlanRecovery::Selected,
+                None | Some("local path dependency") => PlanRecovery::Primary {
+                    missing: None,
+                    overrides: Vec::new(),
+                },
                 Some(lib) => PlanRecovery::Libraries {
                     names: vec![lib.to_owned()],
                     packages: Vec::new(),
@@ -7674,7 +7722,20 @@ fn try_direct_diag(
     if loaded.is_empty() {
         return Ok(DirectOutcome::Fallback(DiagFallback {
             plan_lookup: Some(Box::new(lookup)),
-            recovery: Some(PlanRecovery::Selected),
+            recovery: Some(PlanRecovery::Primary {
+                missing: None,
+                overrides: if crate::command::target_dir_is_empty(&effective_target) {
+                    Vec::new()
+                } else {
+                    discover_local_repo_crates(
+                        workspace_root,
+                        &cfg.local_paths,
+                        std::iter::empty(),
+                        &BTreeMap::new(),
+                    )
+                    .missing_overrides(&[])
+                },
+            }),
             ..DiagFallback::new("no recorded CheckPlan")
         }));
     }
@@ -8012,7 +8073,11 @@ fn try_direct_diag(
                 missing.insert(pkg.to_owned());
             }
         }
-        return Ok(DirectOutcome::missing_plans(reason, missing));
+        return Ok(DirectOutcome::missing_plans(
+            reason,
+            missing,
+            declared().missing_overrides(&plans),
+        ));
     }
     if selected.is_empty() {
         return Ok(DirectOutcome::fallback("no plans matched"));
@@ -8027,6 +8092,7 @@ fn try_direct_diag(
                 .iter()
                 .filter(|&&idx| Some(plans[idx].selection) != selection)
                 .map(|&idx| plans[idx].package_name.clone()),
+            declared().missing_overrides(&plans),
         ));
     }
 
@@ -8051,6 +8117,7 @@ fn try_direct_diag(
                 .map(|&idx| plans[idx])
                 .filter(|p| !p.supports_primary())
                 .map(|p| p.package_name.clone()),
+            declared().missing_overrides(&plans),
         ));
     }
 
@@ -10759,7 +10826,7 @@ fn run_cargo_once(
             && scratch.is_none()
             && editor_overlay.is_none()
             && let Ok(names) = serde_json::to_string(missing_plans)
-            && names.len() <= 16 * 1024
+            && names.len() <= PLAN_REQUEST_LIMIT
         {
             cmd.arg("__diag-learn").arg(names);
         }
@@ -13965,6 +14032,35 @@ dep = { package = "widgets", path = "../sibling" }
         assert!(Declarations::read(&file, expected).is_none());
         let current = Declarations::read(&file, None).unwrap();
         assert_eq!(current.paths, [PathBuf::from("../another")]);
+    }
+
+    #[test]
+    fn diagnostic_plan_requests_leave_known_libraries_and_primary_names_alone() {
+        let mut crates = LocalCrates::default();
+        for name in ["demo", "lib_name", "fresh"] {
+            crates.local.insert(name.into());
+            crates.opaque.insert(name.into());
+        }
+        crates.local.insert("ordinary".into());
+        crates.opaque.insert("outside".into());
+        let mut lib = example_plan(Path::new("workspace"));
+        lib.crate_name = "lib_name".into();
+        let overrides = crates.missing_overrides(&[&lib]);
+        assert_eq!(overrides, ["fresh"]);
+        let request = PlanRecovery::Primary {
+            missing: Some(BTreeSet::from(["consumer".to_owned()])),
+            overrides,
+        };
+        assert!(request.names(["other"].into_iter()).is_empty());
+        assert_eq!(
+            request.names(["other", "consumer"].into_iter()),
+            ["consumer", "fresh"]
+        );
+        let oversized = PlanRecovery::Primary {
+            missing: None,
+            overrides: vec!["x".repeat(PLAN_REQUEST_LIMIT)],
+        };
+        assert_eq!(oversized.names(["consumer"].into_iter()), ["consumer"]);
     }
 
     #[test]

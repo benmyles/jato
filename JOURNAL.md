@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.155
+
+A patch can be fresh after its build-script observation is gone. Learning only the consumer then left a missing upstream plan on the following edit. Include local override names in the first request for observations, preserving known library plans and the bounded message to the supervisor. Cargo still selects the packages and handles all freshness decisions. Library names alone can never authorize reuse.
+
+Exercised 12 private Git cases with rustc 1.100.1. After learning the consumer, the first edit ran directly in 12 cases, up from four. A backdated input that broke the library still forced verification and produced E0308. In six-package workspaces with chrono-tz 0.10.4 and tracing-core as excluded patches, checked nine files with check, Clippy and Clippy without dependencies. Both check and Clippy previously needed Cargo again after an edit and on its repeat. All three now completed both directly. An error injected into the patch failed in every configuration, then passed after repair.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 424 unit tests, 479 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.154
 
 A sync completed just before a whole second could be followed by another barely four seconds later. Store the full completion timestamp in reserved header space alongside the old seconds field. Use the latter when another writer changed the second. Keep the writer and process mutex through sync. Check the boundary through a second cache handle and exercise clock reversal, the shared commit limit and retry.

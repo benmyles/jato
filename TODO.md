@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Learn missing plans for local path overrides on the first diagnostic fallback. Check a renamed library, a new package selection, a change of compiler driver and a backdated build-script input.
+- [ ] Measure first and second edits separately for workspaces with local overrides. Check how often a missing dependency still needs another Cargo pass.
+
 - [x] Measure the five-second interval from the actual completion of a successful sync. Retain the 128-commit trigger, forced cleanup and retry after failure.
 - [ ] Compare total time holding the writer for index syncs against the number due by elapsed time or by commit count during busy and quiet periods.
 

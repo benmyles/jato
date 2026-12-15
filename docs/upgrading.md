@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Learning local overrides during a diagnostic in 0.22.155
+
+The first Cargo fallback can now collect a missing plan for a local patch together with the packages being checked. Cargo picks the units. A changed dependency or build-script input still requires verification.
+
 ## Index sync timing in 0.22.154
 
 Jato keeps the fraction of the second when the last index sync finished. Existing caches keep their counters. The new counts by trigger start with upgraded writers, so the sum may be smaller than the lifetime number of attempts.
