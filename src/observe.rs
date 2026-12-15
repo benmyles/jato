@@ -3249,18 +3249,22 @@ mod imp {
             });
             let own = (scope.is_none() || check_cargo || script) && self.own_program(tid);
             let cargo = check_cargo && own;
-            let others = scope.is_some() || !own;
+            // Cargo can run again beneath a build script even without
+            // a separate script cache. Keep that ancestry when classifying
+            // reads and writes. A generated path may also be an input to
+            // this invocation, for example a Cargo configuration file.
             let under = match scope {
-                None if others => self.under_program(tid),
+                None if self.leader != Some(tid) => self.under_program(tid),
                 _ => 0,
             };
+            let others = scope.is_some() || !own || under != 0;
             let tracker = match scope {
                 Some(scope) => &mut self.scopes.get_mut(&scope).unwrap().1,
                 None => &mut self.whole,
             };
             tracker.now = now;
             tracker.others = others;
-            tracker.script_cargo = script && own;
+            tracker.script_cargo = (script || under != 0) && own;
             tracker.under = under;
             tracker.starting = None;
             // Recording must never keep the command from continuing.
@@ -3463,15 +3467,16 @@ mod imp {
                 None if ids(process).is_some() => Some(self.scope_of(process)),
                 None => None,
             };
-            let others = !matches!(scope, Some(None)) || !self.own_program(process);
             let under = match scope {
-                Some(None) if others => self.under_program(process),
+                Some(None) if self.leader != Some(process) => self.under_program(process),
                 _ => 0,
             };
+            let others = !matches!(scope, Some(None)) || under != 0 || !self.own_program(process);
             let script_cargo = note[2] == abi::ASKED
-                && scope.flatten().is_some_and(|root| {
-                    matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
-                })
+                && (under != 0
+                    || scope.flatten().is_some_and(|root| {
+                        matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
+                    }))
                 && self.own_program(process);
             let record = |tracker: &mut Tracker| {
                 tracker.caller = process;

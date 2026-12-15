@@ -1627,9 +1627,6 @@ pub struct Placing<'a> {
     pub leave: Option<&'a mut [bool]>,
     /// The time to give every file of a whole build.
     pub time: Option<libc::timespec>,
-    /// Override the destination path of a single-output result (for C
-    /// compilations whose `-o` filename carries a per-checkout hash).
-    pub remap_out: Option<&'a Path>,
 }
 
 /// One output to put in place.
@@ -4458,7 +4455,6 @@ impl Store {
             build_tail,
             mut leave,
             time,
-            remap_out,
         } = how;
         let begun = std::time::Instant::now();
         // Report the first failed placement check even when no file
@@ -4477,16 +4473,10 @@ impl Store {
             Ok(None)
         };
         let mut dests = Vec::with_capacity(manifest.outputs.len());
-        if let Some(dest) = remap_out
-            && manifest.outputs.len() == 1
-        {
-            dests.push(dest.to_owned());
-        } else {
-            for output in &manifest.outputs {
-                match roots.join(output.root, &output.path) {
-                    Some(dest) => dests.push(dest),
-                    None => return decline("output_root", None),
-                }
+        for output in &manifest.outputs {
+            match roots.join(output.root, &output.path) {
+                Some(dest) => dests.push(dest),
+                None => return decline("output_root", None),
             }
         }
         let most = std::thread::available_parallelism().map_or(8, |n| n.get());
@@ -5311,9 +5301,7 @@ impl Store {
         // Restore a measured second name without populating rustc's own
         // sessions. If the filesystem cannot do so the downstream consumer
         // sees the changed link count and runs normally.
-        if remap_out.is_none()
-            && let Some(root) = target_root
-        {
+        if let Some(root) = target_root {
             for (at, known_stamp) in &mut known {
                 let out = &manifest.outputs[*at];
                 if out.has_state_link()
@@ -9617,7 +9605,6 @@ mod tests {
                     tree: true,
                     leave: None,
                     time,
-                    remap_out: None,
                 },
                 &mut damaged,
             )
@@ -9648,7 +9635,6 @@ mod tests {
                     tree: true,
                     leave: None,
                     time,
-                    remap_out: None,
                 },
                 &mut damaged,
             )
@@ -9696,7 +9682,6 @@ mod tests {
                     tree: true,
                     leave: None,
                     time,
-                    remap_out: None,
                 },
                 &mut damaged,
             )
@@ -12943,7 +12928,6 @@ mod tests {
                     tree: false,
                     leave: None,
                     time: None,
-                    remap_out: None,
                 },
                 &mut damaged,
             )

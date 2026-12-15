@@ -6201,6 +6201,66 @@ fn main() {
 }
 
 #[test]
+fn a_nested_cargo_can_replace_its_own_configuration_input() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner']\n",
+        );
+        write(
+            p.root.join("inner/Cargo.toml"),
+            "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("inner/src/main.rs"),
+            r#"fn main(){print!("{}",env!("NESTED_SETTING"));}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}",env!("CARRIED"));}"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"use std::process::Command;
+fn main() {
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--locked", "-p", "inner", "--target-dir", "target/inside",
+               "--config", "target/inside/.rustc_info.json"])
+        .env("CARGO_CACHE_RUSTC_INFO", "1")
+        .status().unwrap();
+    assert!(status.success());
+    let result = Command::new("target/inside/debug/inner").output().unwrap();
+    assert!(result.status.success());
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(result.stdout).unwrap());
+    println!("cargo:rerun-if-changed=target/inside/.rustc_info.json");
+}"#,
+        );
+        // Cargo reads the configuration, then writes its compiler information
+        // to that name. Neither the file name nor the writer identifies why
+        // Cargo opened it for reading.
+        for setting in ["first", "other"] {
+            let config = p.root.join("target/inside/.rustc_info.json");
+            write(&config, &format!("[env]\nNESTED_SETTING='{setting}'\n"));
+            success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-p", "app"]),
+            );
+            assert_eq!(
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+                setting.as_bytes(),
+                "script cache {scripts}"
+            );
+        }
+    }
+}
+
+#[test]
 fn nested_cargo_can_read_text_with_a_fingerprint_name() {
     if !observes() {
         return;
@@ -9399,6 +9459,87 @@ fn main(){
         assert_ne!(fs::read(object).unwrap(), first);
         assert_eq!(p.count("build_hit"), hits + 1);
     }
+}
+
+#[test]
+fn a_native_tool_can_distinguish_two_hashed_output_names() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let tools = p.temp.path().join("custom-tools");
+    let assembler = tools.join("nasm");
+    write(
+        &assembler,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    -o) dst="$2" ;;
+    -o*) dst="${1#-o}" ;;
+    *) exit 2 ;;
+esac
+case "$dst" in
+    *1111222233334444-*) mark=first ;;
+    *aaaabbbbccccdddd-*) mark=second ;;
+    *ddddeeeeffff0000-*) echo rejected >&2; exit 19 ;;
+    *) exit 3 ;;
+esac
+echo "$mark" > "$dst"
+echo "$mark" >&2
+"#,
+    );
+    fs::set_permissions(
+        &assembler,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path))).unwrap();
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{fs, path::PathBuf, process::Command};
+fn main() {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut labels = Vec::new();
+    for hash in ["1111222233334444", "aaaabbbbccccdddd"] {
+        let dst = out.join(format!("{hash}-item.o"));
+        let result = Command::new("nasm").arg("-o").arg(&dst).output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stderr, fs::read(&dst).unwrap());
+        labels.push(fs::read_to_string(dst).unwrap().trim().to_owned());
+    }
+    for ext in ["obj", "s"] {
+        let run = |hash: &str| {
+            let dst = out.join(format!("{hash}-item.{ext}"));
+            Command::new("nasm").arg(format!("-o{}", dst.display())).output().unwrap()
+        };
+        assert!(run("1111222233334444").status.success());
+        let fail = run("ddddeeeeffff0000");
+        assert_eq!(fail.status.code(), Some(19));
+        assert_eq!(fail.stderr, b"rejected\n");
+    }
+    println!("cargo:rustc-env=LABELS={}", labels.join(" "));
+}"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){println!("{}", env!("LABELS"));}"#,
+    );
+    let build = || {
+        success(
+            p.command()
+                .env("PATH", &path)
+                .env("JATO_CACHE_SCRIPTS", "0")
+                .args(["build", "-q"]),
+        );
+        success(&mut Command::new(p.root.join("target/debug/app"))).stdout
+    };
+    assert_eq!(build(), b"first second\n");
+    let hits = p.count("tool_hit");
+    p.clean();
+    assert_eq!(build(), b"first second\n");
+    assert_eq!(p.count("tool_hit"), hits + 4);
 }
 
 #[test]
@@ -13313,7 +13454,7 @@ fn nightly_split_metadata_and_unstable_options_are_ordinary_commands() {
 ///    `dep-*` fingerprint so Cargo does not rerun the script after a restore in another checkout.
 /// 3. A build script rewriting `conftest.c` between `cc -c` runs (like autoconf/jemalloc)
 ///    is still recorded as a whole build.
-/// 4. A `cc`-style hashed object name (`<16-hex>-foo.o`) hits cache under a different hash.
+/// 4. A `cc`-style hashed object name (`<16-hex>-foo.o`) hits across roots for the same name.
 #[test]
 fn real_world_build_scripts_work_across_worktrees() {
     if !observes() {
@@ -13511,16 +13652,25 @@ fn main() {{
         b"42\n"
     );
     assert_eq!(r.count("build_stored"), 1, "{}", r.stats());
-    // In a second checkout with a DIFFERENT 16-hex hash prefix, compiling `gen.c` MUST hit cache!
-    let s2 = checkout(&r, "s2");
-    setup_c(&s2, "aaaabbbbccccdddd");
-    let tool_hits_before = r.count("tool_hit");
-    let mut cmd = r.command_in(&s2);
-    cmd.env("JATO_WHOLE_BUILDS", "0").args(["run", "-q"]);
-    assert_eq!(success(&mut cmd).stdout, b"42\n");
+    // Keep the generated source and command identical in a second checkout.
+    // Disable script hits to test the actual cc invocations. Changing only
+    // the output name in a third checkout still runs the right program.
+    let again = |name, hash| {
+        let root = checkout(&r, name);
+        setup_c(&root, hash);
+        let hits = r.count("tool_hit");
+        let mut cmd = r.command_in(&root);
+        cmd.env("JATO_WHOLE_BUILDS", "0")
+            .env("JATO_CACHE_SCRIPTS", "0")
+            .args(["run", "-q"]);
+        assert_eq!(success(&mut cmd).stdout, b"42\n");
+        r.count("tool_hit") - hits
+    };
+    let same = again("s2", "1111222233334444");
+    let changed = again("s3", "aaaabbbbccccdddd");
     assert!(
-        r.count("tool_hit") > tool_hits_before,
-        "hashed cc -o should hit cache under another 16-hex prefix: {}",
+        same > changed,
+        "same={same} changed={changed} {}",
         r.stats()
     );
 }

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Track Cargo launched by a build script when script caching is off. Change a configuration file Cargo itself replaces and verify the program after each edit.
+
+- [x] Preserve the complete native output argument in the recipe. Check bytes, diagnostics and failures for both forms of `-o`, as well as reuse across checkouts.
+- [ ] Measure native misses due to generated object name differences across checkouts. Look for exact command reuse by upstream build systems without guessing what the tool does with a filename.
+
 - [x] Preserve the initial file condition when an assembler probes an existing output, including a tool working inside the output directory. Limit reads across scripts and share verified digests.
 - [ ] Measure refusals and bytes checked for native archives on larger debug builds and cross builds. Count the cases that exceed each read limit separately.
 
@@ -1087,7 +1092,6 @@
 - [x] Relocate absolute `WORK`/`TARGET` paths inside Cargo binary `dep-*` fingerprint files (both legacy and checksum layouts) so build scripts emitting absolute `rerun-if-changed` paths no longer pin whole builds or trigger spurious reruns in new worktrees (eliminating Olo's 20 s spurious build-script rerun on first `cargo test`).
 - [x] Compute a session-independent digest for incremental `.rlib` archives (stripping only the random base36 CGU session suffix from `*.rcgu.o` member names and their exact references inside `lib.rmeta-link` while hashing every byte of `/`, `lib.rmeta`, object payloads, and native members verbatim): Olo `build --workspace` `copy_manifest` drops from 55 s / 710 processor-seconds to 10.1 s / 83 processor-seconds (beating kache 2.3.0 by 2×).
 - [x] Exclude Cargo's own `.git` reads from `manifest.read` when a build script also reads `.git`, propagate ownership to `Surroundings` twins, tolerate build-script-written files like `conftest.c` changing between sub-compilations, canonicalize `TARGET`-internal `..` paths, and attribute pinned build-script outputs to the compiler that builds the script's program: all 6 real-world repos (`ripgrep`, `rust-analyzer`, `cargo`, `tokio`, `nushell`, `ruff`) now record whole and start from recorded builds cleanly in new worktrees.
-- [x] Remap `cc`-crate hashed `-o <16-hex>-<stem>.o` outputs so generated-source C compilations hit the cache across checkouts.
 - [x] Leave out a rebuilt build script's earlier outputs before Cargo runs so builds with changed build scripts are recorded.
 - [x] Count only newly staged bytes against the half-cache-limit check in `Store::commit`, emit a stderr hint when exceeded, and use zstd level 1 for packed storage.
 - [x] Seed an empty target directory from a compatible recorded whole build of another command (`builds` table, SQLite schema v2), pruning unused parts after Cargo completes (`jato test -p olo-system --no-run` and `jato clippy -p olo-system` in fresh worktrees seed from `build --workspace`). Pre-warm libraries ahead of `jato test --doc`.

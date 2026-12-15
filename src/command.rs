@@ -59,12 +59,11 @@ pub(crate) fn poll_until(
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// Older observations did not distinguish a missing file from a
-/// permission failure or a non-directory component. Any recorded
-/// command could include one of these searches.
+/// A script could receive a different native tool's output, or lose
+/// the inputs of a Cargo invocation when script caching was disabled.
 macro_rules! whole_build_version {
     () => {
-        "v41"
+        "v42"
     };
 }
 
@@ -84,45 +83,45 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v11";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v12";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v14";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v15";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
-pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v5";
-// Retire all compiler plan variants together. A macro or a build
-// script could have distinguished a failed lookup from ENOENT.
-pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 42;
+pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v6";
+// Relearn all plans that could depend on native build script results.
+// Workspace membership and compiler recipes remain valid.
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 48;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 43;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 49;
 // Check-only integration binaries can have non-path compiler values.
-pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 44;
+pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 50;
 // Keep Cargo’s unused dependency reporting mode with the compiler arguments.
-pub(crate) const DIAG_EXTERN_EPOCH: u32 = 45;
+pub(crate) const DIAG_EXTERN_EPOCH: u32 = 51;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// Direct results keep checked metadata with a separate diagnostic byte stream.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 12;
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 13;
 /// A cached test unit describes the complete pair and their sizes.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 12;
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 13;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
 pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v2";
 pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
 // Linked plans also carry observations made by the compiler.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 46;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 47;
+pub(crate) const TEST_PLAN_EPOCH: u32 = 52;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 53;
 // Only bindings requiring live overrides use this format.
-pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 6;
+pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 7;
 // Execution records include the observed toolchain library directory
 // and distinguish a rustup launch from a standalone Cargo.
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
@@ -673,84 +672,6 @@ pub enum Scope {
     Build,
 }
 
-/// A C/C++/asm compilation whose `-o` output filename starts with the
-/// `cc` crate's 16-hex path hash (`<16-hex>-<stem>.o`), which varies per
-/// checkout when the source was generated in `OUT_DIR`. The result is
-/// keyed without that hash and restored directly to the requested path.
-struct ToolOut {
-    arg_at: usize,
-    attached: bool,
-    path: PathBuf,
-    rel: PathBuf,
-    rel_parent: PathBuf,
-    hash_prefix: Vec<u8>,
-    tail: Vec<u8>,
-}
-
-fn parse_tool_out(args: &[OsString], cwd: &Path, roots: &Roots) -> Option<ToolOut> {
-    let mut has_md = false;
-    let mut has_mf = false;
-    let mut found: Option<(usize, bool, PathBuf)> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_bytes();
-        if arg == b"-save-temps" || arg == b"--save-temps" || arg.starts_with(b"-save-temps=") {
-            return None;
-        }
-        if arg == b"-MD" || arg == b"-MMD" {
-            has_md = true;
-        } else if arg == b"-MF" || arg.starts_with(b"-MF") {
-            has_mf = true;
-        } else if arg == b"-o" {
-            let next = args.get(i + 1)?;
-            if found.is_some() {
-                return None;
-            }
-            found = Some((i + 1, false, cwd.join(next)));
-            i += 1;
-        } else if let Some(rest) = arg.strip_prefix(b"-o")
-            && !rest.is_empty()
-        {
-            if found.is_some() {
-                return None;
-            }
-            found = Some((i, true, cwd.join(OsStr::from_bytes(rest))));
-        }
-        i += 1;
-    }
-    if has_md && !has_mf {
-        return None;
-    }
-    let (arg_at, attached, path) = found?;
-    let (root, rel) = roots.split(&path);
-    if root != roots::TARGET {
-        return None;
-    }
-    let name = rel.file_name()?.as_bytes();
-    // Match `<16 lowercase hex>-<tail>.(o|obj|s)`.
-    if name.len() < 20
-        || name[16] != b'-'
-        || !name[..16]
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-    {
-        return None;
-    }
-    let tail = &name[17..];
-    if !(tail.ends_with(b".o") || tail.ends_with(b".obj") || tail.ends_with(b".s")) {
-        return None;
-    }
-    Some(ToolOut {
-        arg_at,
-        attached,
-        path: path.clone(),
-        rel: rel.to_owned(),
-        rel_parent: rel.parent().unwrap_or(Path::new("")).to_owned(),
-        hash_prefix: name[..16].to_vec(),
-        tail: tail.to_vec(),
-    })
-}
-
 pub struct Job {
     /// Shared target directories may contain fresh-looking compiler
     /// outputs from older source files in another checkout.
@@ -775,8 +696,6 @@ pub struct Job {
     mount: Option<PathBuf>,
     /// A compiler other than rustc, started by a build script.
     pub tool: bool,
-    /// Output filename remapping for `cc`-crate hashed object outputs.
-    tool_out: Option<ToolOut>,
     path: Vec<PathBuf>,
     /// Further facts that tell this command from others like it.
     pub salt: Vec<u8>,
@@ -849,7 +768,6 @@ impl Job {
             descriptor: true,
             mount: None,
             tool: false,
-            tool_out: None,
             salt: Vec::new(),
         };
         // Asked only of a compilation that would be given one.
@@ -899,9 +817,6 @@ impl Job {
             && env::var_os("JATO_REMAP").is_none_or(|v| v != "0")
             && (roots.work.is_some() || roots.target.is_some())
             && maps_prefixes(&request, C_MAP);
-        let tool_out = (program != "protoc")
-            .then(|| parse_tool_out(&request.args, &request.cwd, &roots))
-            .flatten();
         let salt = if program == "protoc" {
             // Keep caller-supplied environment values out of recipe dumps.
             // The supervisor socket and jobserver descriptors are Jato/Cargo
@@ -941,7 +856,6 @@ impl Job {
             descriptor: false,
             mount: None,
             tool: true,
-            tool_out,
             salt,
         }
     }
@@ -964,7 +878,6 @@ impl Job {
             descriptor: false,
             mount: None,
             tool: false,
-            tool_out: None,
             salt,
         }
     }
@@ -1093,6 +1006,12 @@ impl Job {
                 said.push(b'\n');
             }
         };
+        // An assembler or wrapper may branch on any part of an argument.
+        // Keep the full output name, including cc's generated hash. Separate
+        // old wildcard records even from a literal wildcard on the command line.
+        if self.tool {
+            field(&mut hash, b"complete native output names v1");
+        }
         if let Some(identity) = roots.link_identity() {
             field(&mut hash, &identity);
         }
@@ -1126,20 +1045,6 @@ impl Job {
                     .to_string_lossy()
                     .replace("diagnostic-rendered-ansi", "");
                 field(&mut hash, plain.as_bytes());
-                continue;
-            }
-            if let Some(out) = &self.tool_out
-                && out.arg_at == i
-            {
-                let mut norm = Vec::new();
-                if out.attached {
-                    norm.extend_from_slice(b"-o");
-                }
-                norm.extend_from_slice(b"\0jato:target\0/");
-                norm.extend_from_slice(out.rel_parent.as_os_str().as_bytes());
-                norm.extend_from_slice(b"/*-");
-                norm.extend_from_slice(&out.tail);
-                field(&mut hash, &norm);
                 continue;
             }
             field(&mut hash, &roots.mark_os(arg));
@@ -1833,24 +1738,6 @@ fn search(
                 }
             }
         };
-        let remap_out = if let Some(out) = &job.tool_out {
-            if manifest.outputs.len() == 1
-                && manifest.outputs[0].root == roots::TARGET
-                && manifest.outputs[0].path.parent() == Some(out.rel_parent.as_path())
-            {
-                Some(out.path.as_path())
-            } else if manifest
-                .outputs
-                .iter()
-                .any(|o| o.root == roots::TARGET && o.path == out.rel)
-            {
-                None
-            } else {
-                continue;
-            }
-        } else {
-            None
-        };
         let asked = Instant::now();
         if let Err((why, detail)) = manifest.holds_detailed(&mut here, store) {
             if !tree
@@ -1885,7 +1772,6 @@ fn search(
             tree,
             leave: None,
             time,
-            remap_out,
         };
         let restored = store.restore(candidate, &mut manifest, &job.roots, how, &mut damaged)?;
         let Some(restored) = restored else {
@@ -1896,11 +1782,6 @@ fn search(
             continue;
         };
         let files_ready = Instant::now();
-        if remap_out.is_some()
-            && let Some(out) = &job.tool_out
-        {
-            manifest.outputs[0].path = out.rel.clone();
-        }
         let Some((code, stdout, stderr)) = decode_detail(&restored.detail) else {
             continue;
         };
@@ -4255,7 +4136,6 @@ fn try_near(
         tree: true,
         leave: Some(&mut leave),
         time: Some(time),
-        remap_out: None,
     };
     let restored =
         store.restore_with_failure(candidate, &mut manifest, &job.roots, how, &mut failure);
@@ -6230,7 +6110,6 @@ fn seed_from_in_read(
         tree: true,
         leave: Some(&mut leave),
         time,
-        remap_out: None,
     };
     let restored = store.restore(candidate, &mut manifest, &job.roots, how, &mut damaged);
     let restored = match restored {
@@ -6602,7 +6481,6 @@ pub fn seed_target_for_workspace(
         tree: true,
         leave: Some(&mut leave),
         time,
-        remap_out: None,
     };
     let restored = store.restore(candidate, &mut manifest, &job.roots, how, &mut damaged);
     store.end_read();
@@ -8865,18 +8743,6 @@ fn record(
         }
         if output.names.contains(&true) {
             named_here.push(output.digest);
-        }
-        if let Some(out) = &job.tool_out
-            && outputs.len() == 1
-            && outputs[0].2 == out.path
-            && crate::scan::digest_file(&out.path, &[&out.hash_prefix])
-                .is_ok_and(|(_, _, found)| found[0])
-        {
-            timing.tool_decline = crate::stamps::Counter::tool_declined_name;
-            return Err(format!(
-                "{} names its own hashed object file",
-                out.path.display()
-            ));
         }
         manifest.outputs.push(Output {
             root: *root,

@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Native object names in 0.22.166
+
+Earlier releases could give an assembler or compiler wrapper the wrong result if two `-o` filenames differed only in the 16 lowercase hexadecimal digits before a dash. This affected `.o`, `.obj` and `.s` files in the target directory. If a tool depends on that prefix, rebuild any affected result before relying on it.
+
+Commands with different object names now run separately. The same command can still hit across checkouts. Jato refreshes native tools, build scripts, whole builds and direct plans on demand. Rust compiler entries with matching inputs remain usable.
+
+Before this release, with `JATO_CACHE_SCRIPTS=0`, Cargo started by a script could read one of its own generated files as configuration and overwrite it. An edit could then return a stale build. Keep configuration separate from generated files. Jato now checks these reads with script caching on and off. Keep the cache and target in place.
+
 ## Native build scripts in 0.22.165
 
 Jato can record more builds that replace existing objects and archives, including when a compiler runs inside `OUT_DIR`. To verify the old files, it reads at most 16 MiB per file and budgets 32 MiB per build. A command that changed a file it read still runs again. No cache or target reset is needed.

@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.166
+
+A Cargo build script asked an assembler wrapper for two object files with different 16-digit prefixes. Its executable printed `first first` where Cargo printed `first second`. The wrapper tested the name without writing it into the object. No scan of that object could establish that the names were interchangeable.
+
+Keep the exact filename in each native recipe. Drop the extra scan and destination rewrite. The regression checks the resulting program, stderr, an unsuccessful invocation with an attached output argument and hits for identical calls. A real C build keeps a hit in another checkout when the names agree.
+
+A second child command issue affected Cargo launched by a build script with script caching off. The executable's identity made the script's reads look like the outer Cargo's own bookkeeping. Keep the script's identity for kernel calls and library reports. With configuration in a file the inner Cargo rewrites, a change from `first` to `other` previously printed `first` twice. The private workspace now prints all three successive values on stable and nightly with both script modes.
+
+On an integration test, alternate plain Cargo and optimized Jato before and after the child attribution change. After warm-up, the medians over 12 edits were 205, 326 and 319.5 ms. With a script making 4,096 readlink calls, the medians were 239.5, 462.5 and 448.5 ms. Each built test passed. These timings include the cost of observation and still leave scope to improve it. Rust 1.100.1, test profile, one job, incremental off, private targets on Btrfs, Linux 7.3.4, AMD EPYC 9354 with 64 logical CPUs. One-minute load ranged from 18 to 34 and 34 to 46 respectively.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 435 unit tests, 495 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.165
 
 On a second build, a C compiler running in the output directory treated its object as local to that command. Its caller lost the initial digest. Other objects and archives exceeded the snapshot limit. Follow the target directory when capturing the old file, stream it under a separate budget and retain the condition of a single nested writer. The assembly tests failed before the change. They check a warm target with an empty cache, an object changed without changing size, and repeated probes in an external target.
