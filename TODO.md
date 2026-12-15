@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Let a resumed trim secure a bounded slot before taking the writer. Verify that it reserves every name, checks each digest again after commit and lets unrelated publications through.
+- [ ] Compare the time from index commit to the end of cleanup with time holding the writer, including periods when several publishers have to queue for the extra slot.
+
 - [x] Group larger saved sessions with waiting publications. Limit the combined file count and check refcounts at the boundary, after rollback and on independent retry.
 - [ ] Measure the fraction of larger sessions that join a waiting publication in mixed build and test workloads. Track retries and restored state separately.
 

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Keeping publishers moving during cache cleanup in 0.22.153
+
+On Linux, if both removal slots are busy, a publisher can pass a large group of retired files to a separate queue. Each batch reserves a slot before taking the index writer. This works with existing caches and requires no configuration.
+
 ## Saving larger incremental sessions in 0.22.152
 
 When several compilers finish together, Jato can record their incremental state in a single index transaction. A session can now join with up to 256 files if every object is ready. Larger groups still respect the one MiB transaction budget for queued metadata. A conflicting file or an oversized session goes through the individual writer. Existing compiler state and cache entries remain usable.

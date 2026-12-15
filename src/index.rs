@@ -1650,9 +1650,8 @@ impl DeferredClose {
 /// verified batch may supply names for deletion. Any unreadable remainder
 /// is unindexed and will be collected by the ordinary stray sweep.
 const UNLINK_BATCH: usize = 8192;
-// Bound the work when neither of the two overlap slots is available,
-// a process has few descriptors, or there are too many names to reserve.
-const RETIRE_BATCH: usize = 1024;
+// Bound each recheck and keep it small enough for the retirement slot.
+const RETIRE_BATCH: usize = IndexLock::RETIRE_BATCH;
 
 #[derive(Default)]
 struct PendingUnlinks {
@@ -1799,7 +1798,7 @@ impl PendingUnlinks {
 
     fn resume_batch(dir: &Path, env: &Env, stamps: &crate::stamps::StampCache, chunk: &[[u8; 33]]) {
         let requested = Instant::now();
-        let Ok((gate, contended)) = IndexLock::lock(dir) else {
+        let Ok((gate, contended)) = IndexLock::for_retirement(dir, chunk.len()) else {
             return;
         };
         let acquired = Instant::now();
@@ -1953,7 +1952,11 @@ impl Removals {
     /// these names before a later batch runs. Leave explicit GC under
     /// its original lease. Only publication calls this helper.
     fn split_large(&mut self, separate: &mut Vec<PendingUnlinks>) {
-        if self.unlinks > RETIRE_BATCH as u64
+        // Under pressure even one ordinary trim can take seconds on a
+        // busy filesystem. Once both publication slots are busy, release
+        // the writer and recheck ownership in a separate pass.
+        if (self.unlinks > RETIRE_BATCH as u64
+            || (cfg!(target_os = "linux") && self.unlinks >= EVICT_UNLINKS))
             && let Some(files) = self.files.take()
         {
             self.unlinks = 0;
@@ -3486,48 +3489,50 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_publication_cannot_hold_the_writer_for_an_entire_unreserved_batch() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let dir = tmp.path();
-        let (env, _) = open_index(dir)?;
-        let stamps = crate::stamps::StampCache::open(dir)?;
-        // Both slots for overlapping removals are in use by older
-        // publications. An ordinary commit must still get a turn.
-        let (one, _) = IndexLock::lock(dir)?;
-        assert!(one.defer(&[[10; 33]; 8], &[]));
-        let (two, _) = IndexLock::lock(dir)?;
-        assert!(two.defer(&[[20; 33]; 8], &[]));
-        let name = object_path(dir, &[1; 32], false);
-        fs::create_dir_all(name.parent().unwrap())?;
-        fs::write(&name, b"retire")?;
-        let mut files = PendingUnlinks {
-            dir: dir.to_owned(),
-            ..Default::default()
-        };
-        for n in 0usize..2048 {
-            files.push(blake3::hash(&n.to_le_bytes()).as_bytes(), false)?;
-        }
-        files.push(&[1; 32], false)?;
-        let mut writer = WriteGuard::begin(&env, dir, "publish")?;
-        writer.record_removals(
-            Removals {
-                entries: 1,
-                unlinks: 2049,
-                files: Some(Box::new(files)),
+        // Exercise both a large replacement and a single contested trim.
+        for (count, leases, deferred) in [(2049, 3, 2048), (EVICT_UNLINKS, 1, EVICT_UNLINKS)] {
+            let tmp = tempfile::tempdir()?;
+            let dir = tmp.path();
+            let (env, _) = open_index(dir)?;
+            let stamps = crate::stamps::StampCache::open(dir)?;
+            // Both slots for overlapping removals are in use by older
+            // publications. An ordinary commit must still get a turn.
+            let (one, _) = IndexLock::lock(dir)?;
+            assert!(one.defer(&[[10; 33]; 8], &[]));
+            let (two, _) = IndexLock::lock(dir)?;
+            assert!(two.defer(&[[20; 33]; 8], &[]));
+            let name = object_path(dir, &[1; 32], false);
+            fs::create_dir_all(name.parent().unwrap())?;
+            fs::write(&name, b"retire")?;
+            let mut files = PendingUnlinks {
+                dir: dir.to_owned(),
                 ..Default::default()
-            },
-            Removals::default(),
-        );
-        writer.commit_synced(&env, &stamps)?;
-        assert!(!name.exists());
-        let stats = stamps.index_writers();
-        assert_eq!(stats["retire"].writes, 3);
-        let counts: HashMap<_, _> = stamps.read_counters().into_iter().collect();
-        assert_eq!(counts["index_writes"], 1);
-        assert_eq!(counts["index_unlinks"], 2049);
-        assert_eq!(
-            counts.get("index_deferred_unlinks").copied().unwrap_or(0),
-            0
-        );
+            };
+            for n in 1..count {
+                files.push(blake3::hash(&n.to_le_bytes()).as_bytes(), false)?;
+            }
+            files.push(&[1; 32], false)?;
+            let mut writer = WriteGuard::begin(&env, dir, "publish")?;
+            writer.record_removals(
+                Removals {
+                    entries: 1,
+                    unlinks: count,
+                    files: Some(Box::new(files)),
+                    ..Default::default()
+                },
+                Removals::default(),
+            );
+            writer.commit_synced(&env, &stamps)?;
+            assert!(!name.exists());
+            let stats = stamps.index_writers();
+            assert_eq!(stats["retire"].writes, leases);
+            let counts: HashMap<_, _> = stamps.read_counters().into_iter().collect();
+            assert_eq!(counts["index_writes"], 1);
+            assert_eq!(counts["index_unlinks"], count);
+            // Resumed batches reserve their names even with both ordinary
+            // slots taken. A lone trailing deletion runs under its lease.
+            assert_eq!(counts["index_deferred_unlinks"], deferred);
+        }
         Ok(())
     }
 

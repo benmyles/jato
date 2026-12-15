@@ -204,13 +204,16 @@ impl OfdLock {
 
 /// Byte 1 serializes new writers. Byte 0 still excludes every older writer,
 /// including while a committed batch unlinks files under a shared lock.
-/// Bytes 2 and 3 bound the number of outstanding batches. No batch
-/// acquires a lock after it starts unlinking.
+/// Bytes 2 and 3 bound outstanding publications. Only a short batch
+/// returning after commit can take byte 4. No batch acquires a lock
+/// after it starts unlinking.
 pub(crate) struct IndexLock {
     #[cfg(target_os = "linux")]
     file: File,
     #[cfg(target_os = "linux")]
     overlapping: bool,
+    #[cfg(target_os = "linux")]
+    reserved_slot: bool,
     #[cfg(target_os = "linux")]
     dir: std::path::PathBuf,
     #[cfg(target_os = "linux")]
@@ -220,6 +223,8 @@ pub(crate) struct IndexLock {
 }
 
 impl IndexLock {
+    pub const RETIRE_BATCH: usize = 1024;
+
     #[cfg(target_os = "linux")]
     fn try_byte(&self, kind: libc::c_short, offset: i64) -> io::Result<bool> {
         match fcntl_ofd_type(&self.file, F_OFD_SETLK, kind, offset) {
@@ -234,17 +239,40 @@ impl IndexLock {
         Ok(Self {
             file: open_pool_file(dir, "index-writer")?,
             overlapping: false,
+            reserved_slot: false,
             dir: dir.to_owned(),
             objects: std::sync::OnceLock::new(),
         })
     }
 
     pub fn lock(dir: &Path) -> Result<(Self, bool)> {
+        Self::acquire(dir, false)
+    }
+
+    /// A resumed batch owns neither a transaction nor a reservation.
+    /// Queue it before taking byte 1 so a busy filesystem cannot leave
+    /// every publisher waiting behind the deletion of unrelated names.
+    pub fn for_retirement(dir: &Path, count: usize) -> Result<(Self, bool)> {
+        Self::acquire(dir, (8..=Self::RETIRE_BATCH).contains(&count))
+    }
+
+    fn acquire(dir: &Path, retiring: bool) -> Result<(Self, bool)> {
         #[cfg(target_os = "linux")]
         {
             let mut lock = Self::open(dir)?;
-            let mut waited = !lock.try_byte(libc::F_WRLCK as _, 1)?;
-            if waited {
+            let mut waited = false;
+            if retiring && lock.objects().is_some() {
+                if !lock.try_byte(libc::F_WRLCK as _, 2)?
+                    && !lock.try_byte(libc::F_WRLCK as _, 3)?
+                    && !lock.try_byte(libc::F_WRLCK as _, 4)?
+                {
+                    waited = true;
+                    fcntl_ofd(&lock.file, F_OFD_SETLKW, 4)?;
+                }
+                lock.reserved_slot = true;
+            }
+            if !lock.try_byte(libc::F_WRLCK as _, 1)? {
+                waited = true;
                 fcntl_ofd(&lock.file, F_OFD_SETLKW, 1)?;
             }
             if !lock.try_byte(libc::F_WRLCK as _, 0)? {
@@ -258,6 +286,7 @@ impl IndexLock {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = retiring;
             let (_gate, waited) = OfdLock::lock_with_wait_hook(dir, "index-writer", 0, || {})?;
             Ok((Self { _gate }, waited))
         }
@@ -322,8 +351,14 @@ impl IndexLock {
         #[cfg(target_os = "linux")]
         {
             let file = &self.file;
-            if !(8..=8192).contains(&(names.len() + more.len()))
-                || !(2..=3).any(|slot| fcntl_ofd(file, F_OFD_SETLK, slot).is_ok())
+            let limit = if self.reserved_slot {
+                Self::RETIRE_BATCH
+            } else {
+                8192
+            };
+            if !(8..=limit).contains(&(names.len() + more.len()))
+                || (!self.reserved_slot
+                    && !(2..=3).any(|slot| fcntl_ofd(file, F_OFD_SETLK, slot).is_ok()))
             {
                 return false;
             }
@@ -477,6 +512,49 @@ mod tests {
         assert!(OfdLock::try_lock(dir, "index-writer", 0)?.is_none());
         drop(publisher);
         assert!(OfdLock::try_lock(dir, "index-writer", 0)?.is_some());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resumed_removals_keep_their_slot_and_only_block_their_own_names() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let a = IndexLock::lock(dir)?.0;
+        assert!(a.defer(&[[10; 33]; 8], &[]));
+        let b = IndexLock::lock(dir)?.0;
+        assert!(b.defer(&[[20; 33]; 8], &[]));
+        let c = std::thread::scope(|scope| -> Result<IndexLock> {
+            let writer = IndexLock::lock(dir)?.0;
+            let waiting = scope.spawn(|| IndexLock::for_retirement(dir, IndexLock::RETIRE_BATCH));
+            // The batch must queue for a slot before asking for the writer.
+            let start = std::time::Instant::now();
+            while OfdLock::try_lock(dir, "index-writer", 4)?.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            drop(writer);
+            Ok(waiting.join().unwrap()?.0)
+        })?;
+        assert!(OfdLock::try_lock(dir, "index-writer", 4)?.is_none());
+        assert!(!c.defer(&[[30; 33]; 1024], &[[31; 33]]));
+        assert!(!c.defer(&[[20; 33]; 8], &[]));
+        assert!(c.defer(&[[30; 33]; 1024], &[]));
+
+        // An unrelated writer can enter, but even the spare slot cannot
+        // be reused until the corresponding names have been removed.
+        let mut other = IndexLock::lock(dir)?.0;
+        other.protect(&[40; 32])?;
+        assert!(!other.defer(&[[40; 33]; 8], &[]));
+        assert!(OfdLock::try_lock(dir, "index-writer", 0)?.is_none());
+        drop(a);
+        assert!(!other.defer(&[[30; 33]; 8], &[]));
+        drop(c);
+        assert!(OfdLock::try_lock(dir, "index-writer", 4)?.is_some());
+        assert!(other.defer(&[[30; 33]; 8], &[]));
+        drop(b);
+        drop(other);
+        assert!(IndexLock::try_lock(dir)?.is_some());
         Ok(())
     }
 
