@@ -18839,14 +18839,22 @@ fn consecutive_edits_are_recorded_by_default_and_why_names_the_changed_input() {
     write(p.root.join("leaf/src/text file"), "two");
     success(p.command().env_remove("JATO_EDIT_WINDOW").arg("build"));
     assert_eq!(before, p.count("miss"), "{}", p.stats());
+    let empty_misses = || p.stats()["churn"]["Rust compiler"]["recipe_misses_1h"].clone();
+    assert_eq!(empty_misses(), 0);
     p.run(&["gc", "0"]);
     p.clean();
     success(p.command().env_remove("JATO_EDIT_WINDOW").arg("build"));
+    // The compiler can choose different temporary names. Its recipe
+    // was requested again even if its exact observations changed.
+    assert_eq!(empty_misses(), 2);
     let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
     assert!(
         why.contains("[leaf] miss: a prior result was evicted"),
         "{why}"
     );
+    p.clean();
+    success(p.command().env_remove("JATO_EDIT_WINDOW").arg("build"));
+    assert_eq!(empty_misses(), 2);
 }
 
 #[test]

@@ -1105,6 +1105,8 @@ pub fn put_pending_reason(
     put_reason(rw, tables, recipe, at, why)
 }
 
+pub(crate) const CAPACITY_REASON: &str = "a prior result was evicted for cache capacity";
+
 pub fn put_reason(
     rw: &mut RwTxn<'_>,
     tables: &Tables,
@@ -2369,13 +2371,7 @@ pub fn evict_entries(
         let window = scan_eviction_batch(rw, tables, now_us, &mut result)?;
         let mut removed_any = false;
         for EvictionCandidate { key, recipe, extra } in window {
-            put_reason(
-                rw,
-                tables,
-                &recipe,
-                now_us,
-                "a prior result was evicted for cache capacity",
-            )?;
+            put_reason(rw, tables, &recipe, now_us, CAPACITY_REASON)?;
             if result.remove(rw, tables, dir, &key, |_| false)? {
                 result.evict_extra_entries += u64::from(extra);
                 put_evicted_key(rw, tables, &key, now_us)?;

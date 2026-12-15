@@ -1525,6 +1525,13 @@ fn report(stats: &cas::Stats) -> String {
                 row.evicted, row.evicted_bytes, row.reasked_1h, row.published
             );
         }
+        if row.recipe_misses_1h > 0 {
+            let _ = writeln!(
+                out,
+                "Misses     {kind}  {} empty local lookups within 1h of eviction of the same command",
+                row.recipe_misses_1h
+            );
+        }
         if row.superseded > 0 || row.retired > 0 {
             let _ = writeln!(
                 out,

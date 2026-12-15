@@ -709,6 +709,9 @@ fn lookup_test(
         let mut mismatch = None;
         store.read(|store| {
             let candidates = store.candidates(recipe)?;
+            if attempt == 0 && candidates.is_empty() {
+                store.miss_reason(recipe, "test run");
+            }
             let mut here = Here::new(roots, &req.env, &path, None, false);
             for candidate in &candidates {
                 let stored = store.record(candidate).unwrap_or_default();

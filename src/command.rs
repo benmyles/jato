@@ -801,6 +801,16 @@ pub(crate) fn legacy_target(target: &Path) -> bool {
 }
 
 impl Job {
+    fn producer(&self) -> &'static str {
+        match (self.scope, self.tool, self.facts.compiles()) {
+            (Scope::Build, _, _) => "whole build",
+            (_, true, _) => "native tool",
+            (_, _, true) if self.facts.test_harness => "Rust test harness",
+            (_, _, true) => "Rust compiler",
+            _ => "compiler probe",
+        }
+    }
+
     /// A compiler command as Cargo runs it. `target` is the target
     /// directory when whoever started the build knows it; otherwise it is
     /// found from the directory the command writes to.
@@ -1697,8 +1707,7 @@ fn search(
     }
     if candidates.is_empty() {
         let why = store
-            .last_reason(recipe)
-            .map(|(_, r)| r)
+            .miss_reason(recipe, job.producer())
             .unwrap_or_else(|| "no matching result in this cache".into());
         job.explain(&format!("miss: {why}"));
         log(job.name(), format_args!("miss: {why}"));
@@ -9299,13 +9308,7 @@ fn record(
         }
     });
     let cost = ran.millis + carried_cost;
-    let producer = match (job.scope, job.tool, job.facts.compiles()) {
-        (Scope::Build, _, _) => "whole build",
-        (_, true, _) => "native tool",
-        (_, _, true) if job.facts.test_harness => "Rust test harness",
-        (_, _, true) => "Rust compiler",
-        _ => "compiler probe",
-    };
+    let producer = job.producer();
     // Prepare outside the writer, after observing the complete unit. The
     // same plans can accompany a retry because re-staging verifies each
     // output against this manifest before publishing anything.

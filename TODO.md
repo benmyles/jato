@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Count empty command lookups after a recent eviction separately from exact republications. Test a recipe collision, stale and future hints and an ordinary compiler miss followed by a hit.
+- [ ] Measure empty lookups and exact republications per entry kind alongside compiler time over a shared cache cycle.
+
+- [ ] Compare repeated eviction of build scripts, probes and native tools per thousand recordings over a full day at a fixed cache size.
+
 - [x] Give a waiting publisher a turn between optional cleanup batches. Check hard limits, reset on a budget change and continued progress even with a full queue.
 - [ ] Measure cleanup frequency, queue latency and capacity required by bursts across a full day of mixed builds.
 

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Command misses after eviction in 0.22.160
+
+`jato stats --json` adds `recipe_misses_1h` for each entry kind in `churn`. A miss counts if the lookup finds no local candidate and the last reason recorded for the same recipe was a capacity eviction within the past hour. The counter records requests, including those that later fail or get a remote hit. Temporary names and edits can make a new result differ even when the recipe matches. `reasked_1h` still counts only republications of an exact result. Eviction hints are bounded and can be overwritten.
+
 ## Shared cache cleanup during builds in 0.22.159
 
 `jato why` adds retirement counts and timings at the end of the index line. `retire_wait_us` and `retire_held_us` are included in the writer totals. `deferred_unlink_us` and `close_us` cover work after the lock is released. A parser that expects the line to end after `total_held_us` should allow the extra fields.

@@ -294,7 +294,14 @@ const PRODUCERS: &[&str] = &[
     "remote fetch",
 ];
 const PER_KIND: usize = 4;
-const _: () = assert!(COUNTER_NAMES.len() + PER_KIND * PRODUCERS.len() <= MAX_COUNTERS);
+// Keep all 13 sets of original churn counters at their existing
+// offsets. Count empty lookups separately in the preceding zeroed slots.
+const MISSES_END: usize = MAX_COUNTERS - PER_KIND * 13;
+const _: () = assert!(COUNTER_NAMES.len() + PRODUCERS.len() <= MISSES_END);
+
+fn recipe_miss_slot(code: usize) -> usize {
+    MISSES_END - 1 - code
+}
 
 fn churn_start(code: usize) -> usize {
     MAX_COUNTERS - (code + 1) * PER_KIND
@@ -366,6 +373,7 @@ struct RemovalCounters {
 pub(crate) struct Churn {
     pub published: u64,
     pub reasked_1h: u64,
+    pub recipe_misses_1h: u64,
     pub evicted: u64,
     pub evicted_bytes: u64,
     pub superseded: u64,
@@ -1033,6 +1041,10 @@ impl StampCache {
         }
     }
 
+    pub fn note_recipe_miss(&self, producer: &str) {
+        self.add_counter(recipe_miss_slot(producer_code(producer) as usize), 1);
+    }
+
     pub fn note_publication(&self, producer: &str, reasked: bool) {
         let start = churn_start(producer_code(producer) as usize);
         self.add_counter(start, 1);
@@ -1053,6 +1065,7 @@ impl StampCache {
                     Churn {
                         published: read(0),
                         reasked_1h: read(1),
+                        recipe_misses_1h: counters[recipe_miss_slot(code)].load(Ordering::Relaxed),
                         evicted: read(2),
                         evicted_bytes: read(3),
                         superseded: group.superseded.load(Ordering::Relaxed),
@@ -1630,6 +1643,9 @@ mod tests {
         assert_eq!(counter_slot("index_commit_syncs"), Some(185));
         assert_eq!(counter_slot("index_sync_retries"), Some(186));
         assert_eq!(counter_slot("index_evict_deferred"), Some(187));
+        assert_eq!(churn_start(1), 248);
+        assert_eq!(recipe_miss_slot(1), 202);
+        assert_eq!(recipe_miss_slot(12), 191);
         assert_eq!(
             &WRITERS[..16],
             &[

@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.160
+
+A repeated Cargo build had no exact compiler returns after clearing an isolated store. All twelve command recipes in a smaller reproduction matched, but rustc had asked about fresh temporary paths for archives, metadata and dynamic libraries. Preserve the exact observations and count demand separately on empty local lookups. Checking the existing explanation needs no writer or extra stored keys.
+
+Built and ran a program depending on ten local libraries with build scripts. After collecting its private store to zero bytes and rebuilding in an empty target, the new counter showed 21 compiler, ten script and two probe requests. Exact returns were zero, ten and two respectively.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 433 unit tests, 481 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.159
 
 A build took 252 seconds to publish 18,740 outputs. Across the whole command, its writers waited 66 seconds and held the index for ten. The log had no totals for the time spent on file removal and closing files after releasing the writer. Report those separately, with the count, wait and hold times for retirement leases. A Cargo regression compares the summary with the log.

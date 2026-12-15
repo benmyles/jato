@@ -4242,6 +4242,22 @@ impl Store {
     }
 
     pub fn last_reason(&self, recipe: &Digest) -> Option<(u64, String)> {
+        let (age, reason) = self.reason_age(recipe)?;
+        Some((age.max(0) as u64 / 1_000_000, reason))
+    }
+
+    /// An empty local lookup is evidence of demand for the command,
+    /// not proof that its old observations would still hold. In particular
+    /// temporary names chosen by rustc can change on every compilation.
+    pub fn miss_reason(&self, recipe: &Digest, producer: &str) -> Option<String> {
+        let (age, reason) = self.reason_age(recipe)?;
+        if (0..=3_600_000_000).contains(&age) && reason == index::CAPACITY_REASON {
+            self.stamps.note_recipe_miss(producer);
+        }
+        Some(reason)
+    }
+
+    fn reason_age(&self, recipe: &Digest) -> Option<(i64, String)> {
         let ro = self.env.begin_ro().ok()?;
         let val = ro
             .get(self.tables.reasons, &index::reason_bucket_key(recipe))
@@ -4251,7 +4267,7 @@ impl Store {
         }
         let at = i64::from_le_bytes(val[32..40].try_into().ok()?);
         let reason = std::str::from_utf8(&val[40..]).ok()?.to_owned();
-        Some(((now() - at).max(0) as u64 / 1_000_000, reason))
+        Some((now().saturating_sub(at), reason))
     }
 
     /// The current command has its own report. A cache-wide history hint
@@ -10116,6 +10132,49 @@ mod tests {
         let released = holder.join().unwrap();
         let entry = store.entry(&key).unwrap().unwrap();
         assert!(entry.used >= released, "{} < {released}", entry.used);
+    }
+
+    #[test]
+    fn recipe_misses_require_a_recent_eviction_of_the_same_command() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::at(root.path().join("cache"))?;
+        let mut writer = WriteGuard::begin(&store.env, &store.dir, "test")?;
+        let t = now();
+        for (recipe, at) in [(1, t), (2, t - 3_600_000_001), (3, i64::MAX)] {
+            index::put_reason(
+                &mut writer.tx,
+                &store.tables,
+                &[recipe; 32],
+                at,
+                index::CAPACITY_REASON,
+            )?;
+        }
+        index::put_reason(
+            &mut writer.tx,
+            &store.tables,
+            &[4; 32],
+            t,
+            "script writes elsewhere",
+        )?;
+        writer.commit_synced(&store.env, &store.stamps)?;
+        let version = store.data_version();
+        let mut collision = [1; 32];
+        collision[31] = 0;
+        assert!(store.miss_reason(&collision, "Rust compiler").is_none());
+        for id in [2, 3, 4] {
+            assert!(store.miss_reason(&[id; 32], "Rust compiler").is_some());
+        }
+        assert!(store.last_reason(&[1; 32]).is_some());
+        assert_eq!(
+            store.miss_reason(&[1; 32], "build script").as_deref(),
+            Some(index::CAPACITY_REASON)
+        );
+        let churn = store.stamps.churn();
+        assert_eq!(churn["Rust compiler"].recipe_misses_1h, 0);
+        assert_eq!(churn["build script"].recipe_misses_1h, 1);
+        assert_eq!(churn["build script"].reasked_1h, 0);
+        assert_eq!(store.data_version(), version);
+        Ok(())
     }
 
     #[test]
