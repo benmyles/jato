@@ -237,12 +237,15 @@ pub(crate) struct Overlay {
     pub dir: PathBuf,
     _lock: OfdLock,
     ephemeral: bool,
+    pub previous_deps: Option<PathBuf>,
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
         if self.ephemeral {
             let _ = fs::remove_dir_all(&self.dir);
+        } else if let Some(dir) = &self.previous_deps {
+            let _ = fs::remove_dir_all(dir);
         }
     }
 }
@@ -895,16 +898,25 @@ impl Pool {
     }
 
     pub fn acquire(&self, cache: &Path, name: &str) -> Result<Overlay> {
+        self.prepare(cache, name, false)
+    }
+
+    pub fn acquire_for_test(&self, cache: &Path, name: &str) -> Result<Overlay> {
+        self.prepare(cache, name, true)
+    }
+
+    fn prepare(&self, cache: &Path, name: &str, keep: bool) -> Result<Overlay> {
         ensure!(hex_name(name, 16), "invalid overlay key");
         let root = cache.join(self.folder);
         ensure_dir(&root)?;
-        let overlay = if let Some(lock) = self.try_lock(cache, name)? {
+        let mut overlay = if let Some(lock) = self.try_lock(cache, name)? {
             let dir = root.join(name);
             ensure_dir(&dir)?;
             Overlay {
                 dir,
                 _lock: lock,
                 ephemeral: false,
+                previous_deps: None,
             }
         } else {
             self.temporary(cache, &root)?
@@ -912,7 +924,23 @@ impl Pool {
         mark(&overlay.dir.join(".last-used"))?;
         // Stale dependency metadata or a previously materialized target
         // can shadow the verified files in the user's real target.
-        reset_dir(&overlay.dir.join("deps"))?;
+        let deps = overlay.dir.join("deps");
+        if keep && !overlay.ephemeral {
+            // Quarantine all previous outputs under the overlay lock. Only
+            // whole verified units can return to the new search directory.
+            let previous = overlay.dir.join("previous-deps");
+            match fs::symlink_metadata(&previous) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&previous)?,
+                Ok(_) => bail!("invalid previous dependency directory"),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+            if sweep::is_real_dir(&deps) && fs::read_dir(&deps)?.next().transpose()?.is_some() {
+                fs::rename(&deps, &previous)?;
+                overlay.previous_deps = Some(previous);
+            }
+        }
+        reset_dir(&deps)?;
         let target = overlay.dir.join("target");
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_dir() => fs::remove_dir_all(target)?,
@@ -949,6 +977,7 @@ impl Pool {
                         dir,
                         _lock: lock,
                         ephemeral: true,
+                        previous_deps: None,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1552,6 +1581,34 @@ mod tests {
             pool.prune(cache, None);
             assert!(!other.exists());
         }
+    }
+
+    #[test]
+    fn only_the_locked_test_overlay_can_reuse_previous_units() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let pool = crate::direct_test::overlays();
+        let first = pool.acquire_for_test(cache, NAME).unwrap();
+        assert!(first.previous_deps.is_none());
+        let root = first.dir.clone();
+        let saved = root.join("deps/kept");
+        fs::write(&saved, b"owned").unwrap();
+        let other = pool.acquire_for_test(cache, NAME).unwrap();
+        assert_ne!(other.dir, root);
+        assert!(other.previous_deps.is_none());
+        assert!(saved.is_file());
+        drop(first);
+        let second = pool.acquire_for_test(cache, NAME).unwrap();
+        let previous = second.previous_deps.as_ref().unwrap().clone();
+        assert_eq!(fs::read(previous.join("kept")).unwrap(), b"owned");
+        assert!(!saved.exists());
+        drop(second);
+        assert!(!previous.exists());
+        let preserved = other.dir.join("deps");
+        fs::write(preserved.join("protected"), b"keep").unwrap();
+        symlink(&preserved, &previous).unwrap();
+        assert!(pool.acquire_for_test(cache, NAME).is_err());
+        assert_eq!(fs::read(preserved.join("protected")).unwrap(), b"keep");
     }
 
     #[test]

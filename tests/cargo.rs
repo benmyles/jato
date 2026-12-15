@@ -21777,6 +21777,256 @@ fn direct_compilers_see_both_live_and_restored_out_dir_files() {
 }
 
 #[test]
+fn a_file_diagnostic_does_not_miss_another_target_using_the_same_module() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    let module = "src/shared.rs";
+    let good = "pub const VALUE: usize = 1;";
+    let bad = "pub const VALUE: usize = 1; const _: [(); crate::SIZE] = [()];";
+    let other = r#"const SIZE:usize=2;
+#[path="../src/shared.rs"] pub mod shared;
+fn main(){println!("{}",shared::VALUE);}"#;
+    let source = p.root.join(module);
+    let binary = p.root.join("src/main.rs");
+    write(
+        p.root.join("src/lib.rs"),
+        "pub const SIZE:usize=1; pub mod shared;",
+    );
+    write(&binary, other);
+    write(&source, bad);
+    success(p.command().args(["check", "--lib"]));
+    let failed = |args: &[&str]| {
+        let out = output_retry_etxtbsy(p.command().args(["diag", "--json", module]).args(args));
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("E0308"),
+            "{out:?}"
+        );
+    };
+    // The failed binary leaves only the successful library plan.
+    failed(&[]);
+    failed(&[]);
+    write(&source, good);
+    success(p.command().args(["check"]));
+    write(&source, bad);
+    failed(&["--no-fallback"]);
+    // A sibling can begin sharing this source after recording.
+    write(&binary, "fn main() {}");
+    let example = p.root.join("examples/other.rs");
+    write(&example, "fn main() {}");
+    success(p.command().args(["check", "--all-targets"]));
+    write(&example, other);
+    success(p.command().args(["diag", module]));
+    failed(&["--all-targets", "--no-fallback"]);
+    write(&binary, other);
+    failed(&["--no-fallback"]);
+}
+
+#[test]
+fn a_file_diagnostic_checks_the_named_integration_test_even_if_the_library_reads_it() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\nautobins=false\n[lib]\npath='lib.rs'\n",
+    );
+    let file = "tests/shared.rs";
+    let source = p.root.join(file);
+    write(
+        p.root.join("lib.rs"),
+        r#"pub const SIZE:usize=1;
+#[path="tests/shared.rs"] pub mod shared;
+#[path="src/tests/common.rs"] pub mod common;"#,
+    );
+    write(
+        p.root.join("tests/broken.rs"),
+        "compile_error!(\"unrelated test\");",
+    );
+    write(
+        p.root.join("src/tests/common.rs"),
+        "pub const ZERO:usize=0;",
+    );
+    let good = "pub const SIZE:usize=1; const _: [(); crate::SIZE] = [()];";
+    let bad = good.replace("usize=1", "usize=2");
+    write(&source, &bad);
+    success(p.command().args(["check", "--lib"]));
+    // A directory called tests below src isn't a Cargo integration test.
+    success(
+        p.command()
+            .args(["diag", "--no-fallback", "src/tests/common.rs"]),
+    );
+    let fails = |args: &[&str]| {
+        let out = output_retry_etxtbsy(p.command().args(["diag", "--json", file]).args(args));
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(report.contains("E0308"), "{out:?}");
+        assert!(!report.contains("unrelated test"), "{out:?}");
+    };
+    fails(&[]);
+    write(&source, good);
+    success(p.command().args(["diag", file]));
+    success(p.command().args(["diag", "--no-fallback", file]));
+    write(&source, &bad);
+    fails(&["--no-fallback"]);
+}
+
+#[test]
+fn a_file_diagnostic_checks_each_target_rooted_at_one_file() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\nautobins=false\n[lib]\npath='src/shared.rs'\n[[test]]\nname='second'\npath='src/shared.rs'\n",
+    );
+    let file = "src/shared.rs";
+    let source = p.root.join(file);
+    write(&source, "pub fn ok() {}");
+    success(p.command().args(["check", "--all-targets"]));
+    // This is valid for the library and its own test harness. The integration
+    // test sees a different crate name, although it starts at the same file.
+    write(
+        &source,
+        r#"const _: [(); 3] = [(); env!("CARGO_CRATE_NAME").len()];"#,
+    );
+    success(p.command().args(["check", "--lib"]));
+    for extra in [&[][..], &["-p", "app"], &["--workspace"]] {
+        let out = output_retry_etxtbsy(p.command().args(["diag", "--json", file]).args(extra));
+        assert_eq!(out.status.code(), Some(1), "{extra:?} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("E0308"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn a_file_diagnostic_checks_linked_and_custom_targets_in_mixed_selections() {
+    if !observes() {
+        return;
+    }
+    for linked in [true, false] {
+        let p = Project::whole();
+        let mut manifest = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\nautobins=false\n[lib]\npath='lib.rs'\n".to_owned();
+        let file = if linked {
+            fs::create_dir_all(p.root.join("tests")).unwrap();
+            std::os::unix::fs::symlink("../src/shared.rs", p.root.join("tests/alias.rs")).unwrap();
+            "tests/alias.rs"
+        } else {
+            manifest.push_str("[[test]]\nname='alias'\npath='src/shared.rs'\n");
+            "src/shared.rs"
+        };
+        write(p.root.join("Cargo.toml"), &manifest);
+        write(
+            p.root.join("lib.rs"),
+            r#"pub const SIZE:usize=1;
+#[path="src/shared.rs"] pub mod shared;"#,
+        );
+        let source = p.root.join("src/shared.rs");
+        let good = "pub const SIZE:usize=1; const _: [(); crate::SIZE] = [()];";
+        write(&source, good);
+        success(p.command().args(["check", "--all-targets"]));
+        success(p.command().args(["diag", file]));
+        write(&source, &good.replace("usize=1", "usize=2"));
+        for extra in [&[][..], &["lib.rs"], &["-p", "app"], &["--workspace"]] {
+            let out = output_retry_etxtbsy(p.command().args(["diag", "--json", file]).args(extra));
+            assert_eq!(out.status.code(), Some(1), "{file} {extra:?}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("E0308"),
+                "{out:?}"
+            );
+        }
+        write(&source, good);
+        success(p.command().args(["diag", file, "lib.rs"]));
+    }
+}
+
+#[test]
+fn a_file_diagnostic_reaches_a_test_module_without_its_own_test_attribute() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\nautobins=false\n",
+    );
+    write(p.root.join("src/lib.rs"), "#[cfg(test)] pub mod helper;");
+    let file = "src/helper.rs";
+    let path = p.root.join(file);
+    let good = "pub const ANSWER:usize=42;";
+    write(&path, good);
+    success(p.command().args(["diag", file]));
+    let direct = ["diag", "--json", "--no-fallback", file];
+    let out = success(p.command().args(direct));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["source"], "rustc-direct", "{report}");
+    assert_eq!(
+        report["unverified_files"],
+        serde_json::json!([]),
+        "{report}"
+    );
+    write(&path, "pub const ANSWER:usize=false;");
+    let err = output_retry_etxtbsy(p.command().args(direct));
+    assert_eq!(err.status.code(), Some(1), "{err:?}");
+    assert!(
+        String::from_utf8_lossy(&err.stdout).contains("E0308"),
+        "{err:?}"
+    );
+    write(&path, good);
+    success(p.command().args(direct));
+    // Removing the module must never be answered by its old plan.
+    write(p.root.join("src/lib.rs"), "pub fn replaced() {}");
+    let skipped = output_retry_etxtbsy(p.command().args(direct));
+    assert_eq!(skipped.status.code(), Some(2), "{skipped:?}");
+}
+
+#[test]
+fn a_file_diagnostic_resolves_module_paths_outside_an_example_directory() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    let file = "src/space here.rs";
+    write(p.root.join(file), "pub fn demo() {}");
+    write(
+        p.root.join("examples/other.rs"),
+        r#"#[path="../src/space here.rs"] pub mod helpers;
+fn main() {helpers::demo();}"#,
+    );
+    let report = success(p.command().args(["diag", "--json", file]));
+    let parsed: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(parsed["source"], "cargo-check", "{parsed}");
+    assert_eq!(
+        parsed["unverified_files"],
+        serde_json::json!([]),
+        "{parsed}"
+    );
+    success(p.command().args(["diag", "--no-fallback", file]));
+    write(p.root.join(file), "pub fn demo() { let _:u8 = true; }");
+    let out = output_retry_etxtbsy(p.command().args(["diag", "--no-fallback", "--json", file]));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("E0308"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn a_file_diagnostic_needs_more_than_the_library_harness() {
     if !observes() {
         return;
@@ -22453,6 +22703,108 @@ fn direct_diagnostics_track_new_includes_inside_skipped_directories() {
     check(true);
     write(&external, "22");
     check(false);
+}
+
+#[test]
+fn direct_test_rechecks_a_previous_binary_before_reusing_it_in_place() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project {
+        whole: true,
+        ..Project::named("copies/work/project")
+    };
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='repeat'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let source = p.root.join("src/main.rs");
+    let edit = |value: &str| {
+        write(
+            &source,
+            &format!(
+                r#"fn main() {{}}
+#[test]
+fn answer() {{
+    println!("{} at {{}}", std::env::current_exe().unwrap().display());
+}}
+"#,
+                value
+            ),
+        );
+    };
+    edit("initial");
+    write(p.root.join(".gitignore"), "/target\n");
+    p.run(&["cargo", "generate-lockfile"]);
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "."]);
+    git(&p.root, &["commit", "-qm", "initial"]);
+    let trace = p.temp.path().join("trace");
+    let run = |value: &str| {
+        let res = success(
+            p.command()
+                .env("CARGO_PROFILE_TEST_DEBUG", "0")
+                .env("JATO_CACHE_TESTS", "0")
+                .env("JATO_DIRECT_EXEC", "1")
+                .env("JATO_DIRECT_TEST", "1")
+                .env("JATO_LOG", &trace)
+                .args([
+                    "test",
+                    "-p",
+                    "repeat",
+                    "--bin",
+                    "repeat",
+                    "answer",
+                    "--",
+                    "--exact",
+                    "--nocapture",
+                ]),
+        );
+        let out = String::from_utf8_lossy(&res.stdout);
+        assert!(out.contains("1 passed"), "{res:?}");
+        let marker = format!("{value} at ");
+        let path = out
+            .lines()
+            .find_map(|line| line.split_once(&marker).map(|x| x.1))
+            .unwrap_or_else(|| panic!("missing {value}: {res:?}"));
+        PathBuf::from(path)
+    };
+    run("initial");
+    edit("edited");
+    let exe = run("edited");
+    assert!(
+        exe.starts_with(p.temp.path().join("cache/direct-test")),
+        "{exe:?}"
+    );
+    let old = fs::File::open(&exe).unwrap();
+    let hits = p.count("direct_test_unit_hit");
+    assert_eq!(run("edited"), exe);
+    assert_eq!(
+        fs::metadata(&exe).unwrap().ino(),
+        old.metadata().unwrap().ino()
+    );
+    assert!(p.count("direct_test_unit_hit") > hits);
+    let log = fs::read_to_string(&trace).unwrap();
+    assert!(
+        log.contains("[direct-test] verified previous unit in place"),
+        "{log}"
+    );
+
+    // A real repeat must run the same tests with the right bytes after
+    // an equal-length edit of the private executable.
+    let mut bytes = fs::read(&exe).unwrap();
+    let digest = blake3::hash(&bytes);
+    bytes[0] ^= 1;
+    fs::write(&exe, bytes).unwrap();
+    assert_eq!(run("edited"), exe);
+    assert_eq!(blake3::hash(&fs::read(&exe).unwrap()), digest);
+    assert_ne!(
+        fs::metadata(&exe).unwrap().ino(),
+        old.metadata().unwrap().ino()
+    );
+    edit("next");
+    run("next");
 }
 
 #[test]
@@ -32418,6 +32770,17 @@ fn direct_test_pipelines_transitive_libraries_and_renders_json_diagnostics() {
         count("direct_test_unit_hit") >= uh0 + 4,
         "returning to pipelined state v2 should reuse all 4 cached direct-test units"
     );
+    // Every unit was complete by the time it joined the scheduler.
+    // No downstream compiler needs a separate pipeline link in this case.
+    let mut checked = false;
+    for entry in fs::read_dir(cache.join("direct-test")).unwrap() {
+        let meta = entry.unwrap().path().join("meta");
+        if meta.is_dir() {
+            assert!(fs::read_dir(meta).unwrap().next().is_none());
+            checked = true;
+        }
+    }
+    assert!(checked, "expected the direct test overlay");
 }
 
 #[test]

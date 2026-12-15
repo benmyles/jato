@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- [x] Check all targets Cargo selects for a shared source file, including targets with no previous successful compilation. Keep a single named integration test focused.
+- [x] Resolve test, example and bench roots through symlinks and custom manifest paths. Keep the named target in mixed file and package checks.
+- [x] Retry direct coverage for a helper behind a parent's `cfg(test)`. Resolve module paths with spaces and `..` when checking Cargo's depfiles.
+- [ ] Measure package diagnostic latency for files shared with many binaries and for a module first seen through a test harness.
+- [x] Reuse checked outputs of the previous focused test under the test directory lock. Exercise a changed executable, a missing companion, an unexpected directory entry and concurrent use.
+- [ ] Measure how often successive filters of a large test suite use the same program, and how much time remains in preparing and launching it.
+- [x] Avoid extra metadata links after a library finishes. Exercise pipelining and a complete hit across four crates.
+- [ ] Measure bytes written when staging just-linked test programs with buffered copies on a busy cloning filesystem.
+
 - [x] Check Cargo feature unification across package, workspace and development dependency selections. Compare file and package diagnostics after a profile change in a manifest, a configuration file and the environment.
 - [x] Exercise ordinary diagnostics after a test build selected only the library harness. Require `cfg(not(test))` errors to reach the caller.
 - [x] Widen file checks for spaced and nested test attributes. Exercise both a cold check and an edit with a warm plan.

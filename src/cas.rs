@@ -2525,6 +2525,45 @@ impl Store {
         self.restore_verified_file(src, dst, size, digest, None)
     }
 
+    /// Even if a file already in the test overlay is right, the recorded
+    /// pair must still be intact. Check both against the record we opened.
+    pub(crate) fn verified_test_file(
+        &self,
+        path: &Path,
+        size: u64,
+        digest: Digest,
+        mode: Option<u32>,
+    ) -> Option<()> {
+        use std::os::unix::fs::MetadataExt;
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file()
+            || meta.len() != size
+            || meta.nlink() != 1
+            || mode.is_some_and(|m| meta.mode() & 0o7777 != m & 0o777)
+        {
+            return None;
+        }
+        let stamp = Stamp::of(&meta);
+        let cached = self.stamps.get(&stamp);
+        if cached.is_some_and(|got| got != digest) {
+            return None;
+        }
+        if self.verify || cached.is_none() {
+            let (actual, n, _) = scan::digest_open(&mut file, &[]).ok()?;
+            if actual != digest || n != size {
+                return None;
+            }
+            self.stamps.put(&stamp, digest);
+        }
+        let now = fs::symlink_metadata(path).ok()?;
+        (now.is_file() && Stamp::of(&now) == stamp).then_some(())
+    }
+
     /// Use one open description throughout. Another worktree can replace the
     /// cached directory while we restore a library and its metadata.
     pub(crate) fn restore_verified_file(
@@ -7907,6 +7946,7 @@ mod tests {
         store
             .stamps()
             .put(&Stamp::of(&fs::metadata(&src).unwrap()), expected);
+        assert!(store.verified_test_file(&src, 5, expected, None).is_none());
         assert!(
             store
                 .restore_diag_metadata(&src, &dst, 5, expected)

@@ -1,5 +1,23 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.138
+
+A diagnostic for a file shared by a library and a binary could report success even if the binary failed. A successful library plan only proved that the library saw the file. The binary could spell its path differently, have no plan after a failure or start reading it after its last successful check. Resolve the same targets as the first Cargo check for these files. Require a plan for each, including every selected harness with `--all-targets`. Still require compiler evidence that the files were covered. An exact integration test, example or bench is checked by its own target even if another target includes its source.
+
+On 0.22.137, 13 of 16 checks of broken shared modules and 15 of 24 checks of broken named targets passed incorrectly. Both rustc and Clippy caught all 64 errors across the three sets of cases after the selection change. Further checks found two gaps in coverage. Retry with the wider direct selection when a clean check missed a helper whose parent uses `cfg(test)`. For a module path containing `..`, resolve the path rustc wrote in the depfile on disk so a symlink keeps its meaning.
+
+A symlink could hide a named target when Jato resolved the requested path. Adding a package or a second source file could also drop a target declared outside the usual directories. Index the requested paths against Cargo's target roots and keep the compiler's spelling for module resolution. Across 36 requests on 18 Git projects with a deliberately broken test, example or bench, 0.22.129 missed 32 errors and 0.22.137 missed 24. A separate Cargo target confirmed each failure. With this change both rustc and Clippy reported all 36 errors. Each also caught 27 of 27 errors with more than one target rooted at a file, including aliases and package and workspace selections.
+
+A second focused test copied the same program into the same place after removing the previous copy. Set the previous dependency directory aside under the test lock. Restore a unit from there only after the ordinary plan and input checks, verifying both copies, the complete set of filenames, sizes and modes. Drop the compiler's dependency list, as an ordinary restore would. Leave mismatches to the existing staged restore. Never offer the old directory to the linker. A concurrent check uses an isolated directory.
+
+Only publish a separate pipeline link when rustc signals metadata before finishing a library. A completed unit already has its own metadata. On a four-crate chain an early compile error still stops the final test, and all four restored units leave the pipeline directory empty.
+
+In ten alternating pairs on a 48-library Git workspace, repeating a passing test immediately after a program edit took a median 436 ms before and 208 ms with reuse. CPU time went from 46 to 41 ms. After editing a library the respective wall times were 1,697 and 1,691 ms, after editing the program 1,356 and 1,388 ms, after undoing the library change 379 and 362 ms, and on the next warm run 432 and 453 ms. Only the immediate repeat consistently had the wanted program in place. These were instrumented optimized builds on an EPYC 9354 with 64 logical CPUs, Fedora x86_64 Linux 7.3.4, Btrfs, Rust 1.100.1 dev with two jobs, load 107 to 132.
+
+Also rotated nine triples of default clones, buffered copies up to 128 KiB, and buffered copies up to 12 MiB on the same fixture before removing redundant pipeline links. Load ranged from 97 to 150. For the 7.3 MB program, median time copying into the cache after a program edit went from 11.26 to 2.06 ms with the larger bound. Restoring after a revert went from 1.11 to 1.77 ms. The unchanged run varied from 37 to 45 ms across these builds even though none copied a file. Kept clones while measuring the storage cost of the additional writes.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 386 unit tests, 437 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.137
 
 A check of the entire workspace enabled an extra feature through a sibling. A later check of the app alone used that feature and silently missed a type error. Store the selection of packages and development dependencies with each primary compiler plan. Use the observed Cargo inventory, check each manifest and prefer matching plans. Keep a common identity for graphs of workspace crates without features. A separately rooted path dependency can still prove an exact upstream artifact.

@@ -2989,7 +2989,54 @@ struct ReusedUnit {
     stderr: Vec<u8>,
 }
 
+// Only directories produced by the previous locked invocation qualify.
+// Moving the directory preserves the checked file stamps. In particular
+// never add the old dependency directory itself to a search path.
+fn reuse_prior_unit(
+    previous: &Path,
+    unit: &Path,
+    dest: &Path,
+    plan: &BuildPlan,
+    meta: &CachedBuildUnitMeta,
+    store: &Store,
+) -> Option<()> {
+    let dir = previous.join(dest.file_name()?);
+    if !crate::sweep::is_real_dir(&dir) {
+        return None;
+    }
+    let depfile = format!("{}{}.d", plan.crate_name, plan.extra_filename);
+    for entry in fs::read_dir(&dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name == OsStr::new(&meta.primary.name)
+            || meta
+                .rmeta
+                .as_ref()
+                .is_some_and(|m| name == OsStr::new(&m.name))
+        {
+            continue;
+        }
+        // A compiler invocation also left its dependency list. A cache
+        // hit doesn't publish that list, even if it's still here.
+        if name != OsStr::new(&depfile) || !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        fs::remove_file(entry.path()).ok()?;
+    }
+    let check = |part: &CachedArtifact, mode: u32| {
+        store.verified_test_file(&dir.join(&part.name), part.size, part.digest, Some(mode))?;
+        store.verified_test_file(&unit.join(&part.name), part.size, part.digest, None)
+    };
+    check(&meta.primary, meta.primary_mode)?;
+    if let Some(part) = &meta.rmeta {
+        check(part, 0o600)?;
+    }
+    fs::rename(dir, dest).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_reuse_cached_unit(
+    previous: Option<&Path>,
     unit_dir: &Path,
     expected_fp: Digest,
     dest_dir: &Path,
@@ -3037,31 +3084,35 @@ fn try_reuse_cached_unit(
     // Publish nothing until both artifacts have been copied and verified.
     // In particular a second lookup or a compiler after a miss must never
     // see half of another worktree's unit in its search directory.
-    let staged = tempfile::Builder::new()
-        .prefix(".jato-restore-")
-        .tempdir_in(dest_dir.parent()?)
-        .ok()?;
-    store.restore_verified_file(
-        &unit_dir.join(primary),
-        &staged.path().join(primary),
-        meta.primary.size,
-        meta.primary.digest,
-        Some(meta.primary_mode),
-    )?;
-    let dst_rmeta = if let Some(part) = rmeta {
+    let restored =
+        previous.and_then(|dir| reuse_prior_unit(dir, unit_dir, dest_dir, plan, &meta, store));
+    if restored.is_none() {
+        let staged = tempfile::Builder::new()
+            .prefix(".jato-restore-")
+            .tempdir_in(dest_dir.parent()?)
+            .ok()?;
         store.restore_verified_file(
-            &unit_dir.join(&part.name),
-            &staged.path().join(&part.name),
-            part.size,
-            part.digest,
-            None,
+            &unit_dir.join(primary),
+            &staged.path().join(primary),
+            meta.primary.size,
+            meta.primary.digest,
+            Some(meta.primary_mode),
         )?;
-        Some(dest_dir.join(&part.name))
+        if let Some(part) = rmeta {
+            store.restore_verified_file(
+                &unit_dir.join(&part.name),
+                &staged.path().join(&part.name),
+                part.size,
+                part.digest,
+                None,
+            )?;
+        }
+        fs::rename(staged.path(), dest_dir).ok()?;
+        let _ = staged.keep();
     } else {
-        None
-    };
-    fs::rename(staged.path(), dest_dir).ok()?;
-    let _ = staged.keep();
+        crate::command::log("direct-test", "verified previous unit in place");
+    }
+    let dst_rmeta = rmeta.map(|part| dest_dir.join(&part.name));
     let dst_primary = dest_dir.join(primary);
 
     crate::cas::touch_path_now(&record);
@@ -4403,7 +4454,8 @@ pub fn try_run_direct_test(
 
     // 5. Prepare isolated overlay & materialize any missing clean target_deps
     //    (plus clean CAS-backed target binary if needed in a cold worktree).
-    let overlay = overlays().acquire(&store.dir, &overlay_dir_name(&workspace_root))?;
+    let overlay = overlays().acquire_for_test(&store.dir, &overlay_dir_name(&workspace_root))?;
+    let previous_deps = overlay.previous_deps.as_deref();
     let overlay_deps = overlay.dir.join("deps");
     let overlay_meta = overlay.dir.join("meta");
     let overlay_inc = overlay.dir.join("inc");
@@ -4827,7 +4879,6 @@ pub fn try_run_direct_test(
         depfile: PathBuf,
         content_digest: Option<Digest>,
         pre_fp: Option<Digest>,
-        rmeta_signaled: bool,
     }
 
     struct SchedState {
@@ -4962,6 +5013,7 @@ pub fn try_run_direct_test(
                 let hex = blake3::Hash::from(fp).to_hex();
                 let shared_unit = shared_root.join(&hex[..2]).join(hex.as_str());
                 let reused = try_reuse_cached_unit(
+                    previous_deps,
                     &local_unit,
                     fp,
                     &stem_out,
@@ -4973,6 +5025,7 @@ pub fn try_run_direct_test(
                 .or_else(|| {
                     (!plan.pinned).then(|| {
                         try_reuse_cached_unit(
+                            previous_deps,
                             &shared_unit,
                             fp,
                             &stem_out,
@@ -4987,18 +5040,15 @@ pub fn try_run_direct_test(
                     if !parsed.quiet && !hit.stderr.is_empty() {
                         let _ = io::stderr().write_all(&hit.stderr);
                     }
-                    let published_meta = hit.rmeta_path.as_deref().and_then(|rp| {
-                        publish_pipelined_rmeta(rp, &overlay_meta.join(&plan.produced_stem))
-                    });
+                    // A cache hit has both final artifacts. Only the
+                    // early rustc notification needs a separate metadata
+                    // link while the library is still being compiled.
                     let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight -= 1;
                     st.produced_artifacts.insert(
                         plan.produced_stem.clone(),
                         (hit.primary_path, hit.rmeta_path),
                     );
-                    if let Some(mp) = published_meta {
-                        st.produced_rmeta.insert(plan.produced_stem.clone(), mp);
-                    }
                     st.produced_digests
                         .insert(plan.produced_stem.clone(), hit.content_digest);
                     st.completed_idx.insert(idx);
@@ -5344,7 +5394,6 @@ pub fn try_run_direct_test(
                     depfile,
                     content_digest,
                     pre_fp,
-                    rmeta_signaled: signaled_rmeta.load(Ordering::Relaxed),
                 })
             };
 
@@ -5354,13 +5403,6 @@ pub fn try_run_direct_test(
                         && item.fallback == BuildRustcFallback::None
                         && item.primary_path.is_file()
                         && item.content_digest.is_some();
-                    let fallback_meta = if ok_with_digest && !item.rmeta_signaled {
-                        item.rmeta_path.as_deref().and_then(|rp| {
-                            publish_pipelined_rmeta(rp, &overlay_meta.join(&plan.produced_stem))
-                        })
-                    } else {
-                        None
-                    };
                     let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight -= 1;
                     if ok_with_digest {
@@ -5369,11 +5411,6 @@ pub fn try_run_direct_test(
                             plan.produced_stem.clone(),
                             (item.primary_path.clone(), item.rmeta_path.clone()),
                         );
-                        if let Some(mp) = fallback_meta {
-                            st.produced_rmeta
-                                .entry(plan.produced_stem.clone())
-                                .or_insert(mp);
-                        }
                         st.produced_digests.insert(plan.produced_stem.clone(), cd);
                         st.completed_idx.insert(idx);
                         // Release full-completion dependents, plus any pipelined
@@ -5911,7 +5948,7 @@ mod tests {
                 DirectRecord::TestUnit.encode(record, b"warning").unwrap(),
             )
             .unwrap();
-            try_reuse_cached_unit(&unit, [33; 32], &out, &work, &target, &plan, &store)
+            try_reuse_cached_unit(None, &unit, [33; 32], &out, &work, &target, &plan, &store)
         };
         fs::write(unit.join(prim), b"primary").unwrap();
         fs::write(unit.join(other), b"mismatch").unwrap();
@@ -5942,6 +5979,76 @@ mod tests {
             fs::metadata(&hit.primary_path).unwrap().mode() & 0o777,
             0o755
         );
+
+        let previous = dir.path().join("previous-deps");
+        fs::create_dir(&previous).unwrap();
+        let old = previous.join(&plan.produced_stem);
+        let again = || {
+            try_reuse_cached_unit(
+                Some(&previous),
+                &unit,
+                [33; 32],
+                &out,
+                &work,
+                &target,
+                &plan,
+                &store,
+            )
+        };
+        let inode = |p: &Path| fs::metadata(p).unwrap().ino();
+        let identities = (inode(&out.join(prim)), inode(&out.join(other)));
+        fs::rename(&out, &old).unwrap();
+        let depfile = format!("{}{}.d", plan.crate_name, plan.extra_filename);
+        fs::write(old.join(&depfile), "temporary").unwrap();
+        again().unwrap();
+        assert!(!old.exists());
+        assert!(!out.join(&depfile).exists());
+        assert_eq!(
+            identities,
+            (inode(&out.join(prim)), inode(&out.join(other)))
+        );
+
+        // Never expose a foreign dependency through the directory rustc
+        // will search. A bad previous unit still allows a normal restore.
+        for case in ["sibling", "mode", "primary", "rmeta", "symlink", "hardlink"] {
+            fs::rename(&out, &old).unwrap();
+            let outside = dir.path().join("outside");
+            fs::write(&outside, b"primary").unwrap();
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+            let old_primary = old.join(prim);
+            match case {
+                "sibling" => fs::write(old.join("foreign.rmeta"), "extra").unwrap(),
+                "mode" => {
+                    fs::set_permissions(&old_primary, fs::Permissions::from_mode(0o644)).unwrap()
+                }
+                "primary" => fs::write(&old_primary, b"changed").unwrap(),
+                "rmeta" => fs::write(old.join(other), b"mismatch").unwrap(),
+                _ => {
+                    fs::remove_file(&old_primary).unwrap();
+                    if case == "symlink" {
+                        std::os::unix::fs::symlink(&outside, &old_primary).unwrap();
+                    } else {
+                        fs::hard_link(&outside, &old_primary).unwrap();
+                    }
+                }
+            }
+            again().unwrap();
+            assert!(old.is_dir(), "{case}");
+            assert_eq!(fs::read_dir(&out).unwrap().count(), 2, "{case}");
+            assert_eq!(fs::read(out.join(prim)).unwrap(), b"primary");
+            assert_eq!(fs::read(out.join(other)).unwrap(), b"metadata");
+            assert_eq!(fs::metadata(out.join(prim)).unwrap().mode() & 0o777, 0o755);
+            assert_ne!(inode(&out.join(prim)), inode(&old_primary));
+            assert_eq!(fs::read(&outside).unwrap(), b"primary");
+            fs::remove_dir_all(&old).unwrap();
+        }
+        // Both copies have to match. An intact overlay cannot mask
+        // damage in the source record.
+        fs::rename(&out, &old).unwrap();
+        fs::write(unit.join(other), b"mismatch").unwrap();
+        assert!(again().is_none());
+        assert!(!out.exists());
+        assert!(old.is_dir());
     }
 
     #[test]

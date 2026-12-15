@@ -531,10 +531,6 @@ impl CheckPlan {
         h.finalize().as_bytes()[..4].try_into().unwrap()
     }
 
-    fn package_dir(&self) -> &Path {
-        self.package_manifest.parent().unwrap_or(Path::new(""))
-    }
-
     fn lock_hash(&self) -> [u8; 8] {
         self.guard_files
             .iter()
@@ -5331,6 +5327,9 @@ impl PlanRecovery {
 }
 
 struct DiagFallback {
+    // Only after a successful check of the default targets proved
+    // insufficient to cover one of the requested files.
+    widen: bool,
     recovery: Option<PlanRecovery>,
     reason: &'static str,
     upstream_crate: Option<String>,
@@ -5362,6 +5361,7 @@ impl DiagFallback {
     fn new(reason: &'static str) -> Self {
         Self {
             reason,
+            widen: false,
             recovery: None,
             upstream_crate: None,
             upstream_reason: None,
@@ -6747,6 +6747,23 @@ pub(crate) struct Depfile {
     pub(crate) indirect: bool,
 }
 
+fn depfile_path(raw: &[u8], workspace_root: &Path) -> PathBuf {
+    // Unescape `\ ` in Make depfiles.
+    let mut unescaped = Vec::with_capacity(raw.len());
+    let mut idx = 0;
+    while idx < raw.len() {
+        if raw[idx] == b'\\' && idx + 1 < raw.len() && raw[idx + 1] == b' ' {
+            unescaped.push(b' ');
+            idx += 2;
+        } else {
+            unescaped.push(raw[idx]);
+            idx += 1;
+        }
+    }
+    let p = Path::new(OsStr::from_bytes(&unescaped));
+    join_rustc_path(p, workspace_root)
+}
+
 pub(crate) fn parse_depfile_sources(depfile: &Path, workspace_root: &Path) -> io::Result<Depfile> {
     let mut deps = Depfile::default();
     for line in BufReader::new(File::open(depfile)?).split(b'\n') {
@@ -6764,20 +6781,7 @@ pub(crate) fn parse_depfile_sources(depfile: &Path, workspace_root: &Path) -> io
         let Some(raw) = line.strip_suffix(b":") else {
             continue;
         };
-        // Unescape `\ ` in Make depfiles.
-        let mut unescaped = Vec::with_capacity(raw.len());
-        let mut idx = 0;
-        while idx < raw.len() {
-            if raw[idx] == b'\\' && idx + 1 < raw.len() && raw[idx + 1] == b' ' {
-                unescaped.push(b' ');
-                idx += 2;
-            } else {
-                unescaped.push(raw[idx]);
-                idx += 1;
-            }
-        }
-        let p = Path::new(OsStr::from_bytes(&unescaped));
-        let named = join_rustc_path(p, workspace_root);
+        let named = depfile_path(raw, workspace_root);
         match fs::canonicalize(&named) {
             Ok(resolved) => {
                 deps.indirect |= resolved != named;
@@ -7087,7 +7091,6 @@ fn try_direct_diag(
             "workspace or target path needs escaping",
         ));
     }
-    let check_scope = workspace_all || !packages.is_empty();
     let load = || {
         lookup_workspace_plans(
             store,
@@ -7113,7 +7116,7 @@ fn try_direct_diag(
             InventoryUse::Diagnostic,
         )
         .and_then(|inventory| {
-            let selection = Selection::query(
+            let (query, exact_targets) = Selection::query(
                 &inventory,
                 workspace_root,
                 target_files,
@@ -7122,8 +7125,14 @@ fn try_direct_diag(
                 all_targets,
                 editor_buffers,
             )
-            .and_then(|s| s.identity(&inventory, workspace_root, canon_cwd, store));
-            Ok((inventory_metadata(inventory)?, selection))
+            .context("could not resolve file selection")?;
+            let selection = query.identity(&inventory, workspace_root, canon_cwd, store);
+            Ok((
+                inventory_metadata(inventory)?,
+                selection,
+                query,
+                exact_targets,
+            ))
         })
     };
     // Ask Cargo for the live targets while validating a warm workspace.
@@ -7154,7 +7163,8 @@ fn try_direct_diag(
     // Existing plans witness individual compilations. Even a
     // complete set of matching inputs for one target cannot say
     // whether Cargo would have selected a sibling or a new member.
-    let Ok((meta, selection)) = inventory_result.unwrap_or_else(inventory) else {
+    let Ok((meta, selection, query, exact_targets)) = inventory_result.unwrap_or_else(inventory)
+    else {
         return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
     };
     // Clippy runs rustc for non-member dependencies. Their plans can
@@ -7388,177 +7398,92 @@ fn try_direct_diag(
     //    `jato check` (lib + bin targets only) unless `--all-targets` is set.
     let mut selected: BTreeSet<usize> = BTreeSet::new();
     let mut skipped_targets: BTreeSet<String> = BTreeSet::new();
-    if check_scope {
-        let all_targets = all_targets
-            || files_need_all_targets(workspace_root, target_files, editor_buffers)
-            || target_files.iter().any(|f| {
-                meta.by_source
-                    .get(f)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|r| r.paired && r.kind == "example")
-            });
-        let wanted: BTreeSet<_> = if workspace_all {
-            meta.all_pkgs.iter().map(String::as_str).collect()
-        } else {
-            packages.iter().filter_map(|p| p.to_str()).collect()
+    // A successful plan is evidence for one compilation. A sibling
+    // may have failed on the same source, named it through another
+    // relative path, or started reading it since its last success.
+    // Require the same package targets Cargo would select before
+    // filtering diagnostics to a requested file. Keep explicit
+    // integration tests, examples and benches narrow.
+    let wanted: BTreeSet<_> = if query.all {
+        meta.all_pkgs.iter().map(String::as_str).collect()
+    } else {
+        query.packages.iter().map(String::as_str).collect()
+    };
+    if wanted.is_empty() || wanted.iter().any(|pkg| !meta.all_pkgs.contains(*pkg)) {
+        return Ok(DirectOutcome::fallback(
+            "missing CheckPlan for requested package",
+        ));
+    }
+    let mut needed: BTreeSet<&String> = BTreeSet::new();
+    if exact_targets {
+        let Some(package) = wanted.first().filter(|_| wanted.len() == 1) else {
+            return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
         };
-        if (!workspace_all && packages.iter().any(|p| p.to_str().is_none()))
-            || wanted.iter().any(|pkg| !meta.all_pkgs.contains(*pkg))
-        {
-            return Ok(DirectOutcome::fallback(
-                "missing CheckPlan for requested package",
-            ));
+        // Cargo would check just the named --test, --example or --bench. A successful
+        // compile of a different target including this path doesn't count.
+        for path in target_files {
+            let Some(role) = meta.by_source.get(path).and_then(Option::as_ref) else {
+                return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
+            };
+            let label = format_cargo_target_label(package, &role.kind, &role.name, false);
+            let Some((name, Some(root))) = meta.roots.get_key_value(&label) else {
+                return Ok(DirectOutcome::fallback(
+                    "Cargo must resolve feature-gated or ambiguous targets",
+                ));
+            };
+            if path != root {
+                return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
+            }
+            needed.insert(name);
         }
-        let mut needed: BTreeSet<&String> = BTreeSet::new();
+    } else {
         for &pkg in &wanted {
             needed.extend(&meta.pkg_default_targets[pkg]);
-            if all_targets {
+            if query.dev {
                 needed.extend(&meta.pkg_non_default_targets[pkg]);
             } else {
                 skipped_targets.extend(meta.pkg_non_default_targets[pkg].iter().cloned());
             }
         }
-        if needed
-            .iter()
-            .any(|label| !matches!(meta.roots.get(*label), Some(Some(_))))
+    }
+    if needed
+        .iter()
+        .any(|label| !matches!(meta.roots.get(*label), Some(Some(_))))
+    {
+        return Ok(DirectOutcome::fallback(
+            "Cargo must resolve feature-gated or ambiguous targets",
+        ));
+    }
+    for &idx in &primary_indices {
+        let plan = plans[idx];
+        if !wanted.contains(plan.package_name.as_str()) {
+            continue;
+        }
+        if let Some(label) = meta.target_label(workspace_root, plan)
+            && needed.remove(&label)
         {
-            return Ok(DirectOutcome::fallback(
-                "Cargo must resolve feature-gated or ambiguous targets",
-            ));
-        }
-        for &idx in &primary_indices {
-            let plan = plans[idx];
-            if !wanted.contains(plan.package_name.as_str()) {
-                continue;
-            }
-            if let Some(label) = meta.target_label(workspace_root, plan)
-                && needed.remove(&label)
-            {
-                selected.insert(idx);
-            }
-        }
-        if !needed.is_empty() {
-            let mut reason = "missing test-harness CheckPlan";
-            let mut missing = BTreeSet::new();
-            for pkg in wanted {
-                if meta.pkg_default_targets[pkg]
-                    .iter()
-                    .any(|label| needed.contains(label))
-                {
-                    reason = "missing CheckPlan for requested package";
-                    missing.insert(pkg.to_owned());
-                } else if meta.pkg_non_default_targets[pkg]
-                    .iter()
-                    .any(|label| needed.contains(label))
-                {
-                    missing.insert(pkg.to_owned());
-                }
-            }
-            return Ok(DirectOutcome::missing_plans(reason, missing));
-        }
-    } else {
-        for file in target_files {
-            let Ok(rel) = file.strip_prefix(workspace_root) else {
-                return Ok(DirectOutcome::fallback("file outside workspace"));
-            };
-            let has_inline_tests = all_targets || file_has_inline_tests(file, editor_buffers);
-            let mut matched: Vec<usize> = primary_indices
-                .iter()
-                .copied()
-                .filter(|&idx| plans[idx].sources.iter().any(|s| s.rel_path == rel))
-                .collect();
-            if matched.is_empty() {
-                // Newly added module under `<pkg>/src/` (not `src/bin/`)?
-                let owner_pkg_plans: Vec<usize> = primary_indices
-                    .iter()
-                    .copied()
-                    .filter(|&idx| {
-                        let pkg_dir = plans[idx].package_dir();
-                        if let Ok(in_pkg) = rel.strip_prefix(pkg_dir) {
-                            let mut comps = in_pkg.components();
-                            let first = comps.next().and_then(|c| c.as_os_str().to_str());
-                            let second = comps.next().and_then(|c| c.as_os_str().to_str());
-                            first == Some("src") && second != Some("bin")
-                        } else {
-                            false
-                        }
-                    })
-                    .collect();
-                if owner_pkg_plans.is_empty() {
-                    return Ok(DirectOutcome::Fallback(DiagFallback {
-                        recovery: Some(PlanRecovery::Selected),
-                        ..DiagFallback::new("unmapped file or new target")
-                    }));
-                }
-                matched = owner_pkg_plans;
-            }
-            // Keep ordinary edits narrow. A tested example always needs
-            // both modes even without an inline #[test], and a standalone
-            // integration test or bench never needs a sibling.
-            let role = |idx: usize| {
-                meta.by_source
-                    .get(&workspace_root.join(&plans[idx].crate_root))
-                    .and_then(Option::as_ref)
-            };
-            let same_target = |a: &CheckPlan, b: &CheckPlan| {
-                a.package_name == b.package_name && a.crate_root == b.crate_root
-            };
-            if !has_inline_tests {
-                // A harness is redundant only if this file is part of the
-                // ordinary compilation of the same target. Another crate
-                // including it says nothing about that compilation.
-                let ordinary: Vec<_> = matched
-                    .iter()
-                    .copied()
-                    .filter(|&idx| !plans[idx].test_profile())
-                    .collect();
-                matched.retain(|&idx| {
-                    !plans[idx].test_profile()
-                        || !role(idx).is_some_and(|r| r.paired && r.kind != "example")
-                        || !ordinary
-                            .iter()
-                            .any(|&other| same_target(plans[idx], plans[other]))
-                });
-            }
-            // A harness alone cannot cover code excluded by cfg(test).
-            let needs_pair = |idx: usize| {
-                role(idx).is_some_and(|r| {
-                    r.paired
-                        && (has_inline_tests || r.kind == "example" || plans[idx].test_profile())
-                })
-            };
-            let mut siblings = Vec::new();
-            for &idx in &matched {
-                if !needs_pair(idx) {
-                    continue;
-                }
-                let p = plans[idx];
-                let Some(sibling) = primary_indices.iter().copied().find(|&other| {
-                    let cand = plans[other];
-                    cand.test_profile() != p.test_profile() && same_target(p, cand)
-                }) else {
-                    return Ok(DirectOutcome::missing_plans(
-                        if p.test_profile() {
-                            "missing CheckPlan for requested package"
-                        } else {
-                            "missing test-harness CheckPlan"
-                        },
-                        [p.package_name.clone()],
-                    ));
-                };
-                siblings.push(sibling);
-            }
-            matched.extend(siblings);
-            for idx in matched {
-                let plan = plans[idx];
-                if meta.target_label(workspace_root, plan).is_none() {
-                    return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
-                }
-                selected.insert(idx);
-            }
+            selected.insert(idx);
         }
     }
-
+    if !needed.is_empty() {
+        let mut reason = "missing test-harness CheckPlan";
+        let mut missing = BTreeSet::new();
+        for pkg in wanted {
+            if meta.pkg_default_targets[pkg]
+                .iter()
+                .any(|label| needed.contains(label))
+            {
+                reason = "missing CheckPlan for requested package";
+                missing.insert(pkg.to_owned());
+            } else if meta.pkg_non_default_targets[pkg]
+                .iter()
+                .any(|label| needed.contains(label))
+            {
+                missing.insert(pkg.to_owned());
+            }
+        }
+        return Ok(DirectOutcome::missing_plans(reason, missing));
+    }
     if selected.is_empty() {
         return Ok(DirectOutcome::fallback("no plans matched"));
     }
@@ -9083,9 +9008,13 @@ fn try_direct_diag(
     if !any_failed {
         for f in &filter_set {
             if !covered_files.contains(f) && !errors_here.contains(f) {
-                return Ok(DirectOutcome::fallback(
-                    "requested file not covered by CheckPlan depfile",
-                ));
+                return Ok(DirectOutcome::Fallback(DiagFallback {
+                    widen: !query.dev
+                        && !workspace_all
+                        && packages.is_empty()
+                        && all_diags.is_empty(),
+                    ..DiagFallback::new("requested file not covered by CheckPlan depfile")
+                }));
             }
         }
     }
@@ -9211,7 +9140,9 @@ struct CargoCheckScope {
     by_manifest: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     pkg_dir_by_file: BTreeMap<PathBuf, PathBuf>,
     exact_target_by_file: BTreeMap<PathBuf, (OsString, &'static str, OsString)>,
-    tested_example: bool,
+    // An example with two roles, or a file shared by more than one
+    // target, cannot be covered by just the first target's flag.
+    require_all: bool,
     covered: BTreeSet<PathBuf>,
 }
 
@@ -9233,7 +9164,6 @@ struct WorkspaceMetadata {
 struct TargetRole {
     name: String,
     kind: String,
-    paired: bool,
 }
 
 /// Cargo resolves features for the selected packages together. The
@@ -9289,19 +9219,22 @@ impl Selection {
         workspace: bool,
         all_targets: bool,
         editor: &BTreeMap<PathBuf, String>,
-    ) -> Option<Self> {
+    ) -> Option<(Self, bool)> {
         let scope = CargoCheckScope::from_inventory(inventory, files);
         if workspace || !packages.is_empty() || files.is_empty() {
-            return Some(Self {
-                all: packages.is_empty(),
-                packages: packages
-                    .iter()
-                    .map(|s| Some(s.to_str()?.to_owned()))
-                    .collect::<Option<_>>()?,
-                dev: all_targets
-                    || scope.tested_example
-                    || files_need_all_targets(work, files, editor),
-            });
+            return Some((
+                Self {
+                    all: packages.is_empty(),
+                    packages: packages
+                        .iter()
+                        .map(|s| Some(s.to_str()?.to_owned()))
+                        .collect::<Option<_>>()?,
+                    dev: all_targets
+                        || scope.needs_dev_targets()
+                        || files_need_all_targets(work, files, editor),
+                },
+                false,
+            ));
         }
         let pkg_args: Vec<_> = scope
             .packages
@@ -9311,7 +9244,9 @@ impl Selection {
         let (selection, dev) = scope.initial_check_args(files, &pkg_args, editor);
         let mut result = Self::from_args(&selection)?;
         result.dev |= dev || all_targets;
-        Some(result)
+        // Only the single-package, exact root case adds target flags.
+        // --all-targets overrides that narrowing in the Cargo path.
+        Some((result, !all_targets && selection != pkg_args))
     }
 
     fn identity(
@@ -9868,7 +9803,6 @@ fn inventory_metadata(inventory: CargoInventory) -> Result<WorkspaceMetadata> {
                     .or_insert_with(|| {
                         Some(TargetRole {
                             name: t.name.replace('-', "_"),
-                            paired: t.test && !matches!(kind.as_str(), "test" | "bench"),
                             kind,
                         })
                     });
@@ -9990,60 +9924,80 @@ impl CargoCheckScope {
     fn from_inventory(inventory: &CargoInventory, files: &[PathBuf]) -> Self {
         let members = &inventory.packages;
         let mut scope = Self::default();
+        // Keep the index proportional to the request, even for workspaces
+        // with thousands of targets.
+        let mut roots: HashMap<_, _> = files.iter().map(|p| (p.as_path(), Vec::new())).collect();
         for pkg in members {
             let p = &pkg.manifest_path;
-            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            let canon = canonical_member(p).unwrap_or_else(|_| p.clone());
             scope.manifest_to_pkg.insert(canon, pkg.name.clone());
-        }
-        for file in files {
-            let owner = members
-                .iter()
-                .filter_map(|pkg| {
-                    let manifest = pkg.manifest_path.as_path();
-                    let dir = manifest.parent()?;
-                    let target = pkg.targets.iter().any(|t| t.src_path == *file);
-                    (target || file.starts_with(dir)).then_some((
-                        (target, dir.components().count()),
-                        manifest,
-                        dir,
-                        pkg.name.as_str(),
-                        &pkg.targets,
-                    ))
-                })
-                .max_by_key(|(rank, ..)| *rank);
-            if let Some((_, manifest, dir, name, targets)) = owner {
-                scope.packages.insert(OsString::from(name));
-                scope
-                    .by_manifest
-                    .entry(manifest.to_owned())
-                    .or_default()
-                    .insert(file.clone());
-                scope.pkg_dir_by_file.insert(file.clone(), dir.to_owned());
-                scope.tested_example |= targets.iter().any(|t| {
-                    t.src_path == *file && t.test && t.kind.first().is_some_and(|k| k == "example")
-                });
-                if let Some(exact) = targets.iter().find_map(|t| {
-                    if t.src_path != *file {
-                        return None;
+            if !files.is_empty() {
+                for target in &pkg.targets {
+                    // Explicit file arguments have already been resolved.
+                    // Match Cargo's spelling as well, without changing
+                    // the path that rustc must use to resolve modules.
+                    let path = &target.src_path;
+                    if let Some(hits) = roots.get_mut(path.as_path()) {
+                        hits.push((pkg, target));
+                    } else if let Ok(real) = canonical_member(path)
+                        && let Some(hits) = roots.get_mut(real.as_path())
+                    {
+                        hits.push((pkg, target));
                     }
-                    let tname = t.name.as_str();
-                    let kind = t.kind.first()?.as_str();
-                    let flag = match kind {
-                        "test" => "--test",
-                        // An example with test=true has both an ordinary
-                        // and a test compilation. --example alone checks
-                        // only the ordinary one.
-                        "example" if !t.test => "--example",
-                        "bench" => "--bench",
-                        _ => return None,
-                    };
-                    Some((OsString::from(name), flag, OsString::from(tname)))
-                }) {
-                    scope.exact_target_by_file.insert(file.clone(), exact);
                 }
             }
         }
+        for file in files {
+            if let Some(targets) = roots.get(file.as_path()).filter(|v| !v.is_empty()) {
+                for (pkg, _) in targets {
+                    scope.add_file(pkg, file);
+                }
+                let [(pkg, t)] = targets.as_slice() else {
+                    scope.require_all = true;
+                    continue;
+                };
+                let flag = match t.kind.first().map(String::as_str) {
+                    Some("test") => "--test",
+                    Some("bench") => "--bench",
+                    Some("example") if !t.test => "--example",
+                    Some("example") => {
+                        scope.require_all = true;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                scope.exact_target_by_file.insert(
+                    file.clone(),
+                    (OsString::from(&pkg.name), flag, OsString::from(&t.name)),
+                );
+            } else if let Some((_, pkg)) = members
+                .iter()
+                .filter_map(|pkg| {
+                    let dir = pkg.manifest_path.parent()?;
+                    file.starts_with(dir)
+                        .then_some((dir.components().count(), pkg))
+                })
+                .max_by_key(|(depth, _)| *depth)
+            {
+                scope.add_file(pkg, file);
+            }
+        }
         scope
+    }
+
+    fn add_file(&mut self, pkg: &MetadataPackage, file: &Path) {
+        self.packages.insert(OsString::from(&pkg.name));
+        self.by_manifest
+            .entry(pkg.manifest_path.clone())
+            .or_default()
+            .insert(file.to_owned());
+        if let Some(dir) = pkg.manifest_path.parent() {
+            self.pkg_dir_by_file.insert(file.to_owned(), dir.to_owned());
+        }
+    }
+
+    fn needs_dev_targets(&self) -> bool {
+        self.require_all || !self.exact_target_by_file.is_empty()
     }
 
     fn initial_check_args(
@@ -10052,7 +10006,7 @@ impl CargoCheckScope {
         pkg_selection: &[OsString],
         editor_buffers: &BTreeMap<PathBuf, String>,
     ) -> (Vec<OsString>, bool) {
-        if self.tested_example {
+        if self.require_all {
             return (pkg_selection.to_vec(), true);
         }
         if self.packages.len() == 1
@@ -10076,19 +10030,22 @@ impl CargoCheckScope {
             }
             return (args, false);
         }
-        let need_all = files.iter().any(|f| {
-            if let Some(pkg_dir) = self.pkg_dir_by_file.get(f)
-                && let Ok(rel) = f.strip_prefix(pkg_dir)
-                && let Some(first) = rel.components().next()
-                && matches!(
-                    first.as_os_str().to_str(),
-                    Some("tests" | "examples" | "benches")
-                )
-            {
-                return true;
-            }
-            file_has_inline_tests(f, editor_buffers)
-        });
+        // A target named in Cargo.toml can be outside tests/, examples/
+        // or benches/. Do not lose it in a mixed selection.
+        let need_all = self.needs_dev_targets()
+            || files.iter().any(|f| {
+                if let Some(pkg_dir) = self.pkg_dir_by_file.get(f)
+                    && let Ok(rel) = f.strip_prefix(pkg_dir)
+                    && let Some(first) = rel.components().next()
+                    && matches!(
+                        first.as_os_str().to_str(),
+                        Some("tests" | "examples" | "benches")
+                    )
+                {
+                    return true;
+                }
+                file_has_inline_tests(f, editor_buffers)
+            });
         (pkg_selection.to_vec(), need_all)
     }
 
@@ -10103,8 +10060,15 @@ impl CargoCheckScope {
             .pointer("/target/src_path")
             .and_then(Value::as_str)
             .map(Path::new);
-        self.covered
-            .extend(files.iter().filter(|p| Some(p.as_path()) == root).cloned());
+        if let Some(root) = root {
+            if files.contains(root) {
+                self.covered.insert(root.to_owned());
+            } else if let Ok(real) = canonical_member(root)
+                && files.contains(&real)
+            {
+                self.covered.insert(real);
+            }
+        }
         if files.iter().all(|p| self.covered.contains(p)) {
             return;
         }
@@ -10152,6 +10116,18 @@ impl CargoCheckScope {
                     };
                     if let Some(file) = needles.get(source) {
                         self.covered.insert((*file).clone());
+                    } else if !source.starts_with(b"# env-dep:")
+                        && (source.starts_with(b"/proc/self/cwd/")
+                            || source
+                                .split(|&c| c == b'/')
+                                .any(|part| matches!(part, b"." | b"..")))
+                        && let Ok(resolved) = fs::canonicalize(depfile_path(source, workspace))
+                        && files.contains(&resolved)
+                    {
+                        // A module loaded through #[path] can retain ../
+                        // in the depfile. Resolve it on disk, since simply
+                        // dropping the previous component can cross a link.
+                        self.covered.insert(resolved);
                     }
                 }
             }
@@ -10420,7 +10396,6 @@ fn run_cargo_diag(
     manifest_path: Option<&Path>,
     full_scope: bool,
     want_all_targets: bool,
-    force_all_targets: bool,
     recovery: Option<&PlanRecovery>,
     want_clippy: bool,
     want_no_deps: bool,
@@ -10481,9 +10456,10 @@ fn run_cargo_diag(
             .map(|inv| CargoCheckScope::from_inventory(inv, target_files));
         let files_need_all = files_need_all_targets(workspace_root, target_files, editor_buffers);
         let use_all_targets = want_all_targets
-            || force_all_targets
             || files_need_all
-            || scope.as_ref().is_some_and(|s| s.tested_example);
+            || scope
+                .as_ref()
+                .is_some_and(CargoCheckScope::needs_dev_targets);
         let missing = recovery.map_or_else(Vec::new, |recovery| {
             if explicit_packages.is_empty() {
                 recovery.names(
@@ -10620,7 +10596,7 @@ fn run_cargo_diag(
                 .iter()
                 .flat_map(|p| [OsString::from("-p"), p.clone()])
                 .collect();
-            let (first_sel, first_all) = if want_all_targets || force_all_targets {
+            let (first_sel, first_all) = if want_all_targets {
                 (pkg_selection.clone(), true)
             } else {
                 scope.initial_check_args(target_files, &pkg_selection, editor_buffers)
@@ -10934,23 +10910,36 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             store.count("diag_fb_forced", 1);
             None
         } else {
-            match try_direct_diag(
-                &mut store,
-                &workspace_root,
-                &canon_cwd,
-                manifest_path.as_deref(),
-                &target_files,
-                &packages,
-                workspace_all,
-                all_targets,
-                want_clippy,
-                want_no_deps,
-                &extra_args,
-                max_sev,
-                &budget,
-                &editor_buffers,
-                editor_overlay.as_ref(),
-            )? {
+            let mut check = |all_targets| {
+                try_direct_diag(
+                    &mut store,
+                    &workspace_root,
+                    &canon_cwd,
+                    manifest_path.as_deref(),
+                    &target_files,
+                    &packages,
+                    workspace_all,
+                    all_targets,
+                    want_clippy,
+                    want_no_deps,
+                    &extra_args,
+                    max_sev,
+                    &budget,
+                    &editor_buffers,
+                    editor_overlay.as_ref(),
+                )
+            };
+            let mut result = check(all_targets)?;
+            if let DirectOutcome::Fallback(fallback) = &result
+                && fallback.widen
+            {
+                // Match Cargo's file coverage retry. A module can be
+                // included behind cfg(test) in its parent without any
+                // test attribute in the requested file itself.
+                crate::command::log("diag", "checking other targets for uncovered files");
+                result = check(true)?;
+            }
+            match result {
                 complete @ DirectOutcome::Complete(_) => return Ok(complete),
                 skipped @ DirectOutcome::Fallback(_) if no_fallback => return Ok(skipped),
                 DirectOutcome::Fallback(fallback) => {
@@ -10971,10 +10960,9 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             "{decision} before_cargo_ms={}",
             started.elapsed().as_millis()
         ));
-        let force_all_targets = matches!(
-            fallback.as_ref().map(|f| f.reason),
-            Some("missing upstream workspace CheckPlan" | "missing test-harness CheckPlan")
-        ) && (all_targets || (packages.is_empty() && !workspace_all));
+        // Learning a missing plan does not change which targets were
+        // requested. Use the same initial choice as a cold check and
+        // widen it only if Cargo didn't cover the requested files.
         pending_fallback = fallback;
         let mut res = run_cargo_diag(
             &mut store,
@@ -10985,7 +10973,6 @@ pub fn cli_diag(args: &[OsString]) -> Result<i32> {
             manifest_path.as_deref(),
             force_check || workspace_all,
             all_targets,
-            force_all_targets,
             pending_fallback.as_ref().and_then(|f| f.recovery.as_ref()),
             want_clippy,
             want_no_deps,

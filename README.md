@@ -6,6 +6,16 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## File diagnostics and repeated focused tests in 0.22.138
+
+If a passing file diagnostic was your only check of a source shared between targets, repeat it. Older versions could miss an error in another target. For an ordinary file Jato now checks the package's library and binaries as Cargo would. It still limits a request for a specific integration test, example or bench to that target where Cargo allows it. Use `--all-targets` for the full package.
+
+Jato matches a target through a symlink or a custom path in `Cargo.toml`. When a request mixes a named test, example or bench with an ordinary file or package, Jato includes the development targets. If several targets share one source as their root, Jato checks them all.
+
+If a successful check misses a requested file, Jato tries the other targets. This can happen when a parent module loads the file only for tests. A warm check can make this second attempt directly, even with `--no-fallback`.
+
+When a focused test asks for the same compiled program again, Jato can reuse the copy left in its private test directory. It checks the inputs, the cached files and the existing copy before reusing it. Changes, extra files or a busy directory still take the ordinary restore or compilation path. This saves a file copy even with `JATO_CACHE_TESTS=0`, which runs the test every time.
+
 ## Package selection for diagnostics in 0.22.137
 
 If you relied on a direct `jato diag` after switching between workspace and package checks, enabling development dependencies, or compiling a test harness alone, repeat the check. A sibling package could have enabled extra features, and a test build could have disabled code or assertions that ordinary builds check.
