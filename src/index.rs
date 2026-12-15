@@ -338,7 +338,7 @@ impl Drop for WriterTiming {
         }
         if let Some((variants, capacity)) = &self.removals {
             let detail = format!(
-                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={}",
+                "operation={} variants_us={} trimmed={} capacity_us={} evicted={} pending={} contended={} unlinks={} unlink_us={} deferred_closes={} close_us={} max_entry_unlinks={} evict_rows={} evict_extra_rows={} evict_extended={} evict_extra_entries={}",
                 self.operation,
                 variants.elapsed.as_micros(),
                 variants.entries,
@@ -354,6 +354,19 @@ impl Drop for WriterTiming {
                 (variants.unlink_time + capacity.unlink_time).as_micros(),
                 self.deferred_closes,
                 self.close_time.as_micros(),
+                if self.committed {
+                    variants.max_entry_unlinks.max(capacity.max_entry_unlinks)
+                } else {
+                    0
+                },
+                capacity.evict_rows,
+                capacity.evict_extra_rows,
+                capacity.evict_extended,
+                if self.committed {
+                    capacity.evict_extra_entries
+                } else {
+                    0
+                },
             );
             crate::command::log("index-trim", &detail);
             if slow {
@@ -550,6 +563,13 @@ impl<'env> WriteGuard<'env> {
                 );
                 count(Counter::index_transferred, variants.transferred);
                 count(Counter::index_unlinks, variants.unlinks + capacity.unlinks);
+                count(Counter::index_evict_rows, capacity.evict_rows);
+                count(Counter::index_evict_extra_rows, capacity.evict_extra_rows);
+                count(Counter::index_evict_extended, capacity.evict_extended);
+                count(
+                    Counter::index_evict_extra_entries,
+                    capacity.evict_extra_entries,
+                );
                 micros(Counter::index_unlink_us, unlink);
                 micros(Counter::index_close_us, timing.close_time);
             }
@@ -1564,6 +1584,11 @@ pub struct Removals {
     pub force_sync: bool,
     elapsed: Duration,
     unlinks: u64,
+    max_entry_unlinks: u64,
+    evict_rows: u64,
+    evict_extra_rows: u64,
+    evict_extended: u64,
+    evict_extra_entries: u64,
     transferred: u64,
     link_time: Duration,
     unlink_time: Duration,
@@ -1588,6 +1613,7 @@ impl Removals {
         key: &Digest,
         transferred: impl FnMut(&Digest) -> bool,
     ) -> Result<bool> {
+        let before = self.unlinks;
         let removed = remove_entry(
             rw,
             tables,
@@ -1606,6 +1632,7 @@ impl Removals {
                 Ok(())
             },
         )?;
+        self.max_entry_unlinks = self.max_entry_unlinks.max(self.unlinks - before);
         self.entries += u64::from(removed);
         Ok(removed)
     }
@@ -1761,10 +1788,33 @@ impl PendingLinks {
 const EVICT_BATCH: usize = 64;
 const EVICT_UNLINKS: u64 = 64;
 
+#[cfg(test)]
+fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(Digest, Digest)>> {
+    Ok(
+        scan_eviction_batch(rw, tables, now_us, &mut Removals::default())?
+            .into_iter()
+            .map(|row| (row.key, row.recipe))
+            .collect(),
+    )
+}
+
+struct EvictionCandidate {
+    key: Digest,
+    recipe: Digest,
+    extra: bool,
+}
+
 // Score the oldest window in place. Only the selected entries need
 // owned keys after the transaction becomes writable again.
-fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(Digest, Digest)>> {
+fn scan_eviction_batch(
+    rw: &RwTxn<'_>,
+    tables: &Tables,
+    now_us: i64,
+    stats: &mut Removals,
+) -> Result<Vec<EvictionCandidate>> {
     const EVICT_WINDOW: usize = 2048;
+    const MAX_WINDOW: usize = 4 * EVICT_WINDOW;
+    const COMPACT: u64 = 64 << 10;
     // Maximum cost-density protection bonus (+24 hours) for compact, high-value
     // shared crates, tiny C/asm tool objects, and whole-build manifests.
     const MAX_DENSITY_BONUS_US: i64 = 86_400_000_000;
@@ -1774,8 +1824,9 @@ fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(D
     let cutoff = now_us - 60_000_000;
 
     let mut cur = rw.scan(tables.entries_by_lru)?;
-    let mut batch = BinaryHeap::<(i64, u64, &[u8])>::with_capacity(EVICT_BATCH);
-    let mut examined = 0;
+    let mut batch = BinaryHeap::<(i64, u64, &[u8], bool)>::with_capacity(EVICT_BATCH);
+    let mut examined: usize = 0;
+    let mut extra_lists = EVICT_BATCH;
     let mut item = cur.first()?;
     while let Some((k, v)) = item {
         if k.len() == 16 && (v.len() == 72 || v.len() == 80) {
@@ -1788,7 +1839,7 @@ fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(D
             if batch.len() == EVICT_BATCH
                 && batch
                     .peek()
-                    .is_some_and(|&(score, last, _)| (entry_used, id) >= (score, last))
+                    .is_some_and(|&(score, last, ..)| (entry_used, id) >= (score, last))
             {
                 break;
             }
@@ -1803,9 +1854,19 @@ fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(D
                 let cost_ms = i64::from_le_bytes(v[64..72].try_into().unwrap());
                 let stored_bytes = if v.len() == 80 {
                     u64::from_le_bytes(v[72..80].try_into().unwrap())
+                } else if examined >= EVICT_WINDOW {
+                    break;
                 } else {
                     entry_stored_bytes(rw, tables, id)?
                 };
+                // Keep the extra scan sequential apart from at most
+                // one batch of output-list probes for legacy charges.
+                if examined >= EVICT_WINDOW && stored_bytes >= (64 << 20) {
+                    if extra_lists == 0 {
+                        break;
+                    }
+                    extra_lists -= 1;
+                }
                 // Legacy whole-build manifests stored the sum of all shared
                 // refcounted outputs (>= 64 outputs, often multi-GiB) in
                 // `entries_by_lru`. Removing a whole-build manifest frees only its
@@ -1835,23 +1896,54 @@ fn eviction_batch(rw: &RwTxn<'_>, tables: &Tables, now_us: i64) -> Result<Vec<(D
                 entry_used.saturating_add(bonus)
             };
             if batch.len() < EVICT_BATCH {
-                batch.push((score, id, v));
+                batch.push((score, id, v, false));
             } else if let Some(mut worst) = batch.peek_mut()
                 && (score, id) < (worst.0, worst.1)
             {
-                *worst = (score, id, v);
+                *worst = (score, id, v, examined >= EVICT_WINDOW);
             }
             examined += 1;
-            if examined == EVICT_WINDOW {
-                break;
+            if examined.is_multiple_of(EVICT_WINDOW) {
+                // A burst of small recordings can crowd every large
+                // object out of the first window. Keep scoring when at
+                // least an eighth of the victims would free little, up
+                // to three more windows and the same 64 removals.
+                if examined == MAX_WINDOW
+                    || batch
+                        .iter()
+                        .filter(|(_, _, row, _)| {
+                            row.len() == 80
+                                && u64::from_le_bytes(row[72..80].try_into().unwrap()) < COMPACT
+                        })
+                        .nth(EVICT_BATCH / 8 - 1)
+                        .is_none()
+                {
+                    break;
+                }
+                // Stay with one window if the average entry is small too.
+                if examined == EVICT_WINDOW {
+                    let count = get_counter_rw(rw, tables, b"_entry_count")?.max(0) as u64;
+                    if count <= EVICT_WINDOW as u64
+                        || usage_rw(rw, tables)? <= count.saturating_mul(COMPACT)
+                    {
+                        break;
+                    }
+                }
             }
         }
         item = cur.next()?;
     }
+    stats.evict_rows += examined as u64;
+    stats.evict_extra_rows += examined.saturating_sub(EVICT_WINDOW) as u64;
+    stats.evict_extended += u64::from(examined > EVICT_WINDOW);
     Ok(batch
         .into_sorted_vec()
         .into_iter()
-        .map(|(_, _, v)| (v[..32].try_into().unwrap(), v[32..64].try_into().unwrap()))
+        .map(|(_, _, v, extra)| EvictionCandidate {
+            key: v[..32].try_into().unwrap(),
+            recipe: v[32..64].try_into().unwrap(),
+            extra,
+        })
         .collect())
 }
 
@@ -1883,9 +1975,9 @@ pub fn evict_entries(
     let before = used;
     result.by_kind = Some(Box::default());
     while used > effective_target {
-        let window = eviction_batch(rw, tables, now_us)?;
+        let window = scan_eviction_batch(rw, tables, now_us, &mut result)?;
         let mut removed_any = false;
-        for (key, recipe) in window {
+        for EvictionCandidate { key, recipe, extra } in window {
             put_reason(
                 rw,
                 tables,
@@ -1894,6 +1986,7 @@ pub fn evict_entries(
                 "a prior result was evicted for cache capacity",
             )?;
             if result.remove(rw, tables, dir, &key, |_| false)? {
+                result.evict_extra_entries += u64::from(extra);
                 put_evicted_key(rw, tables, &key, now_us)?;
                 removed_any = true;
             }
@@ -2178,15 +2271,18 @@ mod tests {
             false,
         )?;
         assert_eq!((trim.entries, trim.unlinks), (2, 2 * EVICT_UNLINKS));
+        assert_eq!(trim.max_entry_unlinks, EVICT_UNLINKS);
         assert!(!trim.pending);
         // Reducing the budget still requires two complete entries now.
         let trim = evict_entries(&mut rw, &tables, dir, cost + 8, 0, 11, true)?;
         assert_eq!((trim.entries, trim.unlinks), (2, 2 * EVICT_UNLINKS));
+        assert_eq!(trim.max_entry_unlinks, EVICT_UNLINKS);
         assert!(trim.pending);
         assert_eq!(usage_rw(&rw, &tables)?, cost + 8);
         // An explicit prune must reach zero, including the shared file.
         let trim = evict_entries(&mut rw, &tables, dir, 0, 0, 12, true)?;
         assert_eq!((trim.entries, trim.unlinks), (1, EVICT_UNLINKS + 1));
+        assert_eq!(trim.max_entry_unlinks, EVICT_UNLINKS + 1);
         assert!(!trim.pending);
         assert_eq!(usage_rw(&rw, &tables)?, 0);
         assert_eq!(rw.entries(tables.objects)?, 0);
@@ -2301,6 +2397,155 @@ mod tests {
         }
         put(&mut rw, 2049, 3_000_000, 1, 1 << 20)?;
         assert_eq!(ids(&rw)?, (2..=65).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn an_extended_scan_counts_only_entries_actually_evicted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, tables) = open_index(dir)?;
+        let mut rw = env.begin_rw()?;
+        let object_bytes = 96 << 20;
+        let key = |i: u64| *blake3::hash(&i.to_be_bytes()).as_bytes();
+        for i in 0..2051 {
+            let digest = key(i);
+            let used = if i == 2050 { 99_000_000 } else { 1 };
+            let id = insert_entry(&mut rw, &tables, &digest, &digest, used, 1, &[], &[])?;
+            if i >= 2048 {
+                let mut new = NewObjects::default();
+                new.insert(&mut rw, &tables, &digest, object_bytes, object_bytes, false)?;
+                let links = new
+                    .link_entry_outputs(&mut rw, &tables, id, &digest)?
+                    .unwrap();
+                assert_eq!(
+                    links
+                        .trim_recipe_variants(&mut rw, &tables, dir, &digest, 1, None)?
+                        .entries,
+                    0
+                );
+                set_entry_lru_bytes(
+                    &mut rw,
+                    &tables,
+                    id,
+                    &digest,
+                    &digest,
+                    used,
+                    1,
+                    object_bytes,
+                )?;
+            }
+        }
+        let total = 2051 * ENTRY_OVERHEAD + 3 * object_bytes;
+        add_counter(&mut rw, &tables, b"bytes", total as i64)?;
+        let limit = total - 1;
+        let trim = evict_entries(&mut rw, &tables, dir, limit, limit, 100_000_000, true)?;
+        assert_eq!(
+            (trim.entries, trim.evict_extra_entries, trim.evict_extended),
+            (1, 1, 1)
+        );
+        assert_eq!((trim.evict_rows, trim.evict_extra_rows), (2050, 2));
+        assert_eq!(trim.max_entry_unlinks, 1);
+        assert_eq!(
+            usage_rw(&rw, &tables)?,
+            total - ENTRY_OVERHEAD - object_bytes
+        );
+        assert!(rw.exists(tables.entries, &key(0))?);
+        assert!(!rw.exists(tables.entries, &key(2048))?);
+        assert!(rw.exists(tables.entries, &key(2049))?);
+        assert!(rw.exists(tables.entries, &key(2050))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_compact_eviction_batch_competes_beyond_the_first_window_but_stays_bounded() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (env, tables) = open_index(tmp.path())?;
+        let mut rw = env.begin_rw()?;
+        let put = |rw: &mut RwTxn<'_>, id: u64, used, bytes| {
+            let key = *blake3::hash(&id.to_be_bytes()).as_bytes();
+            rw.put(
+                tables.entries_by_lru,
+                &lru_idx_key(used, id),
+                &lru_idx_val(&key, &[0; 32], 100, bytes),
+            )?;
+            Ok::<_, anyhow::Error>(key)
+        };
+        let batch = |rw: &RwTxn<'_>| -> Result<Vec<_>> {
+            Ok(eviction_batch(rw, &tables, 100_000_000)?
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect())
+        };
+        let mut first = vec![];
+        for id in 0..8192 {
+            let key = put(&mut rw, id, 1, 8192)?;
+            if id < 64 {
+                first.push(key);
+            }
+        }
+        put(&mut rw, 8192, 2, 16 << 20)?;
+        assert_eq!(batch(&rw)?, first);
+        let last = put(&mut rw, 8191, 1, 8 << 20)?;
+        add_counter(&mut rw, &tables, b"_entry_count", 8193)?;
+        add_counter(&mut rw, &tables, b"bytes", 88 << 20)?;
+        // The key at the end of the fourth window competes only
+        // if the rest of the cache is large enough to warrant a scan.
+        assert_eq!(batch(&rw)?, first);
+        add_counter(&mut rw, &tables, b"bytes", 1 << 30)?;
+        first.pop();
+        first.insert(0, last);
+        assert_eq!(batch(&rw)?, first);
+        let mut stats = Removals::default();
+        let scanned = scan_eviction_batch(&rw, &tables, 100_000_000, &mut stats)?;
+        assert!(scanned[0].extra);
+        assert!(scanned[1..].iter().all(|row| !row.extra));
+        assert_eq!(
+            (
+                stats.evict_rows,
+                stats.evict_extra_rows,
+                stats.evict_extended
+            ),
+            (8192, 6144, 1)
+        );
+        let second = put(&mut rw, 3000, 1, 16 << 20)?;
+        first.pop();
+        first.insert(0, second);
+        assert_eq!(batch(&rw)?, first);
+        // Enough larger candidates in the second window let us
+        // stop even when there are still seven compact results.
+        let middle = (3001..=3056)
+            .map(|id| put(&mut rw, id, 1, 16 << 20))
+            .collect::<Result<Vec<_>>>()?;
+        let chosen = batch(&rw)?;
+        assert_eq!(chosen[0], second);
+        assert_eq!(&chosen[1..57], &middle);
+        assert_eq!(&chosen[57..], &first[2..9]);
+        assert!(!chosen.contains(&last));
+        let mut stats = Removals::default();
+        let scanned = scan_eviction_batch(&rw, &tables, 100_000_000, &mut stats)?;
+        assert_eq!(scanned.iter().filter(|row| row.extra).count(), 57);
+        assert_eq!(
+            (
+                stats.evict_rows,
+                stats.evict_extra_rows,
+                stats.evict_extended
+            ),
+            (4096, 2048, 1)
+        );
+
+        // Ignore the 65th expensive output-list probe and anything
+        // beyond it. These large entries cost more than the compact ones.
+        for id in 2048..=2112 {
+            rw.put(
+                tables.entries_by_lru,
+                &lru_idx_key(1, id),
+                &lru_idx_val(&[0xff; 32], &[0; 32], i64::MAX, 128 << 20),
+            )?;
+        }
+        let chosen = batch(&rw)?;
+        assert_eq!(&chosen[..62], &first[2..]);
+        assert!(!chosen.contains(&second));
         Ok(())
     }
 

@@ -227,6 +227,10 @@ counters! {
     tool_declined_other,
     index_publish_joined,
     index_publish_retry,
+    index_evict_rows,
+    index_evict_extra_rows,
+    index_evict_extended,
+    index_evict_extra_entries,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -1403,6 +1407,12 @@ mod tests {
         assert_eq!(counter_slot("index_reason_batched"), Some(149));
         assert_eq!(counter_slot("tool_declined_incomplete"), Some(150));
         assert_eq!(counter_slot("tool_declined_other"), Some(156));
+        assert_eq!(counter_slot("index_publish_joined"), Some(157));
+        assert_eq!(counter_slot("index_publish_retry"), Some(158));
+        assert_eq!(counter_slot("index_evict_rows"), Some(159));
+        assert_eq!(counter_slot("index_evict_extra_rows"), Some(160));
+        assert_eq!(counter_slot("index_evict_extended"), Some(161));
+        assert_eq!(counter_slot("index_evict_extra_entries"), Some(162));
         assert_eq!(
             &WRITERS[..16],
             &[

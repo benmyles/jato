@@ -397,14 +397,83 @@ pub struct Difference {
     pub entries: bool,
 }
 
-/// How an input differs from what was recorded, in the two ways that
-/// leave it the kind of thing it was.
+/// Only Contents and Entries allow a build to continue as an edit.
+/// Keep the other reasons separate for tracing compiler misses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Changed {
     Contents,
     Entries,
+    Links,
+    Permissions,
+    LinkTarget,
+    Added,
+    Removed,
     Otherwise,
 }
+
+/// The path in the usual explanation can contain arbitrary text. A trace
+/// collector can retain this line using only a fixed vocabulary instead.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InputMismatch {
+    root: u8,
+    kind: &'static str,
+    change: Changed,
+}
+
+impl InputMismatch {
+    fn new(input: &Input, change: Changed) -> Self {
+        let kind = if matches!(input.state, State::Dir(..)) {
+            "directory"
+        } else {
+            match input.path.extension().and_then(OsStr::to_str) {
+                Some("rmeta") => "rmeta",
+                Some("rlib") => "rlib",
+                Some("rs") => "rs",
+                Some("so") => "so",
+                Some("a") => "a",
+                Some("o") => "o",
+                Some("d") => "d",
+                Some("dwo") => "dwo",
+                Some("h") => "h",
+                Some("c") => "c",
+                Some("toml") => "toml",
+                _ => "other",
+            }
+        };
+        Self {
+            root: input.root,
+            kind,
+            change,
+        }
+    }
+}
+
+impl std::fmt::Display for InputMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let root = match self.root {
+            crate::roots::WORK => "workspace",
+            crate::roots::TARGET => "target",
+            _ => "absolute",
+        };
+        let change = match self.change {
+            Changed::Contents => "contents",
+            Changed::Entries => "entries",
+            Changed::Links => "hard_links",
+            Changed::Permissions => "permissions",
+            Changed::LinkTarget => "symlink",
+            Changed::Added => "added",
+            Changed::Removed => "removed",
+            Changed::Otherwise => "other",
+        };
+        write!(
+            f,
+            "input mismatch root={root} kind={} change={change}",
+            self.kind
+        )
+    }
+}
+
+type HoldResult = Result<(), (String, Option<InputMismatch>)>;
 
 /// A program the build ran from its target directory, a build script,
 /// with what it and everything it started examined of the build's own
@@ -1534,7 +1603,11 @@ impl Manifest {
     /// Whether everything this manifest records holds here. An error says
     /// what does not.
     pub fn holds(&self, here: &mut Here<'_>, store: &mut Store) -> Result<(), String> {
-        self.settled(here)?;
+        self.holds_detailed(here, store).map_err(|(why, _)| why)
+    }
+
+    pub(crate) fn holds_detailed(&self, here: &mut Here<'_>, store: &mut Store) -> HoldResult {
+        self.settled(here).map_err(|why| (why, None))?;
         // Large manifests benefit from parallel stat + lock-free mmap stamp
         // lookups across up to 24 worker threads (WORK checked first so edits
         // fail fast without touching TARGET or ABSOLUTE).
@@ -1549,7 +1622,7 @@ impl Manifest {
             .chain(by_root(crate::roots::ABSOLUTE));
         for input in ordered {
             self.as_recorded(input, here, store)
-                .map_err(|(why, _)| why)?;
+                .map_err(|(why, change)| (why, Some(InputMismatch::new(input, change))))?;
         }
         Ok(())
     }
@@ -1629,7 +1702,7 @@ impl Manifest {
     /// Parallel input check for large manifests. Checks `WORK` inputs first so
     /// workspace edits fail fast without touching `TARGET` or `ABSOLUTE`,
     /// probing the lock-free mmap `StampCache` directly from every worker.
-    fn holds_parallel(&self, here: &mut Here<'_>, store: &mut Store) -> Result<(), String> {
+    fn holds_parallel(&self, here: &mut Here<'_>, store: &mut Store) -> HoldResult {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let dir_own = self.index_dir_own();
         let mut work_wave: Vec<usize> = Vec::new();
@@ -1650,7 +1723,6 @@ impl Manifest {
             .map_or(4, |n| n.get())
             .clamp(2, 24);
         let dir_own_ref = &dir_own;
-        let mut wave_offset = 0usize;
         for wave in [&work_wave, &rest_wave] {
             if wave.is_empty() {
                 continue;
@@ -1662,12 +1734,12 @@ impl Manifest {
             let next = AtomicUsize::new(0);
             let failed = AtomicBool::new(false);
             let chunk = 64usize;
-            type Lane = (Option<(usize, String)>, u64);
+            type Lane = (Option<(usize, String, Changed)>, u64);
             let lanes: Vec<Lane> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..threads.min(wave.len().div_ceil(chunk)))
                     .map(|_| {
                         scope.spawn(|| {
-                            let mut err: Option<(usize, String)> = None;
+                            let mut err = None;
                             let mut hashed = 0u64;
                             let mut path_buf = PathBuf::with_capacity(256);
                             loop {
@@ -1696,9 +1768,9 @@ impl Manifest {
                                         &mut hashed,
                                     ) {
                                         Ok(()) => (),
-                                        Err((why, _)) => {
+                                        Err((why, change)) => {
                                             failed.store(true, Ordering::Relaxed);
-                                            err = Some((wave_offset + pos, why));
+                                            err = Some((pos, why, change));
                                             break;
                                         }
                                     }
@@ -1710,24 +1782,26 @@ impl Manifest {
                     .collect();
                 crate::parallel::join_all(handles)
             })
-            .ok_or("an input verification worker failed")?;
-            let mut first_err: Option<(usize, String)> = None;
+            .ok_or_else(|| ("an input verification worker failed".to_owned(), None))?;
+            let mut first_err: Option<(usize, String, Changed)> = None;
             let mut hashed_bytes = 0u64;
             for (err, hashed) in lanes {
                 hashed_bytes += hashed;
-                if let Some((pos, why)) = err
-                    && first_err.as_ref().is_none_or(|(p, _)| pos < *p)
+                if let Some((pos, why, change)) = err
+                    && first_err.as_ref().is_none_or(|(p, ..)| pos < *p)
                 {
-                    first_err = Some((pos, why));
+                    first_err = Some((pos, why, change));
                 }
             }
             if hashed_bytes > 0 {
                 store.count("hashed_bytes", hashed_bytes);
             }
-            if let Some((_, why)) = first_err {
-                return Err(why);
+            if let Some((pos, why, change)) = first_err {
+                return Err((
+                    why,
+                    Some(InputMismatch::new(&self.inputs[wave[pos]], change)),
+                ));
             }
-            wave_offset += wave.len();
         }
         Ok(())
     }
@@ -2073,10 +2147,16 @@ impl Manifest {
         };
         if seen.link != input.link {
             push_seen(seen);
-            return other(format!("{} is a different link", path.display()));
+            return Err((
+                format!("{} is a different link", path.display()),
+                Changed::LinkTarget,
+            ));
         }
         if seen.shared_script_file(input, self) {
-            return other(format!("{} has multiple hard links", path.display()));
+            return Err((
+                format!("{} has multiple hard links", path.display()),
+                Changed::Links,
+            ));
         }
         let changed = || format!("{} changed", path.display());
         match (&input.state, seen.kind) {
@@ -2102,19 +2182,22 @@ impl Manifest {
                     }
                 }
                 push_seen(seen);
-                other(format!("{} now exists", path.display()))
+                Err((format!("{} now exists", path.display()), Changed::Added))
             }
             (State::Absent | State::RequiresAbsence, _) => {
                 push_seen(seen);
-                other(format!("{} now exists", path.display()))
+                Err((format!("{} now exists", path.display()), Changed::Added))
             }
             (_, Kind::Absent) => {
                 push_seen(seen);
-                other(format!("{} is gone", path.display()))
+                Err((format!("{} is gone", path.display()), Changed::Removed))
             }
             (State::Dir(_, dir), Kind::Dir) if seen.mode != dir.mode => {
                 push_seen(seen);
-                other(format!("{} changed permissions", path.display()))
+                Err((
+                    format!("{} changed permissions", path.display()),
+                    Changed::Permissions,
+                ))
             }
             (State::Dir(None, _), Kind::Dir) => {
                 push_seen(seen);
@@ -2146,10 +2229,16 @@ impl Manifest {
                 Kind::File,
             ) => {
                 if seen.links != *links {
-                    return other(format!("the hard-link count of {} changed", path.display()));
+                    return Err((
+                        format!("the hard-link count of {} changed", path.display()),
+                        Changed::Links,
+                    ));
                 }
                 if seen.mode != *mode {
-                    return other(format!("the permissions of {} changed", path.display()));
+                    return Err((
+                        format!("the permissions of {} changed", path.display()),
+                        Changed::Permissions,
+                    ));
                 }
                 if matches!(input.state, State::Update(..)) && !updatable(path) {
                     return other(format!(
@@ -2666,10 +2755,16 @@ impl Manifest {
             Err(e) => return other(format!("{} cannot be examined: {e}", path.display())),
         };
         if seen.link != input.link {
-            return other(format!("{} is a different link", path.display()));
+            return Err((
+                format!("{} is a different link", path.display()),
+                Changed::LinkTarget,
+            ));
         }
         if seen.shared_script_file(input, self) {
-            return other(format!("{} has multiple hard links", path.display()));
+            return Err((
+                format!("{} has multiple hard links", path.display()),
+                Changed::Links,
+            ));
         }
         let changed = || format!("{} changed", path.display());
         match (&input.state, seen.kind) {
@@ -2684,15 +2779,16 @@ impl Manifest {
                 {
                     return Ok(());
                 }
-                other(format!("{} now exists", path.display()))
+                Err((format!("{} now exists", path.display()), Changed::Added))
             }
             (State::Absent | State::RequiresAbsence, _) => {
-                other(format!("{} now exists", path.display()))
+                Err((format!("{} now exists", path.display()), Changed::Added))
             }
-            (_, Kind::Absent) => other(format!("{} is gone", path.display())),
-            (State::Dir(_, dir), Kind::Dir) if seen.mode != dir.mode => {
-                other(format!("{} changed permissions", path.display()))
-            }
+            (_, Kind::Absent) => Err((format!("{} is gone", path.display()), Changed::Removed)),
+            (State::Dir(_, dir), Kind::Dir) if seen.mode != dir.mode => Err((
+                format!("{} changed permissions", path.display()),
+                Changed::Permissions,
+            )),
             (State::Dir(None, _), Kind::Dir) => Ok(()),
             (State::Dir(Some(recorded), _), Kind::Dir) => {
                 let outputs = self
@@ -2716,10 +2812,16 @@ impl Manifest {
                 Kind::File,
             ) => {
                 if seen.links != *links {
-                    return other(format!("the hard-link count of {} changed", path.display()));
+                    return Err((
+                        format!("the hard-link count of {} changed", path.display()),
+                        Changed::Links,
+                    ));
                 }
                 if seen.mode != *mode {
-                    return other(format!("the permissions of {} changed", path.display()));
+                    return Err((
+                        format!("the permissions of {} changed", path.display()),
+                        Changed::Permissions,
+                    ));
                 }
                 if matches!(input.state, State::Update(..)) && !updatable(&path) {
                     return other(format!(
@@ -2780,6 +2882,55 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_mismatch_trace_agrees_across_lookup_paths_and_hides_names() {
+        use crate::roots::{Root, TARGET};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("private");
+        fs::create_dir(&target).unwrap();
+        let name = "private-name.rmeta";
+        let file = target.join(name);
+        fs::write(&file, b"observed").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let roots = Roots {
+            work: None,
+            target: Some(Root::at(target)),
+        };
+        let env = Env::new();
+        let here = || Here::new(&roots, &env, &[], None, false);
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        let mut manifest = Manifest::default();
+        manifest.inputs.push(Input {
+            root: TARGET,
+            path: name.into(),
+            link: None,
+            state: State::File([0; 32], 0o644, 1),
+        });
+        let mut check = |expected: &str| {
+            for (_, detail) in [
+                manifest
+                    .holds_detailed(&mut here(), &mut store)
+                    .unwrap_err(),
+                manifest
+                    .holds_parallel(&mut here(), &mut store)
+                    .unwrap_err(),
+            ] {
+                assert_eq!(
+                    detail.unwrap().to_string(),
+                    format!("input mismatch root=target kind=rmeta change={expected}")
+                );
+            }
+        };
+        check("contents");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o744)).unwrap();
+        check("permissions");
+        fs::hard_link(&file, temp.path().join("second")).unwrap();
+        check("hard_links");
+        fs::remove_file(&file).unwrap();
+        check("removed");
+    }
 
     #[test]
     fn parallel_listings_match_serial_checks_and_notice_new_siblings() {

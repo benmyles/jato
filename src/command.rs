@@ -1698,6 +1698,7 @@ fn search(
     );
     here.compiler = job.scope == Scope::Unit;
     let mut nearest = None;
+    let mut input_mismatch = None;
     // Taken before anything is looked at: a source edited while a build
     // is being put back is newer than the build.
     let time = if tree {
@@ -1777,8 +1778,11 @@ fn search(
             None
         };
         let asked = Instant::now();
-        if let Err(why) = manifest.holds(&mut here, store) {
-            nearest.get_or_insert(why);
+        if let Err((why, detail)) = manifest.holds_detailed(&mut here, store) {
+            if nearest.is_none() {
+                nearest = Some(why);
+                input_mismatch = detail;
+            }
             if tree
                 && idx < NEAR
                 && let Some(c) = cache.as_deref_mut()
@@ -1871,6 +1875,9 @@ fn search(
         c.seen = here.into_seen();
     }
     let why = nearest.unwrap_or_else(|| "recorded output unavailable".into());
+    if let Some(detail) = input_mismatch {
+        log(job.name(), detail);
+    }
     if tree {
         let pins = if skipped_pins > 0 {
             format!(", skipped_pinned={skipped_pins}")

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- [x] Look past clusters of compact entries while bounding scored rows and probes. Test ties, fresh entries, the hard limit and actual removals.
+- [x] Report the largest number of unlink attempts from one entry and count extended scans and their evictions.
+- [x] Distinguish changes in source, metadata and link counts without exposing the file name in the new fields. Cover serial checks, parallel checks and a later hit.
+- [ ] Compare extra candidates scored with extra entries evicted under sustained publishing. Check the effect on small entries requested again within an hour and on time spent holding the writer.
+
+
+
 - [x] Recheck declared variables supplied by Cargo configuration on a warm target and after switching commands.
 - [x] Separate the caller’s search paths from Cargo’s additions when learning a plan from a compiler-only build.
 - [x] Keep command-line configuration, feature switches and alternate profiles out of plain diagnostic plans.

@@ -6,6 +6,14 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Eviction and compiler misses in 0.22.136
+
+After a burst of small entries, Jato can look beyond the oldest 2,048 results for entries that free more space at lower rebuild cost. It scores at most 8,192 per batch. `jato stats` shows how many extra candidates it examined and how many it removed. In the `counters` object of `jato stats --json`, compare `index_evict_rows`, `index_evict_extra_rows`, `index_evict_extended` and `index_evict_extra_entries` over the same interval. The `[index-trim]` trace also reports the largest number of files scheduled for removal by one retired entry as `max_entry_unlinks`.
+
+If every compiler candidate misses and the first failure is an input, `JATO_LOG` includes a separate line such as `[app] input mismatch root=target kind=rmeta change=contents`. It means a recorded metadata file changed. The three fields use a fixed vocabulary. Other log lines can still contain paths and values.
+
+
+
 ## Compiler environment changes in 0.22.135
 
 List variables a procedural macro reads outside Cargo’s tracking in `JATO_KEY_ENV`, separated by commas. Jato now compares their exact values, including paths. A changed setting triggers a freshness check even when the source and target directory stay the same. This also applies with `JATO_WHOLE_BUILDS=0`.

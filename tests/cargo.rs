@@ -4739,6 +4739,49 @@ fn restored_metadata_preserves_the_private_link_observed_by_its_consumer() {
 }
 
 #[test]
+fn a_unit_miss_logs_only_the_first_failed_input_category_and_never_on_a_hit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {print!("{}",include_str!("company.secret"));}"#,
+    );
+    let build = |n, value: &str| {
+        write(p.root.join("src/company.secret"), value);
+        let log = p.temp.path().join(format!("{n}.log"));
+        success(p.command().env("JATO_LOG", &log).arg("build"));
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            value.as_bytes()
+        );
+        p.clean();
+        fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                line.split_once("[app] input mismatch ")
+                    .map(|(_, s)| s.to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(build(1, "one").is_empty());
+    assert_eq!(
+        build(2, "two"),
+        ["root=workspace kind=other change=contents"]
+    );
+    // The first candidate differs but another one hits.
+    let hits = p.hits();
+    assert!(build(3, "one").is_empty());
+    assert_eq!(p.hits(), hits + 1);
+}
+
+#[test]
 fn hard_links_seen_by_scripts_and_macros_are_compilation_inputs() {
     if !observes() {
         return;
@@ -10299,7 +10342,22 @@ fn the_budget_is_kept_with_the_cache_and_gc_evicts_to_a_size() {
             .find(|line| line.contains("[index-trim] operation=prune "))
             .unwrap_or_else(|| panic!("{log}"));
         assert!(before["objects"].as_u64().unwrap() > 0);
-        for name in ["unlinks", "unlink_us", "close_us"] {
+        let peak = writer_field(trim, "max_entry_unlinks");
+        assert!(peak > 0 && peak <= writer_field(trim, "unlinks"), "{trim}");
+        assert_eq!(
+            writer_field(trim, "evict_rows"),
+            before["entries"].as_u64().unwrap()
+        );
+        assert_eq!(writer_field(trim, "evict_extended"), 0);
+        for name in [
+            "unlinks",
+            "unlink_us",
+            "close_us",
+            "evict_rows",
+            "evict_extra_rows",
+            "evict_extended",
+            "evict_extra_entries",
+        ] {
             let key = format!("index_{name}");
             let delta = stats["counters"][&key].as_u64().unwrap_or(0)
                 - before["counters"][&key].as_u64().unwrap_or(0);

@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.136
+
+A sequence of small cache entries could fill the entire eviction window. If at least eight of the 64 candidates were under 64 KiB in a cache with larger entries on average, score up to three more windows. Preserve the score, freshness cutoff, hard budget and number of evictions per batch. Cap the additional output-list probes at 64. Count rows scored and later entries actually removed, and report the largest file count attributable to a single retirement.
+
+On private Btrfs caches with eight writers and 768 small publications, retiring a tenth of the initial budget after a burst of 2,560 small objects took 81 file removals instead of 651. With small and large objects interleaved both methods removed 88. Six alternating pairs for each ordering used 3,328 objects of 4 or 384 KiB on a 64-thread EPYC 9354, Fedora x86_64 Linux 7.3.4, Rust 1.100.1 debug without symbols. One-minute load was 106 at the start and 105 at the end. The median paired time in unlink fell by 64 ms on the burst. Total time varied by seconds with steady sync.
+
+Compiler traces can now name the type of the first mismatched input, its root and the kind of change without repeating its path. A four-package Git fixture generated a file in a build script and changed it across builds in two target directories. The trace separated the location pin from a later change in upstream metadata. A successful later candidate emits no mismatch.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 384 unit tests, 425 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.135
 
 An unchanged procedural macro read a declared variable and compiled its length into an executable. Eight of 14 builds returned the previous length after changing target or value. Hash the literal names and values for declared compiler variables, guard whole builds and target history with their locations, and ask Cargo to recheck a populated target when the declaration changes. The same sequence passed with whole builds on and off. A direct diagnostic with a changed value reached Cargo and caught the array length error.
