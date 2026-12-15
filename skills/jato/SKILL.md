@@ -111,4 +111,4 @@ Use `jato stats --target-dir DIR --json` for one target and `jato limit` to read
 
 On Linux with glibc 2.35 or newer, verify the matching architecture archive against [release checksums](https://github.com/benmyles/jato/releases/latest). Building from source requires Rust 1.89+ and a C toolchain. Use `just install` or `./scripts/install-bin` in the Jato checkout for a coordinated shared installation. A multi-command gate requiring a stable Jato version can hold a shared POSIX record lock on `~/.local/state/jato/install.lock` across the commands. Coordinate upgrades with users of the account.
 
-See the [Jato guide](https://github.com/benmyles/jato/blob/main/README.md) for older upgrade notes, cache storage, remote caches, server settings, tuning and detailed diagnostics.
+The [0.22.141 reference](https://github.com/benmyles/jato/blob/v0.22.141/README.md) covers older upgrade notes, cache settings and diagnostic reports for that release.

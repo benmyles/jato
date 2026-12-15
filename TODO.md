@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [x] Give the README a Jato banner, a comparison with Cargo and Kache, and a short install and usage guide.
 - [x] Read and publish from processes with equal PIDs in different Linux namespaces. Test immediate replacement after a crash under `JATO_TEST_PID_NAMESPACES=1`.
 - [x] Allow unrelated index writes while a publishing process removes reserved object names. Exercise simultaneous retirements, a waiting publication, a replacement with retained bytes, an older writer and optional updates.
 - [ ] Compare the time spent on reserved names, synchronous deletion and steady sync during sustained capacity trims. Include large single-state batches that keep the writer. Measure end-to-end waits on an ordinary worktree.

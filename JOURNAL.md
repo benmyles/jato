@@ -1,5 +1,9 @@
 # Work journal
 
+## 2026-12-15 · README
+
+Added the Redline pixel art banner and rewrote the introduction around a check in a fresh worktree. Verified the x86_64 release checksum and ran the CLI in two worktrees with separate targets and a private cache. The second check restored the complete build.
+
 ## 2026-12-15 · Jato 0.22.141
 
 A shared cache spent 104 of 201 seconds of writer time deleting files during one capacity trim. After commit and required sync, reserve every digest in a bounded batch using Linux open file description locks. Retain a shared lock against older writers. Another writer can insert unrelated results, but must wait before adopting a reserved name, including a link prepared ahead of the transaction. Published rows never overlap those names. Probes and optional updates skip contention.
