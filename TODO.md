@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Split large reserved removals among bounded workers after commit. Join them before releasing any name. Exercise both encodings, linked directories, replacements and a short last group.
+- [ ] Compare reserved removal times and writer waits per thousand files during shared capacity trims. Account for changes in filesystem load, syncs and re-publication of retired objects.
+
 - [x] Keep a live build after losing compiler outputs or Cargo markers. Check borrowed libraries, missing siblings, generated headers and edits with older timestamps.
 - [x] Explain rejected partial restores and missing retained outputs by category, without additional paths or values.
 - [ ] Measure how often each placement check fails in populated targets. Separate missing files from changed files, lost records and mixed targets.

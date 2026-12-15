@@ -626,7 +626,7 @@ impl<'env> WriteGuard<'env> {
                 if publish && !together {
                     first.split_large(&mut separate);
                 }
-                first.unlink_committed(&mut deferred);
+                first.unlink_committed(&mut deferred, together);
                 if together {
                     timing.deferred_unlinks = first.unlinks;
                     timing.deferred_time = first.unlink_time;
@@ -639,7 +639,7 @@ impl<'env> WriteGuard<'env> {
                 if publish && handed_off.is_none() {
                     last.split_large(&mut separate);
                 }
-                last.unlink_committed(&mut deferred);
+                last.unlink_committed(&mut deferred, handed_off.is_some());
                 if handed_off.is_some() {
                     timing.deferred_unlinks += last.unlinks;
                     timing.deferred_time += last.unlink_time;
@@ -1697,22 +1697,78 @@ impl PendingUnlinks {
         }
     }
 
-    fn unlink(self, deferred: &mut DeferredClose) -> u64 {
+    fn unlink(self, deferred: &mut DeferredClose, reserved: bool) -> u64 {
         let Ok(objects) = Directory::in_cache(&self.dir, "objects") else {
             return 0;
         };
         let mut attempts = 0;
         self.batches(|records| {
             attempts += records.len() as u64;
-            Self::unlink_batch(&objects, records, deferred);
+            Self::unlink_batch(&objects, records, deferred, reserved);
         });
         attempts
     }
 
-    fn unlink_batch(objects: &Directory, records: &mut [[u8; 33]], deferred: &mut DeferredClose) {
-        // Amortize openat across each shard, holding at most one shard
-        // descriptor. Sort only after verifying the spill checksum.
+    fn unlink_batch(
+        objects: &Directory,
+        records: &mut [[u8; 33]],
+        deferred: &mut DeferredClose,
+        reserved: bool,
+    ) {
+        // Sort only after verifying the spill checksum. Keep a single
+        // descriptor per worker, and only overlap large batches whose
+        // exact names stay reserved after releasing the index writer.
         records.sort_unstable_by_key(|record| record[0]);
+        // Reservations require a soft file descriptor limit of at least
+        // 128. At most two batches hold reservations at once.
+        let workers = if reserved && records.len() >= 1024 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(4)
+                .min(records.len() / 512)
+        } else {
+            1
+        };
+        Self::unlink_sorted(objects, records, deferred, workers);
+    }
+
+    fn unlink_sorted(
+        objects: &Directory,
+        records: &[[u8; 33]],
+        deferred: &mut DeferredClose,
+        workers: usize,
+    ) {
+        let primary = |dir: &Directory, path: &Path| deferred.unlink(dir, path);
+        if workers <= 1 {
+            return Self::unlink_shards(objects, records, primary);
+        }
+        // The caller owns all pins and keeps all reservations until the
+        // last worker joins. Thread creation failure is a serial fallback.
+        std::thread::scope(|scope| {
+            let mut groups = records.chunks(records.len().div_ceil(workers));
+            let main = groups.next().unwrap();
+            for group in groups {
+                let work = move || {
+                    Self::unlink_shards(objects, group, |dir, path| {
+                        let _ = dir.remove_file(path);
+                    })
+                };
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, work)
+                    .is_err()
+                {
+                    work();
+                }
+            }
+            Self::unlink_shards(objects, main, primary);
+        });
+    }
+
+    fn unlink_shards(
+        objects: &Directory,
+        records: &[[u8; 33]],
+        mut unlink: impl FnMut(&Directory, &Path),
+    ) {
         for group in records.chunk_by(|a, b| a[0] == b[0]) {
             let Ok(shard) = objects.child(&format!("{:02x}", group[0][0])) else {
                 continue;
@@ -1722,9 +1778,9 @@ impl PendingUnlinks {
                 let hex = blake3::Hash::from(*digest).to_hex();
                 let name = &hex[2..];
                 if packed[0] == 0 {
-                    deferred.unlink(&shard, Path::new(name));
+                    unlink(&shard, Path::new(name));
                 } else {
-                    deferred.unlink(&shard, Path::new(&format!("{name}.zst")));
+                    unlink(&shard, Path::new(&format!("{name}.zst")));
                 }
             }
         }
@@ -1772,7 +1828,7 @@ impl PendingUnlinks {
         let start = Instant::now();
         timing.phases.check = start.duration_since(acquired);
         let mut deferred = DeferredClose::default();
-        Self::unlink_batch(&parent, &mut records, &mut deferred);
+        Self::unlink_batch(&parent, &mut records, &mut deferred, handed_off);
         let unlink_time = start.elapsed();
         drop(gate);
         let released = if handed_off { start } else { Instant::now() };
@@ -1905,10 +1961,10 @@ impl Removals {
         }
     }
 
-    fn unlink_committed(&mut self, deferred: &mut DeferredClose) {
+    fn unlink_committed(&mut self, deferred: &mut DeferredClose, reserved: bool) {
         if let Some(files) = self.files.take() {
             let started = Instant::now();
-            self.unlinks = files.unlink(deferred);
+            self.unlinks = files.unlink(deferred, reserved);
             self.unlink_time = started.elapsed();
             self.elapsed += self.unlink_time;
         }
@@ -3287,6 +3343,55 @@ mod tests {
     }
 
     #[test]
+    fn reserved_unlinks_join_workers_before_reusing_names() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::create_dir_all(root.join("objects/01"))?;
+        fs::create_dir_all(root.join("objects/02"))?;
+        fs::create_dir(root.join("external"))?;
+        symlink(root.join("external"), root.join("objects/03"))?;
+        let objects = Directory::in_cache(root, "objects")?;
+        let mut records = Vec::new();
+        let mut names = Vec::new();
+        // Split both shards across workers, using both encodings, a
+        // final short group and a shard that must never be followed.
+        for i in 0..2051u32 {
+            let mut key = [1; 32];
+            key[0] = match i {
+                0..=999 => 1,
+                1000..=2049 => 2,
+                _ => 3,
+            };
+            key[1..5].copy_from_slice(&i.to_le_bytes());
+            let packed = i % 2 == 1;
+            let mut record = [0; 33];
+            record[..32].copy_from_slice(&key);
+            record[32] = u8::from(packed);
+            records.push(record);
+            if i % 511 < 3 || i >= 2047 {
+                let name = object_path(root, &key, packed);
+                fs::write(&name, b"before")?;
+                names.push(name);
+            }
+        }
+        let linked = names.pop().unwrap();
+        let mut pins = DeferredClose::default();
+        PendingUnlinks::unlink_sorted(&objects, &records, &mut pins, 4);
+        assert!(pins.files.len() <= 64);
+        assert_eq!(fs::read(&linked)?, b"before");
+        for name in &names {
+            assert!(!name.exists());
+            fs::write(name, b"replacement")?;
+        }
+        drop(pins);
+        for name in names {
+            assert_eq!(fs::read(name)?, b"replacement");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn capacity_unlinks_skip_linked_shards_and_keep_normal_shards_working() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
@@ -3308,7 +3413,7 @@ mod tests {
             fs::write(&linked, b"keep").unwrap();
             files.push(&[1; 32], packed).unwrap();
             files.push(&[2; 32], packed).unwrap();
-            files.unlink(&mut DeferredClose::default());
+            files.unlink(&mut DeferredClose::default(), false);
             assert!(!normal.exists());
             assert_eq!(fs::read(&linked).unwrap(), b"keep");
         }
@@ -3319,7 +3424,7 @@ mod tests {
             ..Default::default()
         };
         files.push(&[1; 32], false).unwrap();
-        files.unlink(&mut DeferredClose::default());
+        files.unlink(&mut DeferredClose::default(), false);
         assert!(object_path(&cache, &[1; 32], false).exists());
     }
 
@@ -3498,7 +3603,7 @@ mod tests {
             }
             assert!(first.exists() && last.exists());
             assert_eq!(
-                files.unlink(&mut DeferredClose::default()),
+                files.unlink(&mut DeferredClose::default(), false),
                 if corrupt { 1 } else { UNLINK_BATCH as u64 + 1 }
             );
             assert_eq!(first.exists(), corrupt);

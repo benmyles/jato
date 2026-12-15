@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.149
+
+Remove large batches of reserved names with up to four workers. Keep the reservation until every thread joins and keep all deferred file closes on the caller. An unreserved publication or a small batch still uses one thread.
+
+Paired optimized builds of a Git project generating distinct 4 KiB files per edit, on Linux x86_64 Btrfs, 64 logical EPYC 9354 CPUs and rustc 1.100.1. Both used the dev profile with incremental off, two Cargo jobs and a private 28 MiB cache. Checked the binary and sampled the generated files after every build.
+
+With automatic storage, 13 edits at load 73–85 each retired 1,538 files. Median removal time fell from 240 to 120 ms and 12 builds finished sooner. Total elapsed time rose from 39.6 to 42.1 seconds, including one sync that took 6.88 seconds against 3.15 in the control. Swapped positions for 12 packed edits retiring 2,050 files each at load 89–107. Median removal time fell from 4.93 to 1.87 seconds and total elapsed time from 208.7 to 179.4 seconds. These trials measure cleanup under load. They do not predict the time of an individual build.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 420 unit tests, 476 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.148
 
 One missing compiler file in a retained test build could make Cargo run unrelated build scripts again. A script that looked for its previous header changed the result. Reproduced the change on build, run, test, check and Clippy. Recover up to sixteen absent compiler files and markers in the latest verified local selection. Require an owner, include affected consumers, verify every kept file and check the replacements after Cargo runs. A changed header still prevents this recovery. Explain refusals by stage and output kind without printing paths.

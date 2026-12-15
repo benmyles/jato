@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Removing large groups of cached files in 0.22.149
+
+On Linux, once a publication commits and reserves the names of at least 1,024 files for removal, Jato can divide the work among up to four threads. Others can publish unrelated objects in the meantime. A writer reusing one of the same names still waits until all workers finish. Small groups, unreserved names and explicit garbage collection keep the existing serial path. No cache migration or settings change is needed.
+
 ## Missing compiler files in 0.22.148
 
 A build script may look for a header and then create it. If a library later went missing, Jato could discard the entire starting build and ask Cargo to check every unit again. The extra script run could then see the header it made during the first build and generate different code.
