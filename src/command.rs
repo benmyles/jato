@@ -1284,16 +1284,44 @@ impl Job {
             .position(|a| a.as_bytes().starts_with(b"-"))
             .unwrap_or(0);
         let mounted = self.mounted();
+        // When there is no bind mount, give the compiler its *own*
+        // dependency arguments through the same directory as its
+        // outputs. A literal absolute include in the source still
+        // reaches the observer by its original name.
+        let local = if mounted.is_none() && self.remap && !self.tool {
+            self.roots.path(roots::TARGET).and_then(|target| {
+                let alias = if let Ok(rest) = target.strip_prefix(&self.request.cwd) {
+                    Path::new(WORK_ALIAS).join(rest)
+                } else if self.held() == Some(target) {
+                    PathBuf::from(HELD_ALIAS)
+                } else {
+                    return None;
+                };
+                Some((target, alias))
+            })
+        } else {
+            None
+        };
         let arg = |i: usize| {
             if let Some((_, new)) = replaced.iter().find(|(at, _)| *at == i) {
                 return new.clone();
             }
-            if let Some((real_target, mp)) = mounted {
-                let prev = i.checked_sub(1).map(|p| args[p].as_os_str());
-                if let Some(rewritten) = crate::mount::rewrite_arg(prev, &args[i], real_target, mp)
-                {
-                    return rewritten;
-                }
+            let prev = i.checked_sub(1).map(|p| args[p].as_os_str());
+            let dirs = mounted.or_else(|| {
+                let (target, alias) = local.as_ref()?;
+                let arg = args[i].as_bytes();
+                (matches!(
+                    prev.map(OsStr::as_bytes),
+                    Some(b"--extern" | b"-L" | b"--out-dir")
+                ) || arg.starts_with(b"--extern=")
+                    || arg.starts_with(b"--out-dir=")
+                    || arg.starts_with(b"-L"))
+                .then_some((*target, alias.as_path()))
+            });
+            if let Some((target, alias)) = dirs
+                && let Some(rewritten) = crate::mount::rewrite_arg(prev, &args[i], target, alias)
+            {
+                return rewritten;
             }
             args[i].clone()
         };
@@ -7081,7 +7109,7 @@ fn record(
             && root == roots::TARGET
             && access.kind == Kind::File
             && access.can_check_both(root, path, roots)
-            && job.facts.externs.contains(path)
+            && (job.facts.externs.contains(path) || path.extension() == Some(OsStr::new("so")))
             && non_text_input(path, access.stamp);
         let both = anchored
             && (tool_path

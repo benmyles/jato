@@ -6041,6 +6041,56 @@ impl SharedGuards {
     }
 }
 
+// A compiler can canonicalize --extern to an absolute name. After
+// another Cargo selection replaces that metadata the old observation
+// no longer proves anything. A direct compiler can take a new one,
+// but only for its own reads, never those of a build script.
+fn recheck_metadata_guard(
+    item: &mut LoadedPlan,
+    work: &Path,
+    stamps: &crate::stamps::StampCache,
+) -> bool {
+    let Some(GuardFailure::Input(index)) = item.guard_failure else {
+        return false;
+    };
+    let plan = &item.plan;
+    let metadata = |guard: &GuardFile| {
+        guard.check == GuardCheck::ObservedFile
+            && guard.rel_path.is_absolute()
+            && guard.rel_path.extension() == Some(OsStr::new("rmeta"))
+            && guard
+                .rel_path
+                .strip_prefix(&plan.captured_target_dir)
+                .is_ok_and(|rel| plan.externs.iter().any(|ext| ext.target_rel == rel))
+    };
+    if plan.out_dir_rel.is_some() || !metadata(&plan.guard_files[index]) {
+        return false;
+    }
+    // Keep the original plan intact. Even the temporary copy must still
+    // pass all its other guards, including any subsequent changed input.
+    let mut fresh = plan.clone();
+    let mut changed = false;
+    for guard in &mut fresh.guard_files {
+        if !metadata(guard) {
+            continue;
+        }
+        let Ok(now) = guard.current(&guard.rel_path, stamps) else {
+            return false;
+        };
+        if now != guard.digest {
+            guard.digest = now;
+            changed = true;
+        }
+    }
+    if !changed || plan_guard_failure(&fresh, work, stamps, item.relocated, None).is_some() {
+        return false;
+    }
+    item.guard_failure = None;
+    item.sources_match = false;
+    item.live_rmeta_matches = false;
+    true
+}
+
 // Keep the first failure from the same validation used to rank the plan.
 // Rechecking after selection could report a different input after an edit.
 fn plan_guard_failure(
@@ -7251,6 +7301,12 @@ fn try_direct_diag(
         }
     }
     // The ranked candidates already own all arguments, dependencies and sources.
+    let mut reobserve = BTreeSet::new();
+    for (idx, item) in loaded.iter_mut().enumerate() {
+        if recheck_metadata_guard(item, workspace_root, store.stamps()) {
+            reobserve.insert(idx);
+        }
+    }
     let plans: Vec<&CheckPlan> = loaded.iter().map(|l| &l.plan).collect();
 
     // For target selection (`--workspace`, `-p`, `FILE...`), pick the single
@@ -7794,6 +7850,7 @@ fn try_direct_diag(
             .any(|ext| !by_stem.contains_key(&ext.stem))
     });
     let mut dirty = selected.clone();
+    dirty.extend(closure.intersection(&reobserve).copied());
     let primary_packages: HashSet<_> = selected
         .iter()
         .map(|&i| plans[i].package_manifest.clone())
@@ -8303,6 +8360,12 @@ fn try_direct_diag(
         let mut rmeta_hits = 0u64;
         let mut verdict_hits = 0u64;
         for idx in wave {
+            if reobserve.contains(&idx) {
+                // No fingerprint for this invocation. Neither consume
+                // nor publish cached metadata or a verdict for this plan.
+                to_compile.push(idx);
+                continue;
+            }
             let plan = plans[idx];
             let has_out_dir_mat = redirected.contains_key(&idx);
             let plan_extra: &[OsString] = if selected.contains(&idx) {
@@ -8453,6 +8516,9 @@ fn try_direct_diag(
         let mut seeded_stems: HashSet<&str> = HashSet::new();
         let mut inc_dir_by_stem: HashMap<String, String> = HashMap::new();
         for &idx in &to_compile {
+            if reobserve.contains(&idx) {
+                continue;
+            }
             let plan = plans[idx];
             if seeded_stems.insert(plan.produced_stem.as_str()) {
                 let has_out_dir_mat = redirected.contains_key(&idx);
@@ -8765,6 +8831,9 @@ fn try_direct_diag(
         };
 
         let run_one = |idx: usize| -> Result<WaveItemResult> {
+            if reobserve.contains(&idx) {
+                return compile(idx, Some(tempfile::tempdir_in(&overlay_deps)?));
+            }
             let first = compile(idx, None)?;
             if first.success || !incremental_ice(&first.raw_stderr, false) {
                 return Ok(first);

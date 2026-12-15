@@ -1457,8 +1457,29 @@ struct Seen {
     stamp: Option<Stamp>,
     mode: u16,
     links: u64,
-    // A normalized read cannot vouch for the raw program at the same path.
-    digest: Option<(bool, Digest)>,
+    digest: Option<(DigestUse, Digest)>,
+}
+
+// A placed target input and its original name can resolve to the
+// same path. One check normalizes roots and incremental archive names,
+// the other checks the raw bytes. Neither proves executability.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DigestUse {
+    Placed,
+    Raw,
+    Program,
+}
+
+impl DigestUse {
+    fn for_input(input: &Input) -> Self {
+        if matches!(input.state, State::Program(..)) {
+            Self::Program
+        } else if input.root == crate::roots::TARGET {
+            Self::Placed
+        } else {
+            Self::Raw
+        }
+    }
 }
 
 impl Seen {
@@ -2436,9 +2457,10 @@ impl Manifest {
                         path.display()
                     ));
                 }
-                let program = matches!(input.state, State::Program(..));
+                let usage = DigestUse::for_input(input);
+                let program = usage == DigestUse::Program;
                 let digest = match seen.digest {
-                    Some((ran, digest)) if ran == program => digest,
+                    Some((kind, digest)) if kind == usage => digest,
                     _ => {
                         if program && !executable(path) {
                             return other(format!("{} is not executable", path.display()));
@@ -2447,7 +2469,7 @@ impl Manifest {
                         let res = crate::cas::digest_for_check(
                             path,
                             stamp,
-                            !program && input.root == crate::roots::TARGET,
+                            usage == DigestUse::Placed,
                             roots,
                             stamps,
                             shared,
@@ -2460,7 +2482,7 @@ impl Manifest {
                             }
                         };
                         *hashed += bytes;
-                        seen.digest = Some((program, digest));
+                        seen.digest = Some((usage, digest));
                         digest
                     }
                 };
@@ -3034,9 +3056,10 @@ impl Manifest {
                         path.display()
                     ));
                 }
-                let program = matches!(input.state, State::Program(..));
+                let usage = DigestUse::for_input(input);
+                let program = usage == DigestUse::Program;
                 let digest = match seen.digest {
-                    Some((ran, digest)) if ran == program => digest,
+                    Some((kind, digest)) if kind == usage => digest,
                     _ => {
                         if program && !executable(&path) {
                             return other(format!("{} is not executable", path.display()));
@@ -3044,7 +3067,7 @@ impl Manifest {
                         let stamp = seen.stamp.unwrap();
                         let digest = if program {
                             store.digest_known(&path, stamp)
-                        } else if input.root == crate::roots::TARGET {
+                        } else if usage == DigestUse::Placed {
                             store.digest_placed(&path, stamp, here.roots)
                         } else {
                             store.digest_seen(&path, stamp)
@@ -3054,7 +3077,7 @@ impl Manifest {
                             Err(e) => return other(format!("{}: {e}", path.display())),
                         };
                         if let Some(seen) = here.seen.get_mut(&path) {
-                            seen.digest = Some((program, digest));
+                            seen.digest = Some((usage, digest));
                         }
                         digest
                     }
@@ -3074,11 +3097,13 @@ impl Manifest {
         let input = &self.inputs[position as usize];
         let path = here.roots.join(input.root, &input.path)?;
         let seen = here.seen.get(&path)?;
-        match (seen.digest?, &input.state) {
-            ((true, digest), State::Program(..)) => {
-                Some(State::Program(digest, seen.mode, seen.links))
-            }
-            ((false, digest), State::File(..)) => Some(State::File(digest, seen.mode, seen.links)),
+        let (usage, digest) = seen.digest?;
+        if usage != DigestUse::for_input(input) {
+            return None;
+        }
+        match input.state {
+            State::Program(..) => Some(State::Program(digest, seen.mode, seen.links)),
+            State::File(..) => Some(State::File(digest, seen.mode, seen.links)),
             _ => None,
         }
     }
@@ -3087,6 +3112,58 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_file_and_its_absolute_name_need_different_digests() {
+        use crate::roots::{ORIGINAL, Root, TARGET};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("destination");
+        fs::create_dir(&target).unwrap();
+        let file = target.join("generated.rs");
+        fs::write(&file, format!("// {}", target.display())).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let roots = Roots {
+            work: None,
+            target: Some(Root::at(target)),
+        };
+        let env = Env::new();
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&file).unwrap());
+        let raw = store.digest_seen(&file, stamp).unwrap();
+        let placed = store.digest_placed(&file, stamp, &roots).unwrap();
+        assert_ne!(raw, placed);
+        let mut relative = Manifest::default();
+        relative.inputs.push(Input {
+            root: TARGET,
+            path: "generated.rs".into(),
+            link: None,
+            state: State::File(placed, 0o644, 1),
+        });
+        let mut absolute = Manifest::default();
+        absolute.inputs.push(Input {
+            root: ORIGINAL,
+            path: file,
+            link: None,
+            state: State::File(raw, 0o644, 1),
+        });
+        for check in [Manifest::holds_detailed, Manifest::holds_parallel] {
+            for (first, next, wrong) in
+                [(&relative, &absolute, placed), (&absolute, &relative, raw)]
+            {
+                let mut here = Here::new(&roots, &env, &[], None, false);
+                assert!(check(first, &mut here, &mut store).is_ok());
+                assert!(check(next, &mut here, &mut store).is_ok());
+                let mut stale = Manifest::default();
+                stale.inputs.push(Input {
+                    state: State::File(wrong, 0o644, 1),
+                    ..next.inputs[0].clone()
+                });
+                assert!(check(first, &mut here, &mut store).is_ok());
+                assert!(check(&stale, &mut here, &mut store).is_err());
+            }
+        }
+    }
 
     #[test]
     fn input_mismatch_trace_agrees_across_lookup_paths_and_hides_names() {

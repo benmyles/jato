@@ -3186,9 +3186,115 @@ fn a_build_is_put_back_after_the_checkout_that_made_it_is_gone() {
     populate(&second);
     fs::copy(first.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
     fs::remove_dir_all(p.temp.path().join("first")).unwrap();
-    let out = success(p.command_in(&second).args(["run", "-q"]));
+    let trace = p.temp.path().join("restored.log");
+    let out = success(
+        p.command_in(&second)
+            .env("JATO_LOG", &trace)
+            .args(["run", "-q"]),
+    );
     assert_eq!(out.stdout, b"one:none\n");
+    // Without a target mount, rustc can resolve --extern to a physical
+    // archive. A literal include_bytes! of that same path is indistinguishable
+    // from that read. The library is still reusable in that case.
+    let log = fs::read_to_string(trace).unwrap();
+    if log.lines().any(|line| {
+        line.contains("[cargo] miss:")
+            && line.contains("first/deep/checkout/target/")
+            && line.contains("/libleaf-")
+            && line.contains(".rlib is gone")
+    }) {
+        assert_eq!(p.count("build_hit"), 0, "{log}");
+        assert_eq!(p.count("build_near"), 1, "{log}");
+        assert!(
+            log.contains("1 of its 2 compilations to make again"),
+            "{log}"
+        );
+        assert!(log.contains("[app] miss:"), "{log}");
+    } else {
+        assert_eq!(p.count("build_hit"), 1, "{log}");
+    }
+}
+
+#[test]
+fn a_deleted_checkout_can_still_supply_the_entire_build_without_a_mount() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let first = p.temp.path().join("old/deep/checkout");
+    let second = p.temp.path().join("new/checkout");
+    for root in [&first, &second] {
+        write(
+            root.join("Cargo.toml"),
+            "[package]\nname='solo'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(
+            root.join("src/main.rs"),
+            r#"fn main() { println!("{}", include_str!("data file")); }"#,
+        );
+        write(root.join("src/data file"), "original");
+    }
+    let run = |root: &Path| {
+        success(
+            p.command_in(root)
+                .env("JATO_MOUNT", "0")
+                .args(["run", "-q"]),
+        )
+    };
+    assert_eq!(run(&first).stdout, b"original\n");
+    fs::copy(first.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+    fs::remove_dir_all(p.temp.path().join("old")).unwrap();
+    assert_eq!(run(&second).stdout, b"original\n");
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+}
+
+#[test]
+fn a_binary_dependency_can_also_be_an_absolute_source_input() {
+    if !observes() {
+        return;
+    }
+    for whole in [false, true] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        let target = p.root.join("target");
+        let build = |dst: &Path| {
+            let mut cmd = p.command();
+            cmd.env("JATO_MOUNT", "0")
+                .env("CARGO_TARGET_DIR", dst)
+                .arg("build");
+            cmd
+        };
+        success(&mut build(&target));
+        let archive = files_of(&target)
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"libleaf-"))
+                    && path.extension() == Some(OsStr::new("rlib"))
+            })
+            .unwrap();
+        let archive = target.join(archive);
+        write(
+            p.root.join("src/main.rs"),
+            &format!(
+                r#"fn main() {{ println!("{{}}:{{}}", leaf::value(), include_bytes!({archive:?}).len()); }}"#
+            ),
+        );
+        success(&mut build(&target));
+        success(&mut build(&target));
+        p.clean();
+        let out = build(&p.temp.path().join("another target"))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("libleaf-") && err.contains(".rlib"),
+            "whole={whole}: {err}"
+        );
+    }
 }
 
 /// Whether git is installed.
@@ -9139,11 +9245,13 @@ fn the_compiler_s_saved_state_is_kept_for_other_checkouts() {
 
     // What is kept is replaced by newer state once it has been there a
     // while, so that it follows the sources. The older lot goes.
-    let kept = p.stats()["entries"].as_u64().unwrap();
     let third = p.temp.path().join("third/checkout");
     populate(&third);
     fs::copy(p.root.join("Cargo.lock"), third.join("Cargo.lock")).unwrap();
     success(command(&third).args(["build"]));
+    // Count only the renewal. The original absolute archive may have
+    // changed in the first checkout, requiring its own application record.
+    let kept = p.stats()["entries"].as_u64().unwrap();
     edit_leaf(&third, "renewed");
     let trace = p.temp.path().join("state-renewal.log");
     let out = success(
@@ -28683,6 +28791,15 @@ fn check_external_dependency(source: ExternalDependency) {
 
 #[test]
 fn diag_clippy_no_deps_rechecks_an_edited_patch_compiled_by_rustc() {
+    check_edited_patch(false);
+}
+
+#[test]
+fn diag_rechecks_changed_extern_metadata_without_a_mount() {
+    check_edited_patch(true);
+}
+
+fn check_edited_patch(without_mount: bool) {
     if !observes() || !has_matching_clippy() {
         return;
     }
@@ -28718,6 +28835,9 @@ fn diag_clippy_no_deps_rechecks_an_edited_patch_compiled_by_rustc() {
     let command = || {
         let mut cmd = p.command();
         cmd.env_remove("CARGO_PRIMARY_PACKAGE");
+        if without_mount {
+            cmd.env("JATO_MOUNT", "0");
+        }
         cmd
     };
     let diag = |code| {
@@ -28754,6 +28874,22 @@ fn diag_clippy_no_deps_rechecks_an_edited_patch_compiled_by_rustc() {
     diag(1);
     write(&dep, after);
     diag(0);
+    // A fresh compiler may read the new --extern file. It cannot
+    // establish the arguments Cargo would pass after a manifest edit.
+    write(
+        p.root.join("client/Cargo.toml"),
+        "[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let changed = output_retry_etxtbsy(command().args([
+        "diag",
+        "--clippy",
+        "--no-deps",
+        "--no-fallback",
+        "--json",
+        "-p",
+        "client",
+    ]));
+    assert_eq!(changed.status.code(), Some(2), "{changed:?}");
 }
 
 #[test]

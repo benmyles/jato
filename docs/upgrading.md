@@ -8,6 +8,8 @@ Jato keeps track of the names it observes before resolving them. This includes r
 
 A build can use a script that fails to find a link, or a procedural macro that checks a source file’s type. A new link at the original path invalidates that result. An ordinary edit to that source can still use direct diagnostics in the same checkout. Build scripts retain their full content checks.
 
+On hosts without private target mounts, rustc sometimes opens a dependency by its original absolute name. The same file can also be read by `include_bytes!`. If you remove the old target, Jato may need to rebuild the consumer. It can still restore the dependency itself.
+
 Jato also keeps the compiler’s target directory and its communication sockets on separate file descriptors. This fixes a rare `Bad file descriptor` error when many files are already open.
 
 Repeat affected checks after upgrading, with whole builds enabled. If you use `JATO_WHOLE_BUILDS=0`, use a fresh target for the repeat or enable whole builds for that selection. Otherwise Cargo may consider the old files fresh. The first build can do extra work while Jato replaces earlier records with workspace or target inputs.

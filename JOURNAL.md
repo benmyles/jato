@@ -18,7 +18,11 @@ When the caller had already opened descriptor 217, the compiler could lose fast 
 
 With the next socket pair on descriptors 218 and 219, a real rustc launch failed with `Bad file descriptor`. Installing the target directory on 219 had replaced the endpoint needed to start observation. Hand the child the other endpoint of either socket pair when necessary. The same test now starts rustc and observes its metadata output.
 
-Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 400 unit tests, 451 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+The first local runs passed, but both public test runners failed 26 cases. Reproduced the failures by turning off private target mounts. A single path could have both a raw digest and one with target names replaced. Keep those distinct during validation. Pass compiler paths through the working directory or the held target where available. An absolute archive path can also be the subject of `include_bytes!`, so losing the original can still require recompiling the consumer.
+
+When only a compiler’s observed metadata dependency has changed, run a fresh direct compiler after validating the remaining guards. Leave the original plan in place and skip cached verdicts, metadata and incremental state for this check. A simultaneous manifest change still requires Cargo.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 401 unit tests, 454 Cargo tests and 40 fresh mount checks. Rust 1.89 and a separate default suite with private target mounts disabled passed. All four skill installer checks passed.
 
 ## 2026-12-15 · README
 
