@@ -21777,6 +21777,218 @@ fn direct_compilers_see_both_live_and_restored_out_dir_files() {
 }
 
 #[test]
+fn a_file_diagnostic_needs_more_than_the_library_harness() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\nautobins=false\n",
+    );
+    let source = p.root.join("src/lib.rs");
+    // The selected file itself has no test attributes. Only a module
+    // it uses distinguishes the ordinary and test compilations.
+    write(&source, "mod sizes; pub fn value()->u8{1}");
+    write(
+        p.root.join("src/sizes.rs"),
+        "#[cfg(test)] pub const N:usize=1; #[cfg(not(test))] pub const N:usize=2;",
+    );
+    success(p.command().args(["test", "--lib", "--no-run"]));
+    write(&source, "mod sizes; const _: [u8;sizes::N]=[0];");
+    let result = output_retry_etxtbsy(p.command().args(["diag", "--json", "src/lib.rs"]));
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("E0308"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_file_diagnostic_checks_nested_test_conditions_with_and_without_a_plan() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\nautobins=false\n",
+    );
+    let source = p.root.join("src/lib.rs");
+    for attr in [
+        "#[cfg ( test )]",
+        "#[cfg(all(test, not(target_os=\"none\")))]",
+    ] {
+        write(&source, &format!("{attr} const _:u8=\"harness\";"));
+        let result = output_retry_etxtbsy(p.command().args(["diag", "--json", "src/lib.rs"]));
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("E0308"),
+            "{result:?}"
+        );
+        write(&source, &format!("{attr} const _:u8=1;"));
+        success(p.command().args(["check", "--all-targets"]));
+    }
+}
+
+#[test]
+fn a_file_diagnostic_cannot_borrow_the_unwinding_test_library() {
+    if !observes() {
+        return;
+    }
+    for args in [
+        &["check", "--all-targets"][..],
+        &["check", "--tests"],
+        &["test", "--no-run"],
+    ] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[profile.dev]\npanic='abort'\n",
+        );
+        let source = p.root.join("src/lib.rs");
+        write(&source, "pub fn value()->u8{1}");
+        write(
+            p.root.join("src/main.rs"),
+            "fn main(){assert_eq!(app::value(),1);}",
+        );
+        write(
+            p.root.join("tests/use.rs"),
+            "#[test]fn answer(){assert_eq!(app::value(),1);}",
+        );
+        let run = || {
+            let mut cmd = p.command();
+            cmd.env_remove("CARGO_PROFILE_DEV_PANIC");
+            cmd
+        };
+        success(run().args(args));
+        write(
+            &source,
+            r#"pub fn value()->u8{1}
+#[cfg(panic="abort")] const _:u8="abort only";"#,
+        );
+        let result = output_retry_etxtbsy(run().args(["diag", "--json", "src/lib.rs"]));
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("E0308"),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plain_diagnostic_does_not_use_the_test_profiles_debug_assertions() {
+    if !observes() {
+        return;
+    }
+    for origin in ["manifest", "config", "environment"] {
+        let p = Project::whole();
+        let base = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\nautobins=false\n[profile.dev]\ndebug-assertions=true\n";
+        let test = "[profile.test]\ndebug-assertions=false\n";
+        write(
+            p.root.join("Cargo.toml"),
+            &format!("{base}{}", if origin == "manifest" { test } else { "" }),
+        );
+        if origin == "config" {
+            write(p.root.join(".cargo/config.toml"), test);
+        }
+        let source = p.root.join("src/lib.rs");
+        write(&source, "pub fn value()->u8{0}");
+        let run = || {
+            let mut cmd = p.command();
+            cmd.env_remove("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS")
+                .env_remove("CARGO_PROFILE_DEV_DEBUG_ASSERTIONS");
+            if origin == "environment" {
+                cmd.env("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", "false");
+            }
+            cmd
+        };
+        success(run().args(["test", "--no-run"]));
+        write(
+            &source,
+            r#"#[cfg(debug_assertions)] const _:u8="wrong in dev";"#,
+        );
+        for args in [&["src/lib.rs"][..], &["-p", "app"]] {
+            let result = output_retry_etxtbsy(run().args(["diag", "--json"]).args(args));
+            assert_eq!(result.status.code(), Some(1), "{origin}: {result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("E0308"),
+                "{origin}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn diagnostics_require_cargos_feature_selection_for_the_requested_packages() {
+    if !observes() {
+        return;
+    }
+    for dev in [false, true] {
+        let p = if dev {
+            Project::new()
+        } else {
+            Project::whole()
+        };
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nresolver='2'\nmembers=['base','app','helper']\n",
+        );
+        for (name, deps) in [
+            ("base", "[features]\nextra=[]\n"),
+            ("app", "[dependencies]\nbase={path='../base'}\n"),
+            (
+                "helper",
+                "[dependencies]\nbase={path='../base',features=['extra']}\n",
+            ),
+        ] {
+            let mut text =
+                format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2021'\n{deps}");
+            if name == "app" && dev {
+                text.push_str("[dev-dependencies]\nbase={path='../base',features=['extra']}\n");
+            }
+            write(p.root.join(name).join("Cargo.toml"), &text);
+        }
+        write(
+            p.root.join("base/src/lib.rs"),
+            r#"pub const SIZE: usize=if cfg!(feature="extra"){2}else{1};"#,
+        );
+        write(
+            p.root.join("helper/src/lib.rs"),
+            "pub const VALUE:usize=base::SIZE;",
+        );
+        let source = p.root.join("app/src/lib.rs");
+        write(&source, "const _: [();2]=[();base::SIZE];");
+        let wide: &[&str] = if dev {
+            &["-p", "app", "--all-targets"]
+        } else {
+            &["--workspace"]
+        };
+        success(p.command().arg("check").args(wide));
+        let diag =
+            |args: &[&str]| output_retry_etxtbsy(p.command().args(["diag", "--json"]).args(args));
+        for args in [&["-p", "app"][..], &["app/src/lib.rs"]] {
+            let failed = diag(args);
+            assert_eq!(failed.status.code(), Some(1), "{args:?}: {failed:?}");
+            assert!(
+                String::from_utf8_lossy(&failed.stdout).contains("E0308"),
+                "{failed:?}"
+            );
+        }
+        write(&source, "const _: [();1]=[();base::SIZE];");
+        assert!(diag(&["-p", "app"]).status.success());
+        let warm = diag(&["--no-fallback", "app/src/lib.rs"]);
+        assert!(warm.status.success(), "{warm:?}");
+        let failed = diag(wide);
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stdout).contains("E0308"),
+            "{failed:?}"
+        );
+    }
+}
+
+#[test]
 fn diag_upstream_feature_unified_transitive_edits_and_fallback_stats() {
     if !observes() {
         return;
@@ -21840,6 +22052,9 @@ fn diag_upstream_feature_unified_transitive_edits_and_fallback_stats() {
     //    `core_lib` CheckPlan).
     success(cmd().args(["check", "--workspace", "--all-targets"]));
     success(cmd().args(["check", "-p", "core_lib"]));
+    // The ordinary app and its integration test use different core_lib
+    // features. Learn the ordinary graph too, before editing either.
+    success(cmd().args(["check", "-p", "app_pkg"]));
 
     // 2. Lane 16 exact bug: change `core_lib::compute` signature to 2 args and
     //    update `mid_lib` + `app_pkg/tests/integration.rs`, check `core_lib` with

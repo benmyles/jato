@@ -113,7 +113,10 @@ pub(crate) const DIAG_RESULT_EPOCH: u32 = 9;
 /// A cached test unit describes the complete pair and their sizes.
 pub(crate) const DIRECT_UNIT_EPOCH: u32 = 9;
 /// Observed Cargo membership and targets for direct diagnostics.
-pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v6";
+pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v7";
+/// A plan can only answer diagnostics in the same Cargo feature context.
+pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v1";
+pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
 // Linked plans must also distinguish new and dangling symlinks.
 pub(crate) const TEST_PLAN_EPOCH: u32 = 24;
 pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 25;
@@ -754,7 +757,7 @@ pub struct Job {
     pub scope: Scope,
     /// True only for compilers of a supervised Cargo command with
     /// settings a plain diagnostic can use.
-    pub(crate) record_check_plan: bool,
+    pub(crate) record_check_plan: Option<std::sync::Arc<crate::diag::PlanSelection>>,
     /// Whether the compiler is told to write the roots' aliases in place of
     /// their real locations.
     remap: bool,
@@ -826,7 +829,7 @@ impl Job {
             roots,
             scope: Scope::Unit,
             mixed_target: None,
-            record_check_plan: false,
+            record_check_plan: None,
             remap,
             descriptor: true,
             mount: None,
@@ -918,7 +921,7 @@ impl Job {
             roots,
             scope: Scope::Unit,
             mixed_target: None,
-            record_check_plan: false,
+            record_check_plan: None,
             remap,
             descriptor: false,
             mount: None,
@@ -941,7 +944,7 @@ impl Job {
             roots,
             scope: Scope::Build,
             mixed_target: None,
-            record_check_plan: false,
+            record_check_plan: None,
             remap: false,
             descriptor: false,
             mount: None,

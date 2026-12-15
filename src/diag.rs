@@ -88,7 +88,7 @@ pub(crate) fn can_record_plans(args: &[OsString]) -> bool {
     let Some((at, sub)) = crate::subcommand(args) else {
         return false;
     };
-    if !matches!(sub, "build" | "b" | "check" | "c" | "test" | "t" | "clippy") {
+    if !matches!(sub, "build" | "b" | "check" | "c" | "clippy" | "test" | "t") {
         return false;
     }
     let mut i = 0;
@@ -177,7 +177,7 @@ const DIAG_INC_OPTS_FILE: &str = ".jato-opts";
 // Cannot match a 32-byte options digest. Until a local compilation
 // succeeds, leave this overlay cold instead of importing the same donor.
 const REJECTED_SESSION: &[u8] = b"rejected";
-const CHECK_PLAN_BIN_MAGIC: &[u8; 4] = b"JCP2";
+const CHECK_PLAN_BIN_MAGIC: &[u8; 4] = crate::command::DIAG_PLAN_MAGIC;
 const REPO_GUARD_VARIANTS: usize = 48;
 
 const SCOPE_WORKSPACE: u8 = 0;
@@ -320,6 +320,7 @@ struct CheckPlan {
     target_deps: Vec<TargetDep>,
     guard_files: Vec<GuardFile>,
     cargo_env: Digest,
+    selection: Digest,
     watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// The link and the path it led to when Cargo ran this compiler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -483,6 +484,7 @@ impl CheckPlan {
             }
         }
         h.update(&self.cargo_env);
+        h.update(&self.selection);
         if let Some(alias) = self.target_alias {
             h.update(&alias);
         }
@@ -642,6 +644,7 @@ impl CheckPlan {
             }
         }
         buf.extend_from_slice(&self.cargo_env);
+        buf.extend_from_slice(&self.selection);
         buf.extend_from_slice(&(self.watched_env.len() as u32).to_le_bytes());
         for (k, v) in &self.watched_env {
             push_bytes(&mut buf, k);
@@ -839,6 +842,7 @@ impl CheckPlan {
             });
         }
         let cargo_env = digest_v(&mut cur)?;
+        let selection = digest_v(&mut cur)?;
         let n_watched = u32_v(&mut cur)? as usize;
         let mut watched_env = Vec::with_capacity(n_watched.min(1024));
         for _ in 0..n_watched {
@@ -911,6 +915,7 @@ impl CheckPlan {
             target_deps,
             guard_files,
             cargo_env,
+            selection,
             watched_env,
             target_alias,
             captured_target_dir,
@@ -2272,8 +2277,10 @@ pub fn prepare_unit_plan(
     // Validation still takes a fresh snapshot on each load. Watch starts
     // a new Jato process for every command.
     static RECORDED_ENV: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
-    if !job.record_check_plan
-        || job.scope != Scope::Unit
+    let Some(selection) = &job.record_check_plan else {
+        return;
+    };
+    if job.scope != Scope::Unit
         || job.tool
         || !job.facts.compiles()
         || job.facts.reads_stdin
@@ -2863,6 +2870,9 @@ pub fn prepare_unit_plan(
         None
     };
 
+    let Some(selection) = selection.identity(store, &canon_work, is_clippy) else {
+        return;
+    };
     let mut plan = CheckPlan {
         version: plan_version(&env_pairs, &required_overrides, &cleaned_args),
         recorded_at_secs: now_secs(),
@@ -2892,6 +2902,7 @@ pub fn prepare_unit_plan(
         target_deps,
         guard_files,
         cargo_env: *RECORDED_ENV.get_or_init(cargo_build_env),
+        selection,
         watched_env,
         target_alias: job.roots.target.as_ref().and_then(Root::alias_key),
         captured_target_dir: canon_target.clone(),
@@ -3227,10 +3238,50 @@ fn file_has_inline_tests(path: &Path, editor_buffers: &BTreeMap<PathBuf, String>
             Err(_) => return true,
         },
     };
-    text.contains("cfg(test)")
-        || text.contains("#[test]")
-        || text.contains("::test]")
-        || text.contains("::test(")
+    mentions_test_attribute(text)
+}
+
+fn mentions_test_attribute(text: &str) -> bool {
+    // This only widens the selection. Cargo and rustc still decide what
+    // the attribute means. Look for a token so spaces, comments and
+    // nested cfg predicates do not hide a test compilation.
+    if !text.contains("test") {
+        return false;
+    }
+    let has_test = |s: &str| {
+        s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word == "test")
+    };
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once('#') {
+        let head = after.trim_start();
+        let head = head.strip_prefix('!').unwrap_or(head).trim_start();
+        if head.starts_with('/') {
+            // A comment before the bracket can contain delimiters.
+            return has_test(head);
+        }
+        let Some(body) = head.strip_prefix('[') else {
+            rest = after;
+            continue;
+        };
+        let Some((attr, tail)) = body.split_once(']') else {
+            return has_test(body);
+        };
+        if has_test(attr) {
+            return true;
+        }
+        // An inner bracket or a closing bracket inside a string or
+        // comment can truncate a predicate. Widen if in doubt.
+        if attr.contains('[')
+            || !attr.matches('"').count().is_multiple_of(2)
+            || attr.contains("/*")
+            || attr.contains("//")
+        {
+            return has_test(tail);
+        }
+        rest = tail;
+    }
+    false
 }
 
 // ---- unsaved editor buffer overlay -----------------------------------------
@@ -7059,8 +7110,21 @@ fn try_direct_diag(
             want_clippy,
             cfg,
             budget,
+            InventoryUse::Diagnostic,
         )
-        .and_then(inventory_metadata)
+        .and_then(|inventory| {
+            let selection = Selection::query(
+                &inventory,
+                workspace_root,
+                target_files,
+                packages,
+                workspace_all,
+                all_targets,
+                editor_buffers,
+            )
+            .and_then(|s| s.identity(&inventory, workspace_root, canon_cwd, store));
+            Ok((inventory_metadata(inventory)?, selection))
+        })
     };
     // Ask Cargo for the live targets while validating a warm workspace.
     // A cold lookup may find nothing, so keep that query lazy.
@@ -7090,7 +7154,7 @@ fn try_direct_diag(
     // Existing plans witness individual compilations. Even a
     // complete set of matching inputs for one target cannot say
     // whether Cargo would have selected a sibling or a new member.
-    let Ok(meta) = inventory_result.unwrap_or_else(inventory) else {
+    let Ok((meta, selection)) = inventory_result.unwrap_or_else(inventory) else {
         return Ok(DirectOutcome::fallback("could not verify Cargo targets"));
     };
     // Clippy runs rustc for non-member dependencies. Their plans can
@@ -7254,6 +7318,7 @@ fn try_direct_diag(
     };
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     struct PrimaryPlanRank {
+        selection_matches: bool,
         guards_valid: bool,
         supports_primary: bool,
         live_rmeta_matches: bool,
@@ -7301,6 +7366,7 @@ fn try_direct_diag(
                 .join(format!("{}.meta", plan.produced_stem))
                 .is_file();
             PrimaryPlanRank {
+                selection_matches: selection == Some(plan.selection),
                 guards_valid: item.guard_failure.is_none(),
                 supports_primary: plan.supports_primary(),
                 live_rmeta_matches: item.live_rmeta_matches,
@@ -7434,12 +7500,33 @@ fn try_direct_diag(
                     .get(&workspace_root.join(&plans[idx].crate_root))
                     .and_then(Option::as_ref)
             };
-            let needs_pair = |idx: usize| {
-                role(idx).is_some_and(|r| r.paired && (has_inline_tests || r.kind == "example"))
+            let same_target = |a: &CheckPlan, b: &CheckPlan| {
+                a.package_name == b.package_name && a.crate_root == b.crate_root
             };
-            if !has_inline_tests && matched.iter().any(|&idx| !plans[idx].test_profile()) {
-                matched.retain(|&idx| !plans[idx].test_profile() || needs_pair(idx));
+            if !has_inline_tests {
+                // A harness is redundant only if this file is part of the
+                // ordinary compilation of the same target. Another crate
+                // including it says nothing about that compilation.
+                let ordinary: Vec<_> = matched
+                    .iter()
+                    .copied()
+                    .filter(|&idx| !plans[idx].test_profile())
+                    .collect();
+                matched.retain(|&idx| {
+                    !plans[idx].test_profile()
+                        || !role(idx).is_some_and(|r| r.paired && r.kind != "example")
+                        || !ordinary
+                            .iter()
+                            .any(|&other| same_target(plans[idx], plans[other]))
+                });
             }
+            // A harness alone cannot cover code excluded by cfg(test).
+            let needs_pair = |idx: usize| {
+                role(idx).is_some_and(|r| {
+                    r.paired
+                        && (has_inline_tests || r.kind == "example" || plans[idx].test_profile())
+                })
+            };
             let mut siblings = Vec::new();
             for &idx in &matched {
                 if !needs_pair(idx) {
@@ -7448,12 +7535,14 @@ fn try_direct_diag(
                 let p = plans[idx];
                 let Some(sibling) = primary_indices.iter().copied().find(|&other| {
                     let cand = plans[other];
-                    cand.test_profile() != p.test_profile()
-                        && cand.package_name == p.package_name
-                        && cand.crate_root == p.crate_root
+                    cand.test_profile() != p.test_profile() && same_target(p, cand)
                 }) else {
                     return Ok(DirectOutcome::missing_plans(
-                        "missing test-harness CheckPlan",
+                        if p.test_profile() {
+                            "missing CheckPlan for requested package"
+                        } else {
+                            "missing test-harness CheckPlan"
+                        },
                         [p.package_name.clone()],
                     ));
                 };
@@ -7472,6 +7561,18 @@ fn try_direct_diag(
 
     if selected.is_empty() {
         return Ok(DirectOutcome::fallback("no plans matched"));
+    }
+    if selected
+        .iter()
+        .any(|&idx| Some(plans[idx].selection) != selection)
+    {
+        return Ok(DirectOutcome::missing_plans(
+            "Cargo feature selection changed",
+            selected
+                .iter()
+                .filter(|&&idx| Some(plans[idx].selection) != selection)
+                .map(|&idx| plans[idx].package_name.clone()),
+        ));
     }
 
     // Dependencies can be outside the inventory. They are never used
@@ -9135,18 +9236,315 @@ struct TargetRole {
     paired: bool,
 }
 
-// Ignore unrelated fields (notably the complete list of dependency
-// declarations for every package), but require every target identity.
+/// Cargo resolves features for the selected packages together. The
+/// compiler arguments of one package alone don't say which other
+/// members contributed features, or whether dev-dependencies participated.
+#[derive(Default)]
+struct Selection {
+    all: bool,
+    packages: BTreeSet<String>,
+    dev: bool,
+}
+
+impl Selection {
+    fn from_args(args: &[OsString]) -> Option<Self> {
+        let mut result = Self::default();
+        let mut args = args.iter().take_while(|arg| *arg != "--");
+        while let Some(arg) = args.next() {
+            let word = arg.to_str()?;
+            let (flag, inline) = word
+                .split_once('=')
+                .map_or((word, None), |(f, v)| (f, Some(v)));
+            match flag {
+                "--all-targets" | "--tests" | "--examples" | "--benches" => result.dev = true,
+                "--workspace" | "--all" => result.all = true,
+                "--exclude" => return None,
+                "-p" | "--package" => {
+                    result
+                        .packages
+                        .insert(inline.or_else(|| args.next()?.to_str())?.to_owned());
+                }
+                "--test" | "--example" | "--bench" | "--bin" | "-j" | "--jobs" | "--target-dir"
+                | "--message-format" | "--color" => {
+                    result.dev |= matches!(flag, "--test" | "--bench" | "--example");
+                    if inline.is_none() {
+                        args.next()?;
+                    }
+                }
+                _ if word.starts_with("-p") => {
+                    result.packages.insert(word[2..].to_owned());
+                }
+                _ => (),
+            }
+        }
+        Some(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query(
+        inventory: &CargoInventory,
+        work: &Path,
+        files: &[PathBuf],
+        packages: &[OsString],
+        workspace: bool,
+        all_targets: bool,
+        editor: &BTreeMap<PathBuf, String>,
+    ) -> Option<Self> {
+        let scope = CargoCheckScope::from_inventory(inventory, files);
+        if workspace || !packages.is_empty() || files.is_empty() {
+            return Some(Self {
+                all: packages.is_empty(),
+                packages: packages
+                    .iter()
+                    .map(|s| Some(s.to_str()?.to_owned()))
+                    .collect::<Option<_>>()?,
+                dev: all_targets
+                    || scope.tested_example
+                    || files_need_all_targets(work, files, editor),
+            });
+        }
+        let pkg_args: Vec<_> = scope
+            .packages
+            .iter()
+            .flat_map(|p| [OsString::from("-p"), p.clone()])
+            .collect();
+        let (selection, dev) = scope.initial_check_args(files, &pkg_args, editor);
+        let mut result = Self::from_args(&selection)?;
+        result.dev |= dev || all_targets;
+        Some(result)
+    }
+
+    fn identity(
+        &self,
+        inventory: &CargoInventory,
+        work: &Path,
+        cwd: &Path,
+        store: &Store,
+    ) -> Option<Digest> {
+        let mut members = BTreeMap::new();
+        for pkg in &inventory.packages {
+            if members.insert(pkg.name.as_str(), pkg).is_some() {
+                return None;
+            }
+        }
+        let mut chosen = BTreeSet::new();
+        if self.all {
+            chosen.extend(members.keys().copied());
+        } else if !self.packages.is_empty() {
+            for name in &self.packages {
+                chosen.insert(*members.get_key_value(name.as_str())?.0);
+            }
+        } else if work == cwd {
+            for id in inventory.workspace_default_members.as_ref()? {
+                chosen.insert(
+                    inventory
+                        .packages
+                        .iter()
+                        .find(|pkg| pkg.id.as_ref() == Some(id))?
+                        .name
+                        .as_str(),
+                );
+            }
+        } else {
+            let manifest = cwd
+                .ancestors()
+                .map(|p| p.join("Cargo.toml"))
+                .find(|p| p.is_file())?;
+            chosen.insert(
+                inventory
+                    .packages
+                    .iter()
+                    .find(|pkg| pkg.manifest_path == manifest)?
+                    .name
+                    .as_str(),
+            );
+        }
+        if chosen.is_empty() {
+            return None;
+        }
+        // A graph made up entirely of workspace crates with no features
+        // cannot acquire an extra feature from another selection.
+        let plain = members.values().all(|pkg| {
+            pkg.features.as_ref().is_some_and(BTreeMap::is_empty)
+                && pkg
+                    .dependencies
+                    .as_ref()
+                    .is_some_and(|deps| deps.iter().all(|dep| dep.member(&members).is_some()))
+        });
+        if plain {
+            return Some([0; 32]);
+        }
+
+        let mut active = chosen.clone();
+        let mut queue: Vec<_> = active.iter().copied().collect();
+        let mut dev = BTreeSet::new();
+        // A mandatory, unconditional normal path dependency with defaults
+        // already enabled contributes the same feature requests when
+        // selected explicitly too. Keep any extra dev requests separate.
+        while let Some(name) = queue.pop() {
+            for dep in members[name].dependencies.as_ref()? {
+                if dep.kind.as_deref() == Some("dev") && self.dev && chosen.contains(name) {
+                    dev.insert(name);
+                }
+                if dep.kind.is_none()
+                    && !dep.optional
+                    && dep.uses_default_features
+                    && dep.target.is_none()
+                    && let Some(child) = dep.member(&members)
+                    && active.insert(child)
+                {
+                    queue.push(child);
+                }
+            }
+        }
+        let mut h = blake3::Hasher::new_derive_key(crate::command::DIAG_SELECTION_EPOCH);
+        for (name, pkg) in &members {
+            let path = &pkg.manifest_path;
+            crate::command::field(&mut h, path.strip_prefix(work).ok()?.as_os_str().as_bytes());
+            h.update(&digest_file_fast(path, store.stamps())?);
+            // A featureless package with no dependencies cannot add
+            // requests to any other package in the selection.
+            let isolated =
+                pkg.features.as_ref()?.is_empty() && pkg.dependencies.as_ref()?.is_empty();
+            h.update(&[
+                u8::from(active.contains(name) && !isolated),
+                u8::from(dev.contains(name)),
+            ]);
+        }
+        Some(*h.finalize().as_bytes())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct MetadataDependency {
+    name: String,
+    path: Option<PathBuf>,
+    kind: Option<String>,
+    target: Option<String>,
+    optional: bool,
+    uses_default_features: bool,
+}
+
+impl MetadataDependency {
+    fn member<'a>(&self, members: &BTreeMap<&'a str, &MetadataPackage>) -> Option<&'a str> {
+        let (name, pkg) = members.get_key_value(self.name.as_str())?;
+        (pkg.manifest_path.parent()? == self.path.as_deref()?).then_some(*name)
+    }
+}
+
+// Even a library built without --test can be compiled under profile.test.
+// It may be used for an ordinary diagnostic only when test inherits dev.
+// Cargo can also compile two otherwise identical libraries with different
+// panic strategies in one --all-targets check. A linked test's BuildPlan
+// has its own verification and remains usable in either case.
+fn compatible_profiles(work: &Path, cwd: &Path, test: bool) -> Option<()> {
+    if std::env::vars_os().any(|(key, _)| {
+        (test && key.as_bytes().starts_with(b"CARGO_PROFILE_TEST_"))
+            || key == "CARGO_PROFILE_DEV_PANIC"
+    }) {
+        return None;
+    }
+    let overrides = |table: &toml::Table| {
+        table.get("profile").is_some_and(|profiles| {
+            (test && profiles.get("test").is_some())
+                || profiles
+                    .get("dev")
+                    .is_some_and(|dev| dev.get("panic").is_some())
+        })
+    };
+    let root = fs::read_to_string(work.join("Cargo.toml"))
+        .ok()?
+        .parse::<toml::Table>()
+        .ok()?;
+    if overrides(&root) {
+        return None;
+    }
+    for dir in crate::cargo_config_dirs(cwd) {
+        if let Some((_, text)) = crate::read_cargo_config(&dir).ok()? {
+            let config = text.parse::<toml::Table>().ok()?;
+            if config.contains_key("include") || overrides(&config) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+pub(crate) struct PlanSelection {
+    selection: Selection,
+    work: PathBuf,
+    observed: std::sync::OnceLock<Option<Digest>>,
+}
+
+impl PlanSelection {
+    pub(crate) fn for_command(args: &[OsString], roots: &Roots) -> Option<std::sync::Arc<Self>> {
+        if !can_record_plans(args) {
+            return None;
+        }
+        let work = roots.path(roots::WORK)?.canonicalize().ok()?;
+        let mut selection = Selection::from_args(args)?;
+        let test = matches!(crate::subcommand(args), Some((_, "test" | "t")));
+        selection.dev |= test;
+        if selection.dev {
+            compatible_profiles(&work, &std::env::current_dir().ok()?, test)?;
+        }
+        Some(std::sync::Arc::new(Self {
+            work,
+            selection,
+            observed: Default::default(),
+        }))
+    }
+
+    fn identity(&self, store: &Store, work: &Path, clippy: bool) -> Option<Digest> {
+        // Keep proofs for path dependencies outside WORK. They verify
+        // an exact artifact in verify_external_plans, but must never
+        // supply a primary plan or the calling workspace's member list.
+        if work != self.work {
+            return Some(blake3::derive_key(
+                "jato external path dependency proof v1",
+                &[],
+            ));
+        }
+        *self.observed.get_or_init(|| {
+            let cfg = crate::overlay::direct_config(work)?;
+            let budget = DiagBudget::new(
+                Instant::now(),
+                Some(15),
+                Duration::from_secs(30),
+                "cargo metadata",
+            );
+            let inventory = verified_inventory(
+                store,
+                work,
+                None,
+                clippy,
+                Some(&cfg),
+                &budget,
+                InventoryUse::Plan,
+            )
+            .ok()?;
+            let cwd = std::env::current_dir().ok()?;
+            self.selection.identity(&inventory, work, &cwd, store)
+        })
+    }
+}
+
+// Keep the target identities and the parts of dependency declarations
+// needed to tell feature contexts apart.
 #[derive(Serialize, Deserialize)]
 struct CargoInventory {
     #[serde(skip)]
     declarations: BTreeMap<PathBuf, Declarations>,
     packages: Vec<MetadataPackage>,
+    workspace_default_members: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct MetadataPackage {
     name: String,
+    id: Option<String>,
+    dependencies: Option<Vec<MetadataDependency>>,
+    features: Option<BTreeMap<String, Vec<String>>>,
     manifest_path: PathBuf,
     targets: Vec<MetadataTarget>,
 }
@@ -9318,6 +9716,12 @@ impl ObservedInventory {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InventoryUse {
+    Diagnostic,
+    Plan,
+}
+
 fn verified_inventory(
     store: &Store,
     workspace: &Path,
@@ -9325,6 +9729,7 @@ fn verified_inventory(
     want_clippy: bool,
     config: Option<&crate::overlay::CargoConfig>,
     budget: &DiagBudget,
+    usage: InventoryUse,
 ) -> Result<CargoInventory> {
     let live = || cargo_inventory(workspace, manifest_path, budget);
     if manifest_path.is_some() {
@@ -9347,11 +9752,27 @@ fn verified_inventory(
         .join(overlay_dir_name(workspace, want_clippy))
         .join("inventory");
     if let Some(meta) = ObservedInventory::load(&path, identity, workspace, store) {
-        crate::command::log("diag", format_args!("reused verified Cargo target list"));
+        match usage {
+            InventoryUse::Diagnostic => {
+                crate::command::log("diag", format_args!("reused verified Cargo target list"))
+            }
+            InventoryUse::Plan => crate::command::log(
+                "diag-rec",
+                format_args!("reused package list for feature selection"),
+            ),
+        }
         return Ok(meta);
     }
     budget.check_before_step()?;
-    crate::command::log("diag", format_args!("observing Cargo target list"));
+    match usage {
+        InventoryUse::Diagnostic => {
+            crate::command::log("diag", format_args!("observing Cargo target list"))
+        }
+        InventoryUse::Plan => crate::command::log(
+            "diag-rec",
+            format_args!("observing package list for feature selection"),
+        ),
+    }
     let mut cmd = inventory_command(None)?;
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -10027,6 +10448,7 @@ fn run_cargo_diag(
             want_clippy,
             config.as_ref(),
             budget,
+            InventoryUse::Diagnostic,
         )
     };
     let (diags, failed, other_failed) = if full_scope
@@ -10962,6 +11384,7 @@ mod tests {
         CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "demo".into(),
@@ -11606,7 +12029,7 @@ mod tests {
         let mut raw = json!({"packages":[{
             "name":"hello",
             "manifest_path":"/project/Cargo.toml",
-            "dependencies":[{"name":"ignored-dependency"}],
+            "dependencies":[{"name":"library","optional":false,"uses_default_features":true}],
             "targets":[
                 {"name":"hello","kind":["lib"],"src_path":"/project/core.rs","test":true},
                 {"name":"a-b","kind":["bin"],"src_path":"/project/a.rs","test":false},
@@ -11615,6 +12038,12 @@ mod tests {
                 {"name":"build-script-build","kind":["custom-build"],"src_path":"/project/build.rs","test":false}
             ]
         }]});
+        let mut truncated = raw.clone();
+        truncated["packages"][0]["dependencies"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("optional");
+        assert!(serde_json::from_value::<CargoInventory>(truncated).is_err());
         let inventory: CargoInventory = serde_json::from_value(raw.clone()).unwrap();
         let mut def = BTreeSet::new();
         let mut extra = BTreeSet::new();
@@ -12116,6 +12545,7 @@ mod tests {
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "demo".into(),
@@ -12341,6 +12771,7 @@ mod tests {
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "demo".into(),
@@ -12383,7 +12814,7 @@ mod tests {
             marker: Default::default(),
         };
 
-        // 1. Binary JCP2 roundtrip & fast header timestamp peek.
+        // 1. Binary JCP3 roundtrip & fast header timestamp peek.
         let bin = plan.encode().unwrap();
         let dec = CheckPlan::decode(&bin).unwrap();
         assert_eq!(dec.package_name, plan.package_name);
@@ -12407,11 +12838,11 @@ mod tests {
             assert!(CheckPlan::decode(&zstd::bulk::compress(&raw, 1).unwrap()).is_none());
         }
 
-        // Verify the `pinned` flag bit round-trips cleanly in JCP2 binary format.
+        // Verify the `pinned` flag bit round-trips cleanly in JCP3 binary format.
         let mut pinned_plan = plan.clone();
         pinned_plan.pinned = true;
-        let pbin = pinned_plan.encode().expect("encode pinned JCP2");
-        let pdec = CheckPlan::decode(&pbin).expect("decode pinned JCP2");
+        let pbin = pinned_plan.encode().expect("encode pinned JCP3");
+        let pdec = CheckPlan::decode(&pbin).expect("decode pinned JCP3");
         assert!(pdec.pinned);
 
         // 2. Legacy 0.22.11 JSON plan in SCOPE_REPO seamlessly migrates into
@@ -12802,6 +13233,32 @@ exclude = ["crates/skipped"]
     }
 
     #[test]
+    fn space_and_nested_predicates_do_not_hide_test_attributes() {
+        for src in [
+            "#[test]",
+            "# [ test ]",
+            "#[cfg ( test )]",
+            "#![cfg(any(target_os = \"none\", test))]",
+            "#[cfg_attr(not(test), cfg(any()))]",
+            "#[cfg(/* ] */ test)]",
+            "# /* */ [test]",
+            "#[cfg(all(target_os = \"]\", test))]",
+            "#[tokio::test(flavor = \"current_thread\")]",
+            "#[cfg(any(/*x*/unix, all(test, not(miri))))]",
+        ] {
+            assert!(mentions_test_attribute(src), "{src}");
+        }
+        for src in [
+            "fn test() {}",
+            "#[derive(Clone)] struct Latest;",
+            "#[cfg(feature = \"test_data\")] fn test() {}",
+            "#[allow(unused)] pub fn name(){println!(\"test\");}",
+        ] {
+            assert!(!mentions_test_attribute(src), "{src}");
+        }
+    }
+
+    #[test]
     fn diagnostic_learning_requires_plain_cargo_settings() {
         let allowed = |s: &str| {
             can_record_plans(
@@ -12812,6 +13269,8 @@ exclude = ["crates/skipped"]
         };
         for command in [
             "check --all-targets -p app --color always",
+            "test --no-run",
+            "t --lib",
             "check --workspace --exclude helper --locked -j2",
             "build --bin cli --target-dir=other -papp",
             "clippy --no-deps --message-format=json -- -D warnings",
@@ -12819,6 +13278,8 @@ exclude = ["crates/skipped"]
             assert!(allowed(command), "{command}");
         }
         for command in [
+            "test --profile release --no-run",
+            "t --lib --all-features",
             "check -qFextra",
             "build -F extra",
             "check --features=x",
@@ -12862,6 +13323,7 @@ exclude = ["crates/skipped"]
         let plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            selection: [0; 32],
             recorded_at_secs: 0,
             is_clippy: true,
             package_name: "app".into(),
@@ -13044,6 +13506,7 @@ exclude = ["crates/skipped"]
         let vdep_plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "vdep".into(),
@@ -13088,6 +13551,7 @@ exclude = ["crates/skipped"]
         let app_plan = CheckPlan {
             version: CHECK_PLAN_VERSION,
             cargo_env: cargo_build_env(),
+            selection: [0; 32],
             recorded_at_secs: now_secs(),
             is_clippy: false,
             package_name: "app".into(),

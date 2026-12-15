@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.137
+
+A check of the entire workspace enabled an extra feature through a sibling. A later check of the app alone used that feature and silently missed a type error. Store the selection of packages and development dependencies with each primary compiler plan. Use the observed Cargo inventory, check each manifest and prefer matching plans. Keep a common identity for graphs of workspace crates without features. A separately rooted path dependency can still prove an exact upstream artifact.
+
+Another incorrect result came from a library built for tests. Cargo compiled it without a harness but under the test profile, with different assertions or a different panic strategy. Decline to learn from these invocations when the settings can differ. Check the manifest, Cargo configuration and environment. With whole builds enabled and disabled, the three fixtures caught all 76 expected type errors. The previous code missed 41.
+
+A file check after `test --lib --no-run` could pass an error under `cfg(not(test))`. Require the matching ordinary plan when only the harness covered the file, or ask Cargo to check it.
+
+Six spellings of inline test attributes, including nested predicates and comments, bypassed file checks with whole builds enabled and disabled. Look for the test identifier in an attribute before narrowing the target list. In a separate 48-library Git workspace with default features, all 49 direct diagnostics stayed direct, including eight errors and repairs. Median repeat latency was 105 ms before selection checks and 104 ms after. The median after a library edit was 1,391 and 1,046 ms, and after a repair 555 and 696 ms. These are eight alternating pairs on an EPYC 9354 with 64 logical CPUs, Fedora x86_64 Linux 7.3.4, Btrfs, Rust 1.100.1 dev with two jobs, optimized Jato, load 167 at start and 181 at finish.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 385 unit tests, 430 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.136
 
 A sequence of small cache entries could fill the entire eviction window. If at least eight of the 64 candidates were under 64 KiB in a cache with larger entries on average, score up to three more windows. Preserve the score, freshness cutoff, hard budget and number of evictions per batch. Cap the additional output-list probes at 64. Count rows scored and later entries actually removed, and report the largest file count attributable to a single retirement.

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- [x] Check Cargo feature unification across package, workspace and development dependency selections. Compare file and package diagnostics after a profile change in a manifest, a configuration file and the environment.
+- [x] Exercise ordinary diagnostics after a test build selected only the library harness. Require `cfg(not(test))` errors to reach the caller.
+- [x] Widen file checks for spaced and nested test attributes. Exercise both a cold check and an edit with a warm plan.
+- [ ] Measure how often changing package selection forces Cargo to repeat a check with the same compiler flags. Keep direct reuse only where the full feature requests can be proved equivalent.
+
+
+
 - [x] Look past clusters of compact entries while bounding scored rows and probes. Test ties, fresh entries, the hard limit and actual removals.
 - [x] Report the largest number of unlink attempts from one entry and count extended scans and their evictions.
 - [x] Distinguish changes in source, metadata and link counts without exposing the file name in the new fields. Cover serial checks, parallel checks and a later hit.
@@ -12,7 +19,6 @@
 - [x] Recheck declared variables supplied by Cargo configuration on a warm target and after switching commands.
 - [x] Separate the caller’s search paths from Cargo’s additions when learning a plan from a compiler-only build.
 - [x] Keep command-line configuration, feature switches and alternate profiles out of plain diagnostic plans.
-- [ ] Compare feature unification in ordinary package and workspace selections and verify default diagnostics when they differ.
 - [x] Keep exact spellings of declared macro settings across target changes, warm builds and diagnostic retries. Exercise a macro that stores only the length.
 - [x] Stream large dependency files, reject incomplete reads and unescape compiler environment names. Test a split record, a missing final newline, escaped names and oversized inputs.
 - [ ] Measure freshness work after changing a declared variable in a project with several profiles and target selections.

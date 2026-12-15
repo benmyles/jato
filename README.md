@@ -6,6 +6,16 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Package selection for diagnostics in 0.22.137
+
+If you relied on a direct `jato diag` after switching between workspace and package checks, enabling development dependencies, or compiling a test harness alone, repeat the check. A sibling package could have enabled extra features, and a test build could have disabled code or assertions that ordinary builds check.
+
+Jato now verifies Cargo’s package selection before using a compiler plan. If it cannot verify the same feature requests, it asks Cargo to check the requested packages. A changed selection can show `Cargo feature selection changed` in `jato why` and `jato diag --json`. Old diagnostic plans will be learned again. Normal compiler results and build targets stay in place.
+
+An inline test condition can include comments, spaces or nested predicates. File checks now recognize more of these forms. Use `jato diag --all-targets` for explicit coverage of tests, examples and benches. If you used file checks alone for these conditions, repeat them.
+
+
+
 ## Eviction and compiler misses in 0.22.136
 
 After a burst of small entries, Jato can look beyond the oldest 2,048 results for entries that free more space at lower rebuild cost. It scores at most 8,192 per batch. `jato stats` shows how many extra candidates it examined and how many it removed. In the `counters` object of `jato stats --json`, compare `index_evict_rows`, `index_evict_extra_rows`, `index_evict_extended` and `index_evict_extra_entries` over the same interval. The `[index-trim]` trace also reports the largest number of files scheduled for removal by one retired entry as `max_entry_unlinks`.

@@ -363,7 +363,7 @@ enum Mode {
 
 struct Server {
     mode: Mode,
-    record_check_plans: bool,
+    record_check_plans: Option<Arc<crate::diag::PlanSelection>>,
     roots: Roots,
     /// The process Cargo was started in.
     cargo: u32,
@@ -807,7 +807,9 @@ impl Server {
         } else {
             Job::unit(request, self.roots.path(crate::roots::TARGET))
         };
-        job.record_check_plan = cargo && self.record_check_plans;
+        if cargo {
+            job.record_check_plan.clone_from(&self.record_check_plans);
+        }
         let mut store = self.store();
         // Cargo opens RUSTC_WRAPPER again for each compiler. An install can
         // replace it while this supervisor is still running. Only ask our
@@ -2332,7 +2334,7 @@ fn supervise_unwatched(
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let server = Arc::new(Server {
-        record_check_plans: crate::diag::can_record_plans(&job.request.args),
+        record_check_plans: crate::diag::PlanSelection::for_command(&job.request.args, &job.roots),
         mode: Mode::Unwatched {
             cargo_exe,
             fresh_incremental,
@@ -2905,7 +2907,7 @@ fn supervise_once(
         .as_ref()
         .and_then(|s| s.prior_launch(&store, &job.roots));
     let server = Arc::new(Server {
-        record_check_plans: crate::diag::can_record_plans(&job.request.args),
+        record_check_plans: crate::diag::PlanSelection::for_command(&job.request.args, &job.roots),
         mode: Mode::Watched {
             scopes: session.scopes(),
             parts: Box::new(Mutex::new(Parts::starting_from(start))),
