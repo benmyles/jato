@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Group small replacements while keeping every retired object out of later claims in the same transaction. Exercise both storage layouts, failure and retry.
+- [ ] Measure index commits, wait and deferred unlinks on overlapping real workspaces after grouping replacements.
+- [x] Identify which output failed in-place validation and count the first cause for each omitted compilation. Keep the added fields free of user paths.
+- [ ] Measure how many partial builds start with missing outputs, changed fingerprints or a changed script input shared by many parts. Check whether an isolated missing output can be restored when every other input and output still matches.
+
 - [x] Check all targets Cargo selects for a shared source file, including targets with no previous successful compilation. Keep a single named integration test focused.
 - [x] Resolve test, example and bench roots through symlinks and custom manifest paths. Keep the named target in mixed file and package checks.
 - [x] Retry direct coverage for a helper behind a parent's `cfg(test)`. Resolve module paths with spaces and `..` when checking Cargo's depfiles.

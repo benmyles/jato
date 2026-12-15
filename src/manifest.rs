@@ -420,25 +420,37 @@ pub(crate) struct InputMismatch {
     change: Changed,
 }
 
+pub(crate) fn path_kind(path: &Path) -> &'static str {
+    match path.extension().and_then(OsStr::to_str) {
+        Some("rmeta") => "rmeta",
+        Some("rlib") => "rlib",
+        Some("rs") => "rs",
+        Some("so") => "so",
+        Some("a") => "a",
+        Some("o") => "o",
+        Some("d") => "d",
+        Some("dwo") => "dwo",
+        Some("h") => "h",
+        Some("c") => "c",
+        Some("toml") => "toml",
+        _ => "other",
+    }
+}
+
+pub(crate) fn root_name(root: u8) -> &'static str {
+    match root {
+        crate::roots::WORK => "workspace",
+        crate::roots::TARGET => "target",
+        _ => "absolute",
+    }
+}
+
 impl InputMismatch {
     fn new(input: &Input, change: Changed) -> Self {
         let kind = if matches!(input.state, State::Dir(..)) {
             "directory"
         } else {
-            match input.path.extension().and_then(OsStr::to_str) {
-                Some("rmeta") => "rmeta",
-                Some("rlib") => "rlib",
-                Some("rs") => "rs",
-                Some("so") => "so",
-                Some("a") => "a",
-                Some("o") => "o",
-                Some("d") => "d",
-                Some("dwo") => "dwo",
-                Some("h") => "h",
-                Some("c") => "c",
-                Some("toml") => "toml",
-                _ => "other",
-            }
+            path_kind(&input.path)
         };
         Self {
             root: input.root,
@@ -450,11 +462,7 @@ impl InputMismatch {
 
 impl std::fmt::Display for InputMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let root = match self.root {
-            crate::roots::WORK => "workspace",
-            crate::roots::TARGET => "target",
-            _ => "absolute",
-        };
+        let root = root_name(self.root);
         let change = match self.change {
             Changed::Contents => "contents",
             Changed::Entries => "entries",
@@ -502,6 +510,43 @@ pub struct Stale {
     /// packages and targets in. Cargo reads them again whenever it runs
     /// and decides again what to build.
     pub replanned: Vec<u32>,
+    pub causes: RebuildCauses,
+}
+
+/// Why the chosen starting build leaves compilations for Cargo. Charge
+/// each compilation once, to the first rule that excluded it. The counts
+/// describe selection, not the number of times Cargo will call rustc.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RebuildCauses {
+    inputs: usize,
+    programs: usize,
+    pinned: usize,
+    borrowed: usize,
+    scripts: usize,
+    widest: Option<(u32, usize)>,
+}
+
+impl RebuildCauses {
+    pub fn explain(&self, manifest: &Manifest, count: usize) -> Option<String> {
+        if count == 0 || (count == 1 && self.inputs == 1 && self.scripts == 0) {
+            return None;
+        }
+        let consumers = count - self.inputs - self.programs - self.pinned - self.borrowed;
+        let mut line = format!(
+            "compilations left out inputs={} script_programs={} location={} borrowed={} consumers={consumers} scripts_with_changed_inputs={}",
+            self.inputs, self.programs, self.pinned, self.borrowed, self.scripts,
+        );
+        if let Some((at, breadth)) = self.widest {
+            let input = &manifest.inputs[at as usize];
+            let label = InputMismatch::new(input, Changed::Otherwise);
+            line.push_str(&format!(
+                " widest_readers={breadth} widest_root={} widest_kind={}",
+                root_name(label.root),
+                label.kind
+            ));
+        }
+        Some(line)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2173,10 +2218,10 @@ impl Manifest {
             }
             (State::Absent, Kind::File) => {
                 if let Some(out) = self.own_output_found_absent(input) {
-                    let (same, _, bytes) =
+                    let (result, bytes) =
                         crate::cas::holds_readonly(out, path, None, roots, stamps, shared);
                     *hashed += bytes;
-                    if same {
+                    if result.is_ok() {
                         push_seen(seen);
                         return Ok(());
                     }
@@ -2301,17 +2346,20 @@ impl Manifest {
             again: vec![false; self.parts.len()],
             scripts: vec![false; self.scripts.len()],
             replanned: Vec::new(),
+            causes: RebuildCauses::default(),
         };
         for difference in differences {
             let at = difference.input;
-            let mut examined = false;
+            let mut readers = 0;
             for (part, again) in self.parts.iter().zip(&mut stale.again) {
                 if part.inputs.binary_search(&at).is_ok() {
+                    stale.causes.inputs += usize::from(!*again);
                     *again = true;
-                    examined = true;
+                    readers += 1;
                 }
             }
-            if self.own.binary_search(&at).is_ok() {
+            let own = self.own.binary_search(&at).is_ok();
+            if own {
                 // A program nobody can have run again examined it.
                 if self.strays.binary_search(&at).is_ok() {
                     return Err((
@@ -2324,8 +2372,10 @@ impl Manifest {
                 let mut scripted = false;
                 for (script, again) in self.scripts.iter().zip(&mut stale.scripts) {
                     if script.inputs.binary_search(&at).is_ok() {
+                        stale.causes.scripts += usize::from(!*again);
                         *again = true;
                         scripted = true;
+                        readers += 1;
                     }
                 }
                 // What Cargo itself made of it, it has to be able to make
@@ -2337,6 +2387,11 @@ impl Manifest {
                     }
                     stale.replanned.push(at);
                 }
+            }
+            if readers > 0 && stale.causes.widest.is_none_or(|(_, n)| readers > n) {
+                stale.causes.widest = Some((at, readers));
+            }
+            if own {
                 continue;
             }
             // Cargo goes by whether a file it asks about is there. What
@@ -2349,7 +2404,7 @@ impl Manifest {
                 }
                 stale.replanned.push(at);
             }
-            if !(asked || examined) {
+            if !asked && readers == 0 {
                 return Err((at, "which the build itself examined"));
             }
         }
@@ -2367,7 +2422,10 @@ impl Manifest {
                     .any(|at| self.outputs[*at as usize].digest == program.digest)
             };
             match self.parts.iter().position(|part| makes(&part)) {
-                Some(part) if program.size > 0 => stale.again[part] = true,
+                Some(part) if program.size > 0 => {
+                    stale.causes.programs += usize::from(!stale.again[part]);
+                    stale.again[part] = true;
+                }
                 _ => {
                     let at = differences
                         .iter()
@@ -2382,6 +2440,7 @@ impl Manifest {
         }
         if elsewhere {
             for &part in &self.pinned {
+                stale.causes.pinned += usize::from(!stale.again[part as usize]);
                 stale.again[part as usize] = true;
             }
         }
@@ -2431,6 +2490,7 @@ impl Manifest {
                 for &part in borrowed.by_ref() {
                     let j = part as usize;
                     if !stale.again[j] {
+                        stale.causes.borrowed += 1;
                         stale.again[j] = true;
                         pending.push(j);
                     }
@@ -3553,6 +3613,12 @@ mod tests {
         assert_eq!(
             m.stale_parts(&[gone(1)], false),
             Ok(Stale {
+                causes: RebuildCauses {
+                    inputs: 1,
+                    scripts: 0,
+                    widest: Some((1, 1)),
+                    ..Default::default()
+                },
                 again: vec![true, false],
                 scripts: vec![],
                 replanned: vec![1],
@@ -3587,6 +3653,12 @@ mod tests {
         assert_eq!(
             planned.stale_parts(&[other(0), other(2)], false),
             Ok(Stale {
+                causes: RebuildCauses {
+                    inputs: 1,
+                    scripts: 0,
+                    widest: Some((2, 1)),
+                    ..Default::default()
+                },
                 again: vec![false, true],
                 scripts: vec![],
                 replanned: vec![0],
@@ -3652,6 +3724,12 @@ mod tests {
         assert_eq!(
             scripted.stale_parts(&[other(7)], false),
             Ok(Stale {
+                causes: RebuildCauses {
+                    programs: 1,
+                    scripts: 1,
+                    widest: Some((7, 1)),
+                    ..Default::default()
+                },
                 again: vec![true, false],
                 scripts: vec![true],
                 replanned: vec![],
@@ -3660,6 +3738,12 @@ mod tests {
         assert_eq!(
             scripted.stale_parts(&[other(0)], false),
             Ok(Stale {
+                causes: RebuildCauses {
+                    programs: 1,
+                    scripts: 1,
+                    widest: Some((0, 1)),
+                    ..Default::default()
+                },
                 again: vec![true, false],
                 scripts: vec![true],
                 replanned: vec![0],

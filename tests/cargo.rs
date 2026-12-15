@@ -14194,6 +14194,22 @@ fn edits_in_a_built_target_record_a_whole_build_and_catch_hidden_inputs() {
     }
     writer_field(line, "output_hashed_bytes");
     assert!(writer_field(line, "outputs") > 0);
+    let causes = report
+        .lines()
+        .find(|line| line.contains("compilations left out "))
+        .unwrap_or_else(|| panic!("{report}"));
+    assert!(
+        causes.contains("inputs=1 script_programs=0 location=0 borrowed=0 consumers=1"),
+        "{causes}"
+    );
+    assert!(
+        causes.contains("widest_readers=1 widest_root=workspace widest_kind=other"),
+        "{causes}"
+    );
+    assert!(
+        !causes.contains('/') && !causes.contains("leaf"),
+        "{causes}"
+    );
 
     // A brand-new checkout with the edited sources gets an instant whole-build
     // hit for B1 with zero compilations!
@@ -30035,6 +30051,45 @@ fn delegating_a_warm_build_does_not_queue_for_a_reason_counter() {
     assert!(!trace.contains("operation=bookkeeping"), "{trace}");
     assert!(finishes_while_writer_is_busy(&p, &mut build()));
     assert_eq!(p.count("left_to_cargo_disabled"), 3, "{}", p.stats());
+}
+
+#[test]
+fn a_missing_retained_output_has_a_path_free_explanation() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    p.run(&["build"]);
+    let target = p.root.join("target");
+    let library = files_of(&target)
+        .into_iter()
+        .find(|file| {
+            file.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("libleaf-") && name.ends_with(".rlib"))
+        })
+        .unwrap();
+    fs::remove_file(target.join(&library)).unwrap();
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("edit: {}", leaf::value()); }"#,
+    );
+    p.run(&["build"]);
+    let why = p.run(&["why", "--target-dir", "target"]);
+    let report = String::from_utf8_lossy(&why.stdout);
+    let line = report
+        .lines()
+        .find(|line| line.contains("in-place validation failed"))
+        .unwrap_or_else(|| panic!("{report}"));
+    assert!(line.contains("target_inputs_match=true"), "{line}");
+    assert!(
+        line.contains(
+            "output_root=target output_kind=rlib output_change=missing output_producer=compiler"
+        ),
+        "{line}"
+    );
+    assert!(!line.contains('/') && !line.contains("leaf"), "{line}");
+    assert!(target.join(&library).is_file());
 }
 
 #[test]

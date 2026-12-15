@@ -381,7 +381,8 @@ impl Publication {
 }
 
 type JoinedWrite = Box<
-    dyn FnOnce(&Store, &mut WriteGuard<'_>, &mut CommitGuard<'_>) -> Result<Publication> + Send,
+    dyn FnOnce(&Store, &mut WriteGuard<'_>, &mut CommitGuard<'_>) -> Result<Option<Publication>>
+        + Send,
 >;
 struct JoinUnit {
     limit: u64,
@@ -438,6 +439,11 @@ impl Submission<'_> {
             _ => unreachable!(),
         };
         Box::new(move |store, wg, guard| {
+            // Check every reference, including objects supplied by a
+            // previous result instead of a private staging file.
+            if !wg.can_claim(entry.linked.as_chunks::<32>().0) {
+                return Ok(None);
+            }
             let unit = Submission {
                 producer: &producer,
                 detail: &detail,
@@ -454,7 +460,7 @@ impl Submission<'_> {
                 used: &used,
                 noted: &noted,
             };
-            store.insert_submission(wg, guard, unit)
+            store.insert_submission(wg, guard, unit).map(Some)
         })
     }
 }
@@ -4348,7 +4354,7 @@ impl Store {
                             if left(i) {
                                 continue;
                             }
-                            let (ok, _, bytes) = holds_readonly(
+                            let (result, bytes) = holds_readonly(
                                 &outputs[i],
                                 &dests_ref[i],
                                 None,
@@ -4357,7 +4363,7 @@ impl Store {
                                 Some(shared),
                             );
                             hashed += bytes;
-                            if !ok {
+                            if result.is_err() {
                                 todo_local.push(i);
                             }
                         }
@@ -5428,44 +5434,45 @@ impl Store {
                 .is_ok_and(|digest| digest == output.digest)
     }
 
-    /// Verify in parallel that every non-skipped output already holds its
-    /// recorded bytes and permissions on disk. Short-circuits on the first
-    /// mismatch and records any newly hashed stamps.
-    /// Returns the match and the number of bytes hashed for this check.
+    /// Check all retained files, reporting one observed mismatch and the
+    /// bytes hashed. Do not probe the mismatched file a second time.
     pub fn holds_all_parallel(
         &mut self,
         outputs: &[crate::manifest::Output],
         skip: &[bool],
         roots: &Roots,
-    ) -> (bool, u64) {
-        let mut checks: Vec<(usize, PathBuf)> = Vec::with_capacity(outputs.len());
-        for (i, output) in outputs.iter().enumerate() {
-            if skip.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            let Some(dest) = roots.join(output.root, &output.path) else {
-                return (false, 0);
-            };
-            checks.push((i, dest));
-        }
+    ) -> (Option<OutputMismatch>, u64) {
+        let checks: Vec<_> = (0..outputs.len())
+            .filter(|&i| !skip.get(i).copied().unwrap_or(false))
+            .collect();
         // A pre-Cargo validation usually has no compiler session yet.
         // Share cold hashes of Cargo's large hard links within this check,
         // as we do during restore. Still check each name, mode and digest.
         let local = SharedStamps::new();
         let shared = self.shared.as_deref().unwrap_or(&local);
         let stamps = &self.stamps;
-        let mismatch = std::sync::atomic::AtomicBool::new(false);
-        let verify = |chunk: &[(usize, PathBuf)]| {
+        let mismatch = std::sync::OnceLock::new();
+        let verify = |chunk: &[usize]| {
             let mut hashed = 0;
-            for (i, dest) in chunk {
-                if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
+            // Keep one path buffer per worker. An early failure can now
+            // avoid even constructing most of the paths in a large build.
+            let mut dest = PathBuf::new();
+            for &i in chunk {
+                if mismatch.get().is_some() {
                     break;
                 }
-                let (ok, _, h) =
-                    holds_readonly(&outputs[*i], dest, None, roots, stamps, Some(shared));
+                let output = &outputs[i];
+                let (result, h) = if roots.join_into(output.root, &output.path, &mut dest) {
+                    holds_readonly(output, &dest, None, roots, stamps, Some(shared))
+                } else {
+                    (Err("unmapped"), 0)
+                };
                 hashed += h;
-                if !ok {
-                    mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Err(change) = result {
+                    let _ = mismatch.set(OutputMismatch {
+                        index: Some(i),
+                        change,
+                    });
                     break;
                 }
             }
@@ -5486,7 +5493,10 @@ impl Store {
                     .into_iter()
                     .map(|handle| {
                         handle.join().unwrap_or_else(|_| {
-                            mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let _ = mismatch.set(OutputMismatch {
+                                index: None,
+                                change: "worker",
+                            });
                             0
                         })
                     })
@@ -5496,7 +5506,7 @@ impl Store {
         if total_hashed > 0 {
             self.count("hashed_bytes", total_hashed);
         }
-        (!mismatch.into_inner(), total_hashed)
+        (mismatch.into_inner(), total_hashed)
     }
 
     /// Count a record as used now, when the index is next written.
@@ -6034,9 +6044,9 @@ impl Store {
         }
         let mut replies = Vec::new();
         for queued in others {
-            // Once this transaction retired an object, another publication
-            // could need the very name pending unlink at commit. Let the
-            // remaining workers retry after this writer has closed.
+            // The writer may have retired a few unrelated variants.
+            // Keep the scan bounded. A worker needing a retired object
+            // must retry after this writer has closed.
             // Stop at the first hard capacity breach. Even then we only
             // need to recover headroom once for the whole transaction.
             if queued.limit != limit
@@ -6046,7 +6056,9 @@ impl Store {
                 break;
             }
             wg.begin_next_publication();
-            let result = (queued.apply)(self, &mut wg, &mut guard)?;
+            let Some(result) = (queued.apply)(self, &mut wg, &mut guard)? else {
+                break;
+            };
             ensure!(
                 !matches!(result, Publication::Declined(_)),
                 "queued item lost an object or exceeded the budget"
@@ -6981,6 +6993,12 @@ impl Drop for Store {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OutputMismatch {
+    pub index: Option<usize>,
+    pub change: &'static str,
+}
+
 /// Lock-free mirror of `Store::holds` for parallel existing-target restore
 /// checks (`fresh` and `undo`). Probes `StampCache` directly (~30 ns/lookup)
 /// and writes newly hashed digests directly into `stamps`.
@@ -6991,7 +7009,7 @@ pub(crate) fn holds_readonly(
     roots: &Roots,
     stamps: &StampCache,
     shared: Option<&SharedStamps>,
-) -> (bool, Option<(Stamp, Digest)>, u64) {
+) -> (Result<(), &'static str>, u64) {
     use std::os::unix::fs::MetadataExt;
     let owned_meta;
     let meta = match pre_meta {
@@ -7001,28 +7019,33 @@ pub(crate) fn holds_readonly(
                 owned_meta = m;
                 &owned_meta
             }
-            Err(_) => return (false, None, 0),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Err("missing"), 0),
+            Err(_) => return (Err("unreadable"), 0),
         },
     };
-    if !meta.is_file()
-        || meta.permissions().mode() & 0o777 != output.mode & 0o777
-        || (output.needs_single_link() && meta.nlink() != 1)
-    {
-        return (false, None, 0);
+    if !meta.is_file() {
+        return (Err("type"), 0);
+    }
+    if meta.permissions().mode() & 0o777 != output.mode & 0o777 {
+        return (Err("permissions"), 0);
+    }
+    if output.needs_single_link() && meta.nlink() != 1 {
+        return (Err("hard_links"), 0);
     }
     if output.encoding.is_marked() {
         let (ok, hashed) = holds_marked(output, dest, Stamp::of(meta), roots, stamps);
-        return (ok, None, hashed);
+        return (ok.then_some(()).ok_or("marked_unverified"), hashed);
     }
     if meta.len() != output.size {
-        return (false, None, 0);
+        return (Err("size"), 0);
     }
+    let matches = |digest: Digest| (digest == output.digest).then_some(()).ok_or("contents");
     let stamp = Stamp::of(meta);
     if let Some(d) = shared
         .and_then(|sh| sh.get(&stamp))
         .or_else(|| stamps.get(&stamp))
     {
-        return (d == output.digest, None, 0);
+        return (matches(d), 0);
     }
     let compute = || -> io::Result<CheckDigest> {
         let (digest, read, _) = scan::digest_file(dest, &[])?;
@@ -7037,8 +7060,8 @@ pub(crate) fn holds_readonly(
         None => compute(),
     };
     match res {
-        Ok((digest, learned, hashed)) => (digest == output.digest, learned, hashed),
-        Err(_) => (false, None, 0),
+        Ok((digest, _, hashed)) => (matches(digest), hashed),
+        Err(_) => (Err("unverified"), 0),
     }
 }
 
@@ -10136,6 +10159,8 @@ mod tests {
             Pending,
             HardLimit,
             ChangedBudget,
+            Independent,
+            AbortReplacements,
         }
         use Case::*;
         for (count, case) in [
@@ -10146,9 +10171,12 @@ mod tests {
             (6, Pending),
             (6, HardLimit),
             (6, ChangedBudget),
+            (6, Independent),
+            (6, AbortReplacements),
         ] {
             let retire = case == Replace;
-            let fail = case == Abort;
+            let independent = matches!(case, Independent | AbortReplacements);
+            let fail = matches!(case, Abort | AbortReplacements);
             let split = matches!(case, HardLimit | ChangedBudget);
             let root = tempfile::tempdir().unwrap();
             let cache = root.path().join("index");
@@ -10219,6 +10247,26 @@ mod tests {
                 record.detail = *blake3::hash(&detail).as_bytes();
                 (record, [file])
             };
+            let mut old_objects = Vec::new();
+            if independent {
+                for i in 0..count {
+                    let (old, mut files) = prepare(&mut store, i + 40);
+                    old_objects.push(object_path(&cache, &files[0].digest, files[0].packed));
+                    assert!(
+                        store
+                            .commit(
+                                "Rust compiler",
+                                &[i as u8; 32],
+                                &old,
+                                &detail,
+                                10,
+                                &mut files
+                            )
+                            .unwrap()
+                            .is_some()
+                    );
+                }
+            }
             if retire {
                 // Replacing this result in the first publication schedules
                 // the object needed by worker 2 for deletion on commit.
@@ -10313,21 +10361,30 @@ mod tests {
                 drop(gate);
             });
             let writers = store.stamps.index_writers();
-            let expected = if fail {
+            // The first replacement can share with worker 1. Worker 2
+            // must wait for the pending deletion and try a new claim.
+            let expected = if fail || retire {
                 count - 1
-            } else if retire {
-                count + 1
             } else if split {
                 count
             } else {
                 count.div_ceil(16)
             };
-            assert_eq!(writers["publish"].writes, expected as u64, "{case:?}");
+            assert_eq!(
+                writers["publish"].writes,
+                (expected + old_objects.len() + usize::from(retire)) as u64,
+                "{case:?}"
+            );
+            for (id, path) in old_objects.iter().enumerate() {
+                assert_eq!(path.exists(), fail && id == 4, "{case:?} old object {id}");
+            }
             let counters: BTreeMap<_, _> = store.stamps.read_counters().into_iter().collect();
-            let joined = if fail || retire { 0 } else { count - expected };
+            let joined = if fail { 0 } else { count - expected };
             let retries = if fail {
                 count
-            } else if retire || split {
+            } else if retire {
+                count - 2
+            } else if split {
                 count - 1
             } else {
                 0
@@ -10352,7 +10409,9 @@ mod tests {
                 assert!(bytes as u64 <= store.budget().unwrap());
             }
             for (i, (recipe, key, digest, packed, invalid)) in wanted.into_iter().enumerate() {
-                assert_eq!(store.entry_still_present(&key), !invalid);
+                // An aborted replacement keeps the old result with
+                // this key, while the attempted new object is absent.
+                assert_eq!(store.entry_still_present(&key), !invalid || independent);
                 assert_eq!(object_path(&cache, &digest, packed).is_file(), !invalid);
                 let row = ro
                     .get(store.tables.objects, &digest)
@@ -11123,17 +11182,40 @@ mod tests {
         let mut leave = [false; 128];
         assert_eq!(
             store.holds_all_parallel(&outputs, &leave, &roots),
-            (true, stamp.len())
+            (None, stamp.len())
         );
         outputs[127].digest[0] ^= 1;
-        assert!(!store.holds_all_parallel(&outputs, &leave, &roots).0);
+        assert_eq!(
+            store.holds_all_parallel(&outputs, &leave, &roots).0,
+            Some(super::OutputMismatch {
+                index: Some(127),
+                change: "contents"
+            })
+        );
         leave[127] = true;
-        assert!(store.holds_all_parallel(&outputs, &leave, &roots).0);
+        assert!(
+            store
+                .holds_all_parallel(&outputs, &leave, &roots)
+                .0
+                .is_none()
+        );
         outputs[1].mode ^= 0o100;
-        assert!(!store.holds_all_parallel(&outputs, &leave, &roots).0);
+        assert_eq!(
+            store.holds_all_parallel(&outputs, &leave, &roots).0,
+            Some(super::OutputMismatch {
+                index: Some(1),
+                change: "permissions"
+            })
+        );
         outputs[1].mode ^= 0o100;
         fs::remove_file(target.join(&outputs[100].path)).unwrap();
-        assert!(!store.holds_all_parallel(&outputs, &leave, &roots).0);
+        assert_eq!(
+            store.holds_all_parallel(&outputs, &leave, &roots).0,
+            Some(super::OutputMismatch {
+                index: Some(100),
+                change: "missing"
+            })
+        );
     }
 
     #[test]
@@ -11208,7 +11290,12 @@ mod tests {
         assert!(store.holds(&output, &dest, &roots));
         fs::write(&dest, &marked).unwrap();
         assert!(!store.holds(&output, &dest, &roots));
-        assert!(!store.holds_all_parallel(&[output], &[false], &roots).0);
+        assert!(
+            store
+                .holds_all_parallel(&[output], &[false], &roots)
+                .0
+                .is_some()
+        );
     }
 
     fn linked_file_with_restored_mtime(dir: &Path) -> (PathBuf, File, Stamp, Digest) {
@@ -11312,8 +11399,8 @@ mod tests {
         crate::stamps::wait_for_stable_stamp(&path);
         let before = Stamp::of(&fs::metadata(&path).unwrap());
         let check = |out: &crate::manifest::Output, roots: &Roots, stamps: &StampCache| {
-            let (matches, _, bytes) = holds_readonly(out, &path, None, roots, stamps, None);
-            (matches, bytes)
+            let (result, bytes) = holds_readonly(out, &path, None, roots, stamps, None);
+            (result.is_ok(), bytes)
         };
         assert_eq!(check(&out, &roots, store.stamps()), (true, before.size));
         assert!(store.holds(&out, &path, &roots));

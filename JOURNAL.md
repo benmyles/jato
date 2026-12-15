@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.139
+
+A compiler replacing an older variant would end a group of waiting writers. Retain up to 32 pending unlinks from up to 16 older entries while composing a group. Check every incoming reference against those digests in both storage layouts, including references without a staging file. Stop at a conflict, a spill or a capacity trim. The names still come off disk under the writer lock after commit. An abort still leaves each caller its own staging files.
+
+Tested two optimized builds on separate copies of a ten-library Git workspace and its consumer. Each edit changed every library before `jato check --workspace --locked` with five jobs, whole builds and incremental compilation off. A private writer held the lock for 200 ms at a time with 2 ms gaps. Across 12 alternating pairs, the same 132 compilations and 120 unlinks took 132 commits before grouping and 39 after. Retries fell from 95 to zero and summed writer wait from 18.4 s to 3.5 s. Median wall time went from 943 to 846 ms. In the 25 preceding pairs without an imposed wait, both took 265 commits. Wall time varied from a median 480 to 432 ms. An earlier version at 40 ms of contention reduced commits from 132 to 50 across 12 pairs but wall time rose from 450 to 511 ms. Load was 85 to 100 on 64 logical EPYC 9354 CPUs, Fedora x86_64 Linux 7.3.4, Btrfs, Rust 1.100.1 dev. A shorter queue does not guarantee a faster compile.
+
+An in-place mismatch could report only that the target inputs matched and no bytes had been hashed. Capture the failing check where it runs, tag the output by kind and producer, and identify why a partial build left compilations out. Pass workers the output indices and reuse a path buffer instead of first allocating one full path per output. In a Git project with 12,933 generated files and 12 alternating pairs of program edits, median output verification fell from 9 ms to 6 ms. Removing one generated file still required the build script to run. The new trace identified the missing script output. Same machine and compiler, two jobs and load 105 to 142.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 387 unit tests, 438 Cargo tests and 40 fresh mount checks. Rust 1.89 passed the same suites and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.138
 
 A diagnostic for a file shared by a library and a binary could report success even if the binary failed. A successful library plan only proved that the library saw the file. The binary could spell its path differently, have no plan after a failure or start reading it after its last successful check. Resolve the same targets as the first Cargo check for these files. Require a plan for each, including every selected harness with `--all-targets`. Still require compiler evidence that the files were covered. An exact integration test, example or bench is checked by its own target even if another target includes its source.

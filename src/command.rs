@@ -2003,9 +2003,10 @@ pub fn verify_live_run<T>(
                 .map(|out| out.path.as_path()),
         )
         .is_err()
-            || !store
+            || store
                 .holds_all_parallel(&manifest.outputs, &[], &job.roots)
                 .0
+                .is_some()
         {
             continue;
         }
@@ -3845,6 +3846,7 @@ pub fn start_from_cached(
     // The one with the fewest compilations to make again.
     struct Near {
         count: usize,
+        causes: crate::manifest::RebuildCauses,
         far: usize,
         at: usize,
         manifest: Manifest,
@@ -3924,6 +3926,7 @@ pub fn start_from_cached(
                 });
             }
             Ok(Stale {
+                causes,
                 again,
                 scripts,
                 replanned,
@@ -3936,6 +3939,7 @@ pub fn start_from_cached(
                 let far = count + 8 * replanned.len();
                 if best.as_ref().is_none_or(|best| far < best.far) {
                     best = Some(Near {
+                        causes,
                         count,
                         far,
                         at,
@@ -3960,6 +3964,7 @@ pub fn start_from_cached(
         }
     }
     let Some(Near {
+        causes,
         count,
         far,
         at,
@@ -4136,6 +4141,10 @@ pub fn start_from_cached(
     );
     job.explain(&reason);
     log(job.name(), reason);
+    if let Some(line) = causes.explain(&manifest, count) {
+        job.explain(&line);
+        log(job.name(), line);
+    }
     Some(Start {
         preserved_programs: restored.preserved_programs,
         placed: leave.iter().map(|left| !left).collect(),
@@ -4494,6 +4503,51 @@ fn continue_live_edit(
     result
 }
 
+/// Only fixed labels are safe to keep in aggregate traces. Attribute the
+/// actual failed check, even when another build replaces the file later.
+fn output_mismatch_fields(manifest: &Manifest, failure: crate::cas::OutputMismatch) -> String {
+    let change = failure.change;
+    let Some(index) = failure.index else {
+        return format!(" output_change={change}");
+    };
+    let out = &manifest.outputs[index];
+    let root = crate::manifest::root_name(out.root);
+    let kind = if cargo_dep_marker(&out.path) {
+        "dep_marker"
+    } else if out.path.parent().is_some_and(|dir| {
+        dir.ends_with("fingerprint")
+            || dir
+                .parent()
+                .is_some_and(|parent| parent.ends_with(".fingerprint"))
+    }) {
+        "fingerprint"
+    } else {
+        match crate::manifest::path_kind(&out.path) {
+            "other" if out.mode & 0o111 != 0 => "executable",
+            other => other,
+        }
+    };
+    let index = index as u32;
+    let producer = if manifest
+        .parts
+        .iter()
+        .any(|part| part.outputs.contains(&index))
+    {
+        "compiler"
+    } else if manifest
+        .scripts
+        .iter()
+        .any(|script| script.outputs.contains(&index))
+    {
+        "script"
+    } else {
+        "other"
+    };
+    format!(
+        " output_root={root} output_kind={kind} output_change={change} output_producer={producer}"
+    )
+}
+
 fn continue_checked(
     job: &Job,
     store: &mut Store,
@@ -4538,6 +4592,7 @@ fn continue_checked(
     };
     timing.next("selection");
     let Stale {
+        causes,
         again,
         scripts,
         replanned,
@@ -4704,19 +4759,22 @@ fn continue_checked(
         }
     }
     timing.next("check_outputs");
-    let (kept, hashed) = if inputs_hold {
+    let (mismatch, hashed) = if inputs_hold {
         store.holds_all_parallel(&manifest.outputs, &leave, &job.roots)
     } else {
-        (false, 0)
+        (None, 0)
     };
     timing.next("cleanup");
-    if !kept {
+    if !inputs_hold || mismatch.is_some() {
         if reuse == Reuse::LiveScript {
             store.end_read();
             return Err("left_to_cargo_diverged");
         }
+        let fields = mismatch
+            .map(|failure| output_mismatch_fields(manifest, failure))
+            .unwrap_or_default();
         let line = format!(
-            "in-place validation failed target_inputs_match={inputs_hold} output_hashed_bytes={hashed}{}",
+            "in-place validation failed target_inputs_match={inputs_hold} output_hashed_bytes={hashed}{}{fields}",
             timing.fields
         );
         job.explain(&line);
@@ -4806,6 +4864,10 @@ fn continue_checked(
     };
     job.explain(&line);
     log(job.name(), line);
+    if let Some(line) = causes.explain(manifest, count) {
+        job.explain(&line);
+        log(job.name(), line);
+    }
     if other {
         owed.fill(false);
     }
@@ -5748,6 +5810,7 @@ fn seed_from_in_read(
             continue;
         };
         let Ok(Stale {
+            causes: _,
             again,
             scripts,
             replanned,
@@ -6112,6 +6175,7 @@ pub fn seed_target_for_workspace(
             }
         };
         let Stale {
+            causes: _,
             again,
             scripts,
             replanned,

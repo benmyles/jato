@@ -6,6 +6,14 @@ Replace `cargo` with `jato` (`jato check`, `jato build`, `jato clippy`, `jato te
 
 ---
 
+## Cache writes and rebuild explanations in 0.22.139
+
+Queued compiler results can share an index commit even when they replace a few older variants. If one result needs an object another is retiring, Jato retries it separately.
+
+When a warm target fails validation, `jato why` reports the first mismatched output found by a worker. The fields `output_root`, `output_kind`, `output_producer` and `output_change` describe the output without adding its filename. For example, `output_kind=rlib output_change=missing output_producer=compiler` means a compiled library is gone.
+
+For a partial build, the `compilations left out` line groups omissions by the first cause Jato found. These can include direct input changes, build script programs, location changes, borrowed outputs and dependent compilations. The script count is separate. `widest_readers` counts the recorded parts that examined the most widely read changed input. Cargo decides how many compilations actually run.
+
 ## File diagnostics and repeated focused tests in 0.22.138
 
 If a passing file diagnostic was your only check of a source shared between targets, repeat it. Older versions could miss an error in another target. For an ordinary file Jato now checks the package's library and binaries as Cargo would. It still limits a request for a specific integration test, example or bench to that target where Cargo allows it. Use `--all-targets` for the full package.

@@ -453,19 +453,52 @@ impl<'env> WriteGuard<'env> {
             .removals
             .as_ref()
             .is_none_or(|(trim, capacity)| {
-                trim.entries == 0
+                trim.entries <= 16
+                    && trim.unlinks <= 32
+                    && trim.files.as_ref().is_none_or(|f| f.spill.is_none())
                     && capacity.entries == 0
                     && !capacity.pending
-                    && trim.files.is_none()
                     && capacity.files.is_none()
             })
     }
 
+    /// A queued publisher may refer to at most 32 objects. It must
+    /// never adopt a file this writer is about to unlink. Match the
+    /// digest regardless of storage representation.
+    pub fn can_claim(&self, linked: &[Digest]) -> bool {
+        self.can_append()
+            && self
+                .timing
+                .removals
+                .as_ref()
+                .and_then(|(trim, _)| trim.files.as_deref())
+                .is_none_or(|files| {
+                    !files
+                        .records
+                        .iter()
+                        .any(|r| linked.contains(r.first_chunk::<32>().unwrap()))
+                })
+    }
+
     pub fn record_removals(&mut self, mut variants: Removals, mut capacity: Removals) {
         assert!(self.can_append());
-        if let Some((old_trim, old_capacity)) = &self.timing.removals {
+        if let Some((old_trim, old_capacity)) = self.timing.removals.take() {
             variants.elapsed += old_trim.elapsed;
             variants.transferred += old_trim.transferred;
+            variants.entries += old_trim.entries;
+            variants.unlinks += old_trim.unlinks;
+            variants.max_entry_unlinks = variants.max_entry_unlinks.max(old_trim.max_entry_unlinks);
+            if let Some(old) = old_trim.files {
+                if let Some(files) = &mut variants.files {
+                    // The old tail contains at most 32 records. No more
+                    // pushes follow this merge, even when the new trim
+                    // has spilled complete batches to disk.
+                    assert_eq!(files.dir, old.dir);
+                    files.records.extend(old.records);
+                } else {
+                    variants.files = Some(old);
+                }
+            }
             capacity.elapsed += old_capacity.elapsed;
         }
         self.timing.phases.link += variants.link_time;
@@ -2216,6 +2249,48 @@ pub fn aux_put(
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn grouped_variant_trims_check_all_names_and_bound_the_scan() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let (env, _) = open_index(dir)?;
+        let mut wg = WriteGuard::begin(&env, dir, "publish")?;
+        for i in 0u8..3 {
+            assert!(wg.can_claim(&[[222; 32]]));
+            let mut pending = PendingUnlinks {
+                dir: dir.to_path_buf(),
+                ..Default::default()
+            };
+            for n in 0..16 {
+                pending.push(&[16 * i + n; 32], n % 2 == 0)?;
+            }
+            wg.record_removals(
+                Removals {
+                    entries: 1,
+                    unlinks: 16,
+                    max_entry_unlinks: 16,
+                    files: Some(Box::new(pending)),
+                    ..Default::default()
+                },
+                Default::default(),
+            );
+            assert!(!wg.can_claim(&[[0; 32]]));
+            assert!(!wg.can_claim(&[[222; 32], [16 * i + 15; 32]]));
+        }
+        assert!(!wg.can_append());
+        let (variants, _) = wg.timing.removals.as_ref().unwrap();
+        assert_eq!(
+            (
+                variants.entries,
+                variants.unlinks,
+                variants.max_entry_unlinks
+            ),
+            (3, 48, 16)
+        );
+        assert_eq!(variants.files.as_ref().unwrap().records.len(), 48);
+        Ok(())
+    }
 
     #[test]
     fn optional_trimming_yields_after_retiring_a_file_batch() -> Result<()> {
