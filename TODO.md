@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Measure the five-second interval from the actual completion of a successful sync. Retain the 128-commit trigger, forced cleanup and retry after failure.
+- [ ] Compare total time holding the writer for index syncs against the number due by elapsed time or by commit count during busy and quiet periods.
+
 - [x] Let a resumed trim secure a bounded slot before taking the writer. Verify that it reserves every name, checks each digest again after commit and lets unrelated publications through.
 - [ ] Compare the time from index commit to the end of cleanup with time holding the writer, including periods when several publishers have to queue for the extra slot.
 

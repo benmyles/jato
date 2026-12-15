@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Index sync timing in 0.22.154
+
+Jato keeps the fraction of the second when the last index sync finished. Existing caches keep their counters. The new counts by trigger start with upgraded writers, so the sum may be smaller than the lifetime number of attempts.
+
 ## Keeping publishers moving during cache cleanup in 0.22.153
 
 On Linux, if both removal slots are busy, a publisher can pass a large group of retired files to a separate queue. Each batch reserves a slot before taking the index writer. This works with existing caches and requires no configuration.

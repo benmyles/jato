@@ -1837,16 +1837,22 @@ fn report(stats: &cas::Stats) -> String {
     if count("index_syncs") > 0 {
         let _ = writeln!(
             out,
-            "Sync       {} attempts, {} forced, {} failed",
+            "Sync       {} attempts, {} forced, {} failed, {} by time, {} by commit count, {} retries",
             count("index_syncs"),
             count("index_forced_syncs"),
             count("index_sync_failures"),
+            count("index_elapsed_syncs"),
+            count("index_commit_syncs"),
+            count("index_sync_retries"),
         );
     }
     const SHOWN: &[&str] = &[
         "index_syncs",
         "index_forced_syncs",
         "index_sync_failures",
+        "index_elapsed_syncs",
+        "index_commit_syncs",
+        "index_sync_retries",
         "index_writes",
         "index_wait_us",
         "index_held_us",

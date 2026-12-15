@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-15 · Jato 0.22.154
+
+A sync completed just before a whole second could be followed by another barely four seconds later. Store the full completion timestamp in reserved header space alongside the old seconds field. Use the latter when another writer changed the second. Keep the writer and process mutex through sync. Check the boundary through a second cache handle and exercise clock reversal, the shared commit limit and retry.
+
+Ran 187 paired private Git builds (initial build, 185 script-input edits, unchanged repeat) on Btrfs with rustc 1.100.1, EPYC 9354, 64 logical CPUs and load 88–110. Each used two Cargo jobs, dev without incremental or debug info, four generated files and a 600 MiB cache. Time-triggered syncs went from 36 to 33. Median build times were 686 and 667 ms. Device load varied and log lines can follow the sync by some time. In a further 106 builds at load 84–94, reading the shared timestamp after each run gave eight intervals between successful timed syncs. The shortest was 5.009 s.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 423 unit tests, 478 Cargo tests and 40 fresh mount checks. All four skill installer checks passed. On Rust 1.89 the Git discovery test saw the first marker when the second command had yet to start. It passed six isolated repeats and the full rerun. Delaying Git status in a separate fixture reproduced that marker with the correct timeout error.
+
 ## 2026-12-15 · Jato 0.22.153
 
 Both existing cleanup slots can stay occupied for seconds on a busy device. Rechecking up to 1,024 digests in a new transaction bounded the work, but the writer could still unlink an entire batch itself. On Linux, after an unsuccessful reservation, pass groups of at least 64 names to the existing recheck path. Let a resumed batch reserve a free slot or queue for a third, limited to 1,024 names, before it asks for the writer. Preserve the check for new references, exact object locks, exclusion of old writers and fallback under descriptor pressure.

@@ -19682,7 +19682,14 @@ fn cold_linked_units_publish_their_plans_without_another_writer() {
     let phases = field("reader_check_us=") + field("env_sync_us=");
     assert!((phases..=phases + 1).contains(&field("sync_us=")), "{sync}");
     assert_eq!(p.count("index_forced_syncs"), forced + 1);
-    assert!(p.count("index_syncs") > forced);
+    assert_eq!(
+        p.count("index_syncs"),
+        forced
+            + 1
+            + p.count("index_elapsed_syncs")
+            + p.count("index_commit_syncs")
+            + p.count("index_sync_retries")
+    );
     assert_eq!(p.count("index_sync_failures"), 0);
 }
 

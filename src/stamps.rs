@@ -23,7 +23,7 @@ use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAGIC: u64 = u64::from_le_bytes(*b"JATOSTP3");
 const HEADER_BYTES: usize = 4096;
@@ -252,6 +252,9 @@ counters! {
     index_evict_resumed,
     index_plan_joined,
     index_plan_retry,
+    index_elapsed_syncs,
+    index_commit_syncs,
+    index_sync_retries,
 }
 
 // All v3 stores reserve and initially zero the full header page.
@@ -644,7 +647,10 @@ struct Header {
     /// Lock-free monotonic telemetry counters shared across all processes.
     counters: [AtomicU64; MAX_COUNTERS],
     writers: [WriterCounters; WRITER_SLOTS],
-    removals: [RemovalCounters; PRODUCERS.len()],
+    removals: [RemovalCounters; 13],
+    /// Keep the seconds field for older writers. Only trust the precise
+    /// completion time when both fields describe the same second.
+    last_sync_ns: AtomicU64,
 }
 
 const _: () = assert!(std::mem::offset_of!(Header, counters) == 32);
@@ -652,7 +658,35 @@ const _: () = assert!(std::mem::offset_of!(Header, writers) == 2112);
 const _: () = assert!(std::mem::size_of::<WriterCounters>() == 64);
 const _: () = assert!(std::mem::offset_of!(Header, removals) == 3648);
 const _: () = assert!(std::mem::size_of::<RemovalCounters>() == 32);
+const _: () = assert!(PRODUCERS.len() <= 13);
+const _: () = assert!(std::mem::offset_of!(Header, last_sync_ns) == 4064);
 const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
+
+fn unix_time() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+impl Header {
+    fn sync_completed(&self, now: Duration) {
+        self.last_sync_ns.store(
+            u64::try_from(now.as_nanos()).unwrap_or_default(),
+            Ordering::Relaxed,
+        );
+        self.last_sync_secs.store(now.as_secs(), Ordering::Relaxed);
+    }
+
+    fn last_sync(&self) -> Duration {
+        let seconds = self.last_sync_secs.load(Ordering::Relaxed);
+        let precise = Duration::from_nanos(self.last_sync_ns.load(Ordering::Relaxed));
+        if seconds == precise.as_secs() {
+            precise
+        } else {
+            Duration::from_secs(seconds)
+        }
+    }
+}
 
 type CacheRegKey = (u64, u64, String);
 
@@ -843,8 +877,7 @@ impl StampCache {
         if need_init {
             let hdr = unsafe { &*(ptr.cast::<Header>()) };
             hdr.num_buckets.store(num_buckets as u64, Ordering::Relaxed);
-            hdr.last_sync_secs
-                .store(u64::from(now_secs_u32()), Ordering::Relaxed);
+            hdr.sync_completed(unix_time());
             hdr.txns_since_sync.store(0, Ordering::Relaxed);
             fence(Ordering::Release);
             hdr.magic.store(MAGIC, Ordering::Release);
@@ -1094,13 +1127,13 @@ impl StampCache {
     /// Measure the interval from completion so a slow sync cannot leave
     /// another one immediately due for the first writer in the queue.
     pub fn sync_if_due(&self, force: bool, sync: impl FnOnce(&'static str) -> bool) {
-        self.sync_at(force, || u64::from(now_secs_u32()), sync);
+        self.sync_at(force, unix_time, sync);
     }
 
     fn sync_at(
         &self,
         force: bool,
-        clock: impl Fn() -> u64,
+        clock: impl Fn() -> Duration,
         sync: impl FnOnce(&'static str) -> bool,
     ) {
         let hdr = self.header();
@@ -1112,7 +1145,10 @@ impl StampCache {
             "retry"
         } else if previous == INTERVAL - 1 {
             "commits"
-        } else if clock().saturating_sub(hdr.last_sync_secs.load(Ordering::Relaxed)) >= 5 {
+        } else if clock()
+            .checked_sub(hdr.last_sync())
+            .is_none_or(|d| d >= Duration::from_secs(5))
+        {
             "elapsed"
         } else {
             hdr.txns_since_sync.store(previous + 1, Ordering::Relaxed);
@@ -1122,7 +1158,7 @@ impl StampCache {
         // for the next writer until the environment confirms success.
         hdr.txns_since_sync.store(INTERVAL, Ordering::Relaxed);
         if sync(reason) {
-            hdr.last_sync_secs.store(clock(), Ordering::Relaxed);
+            hdr.sync_completed(clock());
             hdr.txns_since_sync.store(0, Ordering::Relaxed);
         }
     }
@@ -1373,16 +1409,47 @@ mod tests {
     }
 
     #[test]
+    fn shared_sync_deadline_keeps_the_fraction_of_the_completion_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = StampCache::open(dir.path()).unwrap();
+        let peer = StampCache::open(dir.path()).unwrap();
+        let at = |ms| move || Duration::from_millis(ms);
+        cache.sync_at(true, at(100_999), |_| true);
+        peer.sync_at(false, at(105_000), |_| panic!("only four seconds elapsed"));
+        peer.sync_at(false, at(105_998), |_| panic!("one millisecond early"));
+        peer.sync_at(false, at(105_999), |why| {
+            assert_eq!(why, "elapsed");
+            true
+        });
+        assert_eq!(cache.header().last_sync(), Duration::from_millis(105_999));
+
+        // An older writer updated only the whole seconds. Do not apply
+        // a fraction from another commit to the new deadline.
+        cache.header().last_sync_secs.store(110, Ordering::Relaxed);
+        peer.sync_at(false, at(114_999), |_| {
+            panic!("early after an older writer")
+        });
+        peer.sync_at(false, at(115_000), |why| {
+            assert_eq!(why, "elapsed");
+            true
+        });
+        assert_eq!(cache.header().last_sync(), Duration::from_secs(115));
+        // A wall clock adjustment must not suppress the next sync.
+        cache.sync_at(false, at(97_501), |_| true);
+        assert_eq!(peer.header().last_sync(), Duration::from_millis(97_501));
+    }
+
+    #[test]
     fn slow_steady_sync_starts_the_next_interval_when_it_finishes() {
         let dir = tempfile::tempdir().unwrap();
         let cache = StampCache::open(dir.path()).unwrap();
         let peer = StampCache::open(dir.path()).unwrap();
         let clock = std::cell::Cell::new(100);
-        cache.sync_at(true, || clock.get(), |_| true);
+        cache.sync_at(true, || Duration::from_secs(clock.get()), |_| true);
         clock.set(105);
         peer.sync_at(
             false,
-            || clock.get(),
+            || Duration::from_secs(clock.get()),
             |reason| {
                 assert_eq!(reason, "elapsed");
                 clock.set(113);
@@ -1391,11 +1458,15 @@ mod tests {
         );
         assert_eq!(clock.get(), 113);
         for _ in 0..127 {
-            cache.sync_at(false, || 117, |_| panic!("a second sync was too early"));
+            cache.sync_at(
+                false,
+                || Duration::from_secs(117),
+                |_| panic!("a second sync was too early"),
+            );
         }
         peer.sync_at(
             false,
-            || 117,
+            || Duration::from_secs(117),
             |reason| {
                 assert_eq!(reason, "commits");
                 clock.set(118);
@@ -1405,7 +1476,7 @@ mod tests {
         assert_eq!(clock.get(), 118);
         cache.sync_at(
             false,
-            || 122,
+            || Duration::from_secs(122),
             |reason| {
                 assert_eq!(reason, "elapsed");
                 clock.set(123);
@@ -1420,14 +1491,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = StampCache::open(dir.path()).unwrap();
         let peer = StampCache::open(dir.path()).unwrap();
-        cache.sync_at(true, || 100, |_| true);
-        peer.sync_at(true, || 101, |_| false);
+        cache.sync_at(true, || Duration::from_secs(100), |_| true);
+        peer.sync_at(true, || Duration::from_secs(101), |_| false);
         assert_eq!(cache.header().last_sync_secs.load(Ordering::Relaxed), 100);
         let retries = std::cell::Cell::new(0);
         for ok in [false, true] {
             cache.sync_at(
                 false,
-                || 102,
+                || Duration::from_secs(102),
                 |reason| {
                     assert_eq!(reason, "retry");
                     retries.set(retries.get() + 1);
@@ -1437,7 +1508,11 @@ mod tests {
         }
         assert_eq!(retries.get(), 2);
         assert_eq!(peer.header().last_sync_secs.load(Ordering::Relaxed), 102);
-        peer.sync_at(false, || 106, |_| panic!("already synced"));
+        peer.sync_at(
+            false,
+            || Duration::from_secs(106),
+            |_| panic!("already synced"),
+        );
     }
 
     #[test]
@@ -1550,6 +1625,9 @@ mod tests {
         assert_eq!(counter_slot("index_evict_resumed"), Some(181));
         assert_eq!(counter_slot("index_plan_joined"), Some(182));
         assert_eq!(counter_slot("index_plan_retry"), Some(183));
+        assert_eq!(counter_slot("index_elapsed_syncs"), Some(184));
+        assert_eq!(counter_slot("index_commit_syncs"), Some(185));
+        assert_eq!(counter_slot("index_sync_retries"), Some(186));
         assert_eq!(
             &WRITERS[..16],
             &[

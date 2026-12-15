@@ -739,7 +739,13 @@ impl WriterTiming {
         micros(Counter::index_wait_us, wait);
         micros(Counter::index_held_us, held);
         micros(Counter::index_commit_us, self.commit);
-        if self.sync_reason.is_some() {
+        if let Some(reason) = self.sync_reason {
+            match reason {
+                "elapsed" => count(Counter::index_elapsed_syncs, 1),
+                "commits" => count(Counter::index_commit_syncs, 1),
+                "retry" => count(Counter::index_sync_retries, 1),
+                _ => {}
+            }
             micros(Counter::index_sync_us, self.sync);
             count(Counter::index_syncs, 1);
             count(Counter::index_forced_syncs, u64::from(force));
