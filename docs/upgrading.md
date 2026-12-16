@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Shared compiler inputs in 0.22.175
+
+Compilers often read the same files. Jato now copies those observations once when it records a build after an edit. The previous build records and the files in your target directory remain usable.
+
 ## Repeated edits in 0.22.174
 
 Jato remembers which version of an edited file a rejected build needed. The next edit can rule out that build before reading its entire record. These hints share the bounded file stamp cache. Missing hints cost a normal lookup. No settings or cache reset are needed.

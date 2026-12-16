@@ -2433,6 +2433,61 @@ fn output_that_names_its_checkout_is_not_used_in_another() {
 }
 
 #[test]
+fn every_retained_compiler_keeps_an_input_shared_with_another() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleaf={path='leaf'}\npeer={path='peer'}\n",
+    );
+    write(
+        p.root.join("peer/Cargo.toml"),
+        "[package]\nname='peer'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let shared = p.root.join("shared input");
+    write(&shared, "one");
+    for lib in ["leaf", "peer"] {
+        write(
+            p.root.join(lib).join("src/lib.rs"),
+            &format!("pub const VALUE: &str = include_str!({shared:?});"),
+        );
+    }
+    let main = p.root.join("src/main.rs");
+    let edit = |n: u8| {
+        write(
+            &main,
+            &format!(r#"fn main() {{ print!("{n}:{{}}:{{}}", leaf::VALUE, peer::VALUE); }}"#),
+        )
+    };
+    let build = |expected: &str| {
+        success(p.command().env("JATO_SEED", "0").args(["build", "-q"]));
+        let out = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(out.stdout, expected.as_bytes());
+        String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap()
+    };
+    edit(1);
+    build("1:one:one");
+    edit(2);
+    let report = build("2:one:one");
+    assert!(report.contains("1 of its 3 compilations"), "{report}");
+    // Restore the record that retained both libraries. The absolute
+    // source must still invalidate both readers even if it looks old.
+    p.clean();
+    let report = build("2:one:one");
+    assert!(report.contains("restored the complete build"), "{report}");
+    write(&shared, "two");
+    fs::File::open(&shared)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    build("2:two:two");
+    p.clean();
+    build("2:two:two");
+}
+
+#[test]
 fn repeated_edits_rule_out_only_builds_that_require_different_bytes() {
     if !observes() {
         return;

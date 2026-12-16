@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.175
+
+A retained build merged an old input each time it appeared in a compiler’s list. It also looked up the file and any additional names for each reader. Merge once for retained compilers and share the new positions, keeping the separate observations from Cargo and scripts. Restored two readers of the same absolute input after a client edit, backdated a change to that input and checked both values in the executable.
+
+Alternated optimized binaries over six rounds of four distinct client edits per version on a Git workspace of 138 libraries and a client, reversing the order each round. Both used the same warm private target and store, dev profile without debug info or incremental compilation, four jobs, Linux 7.3.4 on Btrfs, rustc 1.100.1, 64 logical EPYC 9354 CPUs, load 75–92. Verified the client after every edit. Median whole-build recording fell from 49.5 to 40 ms and median build time from 604 to 582.5 ms. A second 24 edits per version at load 29–34 reduced median recording from 37 to 28.5 ms. Median wall time was essentially unchanged at 507 and 509 ms.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 451 unit tests, 521 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.174
 
 For each build rejected on a workspace file’s contents, remember the required digest under the build key and relative path. The first difference during a later lookup can rule out other records for that same edit. Any candidate left in play still passes full verification. All records remain available for partial restores. Tested serial and parallel checks, restoring an older edit and changing a dependency while keeping the edited file identical.

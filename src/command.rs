@@ -8916,14 +8916,21 @@ fn record(
                 }
                 Ok(place)
             };
-            let mut apart = vec![false; base.inputs.len()];
+            const F_OWN: u8 = 1 << 0;
+            const F_ASKED: u8 = 1 << 1;
+            const F_CARGOS: u8 = 1 << 2;
+            const F_READ: u8 = 1 << 3;
+            const F_STRAYS: u8 = 1 << 4;
+            const F_PART: u8 = 1 << 5;
+            const F_KEPT: u8 = 1 << 6;
+            let mut flags = vec![0u8; base.inputs.len()];
             for (at, (part, again)) in base.parts.iter().zip(&start.again).enumerate() {
                 let made_again = |output: &&u32| {
                     replaced.contains(*output) || parts.outputs.contains_key(&start.place(**output))
                 };
                 let remade = part.outputs.iter().filter(made_again).count();
                 for &position in &part.inputs {
-                    apart[position as usize] = true;
+                    flags[position as usize] |= F_PART;
                 }
                 if remade == part.outputs.len() {
                     continue;
@@ -8946,8 +8953,15 @@ fn record(
                         missing.unwrap_or_default().display()
                     ));
                 }
+                // Several retained compilers can share an input. Merge
+                // its old observation once, the first time a retained
+                // part needs it. A dropped part makes no such request.
                 for &position in &part.inputs {
-                    carry(position, &mut manifest, false)?;
+                    let flag = &mut flags[position as usize];
+                    if *flag & F_KEPT == 0 {
+                        carry(position, &mut manifest, false)?;
+                        *flag |= F_KEPT;
+                    }
                 }
                 kept.push((
                     part,
@@ -8976,12 +8990,6 @@ fn record(
                     }
                 }
             }
-            const F_OWN: u8 = 1 << 0;
-            const F_ASKED: u8 = 1 << 1;
-            const F_CARGOS: u8 = 1 << 2;
-            const F_READ: u8 = 1 << 3;
-            const F_STRAYS: u8 = 1 << 4;
-            let mut flags = vec![0u8; base.inputs.len()];
             for &p in &base.own {
                 flags[p as usize] |= F_OWN;
             }
@@ -9000,7 +9008,7 @@ fn record(
             for (pos_usize, &f) in flags.iter().enumerate() {
                 let position = pos_usize as u32;
                 let listed = f & F_OWN != 0;
-                let nowhere = !apart[pos_usize] && (f & F_ASKED == 0);
+                let nowhere = f & (F_PART | F_ASKED) == 0;
                 if listed || nowhere {
                     // A replayed script may share a directory with a
                     // Cargo stat. Retained compilers carried their own
@@ -9643,13 +9651,7 @@ fn record(
         for (orig, twin) in &input_twins {
             twins_by_orig.entry(orig).or_default().push(twin);
         }
-        for (place, number) in &parts.numbers {
-            // For a verified replacement only Part::reads should refer
-            // to this path. The input predates the compiler.
-            if !replacements.is_empty() && replacements.contains_key(number) {
-                continue;
-            }
-            let slot = &mut position[*number as usize];
+        let add_input = |slot: &mut Vec<u32>, place: &Place| {
             if let Some(at) = input_at(place) {
                 slot.push(at);
             }
@@ -9660,6 +9662,15 @@ fn record(
                     }
                 }
             }
+        };
+        for (place, number) in &parts.numbers {
+            // For a verified replacement only Part::reads should refer
+            // to this path. The input predates the compiler.
+            if !replacements.is_empty() && replacements.contains_key(number) {
+                continue;
+            }
+            let slot = &mut position[*number as usize];
+            add_input(slot, place);
         }
         // Unit inputs include intermediate artifacts that are deliberately
         // absent from the whole build's external input list. Keep their
@@ -9718,24 +9729,19 @@ fn record(
         let mut borrowed = Vec::new();
         if let Some(start) = start {
             let base = &start.manifest;
+            // Resolve each old input position and any additional names
+            // for it once. Each reader still gets every new position.
+            let mut remapped = HashMap::<u32, Vec<u32>>::new();
             for (part, another, names) in &kept {
-                let place = |position: &u32| {
-                    let input = &base.inputs[*position as usize];
-                    (input.root, input.path.clone())
-                };
-                let mut inputs = Vec::new();
-                for at in &part.inputs {
-                    let p = place(at);
-                    if let Some(idx) = input_at(&p) {
-                        inputs.push(idx);
-                    }
-                    if let Some(twins) = twins_by_orig.get(&p) {
-                        for twin in twins {
-                            if let Some(idx) = input_at(twin) {
-                                inputs.push(idx);
-                            }
-                        }
-                    }
+                let mut inputs = Vec::with_capacity(part.inputs.len());
+                for &at in &part.inputs {
+                    let mapped = remapped.entry(at).or_insert_with(|| {
+                        let input = &base.inputs[at as usize];
+                        let mut slot = Vec::new();
+                        add_input(&mut slot, &(input.root, input.path.clone()));
+                        slot
+                    });
+                    inputs.extend_from_slice(mapped);
                 }
                 let outputs = part.outputs.iter().map(|at| start.place(*at));
                 let outputs = ordered(outputs.filter_map(|place| output_at(&place)).collect());

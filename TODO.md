@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Reuse the observation and new input positions of a file read by several retained compilers. Verify a backdated edit after restoring the shared file’s readers.
+- [ ] Compare classification and sorting costs for deep target paths without allocating a component list for every file.
+
 - [x] Skip decoding an older whole build after verifying a conflicting workspace digest. Exercise a revert and a change to another input.
 - [ ] Measure lookups when edits alternate between several packages. Compare the cost of remembering more than the first mismatch with the space needed for file stamps.
 
