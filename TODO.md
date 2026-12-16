@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Preserve the original result across an executable replacement and two test launches with both direct modes off. Cover an atomic swap and a different path.
+- [ ] Check an existing target after changing Cargo runners or replacing a custom rustc wrapper used for a test dispatch.
+
 - [x] Compare repeated test dispatch in a target with thousands of generated files. Avoid walking the full output path to identify its ordinary profile.
 - [ ] Measure reuse of a verified script marker across consecutive files in a generated directory. Exercise a symlink replacing the second file.
 

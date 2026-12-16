@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.203
+
+Replaced Jato at the same path between two successful tests. With direct test execution disabled the second Cargo updated its compiler cache. On the next test Jato ran a previously fresh script again. It reported four existing headers where Cargo kept the original zero. Two copies of the same executable also reproduced it.
+
+Bind the confirmation of script paths to the wrapper name and file identity. Use a separate confirmation epoch so Cargo can verify the retained outputs and refresh its own cache without a new whole-build recipe. An upgrade from the previous format now reported zero on the first run and both repeats, at the same path and a new one. Cover the transition with a script that probes and creates a header.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 478 unit tests, 559 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.202
 
 The same profile appeared thousands of times in the paths of generated headers. Borrow the ordinary profile name from the first component and collect only distinct lock names. Test deep and non-UTF-8 paths, cross profiles, rejected parents and all three lock names.

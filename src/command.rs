@@ -5023,16 +5023,28 @@ fn script_paths_stamp(
     }
     // A proof for inner profiles must come from a run with those
     // profiles locked and the calling script's parent probes checked.
-    const NESTED_PATHS_EPOCH: &str = "jato applied nested script paths v1";
+    const NESTED_PATHS_EPOCH: &str = "jato applied nested script paths v2";
     let context = if existing
         .iter()
         .any(|(i, _)| crate::target_lock::profile(&manifest.inputs[*i].path).is_none())
     {
         NESTED_PATHS_EPOCH
     } else {
-        "jato applied script paths v1"
+        "jato applied script paths v2"
     };
     let mut h = blake3::Hasher::new_derive_key(context);
+    // A second Cargo can refresh .rustc_info.json after a wrapper
+    // change. Let the observed Cargo see that change before we rely
+    // on a live script run. This proof is local to the installation,
+    // not part of the recipe for an empty target.
+    let exe = std::env::current_exe().ok()?;
+    let wrapper = Stamp::of(&fs::metadata(&exe).ok()?);
+    field(&mut h, exe.as_os_str().as_bytes());
+    h.update(&wrapper.dev.to_le_bytes());
+    h.update(&wrapper.ino.to_le_bytes());
+    h.update(&wrapper.size.to_le_bytes());
+    h.update(&wrapper.mtime.to_le_bytes());
+    h.update(&wrapper.ctime.to_le_bytes());
     let mut paths: Vec<_> = existing
         .iter()
         .map(|(i, _)| manifest.inputs[*i].path.as_path())

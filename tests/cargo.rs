@@ -5532,6 +5532,68 @@ fn a_test_after_a_build_only_pass_keeps_a_custom_scripts_generated_headers() {
 }
 
 #[test]
+fn a_second_cargo_test_after_replacing_the_wrapper_retains_the_script_run() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let original = Path::new(env!("CARGO_BIN_EXE_jato"));
+    let wrapper = p.temp.path().join("replacement");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let header=out.join("include/header.h");
+        let found=header.exists();
+        std::fs::create_dir_all(header.parent().unwrap()).unwrap();
+        std::fs::write(&header, "generated").unwrap();
+        println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rustc-env=FOUND={found}");
+    }"#,
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){}
+        #[test]fn generated_once(){assert_eq!(env!("FOUND"),"false");}"#,
+    );
+    let trace = p.temp.path().join("dispatch.log");
+    let test = |exe: &Path, only: bool| {
+        let mut cmd = p.command_with(exe, &p.root);
+        cmd.env("CARGO_CACHE_RUSTC_INFO", "1")
+            .env("JATO_LOG", &trace)
+            .env("JATO_DIRECT_TEST", "0")
+            .env("JATO_DIRECT_EXEC", "0")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-p", "app", "--bin", "app"]);
+        if only {
+            cmd.arg("--no-run");
+        }
+        let result = success(&mut cmd);
+        if !only {
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+    };
+    fs::copy(original, &wrapper).unwrap();
+    test(&wrapper, true);
+    test(&wrapper, false);
+    test(&wrapper, false);
+    let next = p.temp.path().join("new-version");
+    fs::copy(original, &next).unwrap();
+    fs::rename(next, &wrapper).unwrap();
+    for exe in [&wrapper as &Path, original] {
+        test(exe, false);
+        test(exe, false);
+        let hits = p.count("build_hit");
+        test(exe, false);
+        assert!(
+            p.count("build_hit") > hits,
+            "{}",
+            fs::read_to_string(&trace).unwrap()
+        );
+    }
+}
+
+#[test]
 fn a_wrapper_change_can_refresh_cargos_output_without_rerunning_a_retained_script() {
     if !observes() {
         return;
