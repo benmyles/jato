@@ -957,12 +957,17 @@ const ALONE: &[&str] = &[
     "--quiet",
 ];
 
-/// A single quiet flag can share a build with the regular display.
-/// Cargo diagnoses a repeated flag on the same side of the subcommand
-/// and incompatible verbosity on either side. Give Cargo the original
-/// command before a lookup, a prebuild, or a direct launch can hide it.
-fn conflicting_verbosity(args: &[OsString], at: usize, run: bool) -> bool {
+/// Hand Cargo the original command if sharing a regular build with
+/// a quiet one, stripping execution options, or changing the subcommand
+/// for a prebuild could hide an error or launch a different target.
+fn requires_original_command(args: &[OsString], at: usize, name: &str) -> bool {
     use std::os::unix::ffi::OsStrExt;
+    let run = matches!(name, "run" | "r");
+    let test = matches!(name, "test" | "t");
+    let mut package = false;
+    let mut selected = false;
+    let mut doc = false;
+    let mut no_fail_fast = false;
     let mut quiet = [false; 2];
     let mut verbose = false;
     let mut args = args.iter().enumerate();
@@ -973,6 +978,62 @@ fn conflicting_verbosity(args: &[OsString], at: usize, run: bool) -> bool {
         let bytes = arg.as_bytes();
         if bytes == b"--" || (run && index > at && (!bytes.starts_with(b"-") || bytes == b"-")) {
             break;
+        }
+        if index > at && (test || run) {
+            let option = if bytes.starts_with(b"--") {
+                bytes.split(|&b| b == b'=').next().unwrap()
+            } else {
+                bytes
+            };
+            match option {
+                // Test execution can share the same prebuild with
+                // either fail-fast setting. Repetitions are errors.
+                b"--no-fail-fast" if test => {
+                    if std::mem::replace(&mut no_fail_fast, true) {
+                        return true;
+                    }
+                }
+                b"--doc" if test => {
+                    if std::mem::replace(&mut doc, true) || selected {
+                        return true;
+                    }
+                }
+                b"--bin" | b"--example" => {
+                    if doc || (run && selected) {
+                        return true;
+                    }
+                    selected = true;
+                }
+                b"--lib" | b"--bins" | b"--examples" | b"--test" | b"--tests" | b"--bench"
+                | b"--benches" | b"--all-targets" => {
+                    if run || doc {
+                        return true;
+                    }
+                    selected = true;
+                }
+                // Cargo build accepts these even where Cargo run
+                // cannot, or reports the wrong subcommand in its help.
+                b"--doc"
+                | b"--no-run"
+                | b"--no-fail-fast"
+                | b"--artifact-dir"
+                | b"--build-plan"
+                | b"--future-incompat-report"
+                | b"--workspace"
+                | b"--all"
+                | b"--exclude"
+                    if run =>
+                {
+                    return true;
+                }
+                b"--package" | b"-p" if run => {
+                    if package {
+                        return true;
+                    }
+                    package = true;
+                }
+                _ => {}
+            }
         }
         if arg
             .to_str()
@@ -998,6 +1059,12 @@ fn conflicting_verbosity(args: &[OsString], at: usize, run: bool) -> bool {
                 }
                 b'v' => verbose = true,
                 b'r' => (),
+                b'p' if run && index > at => {
+                    if std::mem::replace(&mut package, true) {
+                        return true;
+                    }
+                    break;
+                }
                 // The remainder can be a value, e.g. -Fverbose.
                 _ => break,
             }
@@ -1093,7 +1160,7 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
     }
     let cmd = cargo_command(args, options)?;
     if let Some((at, name)) = sub
-        && conflicting_verbosity(args, at, matches!(name, "run" | "r"))
+        && requires_original_command(args, at, name)
     {
         return command::passthrough(cmd);
     }

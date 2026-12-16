@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.216
+
+A `run` request with `--future-incompat-report` became a valid `build` and launched a program. A repeated `--no-fail-fast` launched a test. Invalid target selectors could compile an unrelated target before Cargo rejected the command. Keep execution-only validation ahead of direct dispatch and any prebuild. Compared cold and warm diagnostics, status and output with Cargo and verified arguments after `--` and after the first program argument. A local comparison covered 420 repeated-option cases and 80 further run cases.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 484 unit tests, 578 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.215
 
 A test terminated by SIGTERM and a test returning 143 looked identical to the dispatcher. Preserve the process status until the failure policy is known. Leave serial aggregation to Cargo. Direct and parallel runs now return 101 after a signal or a failed `--no-fail-fast` run.

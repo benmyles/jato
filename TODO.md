@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Check repeated execution options and build-only flags before a warm launch, including command aliases, a package selected twice and mixed documentation selectors.
+- [ ] Compare mixed short flags and Cargo option boundaries across more subcommands and program argument forms.
+
 - [x] Compare signals, explicit test exits and collected failures against Cargo in direct, serial and parallel runs. Include an option forwarded to the test program.
 - [ ] Check the order of failures from several test binaries completing out of order under fail-fast.
 

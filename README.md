@@ -138,7 +138,7 @@ If you add a target runner in a new `.cargo/config.toml`, Cargo selects and runs
 
 When a workspace compiler wrapper rejects a version or target query, `jato run` reports the exit status that Cargo uses for that query. A failed compilation still reports a build failure, even if the compiler prints a message that looks like a query error.
 
-Jato leaves repeated quiet flags and conflicts between quiet and verbose flags to Cargo before reusing a build or launching a program. Arguments after `--` still belong to the program or test.
+Jato leaves repeated quiet flags and conflicts between quiet and verbose flags to Cargo before reusing a build or launching a program. Arguments after `--` still belong to the program or test. Cargo also handles repeated `--no-fail-fast`, conflicting test selectors with `--doc` and requests such as `run --future-incompat-report` before any cached program or test can start.
 
 For a Rust test harness, Cargo appends `--quiet` after the filter and test arguments when quiet mode applies. Direct launches do the same. Custom test programs keep their original arguments. Explicit flags override the terminal defaults from the environment and Cargo configuration.
 

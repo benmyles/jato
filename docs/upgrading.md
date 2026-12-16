@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Invalid run and test options in 0.22.216
+
+A `run` request with `--future-incompat-report` could launch the binary because `build` accepts that option. Repeating `--no-fail-fast` on a focused test could start its harness. Jato now lets Cargo check the original command first. A single `--no-fail-fast` can still share a build with a regular test.
+
 ## Failed test exits in 0.22.215
 
 Scripts that inspect test status now see 101 when a test program terminates on a signal or a `--no-fail-fast` run fails. Previously Jato could return 128 plus the signal number, or the first program’s exit code. A program that explicitly exits 143 in fail-fast mode still returns 143.

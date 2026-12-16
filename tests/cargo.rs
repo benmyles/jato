@@ -5612,6 +5612,100 @@ fn a_live_script_still_checks_each_header_beside_a_verified_one() {
 }
 
 #[test]
+fn execution_options_are_checked_before_building_or_launching() {
+    let p = Project::whole();
+    write(
+        p.root.join("src/main.rs"),
+        r#"
+fn main(){println!("launched {:?}",std::env::args().skip(1).collect::<Vec<_>>());}
+#[test] fn launched(){println!("test ran");}"#,
+    );
+    write(p.root.join("src/lib.rs"), "pub fn f(){}");
+    write(p.root.join("examples/demo.rs"), "fn main(){}");
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){println!("cargo:warning=building app");}"#,
+    );
+    let invoke = |wrapped: bool, args: &[&str]| {
+        let mut cmd = if wrapped {
+            p.command()
+        } else {
+            p.command_with(env!("CARGO").as_ref(), &p.root)
+        };
+        if wrapped {
+            cmd.arg("cargo");
+        }
+        cmd.env("JATO_DIRECT_TEST", "1")
+            .env("JATO_DIRECT_EXEC", "1")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(args);
+        output_retry_etxtbsy(&mut cmd)
+    };
+    for warm in [false, true] {
+        if warm {
+            for args in [
+                &["run", "-q"][..],
+                &["test", "-q", "--bin", "app", "--no-fail-fast"],
+            ] {
+                let out = invoke(true, args);
+                assert!(out.status.success(), "{args:?} {out:?}");
+            }
+        }
+        for args in [
+            &["run", "--future-incompat-report"][..],
+            &["r", "-q", "--bin=app", "--future-incompat-report"],
+            &["run", "--workspace"],
+            &["run", "--lib"],
+            &["run", "--no-fail-fast"],
+            &["run", "--doc"],
+            &["run", "--no-run"],
+            &["run", "-papp", "--package", "app"],
+            &["run", "--example", "demo", "--bin", "app"],
+            &["test", "--doc", "--tests"],
+            &["test", "--bin=app", "--doc"],
+            &["test", "--doc", "--doc"],
+            &[
+                "test",
+                "--bin",
+                "app",
+                "--no-fail-fast",
+                "--no-fail-fast",
+                "--",
+                "--nocapture",
+            ],
+            &[
+                "t",
+                "--no-fail-fast",
+                "-q",
+                "--bin",
+                "app",
+                "--no-fail-fast",
+            ],
+        ] {
+            let plain = invoke(false, args);
+            assert!(!plain.status.success(), "{args:?}: {plain:?}");
+            let out = invoke(true, args);
+            assert_eq!(out.status.code(), plain.status.code(), "{args:?}: {out:?}");
+            assert_eq!(out.stdout, plain.stdout, "{args:?}");
+            assert_eq!(out.stderr, plain.stderr, "{args:?}: {out:?}");
+        }
+        if !warm {
+            assert!(!p.root.join("target/debug/app").exists());
+        }
+    }
+    for args in [
+        &["run", "-q", "--", "--future-incompat-report"][..],
+        &["run", "-q", "first", "--lib", "--workspace"],
+    ] {
+        let plain = invoke(false, args);
+        assert!(plain.status.success(), "{plain:?}");
+        let out = invoke(true, args);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, plain.stdout);
+    }
+}
+
+#[test]
 fn invalid_verbosity_cannot_launch_a_warm_program_or_test() {
     let p = Project::whole();
     write(
