@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Report explicit test selectors and abnormal exits on the direct and parallel paths without relaunching a failed test.
+- [ ] Compare Cargo’s extra capture advice after a non-quiet harness exits abnormally. Keep custom test programs separate.
+- [ ] Preserve multi-target rerun summaries in Cargo order under `--no-fail-fast`.
+
 - [x] Check repeated execution options and build-only flags before a warm launch, including command aliases, a package selected twice and mixed documentation selectors.
 - [ ] Compare mixed short flags and Cargo option boundaries across more subcommands and program argument forms.
 
@@ -9,7 +13,7 @@
 - [ ] Check the order of failures from several test binaries completing out of order under fail-fast.
 
 - [x] Exercise CLI, environment and configuration settings with a warm run, a backdated edit, a custom test program and `--exact --nocapture`.
-- [ ] Compare failed direct tests with Cargo for the rerun hint and process status across libraries, binaries, examples and custom tests.
+- [x] Compare failed direct tests with Cargo for the rerun hint and process status across libraries, binaries, examples and custom tests.
 
 - [x] Let Cargo reject invalid verbosity on a warm build, run or test. Exercise combined options, global flags and forwarded arguments.
 - [ ] Check diagnostic and execution paths for other repeated single-use options after a successful run.

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Failed test reports in 0.22.217
+
+A direct or parallel test failure now gives a rerun hint for a single explicit library, binary, example or integration test. If the process exits abnormally, the report includes the executable, arguments and status. The test runs once.
+
 ## Invalid run and test options in 0.22.216
 
 A `run` request with `--future-incompat-report` could launch the binary because `build` accepts that option. Repeating `--no-fail-fast` on a focused test could start its harness. Jato now lets Cargo check the original command first. A single `--no-fail-fast` can still share a build with a regular test.

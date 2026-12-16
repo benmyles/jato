@@ -142,7 +142,7 @@ Jato leaves repeated quiet flags and conflicts between quiet and verbose flags t
 
 For a Rust test harness, Cargo appends `--quiet` after the filter and test arguments when quiet mode applies. Direct launches do the same. Custom test programs keep their original arguments. Explicit flags override the terminal defaults from the environment and Cargo configuration.
 
-A failing test program can return its own exit code. If it dies on a signal or Cargo collects failures with `--no-fail-fast`, `jato test` returns 101. A flag following `--` is still a test argument.
+A failing test program can return its own exit code. If it dies on a signal or Cargo collects failures with `--no-fail-fast`, `jato test` returns 101. A flag following `--` is still a test argument. For a single named test target, the failure message includes the Cargo options to run it again.
 
 During a diagnostic check, Jato groups each crate’s inputs by producer. When crates share a dependency, it checks the live file once per producer and compares it with each crate’s recorded input.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use. For a crate with hundreds of source files, diagnostics and focused tests check file attributes and cached content digests in parallel. An unsaved edit still takes precedence over the file on disk. Within a single lookup, Jato can use the same regular file's digest, mode and link count to verify a linked test or a saved diagnostic. Files first included by an edit get their own checks.

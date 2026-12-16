@@ -5767,6 +5767,104 @@ fn invalid_verbosity_cannot_launch_a_warm_program_or_test() {
 }
 
 #[test]
+fn a_failed_selected_test_reports_what_to_rerun_without_another_launch() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='one-app'\nversion='0.1.0'\nedition='2021'\n[[test]]\nname='custom'\nharness=false\n",
+    );
+    let fail = r#"#[test]fn fail(){std::process::exit(101);}"#;
+    write(p.root.join("src/lib.rs"), fail);
+    write(p.root.join("src/main.rs"), &format!("fn main(){{}}{fail}"));
+    write(
+        p.root.join("examples/one.rs"),
+        &format!("fn main(){{}}{fail}"),
+    );
+    let test = p.root.join("tests/red-green.rs");
+    write(&test, fail);
+    write(
+        p.root.join("tests/custom.rs"),
+        r#"
+fn main(){
+    use std::io::Write;
+    let mut f=std::fs::OpenOptions::new().append(true).create(true).open("calls").unwrap();
+    writeln!(f,"run").unwrap();
+    std::process::exit(42);
+}"#,
+    );
+    let plain = p.temp.path().join("plain");
+    let run = |mode: &str, args: &[&str]| {
+        let mut cmd = if mode == "cargo" {
+            let mut cmd = p.command_with(env!("CARGO").as_ref(), &p.root);
+            cmd.env("CARGO_TARGET_DIR", &plain);
+            cmd
+        } else {
+            let mut cmd = p.command();
+            let direct = if mode == "parallel" { "0" } else { "1" };
+            cmd.env("JATO_DIRECT_TEST", direct)
+                .env("JATO_DIRECT_EXEC", direct)
+                .env("JATO_PARALLEL_TESTS", "2")
+                .env("JATO_CACHE_TESTS", "0");
+            cmd
+        };
+        cmd.args(["test", "-q"]).args(args);
+        output_retry_etxtbsy(&mut cmd)
+    };
+    for args in [
+        &["--test", "red-green", "fail"][..],
+        &["--lib", "--no-fail-fast"],
+        &["--example", "one"],
+        &["--package=one-app", "--bin", "one-app"],
+        &["-p", "one-app", "--no-fail-fast", "--test=red-green"],
+    ] {
+        let reference = run("cargo", args);
+        assert_eq!(
+            reference.status.code(),
+            Some(101),
+            "{args:?}: {reference:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&reference.stderr).contains("to rerun pass"),
+            "{reference:?}"
+        );
+        for mode in ["direct", "direct", "parallel"] {
+            let out = run(mode, args);
+            assert_eq!(out.status.code(), Some(101), "{mode} {args:?}: {out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&reference.stderr),
+                "{mode} {args:?}"
+            );
+        }
+    }
+    for (count, mode) in ["direct", "direct", "parallel"].into_iter().enumerate() {
+        let out = run(
+            mode,
+            &["--test", "custom", "--", "two words", "foo'bar", ""],
+        );
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(42), "{mode}: {out:?}");
+        assert!(
+            text.contains("to rerun pass `--test custom`")
+                && text.contains("(exit status: 42)")
+                && text.contains(r#"'two words' 'foo'\''bar' ''"#),
+            "{mode}: {text}"
+        );
+        assert_eq!(
+            fs::read_to_string(p.root.join("calls")).unwrap(),
+            "run\n".repeat(count + 1)
+        );
+    }
+    write(&test, "use one_app as _; #[test]fn fail(){}");
+    make_old(&test);
+    let out = run("direct", &["--test", "red-green", "fail"]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
 fn failed_tests_keep_cargos_exit_status_for_signals_and_no_fail_fast() {
     if !observes() {
         return;

@@ -841,6 +841,88 @@ fn test_status(status: ExitStatus, fail_fast: bool) -> i32 {
     }
 }
 
+/// Cargo quotes individual arguments in a failing process diagnostic.
+/// The executable itself is printed as a path, even if it contains spaces.
+fn display_arg(value: &OsStr) -> std::borrow::Cow<'_, str> {
+    let s = value.to_string_lossy();
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-_=,./".contains(&b))
+    {
+        return s;
+    }
+    let mut quoted = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\'' | '!' => {
+                quoted.push_str("'\\");
+                quoted.push(c);
+                quoted.push('\'');
+            }
+            '\n' => quoted.push_str("\n  "),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('\'');
+    quoted.into()
+}
+
+fn signal_description(sig: i32) -> &'static str {
+    match sig {
+        libc::SIGHUP => ", SIGHUP: hangup",
+        libc::SIGINT => ", SIGINT: terminal interrupt signal",
+        libc::SIGQUIT => ", SIGQUIT: terminal quit signal",
+        libc::SIGILL => ", SIGILL: illegal instruction",
+        libc::SIGTRAP => ", SIGTRAP: trace/breakpoint trap",
+        libc::SIGABRT => ", SIGABRT: process abort signal",
+        libc::SIGBUS => ", SIGBUS: access to undefined memory",
+        libc::SIGFPE => ", SIGFPE: erroneous arithmetic operation",
+        libc::SIGKILL => ", SIGKILL: kill",
+        libc::SIGSEGV => ", SIGSEGV: invalid memory reference",
+        libc::SIGPIPE => ", SIGPIPE: write on a pipe with no one to read",
+        libc::SIGALRM => ", SIGALRM: alarm clock",
+        libc::SIGTERM => ", SIGTERM: termination signal",
+        libc::SIGSYS => ", SIGSYS: bad system call",
+        _ => "",
+    }
+}
+
+/// Recreate the failure for the actual program we launched. This is
+/// outside the test output and must never cause a second execution.
+fn report_failure(
+    rerun: Option<&str>,
+    binary: &Path,
+    args: &[OsString],
+    status: ExitStatus,
+    fail_fast: bool,
+) -> io::Result<()> {
+    let mut err = io::stderr().lock();
+    if let Some(flags) = rerun {
+        writeln!(err, "error: test failed, to rerun pass `{flags}`")?;
+    } else {
+        writeln!(err, "error: test failed ({})", binary.display())?;
+    }
+    if status.code() != Some(101) {
+        write!(
+            err,
+            "\nCaused by:\n  process didn't exit successfully: `{}",
+            binary.display()
+        )?;
+        for a in args {
+            write!(err, " {}", display_arg(a))?;
+        }
+        if let Some(sig) = status.signal() {
+            writeln!(err, "` (signal: {sig}{})", signal_description(sig))?;
+        } else {
+            writeln!(err, "` ({status})")?;
+        }
+    }
+    if !fail_fast && let Some(flags) = rerun {
+        writeln!(err, "error: 1 target failed:\n    `{flags}`")?;
+    }
+    Ok(())
+}
+
 fn execute(
     req: &TestRequest,
     observe_with: Option<(&Store, u64)>,
@@ -1476,6 +1558,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
 
 struct ParallelResult {
     binary: PathBuf,
+    failure_args: Vec<OsString>,
     outcome: Option<Output>,
 }
 
@@ -1585,6 +1668,11 @@ impl Pool {
                 seq,
                 ParallelResult {
                     binary: req.binary,
+                    failure_args: if outcome.as_ref().is_some_and(|out| !out.status.success()) {
+                        req.args
+                    } else {
+                        Vec::new()
+                    },
                     outcome,
                 },
             );
@@ -1764,7 +1852,18 @@ pub(crate) fn run_single_direct(
     let outcome = run_one(&req, store, &runner_var, true, replays())?;
     store.count("direct_exec", 1);
     store.settle();
-    Ok(Some(test_status(outcome.status, fail_fast(cargo_args))))
+    if outcome.status.success() {
+        return Ok(Some(0));
+    }
+    let fail_fast = fail_fast(cargo_args);
+    report_failure(
+        crate::direct_test::rerun_options(cargo_args).as_deref(),
+        binary,
+        &req.args,
+        outcome.status,
+        fail_fast,
+    )?;
+    Ok(Some(test_status(outcome.status, fail_fast)))
 }
 
 /// A live test can hand compilation to Cargo without a build supervisor.
@@ -1869,14 +1968,14 @@ pub fn run(
     let cli_args = args.to_vec();
     let original = cmd;
     let mut cmd = Command::new(original.get_program());
-    let mut args = original.get_args().peekable();
-    if args
+    let mut original_args = original.get_args().peekable();
+    if original_args
         .peek()
         .is_some_and(|arg| arg.as_bytes().starts_with(b"+"))
     {
-        cmd.arg(args.next().unwrap());
+        cmd.arg(original_args.next().unwrap());
     }
-    cmd.arg("--config").arg(runner).args(args);
+    cmd.arg("--config").arg(runner).args(original_args);
     for (k, v) in original.get_envs() {
         if let Some(v) = v {
             cmd.env(k, v);
@@ -2104,13 +2203,20 @@ pub fn run(
         io::stdout().flush()?;
         io::stderr().write_all(&outcome.stderr)?;
         io::stderr().flush()?;
-        if !outcome.status.success() && failure_code.is_none() {
-            failure_code = Some(test_status(outcome.status, fail_fast));
-            let _ = writeln!(
-                io::stderr(),
-                "error: test failed ({})",
-                result.binary.display()
-            );
+        if !outcome.status.success() && (failure_code.is_none() || !fail_fast) {
+            failure_code.get_or_insert_with(|| test_status(outcome.status, fail_fast));
+            let rerun = if total == 1 {
+                crate::direct_test::rerun_options(args)
+            } else {
+                None
+            };
+            report_failure(
+                rerun.as_deref(),
+                &result.binary,
+                &result.failure_args,
+                outcome.status,
+                fail_fast,
+            )?;
         }
     }
     for h in handles {

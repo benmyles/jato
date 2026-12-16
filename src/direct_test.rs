@@ -1887,6 +1887,34 @@ fn parse_direct_test_args(args: &[OsString], at: usize, dev: bool) -> Option<Dir
     })
 }
 
+/// Only a single selector can name a failed test without consulting
+/// Cargo again. Do not manufacture a target name from a binary path.
+pub(crate) fn rerun_options(args: &[OsString]) -> Option<String> {
+    let (at, "test" | "t") = crate::subcommand(args)? else {
+        return None;
+    };
+    let parsed = parse_direct_test_args(args, at, false)?;
+    let mut rerun = String::new();
+    if let Some(name) = parsed.want_pkg {
+        if !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+        rerun = format!("-p {name} ");
+    }
+    let (flag, name) = match &parsed.selector {
+        TestSelector::Integration(n) => ("--test ", n.as_str()),
+        TestSelector::Lib => ("--lib", ""),
+        TestSelector::Bin(n) => ("--bin ", n.as_str()),
+        TestSelector::Example(n) => ("--example ", n.as_str()),
+    };
+    rerun.push_str(flag);
+    rerun.push_str(name);
+    Some(rerun)
+}
+
 fn target_matches_selector(t: &ExecTarget, pkg: &str, sel: &TestSelector) -> bool {
     if t.kind != "test" {
         return false;
