@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Dependency checks in 0.22.223
+
+Keep your targets and cache. If `jato diag --clippy --no-deps --no-fallback` previously reported a missing upstream plan, retry the same command. Jato can now follow a chain of libraries compiled by rustc and recover a plan from the metadata a compiler read. If a required compilation still cannot be verified, run the command once without `--no-fallback` to let Cargo check it.
+
 ## Test failures and large files in 0.22.222
 
 If parallel tests previously reported the wrong failure first, rerun the selection. A worker now finishes a test it has claimed even if a later test fails first. A directly launched Rust harness that exits abnormally can also show Cargo’s suggestion for seeing captured output.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Follow dependencies compiled by rustc during Clippy diagnostics. Recover a displaced plan from observed metadata and check mixed Clippy histories, a cold worktree, backdated edits and missing feature variants.
+
 - [x] Share the long part of an uneven BLAKE3 split among all readers. Check digests, short reads and checkout names that span the split.
 
 - [x] Keep dependency warnings and verified compilations when an edited test fails. Check the next failure and the repair against Cargo.

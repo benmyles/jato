@@ -36411,6 +36411,154 @@ fn check_external_dependency(source: ExternalDependency) {
     assert!(report.to_string().contains("E0425"), "{report}");
 }
 
+fn clippy_dependency_chain(p: &Project) {
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['client','other']\nexclude=['vendor/mid','vendor/base']\n",
+    );
+    for (name, dep) in [
+        ("client", "mid={path='../vendor/mid'}"),
+        ("other", "base={path='../vendor/base',features=['other']}"),
+        ("vendor/mid", "base={path='../base'}"),
+        ("vendor/base", "[features]\nother=[]"),
+    ] {
+        let package = name.rsplit('/').next().unwrap();
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{package}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{dep}\n"
+            ),
+        );
+    }
+    write(
+        p.root.join("vendor/base/src/lib.rs"),
+        "pub fn value() -> u8 { 1 }",
+    );
+    write(
+        p.root.join("vendor/mid/src/lib.rs"),
+        "pub fn value() -> u8 { base::value() }",
+    );
+    write(p.root.join("other/src/lib.rs"), "pub use base::value;");
+    // Keep mid on the compiler command but leave it unused. Only mid's
+    // ordinary rustc record can tell the first lookup about base.
+    write(
+        p.root.join("client/src/lib.rs"),
+        "pub fn value() -> u8 { 0 }",
+    );
+}
+
+fn seed_clippy_chain(p: &Project) {
+    success(p.command().env_remove("CARGO_PRIMARY_PACKAGE").args([
+        "clippy",
+        "--no-deps",
+        "-p",
+        "client",
+    ]));
+}
+
+fn clippy_chain_diag(p: &Project, work: &Path, code: i32) -> Value {
+    let out = output_retry_etxtbsy(
+        p.command_in(work)
+            .env("JATO_LOG", p.temp.path().join("diag.log"))
+            .env_remove("CARGO_PRIMARY_PACKAGE")
+            .args([
+                "diag",
+                "--clippy",
+                "--no-deps",
+                "--json",
+                "--no-fallback",
+                "-p",
+                "client",
+            ]),
+    );
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    if code != 2 {
+        assert_eq!(report["mode"], "clippy-direct", "{report}");
+    }
+    report
+}
+
+#[test]
+fn diag_clippy_follows_newly_reached_rustc_producers() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::new();
+    clippy_dependency_chain(&p);
+    seed_clippy_chain(&p);
+    write(p.root.join("client/src/lib.rs"), "pub use mid::value;");
+    clippy_chain_diag(&p, &p.root, 0);
+    let core = p.root.join("vendor/base/src/lib.rs");
+    write(&core, "pub fn value() -> u8 { false }");
+    make_old(&core);
+    let report = clippy_chain_diag(&p, &p.root, 1);
+    assert!(report.to_string().contains("E0308"), "{report}");
+}
+
+#[test]
+fn diag_clippy_rejects_a_missing_producer_even_with_another_feature_stem() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::new();
+    clippy_dependency_chain(&p);
+    // Leave base fresh from plain Cargo. Only mid and client are checked
+    // through Jato for this feature selection.
+    success(
+        p.command_with(Path::new(env!("CARGO")), &p.root)
+            .args(["check", "-p", "client"]),
+    );
+    write(p.root.join("vendor/mid/src/lib.rs"), "pub use base::value;");
+    seed_clippy_chain(&p);
+    let missing = || {
+        let report = clippy_chain_diag(&p, &p.root, 2);
+        assert_eq!(report["upstream_crate"], "base", "{report}");
+        assert_eq!(report["upstream_reason"], "direct_artifact", "{report}");
+    };
+    missing();
+    p.run(&["check", "-p", "other"]);
+    missing();
+}
+
+#[test]
+fn diag_clippy_recovers_observed_metadata_in_a_cold_sibling() {
+    if !observes() || !has_matching_clippy() || !has_git() {
+        return;
+    }
+    let p = Project::new();
+    clippy_dependency_chain(&p);
+    write(p.root.join("client/src/lib.rs"), "pub use mid::value;");
+    git(&p.root, &["init", "-q"]);
+    seed_clippy_chain(&p);
+    git(
+        &p.root,
+        &[
+            "add",
+            "Cargo.toml",
+            "Cargo.lock",
+            "client",
+            "other",
+            "vendor",
+        ],
+    );
+    git(&p.root, &["commit", "-qm", "chain"]);
+    let cold = p.temp.path().join("cold");
+    git(
+        &p.root,
+        &["worktree", "add", "-q", "--detach", cold.to_str().unwrap()],
+    );
+    clippy_chain_diag(&p, &cold, 0);
+    let trace = fs::read_to_string(p.temp.path().join("diag.log")).unwrap();
+    assert!(trace.contains("recovered upstream libmid-"), "{trace}");
+    assert!(!cold.join("target/debug/deps").exists());
+    let core = cold.join("vendor/base/src/lib.rs");
+    write(&core, "pub fn value() -> u8 { false }");
+    make_old(&core);
+    let report = clippy_chain_diag(&p, &cold, 1);
+    assert!(report.to_string().contains("E0308"), "{report}");
+}
+
 #[test]
 fn diag_clippy_no_deps_rechecks_an_edited_patch_compiled_by_rustc() {
     check_edited_patch(false);

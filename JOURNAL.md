@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.223
+
+A Clippy check could find a library compiled by rustc and miss the next library in the chain. Follow newly discovered dependencies in bounded batches. In a cold worktree, use the exact metadata path and digest a compiler read to find a displaced plan. Check the producer’s inputs and dependencies again, including when Clippy recorded the same name with different bytes. Keep the original Clippy selection for linting.
+
+Covered a backdated type error, a missing producer, another feature set and a cold sibling worktree. The cache format stays the same.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 490 unit tests, 591 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.222
 
 Match Cargo’s capture hint when a directly launched Rust test harness exits with an unusual numeric status. Ask Cargo for the spelling only when needed. Claim a parallel test and decide whether it will run under the same lock. A later failure can no longer cancel an earlier test that a worker already claimed.

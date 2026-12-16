@@ -386,6 +386,10 @@ impl CheckPlan {
                     .any(|a| a[0] == b"--cfg" && a[1] == b"test"))
     }
 
+    fn upstream_library(&self) -> bool {
+        !self.test_profile() && matches!(self.target_kind.as_str(), "lib" | "proc-macro")
+    }
+
     fn target_id_hash(&self) -> [u8; 16] {
         let mut h = blake3::Hasher::new_derive_key("jato check_plan target v1");
         h.update(&[u8::from(self.is_clippy), u8::from(self.test_harness)]);
@@ -6600,8 +6604,7 @@ fn lookup_candidates<'s>(
             );
         let keep_digest_slot = guards_valid
             && sources_match
-            && !plan.test_profile()
-            && matches!(plan.target_kind.as_str(), "lib" | "proc-macro")
+            && plan.upstream_library()
             && plan.produced_rmeta_digest.is_some_and(|d| {
                 *has_obj_cache
                     .entry(d)
@@ -6761,11 +6764,8 @@ fn lookup_candidates<'s>(
         for (rel, live_d) in metadata.take_unmatched() {
             if let Some(blob) =
                 store.get_check_plan(&artifact_key(git_dir, want_clippy, &live_d, &rel))
-                && let Some(plan) = CheckPlan::decode_for_rmeta(&blob, want_clippy, live_d)
-                && plan.artifact_path() == rel
-                && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
-                && workspace_root.join(&plan.crate_root).is_file()
-                && workspace_root.join(&plan.package_manifest).is_file()
+                && let Some(plan) =
+                    artifact_plan(&blob, workspace_root, want_clippy, &rel, live_d, now)
             {
                 // A recovered variant can introduce new dependency paths.
                 // Resume the streaming lookup before using its edges.
@@ -6781,6 +6781,201 @@ fn lookup_candidates<'s>(
         }
     }
     (best.into_values().collect(), lookup)
+}
+
+// The repository's artifact index can outlive a guard variant. The key
+// includes the path only for empty metadata. Always check the record itself.
+fn artifact_plan(
+    blob: &[u8],
+    work: &Path,
+    clippy: bool,
+    rel: &Path,
+    digest: Digest,
+    now: u64,
+) -> Option<CheckPlan> {
+    let plan = CheckPlan::decode_for_rmeta(blob, clippy, digest)?;
+    (plan.artifact_path() == rel
+        && now.saturating_sub(plan.recorded_at_secs) <= PLAN_MAX_AGE_SECS
+        && work.join(&plan.crate_root).is_file()
+        && work.join(&plan.package_manifest).is_file())
+    .then_some(plan)
+}
+
+// A Clippy consumer can be the only record visible for a chain of
+// ordinary rustc dependencies. Process each newly reached batch once.
+// Stop searching at the limits and let the normal closure reject any
+// remaining holes. Never add these producers to the primary selection.
+fn extend_upstream_plans<'a>(
+    store: &Store,
+    work: &Path,
+    target: &Path,
+    clippy: bool,
+    editor: &BTreeMap<PathBuf, String>,
+    declared: impl Fn() -> &'a LocalCrates,
+    loaded: &mut Vec<LoadedPlan>,
+) {
+    const MAX_BATCHES: usize = 8;
+    const MAX_LOOKUPS: usize = 256;
+    let now = now_secs();
+    let git = std::sync::OnceLock::new();
+    let location = PlanLocation::new(work, Root::target(target).as_ref());
+    let mut checked = HashSet::new();
+    let mut probes = HashSet::new();
+    let mut shared = SharedGuards::default();
+    // Reserve at most one focused batch of supplementary metadata.
+    // Unbounded or concatenated frames can still use the ordinary lookup.
+    let mut remaining = 16_u64 << 20;
+    let mut recover = |driver, rel: &Path, name: &str, digest: Digest| {
+        let git = git
+            .get_or_init(|| crate::ra::git_common_dir(work))
+            .as_ref()?;
+        let blob = store.get_check_plan(&artifact_key(git, driver, &digest, rel))?;
+        let size = zstd::zstd_safe::get_frame_content_size(&blob).ok()??;
+        if zstd::zstd_safe::find_frame_compressed_size(&blob) != Ok(blob.len()) {
+            return None;
+        }
+        remaining = remaining.checked_sub(size)?;
+        let plan = artifact_plan(&blob, work, driver, rel, digest, now)?;
+        if plan.target_kind != "lib"
+            || plan.test_profile()
+            || plan.crate_name != name
+            || plan.pinned
+            || plan.target_alias != location.for_unit(plan.out_dir_rel.is_some())
+            || plan_guard_failure(&plan, work, store.stamps(), true, Some(&mut shared)).is_some()
+            || plan_sources_changed_cached(&plan, work, store.stamps(), editor, &mut shared.sources)
+        {
+            return None;
+        }
+        let live = digest_file_fast(&target.join(rel), store.stamps());
+        if live.is_some_and(|d| d != digest) || (live.is_none() && !store.has_object(&digest)) {
+            return None;
+        }
+        Some(LoadedPlan {
+            plan,
+            relocated: true,
+            guard_failure: None,
+            live_rmeta_matches: live.is_some(),
+            sources_match: true,
+        })
+    };
+    let mut start = 0;
+    for _ in 0..MAX_BATCHES {
+        let mut producers: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, item) in loaded.iter().enumerate() {
+            if item.plan.upstream_library() {
+                producers
+                    .entry(&item.plan.produced_stem)
+                    .or_default()
+                    .push(i);
+            }
+        }
+        let mut wanted = HashSet::new();
+        let mut outside = HashSet::new();
+        let mut recovered = Vec::new();
+        for item in &loaded[start..] {
+            if item.guard_failure == Some(GuardFailure::OutsideSelection) {
+                continue;
+            }
+            let plan = &item.plan;
+            for (rel, observed) in plan
+                .target_deps
+                .iter()
+                .map(|d| (&d.rel_path, Some(d.digest)))
+                .chain(plan.externs.iter().map(|e| (&e.target_rel, None)))
+            {
+                let Some((stem, name)) = artifact_crate_name(rel) else {
+                    continue;
+                };
+                let variants = producers.get(stem);
+                if let Some(indices) = variants {
+                    // A stem reached only through a new producer might have
+                    // skipped validation in the focused first pass. Reopen
+                    // all its variants with the normal ranking and guards.
+                    if indices
+                        .iter()
+                        .all(|&i| loaded[i].guard_failure == Some(GuardFailure::OutsideSelection))
+                    {
+                        if checked.len() < MAX_LOOKUPS && checked.insert(stem.to_owned()) {
+                            outside.insert(stem.to_owned());
+                        }
+                        continue;
+                    }
+                    if observed.is_none()
+                        || indices.iter().any(|&i| {
+                            let p = &loaded[i];
+                            p.live_rmeta_matches
+                                || (p.plan.produced_rmeta_digest == observed
+                                    && rel.parent() == Some(&p.plan.profile_deps_rel)
+                                    && rel.file_name()
+                                        == Some(OsStr::new(&p.plan.produced_rmeta_name)))
+                        })
+                    {
+                        continue;
+                    }
+                }
+                if (!clippy && observed.is_none()) || !declared().local.contains(name) {
+                    continue;
+                }
+                if clippy
+                    && variants.is_none()
+                    && checked.len() < MAX_LOOKUPS
+                    && checked.insert(stem.to_owned())
+                {
+                    wanted.insert(stem.to_owned());
+                }
+                let Some(digest) = observed else { continue };
+                if rel.extension() != Some(OsStr::new("rmeta"))
+                    || empty_metadata(&digest)
+                    || probes.len() >= MAX_LOOKUPS
+                    || !probes.insert((rel.clone(), digest))
+                {
+                    continue;
+                }
+                // Clippy can leave a plan with the same stem as a
+                // dependency built by rustc under --no-deps. Look for
+                // the exact observed metadata in both modes.
+                let mode = variants.map_or(clippy, |v| loaded[v[0]].plan.is_clippy);
+                if let Some(up) = recover(mode, rel, name, digest).or_else(|| {
+                    if clippy && mode {
+                        recover(false, rel, name, digest)
+                    } else {
+                        None
+                    }
+                }) {
+                    crate::command::log(
+                        "diag",
+                        format_args!("recovered upstream {stem} from observed metadata"),
+                    );
+                    wanted.remove(stem);
+                    recovered.push(up);
+                }
+            }
+        }
+        start = loaded.len();
+        loaded.extend(recovered);
+        for (driver, stems) in [(clippy, outside), (false, wanted)] {
+            if stems.is_empty() {
+                continue;
+            }
+            let (upstream, _) = lookup_candidates(
+                store,
+                work,
+                target,
+                driver,
+                editor,
+                LookupScope::Upstream(&stems),
+                &|| (None, None),
+            );
+            loaded.extend(
+                upstream
+                    .into_iter()
+                    .filter(|p| p.plan.upstream_library() && stems.contains(&p.plan.produced_stem)),
+            );
+        }
+        if loaded.len() == start {
+            break;
+        }
+    }
 }
 
 pub(crate) fn watched_env_valid(watched: &WatchedEnv, compiler_env: &[(Vec<u8>, Vec<u8>)]) -> bool {
@@ -8470,46 +8665,15 @@ fn try_direct_diag(
             )
         })
     };
-    if want_clippy {
-        let available: HashSet<_> = loaded
-            .iter()
-            .map(|p| p.plan.produced_stem.as_str())
-            .collect();
-        // Restrict this lookup to unresolved local artifacts. A normal
-        // registry dependency needs no second set of workspace plans.
-        let mut wanted = HashSet::new();
-        for plan in loaded.iter().map(|p| &p.plan) {
-            for rel in plan
-                .externs
-                .iter()
-                .map(|e| &e.target_rel)
-                .chain(plan.target_deps.iter().map(|d| &d.rel_path))
-            {
-                if let Some((stem, name)) = artifact_crate_name(rel)
-                    && !available.contains(stem)
-                    && declared().local.contains(name)
-                {
-                    wanted.insert(stem.to_owned());
-                }
-            }
-        }
-        if !wanted.is_empty() {
-            let (upstream, _) = lookup_candidates(
-                store,
-                workspace_root,
-                &effective_target,
-                false,
-                editor_buffers,
-                LookupScope::Upstream(&wanted),
-                &|| (None, None),
-            );
-            loaded.extend(upstream.into_iter().filter(|p| {
-                !p.plan.test_profile()
-                    && matches!(p.plan.target_kind.as_str(), "lib" | "proc-macro")
-                    && wanted.contains(&p.plan.produced_stem)
-            }));
-        }
-    }
+    extend_upstream_plans(
+        store,
+        workspace_root,
+        &effective_target,
+        want_clippy,
+        editor_buffers,
+        declared,
+        &mut loaded,
+    );
     // The ranked candidates already own all arguments, dependencies and sources.
     let mut reobserve = BTreeSet::new();
     let mut fresh_incremental = BTreeSet::new();
@@ -8903,8 +9067,7 @@ fn try_direct_diag(
     // Compiling both saved roles would race in the same overlay directory.
     for &idx in &selected {
         let plan = plans[idx];
-        if !plan.test_profile()
-            && matches!(plan.target_kind.as_str(), "lib" | "proc-macro")
+        if plan.upstream_library()
             && let Some(up) = by_stem.get_mut(&plan.produced_stem)
             && *up != idx
         {
@@ -13892,11 +14055,9 @@ name = "unrelated"
         }
     }
 
-    #[test]
-    fn check_plan_enrichment_keeps_current_dependencies_and_only_available_additions() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut store = Store::at(tmp.path().join("cache")).unwrap();
-        let file = tmp.path().join("fixture");
+    fn cached_metadata(root: &Path) -> (Store, Digest) {
+        let mut store = Store::at(root.join("cache")).unwrap();
+        let file = root.join("fixture");
         fs::write(&file, b"metadata").unwrap();
         let staged = store.stage(&file, &crate::roots::Roots::default()).unwrap();
         let found = staged.digest;
@@ -13917,6 +14078,147 @@ name = "unrelated"
             .commit("state", &[8; 32], &manifest, &detail, 0, &mut [staged])
             .unwrap()
             .unwrap();
+        (store, found)
+    }
+
+    #[test]
+    fn displaced_upstream_metadata_requires_a_matching_record_and_reopens_its_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().canonicalize().unwrap();
+        let (store, digest) = cached_metadata(&work);
+        let git = work.join(".git");
+        fs::create_dir(&git).unwrap();
+        fs::create_dir(work.join("src")).unwrap();
+        fs::write(work.join("Cargo.toml"), b"").unwrap();
+        let source = work.join("src/lib.rs");
+        fs::write(&source, b"pub fn f() {}").unwrap();
+
+        let mut producer = example_plan(&work);
+        producer.program = env::current_exe().unwrap();
+        producer.rustc_stamp = program_stamp(&producer.program).unwrap();
+        if let Some(value) = env::var_os("CARGO_INCREMENTAL") {
+            producer
+                .env
+                .push((b"CARGO_INCREMENTAL".to_vec(), value.as_bytes().to_vec()));
+        }
+        producer.sources[0].digest = digest_file_fast(&source, store.stamps()).unwrap();
+        producer.produced_stem = "libdemo-0123456789abcdef".into();
+        producer.produced_rmeta_name = format!("{}.rmeta", producer.produced_stem);
+        producer.produced_rmeta_digest = Some(digest);
+        let key = producer.artifact_key(&git, &digest);
+        let mut dep = producer.clone();
+        dep.crate_name = "base".into();
+        dep.produced_stem = "libbase-0123456789abcdef".into();
+        dep.produced_rmeta_name = format!("{}.rmeta", dep.produced_stem);
+        dep.produced_rmeta_digest = None;
+        store_check_plan(&store, &work, &dep);
+        producer.externs.push(PlanExtern {
+            name: dep.crate_name.clone(),
+            target_rel: dep.artifact_path(),
+            stem: dep.produced_stem.clone(),
+        });
+        let mut client = example_plan(&work);
+        client.target_deps.push(TargetDep {
+            rel_path: producer.artifact_path(),
+            digest,
+            size: 8,
+            mode: 0o644,
+        });
+        let mut local = LocalCrates::default();
+        local.local.insert(producer.crate_name.clone());
+        let lookup = |editor: &BTreeMap<PathBuf, String>| {
+            let mut loaded = vec![
+                LoadedPlan {
+                    plan: client.clone(),
+                    relocated: false,
+                    guard_failure: None,
+                    live_rmeta_matches: false,
+                    sources_match: true,
+                },
+                LoadedPlan {
+                    plan: dep.clone(),
+                    relocated: false,
+                    guard_failure: Some(GuardFailure::OutsideSelection),
+                    live_rmeta_matches: false,
+                    sources_match: false,
+                },
+            ];
+            extend_upstream_plans(
+                &store,
+                &work,
+                &work.join("target"),
+                false,
+                editor,
+                || &local,
+                &mut loaded,
+            );
+            loaded.split_off(2)
+        };
+        // No target, workspace row or ordinary repository variant for demo.
+        let disk = BTreeMap::new();
+        assert!(lookup(&disk).is_empty());
+        for case in 0..7 {
+            let mut invalid = producer.clone();
+            match case {
+                0 => invalid.is_clippy = true,
+                1 => invalid.profile_deps_rel = "release/deps".into(),
+                2 => invalid.produced_rmeta_digest = Some([21; 32]),
+                3 => invalid.test_harness = true,
+                4 => invalid.recorded_at_secs -= PLAN_MAX_AGE_SECS + 1,
+                5 => invalid.cargo_env[0] ^= 1,
+                _ => invalid.pinned = true,
+            }
+            store.put_check_plans(&[(&key, &invalid.encode().unwrap())]);
+            assert!(lookup(&disk).is_empty(), "case {case}");
+        }
+        store.put_check_plans(&[(&key, &producer.encode().unwrap())]);
+        let found = lookup(&disk);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].plan.produced_stem, producer.produced_stem);
+        assert_eq!(found[1].plan.produced_stem, dep.produced_stem);
+        assert!(
+            found
+                .iter()
+                .all(|p| p.guard_failure.is_none() && p.sources_match)
+        );
+
+        // An earlier Clippy run filled this stem with different bytes.
+        // Only the plain rustc record matches the --no-deps observation.
+        let clippy = |mut plan: CheckPlan| {
+            plan.is_clippy = true;
+            LoadedPlan {
+                plan,
+                relocated: false,
+                guard_failure: None,
+                live_rmeta_matches: false,
+                sources_match: true,
+            }
+        };
+        let mut earlier = producer.clone();
+        earlier.produced_rmeta_digest = Some([21; 32]);
+        let mut mixed = vec![clippy(client.clone()), clippy(earlier)];
+        extend_upstream_plans(
+            &store,
+            &work,
+            &work.join("target"),
+            true,
+            &disk,
+            || &local,
+            &mut mixed,
+        );
+        assert_eq!(mixed.len(), 3);
+        assert!(!mixed[2].plan.is_clippy);
+        assert_eq!(mixed[2].plan.produced_rmeta_digest, Some(digest));
+
+        assert!(lookup(&BTreeMap::from([(source.clone(), "edit".into())])).is_empty());
+        fs::write(source, b"edit").unwrap();
+        assert!(lookup(&disk).is_empty());
+    }
+
+    #[test]
+    fn check_plan_enrichment_keeps_current_dependencies_and_only_available_additions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, found) = cached_metadata(tmp.path());
         let dep = |name: &str, digest: Digest| TargetDep {
             rel_path: name.into(),
             digest,

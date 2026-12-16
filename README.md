@@ -150,6 +150,8 @@ A failing test program can return its own exit code. If it dies on a signal or C
 
 If an edited test fails to compile, Jato shows warnings from its dependencies before the test errors. The final summary names the package and target that failed. Jato can reuse successfully compiled dependencies and their warnings on the next edit.
 
+With `jato diag --clippy --no-deps`, Clippy checks the selected packages while Jato follows their dependencies through libraries compiled by rustc. In a fresh worktree Jato can use the exact metadata a compiler read to find the corresponding compilation. It verifies the sources and dependencies again before reusing the result.
+
 During a diagnostic check, Jato groups each crate’s inputs by producer. When crates share a dependency, it checks the live file once per producer and compares it with each crate’s recorded input.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use. For a crate with hundreds of source files, diagnostics and focused tests check file attributes and cached content digests in parallel. An unsaved edit still takes precedence over the file on disk. Within a single lookup, Jato can use the same regular file's digest, mode and link count to verify a linked test or a saved diagnostic. Files first included by an edit get their own checks.
 A burst of hits on direct diagnostics and test compilations can share a last-use timestamp for up to ten seconds. That timestamp only affects cleanup.
