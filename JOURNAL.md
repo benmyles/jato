@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.178
+
+A macro emitted the lengths of its working directory and manifest directory. With the old cache a copied checkout printed 77 twice where Cargo printed 79 twice. Moving the target exposed the same issue with its environment variable. The compiler had read the macro library but the expansion contained no path. Keep both locations when that read occurs and check the target variables including their absence. Direct plans now compare expanded paths with the caller's environment.
+
+Selecting a library directly before building its consumer also left the primary package marker set in the cached code. Record which compiler parts can observe the selection, leave them out with their consumers when it can change and let Cargo supply the actual marker for unit lookup. A compile-time assertion covers both directions of the switch with and without earlier files in the target.
+
+Checked copies, a path with spaces, a separate target, reuse back at the origin, a macro re-exported by a library and a cache made before the fix. Whole builds repaired the old target. With single compilations alone Cargo kept a fresh fingerprint, so the upgrade notes call for a fresh target in that mode.
+
+On a Git workspace with 80 libraries and a program, all 827 files matched independent builds after a backdated edit, a change to a build script input and a manifest change. In another worktree with whole builds off, all 80 libraries hit and the program linked again. Also ran check, Clippy, build, test and run in two orders and moved back and forth between revisions.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 455 unit tests, 526 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.177
 
 Replaced one linked archive with an earlier copy and left its metadata intact. Direct diagnostics accepted a removed function and rejected the current one. Record the raw archive checksum from the same observed compiler outputs as the metadata. When the pair does not match, recheck the producer. Compared both errors with a fresh Cargo check and covered the case where only the metadata remains. Retired earlier direct verdicts and metadata.

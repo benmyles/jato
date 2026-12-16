@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Guard compiler results against procedural macros deriving values from Cargo paths and the working directory. Check a copy, a separate target, direct tests and diagnostics.
+- [x] Recheck compilations that can observe whether Cargo selected the package directly. Exercise both directions with a fresh target and an existing one.
+- [ ] Measure how often a location guard for a macro prevents a compiler hit on a worktree switch. Distinguish shared library reads from other reasons for a miss.
+
 - [x] Check linked archives against the metadata producer before a direct diagnostic. Exercise an old, a missing and a current archive with and without target mounts.
 - [x] Share raw target reads across plans for one linked compilation. Index each consumer’s dependencies for a diagnostic selection.
 - [ ] Compare linked plan costs on a restored unit and on a fresh compilation with many generated inputs.

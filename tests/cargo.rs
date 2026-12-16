@@ -2084,6 +2084,271 @@ fn branching_script(p: &Project, upstream: bool) -> PathBuf {
     second
 }
 
+fn macro_locations(p: &Project) -> PathBuf {
+    add_macros(&p.root);
+    write(
+        p.root.join("macros/src/lib.rs"),
+        r#"use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn sizes(_: TokenStream) -> TokenStream {
+    let m = std::env::var_os("CARGO_MANIFEST_DIR").unwrap().len();
+    let c = std::env::current_dir().unwrap().as_os_str().len();
+    let t = std::env::var_os("CARGO_TARGET_DIR").unwrap().len();
+    format!("({m},{c},{t})").parse().unwrap()
+}
+"#,
+    );
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='macros'}\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { println!("{:?}", macros::sizes!()); }"#,
+    );
+    p.run(&["cargo", "generate-lockfile"]);
+    git(&p.root, &["init", "-q"]);
+    git(
+        &p.root,
+        &["add", "Cargo.toml", "Cargo.lock", "src", "macros"],
+    );
+    git(&p.root, &["commit", "-qm", "fold compiler locations"]);
+    let second = p.temp.path().join("copy");
+    git(
+        &p.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            second.to_str().unwrap(),
+        ],
+    );
+    second
+}
+
+#[test]
+fn a_proc_macro_can_branch_on_the_package_selection() {
+    if !observes() {
+        return;
+    }
+    for (whole, seed, empty) in [
+        ("0", "0", true),
+        ("1", "0", true),
+        ("1", "1", true),
+        ("1", "1", false),
+    ] {
+        let p = Project::whole();
+        add_macros(&p.root);
+        write(
+            p.root.join("macros/src/lib.rs"),
+            r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn primary(_: TokenStream) -> TokenStream {
+    std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some().to_string().parse().unwrap()
+}
+"#,
+        );
+        write(
+            p.root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmacros={path='../macros'}\n",
+        );
+        write(
+            p.root.join("leaf/src/lib.rs"),
+            "pub const PRIMARY: bool = macros::primary!();",
+        );
+        write(
+            p.root.join("src/main.rs"),
+            "fn main() {println!(\"{}\", leaf::PRIMARY);}",
+        );
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf','macros']\n[dependencies]\nleaf={path='leaf'}\n",
+        );
+        let build = |name: &str| {
+            success(
+                p.command()
+                    .env_remove("CARGO_PRIMARY_PACKAGE")
+                    .env("JATO_WHOLE_BUILDS", whole)
+                    .env("JATO_SEED", seed)
+                    .args(["build", "-q", "-p", name]),
+            );
+        };
+        build("leaf");
+        if empty {
+            p.clean();
+        }
+        build("app");
+        let out = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(
+            out.stdout, b"false\n",
+            "whole={whole} seed={seed} empty={empty}"
+        );
+    }
+}
+
+#[test]
+fn a_selected_library_and_a_dependency_can_read_different_primary_markers() {
+    if !observes() {
+        return;
+    }
+    for primary_first in [true, false] {
+        for empty in [true, false] {
+            let p = Project::whole();
+            write(
+                p.root.join("leaf/Cargo.toml"),
+                "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+            );
+            write(
+                p.root.join("leaf/src/lib.rs"),
+                &format!(
+                    r#"const _: () = assert!(option_env!("CARGO_PRIMARY_PACKAGE").is_some() == {primary_first}, "changed role");"#
+                ),
+            );
+            write(
+                p.root.join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['leaf']\n[dependencies]\nleaf={path='leaf'}\n",
+            );
+            write(p.root.join("src/main.rs"), "fn main() {}");
+            let package = |primary| if primary { "leaf" } else { "app" };
+            let build = |primary| {
+                let mut cmd = p.command();
+                cmd.env_remove("CARGO_PRIMARY_PACKAGE")
+                    .env("JATO_SEED", "1")
+                    .args(["build", "-q", "-p", package(primary)]);
+                cmd
+            };
+            success(&mut build(primary_first));
+            if empty {
+                p.clean();
+            }
+            let changed = build(!primary_first).output().unwrap();
+            assert!(
+                !changed.status.success()
+                    && String::from_utf8_lossy(&changed.stderr).contains("changed role"),
+                "primary_first={primary_first} empty={empty}: {changed:?}",
+            );
+            success(&mut build(primary_first));
+        }
+    }
+}
+
+#[test]
+fn a_proc_macro_can_fold_its_consumers_locations_without_opening_any_file() {
+    if !observes() || !has_git() {
+        return;
+    }
+    for whole in ["1", "0"] {
+        let p = Project::whole();
+        let second = macro_locations(&p);
+        let build = |root: &Path, target: &Path| {
+            success(
+                p.command_in(root)
+                    .env("JATO_WHOLE_BUILDS", whole)
+                    .env("CARGO_TARGET_DIR", target)
+                    .args(["build", "-q", "--locked"]),
+            );
+            let actual = success(&mut Command::new(target.join("debug/app")));
+            let n = root.as_os_str().len();
+            assert_eq!(
+                String::from_utf8(actual.stdout).unwrap(),
+                format!("({n}, {n}, {})\n", target.as_os_str().len()),
+                "whole={whole}, root={root:?}, target={target:?}"
+            );
+        };
+        let here = p.root.join("target");
+        build(&p.root, &here);
+        p.clean();
+        build(&p.root, &here);
+        if whole == "1" {
+            assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+        }
+        build(&second, &second.join("target"));
+        build(&second, &second.join("target"));
+        build(&p.root, &p.temp.path().join("separate-deeper/target"));
+        build(&p.root, &p.temp.path().join("another target"));
+        build(&p.root, &here);
+    }
+}
+
+#[test]
+fn direct_commands_guard_locations_consumed_by_a_proc_macro() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    let second = macro_locations(&p);
+    let n = p.root.as_os_str().len();
+    for root in [&p.root, &second] {
+        write(
+            root.join("src/main.rs"),
+            &format!(
+                r#"
+            fn main() {{ println!("{{:?}}", macros::sizes!()); }}
+            #[test] fn origin() {{ assert_eq!(macros::sizes!().0, {n}); }}
+        "#
+            ),
+        );
+    }
+    let test = |root: &Path| {
+        p.command_in(root)
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-q", "-p", "app", "--bin", "app"])
+            .output()
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let out = test(&p.root);
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert!(p.count("direct_test_clean") >= 1, "{}", p.stats());
+    for _ in 0..2 {
+        let out = test(&second);
+        assert_eq!(out.status.code(), Some(101), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("origin"),
+            "{out:?}"
+        );
+    }
+    for root in [&p.root, &second] {
+        let len = root.as_os_str().len();
+        let target = root.join("target").as_os_str().len();
+        let out = success(p.command_in(root).args(["run", "-q"]));
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("({len}, {len}, {target})\n")
+        );
+        write(
+            root.join("src/main.rs"),
+            &format!("const _: () = assert!(macros::sizes!().0 == {n});\nfn main() {{}}\n"),
+        );
+    }
+    let diag = |root: &Path| {
+        p.command_in(root)
+            .args(["diag", "--json", "-p", "app"])
+            .output()
+            .unwrap()
+    };
+    for i in 0..2 {
+        let out = diag(&p.root);
+        assert!(out.status.success(), "{out:?}");
+        if i == 1 {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["source"],
+                "rustc-direct",
+                "{out:?}"
+            );
+        }
+    }
+    let out = diag(&second);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stdout).contains("E0080"),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn build_scripts_recompute_values_derived_from_their_locations() {
     if !observes() || !has_git() {
@@ -12117,8 +12382,9 @@ fn settings_found_above_a_crate_are_found_again_from_where_it_is_kept() {
     p.clean();
     let (hits, misses) = p.during(|| assert_eq!(p.run(&["run", "-q"]).stdout, b"from above\n"));
     assert_eq!((hits, misses), (3, 0), "{}", p.stats());
-    // A second workspace below the same settings, further down, finds
-    // them too, and is given the result.
+    // A second workspace below the same settings finds them too.
+    // Both the re-export and the application loaded the macro library,
+    // so only the library itself is portable to a different location.
     let below = p.temp.path().join("top/.settings/deeper/ws");
     populate(&below);
     ready(&below, "unused");
@@ -12127,6 +12393,16 @@ fn settings_found_above_a_crate_are_found_again_from_where_it_is_kept() {
     let (hits, misses) = p.during(|| {
         let out = success(p.command_in(&below).args(["run", "-q"]));
         assert_eq!(out.stdout, b"from above\n");
+    });
+    assert_eq!((hits, misses), (1, 2), "{}", p.stats());
+    fs::rename(below.join("target"), p.temp.path().join("prior-target")).unwrap();
+    let (hits, misses) = p.during(|| {
+        let out = success(p.command_in(&below).args(["run", "-q"]));
+        assert_eq!(
+            out.stdout,
+            b"from above
+"
+        );
     });
     assert_eq!((hits, misses), (3, 0), "{}", p.stats());
     // Settings nearer to that workspace are found first.
@@ -12155,7 +12431,7 @@ fn settings_found_above_a_crate_are_found_again_from_where_it_is_kept() {
         let out = success(p.command_in(&other).args(["run", "-q"]));
         assert_eq!(out.stdout, b"from elsewhere\n");
     });
-    assert_eq!((hits, misses), (2, 1), "{}", p.stats());
+    assert_eq!((hits, misses), (1, 2), "{}", p.stats());
 }
 
 #[test]

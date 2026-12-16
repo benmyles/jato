@@ -677,11 +677,12 @@ pub(crate) fn plan_variable(kb: &[u8], value: &OsStr, roots: &Roots, observed: b
 /// metadata and a build script's exports are reproduced by the plan.
 /// Script inputs are separately guarded even when their names coincide.
 pub(crate) fn watched_env(
+    roots: &Roots,
     manifest: &crate::manifest::Manifest,
     script: &std::collections::HashSet<Vec<u8>>,
     script_env: crate::diag::WatchedEnv,
-) -> crate::diag::WatchedEnv {
-    manifest
+) -> Option<crate::diag::WatchedEnv> {
+    let mut watched: crate::diag::WatchedEnv = manifest
         .env
         .iter()
         .filter(|(key, _)| {
@@ -693,14 +694,23 @@ pub(crate) fn watched_env(
                     || matches!(k, b"CARGO" | b"OUT_DIR" | b"LD_LIBRARY_PATH" | b"PATH"));
             !from_cargo && !script.contains(k)
         })
-        .cloned()
-        // Cargo supplies these two values to build scripts. Target
-        // selection and the toolchain are part of the plan. A same-named
-        // env! in the compiled crate still watches the caller above.
-        .chain(script_env.into_iter().filter(|(name, value)| {
-            !matches!(name.as_slice(), b"TARGET" | b"HOST") || value.is_none()
-        }))
-        .collect()
+        // Compiler records store marked paths. Direct plans check the
+        // literal caller environment, even at the original location.
+        .map(|(name, value)| {
+            let value = match value {
+                Some(marked) => Some(roots.unmark(marked)?.into_owned()),
+                None => None,
+            };
+            Some((name.clone(), value))
+        })
+        .collect::<Option<_>>()?;
+    // Cargo supplies these two values to build scripts. Target
+    // selection and the toolchain are part of the plan. A same-named
+    // env! in the compiled crate still watches the caller above.
+    watched.extend(script_env.into_iter().filter(|(name, value)| {
+        !matches!(name.as_slice(), b"TARGET" | b"HOST") || value.is_none()
+    }));
+    Some(watched)
 }
 
 /// Capture values Cargo supplied to this compiler. The build script's

@@ -3166,8 +3166,11 @@ pub fn prepare_unit_plan(
         Ok(env) => env,
         Err(reason) => return selection.skip(&crate_name, reason),
     };
-    let mut watched_env =
-        crate::overlay::watched_env(manifest, &bs_meta.rustc_env_keys, script_env);
+    let Some(mut watched_env) =
+        crate::overlay::watched_env(&job.roots, manifest, &bs_meta.rustc_env_keys, script_env)
+    else {
+        return selection.skip(&crate_name, "cargo_environment");
+    };
     watched_env.extend(inherited_bins);
     let mut required_overrides = Vec::new();
     let Some(env_defaults) = crate::overlay::supplied_env(

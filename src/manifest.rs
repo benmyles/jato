@@ -396,6 +396,9 @@ pub struct Walk {
 /// again when that is gone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Part {
+    /// Cargo can promote a dependency to a primary package or demote
+    /// it without changing its fingerprint or compiler arguments.
+    pub selection: bool,
     pub inputs: Vec<u32>,
     /// Files produced inside the whole build that this compiler examined.
     pub reads: Vec<u32>,
@@ -589,6 +592,7 @@ pub struct Stale {
 /// describe selection, not the number of times Cargo will call rustc.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RebuildCauses {
+    selection: usize,
     inputs: usize,
     programs: usize,
     missing: usize,
@@ -603,12 +607,20 @@ impl RebuildCauses {
         if count == 0 || (count == 1 && self.inputs == 1 && self.scripts == 0) {
             return None;
         }
-        let consumers =
-            count - self.inputs - self.programs - self.pinned - self.borrowed - self.missing;
+        let consumers = count
+            - self.inputs
+            - self.programs
+            - self.pinned
+            - self.borrowed
+            - self.missing
+            - self.selection;
         let mut line = format!(
             "compilations left out inputs={} script_programs={} location={} borrowed={} consumers={consumers} scripts_with_changed_inputs={}",
             self.inputs, self.programs, self.pinned, self.borrowed, self.scripts,
         );
+        if self.selection != 0 {
+            line.push_str(&format!(" package_selection={}", self.selection));
+        }
         if self.missing != 0 {
             line.push_str(&format!(" missing_producers={}", self.missing));
         }
@@ -625,14 +637,14 @@ impl RebuildCauses {
     }
 }
 
-/// This is an old format, not a damaged entry. The previous observer
-/// forgot whether the process started a lookup at the filesystem root.
+/// This entry predates the required root checks. Keep it available
+/// to older readers and to ordinary capacity eviction.
 #[derive(Debug)]
 pub(crate) struct OldRootLookups;
 
 impl std::fmt::Display for OldRootLookups {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("its record predates absolute input checks")
+        f.write_str("its record predates required location checks")
     }
 }
 
@@ -853,8 +865,25 @@ impl Manifest {
                 .any(|out| out.size > 8 << 20 && out.path.extension() == Some(OsStr::new("d")))
     }
 
+    // A compiler can load a procedural macro through a re-export.
+    // Do not use an older record of that read, even if no argument
+    // or compiler dependency file named the shared library.
+    fn needs_macro_epoch(&self) -> bool {
+        self.inputs.iter().any(|input| {
+            input.root != crate::roots::ABSOLUTE
+                && matches!(
+                    input.state,
+                    State::File(..) | State::Program(..) | State::Update(..)
+                )
+                && crate::command::shared_library(&input.path)
+        })
+    }
+
     fn conditions(&self) -> Vec<u8> {
         let mut w = Writer(Vec::with_capacity(self.inputs.len() * 96));
+        if self.needs_macro_epoch() {
+            w.0.extend_from_slice(crate::command::MACRO_LOCATION_EPOCH);
+        }
         if self.needs_dep_info_epoch() {
             w.0.extend_from_slice(crate::command::DEP_INFO_ENV_EPOCH);
         }
@@ -1052,10 +1081,20 @@ impl Manifest {
         positions(&mut w, &self.read);
         positions(&mut w, &self.strays);
         positions(&mut w, &self.ours);
-        if self.parts.iter().any(|part| !part.reads.is_empty()) {
+        let selection: Vec<u32> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| part.selection)
+            .map(|(i, _)| i as u32)
+            .collect();
+        if !selection.is_empty() || self.parts.iter().any(|part| !part.reads.is_empty()) {
             for part in &self.parts {
                 positions(&mut w, &part.reads);
             }
+        }
+        if !selection.is_empty() {
+            positions(&mut w, &selection);
         }
         ensure!(w.0.len() <= MAX_MANIFEST, "too many inputs to record");
         let mut packer = zstd::bulk::Compressor::new(1)?;
@@ -1122,6 +1161,7 @@ impl Manifest {
         if let Some(roots) = roots
             && raw.len() >= 16_384
             && !raw.starts_with(crate::command::DEP_INFO_ENV_EPOCH)
+            && !raw.starts_with(crate::command::MACRO_LOCATION_EPOCH)
             && let Some(why) = Self::check_pins_zero_alloc(&raw, recipe, expected, roots)?
         {
             return Ok(ReuseDecode::PinnedOut(why, raw));
@@ -1253,8 +1293,10 @@ impl Manifest {
     }
 
     fn decode_core_from_raw(raw: &[u8]) -> Result<(Self, usize, usize)> {
-        let tagged = raw.strip_prefix(crate::command::DEP_INFO_ENV_EPOCH);
-        let rest = tagged.unwrap_or(raw);
+        let libraries = raw.strip_prefix(crate::command::MACRO_LOCATION_EPOCH);
+        let after_libraries = libraries.unwrap_or(raw);
+        let tagged = after_libraries.strip_prefix(crate::command::DEP_INFO_ENV_EPOCH);
+        let rest = tagged.unwrap_or(after_libraries);
         let work = rest.strip_prefix(crate::command::ROOT_LOOKUP_EPOCH);
         let mut r = Reader(work.unwrap_or(rest));
         let mut m = Manifest::default();
@@ -1347,6 +1389,7 @@ impl Manifest {
             });
         }
         check_root_epoch(work.is_some(), root_input)?;
+        ensure!(libraries.is_some() == m.needs_macro_epoch(), OldRootLookups);
         ensure!(
             tagged.is_some() == m.needs_dep_info_epoch(),
             "unverified dep-info environment"
@@ -1385,6 +1428,7 @@ impl Manifest {
         self.parts.reserve(n_parts.min(32_000));
         for _ in 0..n_parts {
             self.parts.push(Part {
+                selection: false,
                 inputs: read_positions(&mut r, self.inputs.len())?,
                 reads: Vec::new(),
                 outputs: read_positions(&mut r, self.outputs.len())?,
@@ -1412,6 +1456,13 @@ impl Manifest {
         if !r.0.is_empty() {
             for part in &mut self.parts {
                 part.reads = read_positions(&mut r, self.outputs.len())?;
+            }
+        }
+        if !r.0.is_empty() {
+            let selected = read_positions(&mut r, self.parts.len())?;
+            ensure!(!selected.is_empty(), "empty package selection list");
+            for position in selected {
+                self.parts[position as usize].selection = true;
             }
         }
         ensure!(r.0.is_empty(), "trailing manifest bytes");
@@ -2622,10 +2673,20 @@ impl Manifest {
     /// given the inputs that differ, and which of those inputs are left
     /// to Cargo. An error is the position of an input whose change leaves
     /// nothing to start from, and why.
+    #[cfg(test)]
     pub fn stale_parts(
         &self,
         differences: &[Difference],
         elsewhere: bool,
+    ) -> Result<Stale, (u32, &'static str)> {
+        self.stale_for_selection(differences, elsewhere, false)
+    }
+
+    pub(crate) fn stale_for_selection(
+        &self,
+        differences: &[Difference],
+        elsewhere: bool,
+        other: bool,
     ) -> Result<Stale, (u32, &'static str)> {
         let mut stale = Stale {
             again: vec![false; self.parts.len()],
@@ -2723,6 +2784,17 @@ impl Manifest {
                 }
             }
         }
+        // Only Cargo knows which packages this selection makes primary.
+        // Ask it for each affected compiler again. A matching unit can
+        // still hit once its actual environment is known.
+        if other || !stale.replanned.is_empty() {
+            for (part, again) in self.parts.iter().zip(&mut stale.again) {
+                if part.selection && !*again {
+                    stale.causes.selection += 1;
+                    *again = true;
+                }
+            }
+        }
         if elsewhere {
             for &part in &self.pinned {
                 stale.causes.pinned += usize::from(!stale.again[part as usize]);
@@ -2744,7 +2816,7 @@ impl Manifest {
         elsewhere: bool,
         seed: bool,
     ) -> Result<Stale, (u32, &'static str)> {
-        let current = self.stale_parts(differences, elsewhere)?;
+        let current = self.stale_for_selection(differences, elsewhere, seed)?;
         // A different selection may never revalidate a compiler that
         // received a changed script directive through Cargo.
         if seed && current.scripts.iter().any(|dirty| *dirty) {
@@ -2799,7 +2871,7 @@ impl Manifest {
             return Ok(current);
         }
         guarded.extend_from_slice(differences);
-        self.stale_parts(&guarded, elsewhere)
+        self.stale_for_selection(&guarded, elsewhere, seed)
     }
 
     /// When one local compiler file is missing, Cargo can regenerate its
@@ -3005,8 +3077,20 @@ impl Manifest {
     /// A script can turn a watched path into a number or a hash. Preserve
     /// its literal location even if no output contains the path as text.
     pub fn pin_watched_env(&mut self, roots: &Roots) -> bool {
+        self.pin_build_env(roots, false)
+    }
+
+    pub fn pin_build_env(&mut self, roots: &Roots, placed_targets: bool) -> bool {
         let mut any = false;
         for (name, value) in &self.env {
+            if placed_targets
+                && matches!(
+                    name.as_slice(),
+                    b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
+                )
+            {
+                continue;
+            }
             if self.loader_only && name == LIBRARY_PATH {
                 continue;
             }
@@ -3063,7 +3147,19 @@ impl Manifest {
                 // Legacy script and whole-build records marked watched
                 // paths without pinning them. This check also applies
                 // when selecting the portable parts of an earlier build.
-                if !(name == LIBRARY_PATH && (self.loader_only || here.compiler))
+                // A compiler-only target variable is covered by the
+                // parts we will leave out on a move. A script or an
+                // unassigned pin would have cleared the whole part map.
+                let assigned_target = matches!(
+                    name.as_slice(),
+                    b"CARGO_TARGET_DIR" | b"CARGO_BUILD_TARGET_DIR"
+                ) && self.scripts.is_empty()
+                    && self
+                        .pinned
+                        .iter()
+                        .any(|&part| self.parts[part as usize].selection);
+                if !assigned_target
+                    && !(name == LIBRARY_PATH && (self.loader_only || here.compiler))
                     && let Some(value) = recorded
                     && [WORK, crate::roots::TARGET].into_iter().any(|id| {
                         crate::roots::marks_root(value, id)
@@ -4212,6 +4308,7 @@ mod tests {
             asked: vec![1],
             parts: vec![
                 Part {
+                    selection: false,
                     inputs: vec![1],
                     reads: vec![0],
                     outputs: vec![0],
@@ -4282,11 +4379,13 @@ mod tests {
             asked: vec![1, 4],
             parts: vec![
                 Part {
+                    selection: false,
                     inputs: vec![1, 3],
                     reads: vec![],
                     outputs: vec![0],
                 },
                 Part {
+                    selection: false,
                     inputs: vec![2, 3],
                     reads: vec![],
                     outputs: vec![1],
@@ -4485,6 +4584,41 @@ mod tests {
                 .map_err(|(at, _)| at),
             Err(7)
         );
+    }
+
+    #[test]
+    fn shared_library_inputs_require_a_location_aware_record() {
+        use crate::command::MACRO_LOCATION_EPOCH;
+        let recipe = [21; 32];
+        let mut m = Manifest::default();
+        m.inputs.push(Input {
+            root: crate::roots::TARGET,
+            path: "debug/deps/libmacros.so".into(),
+            link: None,
+            state: State::File([42; 32], 0o644, 1),
+        });
+        let (key, stored) = m.encode_with_key(&recipe).unwrap();
+        let raw = crate::wire::decompress_record(&stored, MAX_MANIFEST).unwrap();
+        let before = raw.strip_prefix(MACRO_LOCATION_EPOCH).unwrap();
+        let earlier = zstd::bulk::compress(before, 1).unwrap();
+        let conditions = m.conditions();
+        let old_key = m.key_from_conditions(
+            &recipe,
+            conditions.strip_prefix(MACRO_LOCATION_EPOCH).unwrap(),
+        );
+        assert_ne!(key, old_key);
+        assert!(
+            Manifest::decode_candidate(&earlier, &recipe, &old_key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Manifest::decode_for_reuse(&earlier, &recipe, &old_key, None)
+                .is_err_and(|e| e.is::<OldRootLookups>())
+        );
+        assert!(Manifest::decode_verified(&stored, &recipe, &key).is_ok());
+        m.inputs[0].path.set_extension("rlib");
+        assert!(!m.conditions().starts_with(MACRO_LOCATION_EPOCH));
     }
 
     #[test]
@@ -4688,6 +4822,7 @@ mod tests {
             encoding: Encoding::Raw,
         });
         m.parts.push(Part {
+            selection: true,
             inputs: vec![0, 1, 2],
             reads: vec![],
             outputs: vec![0],
@@ -4750,6 +4885,7 @@ mod tests {
             encoding: Encoding::Raw,
         };
         let part = |n, reads| Part {
+            selection: false,
             inputs: vec![],
             reads,
             outputs: vec![n],
@@ -4838,6 +4974,7 @@ mod tests {
                 output("debug/deps/libconsumer.rmeta".into()),
             ],
             parts: vec![Part {
+                selection: false,
                 inputs: vec![0],
                 outputs: vec![2],
                 reads: vec![],

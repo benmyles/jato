@@ -57,13 +57,18 @@ pub(crate) fn poll_until(
     }
 }
 
+pub(crate) fn shared_library(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "so" || ext == "dylib")
+}
+
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// Earlier records could relocate a build script's result even when
-/// it depended on a value derived from the workspace or target.
+/// Earlier records could relocate the result of a macro that derived
+/// a value from the workspace or target.
 macro_rules! whole_build_version {
     () => {
-        "v45"
+        "v46"
     };
 }
 
@@ -83,26 +88,25 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v13";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v14";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v17";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v18";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
-pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v8";
-// Script-supplied compiler settings belong to the two original roots.
-// Relearn plans and launches without retiring compiler records.
-pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 60;
+pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v9";
+// Relearn the compiler's location checks in every kind of direct plan.
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 68;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 61;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 69;
 // Check-only integration binaries can have non-path compiler values.
-pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 62;
+pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 70;
 // Keep Cargo’s unused dependency reporting mode with the compiler arguments.
-pub(crate) const DIAG_EXTERN_EPOCH: u32 = 63;
+pub(crate) const DIAG_EXTERN_EPOCH: u32 = 71;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
@@ -110,17 +114,17 @@ pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// Retire results made before linked externs were verified against the
 /// producer's archive as well as its separate metadata.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 15;
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 16;
 /// Raw and session-independent archive digests identify the same bytes.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 15;
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 16;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
 pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v2";
 pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
 // Both kinds of linked plan verify each archive against its raw digest.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 66;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 67;
+pub(crate) const TEST_PLAN_EPOCH: u32 = 72;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 73;
 // Only bindings requiring live overrides use this format.
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 8;
 // Execution records include the observed toolchain library directory
@@ -149,6 +153,9 @@ const TEST_BUILD_EPOCH: &str = if cfg!(target_arch = "aarch64") {
 /// Keep results with no inputs relative to either root. As with the
 /// dep-info tag below, a bounded input count cannot start this way.
 pub(crate) const ROOT_LOOKUP_EPOCH: &[u8] = b"\xff\xff\xff\xff\x0fJAW1";
+/// A compilation can load a shared library through an upstream
+/// dependency even if the command line does not mention it.
+pub(crate) const MACRO_LOCATION_EPOCH: &[u8] = b"\xff\xff\xff\xff\x0fJML1";
 /// Previously a compiler's large dep-info file could lose its environment
 /// checks, and escaped names were checked literally. Separate just those
 /// records. The prefix is an impossible input count for a bounded manifest.
@@ -1038,6 +1045,11 @@ impl Job {
             && self.facts.unpacked_debug
         {
             field(&mut hash, b"verified split DWARF companions v1");
+        }
+        // External shared libraries can also be named outside both
+        // roots. Separate old recipes for explicit dynamic externs.
+        if self.scope == Scope::Unit && self.facts.externs.iter().any(|p| shared_library(p)) {
+            field(&mut hash, MACRO_LOCATION_EPOCH);
         }
         field(&mut hash, &roots.mark_os(&self.request.program));
         field(&mut hash, &roots.mark_os(self.request.cwd.as_os_str()));
@@ -2662,6 +2674,13 @@ pub(crate) fn script_env_deps(printed: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+struct RecordedCompiler {
+    examined: Vec<u32>,
+    wrote: Vec<Place>,
+    names: bool,
+    selection: bool,
+}
+
 struct Scripted {
     under: u16,
     numbers: Vec<u32>,
@@ -2704,7 +2723,7 @@ pub struct Parts {
     /// The commands Cargo started itself, each by the numbers of the
     /// places it examined, by the places it wrote to, and by whether what
     /// it wrote names where the build is.
-    units: Vec<(Vec<u32>, Vec<Place>, bool)>,
+    units: Vec<RecordedCompiler>,
     /// Only for checking split debug replacements on a successful build
     /// which cannot be cached. Never used for freshness or publication.
     declined_units: Vec<Vec<Place>>,
@@ -2817,7 +2836,7 @@ impl Parts {
         let units = self
             .units
             .iter()
-            .map(|(_, outputs, _)| outputs)
+            .map(|unit| &unit.wrote)
             .chain(&self.declined_units);
         for (id, outputs) in units.enumerate() {
             for (root, path) in outputs {
@@ -2860,7 +2879,7 @@ impl Parts {
                 && let Some(unit) = owning_unit
             {
                 let written = match self.units.get(unit) {
-                    Some((_, outputs, _)) => outputs,
+                    Some(unit) => &unit.wrote,
                     None => &self.declined_units[unit - self.units.len()],
                 };
                 let groups: HashSet<_> = written
@@ -3162,7 +3181,16 @@ impl Parts {
             }
         }
         if apart {
-            self.units.push((examined, wrote, names));
+            let selection = manifest
+                .env
+                .iter()
+                .any(|(name, _)| name == b"CARGO_PRIMARY_PACKAGE");
+            self.units.push(RecordedCompiler {
+                examined,
+                wrote,
+                names,
+                selection,
+            });
         } else if !cargo && under != 0 {
             self.scripted.push(Scripted {
                 under,
@@ -5301,7 +5329,7 @@ fn continue_checked(
         }
     };
     timing.next("selection");
-    let mut stale = match manifest.stale_parts(&differences, elsewhere.is_some()) {
+    let mut stale = match manifest.stale_for_selection(&differences, elsewhere.is_some(), other) {
         Ok(s) => s,
         Err((at, why)) => {
             if other {
@@ -5328,7 +5356,7 @@ fn continue_checked(
         && (elsewhere.is_some()
             || !replanned.is_empty()
             || scripts.iter().any(|s| *s)
-            || (other && differences.is_empty()))
+            || (other && differences.is_empty() && !stale.again.contains(&true)))
     {
         if other {
             log(
@@ -6007,7 +6035,11 @@ fn rest_on_over_stale(
         if manifest.parts.is_empty() {
             continue;
         }
-        if job.verify_target_units() && inherited_fingerprints(&manifest) {
+        // This shortcut retains the other selection as a whole. Only
+        // a partial continuation can recheck a primary-package change.
+        if manifest.parts.iter().any(|p| p.selection)
+            || (job.verify_target_units() && inherited_fingerprints(&manifest))
+        {
             continue;
         }
         if !local_inputs_hold(job, store, &mut manifest, here) {
@@ -6161,7 +6193,9 @@ fn rest_on_target(job: &Job, store: &mut Store, other_than: Option<&Digest>) -> 
         if require_complete && inherited_fingerprints(&manifest) {
             continue;
         }
-        if !local_inputs_hold(job, store, &mut manifest, &mut here) {
+        if manifest.parts.iter().any(|p| p.selection)
+            || !local_inputs_hold(job, store, &mut manifest, &mut here)
+        {
             if (other_than.is_some() || (!job.verify_target_units() && !job.clippy_no_deps()))
                 && edited.len() < 4
             {
@@ -7720,9 +7754,7 @@ fn record(
             a.kind == Kind::File
                 && a.read
                 && !a.created
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext == "so" || ext == "dylib")
+                && shared_library(path)
                 && (matches!(roots.split(path).0, roots::WORK | roots::TARGET)
                     || job.facts.externs.contains(*path))
         });
@@ -8631,6 +8663,40 @@ fn record(
             manifest.ansi = Some(job.facts.ansi);
         }
     }
+    if plugins && job.facts.compiles() {
+        // A procedural macro runs inside rustc. It can branch on the
+        // compiler's cwd or Cargo's environment without opening a file,
+        // leaving neither a dep-info entry nor a path in any output.
+        log(
+            job.name(),
+            "compiler read a shared library from the build, keeping its workspace and target locations",
+        );
+        for id in [roots::WORK, roots::TARGET] {
+            if let Some(path) = roots.path(id)
+                && !manifest.pins.iter().any(|(known, _)| *known == id)
+            {
+                manifest.pins.push((id, path.to_owned()));
+            }
+        }
+        // The caller can spell the same target several ways, or provide
+        // --target-dir without exporting the corresponding variable.
+        // Cargo also sets a primary marker only for the requested
+        // packages. A macro can read it without rustc ever reporting it.
+        for name in [
+            b"CARGO_TARGET_DIR".as_slice(),
+            b"CARGO_BUILD_TARGET_DIR",
+            b"CARGO_PRIMARY_PACKAGE",
+        ] {
+            if !manifest.env.iter().any(|(known, _)| known == name) {
+                let value = job
+                    .request
+                    .env
+                    .get(OsStr::from_bytes(name))
+                    .map(|v| roots.mark_os(v).into_owned());
+                manifest.env.push((name.to_vec(), value));
+            }
+        }
+    }
     // rustc may have copied a reused split codegen unit under a fresh
     // session name. Preserve the companion its actual DWARF identifies on
     // both the running filesystem and an eventual empty-target cache hit.
@@ -9307,6 +9373,15 @@ fn record(
         // recipe already checks it, but a seed or target history entry
         // can come from a different recipe. Check it there too.
         watched.insert(crate::manifest::LIBRARY_PATH.to_vec());
+        // On a script-free build, target variables watched only by
+        // compiler parts already have a precise location dependency.
+        // Do not turn that into an unassigned pin of the entire build.
+        let placed_targets = parts.is_some_and(|p| {
+            p.scripted.is_empty() && p.units.iter().any(|u| u.names && u.selection)
+        }) && report.programs.is_empty()
+            && start.is_none()
+            && !watched.contains(b"CARGO_TARGET_DIR".as_slice())
+            && !watched.contains(b"CARGO_BUILD_TARGET_DIR".as_slice());
         for name in watched {
             if !manifest.env.iter().any(|(n, _)| *n == name) {
                 let value = job.request.env.get(OsStr::from_bytes(&name));
@@ -9314,7 +9389,7 @@ fn record(
                 manifest.env.push((name, value));
             }
         }
-        unplaced |= manifest.pin_watched_env(roots);
+        unplaced |= manifest.pin_build_env(roots, placed_targets);
     }
     if let Some(target) = roots.path(roots::TARGET)
         && let Err(rel) = crate::target_cleanup::check_parents(
@@ -9684,7 +9759,13 @@ fn record(
             .collect();
         let mut pinned: Vec<u32> = Vec::new();
         unplaced |= parts.unplaced;
-        for (examined, wrote, names) in &parts.units {
+        for RecordedCompiler {
+            examined,
+            wrote,
+            names,
+            selection,
+        } in &parts.units
+        {
             let inputs = examined
                 .iter()
                 .flat_map(|n| position[*n as usize].iter().copied());
@@ -9706,6 +9787,7 @@ fn record(
                         .collect(),
                 );
                 apart.push(Part {
+                    selection: *selection,
                     inputs,
                     reads,
                     outputs,
@@ -9760,6 +9842,7 @@ fn record(
                         reads.push(now);
                     }
                     apart.push(Part {
+                        selection: part.selection,
                         inputs,
                         reads: ordered(reads),
                         outputs,
@@ -12177,7 +12260,7 @@ mod tests {
         assert!(supplied.differing.is_empty());
         assert_eq!(supplied.inputs[&at].1, State::RequiresAbsence);
         assert!(supplied.conditional_outputs.contains(&at));
-        assert_eq!(supplied.units[0].0, vec![supplied.numbers[&at]]);
+        assert_eq!(supplied.units[0].examined, vec![supplied.numbers[&at]]);
         let mut earlier = Manifest::default();
         earlier.inputs.push(input(exact.clone(), None));
         earlier.outputs.push(Output {
@@ -12699,6 +12782,7 @@ mod tests {
         assert!(!private_script_inputs(&m)[0]);
         m.asked.clear();
         m.parts.push(Part {
+            selection: false,
             inputs: vec![0],
             reads: vec![],
             outputs: vec![],

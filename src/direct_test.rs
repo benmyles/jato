@@ -1416,8 +1416,11 @@ pub fn prepare_unit_plan(
             })
             .collect();
 
-    let mut watched_env =
-        crate::overlay::watched_env(manifest, &bs_meta.rustc_env_keys, script_env);
+    let Some(mut watched_env) =
+        crate::overlay::watched_env(&job.roots, manifest, &bs_meta.rustc_env_keys, script_env)
+    else {
+        return;
+    };
     let mut required_overrides = Vec::new();
     let Some(env_defaults) = crate::overlay::supplied_env(
         &canon_work,

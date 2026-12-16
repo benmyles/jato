@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Procedural macros and package selection in 0.22.178
+
+Earlier versions could reuse a procedural macro expansion from another checkout or target when the macro derived a value from the compiler's location or Cargo's paths. A build that switched between a selected package and its dependencies could also reuse the wrong value of `CARGO_PRIMARY_PACKAGE` in a macro or an `option_env!` expansion. Repeat affected builds, tests and diagnostics with whole builds enabled. If you keep `JATO_WHOLE_BUILDS=0`, use a fresh target for the repeat. Cargo can consider previously generated files fresh and skip the compiler.
+
+Jato relearns whole builds, direct plans and results from compilers that read a shared library from the build. Other compiler results can still match. A compiler that loads such a library may run again in a new checkout or target even if that particular macro ignores paths.
+
 ## Checking linked dependencies in 0.22.177
 
 A direct diagnostic using an old library archive beside current metadata could accept a removed API or reject the current one. Jato now checks a linked archive against the output of the compilation that supplied the metadata. An older plan can still supply metadata. When the archive lacks proof, Jato checks the dependency again.
