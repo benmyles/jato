@@ -1801,16 +1801,22 @@ fn script_link_names_crossing_a_page_keep_each_observation() {
         fn main() {
             let cwd=std::env::current_dir().unwrap();
             let dir=std::fs::File::open(&cwd).unwrap();
-            let long=format!("{}/{}/{}/link",cwd.display(),"a".repeat(155),"b".repeat(162));
+            let long=format!("{}/{}/{}/link",cwd.display(),"a".repeat(210),"b".repeat(218));
             let short=format!("{}//./short",cwd.display());
             let fd=format!("/proc/self/fd/{}/other",dir.as_raw_fd());
+            // Long absolute names span multiple reads of the caller's
+            // memory. Exercise both single notes and full receive batches.
+            for _ in 0..130 {
+                std::hint::black_box(probe(&long, 4092));
+                std::hint::black_box(probe(&short, 0));
+            }
             println!("cargo:rerun-if-changed=build.rs");
             println!("cargo:rustc-env=OBSERVED={}{}{}",probe(&long, 0),
                 probe(&short,4095),probe(&fd,4095-fd.len()));
         }
     "#,
     );
-    let dir = p.root.join("a".repeat(155)).join("b".repeat(162));
+    let dir = p.root.join("a".repeat(210)).join("b".repeat(218));
     fs::create_dir_all(&dir).unwrap();
     let build = |expected: &[u8]| {
         success(p.command().env("JATO_CACHE_SCRIPTS", "1").arg("build"));
@@ -1830,6 +1836,9 @@ fn script_link_names_crossing_a_page_keep_each_observation() {
     build(b"xy-");
     symlink("z", p.root.join("other")).unwrap();
     build(b"xyz");
+    fs::remove_file(dir.join("link")).unwrap();
+    symlink("w", dir.join("link")).unwrap();
+    build(b"wyz");
 }
 
 #[test]

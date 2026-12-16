@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.171
+
+Most kernel reports arrive with no earlier file notes to collect. Try one nonblocking receive before preparing the full batch. Reject a malformed or oversized datagram in every open recording, including a compiler inside a build script. Previously only the whole build was rejected. Exercise both the first and a following datagram. Read shorter remote names in smaller pieces, still across page boundaries, and skip rebuilding already clean absolute link paths.
+
+Compared optimized binaries on a Git workspace of 138 libraries and a client. Four alternating rounds, 44 distinct leaf edits per version, dev without debuginfo or incremental compilation, four jobs, one warm isolated store and target, Linux 7.3.4 on Btrfs, rustc 1.100.1, 64 logical EPYC 9354 CPUs, load 53–57. Ran and checked the client after each edit. Median time fell from 728.5 to 701.5 ms. A separate comparison alternated the new binary with Cargo on the same edits in separate warm clones, 18 pairs after warm-up at load 9–12. Jato took 563 ms and Cargo took 130.5 ms at the median. One watched compilation still sent over 15,000 calls through the kernel.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 450 unit tests, 513 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.170
 
 On a leaf edit, the restore path checked the same sources twice for plans that were already in the workspace index. Compare serialized plans under their full workspace keys. A byte match can skip copying. If two profiles compete for the same slot, the winner still has to pass its guards. Tested both orders with a current and a stale local plan.

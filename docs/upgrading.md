@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Observing file calls in 0.22.171
+
+The observer spends less time checking for file notes when none are waiting. If a note is damaged or too long, Jato declines to record all affected commands, including a compiler that a build script started. Supported observation libraries send complete notes. The setting `JATO_NOTES=0` still asks the kernel to report every call.
+
 ## Diagnostic plans after edits in 0.22.170
 
 When a build keeps a library after an edit, Jato can skip copying its diagnostic plan if the workspace already has the identical record. Direct checks still verify their inputs. Existing caches and targets carry over.

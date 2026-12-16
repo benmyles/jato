@@ -2,9 +2,8 @@
 //!
 //! The command runs under a seccomp filter that reports system calls that
 //! open, examine, list, run, create or remove a path to a thread in this
-//! process. Reading where a symbolic link points is not reported: programs
-//! do that for every part of every path they tidy, and the links that
-//! matter are found again from the paths that were used. Calls continue
+//! process. A program canonicalizing a path can ask about each of its
+//! prefixes. Keep these link probes separate from content reads. Calls continue
 //! normally except when Cargo needs to recheck a freshness record, for
 //! example in a nested build or to learn a missing diagnostic plan. Only
 //! Cargo's read-only open sees ENOENT. The observer records that read as
@@ -1855,7 +1854,9 @@ mod imp {
             let mut at = address;
             while out.len() <= libc::PATH_MAX as usize {
                 let room = 4096 - (at & 4095) as usize;
-                let n = self.remote(pid, at, room)?;
+                // Most names fit in a few hundred bytes. Avoid fetching
+                // the rest of the page for each prefix of a long path.
+                let n = self.remote(pid, at, if out.is_empty() { room.min(384) } else { room })?;
                 let chunk = &self.buffer[..n];
                 if let Some(end) = memchr::memchr(0, chunk) {
                     out.extend_from_slice(&chunk[..end]);
@@ -1975,13 +1976,10 @@ mod imp {
         }
 
         fn ignored(&self, path: &Path) -> bool {
-            if path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return false;
-            }
-            ephemeral(path) || self.config.ignore.iter().any(|p| path.starts_with(p))
+            (ephemeral(path) || self.config.ignore.iter().any(|p| path.starts_with(p)))
+                && !path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
         }
 
         fn touch(&mut self, path: PathBuf, how: Use) {
@@ -2496,7 +2494,23 @@ mod imp {
             {
                 return;
             }
-            if let Some(path) = self.resolve(tid, dirfd, &name) {
+            // Canonicalization issues a readlink for each successive
+            // prefix. A clean absolute prefix needs neither a base
+            // directory nor a new allocation to drop empty components.
+            if name.starts_with(b"/")
+                && !name.starts_with(b"/proc/")
+                && !name.ends_with(b"/")
+                && memchr::memmem::find(&name, b"//").is_none()
+                && memchr::memmem::find(&name, b"/.").is_none()
+            {
+                let path = Path::new(OsStr::from_bytes(&name));
+                let mapped = self.recorded_path(path);
+                self.touch_named(
+                    mapped.as_deref().unwrap_or(path),
+                    Use::ReadLink,
+                    self.outside_mount(&name),
+                );
+            } else if let Some(path) = self.resolve(tid, dirfd, &name) {
                 let absolute = self.absolute_name(&name, dirfd != libc::AT_FDCWD, &path);
                 self.touch_named(&path, Use::ReadLink, absolute);
             } else {
@@ -3264,6 +3278,39 @@ mod imp {
     }
 
     impl State {
+        fn new(config: Config, supervisor: Option<&str>, notes: Option<OwnedFd>) -> Self {
+            Self {
+                early_rechecks: Rechecks::default(),
+                nested_rechecks: Rechecks::default(),
+                supervisor: supervisor.map(|s| s.as_bytes().to_vec()),
+                whole: Tracker {
+                    report: Report::default(),
+                    config,
+                    buffer: Vec::new(),
+                    caller: 0,
+                    now: 0,
+                    others: false,
+                    script_cargo: false,
+                    under: 0,
+                    starting: None,
+                    marker_read: None,
+                    fixed_cwd: false,
+                },
+                scopes: HashMap::new(),
+                owner: HashMap::new(),
+                events: 0,
+                notes,
+                note_bufs: None,
+                path_scratch: Vec::with_capacity(256),
+                leader: None,
+                been: Vec::new(),
+                became: 0,
+                program: HashMap::new(),
+                started: HashMap::new(),
+                under: HashMap::new(),
+            }
+        }
+
         // Count both kernel reports and preload notes against the same budget.
         // Only the test runner uses a prefix. A partial report can never be stored.
         fn skip_test_event(&mut self) -> bool {
@@ -3443,6 +3490,15 @@ mod imp {
             true
         }
 
+        /// A missing or unreadable note cannot be assigned to one caller.
+        /// Like an orphaned read it belongs to all the active records.
+        fn missed_note(&mut self, reason: &str) {
+            self.whole.incomplete(reason);
+            for (_, tracker) in self.scopes.values_mut() {
+                tracker.incomplete(reason);
+            }
+        }
+
         /// Take in every note that has arrived. A program writes its note
         /// before it makes the call, and a call that changes anything is
         /// held until this process has looked, so taking the notes in
@@ -3459,7 +3515,35 @@ mod imp {
                     .try_into()
                     .unwrap()
             });
+            // Every kernel notification must follow all earlier notes.
+            // Most have none. Take one datagram first so an empty queue
+            // needs neither the 64 headers nor their buffer pointers.
+            let first = loop {
+                let n = unsafe {
+                    libc::recv(
+                        socket,
+                        bufs[0].as_mut_ptr().cast(),
+                        abi::LONGEST,
+                        libc::MSG_DONTWAIT | libc::MSG_TRUNC,
+                    )
+                };
+                if n >= 0 {
+                    break n as usize;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() != io::ErrorKind::WouldBlock {
+                    self.missed_note("could not receive a file note");
+                }
+                self.note_bufs = Some(bufs);
+                return;
+            };
             let mut scratch = std::mem::take(&mut self.path_scratch);
+            // MSG_TRUNC reports the actual length. An oversized datagram
+            // must fail validation even if its prefix looks like a note.
+            self.noted(bufs[0].get(..first).unwrap_or_default(), &mut scratch);
             let mut iovs = [libc::iovec {
                 iov_base: std::ptr::null_mut(),
                 iov_len: abi::LONGEST,
@@ -3477,17 +3561,24 @@ mod imp {
                         socket,
                         hdrs.as_mut_ptr(),
                         BATCH as libc::c_uint,
-                        libc::MSG_DONTWAIT,
+                        libc::MSG_DONTWAIT | libc::MSG_TRUNC,
                         std::ptr::null_mut(),
                     )
                 };
-                if n <= 0 {
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() != io::ErrorKind::WouldBlock {
+                        self.missed_note("could not receive file notes");
+                    }
                     break;
                 }
                 let count = n as usize;
                 for i in 0..count {
-                    let len = (hdrs[i].msg_len as usize).min(abi::LONGEST);
-                    self.noted(&bufs[i][..len], &mut scratch);
+                    let len = hdrs[i].msg_len as usize;
+                    self.noted(bufs[i].get(..len).unwrap_or_default(), &mut scratch);
                 }
                 // Once the test is already uncacheable, return to poll so
                 // a continuously active survivor cannot starve the exit wake.
@@ -3508,15 +3599,20 @@ mod imp {
             let field = |at: usize| u16::from_le_bytes([note[at], note[at + 1]]) as usize;
             if note.len() < abi::HEADER
                 || field(0) != note.len()
-                || abi::HEADER + field(8) > note.len()
+                || abi::HEADER + field(8) >= note.len()
                 || note[2] > abi::READ_LINK
+                || note[3] > 1
             {
-                return self
-                    .whole
-                    .incomplete("a note from a watched program could not be read");
+                return self.missed_note("a note from a watched program could not be read");
             }
             let process = u32::from_le_bytes([note[4], note[5], note[6], note[7]]);
             let (directory, name) = note[abi::HEADER..].split_at(field(8));
+            if directory.is_empty() != name.starts_with(b"/")
+                || !directory.is_empty() && !directory.starts_with(b"/")
+                || memchr::memchr(0, &note[abi::HEADER..]).is_some()
+            {
+                return self.missed_note("a note from a watched program had an invalid path");
+            }
             joined_into(directory, name, scratch);
             let path = Path::new(OsStr::from_bytes(scratch));
             let how = || match note[2] {
@@ -3934,6 +4030,52 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn incomplete_notes_disqualify_every_open_record_only() {
+        use std::os::unix::net::UnixDatagram;
+        for after_first in [false, true] {
+            for oversized in [false, true] {
+                let (read, write) = UnixDatagram::pair().unwrap();
+                let state = State::new(Config::default(), None, Some(read.into()));
+                let scopes = Scopes(Arc::new(Mutex::new(state)));
+                let root = std::process::id();
+                let inner = u32::MAX; // A tracker only. No such Linux process.
+                scopes.begin_script(root, Config::default(), 1);
+                scopes.begin(inner, Config::default());
+                if after_first {
+                    let path = b"/fixture";
+                    let mut note = [0; abi::HEADER + 8];
+                    let len = note.len() as u16;
+                    note[..2].copy_from_slice(&len.to_le_bytes());
+                    note[2] = abi::READ_LINK;
+                    note[4..8].copy_from_slice(&root.to_le_bytes());
+                    note[abi::HEADER..].copy_from_slice(path);
+                    write.send(&note).unwrap();
+                }
+                if oversized {
+                    let mut note = vec![b'x'; abi::LONGEST + 1];
+                    note[..abi::HEADER].fill(0);
+                    note[..2].copy_from_slice(&(abi::LONGEST as u16).to_le_bytes());
+                    note[4..8].copy_from_slice(&root.to_le_bytes());
+                    note[abi::HEADER] = b'/';
+                    write.send(&note).unwrap();
+                } else {
+                    write.send(&[0]).unwrap();
+                }
+                let report = scopes.end(inner).unwrap();
+                assert!(report.incomplete.is_some(), "compiler could be cached");
+                assert!(
+                    scopes.end(root).unwrap().incomplete.is_some(),
+                    "script could be cached"
+                );
+                assert!(scopes.0.lock().unwrap().whole.report.incomplete.is_some());
+                scopes.begin(root, Config::default());
+                assert!(scopes.end(root).unwrap().incomplete.is_none());
+            }
+        }
+    }
+
     pub struct Session {
         thread: JoinHandle<Option<OwnedFd>>,
         wake: OwnedFd,
@@ -4072,36 +4214,7 @@ mod imp {
         // that exec, so the listener has to be served from another thread
         // before the spawn returns.
         let watching_test = config.test_event_limit.is_some();
-        let state = Arc::new(Mutex::new(State {
-            early_rechecks: Rechecks::default(),
-            nested_rechecks: Rechecks::default(),
-            supervisor: supervisor.map(|s| s.as_bytes().to_vec()),
-            whole: Tracker {
-                report: Report::default(),
-                config,
-                buffer: Vec::new(),
-                caller: 0,
-                now: 0,
-                others: false,
-                script_cargo: false,
-                under: 0,
-                starting: None,
-                marker_read: None,
-                fixed_cwd: false,
-            },
-            scopes: HashMap::new(),
-            owner: HashMap::new(),
-            events: 0,
-            notes: reading,
-            note_bufs: None,
-            path_scratch: Vec::with_capacity(256),
-            leader: None,
-            been: Vec::new(),
-            became: 0,
-            program: HashMap::new(),
-            started: HashMap::new(),
-            under: HashMap::new(),
-        }));
+        let state = Arc::new(Mutex::new(State::new(config, supervisor, reading)));
         let noted = {
             let state = state.lock().unwrap_or_else(|e| e.into_inner());
             state.notes.as_ref().map_or(-1, AsRawFd::as_raw_fd)

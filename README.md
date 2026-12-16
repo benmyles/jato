@@ -10,7 +10,7 @@ Jato works with Cargo on Linux. Each Git worktree keeps its own `target/`, but y
 
 Jato also remembers **the whole Cargo command**. Run `jato check` in one worktree, then repeat it in another. If the inputs match, Jato can restore the files and replay the warnings without starting Cargo.
 
-If you’ve edited a crate, Jato can restore the parts that still match and let Cargo decide what to rebuild. It tracks what each step reads, including files opened by procedural macros and C headers used by build scripts. The observation library also reports symbolic link lookups, including ones that fail. This lets the program keep running while Jato checks the names. If a warm build is missing a library, Jato can verify the rest of the target and ask Cargo to remake just the affected units.
+If you’ve edited a crate, Jato can restore the parts that still match and let Cargo decide what to rebuild. It tracks what each step reads, including files opened by procedural macros and C headers used by build scripts. The observation library also reports symbolic link lookups, including ones that fail. This lets the program keep running while Jato checks the names. If a file note is incomplete, Jato skips caching each command that could have relied on it. If a warm build is missing a library, Jato can verify the rest of the target and ask Cargo to remake just the affected units.
 
 If an object is missing before that restore starts, Jato checks for another usable build of the same command.
 

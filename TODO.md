@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Avoid preparing a full batch for an empty note queue. Reject malformed and truncated datagrams in every active recording.
+- [ ] Reduce the remaining kernel round trips on link lookups in a warm dependency chain. Compare alternating edits to the same command under Cargo.
+
 - [x] Skip copying identical workspace plans on a restore. Test competing profiles with obsolete and current plans in both orders.
 - [ ] Measure how much of the remaining plan time goes to decoding arguments and transitive dependencies on large workspaces.
 
