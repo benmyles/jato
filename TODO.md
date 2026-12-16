@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [x] Keep the original compiler argument of a workspace wrapper on direct test edits. Verify that its failures reach the caller.
+- [x] Reuse a directly compiled test even after Cargo saw an executable with the same name. Keep its exact observed inputs and exercise a backdated failing edit.
+- [ ] Measure the cost of restoring several portable direct test units in a new worktree after a change to an upstream crate.
+
 - [x] Check sibling headers against one script marker when the profile is locked and every output will be verified. Keep all absence checks for other paths.
 - [ ] Measure the remaining time spent matching script inputs to output records on real native packages with deep include trees.
 

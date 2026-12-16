@@ -3168,8 +3168,10 @@ fn build_unit_fingerprint(
     h.update(&(plan.target_deps.len() as u64).to_le_bytes());
     for dep in &plan.target_deps {
         feed(&mut h, dep.rel_path.as_os_str().as_bytes());
-        let stem = dep.rel_path.file_stem().and_then(OsStr::to_str);
-        let d = if let Some(st) = stem
+        // The linker can see the previous test executable with the
+        // same stem. It is a file input, not the new crate's digest
+        // (which is unavailable before compilation).
+        let d = if let Some((st, _)) = artifact_crate_name(&dep.rel_path)
             && rebuilt_stems.contains(st)
         {
             *produced_digests.get(st)?
@@ -4836,7 +4838,7 @@ pub fn try_run_direct_test(
 
     for &idx in &dirty {
         for dep in &plans[idx].target_deps {
-            if let Some(stem) = dep.rel_path.file_stem().and_then(OsStr::to_str)
+            if let Some((stem, _)) = artifact_crate_name(&dep.rel_path)
                 && rebuilt_stems.contains(stem)
             {
                 continue;

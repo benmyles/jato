@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Direct test links and workspace wrappers in 0.22.205
+
+A direct test could invoke the linker again on every repeat after Cargo had replaced its executable. Jato now distinguishes the previous executable from a library dependency. The first direct edit can rebuild the affected units once. Existing Cargo builds and compiler results remain usable.
+
+An edited test could pass a search flag to a workspace wrapper where Cargo passes the compiler. Jato now lets Cargo invoke the wrapper for tests and diagnostics selected with `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` or `build.rustc-workspace-wrapper`. A request for direct diagnostics alone can report that they are unavailable.
+
 ## Generated headers in 0.22.204
 
 Jato avoids repeated directory and build-script marker checks when it verifies a complete build in place. An edit to a header, a missing file, a permission change, a link or a new file the script looked for still rules out that confirmation. You can keep your current cache and target directories.

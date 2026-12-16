@@ -128,7 +128,7 @@ When a linked compilation supplies both diagnostic and test plans, Jato reads an
 On a workspace check, `jato diag` verifies compiler options before importing saved state and groups small updates to the shared index.
 When you undo a broken edit, `jato diag` and `jato diag --clippy` can use the last successful check. Jato keeps the latest success and the latest error separately for each target. It rechecks the inputs and filters the recorded messages for the files you requested. On machines with at least four available CPUs, a large diagnostic check can use one helper thread to verify workspace files or read compiler plans.
 
-After a test is relinked, `jato diag` can reuse its verified diagnostics even if the compiler saw a previous executable with the same name. Jato checks that file separately from library metadata.
+After a test is relinked, `jato diag` can reuse its verified diagnostics even if the compiler saw a previous executable with the same name. Jato checks that file separately from library metadata. The same check lets a direct `jato test` reuse the linked program on the next run of an edited test. If you collect timings with `JATO_LOG`, keep its value constant. An edit can read it with `env!` just like any other caller variable. When you set a workspace compiler wrapper, Cargo handles the test and diagnostic commands so the wrapper receives the compiler first.
 
 During a diagnostic check, Jato groups each crate’s inputs by producer. When crates share a dependency, it checks the live file once per producer and compares it with each crate’s recorded input.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use.

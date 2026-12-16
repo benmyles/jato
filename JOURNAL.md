@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.205
+
+The linker can see its previous executable. Substituting the future test digest for that file left no usable key until after the link. Separate files from upstream library artifacts for both materialization and hashing. Also leave workspace compiler wrappers to Cargo. In a real project, a wrapper that forwarded the compiler and arguments received a leading flag on an edited test. Covered both environment settings, a configured wrapper, a rejecting driver and ordinary Clippy. A repeat now reuses the linked unit and a backdated test-only include still changes the outcome.
+
+Alternated optimized Jato builds on two copies of the two-library loop project, 12 edits and one repeat per edit, dev, two jobs, test result caching off. On 64 logical x86-64 EPYC 9354 CPUs, Linux 7.3.4, Btrfs, Rust 1.100.1 and load 14 to 16, repeat medians fell from 139.2 to 15.5 ms with incremental compilation off and from 138.5 to 14.6 ms with it on. First edits remained within 3 ms of their earlier medians. All 24 repeats reused the test unit. A separate run that changed the log path each time missed correctly. Verified an edited test could read each new path at compilation.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 478 unit tests, 562 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.204
 
 On a repeat with the same target, share the script marker check across adjacent generated headers from that script in the same directory. The live check holds profile locks, checks every parent and compares every output. Keep the individual checks for replacements and unowned paths. Exercise changed contents, mode, removal, a link and an additional header.

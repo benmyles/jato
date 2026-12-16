@@ -413,6 +413,18 @@ pub(crate) fn patch_paths(base: &Path, config: &toml::Table, paths: &mut Vec<Pat
 /// caller has no such variable. Leave precedence, includes and relative
 /// values to Cargo, including for plans captured before this check.
 pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
+    // Cargo passes rustc as argv[1] of a workspace wrapper. Its
+    // options, environment and other effects belong to Cargo's
+    // invocation. Prepending an overlay search path can even turn
+    // the first argument into a flag for a different program.
+    let workspace_wrapper = std::env::var_os("RUSTC_WORKSPACE_WRAPPER")
+        .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"));
+    if workspace_wrapper
+        .as_ref()
+        .is_some_and(|path| !path.is_empty())
+    {
+        return None;
+    }
     let mut wrapper = crate::wrapper_override(&[], cwd);
     if wrapper == Some(true) {
         return None;
@@ -426,7 +438,14 @@ pub(crate) fn direct_config(cwd: &Path) -> Option<CargoConfig> {
         };
         let config = text.parse::<toml::Table>().ok()?;
         wrapper = wrapper.or_else(|| crate::config_wrapper(&config, dir.parent().unwrap_or(cwd)));
-        if config.contains_key("include") || wrapper == Some(true) {
+        if config.contains_key("include")
+            || wrapper == Some(true)
+            || (workspace_wrapper.is_none()
+                && config
+                    .get("build")
+                    .and_then(|build| build.get("rustc-workspace-wrapper"))
+                    .is_some_and(|driver| driver.as_str() != Some("")))
+        {
             return None;
         }
         // Cargo resolves relative values from the configuration

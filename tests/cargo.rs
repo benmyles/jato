@@ -15494,6 +15494,76 @@ fn forwarded_test_and_program_arguments_keep_their_boundaries() {
 }
 
 #[test]
+fn a_workspace_wrapper_gets_the_compiler_first_on_an_edited_test() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    for setting in [
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "config",
+    ] {
+        let p = Project::whole();
+        let wrapper = p.temp.path().join("workspace-driver");
+        write(
+            &wrapper,
+            "#!/bin/sh\ncase \"$1\" in -*) echo wrong-first-argument >&2; exit 42;; esac\nexec \"$@\"\n",
+        );
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        if setting == "config" {
+            write(
+                p.root.join(".cargo/config.toml"),
+                &format!("[build]\nrustc-workspace-wrapper={:?}\n", wrapper),
+            );
+        }
+        let cmd = || {
+            let mut cmd = p.command();
+            cmd.env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+                .env("JATO_CACHE_TESTS", "0")
+                .env("JATO_DIRECT_TEST", "1");
+            if setting != "config" {
+                cmd.env(setting, &wrapper);
+            }
+            cmd
+        };
+        let test = || {
+            let result = success(cmd().args(["test", "-p", "app", "--bin", "app"]));
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{setting} {result:?}"
+            );
+        };
+        let edit = |i| {
+            write(
+                p.root.join("src/main.rs"),
+                &format!("fn main(){{}} #[test] fn version_{i}(){{}}"),
+            )
+        };
+        edit(1);
+        test();
+        test();
+        success(cmd().args(["check", "--all-targets", "-p", "app"]));
+        edit(2);
+        test();
+        let out = success(cmd().args(["diag", "--json", "src/main.rs"]));
+        let diag: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(diag["source"], "cargo-check", "{setting} {diag}");
+        edit(3);
+        write(
+            &wrapper,
+            "#!/bin/sh\necho wrapper-declined-edit >&2\nexit 17\n",
+        );
+        let rejected = output_retry_etxtbsy(cmd().args(["test", "-p", "app", "--bin", "app"]));
+        assert!(
+            !rejected.status.success()
+                && String::from_utf8_lossy(&rejected.stderr).contains("wrapper-declined-edit"),
+            "{setting} {rejected:?}"
+        );
+    }
+}
+
+#[test]
 fn another_wrapper_named_for_the_workspace_still_runs() {
     use std::os::unix::fs::PermissionsExt;
     let p = Project::new();
@@ -40210,6 +40280,65 @@ fn direct_test_rechecks_external_and_redirected_includes_added_by_edits() {
     assert_eq!(results, [Some(101), Some(101)]);
     assert_eq!(p.count("test_hit"), 0);
     assert_eq!(p.count("direct_test_direct"), 4, "{}", p.stats());
+}
+
+#[test]
+fn direct_test_reuses_an_edit_after_cargo_relinked_the_test() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let src = p.root.join("src/main.rs");
+    let expected = p.root.join("src/expected.in");
+    let edit = |n: u32| {
+        write(
+            &src,
+            &format!(
+                r#"fn main() {{}} #[test] fn answer() {{ assert_eq!({n},include!("expected.in")); }}"#
+            ),
+        );
+        write(&expected, &format!("{n}i32"));
+    };
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env("CARGO_INCREMENTAL", "0")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_TEST", "1")
+            .env("JATO_DIRECT_EXEC", "1")
+            .args([
+                "test", "-p", "app", "--bin", "app", "answer", "--", "--exact",
+            ]);
+        cmd
+    };
+    for i in [1, 2] {
+        edit(i);
+        success(run().env("JATO_DIRECT_TEST", "0"));
+    }
+    // Have Cargo bind this selection with the existing executable present.
+    success(&mut run());
+    edit(3);
+    let direct = p.count("direct_test_direct");
+    for _ in 0..2 {
+        let out = success(&mut run());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+    }
+    assert_eq!(p.count("direct_test_direct") - direct, 2);
+    assert_eq!(
+        p.count("direct_test_unit_hit"),
+        1,
+        "an unchanged edit should reuse the linked harness"
+    );
+    write(&expected, "4i32");
+    make_old(&expected);
+    let result = output_retry_etxtbsy(&mut run());
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("answer ... FAILED"),
+        "{result:?}"
+    );
 }
 
 #[test]
