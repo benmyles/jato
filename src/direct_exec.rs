@@ -1342,6 +1342,7 @@ pub(crate) fn resolve_binary(
     args: &[OsString],
     at: usize,
     ready: &ReadyExec,
+    edit: Option<&Manifest>,
 ) -> Result<Option<ResolvedBinary>> {
     let Some(parsed) = parse_run_args(args, at) else {
         return Ok(None);
@@ -1399,10 +1400,16 @@ pub(crate) fn resolve_binary(
             }
         })
         .collect();
-    if matches.len() != 1 {
+    let target = if parsed.want_bin.is_none() && parsed.want_example.is_none() {
+        crate::direct_test::run::implicit_binary(work_dir, &matches, edit)
+    } else if let [t] = matches.as_slice() {
+        Some(*t)
+    } else {
+        None
+    };
+    let Some(target) = target else {
         return Ok(None);
-    }
-    let target = matches[0];
+    };
     let exe_path = target_dir.join(&target.exe_rel);
     if !exe_path.is_file() {
         return Ok(None);
@@ -1480,7 +1487,7 @@ pub fn try_run_binary(
     ready: &ReadyExec,
     index: &mut crate::cas::CommandIndex,
 ) -> Result<Option<i32>> {
-    let Some(resolved) = resolve_binary(args, at, ready)? else {
+    let Some(resolved) = resolve_binary(args, at, ready, None)? else {
         return Ok(None);
     };
     if let Ok(mut store) = Store::open() {

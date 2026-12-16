@@ -26372,6 +26372,19 @@ fn run_marker(p: &Project, name: &str) -> PathBuf {
     )
 }
 
+fn run_artifacts(text: &str) -> Vec<(String, bool)> {
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["reason"] == "compiler-artifact")
+        .map(|v| {
+            (
+                v["target"]["name"].as_str().unwrap().to_owned(),
+                v["fresh"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn direct_run_consecutive_edits_leave_only_the_binary_stale_for_cargo() {
     use std::os::unix::fs::MetadataExt;
@@ -26421,17 +26434,7 @@ fn direct_run_consecutive_edits_leave_only_the_binary_stale_for_cargo() {
         "--message-format=json",
     ]));
     let text = String::from_utf8(cargo.stdout).unwrap();
-    let artifacts: Vec<_> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v["reason"] == "compiler-artifact")
-        .map(|v| {
-            (
-                v["target"]["name"].as_str().unwrap().to_owned(),
-                v["fresh"].as_bool().unwrap(),
-            )
-        })
-        .collect();
+    let artifacts = run_artifacts(&text);
     assert_eq!(
         artifacts,
         [("leaf".to_owned(), true), ("app".to_owned(), false)],
@@ -26439,6 +26442,250 @@ fn direct_run_consecutive_edits_leave_only_the_binary_stale_for_cargo() {
     );
     assert!(text.ends_with("one:none\n") && marker.is_file(), "{text}");
     assert_eq!(fs::metadata(leaf).unwrap().modified().unwrap(), stamp);
+}
+
+#[test]
+fn direct_run_selects_the_recorded_package_local_binary_root() {
+    if !observes() {
+        return;
+    }
+    for (root, named) in [
+        ("src/bin/other-tool.rs", false),
+        ("src/bin/other-tool/main.rs", false),
+        ("tools/special-entry.rs", true),
+    ] {
+        let p = Project::whole();
+        let package = if named {
+            let member = p.root.join("client");
+            write(
+                p.root.join("Cargo.toml"),
+                "[workspace]\nmembers=['client','leaf']\nresolver='2'\n",
+            );
+            write(
+                member.join("Cargo.toml"),
+                &format!(
+                    r#"[package]
+name='app'
+version='0.1.0'
+edition='2021'
+[[bin]]
+name='other-tool'
+path='{root}'
+[dependencies]
+leaf={{path='../leaf'}}
+"#
+                ),
+            );
+            member
+        } else {
+            p.root.clone()
+        };
+        let src = package.join(root);
+        let program = |version| {
+            format!(
+                r#"fn main() {{
+            println!("{{}}/{{}} {{}} {version}", env!("CARGO_PKG_NAME"), env!("CARGO_BIN_NAME"), leaf::value());
+        }}"#
+            )
+        };
+        let mut args = vec!["run", "-q", "-p", "app"];
+        if named {
+            args.push("--bin=other-tool");
+        } else {
+            args.extend(["--bin", "other-tool"]);
+        }
+        write(&src, &program(1));
+        assert_eq!(p.run(&args).stdout, b"app/other-tool one:none 1\n");
+        let marker = run_marker(&p, "dep-bin-other-tool");
+        write(&src, &program(2));
+        make_old(&src);
+        let (out, log) = edited_run(&p, &args);
+        assert!(
+            out.status.success() && log.contains(DIRECT_EDIT),
+            "{root}: {out:?}\n{log}"
+        );
+        assert_eq!(out.stdout, b"app/other-tool one:none 2\n");
+        assert!(!marker.exists());
+        let line = log.lines().find(|l| l.contains(DIRECT_EDIT)).unwrap();
+        let phase = |key: &str| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix(key))
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("{key}: {line}"))
+        };
+        assert!(phase("live_lookup_ms=") >= 0.0 && phase("ready_ms=") >= 0.0);
+        let total = phase("pre_check_ms=")
+            + phase("compile_ms=")
+            + phase("post_verify_ms=")
+            + phase("swap_ms=");
+        assert!((total - phase("direct_run_ms=")).abs() < 0.003, "{line}");
+        if named {
+            write(package.join("tools/value.txt"), "new data");
+            write(
+                &src,
+                r#"fn main(){println!("{}", include_str!("value.txt"));}"#,
+            );
+            let (out, log) = edited_run(&p, &args);
+            assert!(
+                !log.contains(DIRECT_EDIT) && out.status.success(),
+                "{out:?}\n{log}"
+            );
+            assert_eq!(out.stdout, b"new data\n");
+        } else if root.ends_with("/main.rs") {
+            write(package.join("src/bin/added.rs"), "fn main() {}");
+            write(&src, &program(3));
+            let (out, log) = edited_run(&p, &args);
+            assert!(
+                !log.contains(DIRECT_EDIT) && out.status.success(),
+                "{out:?}\n{log}"
+            );
+            assert_eq!(out.stdout, b"app/other-tool one:none 3\n");
+        }
+    }
+}
+
+#[test]
+fn direct_run_default_run_keeps_the_sibling_binary_fresh() {
+    use std::os::unix::fs::MetadataExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let manifest = p.root.join("Cargo.toml");
+    write(
+        &manifest,
+        &fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("[package]", "[package]\ndefault-run='chosen-bin'"),
+    );
+    let src = p.root.join("src/bin/chosen-bin.rs");
+    write(&src, r#"fn main(){println!("first");}"#);
+    assert_eq!(p.run(EDIT_RUN).stdout, b"first\n");
+    let chosen = run_marker(&p, "dep-bin-chosen-bin");
+    let other = run_marker(&p, "dep-bin-app");
+    let app = p.root.join("target/debug/app");
+    let state = || {
+        [&app, &other].map(|f| {
+            let meta = fs::metadata(f).unwrap();
+            (meta.ino(), meta.modified().unwrap(), meta.len())
+        })
+    };
+    let before = state();
+    write(&src, r#"fn main(){println!("second");}"#);
+    make_old(&src);
+    let (out, log) = edited_run(&p, EDIT_RUN);
+    assert!(
+        out.status.success() && log.contains(DIRECT_EDIT),
+        "{out:?}\n{log}"
+    );
+    assert_eq!(out.stdout, b"second\n");
+    assert!(!chosen.exists());
+    assert_eq!(before, state());
+    assert_eq!(success(&mut Command::new(&app)).stdout, b"one:none\n");
+    let result = success(p.command_with(env!("CARGO").as_ref(), &p.root).args([
+        "build",
+        "-q",
+        "-p",
+        "app",
+        "--message-format=json",
+    ]));
+    let mut artifacts = run_artifacts(&String::from_utf8(result.stdout).unwrap());
+    artifacts.sort();
+    assert_eq!(
+        artifacts,
+        [
+            ("app".into(), true),
+            ("chosen-bin".into(), false),
+            ("leaf".into(), true)
+        ]
+    );
+    assert!(chosen.is_file());
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn direct_run_leaves_ambiguous_changed_and_gated_selections_to_cargo() {
+    if !observes() {
+        return;
+    }
+    for kind in ["ambiguous", "partial", "added", "gated"] {
+        let p = Project::whole();
+        let bin = p.root.join("src/bin/other.rs");
+        if kind == "gated" {
+            let manifest = p.root.join("Cargo.toml");
+            write(
+                &manifest,
+                r#"[package]
+name='app'
+version='0.1.0'
+edition='2021'
+default-run='other'
+[[bin]]
+name='other'
+path='src/bin/other.rs'
+required-features=['extra']
+[features]
+extra=[]
+[dependencies]
+leaf={path='leaf'}
+"#,
+            );
+        }
+        if kind != "added" {
+            write(&bin, "fn main(){}");
+        }
+        if kind == "partial" {
+            // The later prebuild can find the other binary already fresh.
+            p.run(&["build", "-q", "-p", "app", "--bin", "other"]);
+        }
+        p.run(&["build", "-q", "-p", "app"]);
+        if kind == "added" {
+            write(&bin, "fn main(){}");
+        }
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("must not launch");}"#,
+        );
+        let (out, log) = edited_run(&p, EDIT_RUN);
+        assert_eq!(out.status.code(), Some(101), "{kind}: {out:?}\n{log}");
+        assert!(
+            out.stdout.is_empty() && !log.contains(DIRECT_EDIT),
+            "{kind}: {out:?}\n{log}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(if kind == "gated" { "extra" } else { "--bin" }),
+            "{kind}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn direct_run_rejects_an_alias_for_a_package_local_root() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let manifest = p.root.join("Cargo.toml");
+    write(
+        &manifest,
+        &format!(
+            "{}\n[[bin]]\nname='alias'\npath='tools/link.rs'\n",
+            fs::read_to_string(&manifest).unwrap()
+        ),
+    );
+    let src = p.root.join("tools/real.rs");
+    write(&src, "fn main(){}");
+    std::os::unix::fs::symlink("real.rs", p.root.join("tools/link.rs")).unwrap();
+    let args = ["run", "-q", "--bin", "alias"];
+    p.run(&args);
+    write(&src, r#"fn main(){println!("edited");}"#);
+    let (out, log) = edited_run(&p, &args);
+    assert!(
+        out.status.success() && !log.contains(DIRECT_EDIT),
+        "{out:?}\n{log}"
+    );
+    assert_eq!(out.stdout, b"edited\n");
 }
 
 #[test]

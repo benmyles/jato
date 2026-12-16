@@ -1212,10 +1212,19 @@ fn cargo(args: &[OsString], options: CargoOptions) -> Result<i32> {
                 // Session preparation already leaves Cargo's quiet flags out
                 // of the recipe. Check the same build only once before locking.
                 let build = cargo_command(&build, options)?;
+                let live_started = std::time::Instant::now();
                 if let Some(code) = session::try_run_fresh(args, at, &build, &mut index)? {
                     return Ok(code);
                 }
-                match session::ready(build, &mut index, session::Dispatch::Run { args, at })? {
+                match session::ready(
+                    build,
+                    &mut index,
+                    session::Dispatch::Run {
+                        args,
+                        at,
+                        live_started,
+                    },
+                )? {
                     session::ReadyOutcome::Exit(code) => return Ok(code),
                     session::ReadyOutcome::Ready(exec) => ready_exec = exec,
                 }

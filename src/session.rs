@@ -3062,7 +3062,7 @@ pub fn try_run_fresh(
         return Ok(None);
     }
     let found = command::verify_live_run(&job, &mut store, &recipe, |ready| {
-        let resolved = crate::direct_exec::resolve_binary(args, at, ready).ok()??;
+        let resolved = crate::direct_exec::resolve_binary(args, at, ready, None).ok()??;
         Some((resolved.target.exe_rel.clone(), resolved))
     })?;
     if let Some((resolved, cost_ms)) = found {
@@ -3092,8 +3092,14 @@ pub fn try_run_fresh(
 
 /// Get the build done that a command needs before it runs what was built:
 pub enum Dispatch<'a> {
-    Run { args: &'a [OsString], at: usize },
-    Test { verify_fallback: bool },
+    Run {
+        args: &'a [OsString],
+        at: usize,
+        live_started: Instant,
+    },
+    Test {
+        verify_fallback: bool,
+    },
     Bench,
 }
 
@@ -3166,12 +3172,24 @@ pub fn ready(
         Ok(None) => (),
         Err(e) => log(name, format_args!("lookup failed: {e:#}")),
     }
-    if let Dispatch::Run { args, at } = dispatch
+    if let Dispatch::Run {
+        args,
+        at,
+        live_started,
+    } = dispatch
         && target_lock.as_ref().is_some_and(|t| t.owner.is_none())
         && !job.verify_target_units()
         && crate::direct_test::run::eligible(args, at)
     {
-        match crate::direct_test::run::edit(args, at, job, store, recipe, &mut cache) {
+        match crate::direct_test::run::edit(
+            args,
+            at,
+            job,
+            store,
+            recipe,
+            &mut cache,
+            live_started..begun,
+        ) {
             Ok(Some((binary, _profiles))) => {
                 // Keep both the target and Cargo profile locks until exec.
                 // Their descriptors close before the program starts.

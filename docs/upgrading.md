@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Selecting a binary in 0.22.228
+
+Keep your cache and targets. Quiet runs can now recompile an edited binary at its recorded path inside the package. Jato checks `default-run` and defers to Cargo if a fresh or feature-gated sibling leaves the selection unclear. You can name the binary with `--bin`. For a successful direct edit, the `[direct-run]` line in `JATO_LOG` shows both lookups separately. The `direct_run_ms` total covers the subsequent checks, compilation and publication.
+
 ## Quiet runs after an edit in 0.22.227
 
 Keep your cache and targets. Older launch records still work for unchanged binaries. Cargo supplies the additional compiler information for direct edits as you build. After a direct edit, Jato replaces the executable and removes only that binary’s `dep-bin-…` fingerprint file. Cargo will rebuild the binary on its next build and can keep unchanged libraries fresh. Jato never caches the unobserved compilation.

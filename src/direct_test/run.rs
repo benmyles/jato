@@ -9,6 +9,7 @@ use crate::target_cleanup::Target;
 use crate::target_lock::{CargoLocks, Profiles};
 use anyhow::{bail, ensure};
 use std::os::unix::fs::OpenOptionsExt;
+use std::time::Instant;
 
 const HINT: &str = ".jato-run-v1";
 const PROFILE: &str = "debug";
@@ -149,7 +150,140 @@ fn standard_compiler(cwd: &Path, plan: &BuildPlan) -> Result<()> {
     Ok(())
 }
 
-fn load_plan(store: &Store, work: &Path, target: &Path, t: &ExecTarget) -> Result<BuildPlan> {
+fn normal_relative(path: &Path) -> bool {
+    path.as_os_str()
+        .as_bytes()
+        .split(|&b| b == b'/')
+        .all(|part| !matches!(part, b"" | b"." | b".."))
+}
+
+/// Cargo build can skip a feature-gated bin or produce multiple binaries.
+/// A lone survivor is not proof of Cargo run's implicit choice. Only narrow
+/// a multi-bin build for an edit with the exact manifest Cargo read.
+pub(crate) fn implicit_binary<'a>(
+    work: &Path,
+    targets: &[&'a ExecTarget],
+    edit: Option<&Manifest>,
+) -> Option<&'a ExecTarget> {
+    let first = *targets.first()?;
+    if (edit.is_none() && targets.len() != 1)
+        || targets
+            .iter()
+            .any(|t| t.manifest_dir_rel != first.manifest_dir_rel || t.pkg_name != first.pkg_name)
+    {
+        return None;
+    }
+    let rel = first.manifest_dir_rel.join("Cargo.toml");
+    if !normal_relative(&rel) {
+        return None;
+    }
+    let bytes = bounded_read(&work.join(&rel), 1024 * 1024).ok()?;
+    if let Some(m) = edit {
+        let digest = *blake3::hash(&bytes).as_bytes();
+        if !m.inputs.iter().any(|i| {
+            i.root == roots::WORK
+                && i.path == rel
+                && i.link.is_none()
+                && matches!(i.state, State::File(d, _, _) if d == digest)
+        }) {
+            return None;
+        }
+    }
+    let manifest = std::str::from_utf8(&bytes)
+        .ok()?
+        .parse::<toml::Table>()
+        .ok()?;
+    let package = manifest.get("package")?;
+    if package.get("name")?.as_str()? != first.pkg_name {
+        return None;
+    }
+    if let Some(name) = package.get("default-run") {
+        let name = name.as_str()?;
+        let mut found = targets.iter().copied().filter(|t| t.target_name == name);
+        let selected = found.next()?;
+        return found.next().is_none().then_some(selected);
+    }
+    if targets.len() != 1 {
+        return None;
+    }
+    if let Some(bins) = manifest.get("bin") {
+        for bin in bins.as_array()? {
+            if bin.get("required-features").is_some()
+                || bin.get("name")?.as_str()? != first.target_name
+            {
+                return None;
+            }
+        }
+    }
+    if package.get("autobins").and_then(toml::Value::as_bool) != Some(false) {
+        let dir = work.join(&first.manifest_dir_rel);
+        check_other_bins(&dir, &dir.join(first.source_rel.as_ref()?))?;
+    }
+    Some(first)
+}
+
+// A warm build may have compiled only one of several automatic bins.
+// Discovery here can veto a launch, never supply another candidate.
+fn check_other_bins(dir: &Path, root: &Path) -> Option<()> {
+    let main = dir.join("src/main.rs");
+    if main != root && main.try_exists().ok()? {
+        return None;
+    }
+    let entries = match fs::read_dir(dir.join("src/bin")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(()),
+        Err(_) => return None,
+    };
+    let mut left = 8192usize;
+    for entry in entries {
+        left = left.checked_sub(1)?;
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        if kind.is_symlink() {
+            return None;
+        }
+        if kind.is_dir() {
+            let main = entry.path().join("main.rs");
+            if main != root && main.try_exists().ok()? {
+                return None;
+            }
+        } else if entry.path() != root && entry.path().extension() == Some(OsStr::new("rs")) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Both the plan and the launch canonicalize the source. Also require the
+/// original rustc argument so an alias cannot silently select its referent.
+fn local_root(t: &ExecTarget, plan: &BuildPlan, roots: &Roots) -> bool {
+    let Some(rel) = t.source_rel.as_deref() else {
+        return false;
+    };
+    let root = t.manifest_dir_rel.join(rel);
+    let full = roots.path(roots::WORK).unwrap().join(&root);
+    rel.extension() == Some(OsStr::new("rs"))
+        && normal_relative(&root)
+        && root.as_os_str() == plan.crate_root.as_os_str()
+        && plan.args.iter().any(|a| {
+            a == root.as_os_str().as_bytes()
+                || roots.unmark(a).as_deref() == Some(full.as_os_str().as_bytes())
+        })
+        && plan
+            .env
+            .iter()
+            .any(|(k, v)| k == b"CARGO_BIN_NAME" && v == t.target_name.as_bytes())
+        && full
+            .canonicalize()
+            .is_ok_and(|p| p.as_os_str() == full.as_os_str())
+        && full
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.nlink() == 1)
+}
+
+fn load_plan(store: &Store, roots: &Roots, t: &ExecTarget) -> Result<BuildPlan> {
+    let work = roots.path(roots::WORK).context("no workspace")?;
+    let target = roots.path(roots::TARGET).context("no target")?;
     let binding = t.run_unit.as_ref().context("no local compiler binding")?;
     ensure!(
         binding.invocation == invocation(work, target),
@@ -161,14 +295,18 @@ fn load_plan(store: &Store, work: &Path, target: &Path, t: &ExecTarget) -> Resul
         .and_then(|bytes| BuildPlan::decode_indexed(&bytes, &key, work))
         .context("missing linked plan")?;
     ensure!(
-        plan.exec_target.as_ref().and_then(|p| p.run_unit.as_ref()) == Some(binding)
+        plan.exec_target
+            .as_ref()
+            .is_some_and(|p| p.run_unit.as_ref() == Some(binding)
+                && p.target_name == t.target_name
+                && p.source_rel == t.source_rel)
             && plan.target_kind == "bin"
             && !plan.test_harness
             && plan.out_dir_rel.is_none()
             && plan.package_name == t.pkg_name
             && plan.crate_name == t.crate_name
             && plan.package_manifest == t.manifest_dir_rel.join("Cargo.toml")
-            && plan.crate_root == t.manifest_dir_rel.join("src/main.rs")
+            && local_root(t, &plan, roots)
             && plan.cwd.as_os_str().is_empty()
             && plan.captured_target_dir == target
             && plan
@@ -203,9 +341,7 @@ fn output(m: &Manifest, path: &Path) -> Result<usize> {
         .with_context(|| format!("missing output {}", path.display()))
 }
 
-/// Restrict the compiler search path to library files proved by this
-/// workspace build. Even a newly used extern must have a local producer.
-fn files(m: &Manifest, part: usize, plan: &BuildPlan, t: &ExecTarget) -> Result<Files> {
+fn binary_files(m: &Manifest, part: usize, plan: &BuildPlan, t: &ExecTarget) -> Result<Files> {
     let profile = Path::new(PROFILE);
     let raw = output(m, &plan.primary_artifact_rel)?;
     let public = output(m, &profile.join(&t.target_name))?;
@@ -253,9 +389,60 @@ fn files(m: &Manifest, part: usize, plan: &BuildPlan, t: &ExecTarget) -> Result<
     });
     let marker = markers.next().context("missing Cargo binary marker")?;
     ensure!(markers.next().is_none(), "ambiguous Cargo binary marker");
-    let mut libs = Vec::new();
+    Ok(Files {
+        raw,
+        public,
+        dep,
+        marker,
+        libs: Vec::new(),
+    })
+}
+
+/// Cargo build may have made other bins alongside a package's default-run.
+/// Verify those units as siblings and keep their outputs out of rustc's
+/// library search path. They remain subject to both whole-build checks.
+fn files(
+    m: &Manifest,
+    part: usize,
+    plan: &BuildPlan,
+    t: &ExecTarget,
+    ready: &ReadyExec,
+    store: &Store,
+) -> Result<Files> {
+    let mut files = binary_files(m, part, plan, t)?;
+    let mut binaries = vec![false; m.parts.len()];
+    binaries[part] = true;
+    for other in ready
+        .targets
+        .iter()
+        .filter(|o| o.kind != t.kind || o.target_name != t.target_name)
+    {
+        ensure!(
+            other.kind == "bin"
+                && other.pkg_name == t.pkg_name
+                && other.manifest_dir_rel == t.manifest_dir_rel,
+            "unrelated executable"
+        );
+        let sibling = load_plan(store, &ready.roots, other)?;
+        let raw = output(m, &sibling.primary_artifact_rel)?;
+        let i = m
+            .parts
+            .iter()
+            .position(|p| p.outputs.contains(&(raw as u32)))
+            .context("missing sibling binary")?;
+        ensure!(
+            !binaries[i] && sibling.crate_root != plan.crate_root,
+            "aliased binary"
+        );
+        binary_files(m, i, &sibling, other)?;
+        binaries[i] = true;
+    }
+
+    // Even a newly used extern must have a local library producer.
+    let profile = Path::new(PROFILE);
+    let libs = &mut files.libs;
     for (n, lib) in m.parts.iter().enumerate() {
-        if n == part {
+        if binaries[n] {
             continue;
         }
         ensure!(
@@ -300,13 +487,7 @@ fn files(m: &Manifest, part: usize, plan: &BuildPlan, t: &ExecTarget) -> Result<
             path.display()
         );
     }
-    Ok(Files {
-        raw,
-        public,
-        dep,
-        marker,
-        libs,
-    })
+    Ok(files)
 }
 
 fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -548,7 +729,9 @@ pub(crate) fn edit(
     store: &mut Store,
     recipe: &Digest,
     lookup: &mut LookupCache,
+    live: std::ops::Range<Instant>,
 ) -> Result<Option<(ResolvedBinary, CargoLocks)>> {
+    let started = Instant::now();
     let work = job.roots.path(roots::WORK).context("no workspace")?;
     let target = job.roots.path(roots::TARGET).context("no target")?;
     ensure!(
@@ -562,30 +745,22 @@ pub(crate) fn edit(
             && m.parts.len() <= 128
             && m.placed(&job.roots).is_ok()
             && ready.same_settings()
-            && ready.targets.len() == 1
+            && ready.targets.len() <= m.parts.len()
             && ready.diagnostics.is_empty(),
-        "not a clean single-target build"
+        "not a clean local build"
     );
-    let binary = direct_exec::resolve_binary(args, at, &ready)?.context("ambiguous run")?;
+    let binary =
+        direct_exec::resolve_binary(args, at, &ready, Some(&m))?.context("ambiguous run")?;
     let t = &binary.target;
-    ensure!(
-        binary.quiet
-            && t.kind == "bin"
-            && t.source_rel.as_deref() == Some(Path::new("src/main.rs")),
-        "not a native main"
-    );
+    ensure!(binary.quiet && t.kind == "bin", "not a quiet native binary");
     let display =
         crate::session::direct_display(work, args, true).context("unsupported display")?;
-    let plan = load_plan(store, work, target, t)?;
+    let plan = load_plan(store, &job.roots, t)?;
     let profiles = Profiles::manifest(&m).lock_existing(target)?;
     let part = command::edited_part(job, store, &m, &plan.crate_root)
-        .context("not a sole main.rs edit")?;
-    let files = files(&m, part, &plan, t)?;
+        .context("not a sole binary root edit")?;
+    let files = files(&m, part, &plan, t, &ready, store)?;
     let source = work.join(&plan.crate_root);
-    ensure!(
-        source.canonicalize()? == source && source.symlink_metadata()?.is_file(),
-        "unsafe source"
-    );
     let digest = digest_file_fast(&source, store.stamps()).context("missing source")?;
     ensure!(
         plan.sources.iter().any(|s| s.rel_path == plan.crate_root
@@ -614,6 +789,7 @@ pub(crate) fn edit(
     let stage = tempfile::Builder::new()
         .prefix(".jato-run-")
         .tempdir_in(target.join(PROFILE))?;
+    let compiling = Instant::now();
     let (success, mut text) = compile(
         &plan,
         job,
@@ -622,6 +798,7 @@ pub(crate) fn edit(
         &search,
         t.run_unit.as_ref().unwrap().incremental,
     )?;
+    let verifying = Instant::now();
     ensure!(
         digest_file_fast(&source, store.stamps()) == Some(digest),
         "source changed during compile"
@@ -649,8 +826,24 @@ pub(crate) fn edit(
             && files.verify(job, store, &m, &digest)? == first,
         "build changed during compile"
     );
+    let swapping = Instant::now();
     files.publish(target, &m, stage.path(), &digest, first)?;
-    log("direct-run", "compiled and published a private binary edit");
+    let done = Instant::now();
+    let ms = |from: Instant, to: Instant| to.duration_since(from).as_secs_f64() * 1000.0;
+    log(
+        "direct-run",
+        format_args!(
+            "compiled and published a private binary edit live_lookup_ms={:.3} ready_ms={:.3} \
+             pre_check_ms={:.3} compile_ms={:.3} post_verify_ms={:.3} swap_ms={:.3} direct_run_ms={:.3}",
+            ms(live.start, live.end),
+            ms(live.end, started),
+            ms(started, compiling),
+            ms(compiling, verifying),
+            ms(verifying, swapping),
+            ms(swapping, done),
+            ms(started, done),
+        ),
+    );
     crate::why::build_event(
         "cargo",
         "compiled the edited binary directly, left Cargo's unit stale",
@@ -662,6 +855,22 @@ pub(crate) fn edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_roots_require_a_normal_relative_path() {
+        assert!(normal_relative(Path::new("tools/my-bin/main.rs")));
+        for path in [
+            "",
+            "/entry.rs",
+            "../entry.rs",
+            "./entry.rs",
+            "dir/./entry.rs",
+            "dir//entry.rs",
+            "dir/../entry.rs",
+        ] {
+            assert!(!normal_relative(Path::new(path)), "{path}");
+        }
+    }
 
     #[test]
     fn single_source_dep_info_ignores_output_paths_only() {

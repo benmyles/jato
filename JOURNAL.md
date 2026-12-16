@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.228
+
+Extend quiet direct edits to package-local binary roots. Match the compiler argument, `CARGO_BIN_NAME`, linked plan and Cargo outputs. Honor `default-run` only for an unambiguous selection. Verify sibling binaries and keep their fingerprints intact. Defer aliases, changed target inventories and uncertain feature selections to Cargo.
+
+Measured the review build before tightening the sibling filter to check both kind and name. In `bench/loop.py` with 12 path libraries and two Cargo jobs, changed one integer in `src/main.rs` per round and timed `run -q -p loopbench` in the incremental dev profile. Cargo and release-mode Jato used one checkout with separate targets and caches. Jato wrote `JATO_LOG`. Excluded one cold run and four warm-up edits per command, then alternated which went first across 12 pairs. All 12 Jato edits ran directly. All 34 commands and 34 independent launches of the public executables produced the expected output.
+
+Median wall time was 92.4825 ms for Cargo and 100.3130 ms for Jato. Jato took 8.6080 ms longer at the median of paired differences and was faster in 1 of 12 pairs. Kept the 401.986 ms outlier, including 372.425 ms in the compile phase.
+
+Median Jato phase times in ms were 2.7170 for live lookup, 1.5905 for locked preparation and lookup, 7.6355 for pre-checks, 72.2005 for compilation, 2.1775 for post-verification and 7.4685 for publication. The direct edit from pre-checks through publication took 90.8320 ms at the median. The host ran x86_64 Linux 7.3.4 on an AMD EPYC 9354 with 64 logical CPUs, Btrfs and rustc and Cargo 1.100.1. One-minute load ranged from 72.44 to 75.70 with median 72.44.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 496 unit tests, 604 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.227
 
 For a quiet native dev run after an edit to `src/main.rs`, verify the local Cargo build, launch and linked compiler plan together. Compile privately with the checkout’s real paths. Check the source set and recheck inputs and outputs before replacing the executable. Invalidate only the binary’s Cargo fingerprint. Further edits revalidate the original build. No unobserved result enters the cache.
