@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Wait for this account's Jato builds and gates, then let Cargo install."""
+"""Build first, serialize Cargo publication, then retire unused images."""
 
+from contextlib import nullcontext
 import errno
 import fcntl
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 import stat
+import subprocess
 import sys
+import tempfile
+import time
 
 
 def report(message):
@@ -15,7 +20,7 @@ def report(message):
     print(f"jato install [{now}] {message}", file=sys.stderr, flush=True)
 
 
-def main():
+def publish():
     path = Path.home() / ".local/state/jato/install.lock"
     if not path.is_absolute():
         sys.exit("jato install requires an absolute home directory")
@@ -28,13 +33,65 @@ def main():
     except OSError as error:
         if error.errno not in (errno.EACCES, errno.EAGAIN):
             raise
-        report("waiting for active Jato commands, gates or another installer")
+        report("waiting for gates, unpinned Jato commands or another installer")
         fcntl.lockf(fd, fcntl.LOCK_EX)
     report("exclusive install lock acquired, proceeding with cargo install")
     # Cargo owns the lock until it finishes publication, including if the
     # invoking terminal or just process exits. Its children cannot retain it.
     os.set_inheritable(fd, True)
     os.execvp("cargo", ["cargo", "install", "--locked", "--path", ".", "--force"])
+
+
+def prune(images):
+    # A startup can race this pass. Check the age and the lease identity
+    # under its own lock, and never wait for a running command.
+    cutoff = time.time() - 24 * 60 * 60
+    for directory in images.glob("*"):
+        if directory.is_symlink() or not re.fullmatch(
+                r"[a-f0-9]+-[a-f0-9]+(?:-[a-f0-9]{64})?", directory.name):
+            continue
+        lease = directory / "lease"
+        try:
+            fd = os.open(lease, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                meta = os.fstat(fd)
+                if meta.st_mtime >= cutoff or not os.path.samestat(meta, lease.lstat()):
+                    continue
+                (directory / "jato").unlink(missing_ok=True)
+                (directory / "source").unlink(missing_ok=True)
+                lease.unlink()
+                directory.rmdir()
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+
+
+def main():
+    target = os.environ.get("CARGO_TARGET_DIR")
+    staging = nullcontext(target) if target else tempfile.TemporaryDirectory(prefix="jato-install-")
+    with staging as target:
+        os.environ["CARGO_TARGET_DIR"] = target
+        code = subprocess.call(["cargo", "build", "--release", "--locked", "--bin", "jato"])
+        if code:
+            sys.exit(code)
+
+        # POSIX locks belong to a process. Have the child take the lock
+        # itself before exec so Cargo owns it even if this parent exits.
+        child = os.fork()
+        if child == 0:
+            try:
+                publish()
+            except BaseException as error:
+                report(str(error))
+                os._exit(1)
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        if code:
+            sys.exit(code)
+        prune(Path.home() / ".local/state/jato/images")
 
 
 if __name__ == "__main__":

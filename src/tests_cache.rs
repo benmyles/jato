@@ -1708,7 +1708,7 @@ fn read_request(stream: &mut UnixStream) -> Result<TestRequest> {
     // dispatching a worker. Keep any different value set by Cargo.
     if env
         .get(OsStr::new("RUSTC_WRAPPER"))
-        .is_some_and(|v| env::current_exe().is_ok_and(|own| own.as_os_str() == v))
+        .is_some_and(|v| crate::install_lock::executable().is_ok_and(|own| own.as_os_str() == v))
     {
         set_test_wrapper(&mut env, env::var_os("RUSTC_WRAPPER"));
     }

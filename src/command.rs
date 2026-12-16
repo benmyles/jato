@@ -2885,8 +2885,9 @@ pub struct Parts {
     /// Places two commands found in different states. That is expected of
     /// what the build itself wrote in between, and nothing else.
     differing: BTreeMap<Place, Disagreement>,
-    /// Live Cargo compilers only. Indexed by the build input number.
-    directories: HashMap<u32, Vec<(usize, observe::DirectoryAttempt)>>,
+    /// Compiler, observed input number and live mkdir evidence. A workspace
+    /// twin and its absolute input must refer to the same observed name.
+    directories: HashMap<u32, Vec<(usize, u32, observe::DirectoryAttempt)>>,
     /// Input numbers are assigned consecutively. Keep one boundary
     /// per command instead of a second path table or a name per read.
     contributors: Vec<(usize, Box<str>)>,
@@ -3121,7 +3122,7 @@ impl Parts {
 
     /// Immediately after adding a successful live compiler. A cached
     /// compilation supplies no evidence about temporary directories.
-    pub(crate) fn compiler_directories(&mut self, report: &Report) {
+    pub(crate) fn compiler_directories(&mut self, report: &Report, from: &Roots, to: &Roots) {
         use observe::DirectoryAttempt::*;
         let Some(unit) = self.units.len().checked_sub(1) else {
             return;
@@ -3130,7 +3131,13 @@ impl Parts {
             let Some(a) = report.paths.get(path) else {
                 continue;
             };
-            if a.link.is_some() || a.origin.is_some() || a.appeared || a.read || a.updated {
+            if a.link.is_some()
+                || a.origin.is_some()
+                || a.appeared
+                || a.read
+                || a.updated
+                || a.listing.is_some()
+            {
                 continue;
             }
             match attempt {
@@ -3138,15 +3145,30 @@ impl Parts {
                 Removing { .. } if a.kind == Kind::Absent && a.exclusive_create && a.removed => {}
                 _ => continue,
             }
-            let Some(&at) = self.numbers.get(&(roots::ABSOLUTE, path.clone())) else {
-                continue;
+            let mut remember = |name: &Path, source: Option<u32>| {
+                let (root, rest) = to.split(name);
+                let at = *self.numbers.get(&(root, rest.to_owned()))?;
+                if !self.units[unit].examined.contains(&at) {
+                    return None;
+                }
+                let seen = self.directories.entry(at).or_default();
+                if seen.len() < 3 {
+                    seen.push((unit, source.unwrap_or(at), attempt));
+                }
+                Some(at)
             };
-            if !self.units[unit].examined.contains(&at) {
-                continue;
-            }
-            let seen = self.directories.entry(at).or_default();
-            if seen.len() < 3 {
-                seen.push((unit, attempt));
+            // An absolute input near WORK can also appear in the same
+            // unit as a workspace_twin. Only share this mkdir with that
+            // exact input, never with a separately observed lookup.
+            if let Some(source) = remember(path, None)
+                && from.split(path).0 == roots::ABSOLUTE
+                && let Some(work) = from.path(roots::WORK)
+            {
+                let (up, rest) = Surroundings::above_work(work, path);
+                let twin = work.join(Surroundings::from_inside(up, rest));
+                if !report.paths.contains_key(&twin) {
+                    let _ = remember(&twin, Some(source));
+                }
             }
         }
     }
@@ -3154,9 +3176,14 @@ impl Parts {
     // A second mkdir can lose to another compiler whose directory was
     // absent on entry and is gone on exit. Its individual command still
     // needs the positive probe. The whole build needs the initial miss.
-    fn temporary_supplier(&self, place: &Place, report: &Report) -> Option<(u32, (usize, usize))> {
+    fn temporary_supplier(
+        &self,
+        place: &Place,
+        report: &Report,
+        roots: &Roots,
+    ) -> Option<(u32, (usize, usize))> {
         let at = *self.numbers.get(place)?;
-        let &[(left, a), (right, b)] = self.directories.get(&at)?.as_slice() else {
+        let &[(left, source, a), (right, other, b)] = self.directories.get(&at)?.as_slice() else {
             return None;
         };
         // Recorders can finish in either order.
@@ -3167,14 +3194,45 @@ impl Parts {
         } else {
             return None;
         };
-        let path = &place.1;
+        let path = roots.join(place.0, &place.1)?;
+        // Only leading ascents from the actual workspace may be removed.
+        // Keep checking both spellings and reject links, re-entry into
+        // either root, and any other use of the directory by Cargo.
+        let absolute = match place.0 {
+            roots::ABSOLUTE => path.clone(),
+            roots::WORK if place.1.starts_with("..") => {
+                let work = roots.path(roots::WORK)?;
+                let mut base = work;
+                let mut rest = place.1.as_path();
+                while let Ok(tail) = rest.strip_prefix("..") {
+                    base = base.parent()?;
+                    rest = tail;
+                }
+                let plain = base.join(rest);
+                if work.canonicalize().ok()? != work
+                    || self
+                        .numbers
+                        .get(&(roots::ABSOLUTE, plain.clone()))
+                        .copied()
+                        .unwrap_or(at)
+                        != source
+                    || roots.split(&plain).0 != roots::ABSOLUTE
+                    || path.parent()?.canonicalize().ok()? != plain.parent()?
+                    || report.paths.contains_key(&plain)
+                {
+                    return None;
+                }
+                plain
+            }
+            _ => return None,
+        };
         if left == right
-            || place.0 != roots::ABSOLUTE
+            || source != other
             || !path.is_absolute()
             || self.loose.contains(&at)
             || self.removed.contains(place)
             || self.outputs.contains_key(place)
-            || report.paths.contains_key(path)
+            || report.paths.contains_key(&path)
             || self
                 .units
                 .iter()
@@ -3185,7 +3243,7 @@ impl Parts {
                 self.inputs.get(place),
                 Some((None, State::RequiresAbsence | State::Dir(None, _)))
             )
-            || path.parent()?.canonicalize().ok()? != path.parent()?
+            || absolute.parent()?.canonicalize().ok()? != absolute.parent()?
             || fs::symlink_metadata(path).err()?.kind() != io::ErrorKind::NotFound
         {
             return None;
@@ -5544,7 +5602,7 @@ fn script_paths_stamp(
     // change. Let the observed Cargo see that change before we rely
     // on a live script run. This proof is local to the installation,
     // not part of the recipe for an empty target.
-    let exe = std::env::current_exe().ok()?;
+    let exe = crate::install_lock::executable().ok()?;
     let wrapper = Stamp::of(&fs::metadata(&exe).ok()?);
     field(&mut h, exe.as_os_str().as_bytes());
     h.update(&wrapper.dev.to_le_bytes());
@@ -8584,7 +8642,7 @@ fn record(
                 continue;
             }
             if temporary.len() < 16
-                && let Some((at, pair)) = parts.temporary_supplier(place, report)
+                && let Some((at, pair)) = parts.temporary_supplier(place, report, &job.roots)
             {
                 temporary.insert(at, pair);
                 continue;

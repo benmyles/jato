@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Shared-account upgrades in 0.22.220
+
+On Linux, `./scripts/install-bin` and `just install` build the release in `CARGO_TARGET_DIR` or a private temporary directory before taking the install lock. Cargo publishes the executable and updates `cargo install --list`. A gate that needs one version across multiple commands can hold a shared POSIX record lock on `~/.local/state/jato/install.lock` until the last command finishes.
+
+Each running command keeps its executable under `~/.local/state/jato/images/` through a hard link or a verified copy across filesystems. A later installation removes unused images after a day’s grace. The first upgrade can still wait for older commands. A command that cannot pin its executable keeps the shared install lock when available.
+
+A build could miss the cache when compilers tried the same temporary directory above the workspace. Jato now checks the directory under both its absolute name and the path from the workspace. Existing cache entries remain usable.
+
 ## Temporary directory collisions in 0.22.219
 
 The first command for each selection rebuilds its whole-build record. Individual compiler entries remain available. When two compilers try to create the same temporary directory, Jato can now keep the build if both attempts and the removal establish which compiler supplied the directory. A listing, a different inode or an ambiguous order still prevents this optimization. Keep your targets and cache in place.

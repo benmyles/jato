@@ -484,7 +484,7 @@ fn past_launchers(cwd: &Path) -> Vec<(String, String)> {
 fn main() {
     // Capture this executable's path(s) eagerly before any concurrent install
     // can unlink/replace it on disk (which appends " (deleted)" to /proc/self/exe).
-    let _ = roots::own_jato_paths();
+    let _ = roots::startup_jato_paths();
     // The directory in which compilers' names lead to this program is for
     // build scripts. Whatever this process looks up or starts finds the
     // programs themselves.
@@ -657,7 +657,7 @@ fn resolve_cargo(
 pub(crate) fn cargo_program() -> Result<(OsString, bool)> {
     let cargo_env = env::var_os("CARGO");
     let path_env = env::var_os("PATH");
-    let own = env::current_exe().ok();
+    let own = install_lock::executable().ok();
     resolve_cargo(cargo_env.as_deref(), path_env.as_deref(), own.as_deref())
 }
 
@@ -727,9 +727,12 @@ fn custom_wrapper(value: &OsStr, base: &Path) -> bool {
         };
         path
     };
+    if roots::own_jato_paths().contains(&path) {
+        return false;
+    }
     let identity = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino()));
     !matches!(
-        (env::current_exe().and_then(|p| identity(&p)), identity(&path)),
+        (install_lock::executable().and_then(|p| identity(&p)), identity(&path)),
         (Ok(own), Ok(driver)) if own == driver
     )
 }
@@ -816,7 +819,7 @@ fn native_cargo(args: &[OsString], options: CargoOptions) -> Result<Command> {
 
 fn cargo_command(args: &[OsString], options: CargoOptions) -> Result<Command> {
     let mut cmd = native_cargo(args, options)?;
-    cmd.env("RUSTC_WRAPPER", env::current_exe()?);
+    cmd.env("RUSTC_WRAPPER", install_lock::executable()?);
     why::pass(&mut cmd);
     cmd.env("JATO_BUILD_GROUP", std::process::id().to_string());
     if env::var_os("JATO_CACHE_DIR").is_some() {
@@ -2079,7 +2082,11 @@ fn run() -> Result<i32> {
         args = &args[2..];
     }
     let first = args.first().map(OsString::as_os_str);
-    match first.and_then(OsStr::to_str) {
+    let verb = first.and_then(OsStr::to_str);
+    if matches!(verb, Some("diag" | "def" | "refs" | "hover" | "symbols")) {
+        install_lock::enter()?;
+    }
+    match verb {
         Some("--version" | "-V") => {
             return say(concat!("jato ", env!("CARGO_PKG_VERSION"), "\n"));
         }
@@ -2102,10 +2109,7 @@ fn run() -> Result<i32> {
         }
         Some("watch") => return watch::run(&args[1..], options),
         Some("rust-analyzer") => return ra::main(&args[1..]),
-        Some("diag") => {
-            install_lock::enter()?;
-            return diag::cli_diag(&args[1..]);
-        }
+        Some("diag") => return diag::cli_diag(&args[1..]),
         Some("def") => return ra::cli_def(&args[1..]),
         Some("refs") => return ra::cli_refs(&args[1..]),
         Some("hover") => return ra::cli_hover(&args[1..]),

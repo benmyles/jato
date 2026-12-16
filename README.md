@@ -12,7 +12,7 @@ Jato also remembers **the whole Cargo command**. Run `jato check` in one worktre
 
 If the build for `run`, `test` or `bench` fails, Jato reports the complete diagnostics, including Cargo JSON output. Long streams spill to a private temporary file. The cache keeps up to 8 MiB of combined stdout and stderr for a build, compiler or build script. A direct `run` or single-target `test` shows compiler warnings from the verified build, including when you use `-q`. If a change in quiet mode would add or suppress a message, Jato keeps the verified files and lets Cargo report the build again.
 
-If you’ve edited a crate, Jato can restore the parts that still match and let Cargo decide what to rebuild. It tracks what each step reads, including files opened by procedural macros and C headers used by build scripts. The observation library also reports symbolic link lookups, including ones that fail. This lets the program keep running while Jato checks the names. If a file note is incomplete, Jato skips caching each command that could have relied on it. If a warm build is missing a library, Jato can verify the rest of the target and ask Cargo to remake just the affected units. Two compilers can try to create the same temporary directory. Jato keeps the build when it sees one create and remove the directory and the other try the same name while it exists. A later build still checks that the name is absent.
+If you’ve edited a crate, Jato can restore the parts that still match and let Cargo decide what to rebuild. It tracks what each step reads, including files opened by procedural macros and C headers used by build scripts. The observation library also reports symbolic link lookups, including ones that fail. This lets the program keep running while Jato checks the names. If a file note is incomplete, Jato skips caching each command that could have relied on it. If a warm build is missing a library, Jato can verify the rest of the target and ask Cargo to remake just the affected units. Two compilers can try to create the same temporary directory. Jato keeps the build when it sees one create and remove the directory and the other try the same name while it exists. A later build still checks that the name is absent, including both spellings when a temporary directory sits above the workspace.
 
 If an object is missing before that restore starts, Jato checks for another usable build of the same command.
 
@@ -63,6 +63,8 @@ cargo install --locked --git https://github.com/benmyles/jato
 ```
 
 [Linux binaries](https://github.com/benmyles/jato/releases/latest) are available for x86_64 and ARM64 with glibc 2.35 or newer. Verify the archive against `SHA256SUMS`, then put the `jato` executable on your `PATH`.
+
+For a shared Linux account, run `./scripts/install-bin` or `just install` in a Jato checkout. The installer builds first, then lets Cargo publish the new version. Running builds and tests keep their own Jato executable. New commands pick up the update. See [shared-account upgrades](docs/upgrading.md#shared-account-upgrades-in-022220) to keep one version across a sequence of commands.
 
 See the [upgrade notes](docs/upgrading.md) for changes that may require repeating a check.
 

@@ -182,10 +182,10 @@ fn is_lsp_invocation(args: &[OsString]) -> bool {
 // ---- binary & toolchain resolution -----------------------------------------
 
 fn is_self(path: &Path) -> bool {
-    let Some(own) = own_jato_exe().and_then(|p| fs::canonicalize(&p).ok().or(Some(p))) else {
-        return false;
-    };
-    if fs::canonicalize(path).ok().is_some_and(|p| p == own) {
+    if fs::canonicalize(path)
+        .ok()
+        .is_some_and(|p| crate::roots::is_own_jato_path(&p))
+    {
         return true;
     }
     if path.components().count() == 1
@@ -193,7 +193,9 @@ fn is_self(path: &Path) -> bool {
         && let Some(path_env) = env::var_os("PATH")
         && let Some(found) = crate::tools::find(name, &path_env)
     {
-        return fs::canonicalize(&found).ok().is_some_and(|p| p == own);
+        return fs::canonicalize(&found)
+            .ok()
+            .is_some_and(|p| crate::roots::is_own_jato_path(&p));
     }
     false
 }
@@ -1145,6 +1147,7 @@ fn cmd_stop() -> Result<i32> {
 // ---- thin stdio <-> Unix socket LSP proxy ----------------------------------
 
 fn run_proxy(_args: &[OsString]) -> Result<i32> {
+    crate::install_lock::enter()?;
     let cache = cache_dir()?;
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let handshake = Handshake::Lsp {
@@ -1913,8 +1916,8 @@ fn sibling_check_target_dir(target_dir: &Path) -> PathBuf {
     target_dir.with_file_name(name)
 }
 
-pub(crate) fn own_jato_exe() -> Option<PathBuf> {
-    let exe = env::current_exe().ok()?;
+fn own_jato_exe() -> Option<PathBuf> {
+    let exe = crate::install_lock::executable().ok()?;
     let raw = exe.to_string_lossy();
     if let Some(stripped) = raw.strip_suffix(" (deleted)") {
         let p = PathBuf::from(stripped);
@@ -5551,6 +5554,7 @@ impl Daemon {
 }
 
 fn run_daemon() -> Result<i32> {
+    crate::install_lock::enter()?;
     let cache = cache_dir()?;
     ra_state_dir(&cache)?;
     let addr = daemon_addr(&cache)?;

@@ -18698,12 +18698,25 @@ fn concurrent_compilers_try_the_same_scratch_directory() {
         return;
     }
     for inspect in [false, true] {
-        competing_compilers(inspect);
+        competing_compilers(inspect, Scratch::Named);
+        competing_compilers(inspect, Scratch::Above);
+        competing_compilers(inspect, Scratch::Relative);
     }
 }
 
-fn competing_compilers(inspect: bool) {
-    let p = Project::whole();
+enum Scratch {
+    Named,
+    Above,
+    Relative,
+}
+
+fn competing_compilers(inspect: bool, spelling: Scratch) {
+    // Leave two levels below the temporary directory. Even beneath
+    // /tmp the common ancestor is deep enough for a workspace twin.
+    let p = Project {
+        whole: true,
+        ..Project::named("fixture/outer/project")
+    };
     add_macros(&p.root);
     write(
         p.root.join("macros/src/lib.rs"),
@@ -18714,7 +18727,8 @@ pub fn attempt(input:TokenStream)->TokenStream {
     let owner = input.to_string()=="left";
     let wait = |name| fs::File::open(env::var_os(name).unwrap()).unwrap().lock_shared().unwrap();
     if !owner { wait("START_RIGHT"); }
-    let dir = env::var_os("COMPILER_SCRATCH").unwrap();
+    let mut dir = std::path::PathBuf::from(env::var_os("COMPILER_SCRATCH").unwrap());
+    if env::var_os("SCRATCH_CHILD").is_some() { dir.push("shared scratch"); }
     let won = match fs::create_dir(&dir) {
       Ok(()) => true,
       Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => false,
@@ -18748,7 +18762,8 @@ pub fn attempt(input:TokenStream)->TokenStream {
         p.root.join("src/main.rs"),
         r#"fn main(){print!("{}:{}",left::WON,right::WON)}"#,
     );
-    let scratch = p.temp.path().join("shared scratch");
+    let above = p.temp.path().join("fixture");
+    let scratch = above.join("shared scratch");
     let start = p.temp.path().join("start");
     let finish = p.temp.path().join("finish");
     let gate = |path: &Path| {
@@ -18766,8 +18781,15 @@ pub fn attempt(input:TokenStream)->TokenStream {
             .env("START_RIGHT", &start)
             .env("FINISH_LEFT", &finish)
             .env("INSPECT_SCRATCH", if inspect { "yes" } else { "no" })
-            .env("COMPILER_SCRATCH", &scratch)
+            .env_remove("SCRATCH_CHILD")
             .args(["build", "-j2"]);
+        match spelling {
+            Scratch::Named => c.env("COMPILER_SCRATCH", &scratch),
+            // Like TMPDIR, only the ancestor is named. Naming the
+            // directory itself suppresses its extra WORK condition.
+            Scratch::Above => c.env("COMPILER_SCRATCH", &above).env("SCRATCH_CHILD", "1"),
+            Scratch::Relative => c.env("COMPILER_SCRATCH", p.root.join("../../shared scratch")),
+        };
         c
     };
     let child = spawn_retry_etxtbsy(
@@ -21903,7 +21925,10 @@ fn rust_analyzer_state_remembers_each_shim_across_working_directories() {
             "--dir",
             name,
         ]));
-        assert!(p.root.join(name).join("rust-analyzer").is_symlink());
+        assert_eq!(
+            fs::read_link(p.root.join(name).join("rust-analyzer")).unwrap(),
+            fs::canonicalize(env!("CARGO_BIN_EXE_jato")).unwrap()
+        );
     }
     success(
         p.command_in(t)
@@ -22723,6 +22748,8 @@ fn a_queued_test_survives_replacing_the_installed_wrapper() {
                 std::fs::write(gate.with_extension("ready"), "").unwrap();
                 std::fs::File::open(gate).unwrap().lock_shared().unwrap();
             }
+            // The queued test has to launch this script after the swap.
+            assert_eq!(std::env::var_os("JATO_SCRIPT_BIN"), std::env::var_os("RUSTC_WRAPPER"));
             // A rejected compiler feature probe is a normal build-script input.
             let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
             let probe = out.join("probe.rs");
@@ -22772,8 +22799,12 @@ fn a_queued_test_survives_replacing_the_installed_wrapper() {
             .unwrap()
             .contains("waiting for another jato build")
     });
+    // A second copy of the same binary could accept a request meant for
+    // the first one. Make any call through the public path fail instead.
+    use std::os::unix::fs::PermissionsExt;
     let next = dir.join("new-jato");
-    fs::copy(&installed, &next).unwrap();
+    write(&next, "#!/bin/sh\nexit 86\n");
+    fs::set_permissions(&next, fs::Permissions::from_mode(0o755)).unwrap();
     fs::rename(next, &installed).unwrap();
     drop(gate);
     let checked = check.wait_with_output().unwrap();
@@ -23908,7 +23939,7 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn managed_install_waits_for_builds_native_tests_and_gate_identity_checks() {
+fn managed_install_lets_live_builds_and_native_tests_finish_on_their_own_image() {
     let temp = scratch();
     success(
         Command::new("python3")

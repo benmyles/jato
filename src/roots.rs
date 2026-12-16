@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 /// matching `RUSTC_WRAPPER` spelling if symlinked). Captured once at startup so
 /// an atomic install swap mid-build never loses the original path to Linux's
 /// `" (deleted)"` `/proc/self/exe` suffix.
-pub fn own_jato_paths() -> &'static [PathBuf] {
+pub fn startup_jato_paths() -> &'static [PathBuf] {
     static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     PATHS.get_or_init(|| {
         let mut out: Vec<PathBuf> = Vec::new();
@@ -61,6 +61,28 @@ pub fn own_jato_paths() -> &'static [PathBuf] {
             }
         }
         out
+    })
+}
+
+/// Include both the public spelling captured at startup and the image
+/// passed to Cargo. Neither changes when the next release is installed.
+pub fn own_jato_paths() -> &'static [PathBuf] {
+    let startup = startup_jato_paths();
+    let Some(image) = crate::install_lock::image() else {
+        return startup;
+    };
+    static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    PATHS.get_or_init(|| {
+        let mut paths = startup.to_vec();
+        if !paths.iter().any(|p| p == image) {
+            paths.push(image.to_owned());
+        } else if let Ok(public) = std::fs::read_link(image.with_file_name("source"))
+            && public.is_absolute()
+            && !paths.contains(&public)
+        {
+            paths.push(public);
+        }
+        paths
     })
 }
 
@@ -430,13 +452,16 @@ impl Surroundings {
     /// How far above the workspace the directory is that `path` and the
     /// workspace are both in, and the way down from there.
     pub fn above<'a>(&self, path: &'a Path) -> (usize, &'a Path) {
-        let shared = self
-            .work
+        Self::above_work(&self.work, path)
+    }
+
+    pub(crate) fn above_work<'a>(work: &Path, path: &'a Path) -> (usize, &'a Path) {
+        let shared = work
             .ancestors()
             .skip(1)
             .enumerate()
             .find_map(|(up, dir)| Some((up + 1, path.strip_prefix(dir).ok()?)));
-        shared.unwrap_or((depth(&self.work), path))
+        shared.unwrap_or((depth(work), path))
     }
 
     /// `rest` in the directory `up` levels above a workspace, written from

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Publish upgrades while running Linux builds and native tests keep their executable. Cover compiler and script helpers, tracked Cargo publication after a gate, cross-filesystem copies, failed installs and cleanup of unleased images.
+- [x] Preserve the absolute and workspace-relative absence checks when compilers collide in a temporary directory above the workspace.
+
 - [x] Keep a build across a proven temporary directory collision. Test a creator edit, a directory listing and a pre-existing directory.
 - [ ] Measure how often temporary directory conflicts still cause a miss in large parallel builds.
 

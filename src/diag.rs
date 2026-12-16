@@ -11742,7 +11742,7 @@ fn run_cargo_once(
     mut scope: Option<&mut CargoCheckScope>,
     editor_overlay: Option<&EditorOverlay>,
 ) -> Result<CargoOnceResult> {
-    let exe = crate::ra::own_jato_exe().context("locating current jato binary")?;
+    let exe = crate::install_lock::executable().context("locating current jato binary")?;
     let run = |scratch: Option<&Path>| {
         budget.check_before_step()?;
         let mut cmd = Command::new(&exe);

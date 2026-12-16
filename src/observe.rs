@@ -2809,7 +2809,11 @@ mod imp {
                 && a.first == self.now
                 && !a.repeated
                 && a.link.is_none()
-                && self.config.roots.split(&path).0 == crate::roots::ABSOLUTE
+                && match self.config.roots.split(&path) {
+                    (crate::roots::ABSOLUTE, _) => true,
+                    (crate::roots::WORK, rest) => rest.starts_with(".."),
+                    _ => false,
+                }
             {
                 let event = match a.kind {
                     Kind::Absent if a.exclusive_create => DirectoryAttempt::Creating,

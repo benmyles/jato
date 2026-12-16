@@ -191,7 +191,7 @@ impl Job {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        let mut cmd = std::process::Command::new(env::current_exe()?);
+        let mut cmd = std::process::Command::new(crate::install_lock::executable()?);
         if cargo.dev {
             cmd.arg("dev");
         }
@@ -278,6 +278,8 @@ pub fn run(args: &[OsString], cargo: CargoOptions) -> Result<i32> {
         print!("{HELP}");
         return Ok(0);
     }
+    #[cfg(target_os = "linux")]
+    crate::install_lock::enter()?;
     let options = Options::parse(args, cargo)?;
     let (wake, receiver) = UnixDatagram::pair()?;
     wake.set_nonblocking(true)?;

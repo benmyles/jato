@@ -519,7 +519,7 @@ impl Server {
             let unit = part.cargo && part.under == 0 && !manifest.outputs.is_empty();
             parts.add(manifest, from, &self.roots, part);
             if unit && let Some(report) = observed {
-                parts.compiler_directories(report);
+                parts.compiler_directories(report, from, &self.roots);
             }
         }
     }

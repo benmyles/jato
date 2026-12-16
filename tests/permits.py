@@ -116,7 +116,8 @@ try:
         compiler = int(file.read_text())
         wrapper = parent(compiler)
         cargo = parent(wrapper)
-        assert Path(f"/proc/{wrapper}/exe").resolve() == Path(jato).resolve(), wrapper
+        wrapper_exe = Path(f"/proc/{wrapper}/exe")
+        assert wrapper_exe.samefile(jato) or wrapper_exe.read_bytes() == Path(jato).read_bytes(), wrapper
         assert Path(f"/proc/{cargo}/exe").resolve().name == "cargo"
         assert capacity(1)
         target = {"rustc": compiler, "wrapper": wrapper, "cargo": cargo, "supervisor": proc.pid}[victim]

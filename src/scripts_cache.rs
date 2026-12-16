@@ -97,7 +97,7 @@ pub fn offer(cmd: &mut Command, cache: &Path, target: &Path) {
     let Some(lib) = library(cache) else {
         return;
     };
-    let Ok(bin) = env::current_exe() else {
+    let Ok(bin) = crate::install_lock::executable() else {
         return;
     };
     cmd.env("JATO_SCRIPT_BIN", bin);

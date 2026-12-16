@@ -1,5 +1,6 @@
-"""Exercise the source installer against two live Cargo commands and an outer gate."""
+"""Publish with a paused build, a native test and an explicit gate."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import shutil
@@ -19,7 +20,7 @@ shutil.copy2(binary, old)
 env = dict(os.environ, HOME=str(home), CARGO_HOME=str(tmp / "cargo"),
            CARGO_INSTALL_ROOT=str(prefix), CARGO=str(cargo), CARGO_NET_OFFLINE="true",
            PATH=str(cargo.parent) + os.pathsep + os.environ["PATH"],
-           JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_KEEP_FOR="0")
+           JATO_BUSY="0", JATO_EDIT_WINDOW="0", JATO_KEEP_FOR="0", JATO_TOOLS="1")
 for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "JATO_SESSION", "JATO_DISABLE"):
     env.pop(key, None)
 
@@ -27,7 +28,10 @@ for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "JATO_SESSION", "JATO_DI
 pause = '''
 fn pause(name: &str) {
     let dir = std::path::PathBuf::from(std::env::var_os("INSTALL_TEST_DIR").unwrap());
-    std::fs::write(dir.join(format!("{name}.ready")), "").unwrap();
+    use std::io::Write;
+    let mut ready = std::fs::OpenOptions::new().create(true).append(true)
+        .open(dir.join(format!("{name}.ready"))).unwrap();
+    writeln!(ready, "ready").unwrap();
     let start = std::time::Instant::now();
     while !dir.join(format!("{name}.go")).exists() {
         assert!(start.elapsed().as_secs() < 90);
@@ -51,21 +55,43 @@ def package(name):
 subject = package("subject")
 (subject / "build.rs").write_text(pause + '''
 fn main() {
-    if std::env::var_os("PAUSE_BUILD").is_some() { pause("build"); }
+    if std::env::var_os("PAUSE_BUILD").is_none() { return; }
+    pause("build");
+    let wrapper = std::path::PathBuf::from(std::env::var_os("RUSTC_WRAPPER").unwrap());
+    let stand_ins = std::path::PathBuf::from(std::env::var_os("JATO_STAND_INS").unwrap());
+    assert_eq!(std::fs::read_link(stand_ins.join("cc")).unwrap(), wrapper);
+    let cc = std::process::Command::new("cc").arg("--version").output().unwrap();
+    assert!(cc.status.success());
+    let rustc = std::process::Command::new(wrapper)
+        .arg(std::env::var_os("RUSTC").unwrap()).arg("-vV").output().unwrap();
+    assert!(rustc.status.success() && rustc.stdout.starts_with(b"rustc "));
 }
 ''')
-(subject / "src/lib.rs").write_text(pause + '#[test] fn ready() { pause("test"); }')
+(subject / "src/lib.rs").write_text(pause + '''
+#[test] fn ready() {
+    pause("test");
+    let version = std::process::Command::new(std::env::var_os("RUSTC_WRAPPER").unwrap())
+        .arg("--version").output().unwrap();
+    assert!(version.status.success() && version.stdout.starts_with(b"jato "));
+}
+''')
+other = package("other")
+(other / "src/main.rs").write_text("fn main() {}")
 replacement = package("jato")
-(replacement / "build.rs").write_text(pause + 'fn main() { pause("install"); }')
+(replacement / "build.rs").write_text(pause + 'fn main() { println!("cargo:rerun-if-changed=build.rs"); pause("install"); }')
 (replacement / "src/main.rs").write_text('fn main() { println!("replacement image"); }')
 children = []
 
 
 def start(name, args, cwd, **settings):
+    child_env = dict(env, CARGO_TARGET_DIR=str(tmp / f"target-{name}"),
+                     JATO_CACHE_DIR=str(tmp / f"cache-{name}"))
+    child_env.update(settings)
+    if child_env["CARGO_TARGET_DIR"] is None:
+        del child_env["CARGO_TARGET_DIR"]
     with (tmp / f"{name}.log").open("w") as log:
         proc = subprocess.Popen(args, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-                                env=dict(env, CARGO_TARGET_DIR=str(tmp / f"target-{name}"),
-                                         JATO_CACHE_DIR=str(tmp / f"cache-{name}"), **settings))
+                                env=child_env)
     children.append(proc)
     return proc
 
@@ -82,55 +108,111 @@ def finish(proc, name):
     assert proc.wait(timeout=90) == 0, (tmp / f"{name}.log").read_text()
 
 
-def assert_held():
-    with lock_path.open("r+") as probe:
+def assert_held(lease):
+    with lease.open("r+") as probe:
         try:
             fcntl.lockf(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-    raise AssertionError("the active command did not hold the install lock")
+    raise AssertionError("the active command did not hold its lock")
+
+
+def check_tracking():
+    listing = subprocess.check_output([cargo, "install", "--list"], env=env, text=True)
+    for name in ("other", "jato"):
+        assert f"{name} v0.1.0 " in listing, listing
+        assert f"{name} 0.1.0 " in (prefix / ".crates.toml").read_text()
+        installs = json.loads((prefix / ".crates2.json").read_text())["installs"]
+        assert any(k.startswith(f"{name} 0.1.0 ") for k in installs)
 
 
 try:
+    finish(start("other", [cargo, "install", "--locked", "--path", "."], other), "other")
     build = start("build", [old, "build"], subject, PAUSE_BUILD="1")
     wait_for(build, "build", (tmp / "build.ready").exists)
-    assert_held()
-    install = start("install", [installer], replacement)
-    log = tmp / "install.log"
-    wait_for(install, "install", lambda: "waiting for" in log.read_text())
-
-    # Another shared reader must still be able to start with a writer waiting.
-    # Native Cargo execs over Jato here and owns the lock through its test run.
+    images = lock_path.parent / "images"
+    image, = images.glob("*/jato")
+    assert image.samefile(old)
+    lease = image.with_name("lease")
+    assert_held(lease)
+    os.utime(lease, (1, 1))
     test = start("test", [old, "test", "--lib"], subject, JATO_DISABLE="1")
     wait_for(test, "test", (tmp / "test.ready").exists)
+    assert lease.stat().st_mtime > 1, "startup left the hard-link lease expired"
+    os.utime(lease, (1, 1))
+
+    with lock_path.open("r+") as gate:
+        # Neither command is still holding install.lock.
+        fcntl.lockf(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.lockf(gate, fcntl.LOCK_SH)
+        install = start("install", [installer], replacement)
+        log = tmp / "install.log"
+        wait_for(install, "install", (tmp / "install.ready").exists)
+        assert "proceeding" not in log.read_text()
+        (tmp / "install.go").touch()
+        wait_for(install, "install", lambda: "waiting for" in log.read_text())
+        assert "proceeding" not in log.read_text() and image.samefile(old)
+
+    finish(install, "install")
+    assert (tmp / "install.ready").read_text().splitlines() == ["ready"], log.read_text()
+    assert image.exists() and not image.samefile(old)
+    fresh = start("fresh", [old, "build"], subject)
+    finish(fresh, "fresh")
+    assert (tmp / "fresh.log").read_text().strip() == "replacement image"
+    check_tracking()
+
+    # The paused script starts cc and rustc after publication. Cargo then
+    # wraps the crate compilation. Native Cargo alone keeps the lease next.
     (tmp / "build.go").touch()
     finish(build, "build")
-    assert_held()
-    with lock_path.open("a+") as gate:
-        fcntl.lockf(gate, fcntl.LOCK_SH)
-        (tmp / "test.go").touch()
-        finish(test, "test")
-        assert "proceeding" not in log.read_text()
+    assert_held(lease)
+    (tmp / "test.go").touch()
+    finish(test, "test")
+    with lease.open("r+") as probe:
+        fcntl.lockf(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    wait_for(install, "install", (tmp / "install.ready").exists)
-    assert "proceeding" in log.read_text()
-    assert_held()
-    # This process loads the old executable while Cargo holds the write
-    # lock. On admission it must run the newly installed image.
-    late = start("late", [old, "build"], subject)
-    assert os.path.samefile(f"/proc/{late.pid}/exe", old)
-    (tmp / "install.go").touch()
-    finish(install, "install")
+    # A process that loaded the old file while publication already held
+    # the write lock re-execs the new version when admitted.
+    race = tmp / "late-jato"
+    os.link(image, race)
+    with lock_path.open("r+") as gate:
+        fcntl.lockf(gate, fcntl.LOCK_EX)
+        late = start("late", [race, "build"], subject)
+        assert os.path.samefile(f"/proc/{late.pid}/exe", image)
+        shutil.copy2(old, tmp / "new-jato")
+        os.replace(tmp / "new-jato", race)
     finish(late, "late")
     assert (tmp / "late.log").read_text().strip() == "replacement image"
-    assert log.read_text().count("waiting for") == 1
+
+    # A home with no usable images directory keeps the old shared lock.
+    blocked = tmp / "blocked"
+    state = blocked / ".local/state/jato"
+    state.mkdir(parents=True)
+    (state / "images").touch()
+    (tmp / "test.ready").unlink()
+    (tmp / "test.go").unlink()
+    fallback = start("fallback", [image, "test", "--lib"], subject,
+                     HOME=str(blocked), JATO_DISABLE="1")
+    wait_for(fallback, "fallback", (tmp / "test.ready").exists)
+    assert_held(state / "install.lock")
+    (tmp / "test.go").touch()
+    finish(fallback, "fallback")
+
+    # A later publication collects expired images, with a grace period
+    # for new ones. Leave the target unspecified to cover private staging.
+    young = images / "1-2"
+    young.mkdir()
+    (young / "lease").touch()
+    (young / "jato").touch()
+    finish(start("again", [installer], replacement, CARGO_TARGET_DIR=None), "again")
+    assert not image.parent.exists() and (young / "jato").exists()
 
     (replacement / "src/main.rs").write_text('compile_error!("install failed");')
     failed = start("failed", [installer], replacement)
     assert failed.wait(timeout=90) != 0
+    assert "proceeding" not in (tmp / "failed.log").read_text()
     assert subprocess.check_output([old], text=True).strip() == "replacement image"
-    with lock_path.open("r+") as probe:
-        fcntl.lockf(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    check_tracking()
 finally:
     for name in ("build", "test", "install"):
         (tmp / f"{name}.go").touch()

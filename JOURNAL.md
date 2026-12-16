@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.220
+
+Build the release before taking the install lock. Cargo still publishes the binary and tracks the package. Each Linux command takes a lease on its executable and releases the install lock at startup. Compilers, build scripts, tests, watchers and the analyzer can keep using the same image after publication. A shared gate can still defer publication across several commands.
+
+Rust 1.89 exposed a missed whole-build record when two compilers tried the same scratch name under a temporary directory above the workspace. Bind the observed directory lifetime to the workspace-relative input as well as the absolute one. Keep the absence checks and the dependency on the creator. Exercise a named directory, an ancestor supplied like `TMPDIR` and an explicit path through `..`.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 486 unit tests, 581 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.219
 
 Two unrelated compilers sometimes chose the same scratch name on Rust 1.89. One saw a directory and the other required absence. Keep live evidence from the same build, check event order and directory identity, and link the losing compiler to the creator for invalidation. Each standalone compiler keeps its original conditions. Bumped the whole-build epoch to v49. A pair of procedural macros forces the overlap and checks that editing the creator reruns the other compiler. A directory listing or an existing directory cannot use this proof.

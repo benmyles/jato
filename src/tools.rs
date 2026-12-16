@@ -136,14 +136,13 @@ pub fn after(path: &OsStr, dir: &OsStr) -> Option<OsString> {
 /// Where `path` finds the program `name`: a file that may be run and is
 /// not this program under another name.
 pub fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
-    let own = env::current_exe().and_then(fs::canonicalize).ok();
     env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|candidate| {
             fs::metadata(candidate)
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-                && fs::canonicalize(candidate).ok() != own
+                && fs::canonicalize(candidate).is_ok_and(|p| !crate::roots::is_own_jato_path(&p))
         })
 }
 
@@ -154,7 +153,7 @@ pub fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
 /// A name `path` does not find is left out: a build script that asks
 /// whether a compiler is installed must get the answer it would have had.
 pub fn directory(cache: &Path, path: &OsStr) -> Option<PathBuf> {
-    let own = env::current_exe().ok()?;
+    let own = crate::install_lock::executable().ok()?;
     let mut names: Vec<String> = NAMES.iter().map(|&name| name.to_owned()).collect();
     if crate::accelerated() {
         names.extend(["as".to_owned(), "protoc".to_owned()]);

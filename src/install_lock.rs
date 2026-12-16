@@ -1,16 +1,33 @@
-//! Coordinate the managed installer with builds using this account, even
-//! when their targets and caches differ.
+//! Admit a command under the account's install lock. Once every later
+//! invocation can use a leased executable, the installer is free to publish.
 use anyhow::{Context, Result};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 // POSIX locks belong to the process. Opening and closing a second descriptor
 // for the same file would release the first lock. Keep one until exit.
-static GUARD: OnceLock<File> = OnceLock::new();
+#[derive(Debug)]
+struct Guard {
+    file: File,
+    image: Option<PathBuf>,
+}
+
+static GUARD: OnceLock<Guard> = OnceLock::new();
+
+pub fn executable() -> io::Result<PathBuf> {
+    match image() {
+        Some(path) => Ok(path.to_owned()),
+        None => std::env::current_exe(),
+    }
+}
+
+pub fn image() -> Option<&'static Path> {
+    GUARD.get()?.image.as_deref()
+}
 
 fn open(path: &Path) -> io::Result<Option<File>> {
     let mut opts = OpenOptions::new();
@@ -48,14 +65,7 @@ fn open(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-pub fn enter() -> Result<()> {
-    let Some(home) = std::env::home_dir().filter(|p| p.is_absolute()) else {
-        return Ok(());
-    };
-    let path = home.join(".local/state/jato/install.lock");
-    let Some(file) = open(&path).with_context(|| format!("opening {}", path.display()))? else {
-        return Ok(());
-    };
+fn shared(file: &File, path: &Path) -> Result<()> {
     anyhow::ensure!(
         file.metadata()?.is_file(),
         "expected a regular file at {}",
@@ -73,30 +83,218 @@ pub fn enter() -> Result<()> {
             return Err(err).with_context(|| format!("locking {}", path.display()));
         }
     }
-    GUARD.set(file).expect("one install lock per command");
+    Ok(())
+}
 
-    // execve can load the old image while the installer has the write lock.
-    // After admission, dispatch only with the image now at the install path.
-    #[cfg(target_os = "linux")]
-    if let Some(installed) = crate::roots::own_jato_paths().first() {
-        use std::os::unix::fs::MetadataExt;
-        use std::os::unix::process::CommandExt;
-        let running = std::fs::metadata("/proc/self/exe")?;
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::fs::{self, Metadata, Permissions};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::os::unix::process::CommandExt;
+
+    fn id(meta: &Metadata) -> (u64, u64) {
+        (meta.dev(), meta.ino())
+    }
+
+    fn reexec(path: &Path) -> io::Error {
+        let mut args = std::env::args_os();
+        let mut cmd = std::process::Command::new(path);
+        if let Some(arg0) = args.next() {
+            cmd.arg0(arg0);
+        }
+        cmd.args(args).exec()
+    }
+
+    fn lease(dir: &Path) -> Result<File> {
+        let path = dir.join("lease");
+        // A prune can unlink an old lease between open and lock. A new
+        // one is protected by the grace period, so one retry suffices.
+        for _ in 0..2 {
+            let file = open(&path)?.context("cannot create image lease")?;
+            shared(&file, &path)?;
+            let held = file.metadata()?;
+            if path.symlink_metadata().is_ok_and(|m| id(&m) == id(&held)) {
+                anyhow::ensure!(
+                    dir.symlink_metadata()?.is_dir(),
+                    "expected an image directory"
+                );
+                // Keep the handoff to an analyzer or watch child within
+                // the grace period without writing on every invocation.
+                if held
+                    .modified()
+                    .is_ok_and(|time| time.elapsed().is_ok_and(|age| age.as_secs() >= 3600))
+                {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
+                return Ok(file);
+            }
+        }
+        anyhow::bail!("expired image lease")
+    }
+
+    fn digest(path: &Path) -> io::Result<blake3::Hash> {
+        Ok(blake3::Hasher::new()
+            .update_reader(File::open(path)?)?
+            .finalize())
+    }
+
+    // Only used on EXDEV. A copy cannot keep the original inode from
+    // being recycled, so distinguish images by the digest as well.
+    fn copied(images: &Path, name: &str) -> Result<(PathBuf, File)> {
+        let source = Path::new("/proc/self/exe");
+        let hash = digest(source)?;
+        let dir = images.join(format!("{name}-{hash}"));
+        let file = lease(&dir)?;
+        let image = dir.join("jato");
+        if !image.try_exists()? {
+            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+            io::copy(&mut File::open(source)?, &mut tmp)?;
+            tmp.as_file()
+                .set_permissions(Permissions::from_mode(0o500))?;
+            // Close the writer before publication so concurrent startups
+            // can exec immediately. Check the winning copy in either case.
+            if let Err(e) = tmp.into_temp_path().persist_noclobber(&image)
+                && e.error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e.into());
+            }
+        }
+        anyhow::ensure!(
+            image.symlink_metadata()?.is_file() && digest(&image)? == hash,
+            "different executable at {}",
+            image.display()
+        );
+        Ok((image, file))
+    }
+
+    fn pin(images: &Path, installed: &Path, running: &Metadata) -> Result<(PathBuf, File)> {
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(images)?;
+        let images = images.canonicalize()?;
+        // A child of watch or the analyzer, or an EXDEV re-exec, already
+        // runs from an image. Acquire our own lease before the parent exits.
+        if let Some(dir) = installed.parent()
+            && dir.parent() == Some(&images)
+            && installed.ends_with("jato")
+        {
+            return Ok((installed.to_owned(), lease(dir)?));
+        }
+
+        // A hard link keeps the inode alive and keeps the observer's
+        // executable identity check valid without re-exec or hashing.
+        let name = format!("{:x}-{:x}", running.dev(), running.ino());
+        let dir = images.join(&name);
+        let file = lease(&dir)?;
+        let image = dir.join("jato");
+        match fs::hard_link(installed, &image) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => return copied(&images, &name),
+            Err(e) => return Err(e.into()),
+        }
+        let pinned = image.symlink_metadata()?;
+        anyhow::ensure!(
+            pinned.is_file() && id(&pinned) == id(running),
+            "wrong executable image"
+        );
+        rustix::fs::accessat(
+            rustix::fs::CWD,
+            &image,
+            rustix::fs::Access::EXEC_OK,
+            rustix::fs::AtFlags::EACCESS,
+        )?;
+        Ok((image, file))
+    }
+
+    pub(super) fn admit(state: &Path) -> Result<Option<Guard>> {
+        // execve can load the old image while the installer has the write
+        // lock. Only dispatch with the image at the path after admission.
+        let Some(installed) = crate::roots::startup_jato_paths().first() else {
+            return Ok(None);
+        };
+        let running = fs::metadata("/proc/self/exe")?;
         let current = installed.metadata().with_context(|| {
             format!(
                 "checking the installed Jato at {} after admission",
                 installed.display()
             )
         })?;
-        if (running.dev(), running.ino()) != (current.dev(), current.ino()) {
-            let mut args = std::env::args_os();
-            let mut cmd = std::process::Command::new(installed);
-            if let Some(arg0) = args.next() {
-                cmd.arg0(arg0);
-            }
-            return Err(cmd.args(args).exec()).context("starting the installed Jato after upgrade");
+        if id(&running) != id(&current) {
+            return Err(reexec(installed)).context("starting the installed Jato after upgrade");
         }
+        // On read-only or noexec homes and unmanaged installations that
+        // cannot be pinned, keep the shared install lock as before.
+        let (image, file) = match pin(&state.join("images"), installed, &running) {
+            Ok(pair) => pair,
+            Err(e) => {
+                crate::command::log("install", format!("keeping install lock: {e:#}"));
+                return Ok(None);
+            }
+        };
+        if image != *installed {
+            // Remember the public spelling for later commands launched via
+            // the image. Never follow this link to start a helper.
+            let _ = symlink(installed, image.with_file_name("source"));
+            if id(&image.metadata()?) != id(&running) {
+                // The observer compares executable identities. The supervisor
+                // and its wrappers must both be running the verified copy.
+                let error = reexec(&image);
+                crate::command::log("install", format!("keeping install lock: {error}"));
+                return Ok(None);
+            }
+        }
+        Ok(Some(Guard {
+            file,
+            image: Some(image),
+        }))
     }
+
+    #[test]
+    fn cross_device_images_are_verified_and_reused_by_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let running = fs::metadata("/proc/self/exe").unwrap();
+        let images = tmp.path().join("images");
+        // Linking the procfs symlink itself into the temp directory gets
+        // EXDEV even on a machine with only one writable filesystem.
+        let (image, file) = pin(&images, Path::new("/proc/self/exe"), &running).unwrap();
+        assert_ne!(id(&image.metadata().unwrap()), id(&running));
+        assert_eq!(
+            digest(&image).unwrap(),
+            digest(Path::new("/proc/self/exe")).unwrap()
+        );
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        drop(file);
+        let (child, file) = pin(&images, &image, &image.metadata().unwrap()).unwrap();
+        assert_eq!(child, image);
+        assert!(file.metadata().unwrap().modified().unwrap() > std::time::SystemTime::UNIX_EPOCH);
+        drop(file);
+        fs::remove_file(&image).unwrap();
+        fs::write(&image, "different").unwrap();
+        assert!(pin(&images, Path::new("/proc/self/exe"), &running).is_err());
+    }
+}
+
+pub fn enter() -> Result<()> {
+    let Some(home) = std::env::home_dir().filter(|p| p.is_absolute()) else {
+        return Ok(());
+    };
+    let path = home.join(".local/state/jato/install.lock");
+    let Some(file) = open(&path).with_context(|| format!("opening {}", path.display()))? else {
+        return Ok(());
+    };
+    shared(&file, &path)?;
+    #[cfg(target_os = "linux")]
+    let pinned = linux::admit(path.parent().unwrap())?;
+    #[cfg(not(target_os = "linux"))]
+    let pinned = None;
+    // With a leased image, drop the account-wide lock here.
+    GUARD
+        .set(pinned.unwrap_or(Guard { file, image: None }))
+        .expect("one install lock per command");
     Ok(())
 }
 
@@ -104,7 +302,7 @@ pub fn enter() -> Result<()> {
 /// forked compiler or detached test child cannot retain a POSIX lock after
 /// the owning process exits. During Jato's own spawns the fd is CLOEXEC.
 pub fn retain_for_exec() -> io::Result<()> {
-    if let Some(file) = GUARD.get()
+    if let Some(Guard { file, .. }) = GUARD.get()
         && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) } == -1
     {
         return Err(io::Error::last_os_error());
