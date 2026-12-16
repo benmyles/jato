@@ -5347,6 +5347,15 @@ struct DiagVerdict {
     dep_sources: Vec<(PathBuf, Digest)>,
 }
 
+// A local verdict can name this checkout or target. It cannot be
+// recovered from the shared store when the user undoes a broken edit.
+// Keep at most one of each outcome per stem. Both go through the same
+// fingerprint, location and observed input checks on every lookup.
+fn local_verdict_path(cache: &Path, stem: &str, success: bool) -> PathBuf {
+    let suffix = if success { "verdict" } else { "error.verdict" };
+    cache.join(format!("{stem}.{suffix}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_reuse_cached_verdict(
     verdict_path: &Path,
@@ -5449,7 +5458,7 @@ fn save_cached_verdict(
         return;
     };
 
-    let local_verdict = overlay_cache_dir.join(format!("{}.verdict", plan.produced_stem));
+    let local_verdict = local_verdict_path(overlay_cache_dir, &plan.produced_stem, success);
     let _ = write_atomic_bytes(&local_verdict, &encoded);
 
     if portable {
@@ -6269,6 +6278,26 @@ impl std::fmt::Display for PlanLookup {
     }
 }
 
+const PARALLEL_PLAN_MIN: usize = 96;
+
+// Unknown sizes and concatenated frames keep the streaming path.
+// The normal decoder validates the frame and record again.
+fn plan_batch_fits(entries: &[Option<crate::cas::PlanEntry>], mut available: usize) -> bool {
+    use zstd::zstd_safe::{find_frame_compressed_size, get_frame_content_size};
+    let mut count = 0;
+    for (_, blob) in entries.iter().flatten() {
+        let Ok(Some(size)) = get_frame_content_size(blob) else {
+            return false;
+        };
+        if size >= available as u64 || find_frame_compressed_size(blob) != Ok(blob.len()) {
+            return false;
+        }
+        available -= size as usize;
+        count += 1;
+    }
+    count >= PARALLEL_PLAN_MIN
+}
+
 impl PlanLookup {
     // Keep a slot for every record for the fallback report. Compare the
     // entire encoded plan before copying. A shared stem or artifact digest
@@ -6289,6 +6318,63 @@ impl PlanLookup {
                 crate::command::log("diag", format_args!("reading CheckPlans failed: {err:#}"));
                 Vec::new()
             })
+    }
+
+    // A focused request already keeps up to 16 MiB of decoded plans.
+    // When both halves fit, overlap decoding the later rows with
+    // checking the live artifacts for the earlier rows. Visit in index
+    // order, including duplicates and records rejected by the decoder.
+    fn visit(
+        &mut self,
+        entries: Vec<Option<crate::cas::PlanEntry>>,
+        root: &Path,
+        now: u64,
+        interest: PlanInterest<'_>,
+        remaining: &mut usize,
+        mut accept: impl FnMut(&mut Self, CheckPlan, &[u8], usize),
+    ) {
+        let mut visit =
+            |lookup: &mut Self, rows: &[Option<crate::cas::PlanEntry>], budget: &mut usize| {
+                for (key, blob) in rows.iter().flatten() {
+                    if let Some(plan) = lookup.decode(blob, key, root, now, interest, budget) {
+                        accept(lookup, plan, blob, *budget);
+                    }
+                }
+            };
+        if *remaining == 0
+            || entries.len() < PARALLEL_PLAN_MIN
+            || thread::available_parallelism().map_or(true, |n| n.get() < 4)
+            || !plan_batch_fits(&entries, *remaining)
+        {
+            return visit(self, &entries, remaining);
+        }
+        let (first, second) = entries.split_at(entries.len() / 2);
+        let task = thread::scope(|scope| {
+            let worker = thread::Builder::new().spawn_scoped(scope, || {
+                let mut extra = Self::default();
+                let mut bytes = usize::MAX;
+                let mut plans = Vec::new();
+                for (key, blob) in second.iter().flatten() {
+                    if let Some(plan) = extra.decode(blob, key, root, now, interest, &mut bytes) {
+                        plans.push((plan, blob, usize::MAX - bytes));
+                    }
+                }
+                (extra, usize::MAX - bytes, plans)
+            });
+            visit(self, first, remaining);
+            worker.ok()?.join().ok()
+        });
+        if let Some((extra, used, plans)) = task {
+            self.rejected += extra.rejected;
+            self.expired += extra.expired;
+            let start = *remaining;
+            for (plan, blob, scanned) in plans {
+                accept(self, plan, blob, start.saturating_sub(scanned));
+            }
+            *remaining = start.saturating_sub(used);
+        } else {
+            visit(self, second, remaining);
+        }
     }
 
     fn decode(
@@ -6555,19 +6641,22 @@ fn lookup_candidates<'s>(
         &local_records,
     );
     lookup.local = local.len();
-    for (key, blob) in local.into_iter().flatten() {
-        if let Some(plan) =
-            lookup.decode(&blob, &key, workspace_root, now, interest, &mut remaining)
-        {
+    lookup.visit(
+        local,
+        workspace_root,
+        now,
+        interest,
+        &mut remaining,
+        |_, plan, blob, left| {
             // A compiler writes one encoded record under both keys. A
             // local copy wins every tie, except that a relocated copy
             // may pass the guard for a missing gitignored Cargo.lock.
             if lock_hash.is_some() {
-                local_records.insert(blake3::hash(&blob));
+                local_records.insert(blake3::hash(blob));
             }
-            submit(plan, false, &mut metadata, remaining);
-        }
-    }
+            submit(plan, false, &mut metadata, left);
+        },
+    );
     if let Some(ref git_dir) = git_dir {
         let blobs = if let Some(lock_hash) = lock_hash {
             lookup.entries(
@@ -6587,17 +6676,22 @@ fn lookup_candidates<'s>(
             )
         };
         lookup.repo = blobs.len();
-        for (key, blob) in blobs.into_iter().flatten() {
-            if let Some(plan) = lookup.decode(&blob, &key, git_dir, now, interest, &mut remaining) {
+        lookup.visit(
+            blobs,
+            git_dir,
+            now,
+            interest,
+            &mut remaining,
+            |lookup, plan, _, left| {
                 if workspace_root.join(&plan.crate_root).is_file()
                     && workspace_root.join(&plan.package_manifest).is_file()
                 {
-                    submit(plan, true, &mut metadata, remaining);
+                    submit(plan, true, &mut metadata, left);
                 } else {
                     lookup.absent += 1;
                 }
-            }
-        }
+            },
+        );
     }
     // A live artifact can outlast its ordinary repository variant.
     if let Some(ref git_dir) = git_dir {
@@ -9361,29 +9455,9 @@ fn try_direct_diag(
                     continue;
                 }
                 if verdict_cache_enabled {
-                    let local_verdict =
-                        overlay_cache.join(format!("{}.verdict", plan.produced_stem));
-                    let cached_verdict = try_reuse_cached_verdict(
-                        &local_verdict,
-                        fp,
-                        workspace_root,
-                        &effective_target,
-                        canon_cwd,
-                        &filter_set,
-                        max_sev,
-                        source_label,
-                        stamps,
-                        editor_buffers,
-                        &sources,
-                    )
-                    .or_else(|| {
-                        if editor_overlay.is_some() {
-                            return None;
-                        }
-                        let hex = blake3::Hash::from(fp).to_hex();
-                        let shard = shared_rmeta_root.join(&hex[..2]);
+                    let lookup = |path: &Path| {
                         try_reuse_cached_verdict(
-                            &shard.join(format!("{hex}.verdict")),
+                            path,
                             fp,
                             workspace_root,
                             &effective_target,
@@ -9395,7 +9469,24 @@ fn try_direct_diag(
                             editor_buffers,
                             &sources,
                         )
-                    });
+                    };
+                    let cached_verdict = [true, false]
+                        .into_iter()
+                        .find_map(|success| {
+                            lookup(&local_verdict_path(
+                                &overlay_cache,
+                                &plan.produced_stem,
+                                success,
+                            ))
+                        })
+                        .or_else(|| {
+                            if editor_overlay.is_some() {
+                                return None;
+                            }
+                            let hex = blake3::Hash::from(fp).to_hex();
+                            let shard = shared_rmeta_root.join(&hex[..2]);
+                            lookup(&shard.join(format!("{hex}.verdict")))
+                        });
                     if let Some((success, parsed, covered)) = cached_verdict
                         && (!success || (is_selected && !has_downstreams) || restore(false))
                     {
@@ -12836,6 +12927,65 @@ mod tests {
         });
         assert_eq!(chosen, [0, 2, 3, 6]);
         assert_eq!(calls, [1, 1, 0, 1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn focused_plan_batches_preserve_order_budget_and_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let now = now_secs();
+        let entries: Vec<_> = (0..200u8)
+            .map(|i| {
+                if i % 37 == 0 {
+                    return None;
+                }
+                let mut item = example_plan(ws);
+                item.selection = [i; 32];
+                item.recorded_at_secs = if i % 29 == 0 { 1 } else { now };
+                let mut key = plan_ws_key_v2(ws, false, &item.plan_key_hash());
+                if i % 23 == 0 {
+                    key[0] = 0xff;
+                }
+                Some((key.to_vec(), item.encode().unwrap()))
+            })
+            .collect();
+        let mut lookup = PlanLookup::default();
+        let mut budget = 16 << 20;
+        assert!(plan_batch_fits(&entries, budget));
+        let mut first = Vec::new();
+        lookup.visit(
+            entries.clone(),
+            ws,
+            now,
+            PlanInterest::All,
+            &mut budget,
+            |_, plan, _, left| {
+                assert!(left > 0);
+                first.push((plan.selection[0], left));
+            },
+        );
+        let mut serial = PlanLookup::default();
+        let mut left = 16 << 20;
+        let second: Vec<_> = entries
+            .iter()
+            .flatten()
+            .filter_map(|(key, blob)| {
+                let plan = serial.decode(blob, key, ws, now, PlanInterest::All, &mut left)?;
+                Some((plan.selection[0], left))
+            })
+            .collect();
+        assert!(first.len() > 160 && first.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1));
+        assert_eq!(first, second);
+        assert!(serial.rejected > 0 && serial.expired > 0);
+        assert_eq!(
+            (lookup.rejected, lookup.expired, budget),
+            (serial.rejected, serial.expired, left)
+        );
+        assert!(!plan_batch_fits(&entries, (16 << 20) - budget));
+        let mut multiple = entries;
+        let (_, blob) = multiple[1].as_mut().unwrap();
+        blob.extend_from_within(..);
+        assert!(!plan_batch_fits(&multiple, 16 << 20));
     }
 
     fn example_plan(ws: &Path) -> CheckPlan {

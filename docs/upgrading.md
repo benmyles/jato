@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Undoing an edit in 0.22.183
+
+A failed diagnostic check can no longer replace the last successful local result. Both use the existing checks on compiler inputs and workspace location. The additional entry counts toward the same local storage limit. Existing compiler plans and results remain usable. A wide workspace can be checked in two parts. Plan order, memory limits and the conditions for using a plan stay the same.
+
 ## Repeating builds after edits in 0.22.182
 
 Editing a Rust file used to cost a second Cargo pass on the next unchanged build if a script had checked for a file before writing it. Jato can now retain Cargo’s earlier confirmation of the script’s result when it recompiles the edited Rust code. The first confirmation still goes through Cargo. The cache format and settings are unchanged. Where the kernel supports it, Jato also checks generated files with one non-following path lookup. The canonical path check remains available elsewhere.

@@ -2478,6 +2478,67 @@ fn a_folded_manifest_directory_is_specific_to_the_checkout() {
 }
 
 #[test]
+fn diagnostic_undo_recovers_the_local_verdict_and_rechecks_its_inputs() {
+    if !observes() {
+        return;
+    }
+    for clippy in [false, true] {
+        if clippy && !has_matching_clippy() {
+            continue;
+        }
+        let p = Project::new();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        let main = p.root.join("src/main.rs");
+        write(&main, "fn main() {}");
+        if clippy {
+            success(p.command().args(["clippy", "--no-deps"]));
+        } else {
+            success(p.command().arg("check"));
+        }
+        let check = |source: &str, errors: u64, other: bool| {
+            write(&main, source);
+            let mut cmd = p.command();
+            cmd.args(["diag", "--no-fallback", "--json"]);
+            if clippy {
+                cmd.args(["--clippy", "--no-deps"]);
+            }
+            let out = cmd.arg("src/main.rs").output().unwrap();
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                report["source"],
+                if clippy {
+                    "clippy-direct"
+                } else {
+                    "rustc-direct"
+                },
+                "{report}"
+            );
+            assert_eq!(out.status.success(), errors == 0 && !other, "{report}");
+            assert_eq!(report["errors"], errors, "{report}");
+            assert_eq!(report["other_files_failed"] == true, other, "{report}");
+        };
+        // Folding the manifest path makes the verdict local. A shared
+        // entry for the same source cannot answer the undo.
+        let path = p.root.join("src/value.rs");
+        write(&path, "1u8");
+        let good = r#"const _: usize = env!("CARGO_MANIFEST_PATH").len();
+fn main() { let _: u8 = include!("value.rs"); }"#;
+        let bad = format!("{good}\nconst _: u8 = false;");
+        check(good, 0, false);
+        check(&bad, 1, false);
+        let hits = p.count("diag_verdict_hit");
+        check(good, 0, false);
+        assert_eq!(p.count("diag_verdict_hit"), hits + 1);
+        write(&path, "false");
+        check(good, 0, true);
+        assert_eq!(p.count("diag_verdict_hit"), hits + 1);
+    }
+}
+
+#[test]
 fn diag_does_not_share_a_verdict_when_an_edit_folds_a_manifest_path() {
     check_folded_verdict("CARGO_MANIFEST_PATH");
 }

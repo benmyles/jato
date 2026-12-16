@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.183
+
+Undoing a type error ran Clippy again when the prior success named its location. Keep one local verdict per outcome and apply the same checks on the compiler, inputs, location and requested files to either. A regression folds the manifest path, undoes the error, then changes only a file included by the compiler. Both rustc and Clippy reject that last edit and report the error outside the requested file.
+
+On Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs, Rust 1.100.1 and load 58–59, alternated optimized Jato builds in private Git clones, each with four programs and their four libraries. Used four jobs with incremental and debug information off in the dev profile. After two warm pairs, repeated a type mismatch and its undo 28 times for one source file under `diag --clippy --no-deps`. Verified E0308 each time and a clean result on every undo. The former code started Clippy 56 times and the new code needed no compiler in the measured pairs. Median time for the error fell from 62 to 7 ms and for the undo from 50 to 7 ms.
+
+With 128 programs and 128 libraries, checking discovery paths and decoding plans dominated a verdict hit. Split inventories with at least 512 guards and focused batches of at least 96 plans. Only parallelize a plan batch of single frames with known sizes below the remaining 16 MiB allowance. Hand the results back in encounter order. Check the remaining budget for every accepted plan against a serial walk.
+
+On the same machine, toolchain and profile with load 45–46, alternated 32 more error and undo pairs on one file with both verdicts cached. Median time went from 26.5 to 22.3 ms for the error and 26.9 to 21.3 ms for the undo. Median CPU time changed from 39.9 to 42.2 ms and from 41.2 to 41.1 ms. This measured the parallel work before adding the exact per-plan budget comparison.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 467 unit tests, 531 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.182
 
 A repeat after each Rust edit asked Cargo to accept the same assembler outputs again. Preserve the earlier confirmation only for the current command in its intact target. Check the old record and its exact set of paths under the profile locks. After Cargo runs, compare the scripts and their input and output records, run markers and removals. A script run, a replan or a new target still needs its own verification.

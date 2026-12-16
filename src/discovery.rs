@@ -220,8 +220,8 @@ impl WorkspaceDiscovery {
             path.components()
                 .all(|part| matches!(part, std::path::Component::Normal(_)))
         };
-        !self.guards.is_empty()
-            && self.external.as_ref().is_none_or(|(origin, files)| {
+        if self.guards.is_empty()
+            || !self.external.as_ref().is_none_or(|(origin, files)| {
                 origin == work
                     && files.iter().all(|file| {
                         file.path.is_absolute()
@@ -234,7 +234,11 @@ impl WorkspaceDiscovery {
                                 == Some(file.digest)
                     })
             })
-            && self.guards.iter().all(|guard| {
+        {
+            return false;
+        }
+        let check = |guards: &[GuardFile]| {
+            guards.iter().all(|guard| {
                 if !local(&guard.rel_path) {
                     return false;
                 }
@@ -246,9 +250,59 @@ impl WorkspaceDiscovery {
                 }
                 guard.current(&path, store.stamps()).ok() == Some(guard.digest)
             })
-            && self
-                .probes
+        };
+        let probes = || {
+            self.probes
                 .iter()
                 .all(|path| local(path) && work.join(path).is_file())
+        };
+        if self.guards.len() < 512
+            || std::thread::available_parallelism().map_or(true, |n| n.get() < 4)
+        {
+            return check(&self.guards) && probes();
+        }
+        // Cargo can check a dozen names per package, even when selecting
+        // one file. Check both halves of a large inventory concurrently.
+        let (head, tail) = self.guards.split_at(self.guards.len() / 2);
+        std::thread::scope(|scope| {
+            let Ok(task) = std::thread::Builder::new().spawn_scoped(scope, || check(tail)) else {
+                return check(&self.guards) && probes();
+            };
+            let held = check(head) && probes();
+            task.join().unwrap_or(false) && held
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_discovery_checks_both_halves_and_every_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = Store::open_at(root.join("cache")).unwrap();
+        let discovery = WorkspaceDiscovery {
+            guards: (0..800)
+                .map(|n| GuardFile {
+                    rel_path: format!("missing-{n}").into(),
+                    check: GuardCheck::Observed,
+                    digest: None,
+                })
+                .collect(),
+            probes: vec!["main.rs".into()],
+            ..WorkspaceDiscovery::default()
+        };
+        assert!(!discovery.holds(root, &store));
+        std::fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+        assert!(discovery.holds(root, &store));
+        for n in [0, 399, 400, 799] {
+            let path = root.join(format!("missing-{n}"));
+            std::fs::write(&path, "new").unwrap();
+            assert!(!discovery.holds(root, &store));
+            std::fs::remove_file(path).unwrap();
+            assert!(discovery.holds(root, &store));
+        }
     }
 }

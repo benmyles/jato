@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Preserve plan order and byte accounting when decoding a large set in parallel. Verify both halves of the Cargo inventory, including missing paths.
+- [ ] Measure diagnostic startup across simultaneous worktrees on machines with two to eight available CPUs.
+- [x] Keep a local diagnostic success across an edit that reports an error. Test undo with the manifest path folded into the code and then change an included file.
+- [ ] Compare local verdict lookups on long sequences of distinct warnings and errors. Measure reads of a large prior diagnostic when every edit needs the compiler.
+
 - [ ] Profile remaining recording costs after a Rust edit. Compare a library with generated headers against one with an empty script.
 - [x] Verify a retained script after compiler edits, including a preexisting generated file and a backdated script input. Compare first repeats on a real native dependency.
 - [x] Measure the cost of checking large generated trees when no inputs changed. Separate validation of script outputs from Cargo startup and compiler work.
