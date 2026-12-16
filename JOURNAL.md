@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.177
+
+Replaced one linked archive with an earlier copy and left its metadata intact. Direct diagnostics accepted a removed function and rejected the current one. Record the raw archive checksum from the same observed compiler outputs as the metadata. When the pair does not match, recheck the producer. Compared both errors with a fresh Cargo check and covered the case where only the metadata remains. Retired earlier direct verdicts and metadata.
+
+Collected target files once per unit. Sort stably with the last observation first, then let each plan filter before choosing among duplicate names. Tested distinct targets and compilations, incremental directories, symbolic links, generated inputs, worktrees and transitive dependencies after a unit hit.
+
+Instrumented two optimized builds on a Git workspace with 138 libraries and a client. Alternated six rounds of four distinct client edits per version in one private warm target and store, reversing the order each round. Dev profile without debuginfo or incremental compilation, four jobs, rustc 1.100.1, 64 logical EPYC 9354 CPUs, Btrfs, Linux 7.3.4, load 40–45. Checked each executable. Median combined target dependency processing fell from 6.48 to 4.82 ms and total plan preparation from 20.09 to 17.96 ms. Median build time was 542 and 537 ms respectively.
+
+Indexed each consumer’s direct and transitive files once. Keep companion files and explicit externs with no observation. Check each live file once per producer, then compare each consumer’s record separately to find stale dependents. Exercised changed upstream metadata, companions, missing files, aliases, worktrees and stale plans.
+
+Alternated optimized builds in six rounds, reversing the order each round, on a warm private Git workspace with 138 chained libraries and one client. Each round ran five file diagnostics per mode and version, including one type error, a fix and unchanged repeats. All 120 requests stayed direct and gave the expected verdict. On 64 logical EPYC 9354 CPUs, Btrfs, Linux 7.3.4, rustc 1.100.1, load 29–33, four jobs, dev profile without debuginfo or incremental compilation, median selection fell from 91 to 9 ms for checks and 92 to 10 ms for Clippy. Median wall times fell from 219 to 135 ms and from 224 to 138 ms respectively. The log path changed on every request. That environment difference prevented verdict reuse.
+
+Repeated the same experiment without logging at load 52–65. For the twelve unchanged requests per mode and version, median wall time fell from 138 to 55 ms for checks and from 146 to 53 ms for Clippy. Across the eighteen edits per mode and version, medians fell from 254 to 200 ms for checks and 267 to 181 ms for Clippy. All 120 requests again stayed direct and gave the expected verdict.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 454 unit tests, 522 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.176
 
 Replaced a library after recording its raw checksum. The direct test recorder paired it with the replacement’s session-independent digest. The new test checks that race and a previously verified mapping for the missing original. Check both digests against the same file stamp or recover a known digest by raw checksum. Retire direct test plans and units that could have carried a mixed pair. Exercised Cargo tests with linked libraries, multiple worktrees, a patched dependency and nightly incremental verification.

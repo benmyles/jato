@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- [x] Check linked archives against the metadata producer before a direct diagnostic. Exercise an old, a missing and a current archive.
+- [x] Share raw target reads across plans for one linked compilation. Index each consumer’s dependencies for a diagnostic selection.
+- [ ] Compare linked plan costs on a restored unit and on a fresh compilation with many generated inputs.
+- [ ] Measure selection on wide workspaces with few edges per crate and many build script outputs.
+
 - [x] Tie both archive digests in direct test plans and units to the same contents. Replace a library while recording and check that a known raw digest can still recover its own session-independent digest.
 - [ ] Measure how often direct tests can recover a normalized archive digest by raw checksum on a second target.
 

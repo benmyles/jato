@@ -298,6 +298,10 @@ struct CheckPlan {
     /// used to verify that downstream crates read matching upstream metadata.
     #[serde(default)]
     produced_rmeta_digest: Option<Digest>,
+    /// Only the archive written alongside that exact metadata can
+    /// satisfy a linked --extern. Older plans prove the metadata alone.
+    #[serde(default)]
+    produced_rlib_digest: Option<Digest>,
     /// Profile deps relative directory inside `TARGET` (e.g. `debug/deps`).
     profile_deps_rel: PathBuf,
     program: PathBuf,
@@ -573,7 +577,8 @@ impl CheckPlan {
             | (u8::from(self.is_metadata_only) << 2)
             | (u8::from(self.pinned) << 3)
             | ((self.marker as u8) << 4)
-            | (u8::from(self.target_alias.is_some()) << 6);
+            | (u8::from(self.target_alias.is_some()) << 6)
+            | (u8::from(self.produced_rlib_digest.is_some()) << 7);
         buf.push(flags);
         push_str(&mut buf, &self.package_name);
         push_path(&mut buf, &self.package_manifest);
@@ -685,6 +690,9 @@ impl CheckPlan {
             for key in &self.required_overrides {
                 push_bytes(&mut buf, key);
             }
+        }
+        if let Some(digest) = self.produced_rlib_digest {
+            buf.extend_from_slice(&digest);
         }
         let mut comp = zstd::bulk::Compressor::new(1)?;
         comp.include_checksum(true)?;
@@ -883,6 +891,11 @@ impl CheckPlan {
                 required_overrides.push(bytes_v(&mut cur)?);
             }
         }
+        let produced_rlib_digest = if flags & 128 != 0 {
+            Some(digest_v(&mut cur)?)
+        } else {
+            None
+        };
         if !cur.is_empty() {
             return None;
         }
@@ -900,6 +913,7 @@ impl CheckPlan {
             produced_rmeta_name,
             produced_stem,
             produced_rmeta_digest,
+            produced_rlib_digest,
             profile_deps_rel,
             program,
             rustc_stamp,
@@ -922,7 +936,7 @@ impl CheckPlan {
             is_metadata_only,
             captured_inc_mark,
             pinned,
-            marker: match (flags & !64) >> 4 {
+            marker: match (flags & 0x30) >> 4 {
                 0 => crate::overlay::PackageMarker::Legacy,
                 1 => crate::overlay::PackageMarker::Cargo,
                 2 => crate::overlay::PackageMarker::Observed,
@@ -1021,6 +1035,7 @@ impl CheckPlan {
             && self.supports_primary() == existing.supports_primary()
             && self.produced_stem == existing.produced_stem
             && self.produced_rmeta_digest == existing.produced_rmeta_digest
+            && self.produced_rlib_digest == existing.produced_rlib_digest
             && self.is_metadata_only == existing.is_metadata_only
             && (existing.target_deps.len() > self.target_deps.len()
                 || (self.captured_inc_mark.is_none() && existing.captured_inc_mark.is_some()))
@@ -1403,6 +1418,72 @@ pub(crate) fn artifact_crate_name(rel_path: &Path) -> Option<(&str, &str)> {
 fn order_deps(deps: &mut Vec<TargetDep>) {
     deps.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     deps.dedup_by(|a, b| a.rel_path == b.rel_path);
+}
+
+struct DependencyRead<'a> {
+    path: &'a Path,
+    recorded: Option<&'a TargetDep>,
+}
+
+// A consumer can name the same producer both directly and through a search
+// directory. Index that consumer once. Keep all companion files and compare
+// the consumer's own digest even when several plans use the same live file.
+fn dependency_reads<'a>(
+    externs: &'a [PlanExtern],
+    deps: &'a [TargetDep],
+) -> HashMap<&'a str, Vec<DependencyRead<'a>>> {
+    let mut reads: HashMap<_, Vec<DependencyRead<'a>>> = HashMap::with_capacity(deps.len());
+    for dep in deps {
+        let path = dep.rel_path.as_path();
+        if let Some(stem) = path.file_stem().and_then(OsStr::to_str) {
+            let group = reads.entry(stem).or_default();
+            if !group.iter().any(|r| r.path == path) {
+                group.push(DependencyRead {
+                    path,
+                    recorded: Some(dep),
+                });
+            }
+        }
+    }
+    for ext in externs {
+        let path = ext.target_rel.as_path();
+        let group = reads.entry(ext.stem.as_str()).or_default();
+        if !group.iter().any(|r| r.path == path) {
+            let recorded = if path.file_stem().and_then(OsStr::to_str) == Some(&ext.stem) {
+                None
+            } else {
+                deps.iter().find(|dep| dep.rel_path == path)
+            };
+            group.push(DependencyRead { path, recorded });
+        }
+    }
+    reads
+}
+
+fn live_dependency(
+    target: &Path,
+    rel: &Path,
+    expected: Digest,
+    archive: Option<Digest>,
+    stamps: &crate::stamps::StampCache,
+) -> Option<Digest> {
+    let live = target.join(rel);
+    if rel.extension() == Some(OsStr::new("rlib")) {
+        if digest_file_fast(&live.with_extension("rmeta"), stamps) != Some(expected) {
+            return None;
+        }
+        // rewrite_extern_arg can use the sibling only if the archive
+        // is absent. An unreadable file cannot establish absence.
+        return match fs::symlink_metadata(&live) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(expected),
+            Ok(meta) if meta.is_file() => {
+                let wanted = archive?;
+                digest_stamped_file(&live, Stamp::of(&meta), stamps).filter(|d| *d == wanted)
+            }
+            _ => None,
+        };
+    }
+    digest_file_fast(&live, stamps).filter(|d| *d == expected)
 }
 
 /// Merge observed transitive `target_deps` and `captured_inc_mark` from a
@@ -2418,6 +2499,7 @@ pub fn adopt_plans_after_whole_build_restore(
             .get_check_plan(&ws_key)
             .and_then(|b| CheckPlan::decode_indexed(&b, &ws_key, &canon_work))
             && existing.produced_rmeta_digest == plan.produced_rmeta_digest
+            && existing.produced_rlib_digest == plan.produced_rlib_digest
             && existing.is_metadata_only == plan.is_metadata_only
             && existing.target_deps.len() >= plan.target_deps.len()
             && (existing.captured_inc_mark.is_some() || plan.captured_inc_mark.is_none())
@@ -2451,17 +2533,109 @@ pub fn adopt_plans_after_whole_build_restore(
     }
 }
 
+/// A diagnostic plan and a test plan for one compiler can read the
+/// same target files. Sort once, but keep all reads until each plan
+/// applies its filters. Nothing here survives the unit or enters the index.
+pub(crate) struct UnitInputs<'a> {
+    roots: &'a Roots,
+    pub manifest: &'a Manifest,
+    pub report: Option<&'a Report>,
+    files: std::cell::OnceCell<(PathBuf, Vec<TargetRead<'a>>)>,
+}
+
+pub(crate) struct TargetRead<'a> {
+    pub path: &'a Path,
+    pub digest: Digest,
+    pub size: u64,
+    pub mode: u32,
+    stamped: bool,
+}
+
+impl<'a> UnitInputs<'a> {
+    pub fn new(roots: &'a Roots, manifest: &'a Manifest, report: Option<&'a Report>) -> Self {
+        Self {
+            roots,
+            manifest,
+            report,
+            files: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub fn target_files(&self, target: &Path, store: &Store) -> Option<&[TargetRead<'a>]> {
+        let (root, files) = self
+            .files
+            .get_or_init(|| (target.to_owned(), self.collect(target, store.stamps())));
+        (root == target).then_some(files.as_slice())
+    }
+
+    fn collect(&self, target: &Path, stamps: &crate::stamps::StampCache) -> Vec<TargetRead<'a>> {
+        let mut files = Vec::new();
+        let mut record = |path: &Path, rel: &'a Path, stamp: Option<Stamp>| {
+            if rel
+                .components()
+                .any(|c| c.as_os_str() == OsStr::new("incremental"))
+            {
+                return;
+            }
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return;
+            };
+            if !meta.is_file() {
+                return;
+            }
+            // The compilers need literal bytes, even if the manifest
+            // compares this file with relocated paths or as an archive.
+            let digest = stamp.and_then(|s| stamps.get(&s)).or_else(|| {
+                let live = Stamp::of(&meta);
+                if stamp.is_some_and(|s| !s.same_contents(&live)) {
+                    return None;
+                }
+                digest_stamped_file(path, live, stamps)
+            });
+            if let Some(digest) = digest {
+                files.push(TargetRead {
+                    path: rel,
+                    digest,
+                    size: meta.len(),
+                    mode: meta.mode() & 0o777,
+                    stamped: self.report.is_none() || stamp.is_some(),
+                });
+            }
+        };
+        if let Some(report) = self.report {
+            for (path, access) in &report.paths {
+                if access.read
+                    && let (roots::TARGET, rel) = self.roots.split(path)
+                {
+                    record(path, rel, access.stamp);
+                }
+            }
+        } else {
+            for input in &self.manifest.inputs {
+                if input.root == roots::TARGET && matches!(input.state, State::File(..)) {
+                    record(&target.join(&input.path), &input.path, None);
+                }
+            }
+        }
+        // A stable sort after reversal puts the last observed value
+        // first for each path, as in the original path maps.
+        files.reverse();
+        files.sort_by_key(|file| file.path);
+        files
+    }
+}
+
 /// Prepare this unit's plan without taking the writer. A hit has no
 /// observation report and refreshes only missing or stale plans.
 pub fn prepare_unit_plan(
     job: &Job,
     store: &Store,
-    manifest: &Manifest,
-    report: Option<&Report>,
+    unit: &UnitInputs<'_>,
     recipe: &Digest,
     write: &mut crate::cas::PlanWrite,
     guards: Option<&mut UnitGuards<'_>>,
 ) {
+    let (manifest, report) = (unit.manifest, unit.report);
     // Every compiler in one Cargo invocation inherits the same caller
     // settings. Read the configuration once when recording those plans.
     // Validation still takes a fresh snapshot on each load. Watch starts
@@ -2806,6 +2980,28 @@ pub fn prepare_unit_plan(
             )
         };
 
+    // Take both digests from the same observed output set. Another
+    // command could already have replaced the archive in the target.
+    let produced_rlib_digest = produced_rmeta_digest.and_then(|metadata| {
+        let archive = manifest.outputs.iter().find(|o| {
+            o.root == roots::TARGET
+                && o.encoding == crate::manifest::Encoding::Raw
+                && o.path.extension() == Some(OsStr::new("rlib"))
+                && o.path.file_stem() == Some(OsStr::new(&produced_stem))
+        })?;
+        let sibling = archive.path.with_extension("rmeta");
+        manifest
+            .outputs
+            .iter()
+            .any(|o| {
+                o.root == roots::TARGET
+                    && o.path == sibling
+                    && o.encoding == crate::manifest::Encoding::Raw
+                    && o.digest == metadata
+            })
+            .then_some(archive.digest)
+    });
+
     let cwd_rel = fs::canonicalize(&job.request.cwd)
         .unwrap_or_else(|_| job.request.cwd.clone())
         .strip_prefix(&canon_work)
@@ -2886,87 +3082,19 @@ pub fn prepare_unit_plan(
         .map(|(rel_path, digest)| SourceEntry { rel_path, digest })
         .collect();
 
-    // Collect every file inside `TARGET` read by `rustc` (`.rmeta`, `.rlib`, `.so`,
-    // `OUT_DIR` generated files, etc.) with its raw CAS object digest so cold
-    // sibling worktrees can reflink them straight from `objects/`!
-    let mut target_deps = Vec::new();
-    if let Some(report) = report {
-        for (path, access) in &report.paths {
-            if !access.read {
-                continue;
-            }
-            let (r, rel) = job.roots.split(path);
-            if r != roots::TARGET {
-                continue;
-            }
-            if rel
-                .components()
-                .any(|c| c.as_os_str() == OsStr::new("incremental"))
-            {
-                continue;
-            }
-            let Some(stamp) = access.stamp else {
-                continue;
-            };
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            // Direct compilers consume literal bytes. A manifest input
-            // can instead be a relocated digest or a normalized archive.
-            let raw_digest = stamps.get(&stamp).or_else(|| {
-                let live = Stamp::of(&meta);
-                if !stamp.same_contents(&live) {
-                    return None;
-                }
-                digest_stamped_file(path, live, stamps)
-            });
-            let Some(digest) = raw_digest else {
-                continue;
-            };
-            target_deps.push(TargetDep {
-                rel_path: rel.to_path_buf(),
-                digest,
-                size: meta.len(),
-                mode: meta.mode() & 0o777,
-            });
-        }
-    } else {
-        for inp in &manifest.inputs {
-            if inp.root != roots::TARGET {
-                continue;
-            }
-            if inp
-                .path
-                .components()
-                .any(|c| c.as_os_str() == OsStr::new("incremental"))
-            {
-                continue;
-            }
-            let State::File(..) = inp.state else {
-                continue;
-            };
-            let full = canon_target.join(&inp.path);
-            let Ok(meta) = fs::symlink_metadata(&full) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let raw_digest = digest_stamped_file(&full, Stamp::of(&meta), stamps);
-            let Some(digest) = raw_digest else {
-                continue;
-            };
-            target_deps.push(TargetDep {
-                rel_path: inp.path.clone(),
-                digest,
-                size: meta.len(),
-                mode: meta.mode() & 0o777,
-            });
-        }
-    }
+    let Some(reads) = unit.target_files(&canon_target, store) else {
+        return selection.skip(&crate_name, "target_moved");
+    };
+    let mut target_deps: Vec<_> = reads
+        .iter()
+        .filter(|file| file.stamped)
+        .map(|file| TargetDep {
+            rel_path: file.path.to_owned(),
+            digest: file.digest,
+            size: file.size,
+            mode: file.mode,
+        })
+        .collect();
     // Finish all filesystem work before taking an index snapshot.
     // Generated OUT_DIR inputs are required even without a CAS object.
     store.retain_indexed(&mut target_deps, |dep| {
@@ -2976,9 +3104,7 @@ pub fn prepare_unit_plan(
                 .is_some_and(|out| dep.rel_path.starts_with(out)))
         .then_some(&dep.digest)
     });
-    // The previous path map kept the last available observation.
-    target_deps.reverse();
-    order_deps(&mut target_deps);
+    target_deps.dedup_by(|a, b| a.rel_path == b.rel_path);
 
     // Parse Cargo's build-script `output` file (when this crate has an `OUT_DIR`)
     // so `cargo:rustc-env=` variables aren't confused with shell env vars, and
@@ -3083,6 +3209,7 @@ pub fn prepare_unit_plan(
         produced_rmeta_name,
         produced_stem,
         produced_rmeta_digest,
+        produced_rlib_digest,
         profile_deps_rel,
         program,
         rustc_stamp,
@@ -3140,6 +3267,7 @@ pub fn prepare_unit_plan(
                 && existing.selection == plan.selection
                 && existing.supports_primary() == plan.supports_primary()
                 && existing.produced_rmeta_digest == plan.produced_rmeta_digest
+            && existing.produced_rlib_digest == plan.produced_rlib_digest
                 && existing.is_metadata_only == plan.is_metadata_only
                 && existing.target_deps.len() >= plan.target_deps.len()
                 && plan_guard_failure(&existing, &canon_work, stamps, false, None).is_none()
@@ -8678,6 +8806,7 @@ fn try_direct_diag(
     let mut expected_ws_rmeta: HashMap<PathBuf, (Digest, u64, u32)> = HashMap::new();
     let mut verified_live_ws_deps: HashMap<PathBuf, Digest> = HashMap::new();
     let mut stale_downstreams: Vec<usize> = Vec::new();
+    let mut references = HashMap::new();
     for &idx in &closure {
         if dirty.contains(&idx) {
             continue;
@@ -8692,64 +8821,43 @@ fn try_direct_diag(
             continue;
         }
         let mut needs_rebuild = false;
-        let mut live_refs: Vec<(PathBuf, Digest)> = Vec::new();
+        let mut live_refs = HashMap::new();
         if let Some(deps) = rev_deps.get(&idx) {
             for &dep_idx in deps {
-                let mut rels: BTreeSet<&Path> = BTreeSet::new();
-                for ext in &plans[dep_idx].externs {
-                    if ext.stem == up.produced_stem {
-                        rels.insert(ext.target_rel.as_path());
-                    }
-                }
-                for dep in &plans[dep_idx].target_deps {
-                    if dep.rel_path.file_stem().and_then(OsStr::to_str)
-                        == Some(up.produced_stem.as_str())
-                    {
-                        rels.insert(dep.rel_path.as_path());
-                    }
-                }
-                for rel in rels {
-                    let live_path = effective_target.join(rel);
+                let reads = references.entry(dep_idx).or_insert_with(|| {
+                    let plan = plans[dep_idx];
+                    dependency_reads(&plan.externs, &plan.target_deps)
+                });
+                let Some(group) = reads.get(up.produced_stem.as_str()) else {
+                    continue;
+                };
+                for file in group {
+                    let rel = file.path;
                     match up.produced_rmeta_digest {
                         Some(expected_digest) => {
-                            let live_verified = if rel.extension() == Some(OsStr::new("rlib")) {
-                                let rmeta_sib = live_path.with_extension("rmeta");
-                                if digest_file_fast(&rmeta_sib, stamps) == Some(expected_digest) {
-                                    Some(
-                                        digest_file_fast(&live_path, stamps)
-                                            .unwrap_or(expected_digest),
-                                    )
-                                } else {
-                                    None
-                                }
-                            } else if digest_file_fast(&live_path, stamps) == Some(expected_digest)
-                            {
-                                Some(expected_digest)
-                            } else {
-                                None
-                            };
+                            let live_verified = *live_refs.entry(rel).or_insert_with(|| {
+                                live_dependency(
+                                    &effective_target,
+                                    rel,
+                                    expected_digest,
+                                    up.produced_rlib_digest,
+                                    stamps,
+                                )
+                            });
                             if let Some(live_d) = live_verified {
-                                live_refs.push((rel.to_path_buf(), live_d));
                                 // If an intermediate clean downstream `dep_idx` was itself
                                 // compiled against a different digest of this upstream crate
                                 // (e.g. `A` rebuilt via `jato check -p A` while `B` still has
                                 // an older `.rmeta` built against `A_old`), rebuild `dep_idx`
                                 // against `live_d` to prevent `E0460` and stale re-exports.
                                 if !dirty.contains(&dep_idx)
-                                    && plans[dep_idx]
-                                        .target_deps
-                                        .iter()
-                                        .find(|d| d.rel_path == rel)
-                                        .is_some_and(|d| d.digest != live_d)
+                                    && file.recorded.is_some_and(|d| d.digest != live_d)
                                 {
                                     stale_downstreams.push(dep_idx);
                                 }
                             } else {
-                                let dep_entry = plans[dep_idx]
-                                    .target_deps
-                                    .iter()
-                                    .find(|d| d.rel_path == rel && d.digest == expected_digest);
-                                if let Some(d) = dep_entry
+                                if let Some(d) =
+                                    file.recorded.filter(|d| d.digest == expected_digest)
                                     && store.has_object(&expected_digest)
                                 {
                                     expected_ws_rmeta
@@ -8768,8 +8876,10 @@ fn try_direct_diag(
         if needs_rebuild {
             dirty.insert(idx);
         } else {
-            for (rel, d) in live_refs {
-                verified_live_ws_deps.insert(rel, d);
+            for (rel, digest) in live_refs {
+                if let Some(d) = digest {
+                    verified_live_ws_deps.insert(rel.to_path_buf(), d);
+                }
             }
         }
     }
@@ -12487,6 +12597,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dependency_reads_keep_companions_aliases_and_unobserved_externs() {
+        let dep = |path: &str, byte| TargetDep {
+            rel_path: path.into(),
+            digest: [byte; 32],
+            size: 1,
+            mode: 0o644,
+        };
+        let ext = |path: &str, stem: &str| PlanExtern {
+            target_rel: path.into(),
+            stem: stem.into(),
+            name: "foo".into(),
+        };
+        let deps = [
+            dep("deps/libfoo.rmeta", 1),
+            dep("deps/libfoo.rmeta", 2),
+            dep("deps/libfoo.rlib", 3),
+            dep("other/libfoo.a", 4),
+            dep("deps/libbar.so", 5),
+        ];
+        let externs = [
+            ext("deps/libfoo.rmeta", "libfoo"),
+            ext("deps/libfoo.rmeta", "libfoo"),
+            ext("deps/libbar.so", "alias"),
+            ext("other/libfoo.rmeta", "libfoo"),
+        ];
+        let reads = dependency_reads(&externs, &deps);
+        let values: Vec<_> = reads["libfoo"]
+            .iter()
+            .map(|r| (r.path, r.recorded.map(|d| d.digest[0])))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                (Path::new("deps/libfoo.rmeta"), Some(1)),
+                (Path::new("deps/libfoo.rlib"), Some(3)),
+                (Path::new("other/libfoo.a"), Some(4)),
+                (Path::new("other/libfoo.rmeta"), None),
+            ]
+        );
+        assert_eq!(reads["alias"][0].recorded.unwrap().digest, [5; 32]);
+        assert_eq!(reads["libbar"][0].path, Path::new("deps/libbar.so"));
+    }
+
+    #[test]
     fn a_planning_fallback_is_not_a_compiler_failure() {
         for (message, name) in [
             ("could not verify Cargo targets", "targets"),
@@ -12689,6 +12843,7 @@ mod tests {
             produced_rmeta_name: "libdemo-abc123.rmeta".into(),
             produced_stem: "libdemo-abc123".into(),
             produced_rmeta_digest: None,
+            produced_rlib_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: PathBuf::from("/usr/bin/rustc"),
             rustc_stamp: [1, 2, 3, 4],
@@ -13810,6 +13965,66 @@ name = "unrelated"
     }
 
     #[test]
+    fn linked_plans_share_raw_target_reads_only_within_one_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir_all(target.join("incremental")).unwrap();
+        let store = Store::at(dir.path().join("store")).unwrap();
+        let roots = Roots {
+            work: Root::new(dir.path()),
+            target: Root::new(&target),
+        };
+        let mut manifest = Manifest::default();
+        for name in [
+            "out.rs",
+            "incremental/ignore.o",
+            "alias.rs",
+            "crate.d",
+            "out.rs",
+        ] {
+            manifest.inputs.push(crate::manifest::Input {
+                root: roots::TARGET,
+                path: name.into(),
+                link: None,
+                state: State::File([9; 32], 0o644, 1),
+            });
+        }
+        fs::write(target.join("incremental/ignore.o"), "ignored").unwrap();
+        fs::write(target.join("crate.d"), "dep-info").unwrap();
+        fs::write(target.join("out.rs"), "first").unwrap();
+        std::os::unix::fs::symlink("out.rs", target.join("alias.rs")).unwrap();
+
+        let inputs = UnitInputs::new(&roots, &manifest, None);
+        let files = inputs.target_files(&target, &store).unwrap();
+        assert_eq!(
+            files.iter().map(|file| file.path).collect::<Vec<_>>(),
+            [
+                Path::new("crate.d"),
+                Path::new("out.rs"),
+                Path::new("out.rs")
+            ]
+        );
+        assert_eq!(files[1].digest, *blake3::hash(b"first").as_bytes());
+        assert!(files.iter().all(|file| file.stamped));
+        assert!(std::ptr::eq(
+            files,
+            inputs.target_files(&target, &store).unwrap()
+        ));
+        assert!(
+            inputs
+                .target_files(&dir.path().join("other"), &store)
+                .is_none()
+        );
+
+        fs::write(target.join("out.rs"), "second").unwrap();
+        let next = UnitInputs::new(&roots, &manifest, None);
+        assert_eq!(
+            next.target_files(&target, &store).unwrap()[1].digest,
+            *blake3::hash(b"second").as_bytes()
+        );
+    }
+
+    #[test]
     fn linked_plan_observations_belong_to_one_unit_and_root() {
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path();
@@ -14162,6 +14377,7 @@ name = "unrelated"
             produced_rmeta_name: "libdemo-abc.rmeta".into(),
             produced_stem: "libdemo-abc".into(),
             produced_rmeta_digest: None,
+            produced_rlib_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: fake_bin.clone(),
             rustc_stamp: program_stamp(&fake_bin).unwrap(),
@@ -14405,6 +14621,7 @@ name = "unrelated"
             produced_rmeta_name: "libdemo-0123456789abcdef.rmeta".into(),
             produced_stem: "libdemo-0123456789abcdef".into(),
             produced_rmeta_digest: Some(rmeta_digest),
+            produced_rlib_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: exe,
             rustc_stamp: exe_stamp,
@@ -14440,6 +14657,16 @@ name = "unrelated"
         let dec = CheckPlan::decode(&bin).unwrap();
         assert_eq!(dec.package_name, plan.package_name);
         assert_eq!(dec.produced_rmeta_digest, Some(rmeta_digest));
+        assert_eq!(dec.produced_rlib_digest, None);
+        let mut linked = plan.clone();
+        linked.is_metadata_only = false;
+        linked.produced_rlib_digest = Some([39; 32]);
+        linked.target_alias = Some([83; 32]);
+        linked.marker = crate::overlay::PackageMarker::Script;
+        let paired = CheckPlan::decode(&linked.encode().unwrap()).unwrap();
+        assert_eq!(paired.produced_rlib_digest, linked.produced_rlib_digest);
+        assert_eq!(paired.target_alias, linked.target_alias);
+        assert_eq!(paired.marker, linked.marker);
         assert_eq!(dec.captured_inc_mark, Some(*b"12345678"));
         assert_eq!(dec.state_recipe, Some([0x33; 32]));
         assert!(!dec.pinned);
@@ -15004,6 +15231,7 @@ exclude = ["crates/skipped"]
             produced_rmeta_name: "libapp.rmeta".into(),
             produced_stem: "libapp".into(),
             produced_rmeta_digest: None,
+            produced_rlib_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: PathBuf::from("clippy-driver"),
             rustc_stamp: [0; 4],
@@ -15315,6 +15543,7 @@ exclude = ["crates/skipped"]
             produced_rmeta_name: "libvdep-bbbb2222bbbb2222.rmeta".into(),
             produced_stem: "libvdep-bbbb2222bbbb2222".into(),
             produced_rmeta_digest: Some([0x22; 32]),
+            produced_rlib_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: fake_rustc.clone(),
             rustc_stamp: stamp,
@@ -15360,6 +15589,7 @@ exclude = ["crates/skipped"]
             produced_rmeta_name: "libapp-cccc3333cccc3333.rmeta".into(),
             produced_stem: "libapp-cccc3333cccc3333".into(),
             produced_rmeta_digest: Some([0x33; 32]),
+            produced_rlib_digest: None,
             profile_deps_rel: PathBuf::from("debug/deps"),
             program: fake_rustc,
             rustc_stamp: stamp,

@@ -50,8 +50,8 @@ use crate::diag::{
 use crate::direct_exec::{ExecTarget, ReadyExec, TestSelector};
 use crate::discovery::WorkspaceDiscovery;
 use crate::facts::{Facts, ParallelLinker};
-use crate::manifest::{Manifest, State};
-use crate::observe::{Report, Stamp};
+use crate::manifest::State;
+use crate::observe::Stamp;
 use crate::overlay::{DirectRecord, IncIdentity};
 use crate::roots::{self, PlanLocation, Root, Roots};
 use crate::scan::{self, Digest};
@@ -989,12 +989,12 @@ fn prepare_build_plan(
 pub fn prepare_unit_plan(
     job: &Job,
     store: &Store,
-    manifest: &Manifest,
-    report: Option<&Report>,
+    unit: &crate::diag::UnitInputs<'_>,
     recipe: &Digest,
     write: &mut crate::cas::PlanWrite,
     guards: Option<&mut crate::diag::UnitGuards<'_>>,
 ) {
+    let (manifest, report) = (unit.manifest, unit.report);
     let only_if_missing_or_stale = report.is_none();
     if job.scope != Scope::Unit
         || job.tool
@@ -1337,97 +1337,28 @@ pub fn prepare_unit_plan(
     // Record every file inside TARGET read by rustc OR its linker (`.rlib`,
     // `.rmeta`, `.so`, `.a`, `.o`, `OUT_DIR` files). Recorded even when not in
     // CAS so live-disk verification works for uncached build-script outputs.
-    let mut target_deps_map: BTreeMap<PathBuf, TargetDep> = BTreeMap::new();
-    if let Some(report) = report {
-        for (path, access) in &report.paths {
-            if !access.read {
-                continue;
-            }
-            let (r, rel) = job.roots.split(path);
-            if r != roots::TARGET {
-                continue;
-            }
-            if rel
-                .components()
-                .any(|c| c.as_os_str() == OsStr::new("incremental"))
-                || rel.extension() == Some(OsStr::new("d"))
-            {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                continue;
+    let Some(reads) = unit.target_files(&canon_target, store) else {
+        return;
+    };
+    let mut target_deps: Vec<_> = reads
+        .iter()
+        .filter(|file| file.path.extension() != Some(OsStr::new("d")))
+        .map(|file| {
+            let rlib_digest = if file.path.extension() == Some(OsStr::new("rlib")) {
+                recorded_rlib_digest(&canon_target.join(file.path), &file.digest, stamps)
+            } else {
+                None
             };
-            if !meta.is_file() {
-                continue;
+            TargetDep {
+                rel_path: file.path.to_owned(),
+                digest: file.digest,
+                rlib_digest,
+                size: file.size,
+                mode: file.mode,
             }
-            // Direct compilers consume literal bytes. A manifest input
-            // can instead be a relocated digest or a normalized archive.
-            let raw_digest = access
-                .stamp
-                .and_then(|stamp| stamps.get(&stamp))
-                .or_else(|| {
-                    let live = Stamp::of(&meta);
-                    if access
-                        .stamp
-                        .is_some_and(|stamp| !stamp.same_contents(&live))
-                    {
-                        return None;
-                    }
-                    digest_stamped_file(path, live, stamps)
-                });
-            let Some(digest) = raw_digest else {
-                continue;
-            };
-            let rlib_digest = recorded_rlib_digest(path, &digest, stamps);
-            target_deps_map.insert(
-                rel.to_path_buf(),
-                TargetDep {
-                    rel_path: rel.to_path_buf(),
-                    digest,
-                    rlib_digest,
-                    size: meta.len(),
-                    mode: meta.mode() & 0o777,
-                },
-            );
-        }
-    } else {
-        for inp in &manifest.inputs {
-            if inp.root != roots::TARGET
-                || inp
-                    .path
-                    .components()
-                    .any(|c| c.as_os_str() == OsStr::new("incremental"))
-                || inp.path.extension() == Some(OsStr::new("d"))
-            {
-                continue;
-            }
-            let State::File(..) = inp.state else {
-                continue;
-            };
-            let full = canon_target.join(&inp.path);
-            let Ok(meta) = fs::symlink_metadata(&full) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let raw_digest = digest_stamped_file(&full, Stamp::of(&meta), stamps);
-            let Some(digest) = raw_digest else {
-                continue;
-            };
-            let rlib_digest = recorded_rlib_digest(&full, &digest, stamps);
-            target_deps_map.insert(
-                inp.path.clone(),
-                TargetDep {
-                    rel_path: inp.path.clone(),
-                    digest,
-                    rlib_digest,
-                    size: meta.len(),
-                    mode: meta.mode() & 0o777,
-                },
-            );
-        }
-    }
+        })
+        .collect();
+    target_deps.dedup_by(|a, b| a.rel_path == b.rel_path);
 
     let bs_meta = out_dir_rel
         .as_deref()
@@ -1550,7 +1481,7 @@ pub fn prepare_unit_plan(
         out_dir_rel,
         sources,
         externs,
-        target_deps: target_deps_map.into_values().collect(),
+        target_deps,
         guard_files,
         external_guards,
         watched_env,

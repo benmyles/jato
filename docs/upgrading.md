@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Checking linked dependencies in 0.22.177
+
+A direct diagnostic using an old library archive beside current metadata could accept a removed API or reject the current one. Jato now checks a linked archive against the output of the compilation that supplied the metadata. An older plan can still supply metadata. When the archive lacks proof, Jato checks the dependency again.
+
+The first direct diagnostic after upgrading can take longer as Jato replaces older verdicts and diagnostic metadata. Compiler and whole-build results remain available. If a partial target restore may have replaced individual archives, repeat any affected direct diagnostics. No target cleanup is needed.
+
 ## Rust archives in 0.22.176
 
 Earlier versions could pair the raw checksum of a Rust archive with the session-independent checksum of a file that replaced it during recording. Jato learns fresh direct test plans and compiled test units. The first focused test can go through Cargo. Keep your existing compiler cache and target directory.

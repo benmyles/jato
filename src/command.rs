@@ -108,8 +108,9 @@ pub(crate) const DIAG_EXTERN_EPOCH: u32 = 63;
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
-/// Direct results keep checked metadata with a separate diagnostic byte stream.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 14;
+/// Retire results made before linked externs were verified against the
+/// producer's archive as well as its separate metadata.
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 15;
 /// Raw and session-independent archive digests identify the same bytes.
 pub(crate) const DIRECT_UNIT_EPOCH: u32 = 15;
 /// Observed Cargo membership and targets for direct diagnostics.
@@ -1482,24 +1483,9 @@ fn prepare_unit_plans(
     let mut check = crate::cas::PlanWrite::default();
     let mut build = crate::cas::PlanWrite::default();
     let mut guards = crate::diag::UnitGuards::new(job);
-    crate::diag::prepare_unit_plan(
-        job,
-        store,
-        manifest,
-        report,
-        recipe,
-        &mut check,
-        guards.as_mut(),
-    );
-    crate::direct_test::prepare_unit_plan(
-        job,
-        store,
-        manifest,
-        report,
-        recipe,
-        &mut build,
-        guards.as_mut(),
-    );
+    let unit = crate::diag::UnitInputs::new(&job.roots, manifest, report);
+    crate::diag::prepare_unit_plan(job, store, &unit, recipe, &mut check, guards.as_mut());
+    crate::direct_test::prepare_unit_plan(job, store, &unit, recipe, &mut build, guards.as_mut());
     [check, build]
 }
 

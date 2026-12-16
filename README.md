@@ -92,8 +92,9 @@ A focused check can reuse a workspace check across a required dependency with `d
 
 Direct tests can reuse an incremental Rust library across compiler sessions. Jato first checks that the digest which ignores the session suffix came from the exact bytes of that library. Replacing an archive while Jato records it cannot substitute the replacement’s digest.
 
-When a linked compilation supplies both diagnostic and test plans, Jato can check a file once for both. Each plan compares the observation with its own expected value.
+When a linked compilation supplies both diagnostic and test plans, Jato reads and sorts the target dependencies once. Each plan still checks which observations it can use. The next compilation starts with fresh observations.
 On a workspace check, `jato diag` verifies compiler options before importing saved state and groups small updates to the shared index.
+During a diagnostic check, Jato groups each crate’s inputs by producer. When crates share a dependency, it checks the live file once per producer and compares it with each crate’s recorded input.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use.
 A burst of hits on direct diagnostics and test compilations can share a last-use timestamp for up to ten seconds. That timestamp only affects cleanup.
 When staging files for a direct check or test, Jato copies files through 64 KiB by value and tries cloning larger files on supported filesystems.
