@@ -40832,3 +40832,61 @@ fn main() {
     let lines = fs::read_to_string(&log).unwrap();
     assert!(lines.contains("scripts_with_changed_inputs=2"), "{lines}");
 }
+
+#[test]
+fn many_observed_sources_keep_backdated_edits_in_tests_and_diagnostics() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let lib = p.root.join("leaf/src");
+    let mut code = String::from(
+        r#"const _: [(); 1] = [(); include_bytes!("values/0639").len()]; pub fn value()->usize { ["#,
+    );
+    for i in 0..640 {
+        write(lib.join(format!("values/{i:04}")), "a");
+        code.push_str(&format!(r#"include_bytes!("values/{i:04}")[0],"#));
+    }
+    code.push_str("].iter().filter(|&&b|b!=b'a').count() }");
+    write(lib.join("lib.rs"), &code);
+    write(
+        p.root.join("src/main.rs"),
+        "fn main() { let _:usize=leaf::value(); } #[test] fn changed(){assert_eq!(leaf::value(),0);}",
+    );
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-p", "app", "--bin", "app"]);
+        output_retry_etxtbsy(&mut cmd)
+    };
+    let diag = || output_retry_etxtbsy(p.command().args(["diag", "--no-fallback", "src/main.rs"]));
+    assert!(run().status.success());
+    success(p.command().args(["check", "-q"]));
+    assert!(diag().status.success());
+    assert!(run().status.success());
+    let last = lib.join("values/0639");
+    let time = fs::metadata(&last).unwrap().modified().unwrap();
+    let edit = |bytes: &str| {
+        write(&last, bytes);
+        fs::File::open(&last).unwrap().set_modified(time).unwrap();
+    };
+    edit("b");
+    let failed = run();
+    assert_eq!(failed.status.code(), Some(101), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stdout).contains("changed ... FAILED"),
+        "{failed:?}"
+    );
+    edit("");
+    let broken = diag();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&broken.stdout),
+        String::from_utf8_lossy(&broken.stderr)
+    );
+    assert_eq!(broken.status.code(), Some(1), "{text}");
+    assert!(text.contains("E0308"), "{text}");
+    edit("a");
+    assert!(diag().status.success());
+    assert!(run().status.success());
+}

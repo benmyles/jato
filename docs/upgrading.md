@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Checking crates with many source files in 0.22.209
+
+Diagnostics and focused tests can use up to six readers to check file metadata. They still report the first mismatched input in the original order. Existing plans and cache entries remain usable.
+
 ## Large binary path checks in 0.22.208
 
 Jato can scan large outputs in parallel while verifying their contents. File digests, location requirements and cache records keep their previous meaning.

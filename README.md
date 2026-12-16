@@ -135,7 +135,7 @@ When you undo a broken edit, `jato diag` and `jato diag --clippy` can use the la
 After a test is relinked, `jato diag` can reuse its verified diagnostics even if the compiler saw a previous executable with the same name. Jato checks that file separately from library metadata. The same check lets a direct `jato test` reuse the linked program on the next run of an edited test. If you collect timings with `JATO_LOG`, keep its value constant. An edit can read it with `env!` just like any other caller variable. When you set a workspace compiler wrapper, Cargo handles the test and diagnostic commands so the wrapper receives the compiler first.
 
 During a diagnostic check, Jato groups each crate’s inputs by producer. When crates share a dependency, it checks the live file once per producer and compares it with each crate’s recorded input.
-If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use.
+If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use. For a crate with hundreds of source files, diagnostics and focused tests check file attributes and cached content digests in parallel. An unsaved edit still takes precedence over the file on disk.
 A burst of hits on direct diagnostics and test compilations can share a last-use timestamp for up to ten seconds. That timestamp only affects cleanup.
 When staging files for a direct check or test, Jato copies files through 64 KiB by value and tries cloning larger files on supported filesystems.
 

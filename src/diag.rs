@@ -286,11 +286,11 @@ pub(crate) struct GuardFile {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct SourceEntry {
-    /// Workspace-relative `.rs` file path.
-    rel_path: PathBuf,
+pub(crate) struct SourceEntry {
+    /// Workspace-relative path of a source or included file.
+    pub(crate) rel_path: PathBuf,
     /// BLAKE3 digest at capture time (for upstream dirty detection).
-    digest: Digest,
+    pub(crate) digest: Digest,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2006,6 +2006,19 @@ impl CompilerInputs {
 /// Structural guards retain the names the compiler enumerated, including
 /// the empty set, and probes whose success would change macro expansion.
 impl GuardFile {
+    fn matches_live(&self, actual: io::Result<Option<Digest>>, relocated: bool) -> bool {
+        let Ok(cur) = actual else {
+            return false;
+        };
+        // A fresh sibling worktree can lack a gitignored Cargo.lock.
+        cur == self.digest
+            || (relocated
+                && self.check == GuardCheck::Contents
+                && self.rel_path == Path::new("Cargo.lock")
+                && self.digest.is_some()
+                && cur.is_none())
+    }
+
     // A macro can inspect a name with symlink_metadata before following
     // it. Distinguish a link to unchanged bytes, and even a dangling link,
     // from an ordinary file or a missing name.
@@ -2065,7 +2078,7 @@ impl GuardFile {
         &self,
         path: &Path,
         stamps: &crate::stamps::StampCache,
-        sources: Option<&mut SourceDigests>,
+        source: Option<&mut Option<Digest>>,
     ) -> io::Result<Option<Digest>> {
         let meta = match self.check {
             GuardCheck::Link => {
@@ -2084,12 +2097,12 @@ impl GuardFile {
         // the exact stamp a second metadata call would provide. Keep
         // only cached bytes here. A cache miss still needs the usual
         // race-checked read, if this plan survives the other guards.
-        if let Some(cache) = sources
+        if let Some(slot) = source
             && let Ok(file) = &meta
             && file.is_file()
             && let Some(digest) = stamps.get(&Stamp::of(file))
         {
-            cache.remember(self.rel_path.as_os_str(), Some(digest));
+            *slot = Some(digest);
         }
         self.referent(path, meta, stamps)
     }
@@ -2302,10 +2315,13 @@ pub(crate) fn observed_plan_guards(
             };
             let guard = GuardFile::observation(&input.path, check, digest, input.link.as_deref());
             let current = match shared.as_deref_mut() {
-                Some(g) => {
-                    g.shared
-                        .current_named(&guard, work, store.stamps(), guard.rel_path.as_os_str())
-                }
+                Some(g) => g.shared.current_named(
+                    &guard,
+                    work,
+                    store.stamps(),
+                    guard.rel_path.as_os_str(),
+                    None,
+                ),
                 None => guard.current(&work.join(&input.path), store.stamps()),
             };
             if current.map_err(|_| "guard_unreadable")? != guard.digest {
@@ -6767,6 +6783,64 @@ pub(crate) struct SharedGuards {
     name_bytes: usize,
 }
 
+// Plans can have many thousands of source files. Keep one bounded
+// batch in flight. The caller can repeat the serial check if readers
+// are unavailable. A missing slice never counts as a successful read.
+const PLAN_BATCH: usize = 4096;
+const MIN_BATCH: usize = 512;
+
+fn read_plan_batch<T: Sync, R: Send>(
+    items: &[T],
+    needed: impl Fn(&T) -> bool,
+    inspect: impl Fn(&T) -> R + Sync,
+) -> Vec<(usize, R)> {
+    if items.len() < MIN_BATCH {
+        return Vec::new();
+    }
+    let pending: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| needed(item))
+        .collect();
+    if pending.len() < MIN_BATCH {
+        return Vec::new();
+    }
+    let readers = thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(6)
+        .min(pending.len() / 256);
+    if readers < 2 {
+        return Vec::new();
+    }
+    let read = |chunk: &[(usize, &T)]| {
+        chunk
+            .iter()
+            .map(|&(i, item)| (i, inspect(item)))
+            .collect::<Vec<_>>()
+    };
+    thread::scope(|scope| {
+        let mut chunks = pending.chunks(pending.len().div_ceil(readers));
+        let last = chunks.next_back()?;
+        let handles = chunks
+            .filter_map(|chunk| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || read(chunk))
+                    .ok()
+            })
+            .collect();
+        let tail = read(last);
+        let mut values = crate::parallel::join_chunks(handles)?;
+        values.extend(tail);
+        (values.len() == pending.len()).then_some(values)
+    })
+    .unwrap_or_default()
+}
+
+struct AttributeRead {
+    value: io::Result<Option<Digest>>,
+    source: Option<Digest>,
+}
+
 impl SharedGuards {
     const MAX_NAMES: usize = 4096;
     const MAX_NAME_BYTES: usize = 1 << 20;
@@ -6847,6 +6921,51 @@ impl SharedGuards {
         }
     }
 
+    // Use lookahead only for metadata. Reads of directories, contents
+    // and executable paths still wait for all preceding checks. Consume
+    // results in plan order, including the very first failing input.
+    pub(crate) fn first_changed(
+        &mut self,
+        guards: &[GuardFile],
+        root: &Path,
+        stamps: &crate::stamps::StampCache,
+        relocated: bool,
+    ) -> Option<usize> {
+        for (batch, chunk) in guards.chunks(PLAN_BATCH).enumerate() {
+            let mut reads = read_plan_batch(
+                chunk,
+                |g| {
+                    let name = g.rel_path.as_os_str();
+                    g.check == GuardCheck::Attributes
+                        && !self.attributes.contains_key(name)
+                        && memchr::memmem::find(name.as_bytes(), b"/../").is_none()
+                },
+                |guard| {
+                    let mut source = None;
+                    let value = guard.current_and_source(
+                        &root.join(&guard.rel_path),
+                        stamps,
+                        self.cache_source_stamps.then_some(&mut source),
+                    );
+                    AttributeRead { value, source }
+                },
+            )
+            .into_iter()
+            .peekable();
+            for (i, guard) in chunk.iter().enumerate() {
+                let actual = if let Some((_, read)) = reads.next_if(|(at, _)| *at == i) {
+                    self.current_named(guard, root, stamps, guard.rel_path.as_os_str(), Some(read))
+                } else {
+                    self.current(guard, root, stamps)
+                };
+                if !guard.matches_live(actual, relocated) {
+                    return Some(batch * PLAN_BATCH + i);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn current(
         &mut self,
         guard: &GuardFile,
@@ -6860,7 +6979,7 @@ impl SharedGuards {
             GuardCheck::Program | GuardCheck::Update => path,
             _ => self.key(root, path),
         };
-        self.current_named(guard, root, stamps, name)
+        self.current_named(guard, root, stamps, name, None)
     }
 
     fn current_named(
@@ -6869,6 +6988,7 @@ impl SharedGuards {
         root: &Path,
         stamps: &crate::stamps::StampCache,
         name: &OsStr,
+        read: Option<AttributeRead>,
     ) -> io::Result<Option<Digest>> {
         let count = self.contents.len()
             + self.observed_files.len()
@@ -6897,11 +7017,21 @@ impl SharedGuards {
             && guard.check == GuardCheck::Attributes
             && name == guard.rel_path.as_os_str()
             && self.sources.has_room(name);
-        let actual = guard.current_and_source(
-            &root.join(&guard.rel_path),
-            stamps,
-            copy_source.then_some(&mut self.sources),
-        )?;
+
+        let mut source = None;
+        let actual = if let Some(read) = read {
+            source = read.source;
+            read.value?
+        } else {
+            guard.current_and_source(
+                &root.join(&guard.rel_path),
+                stamps,
+                copy_source.then_some(&mut source),
+            )?
+        };
+        if copy_source && source.is_some() {
+            self.sources.remember(name, source);
+        }
         // Bound both the table and the path storage. Oversize loads still
         // check each uncached guard, and retain hits up to the bound.
         if count < Self::MAX_NAMES && name.len() <= Self::MAX_NAME_BYTES - self.name_bytes {
@@ -7009,29 +7139,17 @@ fn plan_guard_failure(
     if plan.cargo_env != current {
         return Some(GuardFailure::CargoEnvironment);
     }
-    // 2. Verify structural workspace/package files unchanged via lock-free stamps.
-    for (index, guard) in plan.guard_files.iter().enumerate() {
-        let current = match &mut shared {
-            Some(cache) => cache.current(guard, workspace_root, stamps),
-            None => guard.current(&workspace_root.join(&guard.rel_path), stamps),
-        };
-        let Ok(cur) = current else {
-            return Some(GuardFailure::Input(index));
-        };
-        if cur != guard.digest {
-            // In library repos where `Cargo.lock` is gitignored, a fresh sibling
-            // worktree won't have `Cargo.lock` on disk yet even though every
-            // `Cargo.toml` matches identically.
-            if relocated
-                && guard.check == GuardCheck::Contents
-                && guard.rel_path == Path::new("Cargo.lock")
-                && guard.digest.is_some()
-                && cur.is_none()
-            {
-                continue;
-            }
-            return Some(GuardFailure::Input(index));
-        }
+    let changed = match shared {
+        Some(cache) => cache.first_changed(&plan.guard_files, workspace_root, stamps, relocated),
+        None => plan.guard_files.iter().position(|guard| {
+            !guard.matches_live(
+                guard.current(&workspace_root.join(&guard.rel_path), stamps),
+                relocated,
+            )
+        }),
+    };
+    if let Some(index) = changed {
+        return Some(GuardFailure::Input(index));
     }
     (!crate::overlay::has_overrides(&plan.required_overrides)
         || !watched_env_valid(&plan.watched_env, &plan.env))
@@ -7342,7 +7460,7 @@ fn refresh_fresh_plans(
 /// source. Filling the guard cache must not cost a second stat of every
 /// remaining source. Once either bound is reached, just read as usual.
 #[derive(Default)]
-struct SourceDigests {
+pub(crate) struct SourceDigests {
     values: HashMap<OsString, Option<Digest>>,
     bytes: usize,
 }
@@ -7369,19 +7487,13 @@ fn plan_sources_changed_cached(
     editor_buffers: &BTreeMap<PathBuf, String>,
     cache: &mut SourceDigests,
 ) -> bool {
-    for src in &plan.sources {
-        let cur = if let Some(&hit) = cache.values.get(src.rel_path.as_os_str()) {
-            hit
-        } else {
-            let d = live_file_digest(workspace_root, &src.rel_path, stamps, editor_buffers);
-            cache.remember(src.rel_path.as_os_str(), d);
-            d
-        };
-        if cur != Some(src.digest) {
-            return true;
-        }
-    }
-    false
+    sources_changed(
+        &plan.sources,
+        workspace_root,
+        stamps,
+        editor_buffers,
+        Some(cache),
+    )
 }
 
 fn plan_sources_changed(
@@ -7390,16 +7502,59 @@ fn plan_sources_changed(
     stamps: &crate::stamps::StampCache,
     editor_buffers: &BTreeMap<PathBuf, String>,
 ) -> bool {
-    for src in &plan.sources {
-        let full = workspace_root.join(&src.rel_path);
-        if let Some(buf) = editor_buffers.get(&full) {
-            if blake3::hash(buf.as_bytes()).as_bytes() != &src.digest {
+    sources_changed(&plan.sources, workspace_root, stamps, editor_buffers, None)
+}
+
+// A fresh selection must still check its own sources even if the same
+// plan just competed for a slot. Share only within the caller's pass.
+// Batch metadata reads and stamp hits. Leave cold file reads and edits
+// in order and stop at the first difference.
+pub(crate) fn sources_changed(
+    sources: &[SourceEntry],
+    workspace_root: &Path,
+    stamps: &crate::stamps::StampCache,
+    editor_buffers: &BTreeMap<PathBuf, String>,
+    mut cache: Option<&mut SourceDigests>,
+) -> bool {
+    for chunk in sources.chunks(PLAN_BATCH) {
+        let mut reads = read_plan_batch(
+            chunk,
+            |src| {
+                !cache
+                    .as_ref()
+                    .is_some_and(|c| c.values.contains_key(src.rel_path.as_os_str()))
+            },
+            |src| {
+                let path = workspace_root.join(&src.rel_path);
+                if editor_buffers.contains_key(&path) {
+                    return None;
+                }
+                let meta = fs::metadata(path).ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                stamps.get(&Stamp::of(&meta))
+            },
+        )
+        .into_iter()
+        .peekable();
+        for (i, src) in chunk.iter().enumerate() {
+            let name = src.rel_path.as_os_str();
+            let prefetched = reads.next_if(|(at, _)| *at == i).and_then(|(_, d)| d);
+            let cur = if let Some(&d) = cache.as_ref().and_then(|c| c.values.get(name)) {
+                d
+            } else {
+                let d = prefetched.or_else(|| {
+                    live_file_digest(workspace_root, &src.rel_path, stamps, editor_buffers)
+                });
+                if let Some(c) = cache.as_mut() {
+                    c.remember(name, d);
+                }
+                d
+            };
+            if cur != Some(src.digest) {
                 return true;
             }
-            continue;
-        }
-        if digest_file_fast(&full, stamps) != Some(src.digest) {
-            return true;
         }
     }
     false
@@ -14064,6 +14219,101 @@ name = "unrelated"
             let program = resolve_program_path(OsStr::new(spelling), tmp.path(), &env);
             assert_eq!(Command::new(program).output().unwrap().stdout, b"rustc\n");
         }
+    }
+
+    #[test]
+    fn batched_attributes_keep_the_first_failure_and_only_checked_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = Store::at(root.join("store")).unwrap();
+        let stamps = store.stamps();
+        let mut guards = Vec::new();
+        for i in 0..MIN_BATCH + 19 {
+            let name = PathBuf::from(format!("{i}.rs"));
+            let path = root.join(&name);
+            fs::write(&path, "x").unwrap();
+            let mut guard = GuardFile {
+                rel_path: name,
+                check: GuardCheck::Attributes,
+                digest: None,
+            };
+            guard.digest = guard.current(&path, stamps).unwrap();
+            guards.push(guard);
+        }
+        let later = &guards[MIN_BATCH].rel_path;
+        let path = root.join(later);
+        crate::stamps::wait_for_stable_stamp(&path);
+        let digest = digest_file_fast(&path, stamps).unwrap();
+        let verify = |cache: &mut SharedGuards| cache.first_changed(&guards, &root, stamps, false);
+        let mut editor = SharedGuards::default();
+        assert_eq!(verify(&mut editor), None);
+        assert!(editor.sources.values.is_empty());
+
+        let first = root.join(&guards[51].rel_path);
+        fs::hard_link(&first, root.join("new-link")).unwrap();
+        fs::remove_file(root.join(&guards[MIN_BATCH + 2].rel_path)).unwrap();
+        let mut disk = SharedGuards::on_disk();
+        assert_eq!(verify(&mut disk), Some(51));
+        assert!(!disk.sources.values.contains_key(later.as_os_str()));
+        assert!(!disk.attributes.contains_key(later.as_os_str()));
+        fs::remove_file(root.join("new-link")).unwrap();
+        let mut disk = SharedGuards::on_disk();
+        assert_eq!(verify(&mut disk), Some(MIN_BATCH + 2));
+        assert_eq!(
+            disk.sources.values.get(later.as_os_str()),
+            Some(&Some(digest))
+        );
+    }
+
+    #[test]
+    fn batched_source_digests_keep_editor_changes_and_exact_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = Store::at(root.join("store")).unwrap();
+        let stamps = store.stamps();
+        let path = root.join("first");
+        fs::write(&path, "saved").unwrap();
+        crate::stamps::wait_for_stable_stamp(&path);
+        let digest = digest_file_fast(&path, stamps).unwrap();
+        let mut sources = vec![
+            SourceEntry {
+                rel_path: "first".into(),
+                digest
+            };
+            PLAN_BATCH + MIN_BATCH
+        ];
+        let mut cache = SourceDigests::default();
+        assert!(!sources_changed(
+            &sources,
+            &root,
+            stamps,
+            &BTreeMap::new(),
+            Some(&mut cache)
+        ));
+        // Path equality can ignore a trailing slash. A file probe cannot.
+        sources[PLAN_BATCH + 1].rel_path.push("");
+        assert!(sources_changed(
+            &sources,
+            &root,
+            stamps,
+            &BTreeMap::new(),
+            Some(&mut cache)
+        ));
+        sources[PLAN_BATCH + 1].rel_path = "first".into();
+        let editor = BTreeMap::from([(path, "unsaved".into())]);
+        assert!(sources_changed(&sources, &root, stamps, &editor, None));
+        let edit = *blake3::hash(b"unsaved").as_bytes();
+        for src in &mut sources {
+            src.digest = edit;
+        }
+        assert!(!sources_changed(&sources, &root, stamps, &editor, None));
+        assert!(sources_changed(
+            &sources,
+            &root,
+            stamps,
+            &BTreeMap::new(),
+            None
+        ));
     }
 
     #[test]

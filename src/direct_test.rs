@@ -41,8 +41,8 @@
 use crate::cas::Store;
 use crate::command::{Job, Scope, is_clippy_program, log};
 use crate::diag::{
-    CompilerInputs, GuardCheck, GuardFile, artifact_crate_name, capture_unit_inc_mark,
-    digest_file_fast, digest_stamped_file, discover_local_repo_crates,
+    CompilerInputs, GuardCheck, GuardFile, SourceDigests, SourceEntry, artifact_crate_name,
+    capture_unit_inc_mark, digest_file_fast, digest_stamped_file, discover_local_repo_crates,
     extract_target_rel_from_search_arg, finalize_staged_inc_session, newest_completed_session,
     now_secs, observed_plan_guards, parse_build_script_output, parse_depfile_sources,
     profile_dir_of, program_stamp, resolve_program_path, resolve_target_dir, write_atomic_bytes,
@@ -114,12 +114,6 @@ struct TargetDep {
     rlib_digest: Option<Digest>,
     size: u64,
     mode: u32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct SourceEntry {
-    rel_path: PathBuf,
-    digest: Digest,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2243,21 +2237,8 @@ fn check_plan_guards(
     if shared.compiler_stamp(&plan.program) != Some(plan.rustc_stamp) {
         return Err(PlanMismatch::Compiler);
     }
-    for (i, guard) in plan.guard_files.iter().enumerate() {
-        let Ok(cur) = shared.current(guard, workspace_root, stamps) else {
-            return Err(PlanMismatch::Input(i));
-        };
-        if cur != guard.digest {
-            if relocated
-                && guard.check == GuardCheck::Contents
-                && guard.rel_path == Path::new("Cargo.lock")
-                && guard.digest.is_some()
-                && cur.is_none()
-            {
-                continue;
-            }
-            return Err(PlanMismatch::Input(i));
-        }
+    if let Some(i) = shared.first_changed(&plan.guard_files, workspace_root, stamps, relocated) {
+        return Err(PlanMismatch::Input(i));
     }
     for guard in &plan.external_guards {
         if digest_file_fast(&guard.rel_path, stamps) != guard.digest {
@@ -2276,17 +2257,15 @@ fn plan_sources_changed_cached(
     plan: &BuildPlan,
     workspace_root: &Path,
     stamps: &crate::stamps::StampCache,
-    cache: &mut HashMap<PathBuf, Option<Digest>>,
+    cache: &mut SourceDigests,
 ) -> bool {
-    for src in &plan.sources {
-        let cur = *cache
-            .entry(src.rel_path.clone())
-            .or_insert_with(|| digest_file_fast(&workspace_root.join(&src.rel_path), stamps));
-        if cur != Some(src.digest) {
-            return true;
-        }
-    }
-    false
+    crate::diag::sources_changed(
+        &plan.sources,
+        workspace_root,
+        stamps,
+        &BTreeMap::new(),
+        Some(cache),
+    )
 }
 
 struct LoadedBuildPlan {
@@ -2419,7 +2398,7 @@ fn load_workspace_build_plans(
             .and_modify(|seen| *seen = true)
             .or_insert(false);
     }
-    let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
+    let mut live_src_cache = SourceDigests::default();
     let mut best: HashMap<_, LoadedBuildPlan> = HashMap::new();
     let mut shared = crate::diag::SharedGuards::default();
     let location = PlanLocation::new(workspace_root, Root::target(effective_target).as_ref());
@@ -3574,7 +3553,7 @@ fn verified_external_library(
     )
     .is_err()
         || plan.sources.is_empty()
-        || plan_sources_changed_cached(&plan, dir, stamps, &mut HashMap::new())
+        || plan_sources_changed_cached(&plan, dir, stamps, &mut SourceDigests::default())
     {
         return None;
     }
@@ -4439,7 +4418,7 @@ pub fn try_run_direct_test(
     let mut expected_cas_ws_deps: HashMap<PathBuf, (Digest, u64, u32, Option<Digest>)> =
         HashMap::new();
     let mut clean_resolved_digests: HashMap<PathBuf, Digest> = HashMap::new();
-    let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
+    let mut live_src_cache = SourceDigests::default();
 
     for &idx in &closure {
         let p = &mut plans[idx];

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Keep source spelling, unsaved changes and the first failing attribute check across parallel readers. Test a file included by a library after restoring its timestamp.
+- [ ] Compare clean and edited diagnostic verdict checks when the selected crate itself includes thousands of files.
+
 - [x] Scan large outputs for embedded paths using the same bytes as the digest. Place a checkout path across a split, repeat the original build and verify two copies, including an escaped path.
 - [ ] Compare the CPU cost and time to return with several simultaneous large links. Measure when competing reads are better left serial.
 
@@ -38,7 +41,7 @@
 - [ ] Measure file diagnostics in a worktree without a previous test executable and with a large number of related local crates.
 
 - [x] Record source paths with binary digests in linked plans. Skip the redundant workspace plan read on a fresh compilation and preserve enrichment on a hit.
-- [ ] Measure the cost of checking thousands of local source files on a clean focused test repeat.
+- [x] Measure the cost of checking thousands of local source files on a clean focused test repeat.
 
 - [x] Reuse the kernel observer’s name buffer and keep link probes through hidden directories, dot components and parents across page boundaries.
 - [ ] Separate time waiting for kernel notifications from time checking each path on a large workspace link.

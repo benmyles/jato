@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.209
+
+Check file attributes and source stamps in batches of up to 4,096. Read uncached contents in order and ignore speculative results past the first change. Share one bounded table of exact source names per pass with the same checks for tests and diagnostics. A 640-file library exercised a backdated edit, failed test, type error and repair. Nine Cargo cases passed in each configuration.
+
+In the loop project with one library and 4,096 included files, warm diagnostics took 20.5 ms, down from 40.9, and a direct test took 21.1 ms, down from 43.3. With 12,288 files the medians were 54 vs 137 ms and 43 vs 106 ms. CPU time in the larger case rose from 136 to 146 ms for diagnostics and 105 to 107 ms for tests. With 32 files both commands stayed below 8 ms. Used 12 alternating pairs after four warm-ups per case, isolated Git projects, test result caching off, Rust 1.100.1 dev with two jobs, optimized Jato, 64-thread x86-64 EPYC 9354, Linux 7.3.4, Btrfs and load 5–13.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 483 unit tests, 565 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.208
 
 Parallel readers carry the first and last bytes of their ranges. Join those pieces before applying the location guard, including unequal splits and partial blocks. A build script placed its checkout path across the middle of a 32 MiB binary. Verified the warm hit and the bytes at both new locations. Eight Cargo cases passed per configuration.
