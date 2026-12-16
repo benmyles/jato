@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.190
+
+Three parallel build scripts opened the same Zig indexes for update. Jato reserved three reads per open even when the whole build needed only one final check of each path. Reserve each attempted read separately for files larger than 4 KiB. Include failed attempts and keep the minimum charge on the initial check. Every result still requires the original digest and a new comparison.
+
+In three trials per version, primed Zig 0.16.0 with Cargo before building in an empty target and private Jato cache in each Git clone. Each script built aws-lc-sys 0.46.0 for x86_64 and aarch64 musl. After `test --lib --no-run`, the two test invocations previously took 41.5 s and 40.6 s at the median. Repeated compilation changed the scripts’ answers about whether a directory existed. The new build kept the original answers in all three clones. Median times were 284 ms and 101 ms. Each run reserved 25,426,803 of 33,554,432 bytes. Used optimized Jato, nightly Rust 2026-11-14, three jobs, dev without debug info, nested release at opt-level 1, no incremental compilation or test caching, EPYC 9354 with 64 logical CPUs, Linux 7.3.4, Btrfs and load 10–45.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 471 unit tests, 539 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.189
 
 A file check after building 28 packages could still report a missing test harness. Setting the dev and test debug levels to zero caused the test build to skip every diagnostic plan. Accept an explicit match for this one setting and retain the checks on other profile overrides, Cargo configuration and panic strategy.

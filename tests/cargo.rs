@@ -5908,6 +5908,85 @@ fn retry_cleanup_never_follows_a_build_script_outside_the_target() {
 }
 
 #[test]
+fn sibling_scripts_share_the_final_check_for_each_unchanged_tool_index() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let indexes = p.temp.path().join("shared");
+    // Both scripts open 6 MiB worth of common indexes. The initial
+    // snapshots and each script's checks use 24 MiB. The whole build
+    // checks one file per path (6 MiB), once both scripts have finished.
+    let mut data = vec![b'A'; 64 * 1024];
+    fs::create_dir_all(&indexes).unwrap();
+    for i in 0..96 {
+        fs::write(indexes.join(i.to_string()), &data).unwrap();
+    }
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nleft={path='left'}\nright={path='right'}\n",
+    );
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main(){print!("{}:{}",left::TOTAL,right::TOTAL);}"#,
+    );
+    for name in ["left", "right"] {
+        let dir = p.root.join(name);
+        write(
+            dir.join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(
+            dir.join("src/lib.rs"),
+            r#"pub const TOTAL:&str=env!("TOTAL");"#,
+        );
+        write(
+            dir.join("build.rs"),
+            r#"use std::{env,fs,io::Read,path::PathBuf};
+fn main(){
+    let dir=PathBuf::from(env::var_os("INDEX_ROOT").unwrap());
+    println!("cargo:rerun-if-changed={}",dir.display());
+    let mut count=0;
+    for i in 0..96 {
+        let mut f=fs::OpenOptions::new().read(true).write(true).open(dir.join(i.to_string())).unwrap();
+        let mut byte=[0];
+        f.read_exact(&mut byte).unwrap();
+        count+=u32::from(byte[0]);
+    }
+    println!("cargo:rustc-env=TOTAL={count}");
+}"#,
+        );
+    }
+    let run = |expected| {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        success(
+            p.command()
+                .env("JATO_CACHE_SCRIPTS", "1")
+                .env("JATO_SEED", "0")
+                .env("INDEX_ROOT", &indexes)
+                .args(["build", "-j2"]),
+        );
+        let out = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(out.stdout, format!("{expected}:{expected}").as_bytes());
+    };
+    let base = 96 * 65;
+    run(base);
+    assert_eq!(p.count("script_stored"), 2, "{}", p.stats());
+    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    p.clean();
+    run(base);
+    assert_eq!(p.count("build_hit"), 1);
+    p.clean();
+    data[0] = b'B';
+    let last = indexes.join("95");
+    fs::write(&last, &data).unwrap();
+    make_old(&last);
+    run(base + 1);
+    assert_eq!(p.count("build_hit"), 1);
+    assert_eq!(p.count("build_stored"), 2);
+}
+
+#[test]
 fn a_large_native_build_verifies_every_small_index_opened_for_update() {
     if !observes() {
         return;

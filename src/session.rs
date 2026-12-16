@@ -3260,6 +3260,10 @@ fn supervise_once(
             command::Recording::Build(&parts),
         );
     }
+    if let Some(line) = predecessors.updates.metrics() {
+        crate::why::build_event(name, &line);
+        log(name, line);
+    }
     after.mark("publish_build");
     let ready_exec = parts.ready_exec.take();
     drop(parts);

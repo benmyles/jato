@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Shared native compiler indexes in 0.22.190
+
+Several nested builds can read the same compiler indexes. Jato now sets aside space for the final comparison of a larger index only when that check starts. The 32 MiB limit still covers the entire build. A changed file or an incomplete check still prevents reuse. Existing records remain usable.
+
 ## Matching profile settings in 0.22.189
 
 A linked unit test can provide a diagnostic plan when the only test override is `CARGO_PROFILE_TEST_DEBUG` and its value exactly matches `CARGO_PROFILE_DEV_DEBUG`. Other profile checks still apply. Existing cache entries remain usable. If the original build skipped the plan, a regular `jato diag` can learn it from Cargo.

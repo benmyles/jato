@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Measure the shared read budget on three nested Zig builds. Charge each large index check separately and test a same-size edit with an old timestamp.
+- [ ] Measure repeated small index checks on larger native builds. Separate the page minimum from bytes actually hashed before changing the limit.
+
 - [x] Retain unit-test diagnostic plans when the explicit test and dev debug levels match. Check unequal settings and an error confined to a unit test.
 - [ ] Measure how often other test overrides are identical to their inherited values. Verify package-specific settings before accepting any additional cases.
 

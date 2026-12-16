@@ -674,6 +674,9 @@ pub struct Report {
     /// the earlier digest here until the whole build is recorded. Only
     /// the supervisor captures these, never a wrapper sending a report.
     pub(crate) predecessors: HashMap<Stamp, Digest>,
+    /// Live reports use the supervisor's allowance. Like the original
+    /// digests this is never supplied by a wrapper across the wire.
+    pub(crate) update_budget: Option<Arc<crate::cas::UpdateBudget>>,
     /// Cargo can publish a compiler output under a second name, even
     /// when a script runs that Cargo. Only the live recorder uses these.
     pub(crate) cargo_links: HashSet<PathBuf>,
@@ -3438,6 +3441,15 @@ mod imp {
         }
     }
 
+    impl Report {
+        fn for_config(config: &Config) -> Self {
+            Self {
+                update_budget: config.predecessors.as_ref().map(|p| p.updates.clone()),
+                ..Self::default()
+            }
+        }
+    }
+
     impl State {
         fn new(config: Config, supervisor: Option<&str>, notes: Option<OwnedFd>) -> Self {
             Self {
@@ -3445,7 +3457,7 @@ mod imp {
                 nested_rechecks: Rechecks::default(),
                 supervisor: supervisor.map(|s| s.as_bytes().to_vec()),
                 whole: Tracker {
-                    report: Report::default(),
+                    report: Report::for_config(&config),
                     config,
                     buffer: Vec::new(),
                     caller: 0,
@@ -4052,7 +4064,7 @@ mod imp {
                 (
                     ScopeKind::Compiler,
                     Tracker {
-                        report: Report::default(),
+                        report: Report::for_config(&config),
                         config,
                         buffer: Vec::new(),
                         caller: 0,
@@ -4083,7 +4095,7 @@ mod imp {
                 (
                     ScopeKind::Script(under),
                     Tracker {
-                        report: Report::default(),
+                        report: Report::for_config(&config),
                         config,
                         buffer: Vec::new(),
                         caller: 0,

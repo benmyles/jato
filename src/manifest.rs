@@ -255,7 +255,10 @@ impl State {
             && crate::observe::file_mode(meta) == access.mode
             && std::os::unix::fs::MetadataExt::nlink(meta) == 1
             && updatable(path)
-            && crate::cas::after_update(store.stamps(), path, stamp) == Some(before)
+            && report
+                .update_budget
+                .as_ref()?
+                .verify(store.stamps(), path, stamp, before)
             && fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == stamp))
         .then_some(Self::Update(before, access.mode, access.links))
     }

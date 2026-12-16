@@ -16,7 +16,7 @@ If an object is missing before that restore starts, Jato checks for another usab
 
 For builds that read thousands of files, Jato classifies each observed path once. It reuses that classification when checking inputs in parallel and when writing the final record.
 
-Jato can verify up to 32 MiB of reads per build for small files opened for update, such as Zig’s native compiler indexes. Each file must be at most 128 KiB and stay unchanged.
+Jato can verify up to 32 MiB of reads per build for small files opened for update, such as Zig’s native compiler indexes. Each file must be at most 128 KiB and stay unchanged. Build scripts share the allowance. For files larger than 4 KiB, Jato charges for each read it attempts, including the final comparison. `jato why` reports the reserved bytes and any checks declined for lack of room.
 
 If a build script examines an archive before replacing it, Jato can keep unrelated compilations and let that script see the current file. A changed archive still invalidates the steps that read it. When switching from check to Clippy with `--no-deps`, Jato can keep verified rustc dependencies and still recheck which packages need linting. If Cargo rebuilds a library and skips a test that used its old contents, Jato can record the new build and leave the old test executable on disk. When using a previous build to start an empty target, Jato leaves a file absent if a build script checked for it before creating it. A partial restore cannot replace an unexpected file at a path the script originally found missing.
 

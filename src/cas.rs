@@ -3899,6 +3899,72 @@ struct OutputSnapshots {
     nanos: std::sync::atomic::AtomicU64,
 }
 
+/// Script and whole-build reports share one allowance for reading
+/// files opened for update. A path can appear in many script reports
+/// but is checked only once in the final build. A script that cannot
+/// be recorded may never need its own check.
+#[derive(Debug)]
+pub(crate) struct UpdateBudget {
+    remaining: std::sync::atomic::AtomicUsize,
+    declined: std::sync::atomic::AtomicUsize,
+}
+
+impl UpdateBudget {
+    const LIMIT: usize = 32 << 20;
+    // Prepay both comparisons for small files, preserving the one-page
+    // minimum per stopped open. For larger files charge each read just
+    // before it starts, including attempts that fail.
+    const PREPAID: u64 = 4096;
+
+    fn claim(&self, stamp: Stamp, initial: bool) -> Option<()> {
+        if !initial && stamp.size <= Self::PREPAID {
+            return Some(());
+        }
+        let reads = if stamp.size <= Self::PREPAID { 3 } else { 1 };
+        let charge = usize::try_from(stamp.size)
+            .ok()?
+            .checked_mul(reads)?
+            .max(4096);
+        if reserve_snapshot(&self.remaining, charge).is_none() {
+            self.declined
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        Some(())
+    }
+
+    pub(crate) fn verify(
+        &self,
+        stamps: &StampCache,
+        path: &Path,
+        stamp: Stamp,
+        before: Digest,
+    ) -> bool {
+        self.claim(stamp, false).is_some() && after_update(stamps, path, stamp) == Some(before)
+    }
+
+    pub(crate) fn metrics(&self) -> Option<String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let reserved = Self::LIMIT - self.remaining.load(Relaxed);
+        let declined = self.declined.load(Relaxed);
+        (reserved != 0 || declined != 0).then(|| format!(
+            "update checks reserved_bytes={reserved} limit_bytes={} declined_for_budget={declined}",Self::LIMIT
+        ))
+    }
+}
+
+fn reserve_snapshot(remaining: &std::sync::atomic::AtomicUsize, charge: usize) -> Option<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut left = remaining.load(Relaxed);
+    loop {
+        let next = left.checked_sub(charge)?;
+        match remaining.compare_exchange_weak(left, next, Relaxed, Relaxed) {
+            Ok(_) => return Some(()),
+            Err(available) => left = available,
+        }
+    }
+}
+
 /// Preserve the digest of a generated file at the last point where
 /// its bytes are still accessible. The script is stopped on the syscall
 /// that would overwrite or unlink it. Limit extra reads across all script
@@ -3908,7 +3974,7 @@ pub(crate) struct Predecessors {
     #[cfg(target_os = "linux")]
     pub(crate) started: SystemTime,
     stamps: StampCache,
-    remaining: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) updates: Arc<UpdateBudget>,
     outputs: Arc<OutputSnapshots>,
     #[cfg(target_os = "linux")]
     cargo: Arc<std::sync::atomic::AtomicUsize>,
@@ -3920,10 +3986,10 @@ impl Predecessors {
             stamps: stamps.clone(),
             #[cfg(target_os = "linux")]
             started: SystemTime::now(),
-            // Parallel native builds can open hundreds of 16 KiB
-            // indexes. Charge all three reads and at least one page
-            // per attempt, shared by every tool in this build.
-            remaining: Arc::new(std::sync::atomic::AtomicUsize::new(32 << 20)),
+            updates: Arc::new(UpdateBudget {
+                remaining: std::sync::atomic::AtomicUsize::new(UpdateBudget::LIMIT),
+                declined: std::sync::atomic::AtomicUsize::new(0),
+            }),
             // A native library can have hundreds of object files.
             // Keep replacements separate from external index updates.
             outputs: Arc::new(OutputSnapshots {
@@ -3984,7 +4050,7 @@ impl Predecessors {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let out = &self.outputs;
-        let captured = self.snapshot(&out.remaining, stamp, 1, open);
+        let captured = self.snapshot(&out.remaining, stamp, open);
         out.nanos
             .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         if unsettled {
@@ -4053,7 +4119,7 @@ impl Predecessors {
         if stamp.size > 128 << 20 {
             return None;
         }
-        let digest = self.snapshot(&self.cargo, stamp, 1, || {
+        let digest = self.snapshot(&self.cargo, stamp, || {
             crate::target_cleanup::Target::open(target)
                 .and_then(|root| root.open_predecessor(path))
                 .ok()
@@ -4080,7 +4146,8 @@ impl Predecessors {
         {
             return None;
         }
-        self.snapshot(&self.remaining, stamp, 3, || open_for_snapshot(path))
+        self.updates.claim(stamp, true)?;
+        hash_snapshot(&self.stamps, open_for_snapshot(path)?, stamp)
     }
 
     #[cfg(target_os = "linux")]
@@ -4088,23 +4155,10 @@ impl Predecessors {
         &self,
         remaining: &std::sync::atomic::AtomicUsize,
         stamp: Stamp,
-        reads: usize,
         open: impl FnOnce() -> Option<File>,
     ) -> Option<Digest> {
-        use std::sync::atomic::Ordering::Relaxed;
-        // Reserve every byte we may read, with a one-page minimum per
-        // attempted capture. This bounds the number of stopped opens
-        // even for empty files. A tiny index that the script and build
-        // both recheck need not consume three full pages.
-        let charge = (reads * stamp.size as usize).max(4096);
-        let mut left = remaining.load(Relaxed);
-        loop {
-            let next = left.checked_sub(charge)?;
-            match remaining.compare_exchange_weak(left, next, Relaxed, Relaxed) {
-                Ok(_) => break,
-                Err(available) => left = available,
-            }
-        }
+        // Bound the number of stopped opens even for empty files.
+        reserve_snapshot(remaining, (stamp.size as usize).max(4096))?;
         hash_snapshot(&self.stamps, open()?, stamp)
     }
 }
@@ -4144,8 +4198,8 @@ fn hash_snapshot(stamps: &StampCache, file: File, stamp: Stamp) -> Option<Digest
     Some(*hash.finalize().as_bytes())
 }
 
-/// The first read has reserved space for this one. Never accept a cached
-/// hash as confirmation that a possible writer left the file alone.
+/// The caller has reserved this read. Never accept a cached hash as
+/// confirmation that a possible writer left the file alone.
 #[cfg(target_os = "linux")]
 pub(crate) fn after_update(stamps: &StampCache, path: &Path, stamp: Stamp) -> Option<Digest> {
     hash_snapshot(stamps, open_for_snapshot(path)?, stamp)
@@ -8270,7 +8324,7 @@ mod tests {
         assert_eq!(probes.outputs.remaining.load(Relaxed), 30 << 20);
         assert_eq!(probes.capture(&roots, &object, stable), digest);
         assert_eq!(probes.outputs.remaining.load(Relaxed), 30 << 20);
-        assert_eq!(probes.remaining.load(Relaxed), 32 << 20);
+        assert_eq!(probes.updates.remaining.load(Relaxed), 32 << 20);
 
         // Each failed open spends its share too. A stale or missing
         // file cannot let many scripts exceed the shared read budget.
@@ -8297,6 +8351,42 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn update_checks_share_one_limit_including_failed_comparisons() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("store")).unwrap();
+        let probes = Predecessors::new(store.stamps());
+        let path = tmp.path().join("index");
+        let data = vec![42; 8192];
+        fs::write(&path, &data).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&path).unwrap());
+        let digest = *blake3::hash(&data).as_bytes();
+        let roots = Roots {
+            work: None,
+            target: None,
+        };
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let worker = probes.clone();
+        assert!(probes.updates.metrics().is_none());
+        probes.updates.remaining.store(3 * 8192, Relaxed);
+        assert_eq!(worker.capture_update(&roots, &path, stamp), Some(digest));
+        assert_eq!(probes.updates.remaining.load(Relaxed), 2 * 8192);
+        assert!(!worker.updates.verify(store.stamps(), &path, stamp, [0; 32]));
+        assert!(probes.updates.verify(store.stamps(), &path, stamp, digest));
+        assert_eq!(worker.updates.remaining.load(Relaxed), 0);
+        assert!(!worker.updates.verify(store.stamps(), &path, stamp, digest));
+        assert_eq!(probes.capture_update(&roots, &path, stamp), None);
+        assert!(
+            probes
+                .updates
+                .metrics()
+                .unwrap()
+                .contains("declined_for_budget=2")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn update_snapshots_reserve_all_reads_and_never_follow_links() {
         use std::os::unix::fs::symlink;
         use std::sync::atomic::Ordering::Relaxed;
@@ -8315,29 +8405,29 @@ mod tests {
             size: 128 * 1024 + 1,
             ..stamp
         };
-        probes.remaining.store(12288, Relaxed);
+        probes.updates.remaining.store(12288, Relaxed);
         assert_eq!(worker.capture_update(&roots, &index, big), None);
         assert_eq!(
             worker.capture_update(&roots, &target.join("previous"), stamp),
             None
         );
-        assert_eq!(probes.remaining.load(Relaxed), 12288);
+        assert_eq!(probes.updates.remaining.load(Relaxed), 12288);
         assert_eq!(worker.capture_update(&roots, &index, stamp), None);
-        assert_eq!(probes.remaining.load(Relaxed), 8192);
+        assert_eq!(probes.updates.remaining.load(Relaxed), 8192);
         let page = Stamp {
             size: 4096,
             ..stamp
         };
         assert_eq!(worker.capture_update(&roots, &index, page), None);
-        assert_eq!(probes.remaining.load(Relaxed), 8192);
+        assert_eq!(probes.updates.remaining.load(Relaxed), 8192);
         let half = Stamp {
             size: 2048,
             ..stamp
         };
         assert_eq!(worker.capture_update(&roots, &index, half), None);
-        assert_eq!(probes.remaining.load(Relaxed), 2048);
+        assert_eq!(probes.updates.remaining.load(Relaxed), 2048);
         assert_eq!(worker.capture_update(&roots, &index, stamp), None);
-        assert_eq!(probes.remaining.load(Relaxed), 2048);
+        assert_eq!(probes.updates.remaining.load(Relaxed), 2048);
         fs::create_dir(&target).unwrap();
         fs::write(target.join("previous"), b"first").unwrap();
         symlink(&target, &index).unwrap();
