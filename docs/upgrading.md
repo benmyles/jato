@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Failed test exits in 0.22.215
+
+Scripts that inspect test status now see 101 when a test program terminates on a signal or a `--no-fail-fast` run fails. Previously Jato could return 128 plus the signal number, or the first program’s exit code. A program that explicitly exits 143 in fail-fast mode still returns 143.
+
 ## Quiet tests and terminal settings in 0.22.214
 
 A direct `jato test -q` could print progress on the same line as output captured with `--nocapture`. The test harness now receives the same final quiet argument as it does through Cargo. A script reading a standalone line no longer has to account for that extra progress text. If both terminal defaults request conflicting modes, a previous successful `-q` command cannot authorize an unqualified launch.

@@ -5673,6 +5673,87 @@ fn invalid_verbosity_cannot_launch_a_warm_program_or_test() {
 }
 
 #[test]
+fn failed_tests_keep_cargos_exit_status_for_signals_and_no_fail_fast() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[[test]]\nname='exit'\nharness=false\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main(){}");
+    write(
+        p.root.join("tests/exit.rs"),
+        r#"
+fn main(){
+    let arg=std::env::args().nth(1).unwrap();
+    if arg=="term" {
+        unsafe extern "C" { fn raise(signal:i32)->i32; }
+        unsafe { raise(15); }
+        panic!("signal ignored");
+    }
+    std::process::exit(arg.parse().unwrap());
+}
+"#,
+    );
+    let plain = p.temp.path().join("plain");
+    let run = |mode: &str, value: &str, keep_going: bool, forward: bool| {
+        let mut cmd = if mode == "cargo" {
+            let mut cmd = p.command_with(env!("CARGO").as_ref(), &p.root);
+            cmd.env("CARGO_TARGET_DIR", &plain);
+            cmd
+        } else {
+            let mut cmd = p.command();
+            let fast = if mode == "direct" { "1" } else { "0" };
+            cmd.env("JATO_DIRECT_TEST", fast)
+                .env("JATO_DIRECT_EXEC", fast)
+                .env(
+                    "JATO_PARALLEL_TESTS",
+                    if mode == "serial" { "1" } else { "2" },
+                )
+                .env(
+                    "JATO_CACHE_TESTS",
+                    if mode == "parallel" { "1" } else { "0" },
+                );
+            cmd
+        };
+        cmd.args(["test", "--test", "exit", "-q"]);
+        if keep_going {
+            cmd.arg("--no-fail-fast");
+        }
+        cmd.args(["--", value]);
+        if forward {
+            cmd.arg("--no-fail-fast");
+        }
+        output_retry_etxtbsy(&mut cmd)
+    };
+    for (value, keep_going, forward, code) in [
+        ("0", false, false, 0),
+        ("term", false, false, 101),
+        ("143", false, false, 143),
+        ("42", true, false, 101),
+        ("42", false, true, 42),
+        ("0", true, false, 0),
+    ] {
+        let reference = run("cargo", value, keep_going, forward);
+        assert_eq!(
+            reference.status.code(),
+            Some(code),
+            "{value}: {reference:?}"
+        );
+        for mode in ["direct", "serial", "parallel"] {
+            let out = run(mode, value, keep_going, forward);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{mode} {value} {keep_going} {forward}: {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_quiet_launch_does_not_bypass_a_later_cargo_terminal_conflict() {
     if !observes() {
         return;

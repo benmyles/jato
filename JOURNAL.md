@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.215
+
+A test terminated by SIGTERM and a test returning 143 looked identical to the dispatcher. Preserve the process status until the failure policy is known. Leave serial aggregation to Cargo. Direct and parallel runs now return 101 after a signal or a failed `--no-fail-fast` run.
+
+Compared 95 real test invocations each on stable and Rust 1.89. Both sets matched Cargo’s exit codes, including library, binary, integration, example and custom test targets. The focused regression also exercises explicit exits of 42 and 143 and forwards `--no-fail-fast` as test data.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 484 unit tests, 577 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.214
 
 A quiet direct test could join its progress text to the first line a program printed. Pass the quiet option last, following Cargo, only for a Rust test harness. Keep arguments on custom test programs intact. Check both terminal settings before a launch or replay and give Cargo the final say on ambiguous options.

@@ -11,8 +11,8 @@
 //! available cores while presenting deterministic Cargo-formatted output.
 use crate::cas::Store;
 use crate::command::{
-    self, Outcome, Ran, decode_detail, encode_detail, exit_code, field, harmless_socket, log,
-    own_environment, umask,
+    self, decode_detail, encode_detail, exit_code, field, harmless_socket, log, own_environment,
+    umask,
 };
 use crate::manifest::{Env, Here, Input, Manifest, Place, State, path_dirs, which};
 use crate::observe::{self, Kind, Report, Stamp};
@@ -28,8 +28,9 @@ use std::io::{self, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
@@ -698,7 +699,7 @@ fn lookup_test(
     roots: &Roots,
     recipe: &Digest,
     store: &mut Store,
-) -> Result<Option<Outcome>> {
+) -> Result<Option<Output>> {
     if !crate::manifest::executable(&req.binary) {
         return Ok(None);
     }
@@ -753,8 +754,8 @@ fn lookup_test(
                 store.count("saved_ms", restored.cost_ms);
                 crate::why::event(&test_label(&req.binary), "reused a passing run");
                 log(&test_label(&req.binary), "hit");
-                matched = Some(Outcome {
-                    code: 0,
+                matched = Some(Output {
+                    status: ExitStatus::default(),
                     stdout: stdout.into_owned(),
                     stderr: stderr.into_owned(),
                 });
@@ -802,12 +803,50 @@ fn test_command(req: &TestRequest, runner_var: &str) -> Command {
     cmd
 }
 
+// A test terminated by a signal has no exit code. Keep its actual
+// status until we know whether we or Cargo are reporting the failure.
+struct TestRun {
+    status: ExitStatus,
+    stdout: Option<Vec<u8>>,
+    stderr: Option<Vec<u8>>,
+    millis: u64,
+}
+
+impl TestRun {
+    fn finish(self) -> Output {
+        Output {
+            status: self.status,
+            stdout: self.stdout.unwrap_or_default(),
+            stderr: self.stderr.unwrap_or_default(),
+        }
+    }
+}
+
+fn fail_fast(args: &[OsString]) -> bool {
+    !args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--no-fail-fast")
+}
+
+/// Cargo propagates a failing harness's real exit code only in
+/// fail-fast mode. A signal or a final list of failures returns 101.
+fn test_status(status: ExitStatus, fail_fast: bool) -> i32 {
+    if status.success() {
+        0
+    } else if fail_fast {
+        status.code().unwrap_or(101)
+    } else {
+        101
+    }
+}
+
 fn execute(
     req: &TestRequest,
     observe_with: Option<(&Store, u64)>,
     runner_var: &str,
     stream: bool,
-) -> Result<(Ran, Option<Report>)> {
+) -> Result<(TestRun, Option<Report>)> {
     let begun = Instant::now();
     let mut cmd = test_command(req, runner_var);
     cmd.stdin(Stdio::null())
@@ -846,9 +885,8 @@ fn execute(
     }
     let status = captured.status;
     Ok((
-        Ran {
-            code: exit_code(status),
-            success: status.success(),
+        TestRun {
+            status,
             stdout: captured.stdout,
             stderr: captured.stderr,
             millis: begun.elapsed().as_millis() as u64,
@@ -862,7 +900,7 @@ fn record_test(
     req: &TestRequest,
     roots: &Roots,
     recipe: &Digest,
-    ran: &Ran,
+    ran: &TestRun,
     report: &Report,
     store: &mut Store,
 ) -> Result<(), (&'static str, String)> {
@@ -1130,7 +1168,7 @@ fn run_one(
     runner_var: &str,
     stream: bool,
     replay: bool,
-) -> Result<Outcome> {
+) -> Result<Output> {
     let label = test_label(&req.binary);
     // A forced result cannot answer an ordinary invocation. Keep the
     // parallel runner, but skip hashing, observing and storing the pass.
@@ -1222,19 +1260,19 @@ fn run_one(
     }
     let (mut ran, report) = execute(req, Some((&*store, limit)), runner_var, stream)?;
     let report = report.expect("observed execution returns its report");
-    let rejected = if !ran.success && report.incomplete.as_deref() == Some(observe::NEEDS_LISTENER)
-    {
-        log(
-            &label,
-            "re-running unobserved: test requires a seccomp listener of its own",
-        );
-        ran = execute(req, None, runner_var, stream)?.0;
-        Some(("test_incomplete", observe::NEEDS_LISTENER.into()))
-    } else if ran.success {
-        record_test(req, &roots, &recipe, &ran, &report, store).err()
-    } else {
-        None
-    };
+    let rejected =
+        if !ran.status.success() && report.incomplete.as_deref() == Some(observe::NEEDS_LISTENER) {
+            log(
+                &label,
+                "re-running unobserved: test requires a seccomp listener of its own",
+            );
+            ran = execute(req, None, runner_var, stream)?.0;
+            Some(("test_incomplete", observe::NEEDS_LISTENER.into()))
+        } else if ran.status.success() {
+            record_test(req, &roots, &recipe, &ran, &report, store).err()
+        } else {
+            None
+        };
     let structural_reason: Option<String> = if report.network {
         Some("it used the network".into())
     } else if let Some((sock, caller)) = report.sockets.iter().find(|(s, _)| !harmless_socket(s)) {
@@ -1255,7 +1293,7 @@ fn run_one(
         let reason = rejected
             .as_ref()
             .map(|(_, r)| r.clone())
-            .unwrap_or_else(|| format!("test exited with status {}", ran.code));
+            .unwrap_or_else(|| format!("test exited with status {}", exit_code(ran.status)));
         store.remember_reason(hint.as_bytes(), &reason);
     }
     Ok(finish_run(store, &label, ran, rejected))
@@ -1267,7 +1305,7 @@ fn run_direct(
     stream: bool,
     store: &mut Store,
     why: &str,
-) -> Result<Outcome> {
+) -> Result<Output> {
     let label = test_label(&req.binary);
     let starting = why
         .strip_prefix("ran unobserved")
@@ -1286,34 +1324,36 @@ fn run_direct(
 fn finish_run(
     store: &mut Store,
     label: &str,
-    ran: Ran,
+    ran: TestRun,
     rejected: Option<(&str, String)>,
-) -> Outcome {
+) -> Output {
     store.count("test_miss", 1);
-    if !ran.success {
+    if !ran.status.success() {
         store.count("test_failed", 1);
         crate::why::event(
             label,
-            &format!("not stored: test exited with status {}", ran.code),
+            &format!(
+                "not stored: test exited with status {}",
+                exit_code(ran.status)
+            ),
         );
-        log(label, format_args!("test exited with status {}", ran.code));
+        log(
+            label,
+            format_args!("test exited with status {}", exit_code(ran.status)),
+        );
     }
-    if rejected.is_some() || !ran.success {
+    if rejected.is_some() || !ran.status.success() {
         store.count("test_uncacheable", 1);
     }
     if let Some((counter, why)) = rejected {
         store.count(counter, 1);
         crate::why::event(label, &format!("not stored: {why}"));
         log(label, format_args!("not stored: {why}"));
-    } else if ran.success {
+    } else if ran.status.success() {
         crate::why::event(label, "stored a passing run");
     }
     log(label, format_args!("ran {} ms", ran.millis));
-    Outcome {
-        code: ran.code,
-        stdout: ran.stdout.unwrap_or_default(),
-        stderr: ran.stderr.unwrap_or_default(),
-    }
+    ran.finish()
 }
 
 // ---- wrapper side (`jato __test <binary> [args...]`) ----------------------
@@ -1422,7 +1462,11 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
             let mut store = Store::open()?;
             let outcome = run_one(&req, &mut store, &runner_var, true, replay)?;
             store.flush();
-            Ok(outcome.code)
+            if outcome.status.signal().is_some() {
+                let _ = writeln!(io::stderr(), "test terminated by {}", outcome.status);
+            }
+            // Cargo itself handles --no-fail-fast in serial mode.
+            Ok(test_status(outcome.status, true))
         }
         _ => direct(),
     }
@@ -1432,7 +1476,7 @@ pub fn runner(args: &[OsString]) -> Result<i32> {
 
 struct ParallelResult {
     binary: PathBuf,
-    outcome: Option<Outcome>,
+    outcome: Option<Output>,
 }
 
 struct Pool {
@@ -1518,16 +1562,12 @@ impl Pool {
                         result
                     }
                     Err(_) => {
-                        execute(&req, None, &self.runner_var, false).map(|(ran, _)| Outcome {
-                            code: ran.code,
-                            stdout: ran.stdout.unwrap_or_default(),
-                            stderr: ran.stderr.unwrap_or_default(),
-                        })
+                        execute(&req, None, &self.runner_var, false).map(|(ran, _)| ran.finish())
                     }
                 };
                 Some(run.unwrap_or_else(|e| {
-                    Outcome {
-                        code: 101,
+                    Output {
+                        status: ExitStatus::from_raw(101 << 8),
                         stdout: Vec::new(),
                         stderr: format!("jato: error running {}: {e:#}\n", req.binary.display())
                             .into_bytes(),
@@ -1535,7 +1575,7 @@ impl Pool {
                 }))
             };
             if let Some(out) = &outcome
-                && out.code != 0
+                && !out.status.success()
                 && self.fail_fast
             {
                 self.aborted.store(true, Ordering::Release);
@@ -1724,7 +1764,7 @@ pub(crate) fn run_single_direct(
     let outcome = run_one(&req, store, &runner_var, true, replays())?;
     store.count("direct_exec", 1);
     store.settle();
-    Ok(Some(outcome.code))
+    Ok(Some(test_status(outcome.status, fail_fast(cargo_args))))
 }
 
 /// A live test can hand compilation to Cargo without a build supervisor.
@@ -1803,7 +1843,7 @@ pub fn run(
             },
         ),
     );
-    let fail_fast = !args[..end].iter().any(|a| a == "--no-fail-fast");
+    let fail_fast = fail_fast(args);
     let socket = format!(
         "jato-test-{}-{:x}",
         std::process::id(),
@@ -1906,7 +1946,7 @@ pub fn run(
                         if let Ok(Some(hit)) = lookup_test(&req, &roots, &recipe, store) {
                             store.flush();
                             let mut w = Writer(vec![DONE]);
-                            w.number(hit.code as u32 as u64);
+                            w.number(0); // Only a passing test can be replayed.
                             w.bytes(&hit.stdout);
                             w.bytes(&hit.stderr);
                             let _ = wire::send(&mut stream, &w.0);
@@ -2064,8 +2104,8 @@ pub fn run(
         io::stdout().flush()?;
         io::stderr().write_all(&outcome.stderr)?;
         io::stderr().flush()?;
-        if outcome.code != 0 && failure_code.is_none() {
-            failure_code = Some(outcome.code);
+        if !outcome.status.success() && failure_code.is_none() {
+            failure_code = Some(test_status(outcome.status, fail_fast));
             let _ = writeln!(
                 io::stderr(),
                 "error: test failed ({})",

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Compare signals, explicit test exits and collected failures against Cargo in direct, serial and parallel runs. Include an option forwarded to the test program.
+- [ ] Check the order of failures from several test binaries completing out of order under fail-fast.
+
 - [x] Exercise CLI, environment and configuration settings with a warm run, a backdated edit, a custom test program and `--exact --nocapture`.
 - [ ] Compare failed direct tests with Cargo for the rerun hint and process status across libraries, binaries, examples and custom tests.
 
