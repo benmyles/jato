@@ -417,7 +417,7 @@ pub struct Difference {
 /// Keep the other reasons separate for tracing compiler misses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Changed {
-    Contents,
+    Contents(Digest),
     Entries,
     Links,
     ExtraLink,
@@ -463,7 +463,49 @@ pub(crate) fn root_name(root: u8) -> &'static str {
     }
 }
 
+/// One file that failed a full check in this lookup. The stamp table
+/// only remembers constraints from earlier manifests, never a verdict.
+pub(crate) struct WorkspaceEdit {
+    path: Digest,
+    current: Digest,
+}
+
+impl WorkspaceEdit {
+    pub(crate) fn rules_out(&self, store: &Store, key: &Digest) -> bool {
+        let stamp = crate::stamps::build_input_key(key, &self.path);
+        store
+            .stamps()
+            .get(&stamp)
+            .is_some_and(|d| d != self.current)
+    }
+}
+
 impl InputMismatch {
+    pub(crate) fn remember_edit(
+        self,
+        store: &Store,
+        key: &Digest,
+        manifest: &Manifest,
+    ) -> Option<WorkspaceEdit> {
+        let Changed::Contents(current) = self.change else {
+            return None;
+        };
+        let Input {
+            root: WORK,
+            path,
+            link: None,
+            state: State::File(recorded, ..),
+        } = manifest.inputs.get(self.position)?
+        else {
+            return None;
+        };
+        let path = *blake3::hash(path.as_os_str().as_bytes()).as_bytes();
+        store
+            .stamps()
+            .put(&crate::stamps::build_input_key(key, &path), *recorded);
+        Some(WorkspaceEdit { path, current })
+    }
+
     pub(crate) fn script_probe(self, manifest: &Manifest) -> bool {
         self.root == crate::roots::TARGET
             && manifest.inputs.get(self.position).is_some_and(|i| {
@@ -493,7 +535,7 @@ impl std::fmt::Display for InputMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let root = root_name(self.root);
         let change = match self.change {
-            Changed::Contents => "contents",
+            Changed::Contents(_) => "contents",
             Changed::Entries => "entries",
             Changed::Links | Changed::ExtraLink => "hard_links",
             Changed::Permissions => "permissions",
@@ -1836,7 +1878,7 @@ impl Manifest {
                     // only if we omit both its writer and that exact output.
                     let rerun = match (&input.state, change) {
                         (State::Program(..), _) => true,
-                        (State::File(_, _, 1), Changed::Contents)
+                        (State::File(_, _, 1), Changed::Contents(_))
                         | (State::Absent | State::RequiresAbsence, Changed::Added)
                             if (in_place || change != Changed::Added)
                                 && input.link.is_none()
@@ -2063,7 +2105,7 @@ impl Manifest {
                 }
                 found.push(Difference {
                     input: at as u32,
-                    contents: changed == Changed::Contents,
+                    contents: matches!(changed, Changed::Contents(_)),
                     entries: changed == Changed::Entries,
                 });
             }
@@ -2144,7 +2186,7 @@ impl Manifest {
                                         diffs.push((
                                             Difference {
                                                 input: at as u32,
-                                                contents: changed == Changed::Contents,
+                                                contents: matches!(changed, Changed::Contents(_)),
                                                 entries: changed == Changed::Entries,
                                             },
                                             why,
@@ -2566,7 +2608,7 @@ impl Manifest {
                 if digest == *recorded {
                     Ok(())
                 } else {
-                    Err((changed(), Changed::Contents))
+                    Err((changed(), Changed::Contents(digest)))
                 }
             }
             _ => {
@@ -3312,7 +3354,7 @@ impl Manifest {
                 if digest == *recorded {
                     Ok(())
                 } else {
-                    Err((changed(), Changed::Contents))
+                    Err((changed(), Changed::Contents(digest)))
                 }
             }
             _ => other(changed()),
@@ -3434,6 +3476,58 @@ mod tests {
     }
 
     #[test]
+    fn workspace_edit_hints_compare_the_same_file_in_one_build() {
+        use crate::roots::Root;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("lib.rs");
+        fs::write(&source, "original").unwrap();
+        let meta = fs::metadata(&source).unwrap();
+        let old = crate::scan::digest_file(&source, &[]).unwrap().0;
+        let mut m = Manifest::default();
+        m.inputs.push(Input {
+            root: WORK,
+            path: "lib.rs".into(),
+            link: None,
+            state: State::File(old, crate::observe::file_mode(&meta), meta.nlink()),
+        });
+        let roots = Roots {
+            work: Some(Root::at(temp.path().to_owned())),
+            target: None,
+        };
+        let env = Env::new();
+        let mut store = Store::at(temp.path().join("cache")).unwrap();
+        fs::write(&source, "changed").unwrap();
+        let new = crate::scan::digest_file(&source, &[]).unwrap().0;
+        for parallel in [false, true] {
+            let mut here = Here::new(&roots, &env, &[], None, false);
+            let held = if parallel {
+                m.holds_parallel(&mut here, &mut store)
+            } else {
+                m.holds_detailed(&mut here, &mut store)
+            };
+            let mismatch = held.unwrap_err().1.unwrap();
+            let key = [parallel as u8; 32];
+            let edit = mismatch.remember_edit(&store, &key, &m).unwrap();
+            assert_eq!(edit.current, new);
+            assert!(edit.rules_out(&store, &key));
+            assert!(!edit.rules_out(&store, &[7; 32]));
+            let another = WorkspaceEdit {
+                path: [5; 32],
+                current: new,
+            };
+            assert!(!another.rules_out(&store, &key));
+            let reverted = WorkspaceEdit {
+                path: edit.path,
+                current: old,
+            };
+            assert!(!reverted.rules_out(&store, &key));
+            let mut linked = m.clone();
+            linked.inputs[0].link = Some(b"other".to_vec());
+            assert!(mismatch.remember_edit(&store, &key, &linked).is_none());
+        }
+    }
+
+    #[test]
     fn temporary_metadata_link_requires_a_fresh_source_check() {
         use crate::roots::{Root, TARGET};
         let temp = tempfile::tempdir().unwrap();
@@ -3494,7 +3588,10 @@ mod tests {
                 assert!(here.recheck_metadata(&path));
                 let held = manifest.holds_detailed(&mut here, &mut store);
                 if edited {
-                    assert_eq!(held.unwrap_err().1.unwrap().change, Changed::Contents);
+                    assert!(matches!(
+                        held.unwrap_err().1.unwrap().change,
+                        Changed::Contents(_)
+                    ));
                 } else {
                     held.unwrap();
                 }

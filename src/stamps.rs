@@ -44,6 +44,9 @@ const SWEEP_DEV: u64 = 1u64 << 59;
 const PLACED_DEV: u64 = 1u64 << 58;
 /// Verified stored object digest of a live path-bearing output.
 const MARKED_OUTPUT_DEV: u64 = 1u64 << 57;
+/// A whole build and a workspace path map to the file digest in the record.
+/// Bit 56 is reserved for settled file stamps on coarse clocks.
+const BUILD_INPUT_DEV: u64 = 1u64 << 55;
 
 // Keep the static slots, runtime lookup and display names in one list.
 // Writers already know their slots and need no name lookup after commit.
@@ -439,7 +442,12 @@ fn shared_key(mut stamp: Stamp) -> Option<Stamp> {
     // stamp, even when tagged, still describes a physical file.
     if matches!(
         stamp.dev,
-        RLIB_RAW_MAP_DEV | BUILD_LOCATION_DEV | SWEEP_DEV | PLACED_DEV | MARKED_OUTPUT_DEV
+        RLIB_RAW_MAP_DEV
+            | BUILD_LOCATION_DEV
+            | BUILD_INPUT_DEV
+            | SWEEP_DEV
+            | PLACED_DEV
+            | MARKED_OUTPUT_DEV
     ) || multigrain(stamp.dev)
     {
         return Some(stamp);
@@ -546,6 +554,13 @@ fn with_roots(mut h: blake3::Hasher, roots: &crate::roots::Roots) -> Digest {
         h.update(spelling);
     }
     *h.finalize().as_bytes()
+}
+
+pub fn build_input_key(key: &Digest, path: &Digest) -> Stamp {
+    let mut hash = blake3::Hasher::new();
+    hash.update(key);
+    hash.update(path);
+    digest_stamp(BUILD_INPUT_DEV, hash.finalize().as_bytes())
 }
 
 pub fn build_location_key(key: &Digest) -> Stamp {

@@ -1874,6 +1874,8 @@ fn search(
         None
     };
     let mut skipped_pins = 0;
+    let mut skipped_edits = 0;
+    let mut edit: Option<crate::manifest::WorkspaceEdit> = None;
     let mut retry: Option<(usize, PathBuf)> = None;
     let mut attempts = candidates.iter().enumerate();
     loop {
@@ -1906,6 +1908,17 @@ fn search(
         // record they need, including its unpinned parts.
         if tree && idx != 0 && store.built_elsewhere(&candidate.key, &job.roots) {
             skipped_pins += 1;
+            continue;
+        }
+        // During successive edits of one file, older builds usually
+        // require older contents of that same file. Skip decoding only
+        // when the observed digest contradicts a known requirement.
+        // Partial restores can still use every candidate.
+        if edit
+            .as_ref()
+            .is_some_and(|e| e.rules_out(store, &candidate.key))
+        {
+            skipped_edits += 1;
             continue;
         }
         let (mut manifest, mut tail) = if let Some(cached) = cache
@@ -1955,6 +1968,12 @@ fn search(
         let asked = Instant::now();
         let matched = manifest.holds_detailed(&mut here, store);
         let held = asked.elapsed();
+        if tree
+            && let Err((_, Some(change))) = &matched
+            && let Some(file) = change.remember_edit(store, &candidate.key, &manifest)
+        {
+            edit.get_or_insert(file);
+        }
         let mut live = None;
         let mut defer = false;
         if tree
@@ -2097,14 +2116,17 @@ fn search(
         log(job.name(), detail);
     }
     if tree {
-        let pins = if skipped_pins > 0 {
+        let mut skips = if skipped_pins > 0 {
             format!(", skipped_pinned={skipped_pins}")
         } else {
             String::new()
         };
+        if skipped_edits > 0 {
+            skips.push_str(&format!(", skipped_edits={skipped_edits}"));
+        }
         job.explain(&format!(
-            "miss: {why} (first recorded mismatch, candidates_checked={}{pins})",
-            candidates.len() - skipped_pins
+            "miss: {why} (first recorded mismatch, candidates_checked={}{skips})",
+            candidates.len() - skipped_pins - skipped_edits
         ));
     } else {
         job.explain(&format!("miss: {why}"));

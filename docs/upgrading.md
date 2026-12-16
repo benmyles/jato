@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Repeated edits in 0.22.174
+
+Jato remembers which version of an edited file a rejected build needed. The next edit can rule out that build before reading its entire record. These hints share the bounded file stamp cache. Missing hints cost a normal lookup. No settings or cache reset are needed.
+
 ## Nested builds and native tools in 0.22.173
 
 A larger build can verify more small files opened for update. This helps when several native compilers share an index directory. The limit for these checks is 32 MiB of reads per build, including verification. Jato still declines to store a result if a file changed or it could not verify the initial file. Existing entries remain usable.

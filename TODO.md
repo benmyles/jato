@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Skip decoding an older whole build after verifying a conflicting workspace digest. Exercise a revert and a change to another input.
+- [ ] Measure lookups when edits alternate between several packages. Compare the cost of remembering more than the first mismatch with the space needed for file stamps.
+
 - [x] Check a large set of unchanged indexes across concurrent native cross-builds and still reject a changed file or one above the per-file limit.
 - [x] Recheck native links and build script executables after a header edit. Verify the old and new bytes before accepting a replacement.
 - [ ] Reduce the first verification pass after a native header edit. Keep declining to store any build that changed an index it read.

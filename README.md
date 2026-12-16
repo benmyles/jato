@@ -82,6 +82,8 @@ When a focused test goes through Cargo, `JATO_LOG=debug` can explain which check
 
 If successive edits still need Cargo, look for `skipped diagnostic plans` in `jato why`. Jato groups skipped compiler units by reason and names one example crate per group. For example, `script_inputs` means Jato could not verify the script’s observed inputs.
 
+When you keep editing one file, `skipped_edits` in `jato why` counts older builds ruled out by the file’s contents. They can still supply unaffected parts of the next build. A match on the edited file still requires checking the rest of the build.
+
 On a build after an edit, `plans_ms` in `jato why` measures the time spent bringing diagnostic plans into the workspace. Jato skips identical copies and verifies inputs when you run diagnostics.
 
 A focused check can reuse a workspace check across a required dependency with `default-features = false` when that dependency has no default feature. Even `default = []` can change conditional compilation.

@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.174
+
+For each build rejected on a workspace file’s contents, remember the required digest under the build key and relative path. The first difference during a later lookup can rule out other records for that same edit. Any candidate left in play still passes full verification. All records remain available for partial restores. Tested serial and parallel checks, restoring an older edit and changing a dependency while keeping the edited file identical.
+
+On a Git workspace of 138 libraries and a client, alternated optimized binaries for six rounds of four distinct leaf edits each, reversing the order each round. Both used the same warm private target and store, dev profile without debug info or incremental compilation, four jobs, Linux 7.3.4 on Btrfs, rustc 1.100.1, 64 logical EPYC 9354 CPUs, load 47.7–52.5. Ran and checked the client after every edit. The median time to report the miss fell from 37.7 to 4.0 ms and the median build from 604.5 to 559.5 ms. On 21 of the 24 edits the first rejection ruled out all 23 older builds.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 451 unit tests, 520 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.173
 
 Two Cargo builds used Zig to compile C for separate musl targets. Zig opened 160 unchanged indexes for update. The files totalled 2.5 MB, but allowing for the script and whole build to check them again exhausted the 4 MiB budget. Reserve up to 32 MiB per build across all tools and checks. Keep the 128 KiB individual limit and the page minimum per attempt. The regression mixes 192 tiny indexes with 192 larger ones. It backdates a change to the last file and also tests a write during compilation.

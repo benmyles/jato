@@ -2433,6 +2433,43 @@ fn output_that_names_its_checkout_is_not_used_in_another() {
 }
 
 #[test]
+fn repeated_edits_rule_out_only_builds_that_require_different_bytes() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let build = |edit: u32, dependency: &str| {
+        write(
+            p.root.join("src/main.rs"),
+            &format!(r#"fn main() {{ println!("{edit}:{{}}", leaf::value()); }}"#),
+        );
+        success(p.command().env("JATO_SEED", "0").args(["build", "-q"]));
+        let out = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(out.stdout, format!("{edit}:{dependency}:none\n").as_bytes());
+        String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap()
+    };
+    for edit in 0..4 {
+        build(edit, "one");
+    }
+    let report = build(4, "one");
+    assert!(
+        report.contains("candidates_checked=1, skipped_edits=3"),
+        "{report}"
+    );
+    // The oldest build agrees on the edited file. It must still pass
+    // all its other checks before any executable can be used.
+    p.clean();
+    let report = build(0, "one");
+    assert!(report.contains("restored the complete build"), "{report}");
+    write(p.root.join("leaf/src/text file"), "two");
+    let report = build(2, "two");
+    assert!(!report.contains("restored the complete build"), "{report}");
+    write(p.root.join("leaf/src/text file"), "one");
+    let report = build(2, "one");
+    assert!(report.contains("restored the complete build"), "{report}");
+}
+
+#[test]
 fn a_cleaned_target_prefers_its_checkout_for_a_partial_restore() {
     if !observes() {
         return;
