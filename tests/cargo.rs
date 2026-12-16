@@ -24093,6 +24093,87 @@ resolver = "2"
 }
 
 #[cfg(target_os = "linux")]
+fn changed_cargo_verbosity(command: &[&str], quiet_first: bool, with_compiler_warning: bool) {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"fn main() { println!("cargo:warning=check-script-warning"); }"#,
+    );
+    let var = if with_compiler_warning {
+        "unused_var"
+    } else {
+        "_used"
+    };
+    write(
+        p.root.join("src/main.rs"),
+        &format!(
+            "fn main() {{let {var}=1;println!(\"hello\");}}\n#[test] fn check() {{main();}}\n"
+        ),
+    );
+    for quiet in [quiet_first, !quiet_first, quiet_first, !quiet_first] {
+        let mut cmd = p.command();
+        cmd.env("JATO_DIRECT_EXEC", "1")
+            .env("JATO_DIRECT_TEST", "1")
+            .args(command);
+        if quiet {
+            cmd.arg("--quiet");
+        }
+        let result = success(&mut cmd);
+        let text = String::from_utf8_lossy(&result.stderr);
+        let expected = usize::from(with_compiler_warning);
+        assert_eq!(
+            text.matches("warning: unused variable:").count(),
+            expected,
+            "{command:?} quiet={quiet} {text}"
+        );
+        assert_eq!(
+            text.matches("check-script-warning").count(),
+            usize::from(!quiet),
+            "{command:?} quiet={quiet} {text}"
+        );
+        assert_eq!(
+            text.matches("generated 1 warning").count(),
+            usize::from(!quiet) * expected,
+            "{command:?} quiet={quiet} {text}"
+        );
+        assert_eq!(
+            text.matches("  Executable ").count(),
+            usize::from(!quiet && command.contains(&"--no-run")),
+            "{command:?} quiet={quiet} {text}"
+        );
+        if command[0] == "run" {
+            assert_eq!(result.stdout, b"hello\n");
+        }
+    }
+}
+
+#[test]
+fn normal_build_then_quiet_keeps_only_compiler_warnings() {
+    changed_cargo_verbosity(&["check"], false, true);
+    changed_cargo_verbosity(&["test", "--bin", "app", "--no-run"], false, true);
+}
+
+#[test]
+fn quiet_build_then_normal_keeps_script_warnings() {
+    changed_cargo_verbosity(&["build"], true, false);
+    changed_cargo_verbosity(&["test", "--bin", "app", "--no-run"], true, false);
+}
+
+#[test]
+fn direct_launch_switches_quiet_and_regular_warnings() {
+    changed_cargo_verbosity(&["run"], false, true);
+    changed_cargo_verbosity(&["run"], true, false);
+    changed_cargo_verbosity(&["test", "--bin", "app"], true, false);
+    changed_cargo_verbosity(&["test", "--bin", "app"], false, true);
+}
+
 fn direct_launch_warnings(commands: &[&[&str]]) {
     if !observes() {
         return;

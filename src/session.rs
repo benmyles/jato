@@ -1672,6 +1672,31 @@ fn rewrite_executable_line(
     Some(out)
 }
 
+/// Cargo omits build script warnings, warning summaries and executable
+/// lists in quiet mode. They are separate from the compiler diagnostics
+/// that even a quiet build must print. Keep the files on a hit, but ask
+/// Cargo to supply the transcript if it cannot be replayed in this mode.
+pub(crate) fn can_replay(job: &Job, stderr: &[u8]) -> bool {
+    let quiet = job
+        .request
+        .args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "-q" || a == "--quiet");
+    // The completion line distinguishes a regular successful Cargo
+    // transcript. A quiet one may be empty even with script warnings.
+    let regular = stderr.rsplit(|b| *b == b'\n').any(|line| {
+        memchr::memmem::find(line, b"Finished").is_some() && shown(line).1 == Line::Finished
+    });
+    if !quiet {
+        return regular;
+    }
+    !regular
+        || stderr
+            .split_inclusive(|b| *b == b'\n')
+            .all(|line| shown(line).1 != Line::Other)
+}
+
 /// What Cargo would print for a build in which nothing had to be done,
 /// taken from what it printed when everything was. Lines that report
 /// progress go; diagnostics and the summary stay, with the time it took
@@ -2221,6 +2246,16 @@ pub fn build(cmd: Command, name: &str) -> Result<i32> {
     match command::reuse_cached(job, store, recipe, true, Some(&mut cache)) {
         Ok(Some((outcome, manifest))) => {
             let lookup_done = Instant::now();
+            if !can_replay(job, &outcome.stderr) {
+                crate::why::build_event(name, "leaving changed diagnostic verbosity to Cargo");
+                return supervise_unwatched(
+                    cmd,
+                    prepared.job,
+                    prepared.store,
+                    target_lock.as_ref(),
+                    None,
+                );
+            }
             // Cargo reports each artifact it did not have to rebuild.
             let fresh = String::from_utf8_lossy(&outcome.stdout)
                 .replace("\"fresh\":false", "\"fresh\":true");
@@ -2733,7 +2768,7 @@ pub fn ready(
     match command::reuse_cached(job, store, recipe, true, Some(&mut cache)) {
         Ok(Some((outcome, manifest))) => {
             let lookup_done = Instant::now();
-            let ready_exec = if outcome.code == 0 {
+            let ready_exec = if outcome.code == 0 && can_replay(job, &outcome.stderr) {
                 crate::direct_exec::load(store, &manifest, &job.roots, &outcome.stderr)
             } else {
                 None

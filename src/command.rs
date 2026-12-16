@@ -2227,6 +2227,9 @@ pub fn verify_live_run<T>(
         let Some(stderr) = job.roots.unmark(stderr_marked) else {
             continue;
         };
+        if !crate::session::can_replay(job, &stderr) {
+            continue;
+        }
         let Some((ready, applied)) =
             crate::direct_exec::load_with_paths(store, &manifest, &job.roots, &stderr)
         else {

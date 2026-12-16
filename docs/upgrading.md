@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Switching diagnostic verbosity in 0.22.195
+
+Repeating a quiet build without `-q` could omit build script warnings, warning counts and executable lists. Switching to `-q` could print extra messages. Jato now lets Cargo supply the transcript when a saved one cannot represent the new selection. No cache reset is needed.
+
 ## Warnings from direct launches in 0.22.194
 
 A successful `run` or single-target `test` could omit compiler warnings when launching the program directly. Jato now shows the verified diagnostics once. An edited test also accounts for warnings from a skipped crate or a build script. Direct test plans and launch settings are learned again. The compiler cache, Cargo targets and whole builds stay usable.

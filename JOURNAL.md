@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.195
+
+Built a binary with a compiler warning and a build script warning. Switched `--quiet` on and off without changing the project. A quiet call could print both the script warning and the warning count. Going back to regular output could omit both. Reuse the verified files and let Cargo print any messages the recorded transcript cannot supply. Check direct run and test launches, including the lookup that can run while another build holds the target.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 474 unit tests, 552 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.194
 
 A real run and a single binary test omitted a successful compilation warning on both cold and warm launches. With a verified transcript, show the diagnostics once before the program starts. Forward compiler warnings in quiet mode too. Borrow plain lines while recognizing Cargo progress and take care to skip the prebuild executable list.

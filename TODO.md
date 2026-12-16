@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+- [x] Match Cargo across quiet and regular builds and direct launches, with compiler warnings, script warnings and executable lists.
+- [ ] Measure repeated verbosity switches in a workspace and the cost of retaining both Cargo transcripts.
+
 - [x] Keep warnings when `run` and `test` launch directly, after an edit, an intervening `test --no-run` or a test runner dispatch.
-- [ ] Match Cargo when switching verbosity on a build with script warnings, compiler summaries or executable lists.
 
 - [x] Preserve complete failed prebuild diagnostics and JSON, show progress once, and let a compiler or Cargo use the combined output budget on either stream.
 
