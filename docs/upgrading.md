@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Recording large input sets in 0.22.181
+
+The cache format and recorded path order are unchanged. Existing builds and compiler records remain usable. Temporary sort keys are bounded and used only during recording. After an edit Jato sizes the input tables from the earlier build and checks short name searches only at possible depths.
+
 ## Integration test executables and linked programs in 0.22.180
 
 A focused integration test could run a different binary after changing dependency features or an environment variable. The name in `CARGO_BIN_EXE_*` can stay the same across those builds. Repeat affected tests after upgrading. Cargo supplies the selection again on the first focused test. Jato then checks the recorded executable digest, package and features before starting a direct test. If the match is missing or ambiguous, Cargo chooses again.

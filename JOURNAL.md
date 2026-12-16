@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.181
+
+A recording walked shared path components on each comparison, built Git prefixes for unrelated names and split some paths at their roots four times. Carry the original root and suffix through both passes. Use a stable component key for 128 to 65,536 observations within 4 MiB of path bytes. Test the exact order against Rust paths, including equivalent spellings, dot components, non-UTF-8 names and fallback sorting.
+
+Rotated three optimized builds in all six orders on Fedora, Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs and Rust 1.100.1. Used private Git clones, caches and warm targets, four jobs and the dev profile without debuginfo or incremental compilation. Changed one input and verified the program each time. With 8,192 data files read by a build script and script caching off, 24 rounds at load 40–45 gave median whole-build input times of 51.5 ms before, 38.5 ms after the sort and directory changes, and 35 ms with shared classification. Median elapsed time went from 529 to 516 ms. In 30 rounds of client edits in a 139-package chain at load 40–49, input medians were 24, 22.5 and 20 ms. Overall medians were 561, 553 and 555 ms.
+
+On the same host with nightly Rust 1.102.0 (5f4effd57), measured recording across 32 edits to a client of aws-lc-sys 0.47.0 in three concurrent Git clones, three jobs each, load 37–39, dev profile with debug info and incremental off. Checked the program on each edit and repeat. Reserving space from the verified base and merging each observation with one table lookup reduced median input carry time from 17.6 to 11.7 ms. Checking possible search depths first reduced the ancestor scan from 6.0 to 2.6 ms. Median elapsed time was 320 ms before and 317 ms after. Plain Cargo took 133 ms. Repeats took 29, 31 and 24 ms respectively.
+
+Compared the 81-package history with fresh private builds. All 827 files matched after each of a backdated edit, a script input change and a manifest edit. Checked unit reuse and reversed the order of check, Clippy, build and test in another checkout.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 463 unit tests, 529 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.180
 
 Switched an integration test from the default selection to a dependency feature and back. The test expected the default program, but the alternate still occupied the public path and ran instead. Changing an environment variable used only by the default program also left the alternate as the sole candidate. Reproduced both failures with whole builds on and off. Bind each test selection to the executables Cargo supplied. Recheck the digest, package and features before choosing a plan.

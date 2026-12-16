@@ -1350,20 +1350,24 @@ impl Job {
 
     /// Files a tool keeps for its own later runs: locks, and what rustc
     /// saves to compile incrementally. They are neither inputs nor outputs.
-    fn state(&self, path: &Path) -> bool {
+    fn recorded_path<'a>(&self, path: &'a Path) -> Option<(u8, &'a Path)> {
         let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
         if name.starts_with(".cargo-") && name.ends_with("lock")
             || name.starts_with(".package-cache")
             || name.starts_with(".global-cache")
         {
-            return true;
+            return None;
         }
         let (root, rest) = self.roots.split(path);
-        root == roots::TARGET
+        if root == roots::TARGET
             && rest
                 .components()
                 .take(3)
                 .any(|c| c.as_os_str() == "incremental")
+        {
+            return None;
+        }
+        Some((root, rest))
     }
 
     /// Compilations are counted apart from the questions Cargo and build
@@ -7130,13 +7134,76 @@ pub fn seed_target_for_workspace(
     Ok(restored.files)
 }
 
+/// Preserve Path ordering, including the order of a directory's
+/// descendants relative to siblings like `src-old`. Repeated comparisons
+/// of absolute names otherwise walk the same parents many times.
+fn sort_observations<T>(paths: &mut [(&PathBuf, T)]) {
+    use std::path::Component;
+
+    // Keep the temporary keys and their index bounded. Fall back for a
+    // NUL in a path, since the keys use it to terminate normal components.
+    let mut room = 4usize << 20;
+    let fits = (128..=65_536).contains(&paths.len())
+        && paths.iter().all(|(path, _)| {
+            let name = path.as_os_str().as_bytes();
+            let Some(left) = room.checked_sub(name.len()) else {
+                return false;
+            };
+            room = left;
+            !name.contains(&0)
+        });
+    if !fits {
+        paths.sort_by_key(|(path, _)| *path);
+        return;
+    }
+
+    paths.sort_by_cached_key(|(path, _)| {
+        let mut key = Vec::with_capacity(1 + path.as_os_str().len() * 2);
+        for part in path.components() {
+            match part {
+                Component::Prefix(_) => unreachable!("Unix paths have no prefix"),
+                Component::RootDir => key.push(1),
+                Component::CurDir => key.push(2),
+                Component::ParentDir => key.push(3),
+                Component::Normal(name) => {
+                    key.push(4);
+                    key.extend_from_slice(name.as_bytes());
+                    key.push(0);
+                }
+            }
+        }
+        key
+    });
+}
+
+/// Only names one to three components below an ancestor can be
+/// part of a search. For an absolute workspace the last ancestor
+/// is the root, so above[i] has exactly above.len() - i components.
+/// Keep checking the actual prefix and suffix at every candidate.
+fn short_search_levels(path: &Path, above: &[&Path]) -> std::ops::Range<usize> {
+    let levels = above.len();
+    if !above.last().is_some_and(|root| root.is_absolute()) {
+        return 0..levels;
+    }
+    let depth = path.components().count();
+    let first = (levels + 1).saturating_sub(depth).min(levels);
+    let end = (levels + 4).saturating_sub(depth).min(levels);
+    first..end
+}
+
 /// The directories in which git keeps the repositories a command looked
 /// at: those named `.git`, those a file of that name leads to, as it does
 /// in a worktree, and the one a worktree shares with the others.
 fn git_directories(report: &Report) -> Vec<PathBuf> {
     let mut found: BTreeSet<PathBuf> = BTreeSet::new();
     let mut pointers = 0;
+    let git = memchr::memmem::Finder::new(b".git");
     for (path, access) in &report.paths {
+        // Only a literal .git component can supply a repository or
+        // a pointer file. Avoid building prefixes for unrelated paths.
+        if git.find(path.as_os_str().as_bytes()).is_none() {
+            continue;
+        }
         // The path as far as the name, whatever it leads to.
         let mut own = PathBuf::new();
         for part in path.components() {
@@ -7192,8 +7259,11 @@ fn goes_by_names(directory: &Path, names: &[observe::ListedEntry], report: &Repo
     }
     let mut packages = 0;
     for entry in names {
+        if !matches!(entry.kind, libc::DT_DIR | libc::DT_LNK) {
+            continue;
+        }
         let inside = directory.join(&entry.name);
-        if entry.kind == libc::DT_DIR || (entry.kind == libc::DT_LNK && inside.is_dir()) {
+        if entry.kind == libc::DT_DIR || inside.is_dir() {
             let manifest = report.paths.get(&inside.join("Cargo.toml"));
             if !manifest.is_some_and(|manifest| manifest.read && manifest.kind == Kind::File) {
                 return false;
@@ -7772,20 +7842,29 @@ fn record(
         // must not turn into workspace-relative prerequisites.
         .chain(crate::roots::own_jato_paths().iter().cloned())
         .collect();
-    let mut paths: Vec<_> = report.paths.iter().collect();
     // A proc macro runs in the compiler and can ask readlink about a
     // file which rustc also opened normally. Include transitive macros,
     // whose names do not occur in this compiler's command line.
     let plugins = job.scope == Scope::Unit
-        && paths.iter().any(|(path, a)| {
+        && report.paths.iter().any(|(path, a)| {
             a.kind == Kind::File
                 && a.read
                 && !a.created
                 && shared_library(path)
                 && (matches!(roots.split(path).0, roots::WORK | roots::TARGET)
-                    || job.facts.externs.contains(*path))
+                    || job.facts.externs.contains(path))
         });
-    paths.sort_by_key(|(path, _)| *path);
+    // Classify each path once. The pre-scan and the parallel readers
+    // must use the same spelling and exclusions as the ordered pass.
+    let mut paths: Vec<_> = report
+        .paths
+        .iter()
+        .filter_map(|(path, access)| {
+            let (root, rel) = job.recorded_path(path)?;
+            Some((path, (access, root, rel)))
+        })
+        .collect();
+    sort_observations(&mut paths);
     // For whole builds with tens of thousands of observed paths, parallelize
     // symlink_metadata / metadata / lock-free stamp lookup / digest / Cargo
     // dep-info reads across worker threads before the exact deterministic
@@ -7796,11 +7875,11 @@ fn record(
         watched: Vec<Vec<u8>>,
         dep_error: Option<String>,
     }
-    let mut prepped: Vec<Option<PathPrep>> = if job.scope == Scope::Build && paths.len() >= 512 {
+    let parallel = job.scope == Scope::Build && report.paths.len() >= 512 && !paths.is_empty();
+    let mut prepped: Vec<Option<PathPrep>> = if parallel {
         let mut prelim_made = made.clone();
-        for &(path, access) in &paths {
-            if access.written && !job.state(path) {
-                let (root, rel) = roots.split(path);
+        for &(_, (access, root, rel)) in &paths {
+            if access.written {
                 prelim_made.insert((root, rel.to_owned()));
             }
         }
@@ -7820,11 +7899,7 @@ fn record(
                     scope.spawn(move || {
                         let mut out = Vec::with_capacity(chunk.len());
                         let mut hashed = 0u64;
-                        for &(path, access) in chunk {
-                            if job.state(path) {
-                                out.push(None);
-                                continue;
-                            }
+                        for &(path, (access, root, rel)) in chunk {
                             let examined = !(access.written || access.removed || access.executed);
                             let listing = access.listing.as_ref().filter(|names| {
                                 access.listed_by_others || goes_by_names(path, names, report)
@@ -7848,83 +7923,82 @@ fn record(
                                 && !access.removed
                                 && !access.created
                                 && access.kind == Kind::File
+                                && !prelim_made.contains(&(root, rel.to_owned()))
                             {
-                                let (root, rel) = roots.split(path);
-                                if !prelim_made.contains(&(root, rel.to_owned())) {
-                                    if root == roots::TARGET {
-                                        let name = path
-                                            .file_name()
-                                            .and_then(OsStr::to_str)
-                                            .unwrap_or_default();
-                                        if name.starts_with("dep-") {
-                                            match fs::read(path)
-                                                .ok()
-                                                .and_then(|b| cargo_env_deps(&b))
-                                            {
-                                                Some(names) => watched_local.extend(names),
-                                                None => {
-                                                    dep_error = Some(format!(
-                                                        "{} does not say which variables Cargo watches",
-                                                        path.display()
-                                                    ));
-                                                }
+                                if root == roots::TARGET {
+                                    let name = path
+                                        .file_name()
+                                        .and_then(OsStr::to_str)
+                                        .unwrap_or_default();
+                                    if name.starts_with("dep-") {
+                                        match fs::read(path).ok().and_then(|b| cargo_env_deps(&b)) {
+                                            Some(names) => watched_local.extend(names),
+                                            None => {
+                                                dep_error = Some(format!(
+                                                    "{} does not say which variables Cargo watches",
+                                                    path.display()
+                                                ));
                                             }
-                                        } else if matches!(name, "stdout" | "output")
-                                            && let Ok(printed) = fs::read(path)
-                                        {
-                                            watched_local.extend(script_env_deps(&printed));
                                         }
-                                    }
-                                    if dep_error.is_none()
-                                        && !access.executed
-                                        && *path != Path::new("/etc/ld.so.cache")
-                                        && !(root == roots::TARGET
-                                            && rel == Path::new(".rustc_info.json"))
+                                    } else if matches!(name, "stdout" | "output")
+                                        && let Ok(printed) = fs::read(path)
                                     {
-                                        let first = access.stamp.unwrap();
-                                        file_digest = Some(match fs::metadata(path) {
-                                            Err(_) => Err(format!(
-                                                "{} went away while it ran",
-                                                path.display()
-                                            )),
-                                            Ok(meta) => {
-                                                let stamp = Stamp::of(&meta);
-                                                let renamed = first.same_contents(&stamp)
-                                                    && (std::os::unix::fs::MetadataExt::nlink(&meta)
-                                                        != access.links
-                                                        || (root == roots::TARGET
-                                                            && stamp.ctime >= first.ctime
-                                                            && matches!(
-                                                                path.extension()
-                                                                    .and_then(OsStr::to_str),
-                                                                Some("rmeta" | "rlib" | "so")
-                                                            )));
-                                                if stamp != first && (!renamed || crate::observe::file_mode(&meta) != access.mode) {
-                                                    Err(format!(
-                                                        "{} changed while it ran",
-                                                        path.display()
-                                                    ))
-                                                } else {
-                                                    match crate::cas::digest_for_check(
-                                                        path,
-                                                        stamp,
-                                                        root == roots::TARGET,
-                                                        roots,
-                                                        stamps,
-                                                        shared_stamps,
-                                                    ) {
-                                                        Ok((d, _learned, h)) => {
-                                                            hashed += h;
-                                                            Ok(d)
-                                                        }
-                                                        Err(e) => {
-                                                            Err(format!("{}: {e}", path.display()))
-                                                        }
+                                        watched_local.extend(script_env_deps(&printed));
+                                    }
+                                }
+                                if dep_error.is_none()
+                                    && !access.executed
+                                    && *path != Path::new("/etc/ld.so.cache")
+                                    && !(root == roots::TARGET
+                                        && rel == Path::new(".rustc_info.json"))
+                                {
+                                    let first = access.stamp.unwrap();
+                                    file_digest = Some(match fs::metadata(path) {
+                                        Err(_) => Err(format!(
+                                            "{} went away while it ran",
+                                            path.display()
+                                        )),
+                                        Ok(meta) => {
+                                            let stamp = Stamp::of(&meta);
+                                            let renamed = first.same_contents(&stamp)
+                                                && (std::os::unix::fs::MetadataExt::nlink(&meta)
+                                                    != access.links
+                                                    || (root == roots::TARGET
+                                                        && stamp.ctime >= first.ctime
+                                                        && matches!(
+                                                            path.extension()
+                                                                .and_then(OsStr::to_str),
+                                                            Some("rmeta" | "rlib" | "so")
+                                                        )));
+                                            if stamp != first
+                                                && (!renamed
+                                                    || crate::observe::file_mode(&meta)
+                                                        != access.mode)
+                                            {
+                                                Err(format!(
+                                                    "{} changed while it ran",
+                                                    path.display()
+                                                ))
+                                            } else {
+                                                match crate::cas::digest_for_check(
+                                                    path,
+                                                    stamp,
+                                                    root == roots::TARGET,
+                                                    roots,
+                                                    stamps,
+                                                    shared_stamps,
+                                                ) {
+                                                    Ok((d, _learned, h)) => {
+                                                        hashed += h;
+                                                        Ok(d)
+                                                    }
+                                                    Err(e) => {
+                                                        Err(format!("{}: {e}", path.display()))
                                                     }
                                                 }
                                             }
-                                        });
-                                    }
+                                        }
+                                    });
                                 }
                             }
                             out.push(Some(PathPrep {
@@ -7954,10 +8028,7 @@ fn record(
     } else {
         Vec::new()
     };
-    for (idx, (path, access)) in paths.into_iter().enumerate() {
-        if job.state(path) {
-            continue;
-        }
+    for (idx, (path, (access, root, rel))) in paths.into_iter().enumerate() {
         // Cargo asks git which files a package has, in order to compare
         // their times with what it built. That is all it takes from a
         // repository, whose own files differ from one checkout to the next
@@ -8003,7 +8074,7 @@ fn record(
         {
             continue;
         }
-        let (root, rel) = roots.split(path);
+
         // A generated file can use the current checkout's absolute
         // name, while a literal in source can keep using the old one.
         // Verify the original path too whenever it takes the same
@@ -8845,24 +8916,38 @@ fn record(
             .enumerate()
             .map(|(index, i)| ((i.root, i.path.clone()), index))
             .collect();
+        // A small edit can carry thousands of observed paths into
+        // this record. Avoid repeatedly hashing their components as
+        // the tables grow from the few inputs seen by Cargo this time.
+        if let Some(start) = start {
+            let base = &start.manifest;
+            let extra = base.inputs.len().saturating_sub(have.len());
+            have.reserve(extra);
+            manifest.inputs.reserve(extra);
+            own.reserve(base.own.len().saturating_sub(own.len()));
+        }
         // A stat by Cargo cannot replace a readdir by a compiler, build
         // script, or retained part of the build this one started from.
         let mut merge = |inputs: &mut Vec<Input>, input: Input| -> Result<(), String> {
             let place = (input.root, input.path.clone());
-            if let Some(&index) = have.get(&place) {
-                let earlier = &mut inputs[index];
-                if (matches!(input.state, State::Dir(Some(_), _) | State::RequiresAbsence)
-                    || carried.contains_key(&place))
-                    && (earlier.link != input.link || !earlier.state.merge(&input.state))
-                {
-                    return Err(format!(
-                        "inconsistent observations of {}",
-                        input.path.display()
-                    ));
+            use std::collections::hash_map::Entry;
+            match have.entry(place) {
+                Entry::Occupied(at) => {
+                    let earlier = &mut inputs[*at.get()];
+                    if (matches!(input.state, State::Dir(Some(_), _) | State::RequiresAbsence)
+                        || carried.contains_key(at.key()))
+                        && (earlier.link != input.link || !earlier.state.merge(&input.state))
+                    {
+                        return Err(format!(
+                            "inconsistent observations of {}",
+                            input.path.display()
+                        ));
+                    }
                 }
-            } else {
-                have.insert(place, inputs.len());
-                inputs.push(input);
+                Entry::Vacant(at) => {
+                    at.insert(inputs.len());
+                    inputs.push(input);
+                }
             }
             Ok(())
         };
@@ -8961,12 +9046,15 @@ fn record(
                 // this build found it, or not at all if it was not looked
                 // at this time.
                 let planned = replanned_set.contains(&position);
-                let own_jato = (input.root == roots::ABSOLUTE
-                    || (input.root == roots::WORK && input.path.starts_with("..")))
-                    && job
-                        .roots
-                        .join(input.root, &input.path)
-                        .is_some_and(|p| crate::roots::is_own_jato_path(&p));
+                let own_jato = if input.root == roots::ABSOLUTE {
+                    crate::roots::is_own_jato_path(&input.path)
+                } else {
+                    input.root == roots::WORK
+                        && input.path.starts_with("..")
+                        && roots
+                            .join(input.root, &input.path)
+                            .is_some_and(|p| crate::roots::is_own_jato_path(&p))
+                };
                 // A retained output can also be an input of the earlier
                 // run. Putting back the new file cannot satisfy a condition
                 // on what the script found there before replacing it.
@@ -9265,8 +9353,8 @@ fn record(
                 .collect();
             let mut levels: BTreeMap<&Path, BTreeMap<usize, &Input>> = BTreeMap::new();
             for input in &outside {
-                for (up, dir) in above.iter().enumerate() {
-                    if let Ok(name) = input.path.strip_prefix(dir)
+                for up in short_search_levels(&input.path, &above) {
+                    if let Ok(name) = input.path.strip_prefix(above[up])
                         && (1..=3).contains(&name.components().count())
                     {
                         levels.entry(name).or_default().insert(up + 1, input);
@@ -12146,6 +12234,78 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_search_levels_keep_every_name_visible_from_above() {
+        for work in [
+            "/",
+            "/x",
+            "/x/dir/checkout",
+            "//x/./dir//../copy",
+            "../relative",
+        ] {
+            let work = Path::new(work);
+            let above: Vec<_> = work.ancestors().skip(1).collect();
+            for dir in work.ancestors().chain([Path::new("/sibling")]) {
+                for suffix in [
+                    "",
+                    ".",
+                    "..",
+                    "x",
+                    "./x",
+                    "x//.",
+                    "x/../y",
+                    ".cargo/config.toml",
+                    "src/./bin/app",
+                    "a/b/c/d",
+                    "a/b/c/d/e/f",
+                    "many////slashes/",
+                ] {
+                    let path = dir.join(suffix);
+                    let found = |&i: &usize| {
+                        path.strip_prefix(above[i])
+                            .is_ok_and(|name| (1..=3).contains(&name.components().count()))
+                    };
+                    assert_eq!(
+                        short_search_levels(&path, &above)
+                            .filter(found)
+                            .collect::<Vec<_>>(),
+                        (0..above.len()).filter(found).collect::<Vec<_>>(),
+                        "{work:?}, {path:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn observed_paths_keep_component_order_and_equal_spellings_stable() {
+        let mut names = Vec::new();
+        for base in ["", "./", "../", "/", "/checkout/target/", "//alias/a//./"] {
+            for dir in ["..", ".", "a", "a-old", "a.", "a_", ".git", "a/../b"] {
+                for tail in ["", "/", "/.", "/a", "/a/b", "/z", "/./z", "//z"] {
+                    names.push(PathBuf::from(format!("{base}{dir}{tail}")));
+                }
+            }
+        }
+        names.push(PathBuf::from(OsStr::from_bytes(b"/a/\xff")));
+        let compare = |paths: &[PathBuf]| {
+            let mut actual: Vec<_> = paths
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, p)| (p, i))
+                .collect();
+            let mut expected = actual.clone();
+            expected.sort_by_key(|(path, _)| *path);
+            sort_observations(&mut actual);
+            assert_eq!(actual, expected);
+        };
+        compare(&names);
+        compare(&names[..60]);
+        names.push(PathBuf::from("x\0y"));
+        compare(&names);
+    }
 
     #[test]
     fn only_cargos_own_top_level_compiler_cache_can_switch() {
