@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Tie both archive digests in direct test plans and units to the same contents. Replace a library while recording and check that a known raw digest can still recover its own session-independent digest.
+- [ ] Measure how often direct tests can recover a normalized archive digest by raw checksum on a second target.
+
 - [x] Reuse the observation and new input positions of a file read by several retained compilers. Verify a backdated edit after restoring the shared file’s readers.
 - [ ] Compare classification and sorting costs for deep target paths without allocating a component list for every file.
 

@@ -1,5 +1,11 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.176
+
+Replaced a library after recording its raw checksum. The direct test recorder paired it with the replacement’s session-independent digest. The new test checks that race and a previously verified mapping for the missing original. Check both digests against the same file stamp or recover a known digest by raw checksum. Retire direct test plans and units that could have carried a mixed pair. Exercised Cargo tests with linked libraries, multiple worktrees, a patched dependency and nightly incremental verification.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 452 unit tests, 521 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.175
 
 A retained build merged an old input each time it appeared in a compiler’s list. It also looked up the file and any additional names for each reader. Merge once for retained compilers and share the new positions, keeping the separate observations from Cargo and scripts. Restored two readers of the same absolute input after a client edit, backdated a change to that input and checked both values in the executable.

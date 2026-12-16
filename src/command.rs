@@ -110,16 +110,16 @@ pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// Direct results keep checked metadata with a separate diagnostic byte stream.
 pub(crate) const DIAG_RESULT_EPOCH: u32 = 14;
-/// A cached test unit describes the complete pair and their sizes.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 14;
+/// Raw and session-independent archive digests identify the same bytes.
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 15;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
 pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v2";
 pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
-// Linked plans also carry observations made by the compiler.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 64;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 65;
+// Both kinds of linked plan verify each archive against its raw digest.
+pub(crate) const TEST_PLAN_EPOCH: u32 = 66;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 67;
 // Only bindings requiring live overrides use this format.
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 8;
 // Execution records include the observed toolchain library directory

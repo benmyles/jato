@@ -90,6 +90,8 @@ On a build after an edit, `plans_ms` in `jato why` measures the time spent bring
 
 A focused check can reuse a workspace check across a required dependency with `default-features = false` when that dependency has no default feature. Even `default = []` can change conditional compilation.
 
+Direct tests can reuse an incremental Rust library across compiler sessions. Jato first checks that the digest which ignores the session suffix came from the exact bytes of that library. Replacing an archive while Jato records it cannot substitute the replacement’s digest.
+
 When a linked compilation supplies both diagnostic and test plans, Jato can check a file once for both. Each plan compares the observation with its own expected value.
 On a workspace check, `jato diag` verifies compiler options before importing saved state and groups small updates to the shared index.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use.

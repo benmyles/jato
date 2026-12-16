@@ -791,15 +791,42 @@ fn workspace_lock_hash(work: &Path, stamps: &crate::stamps::StampCache) -> Optio
 
 // ---- fast session-independent .rlib digest helper --------------------------
 
+// An asynchronous recorder can reach a name after Cargo replaces it.
+// Only the digest of the very same archive can stand in for its raw bytes.
+fn recorded_rlib_digest(
+    path: &Path,
+    raw: &Digest,
+    stamps: &crate::stamps::StampCache,
+) -> Option<Digest> {
+    if path.extension() != Some(OsStr::new("rlib")) {
+        return None;
+    }
+    let key = crate::stamps::rlib_by_raw_key(raw);
+    if let Some(d) = stamps.get(&key) {
+        return Some(d);
+    }
+    let stamp = rlib_stamp(path)?;
+    let d = rlib_digest_at(path, stamp, stamps)?;
+    if digest_stamped_file(path, stamp, stamps)? != *raw {
+        return None;
+    }
+    stamps.put(&key, d);
+    Some(d)
+}
+
+fn rlib_stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_file().then(|| Stamp::of(&meta))
+}
+
 fn rlib_digest_fast(path: &Path, stamps: &crate::stamps::StampCache) -> Option<Digest> {
     if path.extension() != Some(OsStr::new("rlib")) {
         return None;
     }
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let stamp = Stamp::of(&meta);
+    rlib_digest_at(path, rlib_stamp(path)?, stamps)
+}
+
+fn rlib_digest_at(path: &Path, stamp: Stamp, stamps: &crate::stamps::StampCache) -> Option<Digest> {
     let tagged = Stamp {
         dev: stamp.dev | crate::cas::RLIB_STAMP_BIT,
         ..stamp
@@ -813,18 +840,15 @@ fn rlib_digest_fast(path: &Path, stamps: &crate::stamps::StampCache) -> Option<D
         stamps.put(&tagged, d);
         return Some(d);
     }
-    if let Ok(Some((d, read))) = scan::digest_rlib(path) {
-        let read_tagged = Stamp {
-            dev: read.dev | crate::cas::RLIB_STAMP_BIT,
-            ..read
-        };
-        stamps.put(&read_tagged, d);
-        if let Some(raw) = stamps.get(&read) {
-            stamps.put(&crate::stamps::rlib_by_raw_key(&raw), d);
-        }
-        return Some(d);
+    let (d, read) = scan::digest_rlib(path).ok()??;
+    if read != stamp {
+        return None;
     }
-    None
+    stamps.put(&tagged, d);
+    if let Some(raw) = stamps.get(&stamp) {
+        stamps.put(&crate::stamps::rlib_by_raw_key(&raw), d);
+    }
+    Some(d)
 }
 
 fn is_non_exec_artifact(path: &Path) -> bool {
@@ -1242,7 +1266,7 @@ pub fn prepare_unit_plan(
     let stamps = store.stamps();
     let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     let primary_full = canon_target.join(&primary_out.path);
-    let primary_rlib_digest = rlib_digest_fast(&primary_full, stamps);
+    let primary_rlib_digest = recorded_rlib_digest(&primary_full, &primary_out.digest, stamps);
 
     let rmeta_out = manifest.outputs.iter().find(|o| {
         o.root == roots::TARGET
@@ -1354,7 +1378,7 @@ pub fn prepare_unit_plan(
             let Some(digest) = raw_digest else {
                 continue;
             };
-            let rlib_digest = rlib_digest_fast(path, stamps);
+            let rlib_digest = recorded_rlib_digest(path, &digest, stamps);
             target_deps_map.insert(
                 rel.to_path_buf(),
                 TargetDep {
@@ -1391,7 +1415,7 @@ pub fn prepare_unit_plan(
             let Some(digest) = raw_digest else {
                 continue;
             };
-            let rlib_digest = rlib_digest_fast(&full, stamps);
+            let rlib_digest = recorded_rlib_digest(&full, &digest, stamps);
             target_deps_map.insert(
                 inp.path.clone(),
                 TargetDep {
@@ -3247,7 +3271,7 @@ fn save_cached_unit(
         Some(digest)
     };
     let primary_digest = artifact_digest(primary_path, &primary_meta)?;
-    let primary_rlib_digest = rlib_digest_fast(primary_path, stamps);
+    let primary_rlib_digest = recorded_rlib_digest(primary_path, &primary_digest, stamps);
 
     let rmeta = if let Some(path) = rmeta_path {
         let file = fs::symlink_metadata(path).ok()?;
@@ -4239,7 +4263,9 @@ pub fn try_run_direct_test(
         let live_path = effective_target.join(&p.primary_artifact_rel);
         if p.target_kind == "lib" {
             let live_raw = digest_file_fast(&live_path, &stamps);
-            let live_rlib = rlib_digest_fast(&live_path, &stamps);
+            let live_rlib = live_raw
+                .as_ref()
+                .and_then(|raw| recorded_rlib_digest(&live_path, raw, &stamps));
             let rlib_live = if (p.primary_artifact_digest.is_some()
                 && live_raw == p.primary_artifact_digest)
                 || (p.primary_rlib_digest.is_some() && live_rlib == p.primary_rlib_digest)
@@ -5782,6 +5808,48 @@ pub fn try_run_direct_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_plans_never_pair_an_rlib_with_its_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("libexample.rlib");
+        let stamps = crate::stamps::StampCache::open(dir.path()).unwrap();
+        let archive = |data: &str| {
+            format!(
+                "!<arch>\n{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}\x60\n{data}",
+                "demo.1.a.rcgu.o/",
+                0,
+                0,
+                0,
+                100644,
+                data.len()
+            )
+        };
+        fs::write(&path, archive("original")).unwrap();
+        let original = digest_file_fast(&path, &stamps).unwrap();
+        let expected = scan::digest_rlib(&path).unwrap().unwrap().0;
+        // Cargo can install a new file under the same name after the
+        // compiler finished, but before its recording thread reaches it.
+        let next = dir.path().join("next");
+        fs::write(&next, archive("replaced")).unwrap();
+        fs::rename(&next, &path).unwrap();
+        let replacement = digest_file_fast(&path, &stamps).unwrap();
+        let later = rlib_digest_fast(&path, &stamps).unwrap();
+        assert_ne!(expected, later);
+        assert_ne!(original, replacement);
+        assert_eq!(recorded_rlib_digest(&path, &original, &stamps), None);
+        assert_eq!(
+            recorded_rlib_digest(&path, &replacement, &stamps),
+            Some(later)
+        );
+        // A known mapping can still identify the exact bytes after the
+        // original file disappeared.
+        stamps.put(&crate::stamps::rlib_by_raw_key(&original), expected);
+        assert_eq!(
+            recorded_rlib_digest(&path, &original, &stamps),
+            Some(expected)
+        );
+    }
 
     fn words(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()

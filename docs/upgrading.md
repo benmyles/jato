@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Rust archives in 0.22.176
+
+Earlier versions could pair the raw checksum of a Rust archive with the session-independent checksum of a file that replaced it during recording. Jato learns fresh direct test plans and compiled test units. The first focused test can go through Cargo. Keep your existing compiler cache and target directory.
+
 ## Shared compiler inputs in 0.22.175
 
 Compilers often read the same files. Jato now copies those observations once when it records a build after an edit. The previous build records and the files in your target directory remain usable.
