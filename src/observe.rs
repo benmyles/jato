@@ -2053,8 +2053,13 @@ mod imp {
                 // Snapshot the same inode before the first possible write.
                 // A coarse timestamp that only settled after the first
                 // read cannot verify the contents of that read.
-                && (!access.read || (update && !access.executed
-                    && crate::stamps::stamp_at_rest_by(stamp, files.started)))
+                // A linker may also open an old object for reading and
+                // then unlink it. Capture the same, already settled inode
+                // at removal. A match still needs its replacement checked.
+                && (!access.read
+                    || (!access.executed
+                        && (update || (others && matches!(how, Use::Remove { by_cargo: false })))
+                        && crate::stamps::stamp_at_rest_by(stamp, files.started)))
                 && let Some(digest) = if update {
                     files.capture_update(&config.roots, path, stamp)
                 } else {

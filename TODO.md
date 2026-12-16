@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- [x] Check a large set of unchanged indexes across concurrent native cross-builds and still reject a changed file or one above the per-file limit.
+- [x] Recheck native links and build script executables after a header edit. Verify the old and new bytes before accepting a replacement.
+- [ ] Reduce the first verification pass after a native header edit. Keep declining to store any build that changed an index it read.
+
+- [x] Verify a script-created nested Cargo target and thousands of generated headers without weakening a restore’s original absence checks. Exercise a sibling directory and a backdated library edit.
+- [ ] Measure the first repeat with multiple nested targets sharing an ancestor. Separate profile checks, repeated lookups and the Cargo pass.
+- [ ] Measure checked, same-location reuse where a path needs escaping in Makefiles or JSON.
+
 - [x] Report the first failed check when a focused test rejects its compiler plan. Keep filenames and values out of the new fields.
 - [x] Exercise cold sibling tests with and without target mounts. Distinguish a missing archive from an unavailable generated path.
 - [ ] Measure absolute archive lookups by compiler and linker in unmounted builds. Check whether they can be avoided while preserving literal path reads.

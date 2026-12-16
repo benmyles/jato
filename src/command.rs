@@ -1738,10 +1738,17 @@ fn applied_build(
 ) -> Option<AppliedBuild> {
     let start = Instant::now();
     let target = job.roots.path(roots::TARGET)?;
-    let locks = crate::target_lock::Profiles::manifest(manifest)
+    let mut locks = crate::target_lock::Profiles::manifest(manifest)
         .lock_existing(target)
         .ok()?;
-    let existing = existing_script_paths(job, store, manifest, None);
+    let nested = nested_script_locks(job, manifest, Reuse::LiveScript).ok()?;
+    if nested.is_some() && inherited_fingerprints(manifest) {
+        return None;
+    }
+    let existing = live_script_paths(job, store, manifest, nested.as_ref(), Reuse::LiveScript);
+    if let Some(profiles) = nested {
+        profiles.keep(&mut locks);
+    }
     let stamp = script_paths_stamp(&job.roots, manifest, &existing);
     let matches = stamp.is_some() && manifest.holds(here, store).is_ok();
     for (index, state) in existing {
@@ -4776,7 +4783,18 @@ fn script_paths_stamp(
     if existing.is_empty() {
         return None;
     }
-    let mut h = blake3::Hasher::new_derive_key("jato applied script paths v1");
+    // A proof for inner profiles must come from a run with those
+    // profiles locked and the calling script's parent probes checked.
+    const NESTED_PATHS_EPOCH: &str = "jato applied nested script paths v1";
+    let context = if existing
+        .iter()
+        .any(|(i, _)| crate::target_lock::profile(&manifest.inputs[*i].path).is_none())
+    {
+        NESTED_PATHS_EPOCH
+    } else {
+        "jato applied script paths v1"
+    };
+    let mut h = blake3::Hasher::new_derive_key(context);
     let mut paths: Vec<_> = existing
         .iter()
         .map(|(i, _)| manifest.inputs[*i].path.as_path())
@@ -4796,7 +4814,7 @@ fn script_paths_stamp(
     Some(*h.finalize().as_bytes())
 }
 
-/// Only consider deeper OUT_DIRs for a live continuation of this exact
+/// Check nested profiles for a live continuation of this exact
 /// command. Lock every inner profile with observed compilation fingerprints,
 /// including host tools of a cross build. A busy or missing lock leaves
 /// their freshness entirely to Cargo.
@@ -4811,7 +4829,8 @@ fn nested_script_locks(
             i.root == roots::TARGET
                 && i.state == State::RequiresAbsence
                 && profile(&i.path).is_none()
-                && i.path.components().any(|c| c.as_os_str() == "build")
+                && (reuse == Reuse::LiveScript
+                    || i.path.components().any(|c| c.as_os_str() == "build"))
         })
     {
         return Ok(None);
@@ -4842,6 +4861,103 @@ fn nested_script_locks(
             );
             "left_to_cargo_locked"
         })
+}
+
+/// A script can create the inner target before it starts Cargo. Its
+/// original absence probes still matter on a restore. For the current
+/// build only, check the ancestors of a locked profile against the
+/// script's own compilation markers. Cargo will decide whether to
+/// retain the script. All generated files must still verify in place.
+fn existing_nested_roots(
+    job: &Job,
+    store: &mut Store,
+    manifest: &mut Manifest,
+    profiles: &crate::target_lock::NestedProfiles,
+    existing: &mut Vec<(usize, State)>,
+) {
+    let Some(target) = job.roots.path(roots::TARGET) else {
+        return;
+    };
+    // One representative per profile, even for thousands of crates.
+    let mut marked = BTreeMap::new();
+    for script in &manifest.scripts {
+        for &id in &script.outputs {
+            let out = &manifest.outputs[id as usize];
+            if out.root == roots::TARGET
+                && let Some((profile, _)) = cargo_dep_unit(&out.path)
+                && profiles.contains(profile)
+            {
+                marked.entry(profile).or_insert((script, out));
+            }
+        }
+    }
+    for (profile, (script, marker)) in marked {
+        let mut verified = None;
+        for dir in profile
+            .ancestors()
+            .skip(1)
+            .take_while(|d| !d.as_os_str().is_empty())
+        {
+            let Ok(at) = manifest
+                .inputs
+                .binary_search_by(|i| (i.root, i.path.as_path()).cmp(&(roots::TARGET, dir)))
+            else {
+                continue;
+            };
+            let index = at as u32;
+            let input = &manifest.inputs[at];
+            if input.state != State::RequiresAbsence
+                || input.link.is_some()
+                || script.inputs.binary_search(&index).is_err()
+                || [
+                    &manifest.strays,
+                    &manifest.read,
+                    &manifest.cargos,
+                    &manifest.asked,
+                ]
+                .iter()
+                .any(|group| group.binary_search(&index).is_ok())
+                || manifest
+                    .scripts
+                    .iter()
+                    .filter(|s| s.inputs.binary_search(&index).is_ok())
+                    .nth(1)
+                    .is_some()
+            {
+                continue;
+            }
+            // An inner compiler can also have looked up a component
+            // while resolving its output. No unrelated reader may
+            // inherit the script's exception.
+            if manifest.parts.iter().any(|part| {
+                part.inputs.binary_search(&index).is_ok()
+                    && (part.outputs.is_empty()
+                        || !part.outputs.iter().all(|&i| {
+                            let file = &manifest.outputs[i as usize];
+                            file.root == roots::TARGET
+                                && file.path.starts_with(dir)
+                                && file
+                                    .path
+                                    .ancestors()
+                                    .skip(1)
+                                    .any(|path| profiles.contains(path))
+                        }))
+            }) {
+                continue;
+            }
+            let path = target.join(dir);
+            if let Ok(meta) = path.symlink_metadata()
+                && meta.is_dir()
+                && path.canonicalize().is_ok_and(|real| real == path)
+                && *verified.get_or_insert_with(|| {
+                    store.holds(marker, &target.join(&marker.path), &job.roots)
+                })
+            {
+                existing.push((at, State::RequiresAbsence));
+                manifest.inputs[at].state = State::directory(None, observe::file_mode(&meta));
+            }
+        }
+    }
 }
 
 fn has_live_script_inputs(manifest: &Manifest) -> bool {
@@ -4895,6 +5011,7 @@ fn existing_script_paths(
     let mut private = None;
     for script in &manifest.scripts {
         let mut generated = None;
+        let mut checked_parent = PathBuf::new();
         for &index in &script.inputs {
             let input = &manifest.inputs[index as usize];
             let replaced = matches!(input.state, State::File(_, _, 1));
@@ -4985,7 +5102,20 @@ fn existing_script_paths(
             {
                 continue;
             }
-            if path.canonicalize().is_ok_and(|real| real == path) {
+            // Thousands of generated headers can share a directory.
+            // The inner profiles are locked. Each file above passed a
+            // non-following metadata check, and we check all parents
+            // again before accepting a live build.
+            let same_parent =
+                inner && meta.is_file() && path.parent() == Some(checked_parent.as_path());
+            if same_parent || path.canonicalize().is_ok_and(|real| real == path) {
+                if inner
+                    && meta.is_file()
+                    && !same_parent
+                    && let Some(parent) = path.parent()
+                {
+                    checked_parent = parent.to_owned();
+                }
                 // For a file, Absent accepts the manifest's own exact
                 // output. The live check also requires every file on disk.
                 let live = if meta.is_dir() {
@@ -5034,6 +5164,22 @@ fn continue_in_target(
     continue_live_edit(job, store, &mut manifest, &mut here, reuse)
 }
 
+fn live_script_paths(
+    job: &Job,
+    store: &mut Store,
+    manifest: &mut Manifest,
+    nested: Option<&crate::target_lock::NestedProfiles>,
+    reuse: Reuse,
+) -> Vec<(usize, State)> {
+    let mut existing = existing_script_paths(job, store, manifest, nested);
+    if reuse == Reuse::LiveScript
+        && let Some(profiles) = nested
+    {
+        existing_nested_roots(job, store, manifest, profiles, &mut existing);
+    }
+    existing
+}
+
 /// A failed attempt to keep a script's outputs must leave its original
 /// script inputs in force for the normal restore and the next candidate.
 fn continue_live_edit(
@@ -5044,7 +5190,7 @@ fn continue_live_edit(
     reuse: Reuse,
 ) -> std::result::Result<Start, &'static str> {
     let nested = nested_script_locks(job, manifest, reuse)?;
-    let existing = existing_script_paths(job, store, manifest, nested.as_ref());
+    let existing = live_script_paths(job, store, manifest, nested.as_ref(), reuse);
     if reuse == Reuse::LiveScript && existing.is_empty() {
         return Err("left_to_cargo_no_script_probe");
     }
@@ -7082,7 +7228,7 @@ pub enum Recording<'a> {
 /// Preserve the script's input even when both versions are identical.
 /// The leading Cargo's special treatment of its own metadata cannot
 /// apply here. Any path can be an input to another Cargo invocation.
-struct NestedRewrites<'a> {
+struct TargetRewrites<'a> {
     report: &'a Report,
     // A compiler output and its public hard link can have different
     // change times. Cargo removes the former before examining the latter.
@@ -7090,7 +7236,7 @@ struct NestedRewrites<'a> {
     remaining: u64,
 }
 
-impl<'a> NestedRewrites<'a> {
+impl<'a> TargetRewrites<'a> {
     fn new(report: &'a Report) -> Self {
         let removed = report
             .cargo_links
@@ -7150,17 +7296,31 @@ impl<'a> NestedRewrites<'a> {
         digest == before && fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == now)
     }
 
-    /// A replacement by Cargo, or a file it removed and a compiler
-    /// in the same build made again.
+    /// A replacement by Cargo, a file Cargo removed and a compiler
+    /// recreated, or a generated file a tool read before unlinking it.
     fn condition(
         &mut self,
         store: &Store,
         path: &Path,
+        rel: &Path,
         a: &observe::Access,
         meta: &fs::Metadata,
     ) -> Option<State> {
         use std::os::unix::fs::MetadataExt;
-        if !a.nested_cargo
+        // A linker can open its old output and unlink it before
+        // creating the new one. Require one script, one name and
+        // identical contents and permissions. Remember the old file
+        // as an input even though the script wrote that name.
+        let generated = !a.nested_cargo
+            && a.written
+            && a.kind == Kind::File
+            && a.read
+            && a.tried_removal
+            && !a.executed
+            && a.links == 1
+            && meta.nlink() == 1
+            && Manifest::is_build_script_out_path(rel);
+        if !(a.nested_cargo || generated)
             || a.link.is_some()
             || a.origin.is_some()
             || a.updated
@@ -7185,7 +7345,12 @@ impl<'a> NestedRewrites<'a> {
             {
                 return Some(State::observed_directory(a));
             }
-        } else if !a.removed || !a.appeared || !a.tried_removal || a.read || a.executed {
+        } else if !a.removed
+            || !a.appeared
+            || !a.tried_removal
+            || a.read
+            || (a.executed && (a.links != 1 || meta.nlink() != 1))
+        {
             return None;
         }
         if a.kind != Kind::File || !meta.is_file() {
@@ -7198,9 +7363,15 @@ impl<'a> NestedRewrites<'a> {
         let &digest = self.report.predecessors.get(&old)?;
         let now = Stamp::of(meta);
         let state = match (a.links, meta.nlink()) {
+            // Cargo removed the old compiler output. An observed unit
+            // supplied the replacement and Cargo ran it. An execution
+            // before removal would have set read on the old file.
+            (1, 1) if !a.written && a.executed && crate::manifest::executable(path) => {
+                State::Program(digest, a.mode, 1)
+            }
             (1, 1)
                 if !a.executed
-                    && !(a.read && a.tried_removal)
+                    && (generated || !(a.read && a.tried_removal))
                     && crate::manifest::updatable(path) =>
             {
                 State::Update(digest, a.mode, 1)
@@ -7502,7 +7673,7 @@ fn record(
             .map(PathBuf::as_path)
             .unwrap_or(Path::new("build script"))
     };
-    let mut nested_cargo = NestedRewrites::new(report);
+    let mut rewrites = TargetRewrites::new(report);
     let mut script_outputs = HashMap::new();
     if let Some(parts) = parts {
         for child in &parts.scripted {
@@ -7911,19 +8082,19 @@ fn record(
             None
         };
         if access.written && update.is_none() {
-            let nested = if !prior_absence
+            let rewrite = if !prior_absence
                 && job.scope == Scope::Build
                 && root == roots::TARGET
                 && tool.is_none()
-                && access.nested_cargo
+                && (access.nested_cargo || (access.read && access.tried_removal))
             {
                 now.as_ref()
                     .ok()
-                    .and_then(|m| nested_cargo.condition(store, path, access, m))
+                    .and_then(|m| rewrites.condition(store, path, rel, access, m))
             } else {
                 None
             };
-            let identical = nested.is_some();
+            let identical = rewrite.is_some();
             if !prior_absence
                 && !(root == roots::TARGET
                     && !access.stray
@@ -7944,7 +8115,7 @@ fn record(
             {
                 let place = (root, rel.to_owned());
                 let Some(state) =
-                    nested.or_else(|| State::before_replacement(store, report, root, rel, access))
+                    rewrite.or_else(|| State::before_replacement(store, report, root, rel, access))
                 else {
                     // Keep the observations for the other units. Cargo has
                     // to run this script again, with the file it finds there.
@@ -8059,7 +8230,7 @@ fn record(
                 && let place = (root, rel.to_owned())
                 && parts.is_some_and(|p| p.outputs.contains_key(&place))
                 && let Ok(meta) = &now
-                && let Some(state) = nested_cargo.condition(store, path, access, meta)
+                && let Some(state) = rewrites.condition(store, path, rel, access, meta)
             {
                 did.0.push(place.clone());
                 conditional_outputs.insert(place.clone());

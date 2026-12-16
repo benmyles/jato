@@ -1,5 +1,13 @@
 # Upgrading Jato
 
+## Nested builds and native tools in 0.22.173
+
+A larger build can verify more small files opened for update. This helps when several native compilers share an index directory. The limit for these checks is 32 MiB of reads per build, including verification. Jato still declines to store a result if a file changed or it could not verify the initial file. Existing entries remain usable.
+
+A native linker can read an old object and replace it with identical bytes. The inner Cargo may also replace a build script before running it. Jato verifies each replacement and retains the old file as an input. A change to the file, its permissions or the number of hard links still prevents reuse.
+
+When a script creates a directory before starting another Cargo there, the first repeat can now verify the existing files and let Cargo decide whether to keep that run. Later requests can reuse the confirmed result while both targets remain intact. A new target still has to satisfy the script’s original checks. No settings or target cleanup are needed.
+
 ## Build script locations in 0.22.172
 
 Earlier versions could reuse a script’s result after a move when it emitted a value derived from a directory name. If a script branches on its location, repeat affected checks with this version. Jato learns new script results, whole builds and direct plans automatically. Keep your existing targets and compiler cache. The first build in another worktree or target can take longer as Cargo runs scripts there.

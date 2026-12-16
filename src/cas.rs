@@ -3908,7 +3908,10 @@ impl Predecessors {
             stamps: stamps.clone(),
             #[cfg(target_os = "linux")]
             started: SystemTime::now(),
-            remaining: Arc::new(std::sync::atomic::AtomicUsize::new(4 << 20)),
+            // Parallel native builds can open hundreds of 16 KiB
+            // indexes. Charge all three reads and at least one page
+            // per attempt, shared by every tool in this build.
+            remaining: Arc::new(std::sync::atomic::AtomicUsize::new(32 << 20)),
             // A native library can have hundreds of object files.
             // Keep replacements separate from external index updates.
             outputs: Arc::new(std::sync::atomic::AtomicUsize::new(32 << 20)),
@@ -8132,7 +8135,7 @@ mod tests {
         assert_eq!(probes.outputs.load(Relaxed), 30 << 20);
         assert_eq!(probes.capture(&roots, &object, stable), digest);
         assert_eq!(probes.outputs.load(Relaxed), 30 << 20);
-        assert_eq!(probes.remaining.load(Relaxed), 4 << 20);
+        assert_eq!(probes.remaining.load(Relaxed), 32 << 20);
 
         // Each failed open spends its share too. A stale or missing
         // file cannot let many scripts exceed the shared read budget.

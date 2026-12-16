@@ -467,8 +467,10 @@ impl InputMismatch {
     pub(crate) fn script_probe(self, manifest: &Manifest) -> bool {
         self.root == crate::roots::TARGET
             && manifest.inputs.get(self.position).is_some_and(|i| {
-                matches!(i.state, State::RequiresAbsence | State::File(_, _, 1))
-                    && Manifest::is_build_script_out_path(&i.path)
+                (matches!(i.state, State::RequiresAbsence | State::File(_, _, 1))
+                    && Manifest::is_build_script_out_path(&i.path))
+                    || (i.state == State::RequiresAbsence
+                        && crate::target_lock::profile(&i.path).is_none())
             })
     }
 

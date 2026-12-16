@@ -5365,8 +5365,15 @@ fn a_large_native_build_verifies_every_small_index_opened_for_update() {
     }
     let p = Project::whole();
     let indexes = p.temp.path().join("indexes");
+    // Native indexes for many headers can reach tens of KiB each.
+    // Include some tiny ones as well as enough large ones to require
+    // more than 4 MiB across the before, script and build checks.
+    let sample = "A".repeat(16 * 1024);
     for i in 0..384 {
-        write(indexes.join(i.to_string()), "A");
+        write(
+            indexes.join(i.to_string()),
+            if i < 192 { "A" } else { &sample },
+        );
     }
     write(
         p.root.join("src/main.rs"),
@@ -5417,7 +5424,9 @@ fn main() {
     run(false, base);
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
     let last = indexes.join("383");
-    write(&last, "B");
+    let mut changed = sample.into_bytes();
+    changed[0] = b'B';
+    fs::write(&last, &changed).unwrap();
     make_old(&last);
     p.clean();
     run(false, base + 1);
@@ -5425,7 +5434,8 @@ fn main() {
     let before = p.count("build_stored");
     p.clean();
     run(true, base + 1);
-    assert_eq!(fs::read(&last).unwrap(), b"Z");
+    changed[0] = b'Z';
+    assert_eq!(fs::read(&last).unwrap(), changed);
     assert_eq!(p.count("build_stored"), before);
     // The bound on a single initial read stays in effect. With no
     // initial digest, report the missing evidence.
@@ -7077,7 +7087,122 @@ fn nested_cargo_cannot_teach_an_outer_diagnostic_its_profile_or_features() {
 }
 
 #[test]
+fn nested_cargo_can_keep_a_target_created_by_its_calling_script() {
+    if !observes() {
+        return;
+    }
+    for (scripts, headers) in [("0", 0), ("1", 4097)] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner']\n",
+        );
+        write(
+            p.root.join("inner/Cargo.toml"),
+            "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        let source = p.root.join("inner/src/main.rs");
+        write(&source, r#"fn main(){print!("first");}"#);
+        if headers != 0 {
+            // More names than the bound on edits we try to restore.
+            let generate = r#"fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+                    .join("include/schema");
+                std::fs::create_dir_all(&out).unwrap();
+                for i in 0..COUNT {
+                    let path = out.join(format!("item-{i}.h"));
+                    if !path.exists() { std::fs::write(path, "one").unwrap(); }
+                }
+                println!("cargo:rerun-if-changed=build.rs");
+            }"#;
+            write(
+                p.root.join("inner/build.rs"),
+                &generate.replace("COUNT", &headers.to_string()),
+            );
+        }
+        let main = p.root.join("src/main.rs");
+        write(&main, r#"fn main(){print!("{}",env!("CARRIED"));}"#);
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env, fs, path::Path, process::Command};
+fn main() {
+    let host = env::var("HOST").unwrap();
+    let root = Path::new("target/tools");
+    let existed = root.exists();
+    let extra = root.join("extra").is_dir();
+    let target = root.join(&host);
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("wrapper"), "compiler").unwrap();
+    let status = Command::new(env::var_os("CARGO").unwrap())
+        .args(["build","--release","--locked","-p","inner","--target",&host,"--target-dir"])
+        .arg(&target).env_remove("CARGO_TARGET_DIR").status().unwrap();
+    assert!(status.success());
+    let output = Command::new(target.join(host).join("release/inner")).output().unwrap();
+    assert!(output.status.success());
+    let name = if extra { "override".to_string() } else { String::from_utf8(output.stdout).unwrap() };
+    println!("cargo:rustc-env=CARRIED={name}:{existed}");
+    println!("cargo:rerun-if-changed=inner/src/main.rs");
+}"#,
+        );
+        let run = |want: &[u8]| {
+            let out = success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-p", "app"]),
+            );
+            let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+                want,
+                "script cache {scripts}\n{trace}"
+            );
+            trace
+        };
+        let first = run(b"first:false");
+        let repeat = run(b"first:false");
+        assert!(
+            repeat.contains("verified the current build"),
+            "{first}\n{repeat}"
+        );
+        let hits = p.count("build_hit");
+        let verified = run(b"first:false");
+        assert_eq!(p.count("build_hit"), hits + 1, "{verified}");
+        write(&main, r#"fn main(){print!("edit:{}",env!("CARRIED"));}"#);
+        let edit = run(b"edit:first:false");
+        assert!(
+            edit.contains("continuing in-place from recorded build")
+                && !edit.contains("rechecking nested Cargo fingerprints"),
+            "{edit}"
+        );
+        // A sibling directory the script examined is a real input.
+        // Its appearance cannot be charged to the inner Cargo.
+        let foreign = p.root.join("target/tools/extra");
+        fs::create_dir_all(&foreign).unwrap();
+        let changed = run(b"edit:override:true");
+        assert_eq!(p.count("build_hit"), hits + 1, "{changed}");
+        // Restoring over a preexisting directory would give the wrong
+        // answer. A live continuation must retain the original probes.
+        p.clean();
+        fs::create_dir_all(p.root.join("target/tools")).unwrap();
+        run(b"edit:first:true");
+        write(&source, r#"fn main(){print!("other");}"#);
+        make_old(&source);
+        run(b"edit:other:true");
+    }
+}
+
+#[test]
 fn nested_cargo_can_repeat_an_identical_rewrite_in_a_warm_target() {
+    check_nested_rewrite(false);
+}
+
+#[test]
+fn nested_cargo_can_replace_a_build_script_on_stable_and_nightly() {
+    check_nested_rewrite(true);
+}
+
+fn check_nested_rewrite(generated: bool) {
     if !observes() {
         return;
     }
@@ -7092,7 +7217,16 @@ fn nested_cargo_can_repeat_an_identical_rewrite_in_a_warm_target() {
             "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
         );
         let source = p.root.join("inner/src/main.rs");
-        write(&source, r#"fn main(){print!("first");}"#);
+        let script = p.root.join("inner/build.rs");
+        let generator = r#"fn main() { println!("cargo:rustc-env=VALUE=first"); }"#;
+        if generated {
+            // The inner Cargo can clear a previous script executable
+            // and run the identical file supplied by its compiler.
+            write(&script, generator);
+            write(&source, r#"fn main(){print!("{}",env!("VALUE"));}"#);
+        } else {
+            write(&source, r#"fn main(){print!("first");}"#);
+        }
         write(
             p.root.join("src/main.rs"),
             r#"fn main(){print!("{}",env!("CARRIED"));}"#,
@@ -7115,9 +7249,15 @@ fn main() {
 }"#,
         );
         let build = |cache: &str, value: &[u8]| {
+            let mut cmd = p.command();
+            if generated
+                && let Some(rustc) = std::env::var_os("JATO_TEST_NIGHTLY").map(PathBuf::from)
+            {
+                cmd.env("CARGO", rustc.with_file_name("cargo"))
+                    .env("RUSTC", rustc);
+            }
             let out = success(
-                p.command()
-                    .env("JATO_CACHE_SCRIPTS", scripts)
+                cmd.env("JATO_CACHE_SCRIPTS", scripts)
                     .env("JATO_CACHE_DIR", p.temp.path().join(cache))
                     .env("JATO_LOG", "debug")
                     .args(["build", "-p", "app"]),
@@ -7142,6 +7282,15 @@ fn main() {
             "{scripts}\n{recorded}\n{again}"
         );
 
+        if generated {
+            // A different compiler result cannot confirm the prior script.
+            write(&script, &generator.replace("first", "other"));
+            make_old(&script);
+            build("cache", b"other");
+            assert_eq!(p.count("build_hit"), hits + 1);
+            build("cache", b"other");
+            continue;
+        }
         // Changing only the consumer leaves the startup proof for its
         // build script intact. Its nested marker cannot vouch for an
         // outer unit, or force every outer unit to run again.
@@ -10397,6 +10546,91 @@ fn main(){
         }
         run("cache");
         assert_eq!(p.count("build_hit"), 1, "scripts {scripts}: {}", why());
+    }
+}
+
+#[test]
+fn a_linker_reading_an_object_before_unlink_must_leave_identical_bytes() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    let object=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("prior.o");
+    println!("cargo:rerun-if-changed=build.rs");
+    // A tool opens the old file for reading and unlinks it before
+    // writing its replacement. Its answer depends on the old bytes.
+    let seen=if object.is_file() {
+        let previous=fs::read_to_string(&object).unwrap();
+        fs::remove_file(&object).unwrap();
+        previous
+    } else {String::from("missing")};
+    fs::write(&object,b"original").unwrap();
+    println!("cargo:rustc-env=PRIOR={seen}");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}",env!("PRIOR"));}"#,
+        );
+        let build = |store: &str, expected: &[u8]| {
+            let out = success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_CACHE_DIR", p.temp.path().join(store))
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-p", "app"]),
+            );
+            let trace = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+                expected,
+                "{trace}"
+            );
+            trace.into_owned()
+        };
+        build("populate", b"missing");
+        let recorded = build("cache", b"original");
+        assert_eq!(p.count("build_stored"), 1, "{scripts}\n{recorded}");
+        let again = build("cache", b"original");
+        assert_eq!(p.count("build_hit"), 1, "{scripts}\n{again}");
+        let target = p.root.join("target");
+        let object = target.join(
+            files_of(&target)
+                .into_iter()
+                .find(|p| p.ends_with("prior.o"))
+                .unwrap(),
+        );
+        write(&object, "modified");
+        make_old(&object);
+        // Force this script to run with a new cache and a real change.
+        let changed = build("different", b"modified");
+        assert!(changed.contains("[cargo] not stored:"), "{changed}");
+        write(&object, "modified");
+        make_old(&object);
+        let changed = build("cache", b"modified");
+        assert_eq!(p.count("build_hit"), 1, "{changed}");
+        assert_eq!(p.count("build_stored"), 1, "{changed}");
+
+        // A digest alone cannot vouch for the old permissions or for a
+        // second name that would still point at the old inode.
+        use std::os::unix::fs::PermissionsExt;
+        let mut mode = fs::metadata(&object).unwrap().permissions();
+        mode.set_mode(mode.mode() ^ 0o100);
+        fs::set_permissions(&object, mode).unwrap();
+        let changed = build("mode", b"original");
+        assert!(changed.contains("[cargo] not stored:"), "{changed}");
+        let alias = p.temp.path().join("alias");
+        fs::hard_link(&object, &alias).unwrap();
+        let linked = build("links", b"original");
+        assert!(linked.contains("[cargo] not stored:"), "{linked}");
+        assert_eq!(fs::read(alias).unwrap(), b"original");
+        p.clean();
+        build("cache", b"missing");
     }
 }
 

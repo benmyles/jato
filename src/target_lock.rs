@@ -157,7 +157,7 @@ impl Drop for CargoLocks {
 /// there or follow a replaced directory while deciding whether to trust it.
 pub(crate) struct NestedProfiles {
     profiles: BTreeSet<PathBuf>,
-    _locks: CargoLocks,
+    locks: CargoLocks,
 }
 
 impl NestedProfiles {
@@ -166,8 +166,14 @@ impl NestedProfiles {
         let held = profiles.lock_existing(target)?;
         Ok(Self {
             profiles: profiles.0,
-            _locks: held,
+            locks: held,
         })
+    }
+
+    /// Keep every inner profile locked through the same point as the
+    /// outer profiles when accepting a complete build in place.
+    pub(crate) fn keep(mut self, outer: &mut CargoLocks) {
+        outer.0.append(&mut self.locks.0);
     }
 
     pub(crate) fn contains(&self, profile: &Path) -> bool {
@@ -297,7 +303,12 @@ mod tests {
         let held = lock().unwrap();
         assert!(held.contains(&host) && held.contains(&cross));
         assert!(host_lock.try_lock().is_err() && other.try_lock().is_err());
-        drop(held);
+        let mut outer = CargoLocks::default();
+        held.keep(&mut outer);
+        assert!(host_lock.try_lock().is_err() && other.try_lock().is_err());
+        drop(outer);
+        host_lock.try_lock().unwrap();
+        host_lock.unlock().unwrap();
         fs::remove_file(&b).unwrap();
         symlink(&a, &b).unwrap();
         assert!(lock().is_err());
@@ -374,11 +385,18 @@ mod tests {
         let active = File::create_new(path).unwrap();
         active.try_lock().unwrap();
         assert!(profiles.lock_existing(&target).is_err());
+        // Another test can fork between lock and close. Release the
+        // shared open file description explicitly, just as CargoLocks
+        // does. Keep a duplicate to exercise the fork window every time.
+        let inherited = active.try_clone().unwrap();
+        active.unlock().unwrap();
         drop(active);
         let guard = profiles.lock_existing(&target).unwrap();
+        let held = guard.0[0].try_clone().unwrap();
         assert!(profiles.lock(&target).is_err());
         drop(guard);
         profiles.lock(&target).unwrap();
+        drop((inherited, held));
     }
 
     #[test]
