@@ -55,20 +55,7 @@ use crate::command::{
 // even when it passes placeholders instead of paths for their binaries.
 // Older plans already kept that marker but could omit the binaries.
 fn plan_version(env: &[(Vec<u8>, Vec<u8>)], overrides: &[Vec<u8>], args: &[Vec<u8>]) -> u32 {
-    // The force-warn flag survives in older plans even though the
-    // corresponding JSON reporting mode was lost.
-    if args.iter().any(|arg| {
-        matches!(
-            arg.as_slice(),
-            b"--force-warn=unused_crate_dependencies" | b"--force-warn=unused-crate-dependencies"
-        ) || arg.starts_with(b"--json=unused-externs")
-    }) || args.windows(2).any(|a| {
-        a[0] == b"--force-warn"
-            && matches!(
-                a[1].as_slice(),
-                b"unused_crate_dependencies" | b"unused-crate-dependencies"
-            )
-    }) {
+    if crate::overlay::tracks_unused_externs(args) {
         DIAG_EXTERN_EPOCH
     } else if env.iter().any(|(k, _)| k == b"CARGO_TARGET_TMPDIR") {
         DIAG_INTEGRATION_EPOCH
@@ -2783,21 +2770,8 @@ pub fn prepare_unit_plan(
             i += 1;
             continue;
         }
-        // Cargo collects dependency usage across units. Its JSON mode
-        // can silence a forced unused_crate_dependencies warning for
-        // just this crate. Keep that choice when replacing the other
-        // output formatting flags, including for the option probe.
-        if let Some(modes) = s.and_then(|flag| {
-            if flag == "--json" {
-                raw_args.get(i + 1)?.to_str()
-            } else {
-                flag.strip_prefix("--json=")
-            }
-        }) && let Some(mode) = modes
-            .split(',')
-            .find(|m| matches!(*m, "unused-externs" | "unused-externs-silent"))
-        {
-            cleaned_args.push(format!("--json={mode}").into_bytes());
+        if let Some(mode) = crate::overlay::unused_extern_mode(raw_args, i) {
+            cleaned_args.push(mode);
         }
         // Strip `--out-dir`, `-o`, `--error-format`, `--json`,
         // `--diagnostic-width`, `--color`, and `-C incremental=...`.

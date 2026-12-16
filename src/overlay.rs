@@ -16,6 +16,40 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+pub(crate) fn tracks_unused_externs(args: &[Vec<u8>]) -> bool {
+    // The force-warn flag survives in older plans even though the
+    // corresponding JSON reporting mode was lost.
+    args.iter().any(|arg| {
+        matches!(
+            arg.as_slice(),
+            b"--force-warn=unused_crate_dependencies" | b"--force-warn=unused-crate-dependencies"
+        ) || arg.starts_with(b"--json=unused-externs")
+    }) || args.windows(2).any(|a| {
+        a[0] == b"--force-warn"
+            && matches!(
+                a[1].as_slice(),
+                b"unused_crate_dependencies" | b"unused-crate-dependencies"
+            )
+    })
+}
+
+pub(crate) fn unused_extern_mode(raw_args: &[std::ffi::OsString], i: usize) -> Option<Vec<u8>> {
+    // Cargo collects dependency usage across units. Its JSON mode
+    // can silence a forced unused_crate_dependencies warning for
+    // just this crate. Keep that choice when replacing the other
+    // output formatting flags, including for the option probe.
+    let flag = raw_args[i].to_str()?;
+    let modes = if flag == "--json" {
+        raw_args.get(i + 1)?.to_str()?
+    } else {
+        flag.strip_prefix("--json=")?
+    };
+    modes
+        .split(',')
+        .find(|m| matches!(*m, "unused-externs" | "unused-externs-silent"))
+        .map(|mode| format!("--json={mode}").into_bytes())
+}
+
 /// Each direct compiler result has small structured metadata. Keep the
 /// original diagnostic stream as bytes, outside the JSON, so that a large
 /// warning does not become thousands of decimal numbers. Check the kind,

@@ -328,6 +328,16 @@ impl<'a> PlanRecord<'a> {
     }
 }
 
+fn plan_version(args: &[Vec<u8>], overrides: &[Vec<u8>]) -> u32 {
+    if crate::overlay::tracks_unused_externs(args) {
+        crate::command::TEST_EXTERN_EPOCH
+    } else if overrides.is_empty() {
+        BUILD_PLAN_VERSION
+    } else {
+        crate::command::TEST_OVERRIDE_EPOCH
+    }
+}
+
 impl BuildPlan {
     fn library(&self) -> bool {
         !self.test_harness && matches!(self.target_kind.as_str(), "lib" | "proc-macro")
@@ -548,11 +558,7 @@ impl BuildPlan {
     fn decode_body(rest: &[u8]) -> Option<Self> {
         let raw = crate::wire::decompress_record(rest, 16 << 20).ok()?;
         let plan = Self::from_body(&raw)?;
-        let expected = if plan.required_overrides.is_empty() {
-            BUILD_PLAN_VERSION
-        } else {
-            crate::command::TEST_OVERRIDE_EPOCH
-        };
+        let expected = plan_version(&plan.args, &plan.required_overrides);
         (plan.version == expected).then_some(plan)
     }
 }
@@ -1209,6 +1215,9 @@ pub fn prepare_unit_plan(
             i += 1;
             continue;
         }
+        if let Some(mode) = crate::overlay::unused_extern_mode(raw_args, i) {
+            cleaned_args.push(mode);
+        }
         if matches!(
             s,
             Some(
@@ -1564,11 +1573,7 @@ pub fn prepare_unit_plan(
         // Unit recording sets this only for rendered diagnostics.
         compiler_messages: manifest.ansi.is_some(),
         script_warnings: bs_meta.emits_warning,
-        version: if required_overrides.is_empty() {
-            BUILD_PLAN_VERSION
-        } else {
-            crate::command::TEST_OVERRIDE_EPOCH
-        },
+        version: plan_version(&cleaned_args, &required_overrides),
         recorded_at_secs: now_secs(),
         package_name,
         package_manifest,
@@ -2612,6 +2617,7 @@ fn build_probe_args(
     has_out_dir_materialized: bool,
     probe_src: &Path,
     extra_link_args: Option<&[OsString; 2]>,
+    diagnostics: &[&str],
 ) -> Option<Vec<OsString>> {
     let mut argv: Vec<OsString> = Vec::with_capacity(plan.args.len() + 12);
     for (path, alias) in [
@@ -2705,6 +2711,9 @@ fn build_probe_args(
         argv.push(OsString::from_vec(unm));
         i += 1;
     }
+    // rustc includes JSON artifact reporting in the incremental option
+    // mark. Probe the same output options used by this compilation.
+    argv.extend(diagnostics.iter().map(OsString::from));
     if !replaced_src {
         return None;
     }
@@ -2727,6 +2736,7 @@ fn direct_inc_identity(
     overlay_target: &Path,
     has_out_dir_materialized: bool,
     extra_link_args: Option<&[OsString; 2]>,
+    diagnostics: &[&str],
 ) -> Option<IncIdentity> {
     let dummy_src = Path::new("/jato/direct-test-probe.rs");
     let key_argv = build_probe_args(
@@ -2738,6 +2748,7 @@ fn direct_inc_identity(
         has_out_dir_materialized,
         dummy_src,
         extra_link_args,
+        diagnostics,
     )?;
     let mut h = blake3::Hasher::new_derive_key("jato direct_test inc mark v1");
     let feed = |h: &mut blake3::Hasher, b: &[u8]| {
@@ -2776,6 +2787,7 @@ fn direct_inc_identity(
         has_out_dir_materialized,
         &probe_src,
         extra_link_args,
+        diagnostics,
     )?;
     let run_cwd = if plan.cwd.as_os_str().is_empty() {
         workspace_root.to_path_buf()
@@ -2989,6 +3001,7 @@ fn seed_inc_for_crate(
     has_out_dir_materialized: bool,
     clones: bool,
     extra_link_args: Option<&[OsString; 2]>,
+    diagnostics: &[&str],
 ) -> Option<String> {
     let id = direct_inc_identity(
         store,
@@ -2999,6 +3012,7 @@ fn seed_inc_for_crate(
         overlay_target,
         has_out_dir_materialized,
         extra_link_args,
+        diagnostics,
     )?;
     let dst_crate_dir = overlay_inc.join(&id.dir_name);
     let existing = newest_completed_session(&dst_crate_dir);
@@ -3679,6 +3693,13 @@ fn is_pure_library(plan: &BuildPlan) -> bool {
     saw_crate_type
 }
 
+fn extern_json(arg: &[u8]) -> bool {
+    matches!(
+        arg,
+        b"--json=unused-externs" | b"--json=unused-externs-silent"
+    )
+}
+
 fn can_emit_pipelined_rmeta(plan: &BuildPlan) -> bool {
     if !is_pure_library(plan) || plan.produced_rmeta_rel.is_none() {
         return false;
@@ -3692,7 +3713,7 @@ fn can_emit_pipelined_rmeta(plan: &BuildPlan) -> bool {
         a == b"--error-format"
             || a.starts_with(b"--error-format=")
             || a == b"--json"
-            || a.starts_with(b"--json=")
+            || (a.starts_with(b"--json=") && !extern_json(a))
             || a == b"--color"
             || a.starts_with(b"--color=")
     })
@@ -3731,7 +3752,7 @@ fn parse_rustc_json_line(line: &str) -> RustcJsonLine {
             Some(rendered) => RustcJsonLine::RenderedDiagnostic(rendered.to_owned()),
             None => RustcJsonLine::Ignore,
         },
-        Some("future_incompat") => RustcJsonLine::Ignore,
+        Some("future_incompat" | "unused_extern") => RustcJsonLine::Ignore,
         _ => RustcJsonLine::Raw(trimmed.to_owned()),
     }
 }
@@ -4665,6 +4686,8 @@ pub fn try_run_direct_test(
     if closure.iter().any(|idx| {
         (!dirty.contains(idx) && plans[*idx].compiler_messages)
             || (!parsed.quiet && plans[*idx].script_warnings)
+            // Only Cargo can aggregate dependency warnings across a package.
+            || (plans[*idx].version == crate::command::TEST_EXTERN_EPOCH && plans[*idx].args.iter().any(|a| a == b"--json=unused-externs"))
     }) {
         fallback_log(
             &mut store,
@@ -5412,9 +5435,20 @@ pub fn try_run_direct_test(
             }
 
             let is_pure_lib = pure_libs.contains(&idx);
-            let want_pipe_json = pipelined_dependents
+            let pipeline = pipelined_dependents
                 .get(&idx)
                 .is_some_and(|v| !v.is_empty());
+            let want_pipe_json = pipeline || plan.args.iter().any(|a| extern_json(a));
+
+            let diagnostics: &[&str] = match (want_pipe_json, color_tty) {
+                (true, true) => &[
+                    "--error-format=json",
+                    "--json=diagnostic-rendered-ansi,artifacts",
+                ],
+                (true, false) => &["--error-format=json", "--json=artifacts"],
+                (false, true) => &["--color=always"],
+                (false, false) => &["--color=never"],
+            };
 
             let run_one = || -> Result<CompileResult> {
                 let stem_out = overlay_deps.join(&plan.produced_stem);
@@ -5463,6 +5497,7 @@ pub fn try_run_direct_test(
                     has_out_dir_mat,
                     store_clones,
                     mold_threads_args.as_ref(),
+                    diagnostics,
                 );
 
                 if !parsed.quiet {
@@ -5483,7 +5518,7 @@ pub fn try_run_direct_test(
                     }
                 }
 
-                let build_cmd = |use_inc: bool, use_json_artifacts: bool| -> Result<Command> {
+                let build_cmd = |use_inc: bool| -> Result<Command> {
                     let mut cmd = Command::new(&plan.program);
                     cmd.env_clear();
                     crate::overlay::compiler_env(
@@ -5580,19 +5615,7 @@ pub fn try_run_direct_test(
                     cmd.arg(format!("--emit={}", plan.emit_arg))
                         .arg("--out-dir")
                         .arg(&stem_out);
-                    if use_json_artifacts {
-                        cmd.arg("--error-format=json").arg(if color_tty {
-                            "--json=diagnostic-rendered-ansi,artifacts"
-                        } else {
-                            "--json=artifacts"
-                        });
-                    } else {
-                        cmd.arg(if color_tty {
-                            "--color=always"
-                        } else {
-                            "--color=never"
-                        });
-                    }
+                    cmd.args(diagnostics);
                     if let Some(ref margs) = mold_threads_args {
                         cmd.args(margs);
                     }
@@ -5609,6 +5632,9 @@ pub fn try_run_direct_test(
 
                 let signaled_rmeta = AtomicBool::new(false);
                 let notify_metadata = |rmeta_src: &Path| {
+                    if !pipeline {
+                        return;
+                    }
                     let Some(pub_meta) =
                         publish_pipelined_rmeta(rmeta_src, &overlay_meta.join(&plan.produced_stem))
                     else {
@@ -5637,13 +5663,13 @@ pub fn try_run_direct_test(
                 let mut compiler = crate::overlay::CompilerReads::new(&cache_dir_ref);
                 let (mut code, mut success, mut stderr) = if want_pipe_json {
                     capture_rustc_pipelined(
-                        build_cmd(true, true)?,
+                        build_cmd(true)?,
                         &run_cwd,
                         &mut compiler,
                         notify_metadata,
                     )?
                 } else {
-                    capture_rustc(build_cmd(true, false)?, &run_cwd, &mut compiler)?
+                    capture_rustc(build_cmd(true)?, &run_cwd, &mut compiler)?
                 };
                 let mut report = compiler.finish();
                 let mut fb = if success {
@@ -5658,13 +5684,13 @@ pub fn try_run_direct_test(
                     }
                     let retry = if want_pipe_json {
                         capture_rustc_pipelined(
-                            build_cmd(false, true)?,
+                            build_cmd(false)?,
                             &run_cwd,
                             &mut compiler,
                             notify_metadata,
                         )?
                     } else {
-                        capture_rustc(build_cmd(false, false)?, &run_cwd, &mut compiler)?
+                        capture_rustc(build_cmd(false)?, &run_cwd, &mut compiler)?
                     };
                     report = compiler.finish();
                     code = retry.0;
@@ -6868,6 +6894,14 @@ mod tests {
         assert_eq!(dec.produced_rmeta_mode, 0o644);
         assert_eq!(dec.produced_rmeta_digest, Some([0x33; 32]));
 
+        let mut old = plan.clone();
+        old.args
+            .push(b"--force-warn=unused_crate_dependencies".to_vec());
+        assert!(BuildPlan::decode(&old.encode().unwrap()).is_none());
+        old.args.push(b"--json=unused-externs-silent".to_vec());
+        old.version = plan_version(&old.args, &old.required_overrides);
+        assert!(BuildPlan::decode(&old.encode().unwrap()).is_some());
+
         // Legacy v1 `BuildPlan`s lacking `pinned` / `produced_rmeta_size` are rejected.
         plan.version = 1;
         let legacy_enc = plan.encode().expect("encode v1 BuildPlan");
@@ -6985,6 +7019,25 @@ mod tests {
         };
         assert!(is_pure_library(&plan));
         assert!(can_emit_pipelined_rmeta(&plan));
+
+        let json = [
+            OsString::from("--json"),
+            OsString::from("artifacts,unused-externs-silent"),
+        ];
+        let mode = crate::overlay::unused_extern_mode(&json, 0).unwrap();
+        assert_eq!(mode, b"--json=unused-externs-silent");
+        plan.args.push(mode);
+        assert!(can_emit_pipelined_rmeta(&plan));
+        assert_eq!(
+            parse_rustc_json_line(
+                r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["dep"]}"#
+            ),
+            RustcJsonLine::Ignore
+        );
+        plan.args.push(b"--json=unknown".to_vec());
+        assert!(!can_emit_pipelined_rmeta(&plan));
+        plan.args.pop();
+        plan.args.pop();
 
         // Mixed cdylib+lib or test harness or proc-macro must NOT be pipelined.
         let mut cdylib = plan.clone();

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Preserve the compiler’s unused dependency mode for linked tests and their option probes. Keep source warnings, deny settings and pipelined metadata delivery.
+- [ ] Compare complete error and warning summaries after direct edits with Cargo, including several error codes.
+
 - [x] Report explicit test selectors and abnormal exits on the direct and parallel paths without relaunching a failed test.
 - [ ] Compare Cargo’s extra capture advice after a non-quiet harness exits abnormally. Keep custom test programs separate.
 - [ ] Preserve multi-target rerun summaries in Cargo order under `--no-fail-fast`.
@@ -37,7 +40,7 @@
 - [ ] Measure scans of large outputs for embedded paths, including a path that crosses the boundary between two readers.
 
 - [x] Report the first command recorded for a path and the conflicting contributor. Change an included file between two real compilations and check the reason and refusal together.
-- [ ] Use these reports to identify both contributors if the intermittent compiler scratch directory conflict recurs on Rust 1.89.
+- [x] Identify both contributors to the intermittent Rust 1.89 scratch directory conflict. Concurrent build script compilers and concurrent library compilers can both collide.
 
 - [x] Keep the original compiler argument of a workspace wrapper on direct test edits. Verify that its failures reach the caller.
 - [x] Reuse a directly compiled test even after Cargo saw an executable with the same name. Keep its exact observed inputs and exercise a backdated failing edit.
@@ -58,7 +61,7 @@
 - [x] Keep the active Cargo compiler cache on a compiler-only edit between a Clippy check and a regular build. Verify retained outputs and reject an unrelated cache edit.
 - [ ] Measure how many unchanged dependency fingerprints still need checking after a target switch with a changed build script.
 
-- [ ] Identify the two observations behind an intermittent refusal on a rustc scratch directory in Rust 1.89. Keep the detailed refusal and preserve the consistency check.
+- [ ] Prove when a compiler saw a temporary directory made and removed by a concurrent compiler. Keep the pre-build absence condition and refuse unproven conflicts.
 - [x] Keep changed Cargo probes in both serial and parallel comparisons, including the final candidate. Exercise a test-only include and a library edit with old timestamps.
 - [ ] Measure the cost of selecting an earlier build with many concurrent edits across separate worktrees.
 

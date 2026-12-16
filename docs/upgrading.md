@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Dependency warnings after editing a test in 0.22.218
+
+An edited binary or integration test could print an unused dependency warning that Cargo had suppressed. Jato now retains the compiler option Cargo supplied. Affected direct test plans need one fresh recording. Ordinary compiler results stay available.
+
 ## Failed test reports in 0.22.217
 
 A direct or parallel test failure now gives a rerun hint for a single explicit library, binary, example or integration test. If the process exits abnormally, the report includes the executable, arguments and status. The test runs once.

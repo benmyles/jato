@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.218
+
+After an integration test went from failing to passing, the direct compiler printed an extra unused dependency warning. Cargo had requested silent reporting. Share mode extraction with diagnostic plans and keep it in linked plans. A separate linked plan version retires older entries that kept only the forced lint.
+
+Tested binary and integration edits on stable and Rust 1.89, including warnings, denied lints and another clean edit. Stable suppressed the unused dependency warning. Rust 1.89 preserved the explicit lint error. The two toolchains matched their Cargo exit codes in all 32 comparisons.
+
+The pinned nightly rejected incremental state in the first qualification runs. Its option mark changed when rustc reported JSON artifacts. Pass the same diagnostic arguments to the probe, the compiler and its retry. The focused nightly check then accepted the state in the original and sibling checkouts.
+
+An intermittent Rust 1.89 refusal in the sibling script test recurred in two of 14 pairs. The winning compiler created and removed a scratch directory. The second saw it before choosing another name. The script checks remained within budget. Include both commands’ log evidence in future assertion failures and keep the original reuse requirements. The build still declines this conflict pending proof of who wrote the temporary directory.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 484 unit tests, 580 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.217
 
 Direct test failures could leave out Cargo’s hint for rerunning a selected target. Use the parsed selector, print the actual command for an abnormal exit and let Cargo handle ambiguous serial selections. A custom test appends one line per invocation to check that reporting the failure never runs it twice.

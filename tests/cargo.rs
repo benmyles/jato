@@ -7250,8 +7250,9 @@ fn main(){
     }
     let run = |expected| {
         std::thread::sleep(std::time::Duration::from_millis(60));
-        success(
+        let result = success(
             p.command()
+                .env("JATO_LOG", "debug")
                 .env("JATO_CACHE_SCRIPTS", "1")
                 .env("JATO_SEED", "0")
                 .env("INDEX_ROOT", &indexes)
@@ -7259,22 +7260,23 @@ fn main(){
         );
         let out = success(&mut Command::new(p.root.join("target/debug/app")));
         assert_eq!(out.stdout, format!("{expected}:{expected}").as_bytes());
+        String::from_utf8_lossy(&result.stderr).into_owned()
     };
     let base = files * 65;
-    run(base);
-    assert_eq!(p.count("script_stored"), 2, "{}", p.stats());
-    assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+    let first = run(base);
+    assert_eq!(p.count("script_stored"), 2, "{first}\n{}", p.stats());
+    assert_eq!(p.count("build_stored"), 1, "{first}\n{}", p.stats());
     p.clean();
-    run(base);
-    assert_eq!(p.count("build_hit"), 1);
+    let repeat = run(base);
+    assert_eq!(p.count("build_hit"), 1, "{repeat}");
     p.clean();
     data[0] = b'B';
     let last = indexes.join((files - 1).to_string());
     fs::write(&last, &data).unwrap();
     make_old(&last);
-    run(base + 1);
-    assert_eq!(p.count("build_hit"), 1);
-    assert_eq!(p.count("build_stored"), 2);
+    let edit = run(base + 1);
+    assert_eq!(p.count("build_hit"), 1, "{edit}");
+    assert_eq!(p.count("build_stored"), 2, "{edit}");
 }
 
 #[test]
@@ -25765,6 +25767,88 @@ fn direct_test_keeps_warnings_from_an_intervening_no_run() {
 #[test]
 fn direct_run_replays_warnings_on_build_hit_and_edit() {
     direct_launch_warnings(&[&["run"], &["run", "-q"], &["run"]]);
+}
+
+#[test]
+fn direct_test_preserves_unused_extern_reporting_through_edits() {
+    if !observes() {
+        return;
+    }
+    for (kind, name, path) in [
+        ("--test", "example", "tests/example.rs"),
+        ("--bin", "app", "src/main.rs"),
+    ] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+        );
+        write(p.root.join("src/lib.rs"), "pub fn available() {}");
+        write(p.root.join("src/main.rs"), "fn main(){app::available();}");
+        let edit = |text: &str| {
+            write(
+                p.root.join(path),
+                &format!("{text}\nfn main(){{}}\n#[test] fn still_here() {{}}\n"),
+            );
+        };
+        let mut cmd = p.command();
+        let args = ["test", "-q", kind, name];
+        cmd.env("JATO_DIRECT_TEST", "1")
+            .env("JATO_CACHE_TESTS", "0")
+            .args(args);
+        edit("use app as _;");
+        success(&mut cmd);
+        let before = p.count("direct_test_direct");
+        let mut check = |rev: &str, text: &str| {
+            edit(text);
+            let mut reference = p.command_with(env!("CARGO").as_ref(), &p.root);
+            reference
+                .env("CARGO_TARGET_DIR", p.temp.path().join(rev))
+                .args(args);
+            let expected = output_retry_etxtbsy(&mut reference);
+            let summary = |err: &[u8]| {
+                String::from_utf8_lossy(err)
+                    .lines()
+                    .filter(|l| {
+                        l.starts_with("warning: extern crate")
+                            || l.starts_with("error: extern crate")
+                            || l.contains("unused variable:")
+                    })
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            for _ in 0..2 {
+                let got = output_retry_etxtbsy(&mut cmd);
+                assert_eq!(
+                    got.status.code(),
+                    expected.status.code(),
+                    "{path} {rev}: {got:?}"
+                );
+                assert_eq!(
+                    summary(&got.stderr),
+                    summary(&expected.stderr),
+                    "{path} {rev}: {got:?}"
+                );
+                let stderr = String::from_utf8_lossy(&got.stderr);
+                assert!(!stderr.contains("$message_type"), "{path} {rev}: {stderr}");
+                if rev == "edit" {
+                    assert_eq!(stderr, String::from_utf8_lossy(&expected.stderr), "{path}");
+                }
+                if rev == "warning" {
+                    assert!(stderr.contains("unneeded"), "{path}: {stderr}");
+                }
+            }
+        };
+        check("edit", "");
+        assert!(
+            p.count("direct_test_direct") > before,
+            "{path}: {}",
+            p.stats()
+        );
+        check("warning", "fn work(){let unneeded = 3;}");
+        check("deny", "#![deny(unused_crate_dependencies)]");
+        check("fixed", "use app as _;");
+    }
 }
 
 #[test]

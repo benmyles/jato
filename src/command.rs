@@ -131,6 +131,8 @@ pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
 // Linked plans also record whether rustc rendered diagnostics.
 pub(crate) const TEST_PLAN_EPOCH: u32 = 80;
 pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 81;
+// A linked test plan must retain Cargo's unused dependency reporting mode.
+pub(crate) const TEST_EXTERN_EPOCH: u32 = 82;
 // Only bindings requiring live overrides use this format.
 pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 9;
 // Execution records include the observed toolchain library directory
