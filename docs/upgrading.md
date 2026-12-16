@@ -1,5 +1,17 @@
 # Upgrading Jato
 
+## Nested commands and generated files in 0.22.168
+
+If a build script invokes Cargo, earlier versions could use the inner command’s profile or features for a later direct diagnostic, test or launch. This could hide an error. Repeat affected checks with Cargo or the updated Jato. The first direct check may need Cargo to learn the intended selection.
+
+Earlier diagnostics could also check an edited library with its build script’s compilation settings, for instance after a dev build override. Repeat affected library checks. If Jato cannot rule out a host build, it keeps the artifact for its consumers and asks Cargo to check the library itself.
+
+A script that checks for an old file in `OUT_DIR` can change its answer if that file is restored before Cargo runs the script. Earlier versions could do this even after `cargo clean` when starting from another command’s build. Jato now leaves the affected work to Cargo. Verify any result that depended on the previous contents of such a file in a fresh target.
+
+Keep the existing compiler cache and targets. Each command needs a new whole-build record. Once Cargo has confirmed generated files, Jato can reuse more work across check, Clippy, build and test in the same target. It can also keep verified rustc dependencies when switching from check to Clippy with `--no-deps`.
+
+For path dependencies with build scripts, `jato diag` can learn the compiler and script together. If another edit still needs Cargo, look for `skipped diagnostic plans` in `jato why`. An empty default feature still participates in Cargo’s feature selection.
+
 ## Repeated nested builds in 0.22.167
 
 Whole builds get new records. Keep your compiler cache and existing target directories. When a build script starts another Cargo, Jato can now verify files that the inner build replaces with identical copies. The file contents, permissions and link counts remain conditions of reuse.

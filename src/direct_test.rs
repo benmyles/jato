@@ -958,6 +958,7 @@ pub fn prepare_unit_plan(
     report: Option<&Report>,
     recipe: &Digest,
     write: &mut crate::cas::PlanWrite,
+    guards: Option<&mut crate::diag::UnitGuards<'_>>,
 ) {
     let only_if_missing_or_stale = report.is_none();
     if job.scope != Scope::Unit
@@ -1427,13 +1428,14 @@ pub fn prepare_unit_plan(
     {
         return;
     }
-    let Some(script_env) = observed_plan_guards(
+    let Ok(script_env) = observed_plan_guards(
         &mut guard_files,
         &canon_work,
         out.as_deref(),
         &bs_meta,
         manifest,
         store,
+        guards,
     ) else {
         return;
     };

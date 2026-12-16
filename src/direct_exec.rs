@@ -193,18 +193,35 @@ fn decode_stored(bytes: &[u8]) -> Option<StoredExec> {
     bytes.starts_with(stored.magic()).then_some(stored)
 }
 
-/// Prepare the execution metadata before taking the build's index writer.
-pub fn prepare(ready: &ReadyExec, applied_paths: Option<Digest>) -> Option<Vec<u8>> {
-    if ready.targets.is_empty() && ready.stderr_executables.is_empty() {
+/// Cargo can accept previously generated files even for a check with
+/// nothing to launch. Publish that evidence under the same transaction
+/// and output stamp as the optional launch.
+pub fn prepare(ready: Option<&ReadyExec>, applied_paths: Option<Digest>) -> Option<Vec<u8>> {
+    let mut stored = StoredExec {
+        applied_paths,
+        ..Default::default()
+    };
+    if let Some(ready) = ready
+        && (!ready.targets.is_empty() || !ready.stderr_executables.is_empty())
+    {
+        stored.settings = ready.settings;
+        stored.targets.clone_from(&ready.targets);
+        stored
+            .stderr_executables
+            .clone_from(&ready.stderr_executables);
+    } else {
+        applied_paths?;
+    }
+    encode_stored(&stored)
+}
+
+/// An applied run covers every output, removal and byte of diagnostics.
+pub(crate) fn applied_paths(store: &Store, manifest: &Manifest) -> Option<Digest> {
+    let raw = store.get_check_plan(&exec_key(&manifest.verified_key?))?;
+    if !raw.starts_with(crate::command::EXEC_APPLIED_EPOCH) {
         return None;
     }
-    let stored = StoredExec {
-        applied_paths,
-        settings: ready.settings,
-        targets: ready.targets.clone(),
-        stderr_executables: ready.stderr_executables.clone(),
-    };
-    encode_stored(&stored)
+    open(manifest, &raw)?.applied_paths
 }
 
 pub fn load(store: &Store, manifest: &Manifest, roots: &Roots, stderr: &[u8]) -> Option<ReadyExec> {
@@ -221,6 +238,9 @@ pub(crate) fn load_with_paths(
     let key = exec_key(&manifest.verified_key?);
     let raw = store.get_check_plan(&key)?;
     let mut stored = open(manifest, &raw)?;
+    if stored.targets.is_empty() && stored.stderr_executables.is_empty() {
+        return None;
+    }
     if stored.stderr_executables.is_empty() && !stderr.is_empty() {
         stored.stderr_executables = parse_stderr_executables(stderr);
     }
@@ -1716,17 +1736,17 @@ mod tests {
             }],
             ..Default::default()
         };
-        let record = StoredExec {
-            applied_paths: Some([5; 32]),
-            ..Default::default()
-        };
-        let encoded = encode_stored(&record).unwrap();
+        assert!(prepare(None, None).is_none());
+        let paths = Some([5; 32]);
+        let encoded = prepare(None, paths).unwrap();
         assert!(encoded.starts_with(crate::command::EXEC_APPLIED_EPOCH));
         let sealed = seal(&key, &manifest, &encoded);
-        assert_eq!(
-            open(&manifest, &sealed).unwrap().applied_paths,
-            record.applied_paths
-        );
+        let record = open(&manifest, &sealed).unwrap();
+        assert_eq!(record.applied_paths, paths);
+        assert!(record.targets.is_empty() && record.stderr_executables.is_empty());
+        manifest.detail[0] ^= 1;
+        assert!(open(&manifest, &sealed).is_none());
+        manifest.detail[0] ^= 1;
         manifest.outputs[0].digest[0] ^= 1;
         assert!(open(&manifest, &sealed).is_none());
         manifest.outputs[0].digest[0] ^= 1;

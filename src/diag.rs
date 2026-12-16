@@ -2090,6 +2090,26 @@ impl GuardFile {
     }
 }
 
+/// Both plans for a linked compilation can use the same filesystem
+/// observations. Each still loads its own script binding and compares
+/// every expected digest. Keep the scope to one unit and one root.
+pub(crate) struct UnitGuards<'a> {
+    work: &'a Path,
+    shared: SharedGuards,
+}
+
+impl<'a> UnitGuards<'a> {
+    pub(crate) fn new(job: &'a Job) -> Option<Self> {
+        if !job.facts.emits_link || job.record_check_plan.is_none() {
+            return None;
+        }
+        Some(Self {
+            work: job.roots.work.as_ref()?.resolved(),
+            shared: SharedGuards::default(),
+        })
+    }
+}
+
 // A direct plan never runs the build script. Carry what the observed script
 // actually read into its structural guards, even when it emitted only env
 // directives or the watched directory was empty. A missing observation
@@ -2101,14 +2121,19 @@ pub(crate) fn observed_plan_guards(
     meta: &BuildScriptMeta,
     unit: &Manifest,
     store: &Store,
-) -> Option<WatchedEnv> {
+    guards: Option<&mut UnitGuards<'_>>,
+) -> Result<WatchedEnv, &'static str> {
+    let mut shared = guards.filter(|g| g.work.as_os_str() == work.as_os_str());
     let script = match out {
-        Some(out) => Some(crate::scripts_cache::plan_inputs(
-            work,
-            out,
-            &meta.stdout_digest?,
-            store,
-        )?),
+        Some(out) => Some(
+            crate::scripts_cache::plan_inputs(
+                work,
+                out,
+                &meta.stdout_digest.ok_or("script_output")?,
+                store,
+            )
+            .ok_or("script_inputs")?,
+        ),
         None => None,
     };
     for (record, is_script) in
@@ -2119,7 +2144,7 @@ pub(crate) fn observed_plan_guards(
             // certify the execution of a helper from the original target.
             let program = matches!(input.state, State::Program(..));
             if program && input.root == roots::TARGET {
-                return None;
+                return Err("target_program");
             }
             // A dependency can read an absolute include or a procedural
             // macro fixture outside the checkout. The recorded unit's
@@ -2133,9 +2158,8 @@ pub(crate) fn observed_plan_guards(
                     State::Absent | State::RequiresAbsence | State::Dir(None, _)
                 ) || input.link.is_some())
             {
-                return None;
+                return Err("git_input");
             }
-            let path = work.join(&input.path);
             // A compiler's absolute link check can name the very
             // source it opened relative to this workspace. Keep the
             // absolute guard on type, mode, link count and link text,
@@ -2187,21 +2211,26 @@ pub(crate) fn observed_plan_guards(
                 _ => continue,
             };
             let guard = GuardFile::observation(&input.path, check, digest, input.link.as_deref());
-            if guard.current(&path, store.stamps()).ok()? != guard.digest {
-                return None;
+            let current = match shared.as_deref_mut() {
+                Some(g) => {
+                    g.shared
+                        .current_named(&guard, work, store.stamps(), guard.rel_path.as_os_str())
+                }
+                None => guard.current(&work.join(&input.path), store.stamps()),
+            };
+            if current.map_err(|_| "guard_unreadable")? != guard.digest {
+                return Err("guard_changed");
             }
             files.push(guard);
         }
     }
     files.sort_by(|a, b| (&a.rel_path, a.check as u8).cmp(&(&b.rel_path, b.check as u8)));
     files.dedup_by(|a, b| a.rel_path == b.rel_path && a.check == b.check && a.digest == b.digest);
-    Some(
-        script
-            .into_iter()
-            .flat_map(|m| m.env)
-            .filter(|(k, _)| k != crate::manifest::LIBRARY_PATH)
-            .collect(),
-    )
+    Ok(script
+        .into_iter()
+        .flat_map(|m| m.env)
+        .filter(|(k, _)| k != crate::manifest::LIBRARY_PATH)
+        .collect())
 }
 
 /// Normalize a `rustc` path from `--error-format=json` or `.d` depfiles,
@@ -2408,6 +2437,7 @@ pub fn prepare_unit_plan(
     report: Option<&Report>,
     recipe: &Digest,
     write: &mut crate::cas::PlanWrite,
+    guards: Option<&mut UnitGuards<'_>>,
 ) {
     // Every compiler in one Cargo invocation inherits the same caller
     // settings. Read the configuration once when recording those plans.
@@ -2458,7 +2488,7 @@ pub fn prepare_unit_plan(
             "diag-rec",
             format_args!("skip: program_stamp failed for {}", program.display()),
         );
-        return;
+        return selection.skip(&crate_name, "compiler_stamp");
     };
     let is_clippy = crate::command::is_clippy_program(&program);
 
@@ -2683,7 +2713,7 @@ pub fn prepare_unit_plan(
                     && o.encoding == crate::manifest::Encoding::Raw
             });
             let (Some(output), None) = (libraries.next(), libraries.next()) else {
-                return;
+                return selection.skip(&crate_name, "macro_output");
             };
             let path = &output.path;
             let (Some(stem), Some(file), Some(dir)) = (
@@ -2691,7 +2721,7 @@ pub fn prepare_unit_plan(
                 path.file_name().and_then(OsStr::to_str),
                 path.parent(),
             ) else {
-                return;
+                return selection.skip(&crate_name, "macro_path");
             };
             (
                 stem.to_owned(),
@@ -2784,7 +2814,7 @@ pub fn prepare_unit_plan(
                 // A shell may itself be running under Cargo and pass along an
                 // unrelated OUT_DIR. Only Cargo's own script output belongs
                 // to this plan; leave actual external outputs to Cargo.
-                return;
+                return selection.skip(&crate_name, "external_script_output");
             }
         }
         if integration && kb.starts_with(b"CARGO_BIN_EXE_") {
@@ -2792,7 +2822,7 @@ pub fn prepare_unit_plan(
             // a placeholder. Its separate BuildPlan is still useful for
             // tests, but only a check can supply this diagnostic plan.
             if !is_metadata_only {
-                return;
+                return selection.skip(&crate_name, "linked_integration_test");
             }
             // Keep the exact compiler value, including a check-only
             // placeholder. If the caller supplied the same bytes there
@@ -2973,17 +3003,19 @@ pub fn prepare_unit_plan(
     if !externs.is_empty()
         && guard_local_dependencies(&canon_work, &mut guard_files, stamps).is_none()
     {
-        return;
+        return selection.skip(&crate_name, "local_dependencies");
     }
-    let Some(script_env) = observed_plan_guards(
+    let script_env = match observed_plan_guards(
         &mut guard_files,
         &canon_work,
         out.as_deref(),
         &bs_meta,
         manifest,
         store,
-    ) else {
-        return;
+        guards,
+    ) {
+        Ok(env) => env,
+        Err(reason) => return selection.skip(&crate_name, reason),
     };
     let mut watched_env =
         crate::overlay::watched_env(manifest, &bs_meta.rustc_env_keys, script_env);
@@ -2998,7 +3030,7 @@ pub fn prepare_unit_plan(
         &mut watched_env,
         &mut required_overrides,
     ) else {
-        return;
+        return selection.skip(&crate_name, "cargo_environment");
     };
 
     let captured_inc_mark = if is_metadata_only {
@@ -3007,8 +3039,12 @@ pub fn prepare_unit_plan(
         None
     };
 
-    let Some(selection) = selection.identity(store, &canon_work, is_clippy) else {
-        return;
+    let linked_library =
+        (!is_metadata_only && target_kind == "lib").then_some(package_name.as_str());
+    let Some(selection) =
+        selection.identity(store, &canon_work, is_clippy, linked_library, &guard_files)
+    else {
+        return selection.skip(&crate_name, "cargo_selection");
     };
     let mut plan = CheckPlan {
         version: plan_version(&env_pairs, &required_overrides, &cleaned_args),
@@ -5366,6 +5402,23 @@ impl LocalCrates {
     fn missing_libraries(&self, plans: &[&CheckPlan], meta: &WorkspaceMetadata) -> Vec<String> {
         let mut names: BTreeSet<_> = self.opaque.intersection(&self.local).cloned().collect();
         names.extend(meta.scripted_libraries.iter().cloned());
+        // Cargo's member inventory has no targets for ordinary path
+        // dependencies outside the member set. Their scripts may also
+        // have run without an observation. Ask for missing local plans
+        // now, but leave ordinary members and their renamed libraries
+        // alone. A name can only force a recheck, never a cache hit.
+        if !self.incomplete && !meta.all_pkgs.is_empty() {
+            let mut members: HashSet<_> =
+                meta.all_pkgs.iter().map(|p| p.replace('-', "_")).collect();
+            let aliases: Vec<_> = self
+                .renamed
+                .iter()
+                .filter(|(_, package)| members.contains(package))
+                .map(|(lib, _)| lib.clone())
+                .collect();
+            members.extend(aliases);
+            names.extend(self.local.difference(&members).cloned());
+        }
         if names.is_empty() {
             return Vec::new();
         }
@@ -5413,31 +5466,36 @@ pub(crate) struct Declarations {
     inherited: bool,
 }
 
+fn verified_toml_text(path: &Path, expected: Option<Digest>) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX: u64 = 8 << 20;
+    // A path override can point at a FIFO. Do not open a special
+    // file or wait on a racing replacement.
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let f = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut text = String::new();
+    f.take(MAX + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX
+        || expected.is_some_and(|digest| digest != *blake3::hash(text.as_bytes()).as_bytes())
+    {
+        return None;
+    }
+    Some(text)
+}
+
 impl Declarations {
     pub(crate) fn read(path: &Path, expected: Option<Digest>) -> Option<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        const MAX: u64 = 8 << 20;
-        // A path override can point at a FIFO. Do not open a special
-        // file or wait on a racing replacement.
-        if !fs::metadata(path).ok()?.is_file() {
-            return None;
-        }
-        let f = fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)
-            .ok()?;
-        let meta = f.metadata().ok()?;
-        if !meta.is_file() || meta.len() > MAX {
-            return None;
-        }
-        let mut text = String::new();
-        f.take(MAX + 1).read_to_string(&mut text).ok()?;
-        if text.len() as u64 > MAX
-            || expected.is_some_and(|digest| digest != *blake3::hash(text.as_bytes()).as_bytes())
-        {
-            return None;
-        }
+        let text = verified_toml_text(path, expected)?;
         let manifest = text.parse::<toml::Table>().ok()?;
         let names = ["package", "project", "lib"]
             .into_iter()
@@ -6544,6 +6602,16 @@ impl SharedGuards {
             GuardCheck::Program | GuardCheck::Update => path,
             _ => self.key(root, path),
         };
+        self.current_named(guard, root, stamps, name)
+    }
+
+    fn current_named(
+        &mut self,
+        guard: &GuardFile,
+        root: &Path,
+        stamps: &crate::stamps::StampCache,
+        name: &OsStr,
+    ) -> io::Result<Option<Digest>> {
         let count = self.contents.len()
             + self.observed_files.len()
             + self.programs.len()
@@ -7849,7 +7917,7 @@ fn try_direct_diag(
                 editor_buffers,
             )
             .context("could not resolve file selection")?;
-            let selection = query.identity(&inventory, workspace_root, canon_cwd, store);
+            let selection = query.identity(&inventory, workspace_root, canon_cwd, store, None);
             Ok((
                 inventory_metadata(inventory)?,
                 selection,
@@ -7909,7 +7977,9 @@ fn try_direct_diag(
                     discover_local_repo_crates(
                         workspace_root,
                         &cfg.local_paths,
-                        std::iter::empty(),
+                        meta.manifest_to_pkg
+                            .keys()
+                            .filter_map(|m| m.parent().map(Path::to_owned)),
                         &meta.declarations,
                     )
                     .missing_libraries(&[], &meta)
@@ -8265,8 +8335,16 @@ fn try_direct_diag(
         .iter()
         .any(|&idx| Some(plans[idx].selection) != selection)
     {
+        let reason = if selected
+            .iter()
+            .any(|&idx| plans[idx].selection == host_library_proof())
+        {
+            "Cargo must verify the target library profile"
+        } else {
+            "Cargo feature selection changed"
+        };
         return Ok(DirectOutcome::missing_plans(
-            "Cargo feature selection changed",
+            reason,
             selected
                 .iter()
                 .filter(|&&idx| Some(plans[idx].selection) != selection)
@@ -10117,6 +10195,7 @@ impl Selection {
         work: &Path,
         cwd: &Path,
         store: &Store,
+        linked_targets: Option<&mut LinkedTargets>,
     ) -> Option<Digest> {
         let mut members = BTreeMap::new();
         for pkg in &inventory.packages {
@@ -10159,6 +10238,9 @@ impl Selection {
         if chosen.is_empty() {
             return None;
         }
+        if let Some(targets) = linked_targets {
+            targets.observe(&members, &chosen, self.dev);
+        }
         // A graph made up entirely of workspace crates with no features
         // cannot acquire an extra feature from another selection.
         let plain = members.values().all(|pkg| {
@@ -10175,9 +10257,9 @@ impl Selection {
         let mut active = chosen.clone();
         let mut queue: Vec<_> = active.iter().copied().collect();
         let mut dev = BTreeSet::new();
-        // A mandatory, unconditional normal path dependency with defaults
-        // already enabled contributes the same feature requests when
-        // selected explicitly too. Keep any extra dev requests separate.
+        // Selecting a mandatory normal dependency too cannot enable
+        // any more defaults if the edge already enables them or the
+        // member has no feature named default. Keep dev requests separate.
         while let Some(name) = queue.pop() {
             for dep in members[name].dependencies.as_ref()? {
                 if dep.kind.as_deref() == Some("dev") && self.dev && chosen.contains(name) {
@@ -10185,9 +10267,10 @@ impl Selection {
                 }
                 if dep.kind.is_none()
                     && !dep.optional
-                    && dep.uses_default_features
                     && dep.target.is_none()
                     && let Some(child) = dep.member(&members)
+                    && (dep.uses_default_features
+                        || !members[child].features.as_ref()?.contains_key("default"))
                     && active.insert(child)
                 {
                     queue.push(child);
@@ -10267,13 +10350,174 @@ fn compatible_profiles(work: &Path, cwd: &Path, test: bool) -> Option<()> {
     Some(())
 }
 
+/// Cargo can mark two copies of a library as primary, one for the
+/// target and one for a build script or procedural macro on the host.
+/// A linked host copy can have different panic settings and features.
+#[derive(Default)]
+struct LinkedTargets {
+    sole: Option<String>,
+    possible_hosts: BTreeSet<String>,
+    complete: bool,
+    target_only: std::sync::OnceLock<Option<(Digest, BTreeSet<String>)>>,
+}
+
+impl LinkedTargets {
+    fn observe(
+        &mut self,
+        members: &BTreeMap<&str, &MetadataPackage>,
+        chosen: &BTreeSet<&str>,
+        dev: bool,
+    ) {
+        // A sole root without dev dependencies cannot be its own build dependency.
+        if !dev && let Some(&name) = chosen.first().filter(|_| chosen.len() == 1) {
+            self.sole = Some(name.to_owned());
+        }
+        for pkg in members.values() {
+            let Some(deps) = &pkg.dependencies else {
+                return;
+            };
+            let proc_macro = pkg
+                .targets
+                .iter()
+                .any(|t| t.kind.iter().any(|k| k == "proc-macro"));
+            for dep in deps {
+                if !dev && dep.kind.as_deref() == Some("dev") {
+                    continue;
+                }
+                // --no-deps omits the edges of nonmembers. Any of them
+                // could use a workspace package on the host.
+                if proc_macro
+                    || dep.kind.as_deref() == Some("build")
+                    || dep.member(members).is_none()
+                {
+                    self.possible_hosts.insert(dep.name.clone());
+                }
+            }
+        }
+        self.complete = true;
+    }
+
+    fn admits(&self, name: &str, work: &Path, guards: &[GuardFile]) -> bool {
+        if self.sole.as_deref() == Some(name) {
+            return true;
+        }
+        if !self.complete || self.possible_hosts.contains(name) {
+            return false;
+        }
+        if self.possible_hosts.is_empty() {
+            return true;
+        }
+        let Some(digest) = guards
+            .iter()
+            .find(|g| g.rel_path == Path::new("Cargo.lock"))
+            .and_then(|g| g.digest)
+        else {
+            return false;
+        };
+        self.target_only
+            .get_or_init(|| {
+                let text = verified_toml_text(&work.join("Cargo.lock"), Some(digest))?;
+                Some((digest, self.target_only(&text)?))
+            })
+            .as_ref()
+            .is_some_and(|(guard, eligible)| *guard == digest && eligible.contains(name))
+    }
+
+    /// Use Cargo's guarded lockfile only to rule out host paths. Merge
+    /// versions and sources by package name, keeping all possible edges.
+    fn target_only(&self, text: &str) -> Option<BTreeSet<String>> {
+        #[derive(Deserialize)]
+        struct Lock {
+            version: u32,
+            package: Vec<Package>,
+        }
+        #[derive(Deserialize)]
+        struct Package {
+            name: String,
+            #[serde(default)]
+            dependencies: Vec<String>,
+        }
+        let lock: Lock = toml::from_str(text).ok()?;
+        if !matches!(lock.version, 3 | 4) {
+            return None;
+        }
+        let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+        for pkg in &lock.package {
+            let children = edges.entry(&pkg.name).or_default();
+            for dep in &pkg.dependencies {
+                children.push(dep.split_whitespace().next()?);
+            }
+        }
+        let mut seen = self.possible_hosts.clone();
+        let mut queue: Vec<_> = self.possible_hosts.iter().map(String::as_str).collect();
+        while let Some(parent) = queue.pop() {
+            for &child in edges.get(parent)? {
+                if !seen.contains(child) {
+                    seen.insert(child.to_owned());
+                    queue.push(child);
+                }
+            }
+        }
+        Some(
+            edges
+                .into_keys()
+                .filter(|n| !seen.contains(*n))
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+}
+
+struct PlanContext {
+    selection: Digest,
+    linked_targets: LinkedTargets,
+}
+
+// As for external path dependencies, keep the exact artifact as upstream
+// evidence. No diagnostic selection has this identity.
+fn host_library_proof() -> Digest {
+    blake3::derive_key("jato possible host library proof v1", &[])
+}
+
 pub(crate) struct PlanSelection {
     selection: Selection,
     work: PathBuf,
-    observed: std::sync::OnceLock<Option<Digest>>,
+    observed: std::sync::OnceLock<Option<PlanContext>>,
+    // One bounded example per reason. Units may finish in any order.
+    skipped: std::sync::Mutex<BTreeMap<&'static str, (usize, String)>>,
 }
 
 impl PlanSelection {
+    fn skip(&self, name: &str, reason: &'static str) {
+        let name = if !name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+            crate::why::bounded(name, 96)
+        } else {
+            "unknown"
+        };
+        crate::command::log(
+            "diag-rec",
+            format_args!("skipped diagnostic plan crate={name} reason={reason}"),
+        );
+        let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, sample) = skipped.entry(reason).or_default();
+        *count += 1;
+        if sample.is_empty() || name < sample.as_str() {
+            name.clone_into(sample);
+        }
+    }
+
+    pub(crate) fn report(&self, name: &str) {
+        let skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
+        for (reason, (count, example)) in skipped.iter() {
+            crate::why::build_event(
+                name,
+                &format!(
+                    "skipped diagnostic plans reason={reason} units={count} example={example}"
+                ),
+            );
+        }
+    }
+
     pub(crate) fn for_command(args: &[OsString], roots: &Roots) -> Option<std::sync::Arc<Self>> {
         if !can_record_plans(args) {
             return None;
@@ -10289,10 +10533,18 @@ impl PlanSelection {
             work,
             selection,
             observed: Default::default(),
+            skipped: Default::default(),
         }))
     }
 
-    fn identity(&self, store: &Store, work: &Path, clippy: bool) -> Option<Digest> {
+    fn identity(
+        &self,
+        store: &Store,
+        work: &Path,
+        clippy: bool,
+        linked_library: Option<&str>,
+        guards: &[GuardFile],
+    ) -> Option<Digest> {
         // Keep proofs for path dependencies outside WORK. They verify
         // an exact artifact in verify_external_plans, but must never
         // supply a primary plan or the calling workspace's member list.
@@ -10302,27 +10554,45 @@ impl PlanSelection {
                 &[],
             ));
         }
-        *self.observed.get_or_init(|| {
-            let cfg = crate::overlay::direct_config(work)?;
-            let budget = DiagBudget::new(
-                Instant::now(),
-                Some(15),
-                Duration::from_secs(30),
-                "cargo metadata",
-            );
-            let inventory = verified_inventory(
-                store,
-                work,
-                None,
-                clippy,
-                Some(&cfg),
-                &budget,
-                InventoryUse::Plan,
-            )
-            .ok()?;
-            let cwd = std::env::current_dir().ok()?;
-            self.selection.identity(&inventory, work, &cwd, store)
-        })
+        let context = self
+            .observed
+            .get_or_init(|| {
+                let cfg = crate::overlay::direct_config(work)?;
+                let budget = DiagBudget::new(
+                    Instant::now(),
+                    Some(15),
+                    Duration::from_secs(30),
+                    "cargo metadata",
+                );
+                let inventory = verified_inventory(
+                    store,
+                    work,
+                    None,
+                    clippy,
+                    Some(&cfg),
+                    &budget,
+                    InventoryUse::Plan,
+                )
+                .ok()?;
+                let cwd = std::env::current_dir().ok()?;
+                let mut linked_targets = LinkedTargets::default();
+                let selection = self.selection.identity(
+                    &inventory,
+                    work,
+                    &cwd,
+                    store,
+                    Some(&mut linked_targets),
+                )?;
+                Some(PlanContext {
+                    selection,
+                    linked_targets,
+                })
+            })
+            .as_ref()?;
+        if linked_library.is_some_and(|name| !context.linked_targets.admits(name, work, guards)) {
+            return Some(host_library_proof());
+        }
+        Some(context.selection)
     }
 }
 
@@ -11242,7 +11512,9 @@ fn fallback_counter(reason: &str) -> &'static str {
         }
         "unmapped file or new target" => "diag_fb_unmapped",
         "missing test-harness CheckPlan" => "diag_fb_test_harness",
-        "Cargo feature selection changed" => "diag_fb_selection",
+        "Cargo feature selection changed" | "Cargo must verify the target library profile" => {
+            "diag_fb_selection"
+        }
         "missing upstream workspace CheckPlan" => "diag_fb_upstream_plan",
         "proc-macro crate requires Cargo" => "diag_fb_proc_macro",
         "Clippy arguments require Cargo"
@@ -12626,6 +12898,56 @@ mod tests {
     }
 
     #[test]
+    fn linked_profiles_exclude_every_host_path_on_the_observed_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let lock = r#"version = 4
+[[package]]
+name = "outside"
+dependencies = ["bridge 0.1.0"]
+[[package]]
+name = "bridge"
+version = "0.1.0"
+[[package]]
+name = "bridge"
+version = "0.2.0"
+dependencies = ["inner"]
+[[package]]
+name = "inner"
+[[package]]
+name = "unrelated"
+"#;
+        std::fs::write(work.join("Cargo.lock"), lock).unwrap();
+        let guards = [GuardFile {
+            check: GuardCheck::Contents,
+            rel_path: "Cargo.lock".into(),
+            digest: Some(*blake3::hash(lock.as_bytes()).as_bytes()),
+        }];
+        let targets = || LinkedTargets {
+            complete: true,
+            possible_hosts: BTreeSet::from(["outside".to_owned()]),
+            ..Default::default()
+        };
+        let proof = targets();
+        assert!(proof.admits("unrelated", work, &guards));
+        for name in ["outside", "bridge", "inner", "unlisted"] {
+            assert!(!proof.admits(name, work, &guards));
+        }
+        let mut different = guards.clone();
+        different[0].digest = Some([1; 32]);
+        assert!(!proof.admits("unrelated", work, &different));
+        assert!(!proof.admits("unrelated", work, &[]));
+        assert!(!targets().admits("unrelated", work, &different));
+        for invalid in [
+            lock.replace("version = 4", "version = 5"),
+            lock.replace("bridge 0.1.0", "unknown"),
+            lock[..80].to_string(),
+        ] {
+            assert!(proof.target_only(&invalid).is_none());
+        }
+    }
+
+    #[test]
     fn clippy_plan_slots_keep_primary_and_dependency_roles_separate() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -13406,6 +13728,48 @@ mod tests {
         fs::write(&source, "second").unwrap();
         assert!(!matches(BTreeMap::new()));
         assert!(matches(BTreeMap::from([(source, "first".into())])));
+    }
+
+    #[test]
+    fn linked_plan_observations_belong_to_one_unit_and_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        let store = Store::at(work.join("cache")).unwrap();
+        let other = work.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("optional"), b"present").unwrap();
+        let mut unit = Manifest::default();
+        unit.inputs.push(crate::manifest::Input {
+            root: roots::WORK,
+            path: "optional".into(),
+            link: None,
+            state: State::Absent,
+        });
+        let pair = || UnitGuards {
+            work,
+            shared: SharedGuards::default(),
+        };
+        let check = |work: &Path, guards: &mut UnitGuards<'_>| {
+            let mut files = Vec::new();
+            observed_plan_guards(
+                &mut files,
+                work,
+                None,
+                &BuildScriptMeta::default(),
+                &unit,
+                &store,
+                Some(guards),
+            )?;
+            Ok::<_, &'static str>(files)
+        };
+        let mut guards = pair();
+        let first = check(work, &mut guards).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(guards.shared.observed.len(), 1);
+        assert_eq!(check(work, &mut guards).unwrap(), first);
+        assert_eq!(check(&other, &mut guards), Err("guard_changed"));
+        fs::write(work.join("optional"), b"new input").unwrap();
+        assert_eq!(check(work, &mut pair()), Err("guard_changed"));
     }
 
     #[test]
@@ -14351,6 +14715,20 @@ dep = { package = "widgets", path = "../sibling" }
             .extend(["lib_name".to_owned(), "needs_script".to_owned()]);
         let extra = crates.missing_libraries(&[&lib], &meta);
         assert_eq!(extra, ["fresh", "needs_script"]);
+        meta.all_pkgs.insert("ordinary".into());
+        crates
+            .renamed
+            .insert(("alternate".into(), "ordinary".into()));
+        crates
+            .renamed
+            .insert(("sibling".into(), "alternate".into()));
+        crates
+            .local
+            .extend(["alternate".into(), "nonmember".into(), "sibling".into()]);
+        assert_eq!(
+            crates.missing_libraries(&[&lib], &meta),
+            ["fresh", "needs_script", "nonmember", "sibling"]
+        );
         let request = PlanRecovery::Primary {
             missing: Some(BTreeSet::from(["consumer".to_owned()])),
             extra,

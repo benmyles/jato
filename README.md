@@ -10,17 +10,23 @@ Jato works with Cargo on Linux. Each Git worktree keeps its own `target/`, but y
 
 Jato also remembers **the whole Cargo command**. Run `jato check` in one worktree, then repeat it in another. If the inputs match, Jato can restore the files and replay the warnings without starting Cargo.
 
-If you’ve edited a crate, Jato can restore the parts that still match and let Cargo decide what to rebuild. It tracks what each step reads, including files opened by procedural macros and C headers used by build scripts. If a warm build is missing a library, Jato can verify the rest of the target and ask Cargo to remake just the affected units.
+If you’ve edited a crate, Jato can restore the parts that still match and let Cargo decide what to rebuild. It tracks what each step reads, including files opened by procedural macros and C headers used by build scripts. The observation library also reports symbolic link lookups, including ones that fail. This lets the program keep running while Jato checks the names. If a warm build is missing a library, Jato can verify the rest of the target and ask Cargo to remake just the affected units.
 
 If an object is missing before that restore starts, Jato checks for another usable build of the same command.
+
+If a build script examines an archive before replacing it, Jato can keep unrelated compilations and let that script see the current file. A changed archive still invalidates the steps that read it. When switching from check to Clippy with `--no-deps`, Jato can keep verified rustc dependencies and still recheck which packages need linting. If Cargo rebuilds a library and skips a test that used its old contents, Jato can record the new build and leave the old test executable on disk. When using a previous build to start an empty target, Jato leaves a file absent if a build script checked for it before creating it. A partial restore cannot replace an unexpected file at a path the script originally found missing.
+
+In an unchanged target, Cargo can keep the script’s result after Jato verifies its run marker and replacement file. Once Cargo has accepted those files, Jato can answer an identical command in place while all inputs and outputs still match. When switching between Clippy and check, it can replace Cargo’s own compiler cache if that file alone differs and its contents match the last recorded build here. A script or compiler that uses this file as an input rules that out. If only the published executable disappears, Cargo can publish the compiler’s intact copy again.
 
 A cached script can supply generated source to a later compiler while keeping its original check for a missing file. When the script lists a directory, adding or removing an entry can rerun that script. Jato can save the updated build for the next edit. It can also verify an existing object that an assembler checked before replacing. A change to the old object prevents reuse even if its size stays the same. Native tool commands keep the full output filename. A different generated object name can change a wrapper's output or exit status. When a build script starts Cargo, its reads still belong to the script with script caching disabled.
 
 If a build script runs Cargo in a second target directory, Jato can reuse a warm build even when the inner Cargo rewrites a fingerprint with identical contents. The old file stays an input. A change to it still requires a check. An edit to the calling application can leave the script and its embedded program in place.
 
+On Btrfs and XFS, Jato shares large files with the cache when the filesystem supports it. It can save small new compiler outputs directly from memory to avoid waiting for disk writes.
+
 | Task | How Jato helps |
 | --- | --- |
-| Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. Focused checks can skip unrelated crates while verifying the full dependency chain. When Cargo has to check a package, Jato can learn missing local patches and workspace libraries with build scripts in the same pass. A bindings generator can watch Cargo’s target triple without requiring the caller to set `TARGET`. |
+| Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. Focused checks can skip unrelated crates while verifying the full dependency chain. When Cargo has to check a package, Jato can learn missing local patches, path dependencies and workspace libraries with build scripts in the same pass. A bindings generator can watch Cargo’s target triple without requiring the caller to set `TARGET`. |
 | Run a test suite | `jato test` can run test binaries in parallel and reuse passing results. A change to a fixture can invalidate even a test that only checked whether it existed. Jato never caches tests that use the network. |
 | Repeat a focused test | After a Rust edit, Jato can rebuild just the affected crates without waiting for Cargo’s build lock. |
 | Navigate code | With `jato rust-analyzer`, terminal queries can see unsaved edits in your editor. |
@@ -66,6 +72,13 @@ If verbose Cargo reports a missing fingerprint on a warm target, check `jato why
 
 Run `jato diag` without a file list to check Rust edits from Git. If you remove a module, move it to another package or redirect a source symlink, Jato checks all targets of the affected packages. A source directory named `target` is included unless it carries a cache directory tag. This can catch references to the old module in a test. An explicit directory must contain Rust files. For a linked module, pass its path in the importing package to check that package.
 
+If a build script starts another Cargo, its compilers can still hit the cache. Jato learns the profile and features for direct checks, tests and launches from the Cargo command you requested. A later check of a package built only by the script needs Cargo once. A library built for a script or procedural macro can have different settings from the target library. If the previous link could be for either one, Jato asks Cargo for the target check.
+
+If successive edits still need Cargo, look for `skipped diagnostic plans` in `jato why`. Jato groups skipped compiler units by reason and names one example crate per group. For example, `script_inputs` means Jato could not verify the script’s observed inputs.
+
+A focused check can reuse a workspace check across a required dependency with `default-features = false` when that dependency has no default feature. Even `default = []` can change conditional compilation.
+
+When a linked compilation supplies both diagnostic and test plans, Jato can check a file once for both. Each plan compares the observation with its own expected value.
 On a workspace check, `jato diag` verifies compiler options before importing saved state and groups small updates to the shared index.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use.
 A burst of hits on direct diagnostics and test compilations can share a last-use timestamp for up to ten seconds. That timestamp only affects cleanup.

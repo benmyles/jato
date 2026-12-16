@@ -75,6 +75,7 @@ mod nr {
     pub const GETPID: usize = 39;
     pub const SENDTO: usize = 44;
     pub const GETCWD: usize = 79;
+    pub const READLINK: usize = 89;
     pub const EXIT_GROUP: usize = 231;
     pub const OPENAT: usize = 257;
     pub const MKDIRAT: usize = 258;
@@ -288,11 +289,15 @@ unsafe fn in_state_subdir(name: *const c_char) -> bool {
 /// What the C library's functions return: the result, or -1 with the
 /// reason in `errno`.
 unsafe fn answer(result: isize) -> c_int {
+    unsafe { answer_size(result) as c_int }
+}
+
+unsafe fn answer_size(result: isize) -> isize {
     if result < 0 {
         unsafe { *__errno_location() = -result as c_int };
         -1
     } else {
-        result as c_int
+        result
     }
 }
 
@@ -444,7 +449,7 @@ unsafe fn note(kind: u8, dirfd: c_int, name: *const c_char) -> bool {
 /// made quietly where that can be done, skipped directly for ignored state
 /// subdirectories, and made in the open otherwise.
 unsafe fn reading(kind: u8, dirfd: c_int, name: *const c_char, number: usize, a: [usize; 6]) -> isize {
-    if unsafe { in_state_subdir(name) } {
+    if kind != READ_LINK && unsafe { in_state_subdir(name) } {
         unsafe { quiet_state(number, a) }
     } else if unsafe { note(kind, dirfd, name) } {
         unsafe { quiet(number, a) }
@@ -527,6 +532,32 @@ pub unsafe extern "C" fn opendir(name: *const c_char) -> *mut c_void {
         unsafe { call(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]) };
     }
     listing
+}
+
+// Keep the link itself as the input, even when the call fails or
+// returns only the prefix that fits in the caller's buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn readlink(name: *const c_char, into: *mut c_char, size: usize) -> isize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let a = [name as usize, into as usize, size, 0, 0, 0];
+        unsafe { answer_size(reading(READ_LINK, AT_FDCWD, name, nr::READLINK, a)) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        readlinkat(AT_FDCWD, name, into, size)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn readlinkat(
+    dirfd: c_int,
+    name: *const c_char,
+    into: *mut c_char,
+    size: usize,
+) -> isize {
+    let a = [dirfd as usize, name as usize, into as usize, size, 0, 0];
+    unsafe { answer_size(reading(READ_LINK, dirfd, name, nr::READLINKAT, a)) }
 }
 
 unsafe fn stat_at(dirfd: c_int, name: *const c_char, into: *mut c_void, flags: c_int) -> c_int {

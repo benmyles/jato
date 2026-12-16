@@ -1,5 +1,97 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.168
+
+A build script started a second Cargo for a release build. After a source edit, a direct check used the release settings and missed a development-only compiler error. A feature enabled by the script could hide the same error. Keep observing these compilers for the enclosing build, but only let the caller’s Cargo supply direct plans and launch targets. Retire older bindings.
+
+Checked nine nested builds varying release settings, features, package selection and cache modes. In all nine the new binary declined the direct check. With five stores populated by the old binary, ordinary diagnostics returned the planted error through Cargo. In a 24-library fixture an edit reused 23 unchanged library compilations and the repeated build hit.
+
+A second false pass came from a workspace library compiled for a build script. Cargo can mark both host and target compilations as primary while giving them different panic strategies or debug assertions. Keep an ambiguous link as evidence for its consumers and ask Cargo for the target plan. Checked direct, transitive and procedural macro dependencies, then verified a second edit used the corrected plan. A blanket refusal for vendored dependencies also sent unrelated edits back to Cargo. When the workspace list omits a dependency’s edges, use the verified lockfile to rule out host paths, merging all versions of each name. Missing evidence still sends the check to Cargo.
+
+On Linux 7.3.4, Btrfs, 64 logical EPYC 9354 CPUs, rustc 1.100.1 and load 17–28, alternated optimized builds before and after isolating nested and host plans. Each used four fresh Git fixtures with private targets and stores. A dev build started a 36-library x86_64 Linux release build at opt-level 0 without debug info, four jobs. Ran each program. Across twelve edits per version there were 35 compiler hits per edit, 48 total index writes each and 522 versus 517 µs total writer wait. Median elapsed times were 666 versus 634 ms for edits, 18 versus 16.5 ms for twelve unchanged repeats and 1813 versus 1843 ms for four cold starts. This run gives no evidence of a writer contention improvement.
+
+The first attempt at separating nested builds also missed direct test bindings when Cargo dispatched tests without a supervised build. Three tests caught the regression. The wrapper now verifies its immediate Cargo belongs to the active test runner before recording those units.
+
+### Direct plans
+
+The diagnostic and direct test plans for one linked unit now share a bounded table of current observations. Each checks its own script binding and expected digests. Keep paths byte exact and check again for each root, kind and compilation. Changed a build script’s input after a direct test failure, verified that diagnostics rejected the old plan and checked the new test result.
+
+Compared optimized builds before and after on Btrfs, EPYC 9354 with 64 logical CPUs, rustc 1.100.1. Alternated separate Git repositories, targets and stores with whole builds disabled, then ran the binary each time. In a two-target dev package with 650 script inputs and two jobs, tracing one edit counted 3,250 then 1,950 metadata calls on those inputs. An unchanged repeat still made 650 on each. One-minute loads ranged from 55.7 to 57.3.
+
+With 33 workspace packages reading 1,056 shared files, four jobs, dev without debuginfo or incremental compilation, and loads of 77.7–80.2, five rounds of editing 32 libraries gave 170 linked units per version. Median preparation fell from 13 to 10 ms per unit. Total elapsed time for the edits was 6.60 then 6.87 seconds. The reduction in lookups did not establish a wall-time gain.
+
+### Learning local dependencies
+
+Cargo can start a dependency’s script in a nested package and its compiler from the calling workspace. Use that workspace to record both. Ask Cargo for missing plans for local libraries outside the member list during the first fallback, including a library with a custom name. `jato why` reports why Jato skipped plans, with one crate name per reason.
+
+Checked a binary and path library with two scripts. Disabled script caching on the first check, enabled it on the second and ran `diag` before and after an edit. With whole builds off, on, or turned on between checks, all three edits used Cargo before the fix. All three now use rustc directly and pass again with `--no-fallback`. Checked an older-looking edit to the nested script’s input against a same-named file at the workspace root.
+
+### Alternating Clippy and check
+
+Clippy and check could miss after each other solely because Cargo saved different compiler answers. Once Cargo has accepted a script’s generated files, allow just the top-level `.rustc_info.json` to switch between two verified local builds. Check its ownership, the previous bytes and every other output first. Count the file and its bytes in the restore report. Exercise an outside edit, a build script that reads the cache and an older-looking source error.
+
+Repeated the rav1d 1.1.0 assembly comparison twice on Btrfs, EPYC 9354 with 64 logical CPUs, one-minute loads 70.5–97.5 and 72.1–106.2. Each trial started three Git clones together with separate targets and caches, nightly-2026-11-14, incremental dev with line tables and three jobs per clone. The second trial included the reporting change. Both checked the program after each build and every archive stayed unchanged. Times in seconds list the previous prototype, this change and plain Cargo in order. Only the starts were synchronized.
+
+- First cycle of check, Clippy `--no-deps`, build and test took 141/144/135 and 138/138/121.
+- Three more cycles took 1.78/0.80/0.85 and 4.04/1.76/1.26. Whole-build hits rose from four to eight of twelve in both trials.
+- Five calls per command grouped together took 1.19/0.66/1.13 and 1.86/1.14/1.97. Hits rose from sixteen to twenty of twenty in both trials.
+
+### Repeating a build with generated files
+
+A script checked for a file before creating it. Jato could switch to an older build in which the file already existed, or rerun the script after someone removed just the published executable. Keep the current run for Cargo to verify. When a matching compiler product survives, require Cargo to republish the missing copy. In a four-build comparison, the program and build warning now agree with Cargo before and after that removal.
+
+A repeat can skip Cargo once Cargo has kept the generated files in place. Verify the original command, both roots, the script markers, every other input, all outputs, removals and diagnostics. Keep the original probes for fresh targets and partial restores. A check can save that evidence without recording a program to launch.
+
+Compared the previous build, this change and plain Cargo on a program calling rav1d 1.1.0 with assembly. Three Git clones started together on Btrfs with separate caches and targets, 64 logical CPUs (EPYC 9354), one-minute load 34.7–77.6, nightly-2026-11-14, incremental dev with line tables, three jobs per clone. Four cycles of check, Clippy `--no-deps`, build and test were followed by five checks, five Clippy calls, five builds and five tests. Every build printed the expected version, every test passed and no archive changed. Of the final twenty calls, whole-build hits rose from zero to sixteen. Elapsed totals were 2.70 s before, 1.13 s after and 1.57 s for Cargo. Only four of the twelve alternating warm calls hit (2.23 s before, 2.11 s after, 0.65 s for Cargo). Warm rounds ran at different times.
+
+### Reusing dependencies for Clippy
+
+A switch from check to Clippy with `--no-deps` threw away the evidence for every compiler and build script. Keep verified rustc markers, recheck Clippy decisions and unknown marker layouts when the selection changes, and still teach missing diagnostic plans. An unverified, backdated error in a dependency and a denied lint on the primary package both reach the caller.
+
+Ran check, Clippy `--no-deps`, build and test four times on a program calling rav1d 1.1.0 with assembly. Three Git clones started together with private stores and targets on Btrfs, 64 logical CPUs (EPYC 9354), one-minute load 10.9–30.5, nightly-2026-11-14, incremental dev with line tables, three jobs per clone. Each build printed the expected API version and every test passed. The first Clippy invocation went from 18 rechecks and 42.85 s to no rechecks and 0.28 s. Across the last twelve commands, archive changes fell from 11 to zero. Elapsed totals were 16.40 s before, 1.64 s after and 0.69 s with Cargo alone. Those warm cycles ran at different times. All twelve new calls still went through Cargo.
+
+### Changing selections
+
+A library changed during a build after a test run. The new build still carried an unselected test linked against the old library, so Jato could not record it. Follow the old library’s readers, including copies Cargo published, and leave unrequested readers out of the record. Preserve their files in an occupied target. If any current compiler opened the old executable, the dependency still has to verify.
+
+An isolated project with rav1d 1.1.0 cycled through check, Clippy, build and test four times. Three build recordings previously failed on the retained reader. All sixteen commands stored with the change. The assembly archive still changed on selection switches.
+
+### Generated files
+
+A dependency inspected a file in OUT_DIR, deleted it, wrote one more byte than it found, and asked Cargo to rerun it every time. After two commands and a clean, seeding placed the first file before the script ran. The resulting program reported two bytes where Cargo produced one. Keep such names free during partial restores and seeds, including rust-analyzer startup. Leave their writers and readers to Cargo.
+
+A compiler that read the new bytes after the script replaced a file also caused a storage refusal. Keep the original input on the script, verify the staged file against the compiler’s read, and record the compiler’s dependency on the output. Use the earliest observed start across all readers. Retire earlier whole builds and target lists.
+
+Check both script cache modes, a clean target and a partial restore after editing the caller. The patched rav1d workspace no longer reported conflicting observations of its archive in four rounds of check, Clippy, build and test. Three recordings still failed because a compiler from the preceding selection depended on a replaced Rust library.
+
+### Focused diagnostics
+
+A workspace check followed by a check of one package fell back to Cargo when a mandatory dependency disabled defaults even if the dependency had no default feature. Follow those edges in Cargo’s metadata when comparing the two selections. An explicit `default = []` still matters because a crate can test `cfg(feature = "default")`.
+
+In a three-package workspace, check an edit with rustc and Clippy after the wider check. Verify that the focused check asks Cargo to resolve an empty or populated default feature and that a second edit produces the expected type error.
+
+### Replacing generated archives
+
+A script can inspect its old archive, remove it and assemble a new one. A different live archive invalidated even the independent parts of a build. Under Cargo’s lock, keep the actual single-link file for the new script run when the script, its output and every reader have been left out. A retained reader, another link or a different output path still blocks reuse. If the file was absent when probed, accept a changed file only in place with all retained outputs verified. A missing library alongside an altered generated header must still rule out a partial restore.
+
+Reproduced on a patched rav1d 1.1.0 with assembly and both bit depths enabled. The 45 object payloads matched across check and Clippy but their order differed. Keep the exact archive digest. Three cycles of check, Clippy, build and test on a warm nightly target exposed another cause of repeated assembly. The build script program had no hash in its filename, so Jato overlooked a verified run of the same script in another command. Count that executable only at its exact path, including package and hash, when the build saw it run. Verify a test selection that follows a JSON prebuild and still needs to see the first probe result.
+
+A second failure surfaced on an unchanged repeat. A script reported the length of its four-byte input, then replaced it with three bytes. Running the script at every request changed the answer. When Cargo’s run marker and the exact replacement survive, keep the script’s result in this target and preserve its original requirement for restores. Matched plain Cargo on seven builds including two replacements, a downstream edit and a fresh target. Check the fixture with script caching on and off.
+
+### Saving compiler output
+
+A compiler can finish writing metadata long before the filesystem is ready to clone it. Use the bytes already in memory for root inspection when saving a newly built binary of at most 256 KiB. Keep the content digest, file identity check and choice of raw or compressed storage. Continue sharing larger files. Check the exact bytes, names and stored sizes around the limit.
+
+Alternated optimized Jato before and after the change with plain Cargo on Linux 7.3.4, Btrfs, AMD EPYC 9354, 64 logical CPUs, stable Rust 1.100.1, dev profile, incremental off, independent targets and caches. Each check compiled a consumer that validated every metadata file with a type-level assertion. Across 24 edits to one library with 32 modules, one job and load 67 to 71, median check time went from 146 to 139 ms, versus 83 ms for Cargo. Across 12 edits to a library with 24 dependants, four jobs and load 59 to 66, the medians were 1,009, 811 and 310 ms. Summed unit staging time per wide check went from 65 to 5 ms. Other work varied under load. A trial including files up to 1 MiB gave no overall improvement on 18 test builds, so the copy limit stays at 256 KiB.
+
+### Symbolic link lookups
+
+The library sent a note for a file probe but left every symbolic link lookup to the kernel. Let it send the link name with a distinct operation tag. Leave descriptor-only lookups, process-relative names in `/proc`, long paths and failed sends to the kernel. Verify both directions of reuse with a real build script that also checks a short return buffer and a missing file.
+
+On stable 1.100.1, a script read a link 4,096 times on each edit. That loop took a median 61.6 ms before and 25.3 ms after, compared with 8.6 ms under Cargo. The complete test build took 433, 397 and 232 ms. A second run without the script took 374, 372 and 228 ms. Alternated optimized builds of Jato and Cargo for 12 edits after warmup, one job each, incremental off, separate targets and caches. Each edit changed a library with 32 modules and the test checked the result. Linux 7.3.4 on Btrfs, AMD EPYC 9354, 64 logical CPUs, one-minute load 56 to 62.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 445 unit tests, 513 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.167
 
 A script built a second executable with Cargo in a populated target. With a fresh cache every subsequent build declined the same fingerprint. Record the exact old file as a condition after verifying that the new bytes and permissions match. Account for both names when Cargo unlinks the compiler output and replaces its public hard link. Restrict this to observed Cargo operations under one script. Leave other tools and changed inputs to Cargo.

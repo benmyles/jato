@@ -45,6 +45,7 @@ pub const SOCKET: &str = "JATO_NOTES_TO";
 /// Kinds of note.
 pub const OPENED: u8 = 0;
 pub const ASKED: u8 = 1;
+pub const READ_LINK: u8 = 2;
 
 /// A note is this header and then the directory the name is relative to,
 /// which is empty for a name that says everything, and the name.

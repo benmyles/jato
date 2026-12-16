@@ -464,6 +464,14 @@ pub(crate) fn root_name(root: u8) -> &'static str {
 }
 
 impl InputMismatch {
+    pub(crate) fn script_probe(self, manifest: &Manifest) -> bool {
+        self.root == crate::roots::TARGET
+            && manifest.inputs.get(self.position).is_some_and(|i| {
+                matches!(i.state, State::RequiresAbsence | State::File(_, _, 1))
+                    && Manifest::is_build_script_out_path(&i.path)
+            })
+    }
+
     fn new(input: &Input, change: Changed, position: usize) -> Self {
         let kind = if matches!(input.state, State::Dir(..)) {
             "directory"
@@ -1790,14 +1798,18 @@ impl Manifest {
     /// being selected. Recheck its external target inputs under Cargo's lock
     /// using fresh filesystem observations. A partial restore can leave a
     /// build script and its replaced input for Cargo to handle together.
+    /// A new file at a previously empty path is stricter. Leave it for
+    /// a rerun only in place, after verifying every retained output.
     pub(crate) fn check_target(
         &self,
         roots: &Roots,
         store: &mut Store,
         leave: Option<&[bool]>,
+        in_place: bool,
     ) -> Result<(), InputMismatch> {
         let env = Env::new();
         let mut here = Here::new(roots, &env, &[], None, false);
+        let mut replaced = None;
         self.inputs
             .iter()
             .enumerate()
@@ -1806,28 +1818,61 @@ impl Manifest {
                 let Err((_, change)) = self.as_recorded(input, &mut here, store) else {
                     return Ok(());
                 };
-                // A changed executable in the target can be left to the
-                // scripts about to run again, but never to a retained reader.
-                let position = position as u32;
-                let helper = matches!(input.state, State::Program(..))
-                    && self.read.binary_search(&position).is_err()
-                    && self.strays.binary_search(&position).is_err();
-                if (input.state == State::Replaced || helper)
-                    && let Some(leave) = leave
-                {
-                    let mut scripts = self.scripts.iter().filter(|s| s.inputs.contains(&position));
-                    if scripts.next().is_some_and(|s| leave[s.program as usize])
-                        && scripts.all(|s| leave[s.program as usize])
-                        && !self
-                            .parts
-                            .iter()
-                            .filter(|p| p.inputs.contains(&position))
-                            .any(|p| p.outputs.iter().any(|&o| !leave[o as usize]))
+                let index = position as u32;
+                let mismatch = || InputMismatch::new(input, change, position);
+                let Some(leave) = leave else {
+                    return Err(mismatch());
+                };
+                if input.state != State::Replaced {
+                    if self.read.binary_search(&index).is_ok()
+                        || self.strays.binary_search(&index).is_ok()
                     {
-                        return Ok(());
+                        return Err(mismatch());
+                    }
+                    // A script can inspect yesterday's archive before
+                    // assembling a new one. Keep the live input in place
+                    // only if we omit both its writer and that exact output.
+                    let rerun = match (&input.state, change) {
+                        (State::Program(..), _) => true,
+                        (State::File(_, _, 1), Changed::Contents)
+                        | (State::Absent | State::RequiresAbsence, Changed::Added)
+                            if (in_place || change != Changed::Added)
+                                && input.link.is_none()
+                                && Self::is_build_script_out_path(&input.path) =>
+                        {
+                            replaced
+                                .get_or_insert_with(|| {
+                                    self.script_rerun_inputs(leave)
+                                        .into_iter()
+                                        .map(|i| self.outputs[i].path.as_path())
+                                        .collect::<HashSet<_>>()
+                                })
+                                .contains(input.path.as_path())
+                                && roots.join(input.root, &input.path).is_some_and(|path| {
+                                    path.symlink_metadata()
+                                        .is_ok_and(|m| m.is_file() && m.nlink() == 1)
+                                        && path.canonicalize().is_ok_and(|real| real == path)
+                                })
+                        }
+                        _ => false,
+                    };
+                    if !rerun {
+                        return Err(mismatch());
                     }
                 }
-                Err(InputMismatch::new(input, change, position as usize))
+                // Nothing retained may have examined the old input.
+                let mut scripts = self.scripts.iter().filter(|s| s.inputs.contains(&index));
+                if scripts.next().is_some_and(|s| leave[s.program as usize])
+                    && scripts.all(|s| leave[s.program as usize])
+                    && !self
+                        .parts
+                        .iter()
+                        .filter(|p| p.inputs.contains(&index))
+                        .any(|p| p.outputs.iter().any(|&o| !leave[o as usize]))
+                {
+                    return Ok(());
+                }
+                Err(mismatch())
             })
     }
 
@@ -2644,6 +2689,75 @@ impl Manifest {
         Ok(stale)
     }
 
+    /// Cargo may decide to rerun any script after a partial restore,
+    /// including a seed from another selection. Putting its old outputs
+    /// back first could change the answer to a probe on an empty target.
+    /// Omit those scripts and their readers just as for a changed input.
+    /// Whole hits and verified in-place continuations do not prefill it.
+    pub(crate) fn restore_parts(
+        &self,
+        differences: &[Difference],
+        elsewhere: bool,
+        seed: bool,
+    ) -> Result<Stale, (u32, &'static str)> {
+        let current = self.stale_parts(differences, elsewhere)?;
+        // A different selection may never revalidate a compiler that
+        // received a changed script directive through Cargo.
+        if seed && current.scripts.iter().any(|dirty| *dirty) {
+            return Err((0, "a build script changed"));
+        }
+        let mut guarded = Vec::new();
+        for (i, input) in self.inputs.iter().enumerate() {
+            if input.root != crate::roots::TARGET
+                || !(input.state == State::RequiresAbsence
+                    || (matches!(input.state, State::File(..) | State::Dir(Some(_), _))
+                        && Self::is_build_script_out_path(&input.path)))
+            {
+                continue;
+            }
+            let at = i as u32;
+            let start = self
+                .outputs
+                .partition_point(|o| (o.root, &o.path) < (input.root, &input.path));
+            let mut covered = false;
+            for (n, out) in self.outputs.iter().enumerate().skip(start) {
+                if out.root != input.root || !out.path.starts_with(&input.path) {
+                    break;
+                }
+                if input.link.is_none()
+                    && input.path == out.path
+                    && out.needs_single_link()
+                    && out.encoding == Encoding::Raw
+                    && matches!(input.state, State::File(digest, mode, 1)
+                        if digest == out.digest && u32::from(mode) == out.mode & 0o7777)
+                {
+                    continue;
+                }
+                if self.own.binary_search(&at).is_err()
+                    || !self.scripts.iter().any(|s| {
+                        s.inputs.binary_search(&at).is_ok()
+                            && s.outputs.binary_search(&(n as u32)).is_ok()
+                    })
+                {
+                    return Err((at, "a restored output would change a script input"));
+                }
+                covered = true;
+            }
+            if covered && !differences.iter().any(|d| d.input == at) {
+                guarded.push(Difference {
+                    input: at,
+                    contents: false,
+                    entries: false,
+                });
+            }
+        }
+        if guarded.is_empty() {
+            return Ok(current);
+        }
+        guarded.extend_from_slice(differences);
+        self.stale_parts(&guarded, elsewhere)
+    }
+
     /// When one local compiler file is missing, Cargo can regenerate its
     /// producer and all consumers. Never infer ownership from a filename.
     /// Require an observed chain into this selection before asking Cargo
@@ -2693,6 +2807,29 @@ impl Manifest {
         }
         next.causes.missing += 1;
         Some(next)
+    }
+
+    /// Earlier readers of a file replaced by this selection, including
+    /// readers reached through another compiler. Test each path once
+    /// even when every compiler read the same dependency.
+    pub(crate) fn displaced_readers(&self, replaced: impl Fn(&Output) -> bool) -> Vec<bool> {
+        let mut changed = vec![None; self.outputs.len()];
+        let mut stale = Stale {
+            again: self
+                .parts
+                .iter()
+                .map(|part| {
+                    part.reads.iter().any(|&at| {
+                        let at = at as usize;
+                        *changed[at].get_or_insert_with(|| replaced(&self.outputs[at]))
+                    })
+                })
+                .collect(),
+            scripts: vec![false; self.scripts.len()],
+            ..Stale::default()
+        };
+        self.invalidate_consumers(&mut stale);
+        stale.again
     }
 
     /// A compiler that read a stale library cannot supply a finished binary,
@@ -3200,6 +3337,44 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displaced_readers_follow_cargo_copies_and_check_shared_paths_once() {
+        let build = Manifest {
+            outputs: [0, 1, 2, 3, 4, 1]
+                .into_iter()
+                .enumerate()
+                .map(|(i, digest)| Output {
+                    root: crate::roots::TARGET,
+                    path: format!("debug/{i}").into(),
+                    digest: [digest; 32],
+                    size: 1,
+                    mode: 0o644,
+                    encoding: Encoding::Raw,
+                })
+                .collect(),
+            parts: (0..5)
+                .map(|i| Part {
+                    reads: match i {
+                        1 | 2 => vec![0],
+                        3 => vec![5], // Cargo's copy of the first reader.
+                        _ => vec![],
+                    },
+                    outputs: vec![i],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let calls = std::cell::Cell::new(0);
+        let stale = build.displaced_readers(|file| {
+            calls.set(calls.get() + 1);
+            file.digest == [0; 32]
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(stale, [false, true, true, true, false]);
+        assert_eq!(build.displaced_readers(|_| false), [false; 5]);
+    }
 
     #[test]
     fn missing_compiler_files_need_an_observed_consumer_in_the_selection() {
@@ -4461,6 +4636,150 @@ mod tests {
         assert!(
             Manifest::decode_for_reuse(&stored, &recipe, &wrong_key, Some(&other_roots)).is_err()
         );
+    }
+
+    #[test]
+    fn a_partial_restore_leaves_a_probed_name_for_cargo() {
+        use crate::roots::TARGET;
+        let path = "debug/build/leaf/bbbb/out/old/libdata.a";
+        let output = |path: &str, id| Output {
+            root: TARGET,
+            path: path.into(),
+            size: 5,
+            digest: [id; 32],
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        let part = |n, reads| Part {
+            inputs: vec![],
+            reads,
+            outputs: vec![n],
+        };
+        let mut m = Manifest {
+            inputs: vec![Input {
+                root: TARGET,
+                path: path.into(),
+                link: None,
+                state: State::RequiresAbsence,
+            }],
+            outputs: vec![
+                output("debug/build/leaf/aaaa/out/build_script_build", 1),
+                output(path, 2),
+                output("debug/deps/libleaf.rlib", 3),
+                output("debug/deps/libside.rlib", 4),
+            ],
+            scripts: vec![Script {
+                program: 0,
+                inputs: vec![0],
+                outputs: vec![1],
+            }],
+            parts: vec![part(0, vec![]), part(2, vec![1]), part(3, vec![])],
+            own: vec![0],
+            ..Manifest::default()
+        };
+        m.outputs[1].require_single_link();
+        let check = |m: &Manifest| {
+            assert_eq!(m.stale_parts(&[], false).unwrap().again, [false; 3]);
+            for seed in [false, true] {
+                let plan = m.restore_parts(&[], false, seed).unwrap();
+                assert_eq!(plan.again, [true, true, false]);
+                assert_eq!(plan.scripts, [true]);
+            }
+        };
+        check(&m);
+        m.inputs[0].state = State::File([2; 32], 0o644, 1);
+        assert_eq!(m.restore_parts(&[], false, true).unwrap().again, [false; 3]);
+        m.inputs[0].state = State::File([1; 32], 0o644, 1);
+        check(&m);
+        m.inputs[0].state = State::File([2; 32], 0o600, 1);
+        check(&m);
+        m.inputs[0].state = State::RequiresAbsence;
+        m.inputs[0].path.pop();
+        check(&m);
+        m.strays.push(0);
+        assert!(m.restore_parts(&[], false, true).is_err());
+        m.strays.clear();
+        m.scripts[0].outputs.clear();
+        assert!(m.restore_parts(&[], false, false).is_err());
+    }
+
+    #[test]
+    fn a_script_replacing_a_target_input_requires_every_reader_to_run() {
+        use crate::roots::{Root, TARGET};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().canonicalize().unwrap().join("target");
+        let path = PathBuf::from("debug/build/native/0123456789abcdef/out/libnative.a");
+        let archive = target.join(&path);
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        fs::write(&archive, b"live").unwrap();
+        let roots = Roots {
+            work: Some(Root::at(tmp.path().into())),
+            target: Some(Root::at(target.clone())),
+        };
+        let mut store = Store::open_at(tmp.path().join("cache")).unwrap();
+        let output = |path: PathBuf| Output {
+            root: TARGET,
+            path,
+            digest: *blake3::hash(b"then").as_bytes(),
+            size: 4,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        let mut build = Manifest {
+            inputs: vec![Input {
+                root: TARGET,
+                path: path.clone(),
+                link: None,
+                state: State::File(*blake3::hash(b"then").as_bytes(), 0o644, 1),
+            }],
+            outputs: vec![
+                output(path),
+                output("debug/build/native/123456789abcdef0/out/build_script_build".into()),
+                output("debug/deps/libconsumer.rmeta".into()),
+            ],
+            parts: vec![Part {
+                inputs: vec![0],
+                outputs: vec![2],
+                reads: vec![],
+            }],
+            scripts: vec![Script {
+                program: 1,
+                inputs: vec![0],
+                outputs: vec![0],
+            }],
+            ..Manifest::default()
+        };
+        let mut accepts = |m: &Manifest, omit: Option<&[bool]>| {
+            m.check_target(&roots, &mut store, omit, false).is_ok()
+        };
+        let all: Option<&[bool]> = Some(&[true, true, true]);
+        assert!(accepts(&build, all));
+        assert!(!accepts(&build, None));
+        for keep in 0..3 {
+            let mut omit = [true; 3];
+            omit[keep] = false;
+            assert!(!accepts(&build, Some(&omit)));
+        }
+        build.read.push(0);
+        assert!(!accepts(&build, all));
+        build.read.clear();
+        build.strays.push(0);
+        assert!(!accepts(&build, all));
+        build.strays.clear();
+        build.scripts[0].outputs.clear();
+        assert!(!accepts(&build, all));
+        build.scripts[0].outputs.push(0);
+        let original = std::mem::replace(&mut build.inputs[0].state, State::RequiresAbsence);
+        assert!(!accepts(&build, all));
+        build.inputs[0].state = original;
+        let alias = target.join("alias");
+        fs::hard_link(&archive, &alias).unwrap();
+        assert!(!accepts(&build, all));
+        fs::remove_file(&archive).unwrap();
+        assert!(!accepts(&build, all));
+        std::os::unix::fs::symlink(&alias, &archive).unwrap();
+        assert!(!accepts(&build, all));
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! The cache: a zero-copy `libmdbx` index and fixed-size lock-free `mmap`
 //! stamp cache beside content-addressed object files.
 //!
-//! An object holds the bytes of one output. On a filesystem that shares
-//! extents (Btrfs, XFS) it is a clone of the file the command wrote, and a
-//! restore is another clone: no data is copied in either direction, and the
-//! cache and every target directory share one copy on disk. Elsewhere an
-//! object is a zstd stream and a restore decompresses it.
+//! An object holds the bytes of one output. On a filesystem that
+//! shares extents (Btrfs, XFS), clone large files in both directions so
+//! the cache and target directories share disk space. Small objects can
+//! come straight from an inspection buffer. Use compressed storage when
+//! a copy would exceed the budget for uncompressed objects.
 //!
 //! Only complete objects may appear at a vacant digest path. Adoption,
 //! replacement and removal are serialized under the index writer lock.
@@ -224,6 +224,8 @@ const LRU_TOUCH_INTERVAL_US: i64 = 300_000_000;
 const TEXT_LIMIT: u64 = 1 << 20;
 /// Below this, sharing extents saves nothing.
 const CLONE_FLOOR: u64 = 16 << 10;
+/// Bound extra writes on a cloning filesystem. Larger objects share extents.
+const BUFFERED_COPY_LIMIT: u64 = 256 << 10;
 
 pub fn cache_dir() -> Result<PathBuf> {
     let dir = env::var_os("JATO_CACHE_DIR")
@@ -1028,6 +1030,27 @@ pub struct Restored {
 }
 
 impl Restored {
+    /// All generated files are intact. At most Cargo's own top-level
+    /// compiler cache was replaced to switch between check and Clippy.
+    pub(crate) fn in_place(
+        locks: crate::target_lock::CargoLocks,
+        detail: Vec<u8>,
+        cost_ms: u64,
+        elapsed: Duration,
+        (bytes, write): (u64, Duration),
+    ) -> Self {
+        Self {
+            _cargo_locks: locks,
+            preserved_programs: HashSet::new(),
+            detail,
+            cost_ms,
+            bytes,
+            files: usize::from(bytes != 0),
+            took: [elapsed.saturating_sub(write), write, Duration::ZERO],
+            retouch: Duration::ZERO,
+            retouch_files: 0,
+        }
+    }
     pub fn phases(&self, outputs: usize) -> String {
         let [prepare, write, publish] = self.took.map(|phase| phase.as_millis());
         format!(
@@ -2385,7 +2408,12 @@ fn stage_file(
         source.rewind()?;
     }
     let mut out = staged.create_temp(scratch)?;
-    let cloned = clone && clone_file(&source, &out).is_ok();
+    // A clone waits for the compiler's dirty pages to reach disk. Small
+    // binaries are already in memory for root inspection. Use that same
+    // verified buffer for new units and leave large files shared.
+    let cloned = clone
+        && !(one_pass && before.size <= BUFFERED_COPY_LIMIT && buffered.is_some())
+        && clone_file(&source, &out).is_ok();
     let (digest, length, names) = if let Some(bytes) = &buffered {
         let (expected, names) = checked.take().expect("inspected binary");
         if cloned {
@@ -4437,7 +4465,7 @@ impl Store {
         let locks = profiles.lock(target)?;
         if !manifest.target_outputs_avoid_symlinks(target)
             || !manifest.removals_hold(roots)
-            || manifest.check_target(roots, self, leave).is_err()
+            || manifest.check_target(roots, self, leave, false).is_err()
         {
             return Ok(None);
         }
@@ -4539,7 +4567,7 @@ impl Store {
         let mut cargo_locks = crate::target_lock::CargoLocks::default();
         if !target_missing && let (Some(profiles), Some(target)) = (&profiles, target_root) {
             cargo_locks = profiles.lock(target)?;
-            if let Err(mismatch) = manifest.check_target(roots, self, leave.as_deref()) {
+            if let Err(mismatch) = manifest.check_target(roots, self, leave.as_deref(), false) {
                 return decline("target_input", Some(mismatch));
             }
         }
@@ -13252,6 +13280,43 @@ mod tests {
                     zstd::decode_all(&stored[..]).unwrap()
                 };
                 assert_eq!(raw.len(), bytes.len());
+                assert!(raw == bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn staging_new_buffered_binaries_keeps_the_inspected_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let src = dir.join("unit.rmeta");
+        let roots = Roots {
+            work: Some(crate::roots::Root::at("/work".into())),
+            target: None,
+        };
+        let store = Store::at(dir.join("cache")).unwrap();
+        let mut scratch = StageScratch::new(&store).unwrap();
+        for size in [16 << 10, 256 << 10, (256 << 10) + 1] {
+            let mut bytes = vec![0; size];
+            bytes[size - 5..].copy_from_slice(b"/work");
+            fs::write(&src, &bytes).unwrap();
+            let digest = *blake3::hash(&bytes).as_bytes();
+            for (hot, fresh) in [(false, true), (true, true), (false, false)] {
+                let (staged, learned) =
+                    stage_file(true, hot, fresh, false, &src, &roots, &mut scratch).unwrap();
+                assert_eq!(staged.digest, digest);
+                assert_eq!(learned.unwrap().1, digest);
+                assert_eq!(staged.names, [true]);
+                let stored = fs::read(staged.temp.as_ref().unwrap()).unwrap();
+                assert_eq!(stored.len() as u64, staged.stored);
+                if fresh && size <= 256 << 10 {
+                    assert_eq!(staged.packed, !hot);
+                }
+                let raw = if staged.packed {
+                    zstd::decode_all(&stored[..]).unwrap()
+                } else {
+                    stored
+                };
                 assert!(raw == bytes);
             }
         }

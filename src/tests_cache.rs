@@ -1714,6 +1714,24 @@ pub(crate) fn run_single_direct(
     Ok(Some(outcome.code))
 }
 
+/// A live test can hand compilation to Cargo without a build supervisor.
+/// Only its immediate compilers may teach a direct test plan. A nested
+/// invocation can inherit the socket name but has a different parent.
+pub(crate) fn compiler_for_runner() -> bool {
+    let Some(socket) = env::var_os("JATO_TEST_SESSION") else {
+        return false;
+    };
+    // SAFETY: getppid has no preconditions and returns a local process ID.
+    let cargo = unsafe { libc::getppid() };
+    let Some(runner) = observe::parent(cargo as u32) else {
+        return false;
+    };
+    socket
+        .as_bytes()
+        .starts_with(format!("jato-test-{runner}-").as_bytes())
+        && observe::runs_this_jato(runner)
+}
+
 /// Run `cargo test` with observed test caching and (when appropriate)
 /// parallel workspace test binary execution.
 pub fn run(

@@ -27,6 +27,15 @@ use std::thread::JoinHandle;
 /// The executable actually mapped by this process, even after an installation
 /// replaces its name on disk.
 #[cfg(target_os = "linux")]
+pub fn parent(pid: u32) -> Option<u32> {
+    // The command name in /proc/<pid>/stat can contain spaces,
+    // parentheses and non-UTF-8 bytes. Only parse the fields after it.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit(|b| *b == b')').next()?.split(|b| *b == b' ');
+    std::str::from_utf8(fields.nth(2)?).ok()?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
 pub fn running(pid: u32) -> Option<(u64, u64)> {
     let meta = fs::metadata(format!("/proc/{pid}/exe")).ok()?;
     Some((meta.dev(), meta.ino()))
@@ -917,14 +926,20 @@ pub const TEST_PROC_SCAN: &str = "it examined the live process table";
 pub const NEEDS_LISTENER: &str = "a program needs a system call listener of its own";
 
 #[derive(Clone)]
+pub struct VerifiedUnits {
+    pub paths: HashSet<PathBuf>,
+    pub recheck_clippy: bool,
+}
+
+#[derive(Clone)]
 pub enum Recheck {
     Units(HashSet<PathBuf>),
-    ClippyUnits(HashSet<PathBuf>),
+    ClippyUnits(VerifiedUnits),
     Clippy(HashSet<PathBuf>),
     Plans {
         names: &'static HashSet<String>,
         clippy: bool,
-        verified: HashSet<PathBuf>,
+        verified: VerifiedUnits,
     },
 }
 
@@ -1425,6 +1440,8 @@ mod imp {
             let quiet: &[u32] = &[
                 nr::STAT,
                 nr::LSTAT,
+                nr::READLINK,
+                nr::READLINKAT,
                 nr::ACCESS,
                 nr::NEWFSTATAT,
                 nr::STATX,
@@ -1432,7 +1449,13 @@ mod imp {
                 nr::FACCESSAT2,
             ];
             #[cfg(target_arch = "aarch64")]
-            let quiet: &[u32] = &[nr::NEWFSTATAT, nr::STATX, nr::FACCESSAT, nr::FACCESSAT2];
+            let quiet: &[u32] = &[
+                nr::NEWFSTATAT,
+                nr::STATX,
+                nr::FACCESSAT,
+                nr::FACCESSAT2,
+                nr::READLINKAT,
+            ];
             let writes = (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC | libc::O_TMPFILE) as u32
                 & !(libc::O_DIRECTORY as u32);
             // The block's instructions: five to compare the address, one
@@ -3009,11 +3032,12 @@ mod imp {
             // Only report counts. In particular a nested Cargo has no
             // access to the outer invocation's verified marker set.
             let (scope, policy, verified) = match policy {
-                Some(Recheck::Units(paths) | Recheck::ClippyUnits(paths)) => {
-                    ("", "unverified", paths.len())
-                }
+                Some(Recheck::Units(paths)) => ("", "unverified", paths.len()),
+                Some(Recheck::ClippyUnits(units)) => ("", "unverified", units.paths.len()),
                 Some(Recheck::Clippy(paths)) => ("", "clippy", paths.len()),
-                Some(Recheck::Plans { verified, .. }) => ("", "plan_learning", verified.len()),
+                Some(Recheck::Plans { verified, .. }) => {
+                    ("", "plan_learning", verified.paths.len())
+                }
                 None => ("nested ", "nested", 0),
             };
             let message = format!(
@@ -3190,31 +3214,36 @@ mod imp {
             let Ok(rel) = path.strip_prefix(target) else {
                 return false;
             };
-            let verified = match self {
-                Self::Units(paths) | Self::ClippyUnits(paths) | Self::Clippy(paths) => paths,
-                // Request an observation for missing plans even when
-                // their outputs are verified. A package name never
-                // vouches for any of the other fingerprints.
+            let (verified, clippy_switch) = match self {
+                Self::Units(paths) | Self::Clippy(paths) => (paths, false),
+                Self::ClippyUnits(units) => (&units.paths, units.recheck_clippy),
+                // Request an observation for missing plans even when their
+                // outputs are verified. A package name never vouches for a marker.
                 Self::Plans {
                     names, verified, ..
                 } => {
-                    return (!verified.contains(rel)
-                        || plan_package(rel).is_some_and(|name| {
-                            names.contains(name) ||
-                                (name.contains('-') && names.contains(&name.replace('-', "_")))
-                        })
-                        // Library checks use the real crate name, including
-                        // an excluded, renamed or hyphenated path dependency.
-                        || rel.file_name().and_then(|n| n.to_str())
-                            .and_then(|n| n.strip_prefix("dep-lib-"))
-                            .is_some_and(|name| names.contains(name)))
-                        && crate::command::profile_marker(path, target);
+                    if plan_package(rel).is_some_and(|name| {
+                        names.contains(name) ||
+                            (name.contains('-') && names.contains(&name.replace('-', "_")))
+                    })
+                    // Library checks use the real crate name, including
+                    // an excluded, renamed or hyphenated path dependency.
+                    || rel.file_name().and_then(|n| n.to_str())
+                        .and_then(|n| n.strip_prefix("dep-lib-"))
+                        .is_some_and(|name| names.contains(name))
+                    {
+                        return crate::command::profile_marker(path, target);
+                    }
+                    (&verified.paths, verified.recheck_clippy)
                 }
             };
-            if verified.contains(rel) || !crate::command::profile_marker(path, target) {
+            let trusted = verified.contains(rel);
+            if (trusted && !clippy_switch) || !crate::command::profile_marker(path, target) {
                 return false;
             }
-            if !matches!(self, Self::Clippy(_)) {
+            // The extra lint check applies to verified units when changing
+            // Clippy selection. Unknown units still need a full recheck.
+            if !trusted && !matches!(self, Self::Clippy(_)) {
                 return true;
             }
             // Only ask Cargo to redo its Clippy decisions. The Cargo
@@ -3230,9 +3259,7 @@ mod imp {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(path)
                 .and_then(|f| f.take((LIMIT + 1) as u64).read_to_end(&mut bytes));
-            read.is_err()
-                || bytes.len() > LIMIT
-                || memchr::memmem::find(&bytes, b"CLIPPY_ARGS").is_some()
+            read.is_err() || bytes.len() > LIMIT || crate::command::clippy_marker(&bytes)
         }
     }
 
@@ -3482,7 +3509,7 @@ mod imp {
             if note.len() < abi::HEADER
                 || field(0) != note.len()
                 || abi::HEADER + field(8) > note.len()
-                || note[2] > abi::ASKED
+                || note[2] > abi::READ_LINK
             {
                 return self
                     .whole
@@ -3492,12 +3519,10 @@ mod imp {
             let (directory, name) = note[abi::HEADER..].split_at(field(8));
             joined_into(directory, name, scratch);
             let path = Path::new(OsStr::from_bytes(scratch));
-            let how = || {
-                if note[2] == abi::OPENED {
-                    Use::Read
-                } else {
-                    Use::Probe
-                }
+            let how = || match note[2] {
+                abi::OPENED => Use::Read,
+                abi::READ_LINK => Use::ReadLink,
+                _ => Use::Probe,
             };
             self.events += 1;
             let now = self.events;

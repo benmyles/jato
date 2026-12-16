@@ -162,24 +162,10 @@ pub(crate) struct NestedProfiles {
 
 impl NestedProfiles {
     pub(crate) fn lock(target: &Path, profiles: BTreeSet<PathBuf>) -> io::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let root = crate::target_cleanup::Target::open(target)?;
-        let mut held = CargoLocks::default();
-        for profile in &profiles {
-            let dir = root.directory(&target.join(profile))?;
-            let lock = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(dir.anchored().join(".cargo-lock"))?;
-            let meta = lock.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err(io::Error::other("invalid nested Cargo lock"));
-            }
-            lock.try_lock().map_err(io::Error::from)?;
-            held.0.push(lock);
-        }
+        let profiles = Profiles(profiles);
+        let held = profiles.lock_existing(target)?;
         Ok(Self {
-            profiles,
+            profiles: profiles.0,
             _locks: held,
         })
     }
@@ -190,6 +176,28 @@ impl NestedProfiles {
 }
 
 impl Profiles {
+    /// An in-place hit needs intact profiles. Never repair the profile or
+    /// create a lock file in a target we are only trying to verify.
+    pub(crate) fn lock_existing(&self, target: &Path) -> io::Result<CargoLocks> {
+        use std::os::unix::fs::MetadataExt;
+        let root = crate::target_cleanup::Target::open(target)?;
+        let mut held = CargoLocks::default();
+        for profile in &self.0 {
+            let dir = root.directory(&target.join(profile))?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dir.anchored().join(".cargo-lock"))?;
+            let meta = lock.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(io::Error::other("invalid Cargo profile lock"));
+            }
+            lock.try_lock().map_err(io::Error::from)?;
+            held.0.push(lock);
+        }
+        Ok(held)
+    }
+
     pub fn new<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
         Self(paths.filter_map(profile).map(Path::to_owned).collect())
     }
@@ -350,6 +358,27 @@ mod tests {
         fs::remove_file(target.join(OWNER)).unwrap();
         fs::write(target.join(OWNER), &id[..31]).unwrap();
         assert_eq!(probe(), WorkspaceUse::Mixed);
+    }
+
+    #[test]
+    fn live_verification_never_creates_a_profile_or_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let profiles = Profiles::new(std::iter::once(Path::new("debug/deps/libx.rmeta")));
+        assert!(profiles.lock_existing(&target).is_err());
+        assert!(!target.exists());
+        fs::create_dir_all(target.join("debug")).unwrap();
+        let path = target.join("debug/.cargo-lock");
+        assert!(profiles.lock_existing(&target).is_err());
+        assert!(!path.exists());
+        let active = File::create_new(path).unwrap();
+        active.try_lock().unwrap();
+        assert!(profiles.lock_existing(&target).is_err());
+        drop(active);
+        let guard = profiles.lock_existing(&target).unwrap();
+        assert!(profiles.lock(&target).is_err());
+        drop(guard);
+        profiles.lock(&target).unwrap();
     }
 
     #[test]

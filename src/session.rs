@@ -367,6 +367,7 @@ struct Server {
     roots: Roots,
     /// The process Cargo was started in.
     cargo: u32,
+    clippy: bool,
     stores: Mutex<Vec<Store>>,
     shared: Arc<SharedStamps>,
     template: Store,
@@ -466,7 +467,7 @@ impl Server {
     }
 
     fn note_exec_target(&self, job: &Job, manifest: &crate::manifest::Manifest, cargo: bool) {
-        if !cargo {
+        if !cargo || !job.selected_by_caller {
             return;
         }
         if let Mode::Watched { parts, .. } = &self.mode
@@ -509,25 +510,24 @@ impl Server {
         self.note_exec_target(job, manifest, cargo);
     }
 
-    /// Whether the process that started `pid` is Cargo: runs a program
-    /// the command itself is or has been, in the process Jato started or
-    /// in one a subcommand of Cargo's started for the build. What Cargo
-    /// starts as a compiler it runs again when the compiler's output is
-    /// missing. What a build script starts is that script's affair.
-    fn started_by_cargo(&self, pid: u32) -> bool {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        // After the name, which may hold anything: the state, then the
-        // parent.
-        let parent = stat
-            .rsplit_once(") ")
-            .and_then(|(_, rest)| rest.split(' ').nth(1)?.parse::<u32>().ok());
-        parent.is_some_and(|parent| match &self.mode {
+    /// An inner Cargo may execute the same program as the outer Cargo.
+    /// Keep its compiler observations for the build, but never label them
+    /// with the caller's selection. cargo-clippy starts its own Cargo as
+    /// a direct child of the command we launched.
+    fn selected_by_caller(&self, parent: u32) -> bool {
+        parent == self.cargo || (self.clippy && observe::parent(parent) == Some(self.cargo))
+    }
+
+    fn cargo_parent(&self, pid: u32) -> Option<u32> {
+        let parent = observe::parent(pid)?;
+        let cargo = match &self.mode {
             Mode::Watched { scopes, .. } => parent == self.cargo || scopes.own_program(parent),
             Mode::Unwatched { cargo_exe, .. } => {
                 parent == self.cargo
                     || cargo_exe.is_some_and(|exe| observe::running(parent) == Some(exe))
             }
-        })
+        };
+        cargo.then_some(parent)
     }
 
     fn accept(self: &Arc<Self>, listener: UnixListener) -> std::thread::JoinHandle<()> {
@@ -599,8 +599,23 @@ impl Server {
         };
         let label = crate::scripts_cache::script_label(&req);
         let mut store = self.store();
-        let script_roots =
+        let mut script_roots =
             crate::scripts_cache::script_roots(&req, self.roots.path(crate::roots::TARGET));
+        // Cargo runs a local dependency's build script inside its
+        // package, but invokes rustc from the workspace. Without an
+        // explicit [workspace], or with a nested one, looking upwards
+        // from that package can find a different root. Use the same
+        // root for the observations, their binding and the compiler.
+        if let (Some(work), Some(package)) = (&self.roots.work, &script_roots.work)
+            && package.resolved() != work.resolved()
+            && package.resolved().starts_with(work.resolved())
+            && req.cwd.starts_with(work.resolved())
+            && self
+                .cargo_parent(pid)
+                .is_some_and(|pid| self.selected_by_caller(pid))
+        {
+            script_roots.work = Some(work.clone());
+        }
         if let (Some(work), Some(package)) = (&self.roots.work, &script_roots.work)
             && !package.resolved().starts_with(work.resolved())
             && crate::command::in_cargo_sources(package.resolved(), &req.env)
@@ -794,7 +809,8 @@ impl Server {
         {
             return wire::send(&mut stream, &[DECLINE]).map_err(Into::into);
         }
-        let cargo = !tool && self.started_by_cargo(pid);
+        let parent = if tool { None } else { self.cargo_parent(pid) };
+        let cargo = parent.is_some();
         let enclosing_script = match &self.mode {
             Mode::Watched { scopes, .. } if !cargo => scopes.enclosing_script(pid),
             _ => None,
@@ -822,7 +838,8 @@ impl Server {
         } else {
             Job::unit(request, self.roots.path(crate::roots::TARGET))
         };
-        if cargo {
+        job.selected_by_caller = parent.is_some_and(|pid| self.selected_by_caller(pid));
+        if job.selected_by_caller {
             job.record_check_plan.clone_from(&self.record_check_plans);
         }
         let mut store = self.store();
@@ -2359,6 +2376,7 @@ fn supervise_unwatched(
     let recorder_limit =
         (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(2, 8);
     let server = Arc::new(Server {
+        clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
         record_check_plans: crate::diag::PlanSelection::for_command(&job.request.args, &job.roots),
         mode: Mode::Unwatched {
             cargo_exe,
@@ -2389,6 +2407,9 @@ fn supervise_unwatched(
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     #[cfg(target_os = "linux")]
     server.shared.hit_plans.flush(&server.template);
+    if let Some(plans) = &server.record_check_plans {
+        plans.report(job.name());
+    }
     after.mark("join_recorders");
     after.flush_stores(&server);
     after.finish(target_lock, &mut store);
@@ -2868,11 +2889,11 @@ fn supervise_once(
                 || job.declares_env()
                 || (early && !job.test_build()))
         {
-            let paths = command::shared_guards(start.as_ref(), job.clippy_no_deps());
+            let units = command::shared_guards(start.as_ref(), job.clippy_no_deps());
             if matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))) {
-                Some(observe::Recheck::ClippyUnits(paths))
+                Some(observe::Recheck::ClippyUnits(units))
             } else {
-                Some(observe::Recheck::Units(paths))
+                Some(observe::Recheck::Units(units.paths))
             }
         } else if job.clippy_no_deps() && target_lock.is_some() {
             Some(observe::Recheck::Clippy(command::clippy_guards(
@@ -2933,6 +2954,7 @@ fn supervise_once(
         .as_ref()
         .and_then(|s| s.prior_launch(&store, &job.roots));
     let server = Arc::new(Server {
+        clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
         record_check_plans: crate::diag::PlanSelection::for_command(&job.request.args, &job.roots),
         mode: Mode::Watched {
             scopes: session.scopes(),
@@ -2994,6 +3016,9 @@ fn supervise_once(
         .map_err(|_| anyhow::anyhow!("a compiler request thread panicked"))?;
     #[cfg(target_os = "linux")]
     server.shared.hit_plans.flush(&server.template);
+    if let Some(plans) = &server.record_check_plans {
+        plans.report(job.name());
+    }
     after.mark("join_recorders");
     let report = session.finish();
     after.mark("observer");

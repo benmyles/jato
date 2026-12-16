@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- [x] Distinguish host library settings from the requested check after a build script or procedural macro compilation.
+- [ ] Count profile checks that need Cargo in workspaces with external dependencies. Measure how many could reuse a library observed in a target compilation.
+- [x] Keep nested Cargo profiles and features out of direct plans, including on compiler hits.
+- [x] Compare index writes and waiting time on repeated nested target builds with compiler hits.
+- [ ] Measure nested cross builds during shared index contention and separate recording time from compiler time.
+- [x] Keep nested path scripts with their invoking workspace, learn missing libraries in one fallback and report skipped diagnostic plans.
+- [x] Measure and share script input checks between diagnostic and test plans for one linked compilation.
+- [ ] Separate script binding lookup, guard allocation and serialization costs for linked packages with thousands of headers.
+
+- [x] Keep preexisting script inputs separate from generated replacements during seeding and partial restores. Check the program after cleaning as well as on the original target.
+- [x] Keep unselected readers of a replaced library out of a borrowed build. Exercise check, Clippy, build and test with the same assembly dependency. Keep verifying any test executable a new compiler reads.
+- [x] Keep verified rustc dependencies across Clippy selection changes. Compare Cargo fingerprint checks, build script reruns and native archive bytes across four cycles.
+- [x] Verify the script result Cargo accepted in an intact target. Compare repeated commands, a new target and a missing published executable with plain Cargo.
+- [x] Measure alternating check, Clippy, build and test. Restore Cargo’s own compiler cache only between verified local selections. Check scripts that read it.
+- [ ] Measure the first cycle after Cargo accepts generated files on a large workspace. Separate compiler probes from changes to generated archives.
+
+- [x] Match focused diagnostic checks with a workspace check across required local dependencies that disable a nonexistent default feature. Test empty and populated default features separately.
+- [ ] Measure which remaining changes in package selection involve development dependencies, optional features or target conditions before extending plan reuse.
+
+- [x] Keep independent compilations when a script replaces a changed file in its output directory. Check what it sees, all retained readers, symlinks and hard links.
+- [x] Preserve the original script input for restores after verifying a replacement file in a live build. Compare the running program with plain Cargo across edits.
+- [x] Prefer a verified script that ran for a more recent Cargo selection to a stale record of the requested command. Exercise a switch from a JSON prebuild to a test.
+- [ ] Count remaining rebuilds when switching between native check and link profiles on long-lived targets. Keep archive order part of the digest.
+
+- [x] Save small, freshly generated binaries from the verified inspection buffer. Check compression, root detection and the boundary with larger shared objects.
+- [ ] Measure additional physical writes and storage per metadata change on other cloning filesystems. Compare memory budgets and incremental builds.
+
+- [x] Send link lookups through the observation library. Exercise short buffers, a directory descriptor, a missing entry and link replacements across observation modes.
+- [ ] Count how many link lookups still reach the kernel in a large build using bindgen. Measure lookups relative to a directory descriptor separately.
+
 - [x] Keep identical rewrites by a nested Cargo as both inputs and outputs. Check a warm target with a different cache, a changed child program, a backdated source edit and configuration Cargo overwrites.
 - [ ] Measure nested build refusals in large cross builds. Count changed contents and bytes beyond the snapshot budget separately.
 
