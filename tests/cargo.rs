@@ -12398,11 +12398,7 @@ fn settings_found_above_a_crate_are_found_again_from_where_it_is_kept() {
     fs::rename(below.join("target"), p.temp.path().join("prior-target")).unwrap();
     let (hits, misses) = p.during(|| {
         let out = success(p.command_in(&below).args(["run", "-q"]));
-        assert_eq!(
-            out.stdout,
-            b"from above
-"
-        );
+        assert_eq!(out.stdout, b"from above\n");
     });
     assert_eq!((hits, misses), (3, 0), "{}", p.stats());
     // Settings nearer to that workspace are found first.
@@ -32553,15 +32549,23 @@ fn direct_commands_repeat_new_macro_effects() {
 
 #[test]
 fn direct_commands_follow_macro_inputs_added_by_an_edit() {
-    check_direct_macro_inputs(false);
+    check_direct_macro_inputs(false, false);
 }
 
 #[test]
 fn direct_commands_follow_macro_inputs_added_by_a_dependency_edit() {
-    check_direct_macro_inputs(true);
+    check_direct_macro_inputs(true, false);
 }
 
-fn check_direct_macro_inputs(dependency: bool) {
+#[test]
+fn direct_diagnostics_keep_observed_compiler_directories_across_unmounted_tests() {
+    // Without the target mount, rustc resolves its own output directory
+    // by absolute name. The test selection drops the check artifacts.
+    // A subsequent macro edit must still work without a Cargo fallback.
+    check_direct_macro_inputs(true, true);
+}
+
+fn check_direct_macro_inputs(dependency: bool, unmounted: bool) {
     if !observes() {
         return;
     }
@@ -32651,6 +32655,9 @@ pub fn read(t:TokenStream) -> TokenStream {
     git(&p.root, &["init", "-q"]);
     let command = || {
         let mut c = p.command();
+        if unmounted {
+            c.env("JATO_MOUNT", "0");
+        }
         c.env_remove("CARGO_PRIMARY_PACKAGE")
             .env("JATO_CACHE_TESTS", "0")
             .env("JATO_DIRECT_EXEC", "1")

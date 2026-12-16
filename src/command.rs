@@ -5585,6 +5585,18 @@ fn continue_checked(
         }
     }
     for directory in emptied.iter().rev() {
+        // A different Cargo selection may never request this compiler.
+        // Removing its files forces the primary-package check, but taking
+        // away an output directory it observed by absolute name would also
+        // break its diagnostic plan. Keep just the existing directory.
+        if other
+            && manifest
+                .origin_targets
+                .get(directory)
+                .is_some_and(|root| root == target)
+        {
+            continue;
+        }
         if !probed.contains(directory) {
             let _ = cleanup.remove_dir(directory);
         }

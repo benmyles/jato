@@ -10,7 +10,9 @@ Checked copies, a path with spaces, a separate target, reuse back at the origin,
 
 On a Git workspace with 80 libraries and a program, all 827 files matched independent builds after a backdated edit, a change to a build script input and a manifest change. In another worktree with whole builds off, all 80 libraries hit and the program linked again. Also ran check, Clippy, build, test and run in two orders and moved back and forth between revisions.
 
-Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 455 unit tests, 526 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+Stable CI exposed a failure when switching from check to test. Without a target mount, rustc observed its output directory by absolute name. Removing the last old file also removed that directory and broke the next direct diagnostic. Preserved the directory when the new package selection leaves out its compiler. Reproduced all three failures locally, then checked both mount settings.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 455 unit tests, 527 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
 
 ## 2026-12-16 · Jato 0.22.177
 
