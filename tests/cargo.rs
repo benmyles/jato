@@ -10671,12 +10671,12 @@ fn a_tool_whose_result_cannot_be_kept_is_part_of_the_build_all_the_same() {
         return;
     }
     let p = Project::whole();
-    // An assembler that says more than is worth keeping, and writes the
-    // file it is given.
+    // An assembler that goes one byte over the combined 8 MiB
+    // allowance and still writes the file it is given.
     let tools = p.temp.path().join("tools");
     write(
         tools.join("yasm"),
-        "#!/bin/sh\nhead -c 5000000 /dev/zero | tr '\\0' x\necho assembled > \"$1\"\n",
+        "#!/bin/sh\nhead -c 5000000 /dev/zero | tr '\\0' x\nhead -c 3388609 /dev/zero >&2\necho assembled > \"$1\"\n",
     );
     fs::set_permissions(tools.join("yasm"), fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::join_paths(
@@ -10693,6 +10693,7 @@ fn a_tool_whose_result_cannot_be_kept_is_part_of_the_build_all_the_same() {
             let said = Command::new("yasm").arg(format!("{out}/made.txt")).output().unwrap();
             assert!(said.status.success());
             assert_eq!(said.stdout.len(), 5_000_000);
+            assert_eq!(said.stderr.len(), 3_388_609);
             // And a compiler that is sent its source, which nobody saw.
             let mut cc = Command::new("cc")
                 .args(["-x", "c", "-c", "-", "-o", &format!("{out}/piped.o")])
@@ -38978,6 +38979,132 @@ fn shared_target_rechecks_the_other_worktrees_dependencies() {
             assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
         }
     }
+}
+
+#[test]
+fn a_large_warning_stream_still_teaches_the_next_edit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='noisy'\nversion='0.0.1'\nedition='2021'\n",
+    );
+    let src = p.root.join("src/main.rs");
+    let note = "w".repeat(4096);
+    let calls = "legacy();\n".repeat(550);
+    write(
+        &src,
+        &format!("#[deprecated(note=\"{note}\")]\nfn legacy() {{}}\nfn main() {{\n{calls}}}\n"),
+    );
+    let check = || {
+        let report = p.run(&["check", "--message-format=json"]);
+        assert!(
+            report.stdout.len() > 4 << 20 && report.stdout.len() < 8 << 20,
+            "{}",
+            report.stdout.len()
+        );
+        let warnings = String::from_utf8(report.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(&note))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 550);
+        warnings
+    };
+    let original = check();
+    let hits = p.hits();
+    p.clean();
+    let restored = check();
+    assert!(original == restored, "a diagnostic changed");
+    assert!(p.hits() > hits, "{}", p.stats());
+    write(&src, "fn main() { missing_fn(); }");
+    let diagnostic = p
+        .command()
+        .args(["diag", "--no-fallback", "--json", "-p", "noisy"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&diagnostic.stdout).unwrap();
+    assert_eq!(report["source"], "rustc-direct", "{report}");
+    assert_eq!(report["errors"], 1, "{report}");
+    assert!(report.to_string().contains("E0425"));
+}
+
+#[test]
+fn failed_prebuilds_report_compiler_errors_beyond_the_recording_limit() {
+    if !observes() {
+        return;
+    }
+    for (whole, args) in [
+        (true, &["run"][..]),
+        (false, &["test", "--bin", "noisy"][..]),
+        (true, &["run", "--message-format=json"][..]),
+    ] {
+        let p = if whole {
+            Project::whole()
+        } else {
+            Project::new()
+        };
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='noisy'\nversion='0.0.1'\nedition='2021'\n",
+        );
+        write(
+            p.root.join("src/main.rs"),
+            "compile_error!(include_str!(\"note.txt\"));\nfn main() {}",
+        );
+        let note = format!("first-{}-last", "q".repeat(9 << 20));
+        write(p.root.join("src/note.txt"), &note);
+        let failed = p.command().args(args).output().unwrap();
+        assert_eq!(failed.status.code(), Some(101));
+        let text = String::from_utf8(failed.stderr).unwrap();
+        assert!(
+            text.contains("could not compile"),
+            "args={args:?} stderr bytes={}",
+            text.len()
+        );
+        assert_eq!(text.matches("Compiling noisy ").count(), 1, "{args:?}");
+        if args.contains(&"--message-format=json") {
+            let json = String::from_utf8(failed.stdout).unwrap();
+            let answers = json
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                answers
+                    .iter()
+                    .filter(|item| item["message"]["message"] == note)
+                    .count(),
+                1
+            );
+            let last = answers.last().unwrap();
+            assert_eq!(last["reason"], "build-finished");
+            assert_eq!(last["success"], false);
+        } else {
+            assert_eq!(text.matches(&note).count(), 1, "{args:?}");
+        }
+        assert_eq!(p.count("build_stored"), 0);
+    }
+}
+
+#[test]
+fn small_failed_prebuilds_show_progress_once() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='noisy'\nversion='0.0.1'\nedition='2021'\n",
+    );
+    write(p.root.join("src/main.rs"), "fn main() { missing_fn(); }");
+    let output = p.command().arg("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(101));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("Compiling noisy ").count(), 1, "{stderr}");
+    assert_eq!(stderr.matches("error[E0425]").count(), 1, "{stderr}");
 }
 
 #[test]

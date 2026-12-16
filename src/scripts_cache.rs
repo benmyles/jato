@@ -14,7 +14,7 @@
 use crate::cas::{CommitOutcome, Placing, RecordIndex, Staged, Store};
 use crate::command::{
     self, Outcome, Ran, decode_detail, encode_detail, exit_code, field, harmless_socket, log,
-    own_environment, tee, umask,
+    own_environment, umask,
 };
 use crate::manifest::{
     Encoding, Env, Here, Input, Manifest, Output, Place, State, path_dirs, which,
@@ -1408,12 +1408,12 @@ fn run_script_piped(
     drop(cmd);
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
-    let copy_out = std::thread::spawn(move || tee(out, io::stdout()));
-    let (stderr, streamed_err) = tee(err, io::stderr());
-    let (stdout, streamed_out) = copy_out
-        .join()
-        .unwrap_or((None, Err(io::Error::other("output thread failed"))));
-    if streamed_err.and(streamed_out).is_err() {
+    let command::Streams {
+        stdout,
+        stderr,
+        streamed,
+    } = command::stream_child(out, err);
+    if streamed.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;

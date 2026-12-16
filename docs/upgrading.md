@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Failed prebuild output in 0.22.193
+
+When a build before `run`, `test` or `bench` failed, a stream longer than 4 MiB could disappear, and progress could appear twice on smaller failures. Jato now reports a failed build once with the complete output. A compiler, build script or Cargo build can use its full combined 8 MiB recording allowance on either stream. Larger results still run without being stored. Existing cache entries remain usable.
+
 ## Compiler lookups after edits in 0.22.192
 
 After finding changed contents, Jato can skip decoding older rustc results that require different bytes at the same path. It keeps up to four changed files in mind per lookup. A retry after waiting for a metadata file starts with a fresh check. Existing records remain usable.

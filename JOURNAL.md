@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.193
+
+On a real Cargo crate, a failed run or test with a 9 MiB compile_error! exited 101 with no diagnostic. A short error duplicated progress. Keep non-progress output for failures, spill large streams to temporary files and bound the line used to recognize progress. Tested a complete error in both commands and in JSON, including the final build status.
+
+A separate check with 6,200 warnings left no plan for the next edit because rustc printed over 4 MiB on one pipe. Shared the existing 8 MiB total between stdout and stderr. That edit now checks directly. At 11,200 warnings the oversized result is still declined. The old oversized assembler fixture now fit, so I exercised both pipes together at exactly one byte over the limit and checked delivery of both. The Cargo regression compares all 550 long warnings after restoring to an empty target, then checks a deliberate edit error.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 474 unit tests, 545 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.192
 
 Use the first verified source or dependency mismatch to avoid decoding incompatible rustc records. Stamp table misses cost another check. Positive reuse still checks the whole record. Exercise both kinds of undo and a metadata retry.

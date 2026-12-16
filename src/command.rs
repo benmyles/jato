@@ -2354,26 +2354,69 @@ pub fn mostly_built_cached(
     result
 }
 
-/// Copy a stream through while keeping what passed, up to a limit.
-pub fn tee(mut from: impl Read, mut to: impl Write) -> (Option<Vec<u8>>, io::Result<()>) {
-    let mut kept = Some(Vec::new());
-    let mut buffer = [0u8; 32 * 1024];
-    loop {
-        let n = match from.read(&mut buffer) {
-            Ok(0) => return (kept, Ok(())),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            // A terminal the command wrote to reports its end this way.
-            Err(e) if e.raw_os_error() == Some(libc::EIO) => return (kept, Ok(())),
-            Err(e) => return (None, Err(e)),
-        };
-        // Cargo starts dependent crates when it reads that metadata is
-        // ready, so nothing may wait here.
-        if let Err(e) = to.write_all(&buffer[..n]).and_then(|()| to.flush()) {
-            return (None, Err(e));
+/// Use one bounded capture for both pipes. A compiler can put all
+/// its JSON on stderr, and Cargo can move that same stream to stdout.
+#[derive(Default)]
+pub(crate) struct Capture(std::sync::atomic::AtomicUsize);
+
+impl Capture {
+    /// Copy a stream through while keeping what passed, up to a limit.
+    pub fn tee(
+        &self,
+        mut from: impl Read,
+        mut to: impl Write,
+    ) -> (Option<Vec<u8>>, io::Result<()>) {
+        let mut kept = Some(Vec::new());
+        let mut buffer = [0u8; 32 * 1024];
+        loop {
+            let n = match from.read(&mut buffer) {
+                Ok(0) => return (kept, Ok(())),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // A terminal the command wrote to reports its end this way.
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => return (kept, Ok(())),
+                Err(e) => return (None, Err(e)),
+            };
+            // Cargo starts dependent crates when it reads that metadata is
+            // ready, so nothing may wait here.
+            if let Err(e) = to.write_all(&buffer[..n]).and_then(|()| to.flush()) {
+                return (None, Err(e));
+            }
+            if let Some(bytes) = &mut kept {
+                // After a stream overflows, stop charging it. The counter
+                // cannot grow beyond the limit plus two read buffers.
+                if self.0.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n
+                    <= 2 * CAPTURE_LIMIT
+                {
+                    bytes.extend_from_slice(&buffer[..n]);
+                } else {
+                    kept = None;
+                }
+            }
         }
-        keep_bytes(&mut kept, &buffer[..n], CAPTURE_LIMIT);
     }
+}
+
+pub(crate) struct Streams {
+    pub stdout: Option<Vec<u8>>,
+    pub stderr: Option<Vec<u8>>,
+    pub streamed: io::Result<()>,
+}
+
+pub(crate) fn stream_child(out: impl Read + Send, err: impl Read) -> Streams {
+    let capture = Capture::default();
+    std::thread::scope(|scope| {
+        let copy_out = scope.spawn(|| capture.tee(out, io::stdout()));
+        let (stderr, streamed) = capture.tee(err, io::stderr());
+        let (stdout, streamed_out) = copy_out
+            .join()
+            .unwrap_or((None, Err(io::Error::other("output thread failed"))));
+        Streams {
+            stdout,
+            stderr,
+            streamed: streamed.and(streamed_out),
+        }
+    })
 }
 
 pub(crate) fn keep_bytes(kept: &mut Option<Vec<u8>>, chunk: &[u8], limit: usize) {
@@ -2471,12 +2514,12 @@ pub fn run_piped_with_state(
     drop(cmd);
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
-    let copy_out = std::thread::spawn(move || tee(out, io::stdout()));
-    let (stderr, streamed) = tee(err, io::stderr());
-    let (stdout, streamed_out) = copy_out
-        .join()
-        .unwrap_or((None, Err(io::Error::other("output thread failed"))));
-    if let Err(e) = streamed.and(streamed_out) {
+    let Streams {
+        stdout,
+        stderr,
+        streamed,
+    } = stream_child(out, err);
+    if let Err(e) = streamed {
         // Whoever was reading has gone. The command has no reason to go on.
         let _ = child.kill();
         let _ = child.wait();
@@ -12765,6 +12808,25 @@ pub fn stand_in(program: &Path, args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_limits_both_streams_together_but_forwards_every_byte() {
+        for extra in [0, 1] {
+            let capture = Capture::default();
+            let bigger = vec![5; CAPTURE_LIMIT + 512];
+            let smaller = vec![7; CAPTURE_LIMIT - 512 + extra];
+            let mut out = Vec::new();
+            let (kept, sent) = capture.tee(&bigger[..], &mut out);
+            sent.unwrap();
+            assert!(kept.as_ref() == Some(&bigger));
+            assert!(out == bigger);
+            out.clear();
+            let (kept, sent) = capture.tee(&smaller[..], &mut out);
+            sent.unwrap();
+            assert!(out == smaller);
+            assert!(kept == (extra == 0).then_some(smaller));
+        }
+    }
 
     #[test]
     fn script_transcripts_use_cargo_layouts_only() {

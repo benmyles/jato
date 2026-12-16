@@ -18,7 +18,7 @@ use crate::wire::{self, Reader, Writer};
 use anyhow::{Context, Result, bail};
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -1727,19 +1727,37 @@ fn replayed_for(
     out
 }
 
-/// Passes on the lines in which Cargo says what it is compiling, and
-/// nothing else. For a build made ahead of the command that was asked
-/// for: that command says the rest itself when it finds the build done.
-struct ProgressOnly<W: Write> {
+/// During a prebuild show progress immediately. Keep everything else
+/// for a failure, since only a successful build has a second command
+/// that can print the diagnostics itself.
+struct ProgressOnly<W, D> {
     to: W,
+    deferred: D,
     line: Vec<u8>,
+    long_line: bool,
 }
 
-impl<W: Write> Write for ProgressOnly<W> {
+impl<W: Write, D: Write> ProgressOnly<W, D> {
+    fn finish(mut self) -> io::Result<()> {
+        // Cargo or a custom subcommand can leave the last line open.
+        self.deferred.write_all(&self.line)
+    }
+}
+
+impl<W: Write, D: Write> Write for ProgressOnly<W, D> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         for part in bytes.split_inclusive(|b| *b == b'\n') {
+            // A single diagnostic can exceed the entire cache capture
+            // limit. Bound the line we hold for recognizing progress.
+            if self.long_line || self.line.len() + part.len() > 64 << 10 {
+                self.deferred.write_all(&self.line)?;
+                self.line.clear();
+                self.deferred.write_all(part)?;
+                self.long_line = !part.ends_with(b"\n");
+                continue;
+            }
             self.line.extend_from_slice(part);
-            if self.line.last() != Some(&b'\n') {
+            if !self.line.ends_with(b"\n") {
                 break;
             }
             let (text, kind) = shown(&self.line);
@@ -1747,6 +1765,8 @@ impl<W: Write> Write for ProgressOnly<W> {
                 // Without what erases a progress bar drawn before it.
                 let text = text.strip_prefix(b"\x1b[K").unwrap_or(text);
                 self.to.write_all(text)?;
+            } else {
+                self.deferred.write_all(&self.line)?;
             }
             self.line.clear();
         }
@@ -2972,12 +2992,12 @@ fn supervise_once(
     // And the tokens for this build's own compilers, kept in the cache
     // directory until Cargo has gone.
     let tokens = crate::jobs::offer(&mut cmd, &store.dir);
-    // A discarded verification pass must not publish stale --message-format=json
-    // artifacts. Keep arbitrary stdout on disk until this pass is accepted.
-    let mut pending = (whole && verify_units)
-        .then(|| tempfile::tempfile_in(&store.dir))
-        .transpose()?;
-    let spool = pending.as_ref().map(std::fs::File::try_clone).transpose()?;
+    // Discarded passes cannot publish stale JSON. A failed prebuild
+    // must also show the complete output even when it cannot be cached.
+    // Spill only large streams to private, automatically removed files.
+    let spool = || tempfile::spooled_tempfile_in(64 << 10, &store.dir);
+    let mut pending = (!whole || verify_units).then(spool);
+    let mut diagnostics = spool();
     let cargo_started = Instant::now();
     let (mut child, session) = match observe::spawn_supervised(&mut cmd, config, Some(&socket)) {
         Ok(started) => started,
@@ -3035,33 +3055,36 @@ fn supervise_once(
     // answers to their system calls. Pass the signal on and wait.
     let stops = pass_stops_to(child.id());
     let out = child.stdout.take().unwrap();
-    let copy_out = std::thread::spawn(move || {
-        if let Some(spool) = spool {
-            command::tee(out, spool)
-        } else if whole {
-            command::tee(out, io::stdout())
-        } else {
-            command::tee(out, io::sink())
-        }
-    });
     let from: Box<dyn io::Read> = match (master, child_err) {
         (Some(master), _) => Box::new(std::fs::File::from(master)),
         (None, Some(err)) => Box::new(err),
         (None, None) => bail!("the command's output could not be read"),
     };
-    let (stderr, streamed) = if whole {
-        command::tee(from, io::stderr())
-    } else {
-        let progress = ProgressOnly {
-            to: io::stderr(),
-            line: Vec::new(),
+    let capture = command::Capture::default();
+    let (stdout, stderr, streamed) = std::thread::scope(|scope| {
+        let spool = pending.as_mut();
+        let copy_out = scope.spawn(|| match spool {
+            Some(file) => capture.tee(out, file),
+            None => capture.tee(out, io::stdout()),
+        });
+        let (stderr, streamed) = if whole {
+            capture.tee(from, io::stderr())
+        } else {
+            let mut progress = ProgressOnly {
+                to: io::stderr(),
+                deferred: &mut diagnostics,
+                line: Vec::new(),
+                long_line: false,
+            };
+            let (stderr, streamed) = capture.tee(from, &mut progress);
+            (stderr, streamed.and_then(|()| progress.finish()))
         };
-        command::tee(from, progress)
-    };
-    let (stdout, streamed_out) = copy_out
-        .join()
-        .unwrap_or((None, Err(io::Error::other("output thread failed"))));
-    if streamed.and(streamed_out).is_err() {
+        let (stdout, streamed_out) = copy_out
+            .join()
+            .unwrap_or((None, Err(io::Error::other("output thread failed"))));
+        (stdout, stderr, streamed.and(streamed_out))
+    });
+    if streamed.is_err() {
         let _ = child.kill();
     }
     let status = wait_for(&mut child, stops).context("waiting for Cargo")?;
@@ -3210,17 +3233,19 @@ fn supervise_once(
         store.settle();
         return Ok(Supervised::Doubted(fallback));
     }
-    if !whole && !ran.success {
-        // The execution phase must not attempt to run an old binary after
-        // a failed verification build. Show the diagnostics captured here.
-        io::stdout().write_all(ran.stdout.as_deref().unwrap_or_default())?;
-        io::stderr().write_all(ran.stderr.as_deref().unwrap_or_default())?;
-    }
-    if let Some(file) = &mut pending {
-        use std::io::Seek;
+    streamed.context("handling Cargo output")?;
+    if (whole || !ran.success)
+        && let Some(file) = &mut pending
+    {
         file.rewind()?;
         io::copy(file, &mut io::stdout())?;
     }
+    if !whole && !ran.success {
+        diagnostics.rewind()?;
+        io::copy(&mut diagnostics, &mut io::stderr())?;
+    }
+    drop(diagnostics);
+    drop(pending);
     after.mark("verify");
     // Flush all pooled compiler stores before recording the whole build so
     // their learned stamps and counters are committed and visible.
@@ -3317,6 +3342,34 @@ mod tests {
             file.set_len(size).unwrap();
             assert!(candidate(&path).is_none());
         }
+    }
+
+    #[test]
+    fn prebuild_progress_handles_long_split_and_unterminated_lines() {
+        let mut progress = Vec::new();
+        let mut held = Vec::new();
+        let mut output = ProgressOnly {
+            to: &mut progress,
+            deferred: &mut held,
+            line: Vec::new(),
+            long_line: false,
+        };
+        let error = vec![b'x'; 256 << 10];
+        output.write_all(b"   Compil").unwrap();
+        output.write_all(b"ing app\nerror: ").unwrap();
+        for chunk in error.chunks(1500) {
+            output.write_all(chunk).unwrap();
+            assert!(output.line.len() <= 64 << 10);
+        }
+        output
+            .write_all(b"   Checking embedded\n    Checking lib\nlast")
+            .unwrap();
+        output.finish().unwrap();
+        assert_eq!(progress, b"   Compiling app\n    Checking lib\n");
+        let mut want = b"error: ".to_vec();
+        want.extend(error);
+        want.extend_from_slice(b"   Checking embedded\nlast");
+        assert!(held == want);
     }
 
     #[test]
