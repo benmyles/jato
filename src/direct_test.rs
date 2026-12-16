@@ -53,7 +53,7 @@ use crate::facts::{Facts, ParallelLinker};
 use crate::manifest::{Manifest, State};
 use crate::observe::{Report, Stamp};
 use crate::overlay::{DirectRecord, IncIdentity};
-use crate::roots::{self, Root, Roots};
+use crate::roots::{self, PlanLocation, Root, Roots};
 use crate::scan::{self, Digest};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -629,8 +629,19 @@ fn package_digest(plan: &BuildPlan) -> Option<Digest> {
 // changing any filename in the test program's dependency graph. Retain
 // the observed workspace manifests at selection time. Only the packages
 // reached by this particular test need to match when running it.
-fn dependency_manifests(work: &Path, store: &Store) -> Option<BTreeMap<PathBuf, Digest>> {
-    let mut manifests = BTreeMap::new();
+fn dependency_manifests(
+    work: &Path,
+    store: &Store,
+    discovery: &WorkspaceDiscovery,
+) -> Option<BTreeMap<PathBuf, Digest>> {
+    // A sibling worktree can reuse an upstream compilation without
+    // ever seeing its compiler locally. Cargo's discovery still read
+    // the manifest. Keep that digest, and fill in any other packages
+    // observed during compilation (for example, excluded path crates).
+    let mut manifests: BTreeMap<_, _> = discovery
+        .manifests()
+        .map(|(path, digest)| (path.to_owned(), digest))
+        .collect();
     for header in PlanHeader::list(store, &build_ws_prefix(work))? {
         let Some(record) = header.indexed(work, store) else {
             continue;
@@ -1519,7 +1530,8 @@ pub fn prepare_unit_plan(
         guard_files,
         external_guards,
         watched_env,
-        target_alias: job.roots.target.as_ref().and_then(Root::alias_key),
+        target_alias: PlanLocation::new(&canon_work, job.roots.target.as_ref())
+            .for_unit(out.is_some()),
         captured_target_dir: canon_target.clone(),
         state_recipe: job
             .state_travels()
@@ -1870,15 +1882,16 @@ fn prepare_binding(
 ) -> Option<crate::cas::PlanWrite> {
     let config = crate::overlay::direct_config(&env::current_dir().ok()?)?;
     let selection = parsed.binding_sig(&target.pkg_name, &config);
+    let discovery = WorkspaceDiscovery::capture(work, parsed, &config, store)?;
     let binding = DirectTestBinding {
         version: DirectTestBinding::version_for(&target),
         recorded_at_secs: now_secs(),
         target_stem: stem.to_owned(),
         selection,
-        discovery: WorkspaceDiscovery::capture(work, parsed, &config, store)?,
+        dependencies: dependency_manifests(work, store, &discovery)?,
+        discovery,
         layout: target_layout(&work.join(&target.manifest_dir_rel))?,
         configuration: capture_configuration(work, &target.manifest_dir_rel, store)?,
-        dependencies: dependency_manifests(work, store)?,
         exec_target: target,
     };
     let mut keys = vec![
@@ -2189,11 +2202,9 @@ fn load_workspace_build_plans(
     let mut live_src_cache: HashMap<PathBuf, Option<Digest>> = HashMap::new();
     let mut best: HashMap<([u8; 16], String), LoadedBuildPlan> = HashMap::new();
     let mut shared = crate::diag::SharedGuards::default();
-    let target_alias = Root::target(effective_target)
-        .as_ref()
-        .and_then(Root::alias_key);
+    let location = PlanLocation::new(workspace_root, Root::target(effective_target).as_ref());
     for (relocated, plan) in candidates {
-        let guards_valid = plan.target_alias == target_alias
+        let guards_valid = plan.target_alias == location.for_unit(plan.out_dir_rel.is_some())
             && plan_guards_valid(&plan, workspace_root, stamps, relocated, &mut shared);
         // The live file checks here only break ties. A unique stem has
         // no competitor in either the target or library index. The
@@ -3311,7 +3322,7 @@ fn verified_external_library(
         || now_secs().saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS
         || plan.captured_target_dir != target
         || consumer.captured_target_dir != target
-        || plan.target_alias != consumer.target_alias
+        || plan.target_alias != Root::target(target).as_ref().and_then(Root::alias_key)
         || plan.marker == crate::overlay::PackageMarker::Legacy
         || plan.marker.select(&mut plan.env, false)
         || !consumer.guard_files.iter().any(|g| {

@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.172
+
+A script compared its manifest or output directory with a name and emitted just one digit. Reusing the digit in a second worktree gave the wrong executable and could hide a failed assertion in a focused test or diagnostic. Record the script at its literal locations. Mark its part of a whole build for Cargo to run again after a move, even if no output contains the path. Apply the same restriction to plans that use script output. Keep the manifests Cargo read when selecting a test in the sibling, including dependencies reused without a local compiler invocation.
+
+Test changes of target alone and of checkout, including a script in a dependency, with individual script caching and partial restores switched on and off. Check that clean targets at the original location still reuse generated files and diagnostics.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 450 unit tests, 516 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.171
 
 Most kernel reports arrive with no earlier file notes to collect. Try one nonblocking receive before preparing the full batch. Reject a malformed or oversized datagram in every open recording, including a compiler inside a build script. Previously only the whole build was rejected. Exercise both the first and a following datagram. Read shorter remote names in smaller pieces, still across page boundaries, and skip rebuilding already clean absolute link paths.

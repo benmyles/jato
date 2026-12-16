@@ -2029,6 +2029,161 @@ fn an_absolute_include_keeps_the_worktree_rustc_actually_read() {
     }
 }
 
+/// The only value emitted by the script is a single digit. Neither
+/// scanning output bytes for absolute paths nor relocating them can
+/// recover the condition on which it chose that digit.
+fn branching_script(p: &Project, upstream: bool) -> PathBuf {
+    let dir = if upstream {
+        p.root.join("leaf")
+    } else {
+        p.root.clone()
+    };
+    write(
+        dir.join("build.rs"),
+        r#"fn main() {
+        let moved = ["CARGO_MANIFEST_DIR", "OUT_DIR"].iter().any(|key|
+            std::path::PathBuf::from(std::env::var_os(key).unwrap())
+                .iter().any(|s| s == "second"));
+        println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rustc-env=SCRIPT_DIGIT={}", u8::from(moved));
+    }"#,
+    );
+    if upstream {
+        write(
+            dir.join("src/lib.rs"),
+            r#"pub const DIGIT: u8 = env!("SCRIPT_DIGIT").as_bytes()[0];"#,
+        );
+    }
+    write(
+        p.root.join("src/main.rs"),
+        if upstream {
+            r#"const _: () = assert!(leaf::DIGIT == b'0'); fn main() {}"#
+        } else {
+            r#"fn main() { print!("{}", env!("SCRIPT_DIGIT")); }
+        #[test] fn at_origin() { assert_eq!(env!("SCRIPT_DIGIT"), "0"); }"#
+        },
+    );
+    p.run(&["cargo", "generate-lockfile"]);
+    git(&p.root, &["init", "-q"]);
+    git(&p.root, &["add", "Cargo.toml", "Cargo.lock", "src", "leaf"]);
+    if !upstream {
+        git(&p.root, &["add", "build.rs"]);
+    }
+    git(&p.root, &["commit", "-qm", "branch on script location"]);
+    let second = p.temp.path().join("second");
+    git(
+        &p.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            second.to_str().unwrap(),
+        ],
+    );
+    second
+}
+
+#[test]
+fn build_scripts_recompute_values_derived_from_their_locations() {
+    if !observes() || !has_git() {
+        return;
+    }
+    for (scripts, near) in [("1", "1"), ("0", "1"), ("1", "0")] {
+        let p = Project::whole();
+        let second = branching_script(&p, false);
+        let run = |w: &Path, target: &Path| {
+            success(
+                p.command_in(w)
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_NEAR", near)
+                    .env("CARGO_TARGET_DIR", target)
+                    .args(["build", "-q", "--locked"]),
+            );
+            success(&mut Command::new(target.join("debug/app"))).stdout
+        };
+        let target = p.root.join("target");
+        assert_eq!(run(&p.root, &target), b"0");
+        p.clean();
+        assert_eq!(run(&p.root, &target), b"0");
+        assert_eq!(p.count("build_hit"), 1);
+        let fresh = p.temp.path().join("new/second");
+        assert_eq!(run(&p.root, &fresh), b"1");
+        assert_eq!(run(&second, &second.join("target")), b"1");
+        assert_eq!(p.count("build_hit"), 1);
+        assert_eq!(run(&second, &second.join("target")), b"1");
+        assert_eq!(p.count("build_hit"), 2);
+    }
+}
+
+#[test]
+fn direct_diagnostics_do_not_move_upstream_script_values() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    let second = branching_script(&p, true);
+    let run = |w: &Path, target: &Path| {
+        p.command_in(w)
+            .env("CARGO_TARGET_DIR", target)
+            .args(["diag", "--json", "-p", "app"])
+            .output()
+            .unwrap()
+    };
+    let first = p.root.join("target");
+    let seed = run(&p.root, &first);
+    assert!(seed.status.success(), "{seed:?}");
+    let hit = run(&p.root, &first);
+    assert!(hit.status.success(), "{hit:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&hit.stdout).unwrap()["source"],
+        "rustc-direct"
+    );
+    for (w, t) in [
+        (&p.root, p.temp.path().join("new/second")),
+        (&second, second.join("target")),
+    ] {
+        let moved = run(w, &t);
+        let out = String::from_utf8_lossy(&moved.stdout);
+        assert!(
+            !moved.status.success() && out.contains("E0080"),
+            "{moved:?}"
+        );
+    }
+}
+
+#[test]
+fn focused_tests_do_not_move_script_environment_values() {
+    if !observes() || !has_git() {
+        return;
+    }
+    let p = Project::whole();
+    let second = branching_script(&p, false);
+    let run = |w: &Path, target: &Path| {
+        p.command_in(w)
+            .env("CARGO_TARGET_DIR", target)
+            .env("JATO_CACHE_TESTS", "0")
+            .args(["test", "-p", "app", "--bin", "app"])
+            .output()
+            .unwrap()
+    };
+    let first = p.root.join("target");
+    for _ in 0..2 {
+        let out = run(&p.root, &first);
+        assert!(out.status.success(), "{out:?}");
+    }
+    for (w, t) in [
+        (&p.root, p.temp.path().join("new/second")),
+        (&second, second.join("target")),
+    ] {
+        let out = run(w, &t);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stdout).contains("at_origin"),
+            "{out:?}"
+        );
+    }
+}
+
 #[test]
 fn a_folded_manifest_directory_is_specific_to_the_checkout() {
     if !observes() {
@@ -2097,6 +2252,11 @@ fn check_folded_verdict(variable: &str) {
         &["worktree", "add", "-q", "--detach", copy.to_str().unwrap()],
     );
     success(p.command().args(["check", "--locked"]));
+    if variable == "OUT_DIR" {
+        // A build script's settings belong to its own checkout.
+        // Warm both plans before the new location-dependent edit.
+        success(p.command_in(&copy).args(["check", "--locked"]));
+    }
     // The plan predates this edit. Only the new compilation observes
     // the location, and rustc can fold the value away completely.
     let length = if variable == "OUT_DIR" {
@@ -2428,16 +2588,15 @@ fn a_build_whose_program_names_its_checkout_is_started_from_in_another() {
 "#;
     write(q.root.join("build.rs"), script);
     write(q.root.join("src/main.rs"), main);
-    // Keep the prerequisite check portable. Checking the binary would
+    // Leave the library free of path bytes. Checking the binary would
     // record its use of CARGO_MANIFEST_DIR even without emitting code.
     let library = "pub fn portable() {}";
     write(q.root.join("src/lib.rs"), library);
     q.run(&["check", "--lib"]);
     q.run(&["build"]);
     assert_eq!(q.count("build_stored"), 2, "{}", q.stats());
-    // Where only the check has been put back, the programs have not been
-    // built: the build starts from the recorded one, and is not left to
-    // Cargo as one in a target directory that is built already.
+    // Recheck the script at the new path. The following build
+    // can still reuse the recorded compilations in this target.
     let fourth = q.temp.path().join("fourth");
     populate(&fourth);
     write(fourth.join("build.rs"), script);
@@ -2445,11 +2604,11 @@ fn a_build_whose_program_names_its_checkout_is_started_from_in_another() {
     fs::copy(q.root.join("Cargo.lock"), fourth.join("Cargo.lock")).unwrap();
     write(fourth.join("src/lib.rs"), library);
     success(q.command_in(&fourth).args(["check", "--lib"]));
-    assert_eq!(q.count("build_hit"), 1, "{}", q.stats());
+    assert_eq!(q.count("build_near"), 1, "{}", q.stats());
     success(q.command_in(&fourth).args(["build"]));
     assert_eq!(q.count("build_left_to_cargo"), 0, "{}", q.stats());
     assert_eq!(q.count("build_near"), 1, "{}", q.stats());
-    assert_eq!(q.count("build_stored"), 3, "{}", q.stats());
+    assert_eq!(q.count("build_stored"), 4, "{}", q.stats());
     assert_eq!(program(&fourth), says(&fourth));
 }
 
@@ -3307,15 +3466,20 @@ fn settings_kept_in_the_home_directory_are_found_there_from_any_checkout() {
         success(at_home(&down).args(["run", "-q"])).stdout,
         b"one:kept\n"
     );
-    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_near"), 1, "{}", p.stats());
     let outside = p.temp.path().join("elsewhere/app");
     copy(&outside);
     assert_eq!(
         success(at_home(&outside).args(["run", "-q"])).stdout,
         b"one:kept\n"
     );
-    assert_eq!(p.count("build_hit"), 2, "{}", p.stats());
+    assert_eq!(p.count("build_near"), 2, "{}", p.stats());
     // What is kept there is still what the build read.
+    assert_eq!(
+        success(at_home(&outside).args(["run", "-q"])).stdout,
+        b"one:kept\n"
+    );
+    assert_eq!(p.count("build_hit"), 1);
     write(home.join(".leafrc"), "new\n");
     let other = home.join("other/app");
     copy(&other);
@@ -3323,7 +3487,7 @@ fn settings_kept_in_the_home_directory_are_found_there_from_any_checkout() {
         success(at_home(&other).args(["run", "-q"])).stdout,
         b"one:new\n"
     );
-    assert_eq!(p.count("build_hit"), 2, "{}", p.stats());
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
 }
 
 #[test]
@@ -3520,6 +3684,10 @@ fn git(dir: &Path, args: &[&str]) {
 /// files the package has, to compare their times.
 fn commit_all(p: &Project) {
     write(p.root.join("build.rs"), "fn main() {}\n");
+    commit_sources(p);
+}
+
+fn commit_sources(p: &Project) {
     write(p.root.join(".gitignore"), "/target\n");
     p.run(&["cargo", "generate-lockfile"]);
     git(&p.root, &["init", "-q"]);
@@ -3533,7 +3701,7 @@ fn a_build_is_put_back_in_another_worktree_and_after_a_commit() {
         return;
     }
     let p = Project::whole();
-    commit_all(&p);
+    commit_sources(&p);
     assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n");
     assert_eq!(p.count("build_hit"), 0, "{}", p.stats());
     // What git keeps about the repository changes with a commit, with the
@@ -3705,12 +3873,17 @@ fn what_cargo_passes_over_in_a_directory_it_lists_keeps_no_build_away() {
             tree.to_str().unwrap(),
         ],
     );
+    // Walk the first checkout again after adding unrelated files.
+    write(p.root.join("notes.txt"), "new");
+    write(p.root.join("leaf/src/.swap"), "");
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"one:none\n");
+    assert_eq!(p.count("build_hit"), 1);
     write(tree.join("notes.txt"), "to self");
     write(tree.join("scratch/more/notes.txt"), "to self");
     write(tree.join("leaf/src/.swap"), "");
     let out = success(p.command_in(&tree).args(["run", "-q"]));
     assert_eq!(out.stdout, b"one:none\n");
-    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_near"), 1, "{}", p.stats());
     // Another target directory, with the first still where it was.
     let elsewhere = p.temp.path().join("another-target");
     let out = success(
@@ -3719,7 +3892,7 @@ fn what_cargo_passes_over_in_a_directory_it_lists_keeps_no_build_away() {
             .args(["run", "-q"]),
     );
     assert_eq!(out.stdout, b"one:none\n");
-    assert_eq!(p.count("build_hit"), 2, "{}", p.stats());
+    assert_eq!(p.count("build_near"), 2, "{}", p.stats());
     // A copy that is no repository at all: Cargo lists other directories
     // there, for the same files.
     let export = p.temp.path().join("export");
@@ -3739,7 +3912,7 @@ fn what_cargo_passes_over_in_a_directory_it_lists_keeps_no_build_away() {
     assert!(unpack.wait_with_output().unwrap().status.success());
     let out = success(p.command_in(&export).args(["run", "-q"]));
     assert_eq!(out.stdout, b"one:none\n");
-    assert_eq!(p.count("build_hit"), 3, "{}", p.stats());
+    assert_eq!(p.count("build_near"), 3, "{}", p.stats());
 }
 
 #[test]
@@ -3806,7 +3979,7 @@ fn a_build_cargo_makes_for_one_of_its_subcommands_is_cargo_s_own() {
         return;
     }
     let p = Project::whole();
-    commit_all(&p);
+    commit_sources(&p);
     success(p.command().args(["clippy"]));
     assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
     let tree = p.temp.path().join("trees/second");
@@ -3885,8 +4058,8 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
         shown.contains("requires pre-existing target files"),
         "{shown}"
     );
-    // Another checkout gets nothing from it, and makes a build that any
-    // checkout can have.
+    // Another checkout cannot restore the missing prerequisite.
+    // The new build can later supply its unaffected compilations.
     let second = p.temp.path().join("second/checkout");
     populate(&second);
     write(second.join("build.rs"), script);
@@ -3919,7 +4092,9 @@ fn a_build_in_a_target_made_without_jato_is_said_to_be_of_use_only_there() {
     write(third.join("build.rs"), script);
     fs::copy(p.root.join("Cargo.lock"), third.join("Cargo.lock")).unwrap();
     let out = success(p.command_in(&third).args(["run", "-q"]));
+    assert_eq!(p.count("build_near"), 2, "{}", p.stats());
     assert_eq!(out.stdout, b"one:none\n");
+    assert_eq!(run(&third).stdout, b"one:none\n");
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
 }
 
@@ -5630,21 +5805,25 @@ fn a_build_in_a_target_another_command_used_is_put_back_where_that_command_s_is(
     ready(&second);
     fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
     success(p.command_in(&second).args(["check"]));
-    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_near"), 1, "{}", p.stats());
     let out = success(p.command_in(&second).args(["run", "-q"]));
     assert_eq!(out.stdout, b"7 one:none\n");
-    assert_eq!(p.count("build_hit"), 2, "{}", p.stats());
-    // Where nothing was checked first, the build is put back with what it
-    // had taken from the check: it was recorded as resting on it.
+    assert_eq!(p.count("build_hit"), 0, "{}", p.stats());
+    // Restore the build without a check in its original checkout,
+    // then verify a third checkout re-evaluates the script.
+    p.clean();
+    assert_eq!(p.run(&["run", "-q"]).stdout, b"7 one:none\n");
+    assert_eq!(p.count("build_hit"), 1);
     let third = p.temp.path().join("third/checkout");
     populate(&third);
     ready(&third);
     fs::copy(p.root.join("Cargo.lock"), third.join("Cargo.lock")).unwrap();
     let out = success(p.command_in(&third).args(["run", "-q"]));
     assert_eq!(out.stdout, b"7 one:none\n");
-    assert_eq!(p.count("build_hit"), 3, "{}", p.stats());
+    assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
     assert_eq!(p.stale_for_cargo(&third, &third.join("target")), 0);
     // And a change there starts from it like from any other build.
+    let near = p.count("build_near");
     let fourth = p.temp.path().join("fourth/checkout");
     populate(&fourth);
     ready(&fourth);
@@ -5653,7 +5832,7 @@ fn a_build_in_a_target_another_command_used_is_put_back_where_that_command_s_is(
     make_old(&fourth.join("leaf/src/value.rs"));
     let out = success(p.command_in(&fourth).args(["run", "-q"]));
     assert_eq!(out.stdout, b"7 two\n");
-    assert_eq!(p.count("build_near"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_near"), near + 1, "{}", p.stats());
     // What the check had made of the changed crate was left out, and the
     // build had no use for it. A check there makes it.
     success(p.command_in(&fourth).args(["check"]));
@@ -7479,7 +7658,7 @@ fn what_a_build_script_reads_has_it_run_again_and_settings_leave_nothing_to_star
     assert_eq!(out.stdout, b"11 one:none 5\n");
     assert_eq!(p.count("build_near"), 4, "{}", p.stats());
     assert_eq!(p.count("build_stored"), stored + 1, "{}", p.stats());
-    // A copy of `fifth` gets that recorded build whole.
+    // A copy can keep the unrelated work. The next repeat restores it whole.
     let seventh = checkout(&p, "seventh");
     ready(&seventh, "1");
     write(
@@ -7489,6 +7668,11 @@ fn what_a_build_script_reads_has_it_run_again_and_settings_leave_nothing_to_star
     let hits = p.count("build_hit");
     let out = success(p.command_in(&seventh).args(["run", "-q"]));
     assert_eq!(out.stdout, b"11 one:none 5\n");
+    assert_eq!(p.count("build_near"), 5);
+    assert_eq!(
+        success(p.command_in(&seventh).args(["run", "-q"])).stdout,
+        b"11 one:none 5\n"
+    );
     assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
 }
 
@@ -7903,6 +8087,12 @@ fn changed_c_that_a_build_script_compiles_has_the_script_run_again() {
     // The build is one to put back.
     let third = copy("third");
     let whole = p.count("build_hit");
+    assert_eq!(
+        success(p.command_in(&third).args(["run", "-q"])).stdout,
+        b"44\n"
+    );
+    assert_eq!(p.count("build_near"), 2);
+    success(p.command_in(&third).args(["cargo", "clean"]));
     assert_eq!(
         success(p.command_in(&third).args(["run", "-q"])).stdout,
         b"44\n"
@@ -8537,8 +8727,8 @@ fn a_package_cargo_walks_is_recorded_with_its_target_inside_it() {
         );
     }
     success(p.command_in(&copy).args(["build"]));
-    assert_eq!(p.count("build_hit"), 3, "{}", p.stats());
-    assert_eq!(p.count("build_miss"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_near"), 1, "{}", p.stats());
+    assert_eq!(p.count("build_miss"), 2, "{}", p.stats());
     assert_eq!(
         success(p.command_in(&copy).args(["run", "-q"])).stdout,
         b"one:none\n"
@@ -9242,8 +9432,8 @@ fn c_that_a_build_script_compiles_is_remembered_like_rust() {
     };
     assert!(!names(&object, &p.root), "the object names its checkout");
     assert!(names(&object, Path::new("/proc/self/cwd")));
-
-    // So another checkout is given the whole build.
+    // Run the script again after a move. The successful native
+    // compilation still travels. The failed question is asked again.
     let copy = |name: &str| {
         let root = p.temp.path().join(name).join("checkout");
         populate(&root);
@@ -9256,8 +9446,15 @@ fn c_that_a_build_script_compiles_is_remembered_like_rust() {
         success(p.command_in(&second).args(["run", "-q"])).stdout,
         b"42\n"
     );
+    assert_eq!(p.count("build_near"), 1);
+    assert_eq!(p.count("tool_hit"), 1);
+    success(p.command_in(&second).args(["cargo", "clean"]));
+    assert_eq!(
+        success(p.command_in(&second).args(["run", "-q"])).stdout,
+        b"42\n"
+    );
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
-    assert_eq!(p.count("tool_miss"), 2, "{}", p.stats());
+    assert_eq!(p.count("tool_miss"), 3, "{}", p.stats());
 
     // In a checkout whose Rust differs, and whose build is not started
     // from the first one's, Cargo carries the build out and runs the build
@@ -9279,8 +9476,8 @@ fn c_that_a_build_script_compiles_is_remembered_like_rust() {
         b"42!\n"
     );
     assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
-    assert_eq!(p.count("tool_hit"), 1, "{}", p.stats());
-    assert_eq!(p.count("tool_miss"), 3, "{}", p.stats());
+    assert_eq!(p.count("tool_hit"), 2, "{}", p.stats());
+    assert_eq!(p.count("tool_miss"), 4, "{}", p.stats());
     assert_eq!(compiled_c(&third.join("target"), "answer.o").len(), 1);
 
     // A header is as much a part of the compilation as the file naming it.
@@ -9289,7 +9486,7 @@ fn c_that_a_build_script_compiles_is_remembered_like_rust() {
         success(p.command_in(&third).args(["run", "-q"])).stdout,
         b"43!\n"
     );
-    assert_eq!(p.count("tool_hit"), 1, "{}", p.stats());
+    assert_eq!(p.count("tool_hit"), 2, "{}", p.stats());
     assert_eq!(p.count("tool_stored"), 2, "{}", p.stats());
 
     // What the failed compilation looked for is something the whole build
@@ -9399,6 +9596,13 @@ fn a_native_compile_with_piped_input_travels_with_its_build_script() {
     assert!(memchr::memmem::find(&bytes, b"/proc/self/cwd/target").is_some());
     fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
     assert_eq!(run(&second, &external, "0"), b"42\n");
+    assert_eq!(p.count("build_hit"), 0);
+    success(
+        p.command_in(&second)
+            .env("CARGO_TARGET_DIR", &external)
+            .args(["cargo", "clean"]),
+    );
+    assert_eq!(run(&second, &external, "0"), b"42\n");
     assert_eq!(
         p.count("build_hit"),
         1,
@@ -9424,8 +9628,7 @@ fn what_a_build_script_compiled_for_a_check_is_there_for_a_build() {
     assert_eq!(p.count("tool_stored"), 1, "{}", p.stats());
     assert_eq!(p.count("tool_hit"), 0, "{}", p.stats());
     let built = p.temp.path().join("built");
-    // A new external target can now reuse the entire script. Force
-    // the script to run so we also exercise its nested compiler.
+    // Force the nested compiler to run under a new target.
     success(
         p.command()
             .env("JATO_CACHE_SCRIPTS", "0")
@@ -9438,8 +9641,8 @@ fn what_a_build_script_compiled_for_a_check_is_there_for_a_build() {
     assert_eq!(out.stdout, b"42\n");
     let replay = p.temp.path().join("replay");
     success(p.command().env("CARGO_TARGET_DIR", &replay).arg("build"));
-    assert_eq!(p.count("script_hit"), 1, "{}", p.stats());
-    assert_eq!(p.count("tool_hit"), 1, "{}", p.stats());
+    assert_eq!(p.count("script_hit"), 0, "{}", p.stats());
+    assert_eq!(p.count("tool_hit"), 2, "{}", p.stats());
     let out = Command::new(replay.join("debug/app")).output().unwrap();
     assert_eq!(out.stdout, b"42\n");
     // And the other way round.
@@ -9829,7 +10032,8 @@ fn a_restored_script_supplies_its_generated_source_to_a_later_cargo_compiler() {
     };
     // Populate only the script and library. The application build needs
     // a new whole record, even if the script and compiler both hit.
-    let seed = build(&p.temp.path().join("seed"), "leaf");
+    let seed = build(&target, "leaf");
+    p.clean();
     assert_eq!(p.count("script_stored"), 1, "{seed}");
     let stored = p.count("build_stored");
     let first = app(b"false\n");
@@ -14196,6 +14400,11 @@ fn main() {
         success(q.command_in(&c2).args(["run", "-q"])).stdout,
         b"v1\n"
     );
+    assert_eq!(q.count("build_near"), 1);
+    assert_eq!(
+        success(q.command_in(&c2).args(["run", "-q"])).stdout,
+        b"v1\n"
+    );
     assert_eq!(q.count("build_hit"), hits + 1, "{}", q.stats());
     fs::remove_dir_all(&c1).unwrap();
     assert_eq!(
@@ -14399,26 +14608,25 @@ fn unit_ok() { assert_eq!(extra(), 7); }
             .current_dir(&p.root),
     );
 
-    // 1. Record `jato build --workspace` in `c1`.
-    let c1 = checkout(&p, "c1");
-    setup(&c1);
-    success(p.command_in(&c1).args(["build", "--workspace", "-q"]));
+    // Record the entire workspace before switching commands.
+    let work = checkout(&p, "seeded");
+    setup(&work);
+    success(p.command_in(&work).args(["build", "--workspace", "-q"]));
     assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
 
-    // 2. In a brand-new checkout `c2` (empty target), run `jato test -p leaf --no-run`.
-    // It MUST seed from `c1`'s `build --workspace` without rerunning `leaf`'s build script!
-    let c2 = checkout(&p, "c2");
-    setup(&c2);
-    let log2 = p.temp.path().join("c2.log");
+    // Cargo can start from the workspace build in a clean target at
+    // the same location. A script must run again if either root moves.
+    success(p.command_in(&work).args(["cargo", "clean"]));
+    let log2 = p.temp.path().join("seed.log");
     success(
-        p.command_in(&c2)
+        p.command_in(&work)
             .env("JATO_LOG", &log2)
             .args(["test", "-p", "leaf", "--no-run", "-q"]),
     );
     let log2_text = fs::read_to_string(&log2).unwrap();
     assert_eq!(p.count("build_seeded"), 1, "{log2_text}\n{}", p.stats());
     let report = String::from_utf8(
-        success(p.command_in(&c2).args(["why", "--target-dir", "target"])).stdout,
+        success(p.command_in(&work).args(["why", "--target-dir", "target"])).stdout,
     )
     .unwrap();
     assert!(
@@ -14431,34 +14639,31 @@ fn unit_ok() { assert_eq!(extra(), 7); }
         "seeded target should reuse leaf's build script without compiling/running it:\n{log2_text}"
     );
     assert!(
-        !c2.join("target/debug/app").exists(),
+        !work.join("target/debug/app").exists(),
         "unused app binary from seed build should be pruned"
     );
 
-    // 3. In a third checkout `c3`, `jato test -p leaf --no-run` hits whole-build cache!
-    let c3 = checkout(&p, "c3");
-    setup(&c3);
+    // Restore the resulting test build from scratch.
+    success(p.command_in(&work).args(["cargo", "clean"]));
     let hits = p.count("build_hit");
     success(
-        p.command_in(&c3)
+        p.command_in(&work)
             .args(["test", "-p", "leaf", "--no-run", "-q"]),
     );
     assert_eq!(p.count("build_hit"), hits + 1, "{}", p.stats());
 
-    let target = c3.join("target");
+    let target = work.join("target");
     let number = files_of(&target)
         .into_iter()
         .find(|path| path.ends_with("out/number"))
         .unwrap();
     assert_eq!(fs::read(target.join(number)).unwrap(), b"7");
 
-    // 4. In a fourth checkout `c4` (empty target), `jato test --doc -p leaf`
-    // warms/seeds the library ahead of Cargo and passes without rerunning build.rs!
-    let c4 = checkout(&p, "c4");
-    setup(&c4);
-    let log4 = p.temp.path().join("c4.log");
+    // The same location can also seed a documentation test.
+    success(p.command_in(&work).args(["cargo", "clean"]));
+    let log4 = p.temp.path().join("doc.log");
     let doc_out = success(
-        p.command_in(&c4)
+        p.command_in(&work)
             .env("JATO_LOG", &log4)
             .args(["test", "--doc", "-p", "leaf"]),
     );
@@ -14473,16 +14678,14 @@ fn unit_ok() { assert_eq!(extra(), 7); }
         "test --doc should seed leaf's build script from the workspace build:\n{log4_text}"
     );
 
-    // 5. In a fifth checkout `c5` with an edited `leaf`, `jato run -p app`
-    // seeds `side` & `leaf`'s build script, recompiles only `leaf` + `app`.
-    let c5 = checkout(&p, "c5");
-    setup(&c5);
-    write(c5.join("leaf/src/text file"), "updated");
-    let log5 = p.temp.path().join("c5.log");
+    // After a source edit the script and side library still survive.
+    success(p.command_in(&work).args(["cargo", "clean"]));
+    write(work.join("leaf/src/text file"), "updated");
+    let log5 = p.temp.path().join("run.log");
     let seeded_before = p.count("build_seeded");
     assert_eq!(
         success(
-            p.command_in(&c5)
+            p.command_in(&work)
                 .env("JATO_LOG", &log5)
                 .args(["run", "-p", "app", "-q"]),
         )
@@ -17286,7 +17489,7 @@ fn a_whole_build_can_keep_a_scripts_unmodified_raw_files() {
 }
 
 #[test]
-fn build_scripts_are_cached_deterministically_across_checkouts_and_invalidated() {
+fn build_scripts_are_cached_at_their_original_location_and_invalidated() {
     if !observes() {
         return;
     }
@@ -17338,17 +17541,13 @@ pub fn value() -> (&'static str, &'static str) {
     assert_eq!(p.count("script_miss"), 1, "{}", p.stats());
     assert_eq!(p.count("script_stored"), 1, "{}", p.stats());
 
-    // In a second checkout with a changed `src/main.rs` and `JATO_NEAR=0`
-    // (forcing Cargo to run the build script), the cached build script replays
-    // deterministically with the EXACT same nonce AND relocates `OUT_DIR` in
-    // stdout directives to the new checkout, so `leaf` also hits the compiler cache!
-    let second = p.temp.path().join("second/checkout");
-    populate(&second);
-    setup(&second, "schema-v1", "two");
-    fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+    // A source edit and a clean target at the same location can
+    // replay both generated bytes and the script's stdout.
+    p.clean();
+    setup(&p.root, "schema-v1", "two");
     let out2 = String::from_utf8(
         success(
-            p.command_in(&second)
+            p.command_in(&p.root)
                 .env("JATO_NEAR", "0")
                 .args(["run", "-q"]),
         )
@@ -17362,20 +17561,18 @@ pub fn value() -> (&'static str, &'static str) {
         "cached build script must replay deterministic output"
     );
     assert!(
-        parts2[1].starts_with(second.to_str().unwrap()),
-        "cached stdout directive must relocate OUT_DIR to second checkout: {out2}"
+        parts2[1].starts_with(p.root.to_str().unwrap()),
+        "cached stdout directive must supply OUT_DIR: {out2}"
     );
     assert_eq!(parts2[2], "two");
     assert_eq!(p.count("script_hit"), 1, "{}", p.stats());
 
     // Build-script caching works even with `JATO_NOTES=0`.
-    let third = p.temp.path().join("third/checkout");
-    populate(&third);
-    setup(&third, "schema-v1", "three");
-    fs::copy(p.root.join("Cargo.lock"), third.join("Cargo.lock")).unwrap();
+    p.clean();
+    setup(&p.root, "schema-v1", "three");
     let out3 = String::from_utf8(
         success(
-            p.command_in(&third)
+            p.command_in(&p.root)
                 .env("JATO_NEAR", "0")
                 .env("JATO_NOTES", "0")
                 .args(["run", "-q"]),
@@ -17389,9 +17586,10 @@ pub fn value() -> (&'static str, &'static str) {
     // Changing the untracked file read by the build script invalidates both
     // the in-place whole build (catching hidden inputs even with an older
     // mtime) AND the cached build script itself.
-    write(third.join("leaf/schema.txt"), "schema-v2");
-    make_old(&third.join("leaf/schema.txt"));
-    let out4 = String::from_utf8(success(p.command_in(&third).args(["run", "-q"])).stdout).unwrap();
+    write(p.root.join("leaf/schema.txt"), "schema-v2");
+    make_old(&p.root.join("leaf/schema.txt"));
+    let out4 =
+        String::from_utf8(success(p.command_in(&p.root).args(["run", "-q"])).stdout).unwrap();
     assert!(
         out4.starts_with("schema-v2:"),
         "changed input must invalidate cached build script: {out4}"
@@ -17399,15 +17597,12 @@ pub fn value() -> (&'static str, &'static str) {
     assert_eq!(p.count("script_miss"), 2, "{}", p.stats());
     assert_eq!(p.count("script_stored"), 2, "{}", p.stats());
 
-    // And in a fresh checkout with `JATO_NEAR=0` and `schema-v3`, Cargo runs
-    // the build script directly and the script cache misses on `schema.txt`.
-    let fourth = p.temp.path().join("fourth/checkout");
-    populate(&fourth);
-    setup(&fourth, "schema-v3", "four");
-    fs::copy(p.root.join("Cargo.lock"), fourth.join("Cargo.lock")).unwrap();
+    // A fresh target with changed schema also needs a new script run.
+    p.clean();
+    setup(&p.root, "schema-v3", "four");
     let out5 = String::from_utf8(
         success(
-            p.command_in(&fourth)
+            p.command_in(&p.root)
                 .env("JATO_NEAR", "0")
                 .args(["run", "-q"]),
         )
@@ -20624,14 +20819,11 @@ fn main() {
     let rel = Path::new(source).strip_prefix(&p.root).unwrap();
     let before = p.count("script_hit");
     for (i, value) in ["one", "one", "two"].iter().enumerate() {
-        let root = p.temp.path().join(format!("probe-{i}"));
-        populate(&root);
-        for name in ["leaf/build.rs", "leaf/src/lib.rs", "Cargo.lock"] {
-            fs::copy(p.root.join(name), root.join(name)).unwrap();
-        }
+        let root = p.root.clone();
+        p.clean();
         write(
             root.join("src/main.rs"),
-            &format!("// checkout {i}\nfn main() {{ println!(\"{{}}\", leaf::value()); }}"),
+            &format!("// revision {i}\nfn main() {{ println!(\"{{}}\", leaf::value()); }}"),
         );
 
         let probe = root.join(rel).join("flag_check.c");
@@ -22713,10 +22905,9 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
     );
     assert!(val.get("fallback_reason").is_none(), "{val}");
 
-    // 3. Create an untracked Cargo target dir (`target-lint` with `CACHEDIR.TAG`)
-    //    holding a generated `.rs` file inside `wt2`, and edit `crates/app/src/lib.rs`
-    //    -> bare `jato diag --json` must ignore `target-lint/` and hit `rustc-direct`
-    //    using the sibling `SCOPE_REPO` CheckPlan!
+    // Let Cargo learn the script in the sibling. An untracked Cargo
+    // target must not block the direct application check that follows.
+    success(cmd_in(&wt2).args(["check", "-p", "db"]));
     write(
         wt2.join("target-lint/CACHEDIR.TAG"),
         "Signature: 8a477f597d28d172789f06886806bc55\n",
@@ -22734,7 +22925,7 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
     let val: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         val["mode"], "rustc-direct",
-        "sibling worktree with untracked target-lint/ must inherit REPO plan directly: {val}"
+        "the app should reuse its sibling plan with a local db script: {val}"
     );
 
     // 4. Stale workspace plan in `wt2` vs newer matching `SCOPE_REPO` plan in `repo`:
@@ -22748,6 +22939,9 @@ fn diag_handles_build_script_rustc_env_and_sibling_worktree_merge() {
     write(repo.join("Cargo.toml"), updated_toml);
     write(wt2.join("Cargo.toml"), updated_toml);
     success(cmd_in(&repo).args(["check", "--workspace", "--all-targets"]));
+    // Cargo must confirm the dependency after its manifest changed.
+    success(cmd_in(&wt2).args(["cargo", "clean"]));
+    success(cmd_in(&wt2).args(["check", "-p", "db"]));
     let out = cmd_in(&wt2)
         .args(["diag", "crates/app/src/lib.rs", "--json"])
         .output()
@@ -26216,13 +26410,10 @@ fn main() {
     assert_eq!(p.count("script_miss"), misses + 1, "{}", p.stats());
     assert_eq!(p.count("script_stored"), 3, "{}", p.stats());
 
-    // In a second checkout with completely different agent/session/app env vars
-    // and an extra unrelated PATH prefix, the cached build script MUST hit!
+    // Unrelated changes to agent settings and PATH must preserve
+    // script hits when rebuilding at the same location.
     let hits_before = p.count("script_hit");
-    let second = p.temp.path().join("second");
-    populate(&second);
-    setup(&second, "v2");
-    fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
+    success(p.command_in(&fresh).args(["cargo", "clean"]));
     let extra_bin = p.temp.path().join("unused-bin");
     fs::create_dir_all(&extra_bin).unwrap();
     let new_path = format!(
@@ -26232,7 +26423,7 @@ fn main() {
     );
     let out3 = String::from_utf8(
         success(
-            p.command_in(&second)
+            p.command_in(&fresh)
                 .env("JATO_NEAR", "0")
                 .env("PATH", &new_path)
                 .env("CLAUDE_CODE_SESSION_ID", "session-b2")
@@ -26257,13 +26448,10 @@ fn main() {
     // MUST invalidate the cached build script and produce the new output!
     let misses_before = p.count("script_miss");
     let stored_before = p.count("script_stored");
-    let third = p.temp.path().join("third");
-    populate(&third);
-    setup(&third, "v2");
-    fs::copy(p.root.join("Cargo.lock"), third.join("Cargo.lock")).unwrap();
+    success(p.command_in(&fresh).args(["cargo", "clean"]));
     let out4 = String::from_utf8(
         success(
-            p.command_in(&third)
+            p.command_in(&fresh)
                 .env("JATO_NEAR", "0")
                 .env("CUSTOM_SCRIPT_FLAG", "custom-v3")
                 .args(["run", "-q"]),
@@ -29856,8 +30044,7 @@ fn main() {
         p.stats()
     );
 
-    // Swap `jato_copy` again before a second checkout builds -> must still get
-    // a whole-build hit across patch releases.
+    // The original location can still restore the whole build after a patch upgrade.
     let tmp_swap = bin_dir.join("jato.tmp2");
     fs::copy(&jato_copy, &tmp_swap).unwrap();
     let mut f2 = fs::OpenOptions::new().append(true).open(&tmp_swap).unwrap();
@@ -29865,11 +30052,15 @@ fn main() {
     drop(f2);
     fs::rename(&tmp_swap, &jato_copy).unwrap();
 
+    p.clean();
+    run_copy(&p.root, false);
+    assert_eq!(p.count("build_hit"), 1);
     let second = p.temp.path().join("second");
     populate(&second);
     fs::copy(p.root.join("leaf/build.rs"), second.join("leaf/build.rs")).unwrap();
     fs::copy(p.root.join("Cargo.lock"), second.join("Cargo.lock")).unwrap();
     run_copy(&second, false);
+    assert_eq!(p.count("build_near"), 1);
     assert_eq!(
         p.count("build_hit"),
         1,
@@ -30133,15 +30324,11 @@ fn main() {
     let probe_rel = probe_rel.expect("flag_check.c must exist in target OUT_DIR");
     assert!(p.stats()["only_there"].is_null(), "{}", p.stats());
 
-    // Existence is an observable result, even when the contents are
-    // identical. Learn both states once. A fresh and a pre-populated
-    // checkout can then each use their own portable script and build.
-    let checkout = |name: &str, present: bool, revision: &str| {
-        let root = p.temp.path().join(name);
-        populate(&root);
-        for name in ["leaf/build.rs", "leaf/src/lib.rs", "Cargo.lock"] {
-            fs::copy(p.root.join(name), root.join(name)).unwrap();
-        }
+    // Learn both states at one location. Repeat after recreating
+    // only the probe and changing the application source.
+    let checkout = |present: bool, revision: &str| {
+        let root = p.root.clone();
+        p.clean();
         write(
             root.join("src/main.rs"),
             &format!("// revision {revision}\nfn main() {{ println!(\"{{}}\",leaf::value()); }}"),
@@ -30154,16 +30341,16 @@ fn main() {
 
     let hits = p.count("script_hit");
     assert_eq!(
-        run(&checkout("second", true, "one")).trim(),
+        run(&checkout(true, "one")).trim(),
         "true int main(void) { return 0; }"
     );
     assert_eq!(p.count("script_hit"), hits, "{}", p.stats());
 
-    for (i, present) in [true, false].into_iter().enumerate() {
+    for present in [true, false] {
         let expected = format!("{present} int main(void) {{ return 0; }}");
         let hits = p.count("script_hit");
         let builds = p.count("build_hit");
-        let next = checkout(&format!("observed-{i}"), present, "two");
+        let next = checkout(present, "two");
         assert_eq!(run(&next).trim(), expected);
         assert_eq!(p.count("script_hit"), hits + 1, "{}", p.stats());
         assert_eq!(p.count("build_hit"), builds);
@@ -30171,7 +30358,7 @@ fn main() {
             assert!(p.stats()["only_there"].is_null(), "{}", p.stats());
         }
 
-        let copy = checkout(&format!("restored-{i}"), present, "two");
+        let copy = checkout(present, "two");
         assert_eq!(run(&copy).trim(), expected);
         assert_eq!(p.count("build_hit"), builds + 1, "{}", p.stats());
     }
@@ -33365,7 +33552,7 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
     ];
     success(cmd_in(&repo).args(portable));
 
-    // 8. Cold sibling git worktree inherits repo BuildPlan + DirectTestBinding directly!
+    // 8. Confirm script inputs in the sibling, then test both cold targets.
     git(
         &repo,
         &[
@@ -33377,19 +33564,44 @@ fn direct_test_red_green_loop_reuses_unit_cache_and_falls_back_soundly() {
             "HEAD",
         ],
     );
+    // Reusing a compiler from the original checkout need not produce
+    // a local build plan. The new binding must still remember each
+    // manifest that Cargo read while selecting the sibling's test.
+    let fallbacks = count("direct_test_cargo");
+    success(cmd_in(&wt2).args(portable));
+    assert_eq!(
+        count("direct_test_cargo"),
+        fallbacks + 1,
+        "the script must run at its new location"
+    );
+    success(cmd_in(&wt2).args(["test", "-p", "app_pkg", "--test", "bdd", "scenario_one"]));
+    success(cmd_in(&wt2).args(["cargo", "clean"]));
+    // Older toolchains also probe the absolute library search directory.
+    // Keep the directory itself, with no artifacts or generated output.
+    fs::create_dir_all(wt2.join("target/debug/deps")).unwrap();
     write(
         wt2.join("crates/core/src/lib.rs"),
         "pub fn answer() -> &'static str { \"wt2-edit\" }\n",
     );
     let dt_before_wt2 = count("direct_test_direct");
     let cargo_before_wt2 = count("direct_test_cargo");
-    let edited = cmd_in(&wt2).args(portable).output().unwrap();
+    let trace = dir.path().join("after-clean.log");
+    let edited = cmd_in(&wt2)
+        .env("JATO_LOG", &trace)
+        .args(portable)
+        .output()
+        .unwrap();
     assert!(!edited.status.success());
     assert!(
         String::from_utf8_lossy(&edited.stdout).contains("bin-v1:mid:wt2-edit"),
         "{edited:?}"
     );
-    assert_eq!(count("direct_test_direct"), dt_before_wt2 + 1);
+    assert_eq!(
+        count("direct_test_direct"),
+        dt_before_wt2 + 1,
+        "{}",
+        fs::read_to_string(&trace).unwrap()
+    );
     assert_eq!(count("direct_test_cargo"), cargo_before_wt2);
     assert!(!wt2.join("target/debug/build").exists());
 
@@ -36137,11 +36349,8 @@ fn a_replayed_script_can_replace_its_old_directory_listing_after_an_edit() {
         cmd.env("JATO_CACHE_SCRIPTS", "1").env("JATO_SEED", "0");
         cmd
     };
-    success(
-        command()
-            .env("CARGO_TARGET_DIR", p.temp.path().join("seed"))
-            .args(["build", "-p", "leaf"]),
-    );
+    success(command().args(["build", "-p", "leaf"]));
+    p.clean();
     let build = ["build", "-p", "app"];
     let hits = p.count("script_hit");
     let stored = p.count("build_stored");

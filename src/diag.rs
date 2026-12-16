@@ -26,7 +26,7 @@ use crate::manifest::{Manifest, State};
 use crate::observe::{Kind, Report, Stamp};
 use crate::ofd_lock::{OfdLock, key_offset};
 use crate::overlay::{DirectRecord, IncIdentity};
-use crate::roots::{self, Root, Roots};
+use crate::roots::{self, PlanLocation, Root, Roots};
 use crate::scan::{self, Digest};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -325,7 +325,7 @@ struct CheckPlan {
     cargo_env: Digest,
     selection: Digest,
     watched_env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    /// The link and the path it led to when Cargo ran this compiler.
+    /// The target alias and, for packages with a build script, both roots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_alias: Option<Digest>,
     captured_target_dir: PathBuf,
@@ -2304,7 +2304,7 @@ fn restored_plans_to_adopt<'a>(
     store: &Store,
     work: &Path,
     git_dir: &Path,
-    alias: Option<Digest>,
+    location: PlanLocation,
     now: u64,
     restored_rmetas: impl IntoIterator<Item = (&'a PathBuf, &'a Digest)>,
     mut eligible: impl FnMut(&CheckPlan) -> bool,
@@ -2328,7 +2328,7 @@ fn restored_plans_to_adopt<'a>(
             if plan.artifact_path() != *rmeta_rel {
                 continue;
             }
-            if plan.target_alias != alias {
+            if plan.target_alias != location.for_unit(plan.out_dir_rel.is_some()) {
                 continue;
             }
             let key = plan_ws_key_v2(work, is_clippy, &plan.plan_key_hash());
@@ -2396,7 +2396,7 @@ pub fn adopt_plans_after_whole_build_restore(
         store,
         &canon_work,
         &git_dir,
-        job.roots.target.as_ref().and_then(Root::alias_key),
+        PlanLocation::new(&canon_work, job.roots.target.as_ref()),
         now,
         &restored_rmetas,
         |plan| {
@@ -3100,7 +3100,8 @@ pub fn prepare_unit_plan(
         cargo_env: *RECORDED_ENV.get_or_init(cargo_build_env),
         selection,
         watched_env,
-        target_alias: job.roots.target.as_ref().and_then(Root::alias_key),
+        target_alias: PlanLocation::new(&canon_work, job.roots.target.as_ref())
+            .for_unit(out.is_some()),
         captured_target_dir: canon_target.clone(),
         state_recipe: (is_metadata_only && job.state_travels())
             .then(|| crate::command::state_recipe(job, recipe)),
@@ -6292,13 +6293,11 @@ fn lookup_candidates<'s>(
         ..SharedGuards::default()
     };
     let mut metadata = LiveMetadata::default();
-    let target_alias = Root::target(effective_target)
-        .as_ref()
-        .and_then(Root::alias_key);
+    let location = PlanLocation::new(workspace_root, Root::target(effective_target).as_ref());
     let mut consider = |plan: CheckPlan, relocated: bool, matched: bool, relevant: bool| {
         let guard_failure = if !relevant {
             Some(GuardFailure::OutsideSelection)
-        } else if plan.target_alias == target_alias {
+        } else if plan.target_alias == location.for_unit(plan.out_dir_rel.is_some()) {
             plan_guard_failure(&plan, workspace_root, stamps, relocated, Some(&mut shared))
         } else {
             Some(GuardFailure::CargoEnvironment)
@@ -6858,7 +6857,9 @@ pub(crate) fn refresh_replanned_tests(
             continue;
         };
         if plan.is_clippy
-            || plan.target_alias != job.roots.target.as_ref().and_then(Root::alias_key)
+            || plan.target_alias
+                != PlanLocation::new(work, job.roots.target.as_ref())
+                    .for_unit(plan.out_dir_rel.is_some())
             || plan.captured_target_dir != target
             || now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS
         {
@@ -6921,9 +6922,7 @@ fn refresh_fresh_plans(
         return;
     }
     let empty_bufs = BTreeMap::new();
-    let target_alias = Root::target(effective_target)
-        .as_ref()
-        .and_then(Root::alias_key);
+    let location = PlanLocation::new(workspace_root, Root::target(effective_target).as_ref());
     let loaded = load_workspace_plans(
         store,
         workspace_root,
@@ -7030,7 +7029,7 @@ fn refresh_fresh_plans(
         let Some(expected_digest) = plan.produced_rmeta_digest else {
             continue;
         };
-        if plan.target_alias != target_alias
+        if plan.target_alias != location.for_unit(plan.out_dir_rel.is_some())
             || live_digest != Some(expected_digest)
             || &plan.package_manifest != manifest
             || plan.artifact_path() != rel
@@ -12746,14 +12745,15 @@ mod tests {
         let x = (&debug, &first);
         let y = (&release, &second);
         let now = now_secs();
-        let same = restored_plans_to_adopt(&store, ws, &git, None, now, [x], |_| {
+        let location = PlanLocation::new(ws, None);
+        let same = restored_plans_to_adopt(&store, ws, &git, location, now, [x], |_| {
             panic!("the local copy is already identical")
         });
         assert!(same.is_empty());
         for pair in [[x, y], [y, x]] {
-            let best = restored_plans_to_adopt(&store, ws, &git, None, now, pair, |_| true);
+            let best = restored_plans_to_adopt(&store, ws, &git, location, now, pair, |_| true);
             assert!(best.is_empty(), "the valid local plan wins");
-            let fallback = restored_plans_to_adopt(&store, ws, &git, None, now, pair, |p| {
+            let fallback = restored_plans_to_adopt(&store, ws, &git, location, now, pair, |p| {
                 p.produced_rmeta_digest == Some(second)
             });
             assert_eq!(fallback.len(), 1);
@@ -12764,9 +12764,11 @@ mod tests {
         // time must still go through the complete adoption checks.
         local.recorded_at_secs -= 1;
         store.put_check_plans(&[(&key, &local.encode().unwrap())]);
-        assert!(restored_plans_to_adopt(&store, ws, &git, None, now, [x], |_| false).is_empty());
+        assert!(
+            restored_plans_to_adopt(&store, ws, &git, location, now, [x], |_| false).is_empty()
+        );
         assert_eq!(
-            restored_plans_to_adopt(&store, ws, &git, None, now, [x], |_| true).len(),
+            restored_plans_to_adopt(&store, ws, &git, location, now, [x], |_| true).len(),
             1
         );
     }

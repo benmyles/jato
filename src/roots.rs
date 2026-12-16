@@ -134,6 +134,42 @@ pub struct Roots {
     pub target: Option<Root>,
 }
 
+/// A script sees Cargo's literal workspace and target locations. It can
+/// turn them into an arbitrary value, including a cfg or environment
+/// setting that contains neither path. Ordinary units need only distinguish
+/// a target reached through a link from the directory it names.
+#[derive(Clone, Copy)]
+pub(crate) struct PlanLocation {
+    alias: Option<[u8; 32]>,
+    script: [u8; 32],
+}
+
+impl PlanLocation {
+    pub fn new(work: &Path, target: Option<&Root>) -> Self {
+        let alias = target.and_then(Root::alias_key);
+        let mut h = blake3::Hasher::new_derive_key("jato build script location v1");
+        crate::command::field(&mut h, work.as_os_str().as_bytes());
+        if let Some(target) = target {
+            crate::command::field(&mut h, target.path.as_os_str().as_bytes());
+        }
+        if let Some(key) = alias {
+            h.update(&key);
+        }
+        Self {
+            alias,
+            script: *h.finalize().as_bytes(),
+        }
+    }
+
+    pub fn for_unit(self, has_script: bool) -> Option<[u8; 32]> {
+        if has_script {
+            Some(self.script)
+        } else {
+            self.alias
+        }
+    }
+}
+
 /// Paths are found in text by their bytes. One that needs escaping in JSON
 /// or in a Makefile would not be found, so it is not treated as a root.
 fn plain_spelling(path: &Path) -> bool {

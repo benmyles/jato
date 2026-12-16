@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Bind script results and their compiler plans to the locations that supplied them. Recheck a moved dependency even when the script emits only one digit.
+- [ ] Measure how much of a moved build Cargo can keep after its scripts run again. Compare a generated file with and without a path inside.
+
 - [x] Avoid preparing a full batch for an empty note queue. Reject malformed and truncated datagrams in every active recording.
 - [ ] Reduce the remaining kernel round trips on link lookups in a warm dependency chain. Compare alternating edits to the same command under Cargo.
 

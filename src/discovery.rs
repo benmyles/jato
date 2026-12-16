@@ -199,15 +199,20 @@ impl WorkspaceDiscovery {
 
     /// Use Cargo's actual workspace discovery even for recursive or
     /// character-class member globs. Only a manifest Cargo read counts.
-    pub(crate) fn manifest_dirs(&self, work: &Path) -> impl Iterator<Item = PathBuf> {
-        self.guards.iter().filter_map(move |guard| {
+    pub(crate) fn manifests(&self) -> impl Iterator<Item = (&Path, Digest)> {
+        self.guards.iter().filter_map(|guard| {
             if matches!(guard.check, GuardCheck::Contents)
                 && guard.rel_path.file_name() == Some(OsStr::new("Cargo.toml"))
             {
-                return Some(work.join(guard.rel_path.parent()?));
+                return Some((guard.rel_path.as_path(), guard.digest?));
             }
             None
         })
+    }
+
+    pub(crate) fn manifest_dirs(&self, work: &Path) -> impl Iterator<Item = PathBuf> {
+        self.manifests()
+            .filter_map(move |(path, _)| Some(work.join(path.parent()?)))
     }
 
     pub(crate) fn holds(&self, work: &Path, store: &Store) -> bool {

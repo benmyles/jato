@@ -36,9 +36,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v22 arm64 open flags"
+    "jato build script v23 arm64 open flags"
 } else {
-    "jato build script v22"
+    "jato build script v23"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -289,7 +289,15 @@ pub fn script_recipe(req: &ScriptRequest, roots: &Roots, binary_digest: &Digest)
         field(&mut hash, &identity);
     }
     hash.update(binary_digest);
-    field(&mut hash, &roots.mark_os(req.cwd.as_os_str()));
+    // These are literal locations available to the running script.
+    field(&mut hash, req.cwd.as_os_str().as_bytes());
+    field(&mut hash, req.binary.as_os_str().as_bytes());
+    for key in ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] {
+        if let Some(dir) = req.env.get(OsStr::new(key)) {
+            field(&mut hash, key.as_bytes());
+            field(&mut hash, dir.as_bytes());
+        }
+    }
     field(&mut hash, &(req.args.len() as u64).to_le_bytes());
     for arg in &req.args {
         field(&mut hash, &roots.mark_os(arg));
@@ -336,7 +344,7 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
 /// it. A compiler plan needs the script's original inputs even when its only
 /// output was a rustc-env directive. Eviction simply makes Cargo run again.
 fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v8");
+    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v9");
     field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
     field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
     Some(*hash.finalize().as_bytes())

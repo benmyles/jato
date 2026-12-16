@@ -59,11 +59,11 @@ pub(crate) fn poll_until(
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// A compiler can read a script's replacement while the script's
-/// original probe remains a separate condition of the whole build.
+/// Earlier records could relocate a build script's result even when
+/// it depended on a value derived from the workspace or target.
 macro_rules! whole_build_version {
     () => {
-        "v44"
+        "v45"
     };
 }
 
@@ -83,45 +83,45 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v12";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v13";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v16";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v17";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
-pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v7";
-// Relearn direct plans and launches that could have been attributed
-// to the wrong Cargo invocation. Compiler recipes remain valid.
-pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 54;
+pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v8";
+// Script-supplied compiler settings belong to the two original roots.
+// Relearn plans and launches without retiring compiler records.
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 60;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
 // Only CheckPlans requiring live caller overrides use this epoch.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 55;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 61;
 // Check-only integration binaries can have non-path compiler values.
-pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 56;
+pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 62;
 // Keep Cargo’s unused dependency reporting mode with the compiler arguments.
-pub(crate) const DIAG_EXTERN_EPOCH: u32 = 57;
+pub(crate) const DIAG_EXTERN_EPOCH: u32 = 63;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
 /// Include the caller's Cargo configuration search through Cargo home.
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// Direct results keep checked metadata with a separate diagnostic byte stream.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 13;
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 14;
 /// A cached test unit describes the complete pair and their sizes.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 13;
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 14;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
 pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v2";
 pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
 // Linked plans also carry observations made by the compiler.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 58;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 59;
+pub(crate) const TEST_PLAN_EPOCH: u32 = 64;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 65;
 // Only bindings requiring live overrides use this format.
-pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 7;
+pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 8;
 // Execution records include the observed toolchain library directory
 // and distinguish a rustup launch from a standalone Cargo.
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
@@ -7279,7 +7279,6 @@ fn record(
     let roots = &job.roots;
     let mut manifest = Manifest::default();
     let mut bound_input = false;
-    let mut bound_scripts = HashSet::<u16>::new();
     let mut outputs: Vec<(u8, PathBuf, PathBuf)> = Vec::new();
     // A compiler and its linker rewrite their outputs completely. Some
     // do so in the file an earlier build left, or after moving it aside.
@@ -7817,7 +7816,6 @@ fn record(
                 manifest.pins.push((root, base.to_owned()));
             }
             bound_input |= access.by.is_empty() || access.stray;
-            bound_scripts.extend(access.by.iter().copied());
         }
         let prep = prepped.get_mut(idx).and_then(Option::take);
         let (now, prep_digest, prep_watched, prep_dep_err) = match prep {
@@ -9613,7 +9611,6 @@ fn record(
                 .filter(of_own),
         );
         let mut scripts: BTreeMap<u32, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
-        let mut pinned_scripts: HashSet<u32> = HashSet::new();
         let mut ran_now: HashSet<Place> = HashSet::new();
         for (number, program) in report.programs.iter().enumerate() {
             let number = number as u16 + 1;
@@ -9622,12 +9619,10 @@ fn record(
             let (examined, wrote) = &scripts_did[number as usize - 1];
             let mut inputs: Vec<u32> = examined.iter().filter_map(own_at).collect();
             let mut outputs: Vec<u32> = wrote.iter().filter_map(output_at).collect();
-            let mut script_names = bound_scripts.contains(&number);
             for Scripted {
                 under,
                 numbers,
                 wrote,
-                names,
                 ..
             } in &parts.scripted
             {
@@ -9637,7 +9632,6 @@ fn record(
                         .flat_map(|n| position[*n as usize].iter().copied());
                     inputs.extend(at.filter(of_own));
                     outputs.extend(wrote.iter().filter_map(output_at));
-                    script_names |= *names;
                 }
             }
             match output_at(&place) {
@@ -9645,13 +9639,10 @@ fn record(
                     let script = scripts.entry(program).or_default();
                     script.0.extend(inputs);
                     script.1.extend(outputs);
-                    if script_names {
-                        pinned_scripts.insert(program);
-                    }
                 }
                 None => {
                     strays.extend(inputs);
-                    unplaced |= script_names;
+                    unplaced = true;
                 }
             }
             ran_now.insert(place);
@@ -9701,6 +9692,17 @@ fn record(
                 outputs: ordered(outputs),
             })
             .collect();
+        // Cargo exposes the physical directories to each script. A script
+        // may emit only a derived value, leaving no path bytes to find.
+        if !manifest.scripts.is_empty() || !report.programs.is_empty() {
+            for id in [roots::WORK, roots::TARGET] {
+                if let Some(path) = roots.path(id)
+                    && !manifest.pins.iter().any(|(root, _)| *root == id)
+                {
+                    manifest.pins.push((id, path.to_owned()));
+                }
+            }
+        }
         // A copy of such output under another name, as Cargo makes of a
         // program, is left out with the compiler's own. An output written
         // by a build script that names the place is left out with the
@@ -9739,21 +9741,16 @@ fn record(
             }
         };
         for script in &manifest.scripts {
-            let has_pinned_output = pinned_scripts.contains(&script.program)
-                || script
-                    .outputs
-                    .iter()
-                    .any(|&at| named_here.contains(&manifest.outputs[at as usize].digest));
-            if has_pinned_output {
-                match script_part(script.program) {
-                    Some(part_idx) => {
-                        pinned.push(part_idx);
-                        for &at in &script.outputs {
-                            theirs_to_write.insert(manifest.outputs[at as usize].digest);
-                        }
+            // The script itself must run again in a new location,
+            // even when none of its outputs embed the old names.
+            match script_part(script.program) {
+                Some(part_idx) => {
+                    pinned.push(part_idx);
+                    for &at in &script.outputs {
+                        theirs_to_write.insert(manifest.outputs[at as usize].digest);
                     }
-                    None => unplaced = true,
                 }
+                None => unplaced = true,
             }
         }
         let pinned = ordered(pinned);
