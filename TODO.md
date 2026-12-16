@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Keep the active Cargo compiler cache on a compiler-only edit between a Clippy check and a regular build. Verify retained outputs and reject an unrelated cache edit.
+- [ ] Measure how many unchanged dependency fingerprints still need checking after a target switch with a changed build script.
+
 - [ ] Identify the two observations behind an intermittent refusal on a rustc scratch directory in Rust 1.89. Keep the detailed refusal and preserve the consistency check.
 - [x] Keep changed Cargo probes in both serial and parallel comparisons, including the final candidate. Exercise a test-only include and a library edit with old timestamps.
 - [ ] Measure the cost of selecting an earlier build with many concurrent edits across separate worktrees.

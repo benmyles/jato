@@ -84,6 +84,8 @@ jato why                  # See what Jato reused or why it rebuilt
 jato stats                # Check cache hits, replacements and disk usage
 ```
 
+After a source edit, switching between Clippy and a regular build can reuse unchanged dependencies even when Cargo has refreshed `.rustc_info.json`. Jato leaves the active file in place after checking it against the last recorded command and verifying every retained output.
+
 If verbose Cargo reports a missing fingerprint on a warm target, check `jato why`. It tells you when Jato asked Cargo to recheck the file and how many markers it could verify.
 
 Run `jato diag` without a file list to check Rust edits from Git. If you remove a module, move it to another package or redirect a source symlink, Jato checks all targets of the affected packages. A source directory named `target` is included unless it carries a cache directory tag. This can catch references to the old module in a test. An explicit directory must contain Rust files. For a linked module, pass its path in the importing package to check that package.

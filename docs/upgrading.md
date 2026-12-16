@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Edits between Clippy and regular builds in 0.22.200
+
+Jato can continue in place when only compiler inputs changed and another recorded Cargo command left its compiler cache in the target. An unrelated change to that file still blocks this path. No cache or target reset is needed.
+
 ## Parallel file checks in 0.22.199
 
 Jato keeps the current digest for a file Cargo probed when comparing a large build. Existing records keep their original checks. Affected targets can pass through Cargo once to update the record.

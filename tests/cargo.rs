@@ -4990,6 +4990,57 @@ fn a_script_can_observe_the_top_level_compiler_cache() {
 }
 
 #[test]
+fn a_source_edit_after_clippy_keeps_verified_library_fingerprints() {
+    if !observes() || !has_matching_clippy() {
+        return;
+    }
+    let p = Project::whole();
+    let info = p.root.join("target/.rustc_info.json");
+    let log = p.temp.path().join("edited-history.log");
+    let run = |stage: &str| {
+        let mut cmd = p.command();
+        cmd.env("CARGO_CACHE_RUSTC_INFO", "1")
+            .env("CARGO_INCREMENTAL", "0")
+            .env("JATO_LOG", &log)
+            .args([stage, "-p", "app"]);
+        if stage == "clippy" {
+            cmd.arg("--no-deps");
+        }
+        success(&mut cmd);
+        fs::read(&info).unwrap()
+    };
+    let check = run("build");
+    let clippy = run("clippy");
+    let src = p.root.join("src/main.rs");
+    write(&src, r#"fn main() {println!("edited {}", leaf::value());}"#);
+    make_old(&src);
+    fs::write(&log, "").unwrap();
+    run("build");
+    let trace = fs::read_to_string(&log).unwrap();
+    let app = || success(&mut Command::new(p.root.join("target/debug/app"))).stdout;
+    assert_eq!(app(), b"edited one:none\n");
+    if check != clippy {
+        assert!(trace.contains("continuing in-place"), "{trace}");
+        assert!(!trace.contains("[leaf] hit"), "{trace}");
+    }
+    run("clippy");
+    let mut user = fs::read(&info).unwrap();
+    user.extend_from_slice(b"  \n");
+    fs::write(&info, user).unwrap();
+    let text = p.root.join("leaf/src/text file");
+    write(&text, "two");
+    make_old(&text);
+    fs::write(&log, "").unwrap();
+    run("build");
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(
+        !trace.contains("verified the active Cargo compiler cache"),
+        "{trace}"
+    );
+    assert_eq!(app(), b"edited two:none\n");
+}
+
+#[test]
 fn alternating_clippy_keeps_confirmed_script_outputs() {
     if !observes() || !has_matching_clippy() {
         return;

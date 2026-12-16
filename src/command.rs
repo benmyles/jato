@@ -1640,16 +1640,22 @@ fn compiler_cache(manifest: &Manifest, index: usize) -> Option<&Output> {
     .then_some(out)
 }
 
-/// Restore just the compiler cache of this exact selection. The only
-/// allowed difference is the copy another recorded Cargo invocation
-/// just put here. Recheck every other output before changing anything.
-fn switch_compiler_cache(
+struct ActiveCompilerCache {
+    index: usize,
+    current: Output,
+    dir: crate::target_cleanup::Directory,
+}
+
+/// Recognize the exact cache left here by the last recorded Cargo
+/// selection. Check the other outputs we will keep under profile locks.
+fn active_compiler_cache(
     job: &Job,
     store: &mut Store,
     manifest: &Manifest,
     failure: crate::cas::OutputMismatch,
+    omitted: &[bool],
     _locks: &crate::target_lock::CargoLocks,
-) -> Option<(u64, Duration)> {
+) -> Option<ActiveCompilerCache> {
     use std::os::unix::fs::MetadataExt;
     if job.mixed_target.is_some() || !matches!(failure.change, "size" | "contents") {
         return None;
@@ -1677,7 +1683,14 @@ fn switch_compiler_cache(
     if previous.digest == out.digest || !store.holds(previous, &path, &job.roots) {
         return None;
     }
-    let mut skip = vec![false; manifest.outputs.len()];
+    let mut skip = if omitted.is_empty() {
+        vec![false; manifest.outputs.len()]
+    } else {
+        if omitted.len() != manifest.outputs.len() || omitted[index] {
+            return None;
+        }
+        omitted.to_vec()
+    };
     skip[index] = true;
     if store
         .holds_all_parallel(&manifest.outputs, &skip, &job.roots)
@@ -1688,6 +1701,28 @@ fn switch_compiler_cache(
     {
         return None;
     }
+    Some(ActiveCompilerCache {
+        index,
+        current: previous.clone(),
+        dir,
+    })
+}
+
+/// Restore just the compiler cache of this exact selection. The only
+/// allowed difference is the copy another recorded Cargo invocation
+/// just put here. Recheck every other output before changing anything.
+fn switch_compiler_cache(
+    job: &Job,
+    store: &mut Store,
+    manifest: &Manifest,
+    failure: crate::cas::OutputMismatch,
+    locks: &crate::target_lock::CargoLocks,
+) -> Option<(u64, Duration)> {
+    let ActiveCompilerCache { index, dir, .. } =
+        active_compiler_cache(job, store, manifest, failure, &[], locks)?;
+    let out = &manifest.outputs[index];
+    let target = job.roots.path(roots::TARGET)?;
+    let path = dir.anchored().join(&out.path);
     let started = Instant::now();
     if !store
         .materialize_raw_object(&out.digest, out.size, out.mode, &path)
@@ -5867,6 +5902,25 @@ fn continue_checked(
     } else {
         store.holds_all_parallel(&manifest.outputs, &outputs.leave, &job.roots)
     };
+    // After a compiler-only edit Cargo is going to run. Leave the
+    // current cache in place and let Cargo decide whether to update it.
+    // No script or compiler may depend on either version. Other changed
+    // files must already be due to be remade by this selection.
+    let mut active = None;
+    if let Some(failure) = mismatch
+        && reuse == Reuse::Same
+        && existing.is_empty()
+        && elsewhere.is_none()
+        && !differences.is_empty()
+        && replanned.is_empty()
+        && missing.is_empty()
+        && outputs.compilers_only(manifest)
+        && let Some(verified) =
+            active_compiler_cache(job, store, manifest, failure, &outputs.leave, &cargo_locks)
+    {
+        active = Some((verified.index, verified.current));
+        mismatch = None;
+    }
     if let Some(failure) = mismatch
         && !existing.is_empty()
         && !other
@@ -6078,6 +6132,16 @@ fn continue_checked(
     }
     if other {
         owed.fill(false);
+    }
+    if let Some((index, current)) = active {
+        // This starting point combines two records. It cannot authorize
+        // a direct launch bound to the original record.
+        manifest.verified_key = None;
+        manifest.outputs[index] = current;
+        log(
+            job.name(),
+            "verified the active Cargo compiler cache after an edit",
+        );
     }
     Ok(Start {
         preserved_programs,

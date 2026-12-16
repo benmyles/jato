@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.200
+
+Cargo asks rustc different questions for Clippy. When an edit followed a switch, the new compiler cache could send every library back through fingerprint checks. Recognize the exact file from the last recorded selection, verify both ownership records and all retained outputs under the profile locks, then leave it in place for Cargo. Discard the old direct launch authorization. A manual cache change or a script that reads the file remains a reason to decline.
+
+Alternated optimized builds in the 12-library loop project with 12 program edits and 12 library edits per version. For each edit ran check, Clippy with all targets and no dependencies, build, and quiet run. Verified each binary and output. On a 64-thread x86-64 EPYC 9354, Linux 7.3.4, Btrfs, Rust 1.100.1, dev, two jobs, load 21.5 to 22.9, median time for the four commands fell from 621 to 513 ms after a program edit and from 704 to 604 ms after a library edit. The run took about 11 ms in each case.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 476 unit tests, 557 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.199
 
 At 512 inputs a parallel comparison could discard the current digest of a changed file that Cargo only probed. A continued build then inherited the old digest, causing a second miss. Carry the verified digest with the difference, in its original namespace. Use it for in-place edits, partial restores and target seeding. No extra file read or full path table is needed.
