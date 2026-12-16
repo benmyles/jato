@@ -2296,6 +2296,61 @@ fn is_inside_cargo_target_dir(
 
 // ---- recording CheckPlan from observed workspace unit compilation ----------
 
+/// A restored profile may share its workspace slot with another profile.
+/// Check sources before copying a plan or letting it displace a contender.
+/// When a lone plan is already present, the normal checks at diagnostic
+/// time suffice. This comparison never authorizes running a plan.
+fn restored_plans_to_adopt<'a>(
+    store: &Store,
+    work: &Path,
+    git_dir: &Path,
+    alias: Option<Digest>,
+    now: u64,
+    restored_rmetas: impl IntoIterator<Item = (&'a PathBuf, &'a Digest)>,
+    mut eligible: impl FnMut(&CheckPlan) -> bool,
+) -> Vec<([u8; 50], CheckPlan)> {
+    let mut best: HashMap<[u8; 50], (CheckPlan, bool)> = HashMap::new();
+    // O(1) point lookup per restored `.rmeta` via `SCOPE_REPO_BY_RMETA` —
+    // replaces the multi-second full `SCOPE_REPO` scan and never loses plans to
+    // variant-cap eviction.
+    for (rmeta_rel, expected_rmeta) in restored_rmetas {
+        for is_clippy in [false, true] {
+            let rk = artifact_key(git_dir, is_clippy, expected_rmeta, rmeta_rel);
+            let Some(blob) = store.get_check_plan(&rk) else {
+                continue;
+            };
+            let Some(plan) = CheckPlan::decode_for_rmeta(&blob, is_clippy, *expected_rmeta) else {
+                continue;
+            };
+            if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
+                continue;
+            }
+            if plan.artifact_path() != *rmeta_rel {
+                continue;
+            }
+            if plan.target_alias != alias {
+                continue;
+            }
+            let key = plan_ws_key_v2(work, is_clippy, &plan.plan_key_hash());
+            let prior = best.get(&key);
+            if let Some((prev, present)) = prior
+                && prev.plan_rank() >= plan.plan_rank()
+                && (!*present || eligible(prev))
+            {
+                continue;
+            }
+            let present = store.has_check_plan(&key, &blob);
+            if (prior.is_some() || !present) && !eligible(&plan) {
+                continue;
+            }
+            best.insert(key, (plan, present));
+        }
+    }
+    best.into_iter()
+        .filter_map(|(key, (plan, present))| (!present).then_some((key, plan)))
+        .collect()
+}
+
 /// After a `Scope::Build` whole-build restore (full `build_hit`, `build_near`,
 /// `continue_from_cached`, or `seed_from`) places or keeps `.rmeta` files in
 /// `TARGET` without running `rustc`, adopt the matching `SCOPE_REPO`
@@ -2336,61 +2391,29 @@ pub fn adopt_plans_after_whole_build_restore(
     let now = now_secs();
     let stamps = store.stamps();
     let empty_bufs = BTreeMap::new();
-    let mut best: HashMap<(bool, [u8; 16]), CheckPlan> = HashMap::new();
     let mut shared = SharedGuards::on_disk();
-    // O(1) point lookup per restored `.rmeta` via `SCOPE_REPO_BY_RMETA` —
-    // replaces the multi-second full `SCOPE_REPO` scan and never loses plans to
-    // variant-cap eviction.
-    for (rmeta_rel, expected_rmeta) in &restored_rmetas {
-        for is_clippy in [false, true] {
-            let rk = artifact_key(&git_dir, is_clippy, expected_rmeta, rmeta_rel);
-            let Some(blob) = store.get_check_plan(&rk) else {
-                continue;
-            };
-            let Some(plan) = CheckPlan::decode_for_rmeta(&blob, is_clippy, *expected_rmeta) else {
-                continue;
-            };
-            if now.saturating_sub(plan.recorded_at_secs) > PLAN_MAX_AGE_SECS {
-                continue;
-            }
-            if plan.profile_deps_rel.join(&plan.produced_rmeta_name) != *rmeta_rel {
-                continue;
-            }
-            if !canon_work.join(&plan.crate_root).is_file()
-                || !canon_work.join(&plan.package_manifest).is_file()
-            {
-                continue;
-            }
-            if plan.target_alias != job.roots.target.as_ref().and_then(Root::alias_key)
-                || plan_guard_failure(&plan, &canon_work, stamps, true, Some(&mut shared)).is_some()
-            {
-                continue;
-            }
-            if plan_sources_changed_cached(
-                &plan,
-                &canon_work,
-                stamps,
-                &empty_bufs,
-                &mut shared.sources,
-            ) {
-                continue;
-            }
-            let pkey = (plan.is_clippy, plan.plan_key_hash());
-            let rank = plan.plan_rank();
-            match best.get(&pkey) {
-                Some(prev) if prev.plan_rank() >= rank => {}
-                _ => {
-                    best.insert(pkey, plan);
-                }
-            }
-        }
-    }
-    if best.is_empty() {
-        return;
-    }
-    let mut encoded_pairs: Vec<([u8; 50], Vec<u8>)> = Vec::with_capacity(best.len());
-    for ((is_clippy, pkey), mut plan) in best {
-        let ws_key = plan_ws_key_v2(&canon_work, is_clippy, &pkey);
+    let best = restored_plans_to_adopt(
+        store,
+        &canon_work,
+        &git_dir,
+        job.roots.target.as_ref().and_then(Root::alias_key),
+        now,
+        &restored_rmetas,
+        |plan| {
+            canon_work.join(&plan.crate_root).is_file()
+                && canon_work.join(&plan.package_manifest).is_file()
+                && plan_guard_failure(plan, &canon_work, stamps, true, Some(&mut shared)).is_none()
+                && !plan_sources_changed_cached(
+                    plan,
+                    &canon_work,
+                    stamps,
+                    &empty_bufs,
+                    &mut shared.sources,
+                )
+        },
+    );
+    let mut encoded_pairs = Vec::new();
+    for (ws_key, mut plan) in best {
         if let Some(existing) = store
             .get_check_plan(&ws_key)
             .and_then(|b| CheckPlan::decode_indexed(&b, &ws_key, &canon_work))
@@ -12692,6 +12715,60 @@ mod tests {
             pinned: false,
             marker: Default::default(),
         }
+    }
+
+    #[test]
+    fn identical_workspace_plans_need_no_copy_but_must_qualify_against_competitors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let git = ws.join(".git");
+        let store = Store::open_at(ws.join("cache")).unwrap();
+        let mut local = example_plan(ws);
+        let first = [1; 32];
+        local.produced_rmeta_digest = Some(first);
+        let mut other = local.clone();
+        other.profile_deps_rel = "release/deps".into();
+        other.is_metadata_only = false;
+        let second = [2; 32];
+        other.produced_rmeta_digest = Some(second);
+        let key = plan_ws_key_v2(ws, false, &local.plan_key_hash());
+        assert_eq!(local.plan_key_hash(), other.plan_key_hash());
+        assert!(local.plan_rank() > other.plan_rank());
+        let a = local.encode().unwrap();
+        let b = other.encode().unwrap();
+        store.put_check_plans(&[
+            (&local.artifact_key(&git, &first), &a),
+            (&other.artifact_key(&git, &second), &b),
+            (&key, &a),
+        ]);
+        let debug = local.artifact_path();
+        let release = other.artifact_path();
+        let x = (&debug, &first);
+        let y = (&release, &second);
+        let now = now_secs();
+        let same = restored_plans_to_adopt(&store, ws, &git, None, now, [x], |_| {
+            panic!("the local copy is already identical")
+        });
+        assert!(same.is_empty());
+        for pair in [[x, y], [y, x]] {
+            let best = restored_plans_to_adopt(&store, ws, &git, None, now, pair, |_| true);
+            assert!(best.is_empty(), "the valid local plan wins");
+            let fallback = restored_plans_to_adopt(&store, ws, &git, None, now, pair, |p| {
+                p.produced_rmeta_digest == Some(second)
+            });
+            assert_eq!(fallback.len(), 1);
+            assert_eq!(fallback[0].0, key);
+            assert_eq!(fallback[0].1.artifact_path(), release);
+        }
+        // An entry that shares the slot but differs even in its recorded
+        // time must still go through the complete adoption checks.
+        local.recorded_at_secs -= 1;
+        store.put_check_plans(&[(&key, &local.encode().unwrap())]);
+        assert!(restored_plans_to_adopt(&store, ws, &git, None, now, [x], |_| false).is_empty());
+        assert_eq!(
+            restored_plans_to_adopt(&store, ws, &git, None, now, [x], |_| true).len(),
+            1
+        );
     }
 
     #[test]

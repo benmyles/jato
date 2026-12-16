@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.170
+
+On a leaf edit, the restore path checked the same sources twice for plans that were already in the workspace index. Compare serialized plans under their full workspace keys. A byte match can skip copying. If two profiles compete for the same slot, the winner still has to pass its guards. Tested both orders with a current and a stale local plan.
+
+Alternated optimized builds in four rounds with the order reversed each round, 44 distinct edits per version. A Git workspace with 138 libraries and a binary used one warm private target and cache, four jobs, dev without debug info or incremental compilation, rustc 1.100.1, Linux 7.3.4 on Btrfs, 64 logical EPYC 9354 CPUs, load 36–38. Verified the program after each edit. Median plan time fell from 20 to 9 ms. Total medians were 624 and 616 ms, with one round slower.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 449 unit tests, 513 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.169
 
 Over 867 seconds on a shared cache, 126 steady syncs accounted for 60.7 of 69.7 seconds holding the writer. A supervisor can now return a committed compiler result or diagnostic plan to Cargo while a single worker finishes the scheduled sync. Hand the worker the existing lock and join it before reporting final timings. A test pauses the worker and checks that a reader can see the row while a second writer waits. Retries, forced syncs and removals finish inline.

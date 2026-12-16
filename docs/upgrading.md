@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Diagnostic plans after edits in 0.22.170
+
+When a build keeps a library after an edit, Jato can skip copying its diagnostic plan if the workspace already has the identical record. Direct checks still verify their inputs. Existing caches and targets carry over.
+
 ## Steady index sync in 0.22.169
 
 A compiler can finish once its result is committed while a supervisor worker completes a scheduled index sync. The worker retains the writer lock. Other writers can still wait for that sync. Use `jato stats` to see how many syncs ran on a worker. Set `JATO_ASYNC_RECORD=0` to keep this work inline alongside compiler recording. Existing caches and targets need no changes.

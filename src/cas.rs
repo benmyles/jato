@@ -2975,6 +2975,13 @@ impl Store {
             .map(<[u8]>::to_vec)
     }
 
+    /// Compare the serialized plan while its index page is still pinned.
+    pub fn has_check_plan(&self, key: &[u8], encoded: &[u8]) -> bool {
+        self.env
+            .begin_ro()
+            .is_ok_and(|ro| ro.get(self.tables.check_plans, key).ok().flatten() == Some(encoded))
+    }
+
     /// A prefix probe needs only the first key, even if there are
     /// thousands of plans for the next workspace in the index.
     pub fn has_check_plan_prefix(&self, prefix: &[u8]) -> bool {

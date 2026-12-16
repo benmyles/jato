@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Skip copying identical workspace plans on a restore. Test competing profiles with obsolete and current plans in both orders.
+- [ ] Measure how much of the remaining plan time goes to decoding arguments and transitive dependencies on large workspaces.
+
 - [x] Let Cargo continue after a unit commits while keeping the index writer through scheduled sync. Check visibility, contention, retries and shutdown.
 - [ ] Compare the time from compiler exit to the next compiler start under sustained index writes. Include the wait shifted to other writers and the last recorder.
 - [ ] Reserve more counter space before adding another shared metric. Keep every existing slot and the stamp buckets at their current offsets.
