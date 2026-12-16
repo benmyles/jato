@@ -4,39 +4,45 @@ permissions:
   contents: read
 jobs:
   test:
+    name: test (${{ matrix.suite }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        rust: [stable, "1.89.0"]
+        include:
+          - { suite: stable, rust: stable }
+          - { suite: "1.89.0", rust: "1.89.0" }
+          - { suite: kernel, rust: stable }
+          - { suite: packed, rust: stable }
     steps:
       - uses: actions/checkout@v6
       - name: Test global skill installation
-        if: matrix.rust == 'stable'
+        if: matrix.suite == 'stable'
         run: python3 tests/install_skill.py
       - name: Install toolchain
         run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
       - name: Check concurrent builds and benchmark edits
-        if: matrix.rust == 'stable'
+        if: matrix.suite == 'stable'
         run: |
           python3 tests/benchmark_edits.py
           python3 tests/benchmark_concurrent.py
       - name: Check formatting and lints
-        if: matrix.rust == 'stable'
+        if: matrix.suite == 'stable'
         run: |
           rustup component add rustfmt --toolchain stable
           cargo +stable fmt --check
           cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Test
+        if: matrix.suite == 'stable' || matrix.suite == '1.89.0'
         run: cargo +${{ matrix.rust }} test --locked
       - name: Test with every file call reported by the kernel
-        if: matrix.rust == 'stable'
+        if: matrix.suite == 'kernel'
         run: JATO_NOTES=0 cargo +stable test --locked --test cargo
       - name: Test with packed storage
-        if: matrix.rust == 'stable'
+        if: matrix.suite == 'packed'
         run: JATO_STORAGE=packed cargo +stable test --locked --test cargo
       - name: Test with upstream mold and the pinned nightly
-        if: matrix.rust == 'stable'
+        if: matrix.suite == 'stable'
         run: |
           archive="$RUNNER_TEMP/mold.tar.gz"
           curl -fsSL --retry 3 https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o "$archive"

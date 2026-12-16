@@ -1948,9 +1948,8 @@ impl Manifest {
                                 })
                                 .contains(input.path.as_path())
                                 && roots.join(input.root, &input.path).is_some_and(|path| {
-                                    path.symlink_metadata()
-                                        .is_ok_and(|m| m.is_file() && m.nlink() == 1)
-                                        && path.canonicalize().is_ok_and(|real| real == path)
+                                    crate::target_cleanup::link_free_metadata(&path)
+                                        .is_some_and(|m| m.is_file() && m.nlink() == 1)
                                 })
                         }
                         _ => false,

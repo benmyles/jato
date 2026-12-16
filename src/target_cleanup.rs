@@ -14,6 +14,30 @@ const DIRECTORY: i32 = libc::O_DIRECTORY | libc::O_PATH;
 #[cfg(not(target_os = "linux"))]
 const DIRECTORY: i32 = libc::O_DIRECTORY | libc::O_RDONLY;
 
+/// Check every component without asking realpath to readlink each
+/// prefix of a long target name. No bytes are read and a special file
+/// (in particular a pipe) is never opened for I/O.
+pub(crate) fn link_free_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        if path.is_absolute()
+            && !path.components().any(|c| c == Component::ParentDir)
+            && let Ok(fd) = openat2(
+                CWD,
+                path,
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+        {
+            return File::from(fd).metadata().ok();
+        }
+    }
+    let meta = path.symlink_metadata().ok()?;
+    (path.canonicalize().ok()? == path).then_some(meta)
+}
+
 /// A directory below the target can be replaced with a link after the
 /// build. Check each existing parent once, from the root down. A missing
 /// suffix can be created at restore. The target itself can be a symlink.
@@ -307,6 +331,28 @@ impl Directory {
             Err(io::Error::last_os_error())
         }
     }
+}
+
+#[test]
+fn generated_metadata_checks_both_the_leaf_and_its_parents() -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let parent = dir.join("headers");
+    std::fs::create_dir(&parent)?;
+    let header = parent.join("header.h");
+    std::fs::write(&header, b"one")?;
+    let seen = link_free_metadata(&header).unwrap();
+    assert_eq!(seen.ino(), header.metadata()?.ino());
+    assert_eq!(seen.len(), 3);
+    assert!(link_free_metadata(&parent).is_some_and(|m| m.is_dir()));
+    assert!(link_free_metadata(&parent.join("missing")).is_none());
+    assert!(link_free_metadata(&parent.join("../headers/header.h")).is_none());
+    symlink("header.h", parent.join("alias.h"))?;
+    assert!(link_free_metadata(&parent.join("alias.h")).is_none());
+    symlink("headers", dir.join("alias"))?;
+    assert!(link_free_metadata(&dir.join("alias/header.h")).is_none());
+    Ok(())
 }
 
 #[test]

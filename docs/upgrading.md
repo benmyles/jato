@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Repeating builds after edits in 0.22.182
+
+Editing a Rust file used to cost a second Cargo pass on the next unchanged build if a script had checked for a file before writing it. Jato can now retain Cargo’s earlier confirmation of the script’s result when it recompiles the edited Rust code. The first confirmation still goes through Cargo. The cache format and settings are unchanged. Where the kernel supports it, Jato also checks generated files with one non-following path lookup. The canonical path check remains available elsewhere.
+
 ## Recording large input sets in 0.22.181
 
 The cache format and recorded path order are unchanged. Existing builds and compiler records remain usable. Temporary sort keys are bounded and used only during recording. After an edit Jato sizes the input tables from the earlier build and checks short name searches only at possible depths.

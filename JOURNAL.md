@@ -1,5 +1,21 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.182
+
+A repeat after each Rust edit asked Cargo to accept the same assembler outputs again. Preserve the earlier confirmation only for the current command in its intact target. Check the old record and its exact set of paths under the profile locks. After Cargo runs, compare the scripts and their input and output records, run markers and removals. A script run, a replan or a new target still needs its own verification.
+
+Ran 24 rounds with the optimized binaries and plain Cargo concurrently in three independent Git clones, with private caches and targets and three jobs each. The dev build used aws-lc-sys 0.47.0, debuginfo, no incremental compilation, nightly Rust 1.102.0 (5f4effd57), Linux 7.3.4, Btrfs, EPYC 9354, 64 logical CPUs, load 16.5–18. Checked the executable after every library edit and every repeat. Median first repeat fell from 129 ms to 35 ms, with 24 hits in place of 24 Cargo passes. Plain Cargo took 21 ms. Edited builds took 281, 282 and 105 ms respectively. Editing still has substantial observation and recording costs.
+
+Checking a generated header could require a readlink call for each component of its absolute path. On Linux, openat2 with O_PATH and RESOLVE_NO_SYMLINKS lets the kernel check the path and return a descriptor for metadata. Keep the canonical path comparison as a fallback. Tested links at the file and above it, missing files, parent components and a configured target link.
+
+Compared the main lookup change in three Git checkouts at once, checking every executable after an edit and after the first repeat. Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs, nightly Rust 1.102.0 (5f4effd57), dev profile with debug info, incremental off, three Cargo jobs per checkout. With aws-lc-sys 0.47.0 over 28 rounds at load 43–49, median repeat times were 41 ms before, 31 ms after and 25 ms for plain Cargo. Edited builds took 356, 348 and 139 ms. With 2,048 generated headers over 16 rounds at load 39–42, repeats took 108, 45 and 20 ms and edits took 400, 330 and 131 ms. Extended the same check to nested directories and script confirmation.
+
+Checked the 81-package Git history against separate builds. All 827 files agreed after the backdated source edit, the change to the script’s input and the manifest change, accounting for mount paths and dependency order. Checked compiler reuse and reversed command order in a separate checkout.
+
+The previous stable CI job ran the default suite, the kernel observer and packed storage in sequence. Those three steps took about 29 minutes. Run the two alternate configurations alongside the default suite on independent Linux runners. The commands and release prerequisites stay the same. This adds two toolchain setups and two test binary builds.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 465 unit tests, 530 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.181
 
 A recording walked shared path components on each comparison, built Git prefixes for unrelated names and split some paths at their roots four times. Carry the original root and suffix through both passes. Use a stable component key for 128 to 65,536 observations within 4 MiB of path bytes. Test the exact order against Rust paths, including equivalent spellings, dot components, non-UTF-8 names and fallback sorting.

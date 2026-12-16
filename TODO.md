@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [ ] Profile remaining recording costs after a Rust edit. Compare a library with generated headers against one with an empty script.
+- [x] Verify a retained script after compiler edits, including a preexisting generated file and a backdated script input. Compare first repeats on a real native dependency.
+- [x] Measure the cost of checking large generated trees when no inputs changed. Separate validation of script outputs from Cargo startup and compiler work.
+
 - [x] Verify successive replacements of a native output across a mix of immediate writes and settled timestamps. Check both script cache settings, link count, mode and read budget.
 - [ ] Count the bytes and time spent taking these snapshots during large native builds on filesystems with coarse timestamps.
 

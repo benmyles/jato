@@ -4833,6 +4833,82 @@ fn alternating_clippy_keeps_confirmed_script_outputs() {
 }
 
 #[test]
+fn a_compiler_edit_can_keep_the_same_confirmed_script_run() {
+    if !observes() {
+        return;
+    }
+    for verb in ["build", "check"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"fn main() {
+    use std::{env,fs,path::PathBuf};
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("probe");
+    let saw = out.exists();
+    fs::write(&out,"fixed").unwrap();
+    let data = fs::read_to_string("data").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=data");
+    println!("cargo:rustc-env=ANSWER={saw}/{data}");
+    println!("cargo:warning=saw {saw}/{data}");
+}"#,
+        );
+        let data = p.root.join("data");
+        write(&data, "first");
+        let log = p.temp.path().join("confirm.log");
+        let target = p.root.join("target");
+        let edit = |n| {
+            let file = p.root.join("src/main.rs");
+            write(
+                &file,
+                &format!(r#"fn main(){{print!("{{}}/{n}",env!("ANSWER"));}}"#),
+            );
+            make_old(&file);
+        };
+        let run = |answer: &str, n| {
+            let output = success(p.command().env("JATO_LOG", &log).args([verb, "-p", "app"]));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(&format!("saw {answer}")),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if verb == "build" {
+                assert_eq!(
+                    success(&mut Command::new(target.join("debug/app"))).stdout,
+                    format!("{answer}/{n}").as_bytes()
+                );
+            }
+        };
+        edit(1);
+        run("false/first", 1);
+        run("false/first", 1);
+        run("false/first", 1);
+        let hits = p.count("build_hit");
+        assert_eq!(hits, 1, "{}", fs::read_to_string(&log).unwrap());
+        for n in [2, 3] {
+            edit(n);
+            run("false/first", n);
+            run("false/first", n);
+            assert_eq!(
+                p.count("build_hit"),
+                hits + n - 1,
+                "{}",
+                fs::read_to_string(&log).unwrap()
+            );
+        }
+        // Recompiling a consumer cannot validate a new script input.
+        edit(4);
+        write(&data, "second");
+        make_old(&data);
+        run("true/second", 4);
+        assert_eq!(p.count("build_hit"), hits + 2);
+        // A proof for a retained script is never a restoration rule.
+        p.clean();
+        run("false/second", 4);
+    }
+}
+
+#[test]
 fn cargo_can_confirm_an_applied_script_for_the_same_intact_target() {
     if !observes() {
         return;

@@ -91,7 +91,8 @@ const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v15";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
-// Bind the selected package layout, upstream manifests, workspace\n// discovery and the binary files that Cargo selected for this test.
+// Bind the selected package layout, upstream manifests, workspace
+// discovery and the binary files that Cargo selected for this test.
 pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v20";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
@@ -3428,8 +3429,8 @@ pub struct Start {
     /// sitting in the target directory (so compiled crates should also mark
     /// their edit window timestamps).
     pub in_place: bool,
-    /// The precise initial absences witnessed under the Cargo locks.
-    applied_paths: Option<Digest>,
+    /// What the next Cargo pass can confirm about the live script outputs.
+    applied_paths: Option<ScriptConfirmation>,
     /// How long the build took that this one starts from.
     cost_ms: u64,
 }
@@ -4828,6 +4829,33 @@ fn needs_script_outputs(manifest: &Manifest) -> bool {
     })
 }
 
+/// A first confirmation needs an unchanged Cargo pass. After a
+/// compiler edit Cargo can retain an earlier confirmation, but only
+/// for the same scripts in the same intact target.
+enum ScriptConfirmation {
+    Unchanged(Digest),
+    FromPreviousBuild(Digest),
+}
+
+fn same_script_runs(before: &Manifest, after: &Manifest) -> bool {
+    before.removed == after.removed
+        && before.scripts.len() == after.scripts.len()
+        && before.scripts.iter().zip(&after.scripts).all(|(old, new)| {
+            before.outputs[old.program as usize] == after.outputs[new.program as usize]
+                && old
+                    .inputs
+                    .iter()
+                    .map(|i| &before.inputs[*i as usize])
+                    .eq(new.inputs.iter().map(|i| &after.inputs[*i as usize]))
+                && old
+                    .outputs
+                    .iter()
+                    .map(|i| &before.outputs[*i as usize])
+                    .eq(new.outputs.iter().map(|i| &after.outputs[*i as usize]))
+        })
+        && script_run_markers(&before.outputs) == script_run_markers(&after.outputs)
+}
+
 /// Bind an observed continuation to this checkout, target and exact set
 /// of paths. The manifest alone describes a build from scratch.
 fn script_paths_stamp(
@@ -5001,9 +5029,8 @@ fn existing_nested_roots(
                 continue;
             }
             let path = target.join(dir);
-            if let Ok(meta) = path.symlink_metadata()
+            if let Some(meta) = crate::target_cleanup::link_free_metadata(&path)
                 && meta.is_dir()
-                && path.canonicalize().is_ok_and(|real| real == path)
                 && *verified.get_or_insert_with(|| {
                     store.holds(marker, &target.join(&marker.path), &job.roots)
                 })
@@ -5121,9 +5148,17 @@ fn existing_script_paths(
                 continue;
             };
             let path = target.join(&input.path);
-            let Ok(meta) = path.symlink_metadata() else {
-                continue;
+            // The inner profiles are locked. As before, consecutive
+            // files in the same inner directory need only check the
+            // final component, without following it.
+            let same_parent =
+                inner && file.is_some() && path.parent() == Some(checked_parent.as_path());
+            let meta = if same_parent {
+                path.symlink_metadata().ok()
+            } else {
+                crate::target_cleanup::link_free_metadata(&path)
             };
+            let Some(meta) = meta else { continue };
             if (!meta.is_file() && !meta.is_dir())
                 || file.is_some() != meta.is_file()
                 // The enclosing script can own both writes. When Cargo
@@ -5157,30 +5192,22 @@ fn existing_script_paths(
             {
                 continue;
             }
-            // Thousands of generated headers can share a directory.
-            // The inner profiles are locked. Each file above passed a
-            // non-following metadata check, and we check all parents
-            // again before accepting a live build.
-            let same_parent =
-                inner && meta.is_file() && path.parent() == Some(checked_parent.as_path());
-            if same_parent || path.canonicalize().is_ok_and(|real| real == path) {
-                if inner
-                    && meta.is_file()
-                    && !same_parent
-                    && let Some(parent) = path.parent()
-                {
-                    checked_parent = parent.to_owned();
-                }
-                // For a file, Absent accepts the manifest's own exact
-                // output. The live check also requires every file on disk.
-                let live = if meta.is_dir() {
-                    State::directory(None, observe::file_mode(&meta))
-                } else {
-                    State::Absent
-                };
-                let state = &mut manifest.inputs[index as usize].state;
-                existing.push((index as usize, std::mem::replace(state, live)));
+            if inner
+                && meta.is_file()
+                && !same_parent
+                && let Some(parent) = path.parent()
+            {
+                checked_parent = parent.to_owned();
             }
+            // For a file, Absent accepts the manifest's own exact
+            // output. The live check also requires every file on disk.
+            let live = if meta.is_dir() {
+                State::directory(None, observe::file_mode(&meta))
+            } else {
+                State::Absent
+            };
+            let state = &mut manifest.inputs[index as usize].state;
+            existing.push((index as usize, std::mem::replace(state, live)));
         }
     }
     existing
@@ -5514,7 +5541,21 @@ fn continue_checked(
         rerun,
     } = outputs;
     let applied_paths = if !other && differences.is_empty() && !leave.iter().any(|&skip| skip) {
-        script_paths_stamp(&job.roots, manifest, existing)
+        script_paths_stamp(&job.roots, manifest, existing).map(ScriptConfirmation::Unchanged)
+    } else if !other
+        && !existing.is_empty()
+        && !differences.is_empty()
+        && replanned.is_empty()
+        && rerun.is_empty()
+        && elsewhere.is_none()
+        && inputs_hold
+        && mismatch.is_none()
+        && let Some(key) = manifest.verified_key
+        && current_script_candidate(job, &job.recipe(), &key)
+        && let Some(stamp) = crate::direct_exec::applied_paths(store, manifest)
+        && Some(stamp) == script_paths_stamp(&job.roots, manifest, existing)
+    {
+        Some(ScriptConfirmation::FromPreviousBuild(stamp))
     } else {
         None
     };
@@ -10233,11 +10274,22 @@ fn record(
         } else {
             None
         };
-        // Only a real, unchanged Cargo pass that ran no scripts or
-        // compilations can witness paths left by an earlier build.
+        // Never transfer a confirmation across a script run. Recheck
+        // the complete script records after mapping the new outputs.
         let applied_paths = parts
-            .filter(|p| p.units.is_empty() && p.scripted.is_empty() && report.programs.is_empty())
-            .and_then(|p| p.start.as_ref()?.applied_paths);
+            .filter(|p| p.scripted.is_empty() && report.programs.is_empty())
+            .and_then(|p| {
+                let start = p.start.as_ref()?;
+                match start.applied_paths.as_ref()? {
+                    ScriptConfirmation::Unchanged(stamp) if p.units.is_empty() => Some(*stamp),
+                    ScriptConfirmation::FromPreviousBuild(stamp)
+                        if same_script_runs(&start.manifest, &manifest) =>
+                    {
+                        Some(*stamp)
+                    }
+                    _ => None,
+                }
+            });
         exec =
             crate::direct_exec::prepare(parts.and_then(|p| p.ready_exec.as_ref()), applied_paths);
         RecordIndex::Build {
@@ -12989,6 +13041,65 @@ mod tests {
             outputs: vec![],
         });
         assert!(!private_script_inputs(&m)[0]);
+    }
+
+    #[test]
+    fn a_script_confirmation_compares_records_across_index_changes() {
+        let output = |name: &str| Output {
+            root: roots::TARGET,
+            path: Path::new("debug/build/sample/0123456789abcdef").join(name),
+            digest: [1; 32],
+            size: 1,
+            mode: 0o644,
+            encoding: Encoding::Raw,
+        };
+        let old = Manifest {
+            scripts: vec![Script {
+                program: 0,
+                inputs: vec![0],
+                outputs: vec![1],
+            }],
+            inputs: vec![Input {
+                root: roots::TARGET,
+                path: output("out/file").path,
+                link: None,
+                state: State::RequiresAbsence,
+            }],
+            outputs: vec![
+                output("build-script-build"),
+                output("out/file"),
+                output("fingerprint/run-build-script-build-script-main"),
+            ],
+            ..Manifest::default()
+        };
+        let mut edited = old.clone();
+        // The consumer added another input and another output.
+        edited.inputs.insert(
+            0,
+            Input {
+                root: roots::WORK,
+                path: "src/api.rs".into(),
+                link: None,
+                state: State::File([3; 32], 0o644, 1),
+            },
+        );
+        edited.outputs.insert(0, output("new"));
+        edited.scripts[0] = Script {
+            program: 1,
+            inputs: vec![1],
+            outputs: vec![2],
+        };
+        assert!(same_script_runs(&old, &edited));
+        for i in [1, 2, 3] {
+            let mut changed = edited.clone();
+            changed.outputs[i].digest = [9; 32];
+            assert!(!same_script_runs(&old, &changed));
+        }
+        let mut removed = edited.clone();
+        removed.removed.push((roots::TARGET, "old".into()));
+        assert!(!same_script_runs(&old, &removed));
+        edited.inputs[1].state = State::File([1; 32], 0o644, 1);
+        assert!(!same_script_runs(&old, &edited));
     }
 
     #[test]
