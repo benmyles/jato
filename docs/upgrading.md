@@ -6,6 +6,8 @@ A focused integration test could run a different binary after changing dependenc
 
 Existing targets, compiler records and build plans remain usable. There is no new setting. The recorder can request earlier writeback of a linked program on a filesystem that supports cloning. If the request fails, the usual checks and file copy still apply.
 
+On filesystems where two writes can have the same timestamp, a build script that repeatedly replaced an object could prevent the build from being cached. Jato now checks the object just before replacement. The existing 16 MiB file and 32 MiB build limits still apply. A tool that read and changed the old bytes still runs again.
+
 ## Native tools and focused tests in 0.22.179
 
 A compiler or assembler that checked its destination before overwriting it could get the answer from its first run again, even after the file appeared. A build script could then use the wrong answer. Repeat affected builds with this release. Jato relearns native tool results, script results, whole builds and direct plans. Keep the target and Rust compiler cache in place. Ordinary Rust compilations remain eligible for reuse.

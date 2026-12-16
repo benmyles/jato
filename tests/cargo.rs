@@ -10735,8 +10735,8 @@ fn repeated_tools_can_replace_an_object_they_made_during_the_build() {
             r#"use std::{env,path::PathBuf,process::Command};
 fn main(){
     let obj=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("flag_check");
-    // The assembler can stat and unlink the previous output. Also
-    // exercise a cache hit between two fresh compiler calls.
+    // The assembler can stat and unlink the previous output. The
+    // repeated command now sees a different object from its first run.
     for mode in ["-DMODE=1","-DMODE=2","-DMODE=1","-DMODE=3"] {
         assert!(Command::new("cc").arg(mode).args(["-c","tiny.c","-o"]).arg(&obj)
             .status().unwrap().success());
@@ -10887,8 +10887,7 @@ fn main() {
     let mut labels = Vec::new();
     for attempt in 0..3 {
         if attempt == 1 {
-            // Give the first output a stable stamp on coarse clocks
-            // when the test also checks the number of stored records.
+            // Exercise both settled and immediate replacements.
             if SETTLE { std::thread::sleep(std::time::Duration::from_millis(60)); }
             let error = std::fs::read_link(out.join("flag_check")).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -10932,11 +10931,8 @@ fn main() {
                 b"no/yes/yes\n",
                 "inside={inside}, scripts={scripts}, settle={settle}"
             );
-            // With an immediate second call a coarse clock can force
-            // both replacements to run. The answers must still agree.
-            if !settle {
-                continue;
-            }
+            // Even a fresh output on a coarse clock can be checked
+            // using the snapshot taken just before replacement.
             assert_eq!(p.count("tool_stored"), 2, "{}", p.stats());
             assert_eq!(p.count("tool_hit"), 1, "{}", p.stats());
             assert_eq!(p.count("build_stored"), 1, "{}", p.stats());

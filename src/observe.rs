@@ -154,6 +154,11 @@ pub struct Access {
     /// What the path led to the first time the command used it.
     pub kind: Kind,
     pub stamp: Option<Stamp>,
+    /// Only the supervisor takes this snapshot, at the first replacement
+    /// after probing a file on a coarse clock. Keep even a failed attempt
+    /// local to this observation. A later lookup by stamp could find the
+    /// replacement instead. Box this rare case to keep Access small.
+    pub(crate) probe_snapshot: Option<Box<Option<Digest>>>,
     /// How many names the file had then.
     pub links: u64,
     /// Permission bits of the referent on first observation.
@@ -457,6 +462,24 @@ impl Access {
             whole.nested_cargo = false;
         }
         if !own {
+            // A script can stat the file first and its child can take
+            // the snapshot just before replacement. Keep that attempt,
+            // including failure, with the earliest probe. A different
+            // predecessor or overlapping writes give no such proof.
+            if let Some(mut snapshot) = later.probe_snapshot {
+                if whole.written
+                    || whole.removed
+                    || whole.probe_snapshot.is_some()
+                    || whole.kind != later.kind
+                    || whole.stamp != later.stamp
+                    || whole.mode != later.mode
+                    || whole.links != later.links
+                    || whole.link != later.link
+                {
+                    *snapshot = None;
+                }
+                whole.probe_snapshot = Some(snapshot);
+            }
             whole.replaced_alone = false;
             whole.nested_cargo = false;
             whole.read |= later.read;
@@ -879,6 +902,7 @@ impl Report {
                 path,
                 Access {
                     kind,
+                    probe_snapshot: None,
                     stamp,
                     links,
                     mode,
@@ -1990,7 +2014,7 @@ mod imp {
             config: &Config,
             saved: &mut HashMap<Stamp, Digest>,
             path: &Path,
-            access: &Access,
+            access: &mut Access,
             how: &Use,
             others: bool,
         ) {
@@ -2060,13 +2084,29 @@ mod imp {
                     || (!access.executed
                         && (update || (others && matches!(how, Use::Remove { by_cargo: false })))
                         && crate::stamps::stamp_at_rest_by(stamp, files.started)))
-                && let Some(digest) = if update {
+            {
+                if !update
+                    && !access.read
+                    && !access.executed
+                    && !access.updated
+                    && !crate::stamps::stamp_at_rest(stamp)
+                {
+                    access.probe_snapshot = Some(Box::new(files.capture_probe(
+                        &config.roots,
+                        path,
+                        stamp,
+                        access.mode,
+                    )));
+                    return;
+                }
+                let digest = if update {
                     files.capture_update(&config.roots, path, stamp)
                 } else {
                     files.capture(&config.roots, path, stamp)
+                };
+                if let Some(digest) = digest {
+                    saved.insert(stamp, digest);
                 }
-            {
-                saved.insert(stamp, digest);
             }
         }
 
@@ -2283,6 +2323,7 @@ mod imp {
             }
             let mut access = Access {
                 kind,
+                probe_snapshot: None,
                 stamp,
                 links,
                 mode,
@@ -2322,7 +2363,7 @@ mod imp {
                 &self.config,
                 &mut self.report.predecessors,
                 path,
-                &access,
+                &mut access,
                 &how,
                 others,
             );
@@ -4559,6 +4600,7 @@ mod tests {
     pub(super) fn seen(first: u64, there: bool) -> Access {
         Access {
             kind: if there { Kind::File } else { Kind::Absent },
+            probe_snapshot: None,
             stamp: None,
             links: 1,
             mode: 0o644,
@@ -4603,6 +4645,61 @@ mod tests {
             made: at,
             ..seen(first, there)
         }
+    }
+
+    #[test]
+    fn a_later_digest_for_the_same_stamp_cannot_answer_an_earlier_probe() {
+        use crate::manifest::State;
+        use crate::roots::TARGET;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = crate::cas::Store::at(tmp.path().join("cache")).unwrap();
+        let path = Path::new("debug/build/pkg/hash/out/flag_check");
+        let stamp = Stamp::default();
+        let mut report = Report::default();
+        report.predecessors.insert(stamp, [2; 32]);
+        let mut check =
+            |access: &Access| State::before_replacement(&mut store, &report, TARGET, path, access);
+        let mut probe = Access {
+            stamp: Some(stamp),
+            probed: true,
+            probe_snapshot: Some(Box::new(Some([1; 32]))),
+            ..made(1, true, 2)
+        };
+        assert_eq!(check(&probe), Some(State::File([1; 32], 0o644, 1)));
+        let parent = Access {
+            stamp: Some(stamp),
+            probed: true,
+            ..seen(0, true)
+        };
+        for child_first in [true, false] {
+            let mut merged = if child_first {
+                probe.clone()
+            } else {
+                parent.clone()
+            };
+            merged.absorb(if child_first {
+                parent.clone()
+            } else {
+                probe.clone()
+            });
+            assert_eq!(check(&merged), Some(State::File([1; 32], 0o644, 1)));
+        }
+        let mut other = parent.clone();
+        other.mode = 0o600;
+        other.absorb(probe.clone());
+        assert_eq!(check(&other), None);
+        probe.read = true;
+        assert_eq!(check(&probe), None);
+        probe.read = false;
+        // Even a failed capture must keep us from consulting that table.
+        probe.probe_snapshot = Some(Box::new(None));
+        assert_eq!(check(&probe), None);
+        let mut merged = parent;
+        merged.absorb(probe.clone());
+        assert_eq!(check(&merged), None);
+        probe.probe_snapshot = None;
+        assert_eq!(check(&probe), Some(State::File([2; 32], 0o644, 1)));
     }
 
     fn read(first: u64) -> Access {
@@ -4741,6 +4838,7 @@ mod tests {
             PathBuf::from("/w/src/lib.rs"),
             Access {
                 kind: Kind::File,
+                probe_snapshot: None,
                 stamp: Some(Stamp {
                     dev: 1,
                     ino: 2,

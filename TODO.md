@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Verify successive replacements of a native output across a mix of immediate writes and settled timestamps. Check both script cache settings, link count, mode and read budget.
+- [ ] Count the bytes and time spent taking these snapshots during large native builds on filesystems with coarse timestamps.
+
 - [x] Verify Cargo’s binary selection across dependency features and environment changes, and avoid decoding unrelated binaries when selecting focused tests.
 - [x] Check direct execution after Cargo switches between two versions of the same program. Retain binary plans with distinct executable digests through ranking.
 - [ ] Compare first-repeat validation time after a feature switch with the cost of rechecking changed compiler environment variables.

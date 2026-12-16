@@ -12,7 +12,9 @@ A clone of a just-linked program could wait for dirty pages. In 16 alternating e
 
 Used optimized builds on Fedora, Linux 7.3.4, Btrfs, EPYC 9354 with 64 logical CPUs and Rust 1.100.1. Each private Git workspace had 12 libraries, two jobs and a warm dev build with incremental compilation. The copy trial used a 512 MiB memory budget and load around 71. With the default cache and load 11–13, ran 36 alternating pairs of program edits and reversions, checking every result. Median wall time for editing and running went from 208 to 203 ms, time after Cargo from 22 to 18 ms and staging from 10 to 6 ms. Edits wrote 187.6 and 188.1 MB respectively by child process block accounting. Reversions took 43 and 42 ms.
 
-Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 459 unit tests, 529 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+Linux CI declined to cache a build that wrote the same object four times. Reproduced the refusal with a 200 ms window for coarse timestamps and a 260 ms pause after the second write. One replacement went unrecorded, so the next compiler found bytes the earlier record could not explain. Capture a bounded digest while the writer is stopped after a metadata probe. Keep it with that observation, including a failed attempt. Jato recorded all 32 native compiler calls across both observation modes, both script cache settings and a source edit after each restore.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 461 unit tests, 529 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
 
 ## 2026-12-16 · Jato 0.22.179
 

@@ -133,8 +133,8 @@ impl State {
     }
 
     /// A script or an assembler can check a file before replacing it
-    /// without reading the old bytes. Keep the original digest and mode
-    /// only when we already know them for that exact file stamp.
+    /// without reading the old bytes. Require a snapshot from this
+    /// replacement or a verified digest for its settled stamp.
     pub fn before_replacement(
         store: &mut Store,
         report: &crate::observe::Report,
@@ -174,12 +174,16 @@ impl State {
             && root == crate::roots::TARGET
             && Manifest::is_build_script_out_path(rel)
         {
-            let stamp = access.stamp?;
-            let digest = report
-                .predecessors
-                .get(&stamp)
-                .copied()
-                .or_else(|| store.recall(&stamp))?;
+            let digest = if let Some(snapshot) = access.probe_snapshot.as_deref() {
+                (*snapshot)?
+            } else {
+                let stamp = access.stamp?;
+                report
+                    .predecessors
+                    .get(&stamp)
+                    .copied()
+                    .or_else(|| store.recall(&stamp))?
+            };
             return Some(Self::File(digest, access.mode, access.links));
         }
         None

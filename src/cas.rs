@@ -3922,7 +3922,44 @@ impl Predecessors {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn capture(&self, roots: &Roots, path: &Path, stamp: Stamp) -> Option<Digest> {
-        if stamp.size > 16 << 20 || !stamp_at_rest(stamp) {
+        if !stamp_at_rest(stamp) {
+            return None;
+        }
+        let target = Self::output_target(roots, path, stamp)?;
+        if let Some(digest) = self.stamps.get(&stamp) {
+            return Some(digest);
+        }
+        let digest = self.snapshot(&self.outputs, stamp, 1, || Self::open_output(target, path))?;
+        // The enclosing script and the compiler can see the very same
+        // replacement. Share the verified raw bytes under the old stamp.
+        self.stamps.put(&stamp, digest);
+        Some(digest)
+    }
+
+    /// A metadata probe followed by replacement needs the old bytes
+    /// only as a precondition. Read them with the writer stopped. The
+    /// stamp may describe multiple versions, so neither consult nor
+    /// populate any digest table keyed by it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_probe(
+        &self,
+        roots: &Roots,
+        path: &Path,
+        stamp: Stamp,
+        mode: u16,
+    ) -> Option<Digest> {
+        use std::os::unix::fs::MetadataExt;
+        let target = Self::output_target(roots, path, stamp)?;
+        self.snapshot(&self.outputs, stamp, 1, || {
+            let file = Self::open_output(target, path)?;
+            let meta = file.metadata().ok()?;
+            (meta.nlink() == 1 && crate::observe::file_mode(&meta) == mode).then_some(file)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn output_target<'a>(roots: &'a Roots, path: &Path, stamp: Stamp) -> Option<&'a Path> {
+        if stamp.size > 16 << 20 {
             return None;
         }
         // A compiler can run inside OUT_DIR, with that directory as
@@ -3930,21 +3967,14 @@ impl Predecessors {
         // digest when the compiler's observations return to the script.
         let target = roots.path(crate::roots::TARGET)?;
         let rel = path.strip_prefix(target).ok()?;
-        if !Manifest::is_build_script_out_path(rel) {
-            return None;
-        }
-        if let Some(digest) = self.stamps.get(&stamp) {
-            return Some(digest);
-        }
-        let digest = self.snapshot(&self.outputs, stamp, 1, || {
-            crate::target_cleanup::Target::open(target)
-                .and_then(|root| root.open_predecessor(path))
-                .ok()
-        })?;
-        // The enclosing script and the compiler can see the very same
-        // replacement. Share the verified raw bytes under the old stamp.
-        self.stamps.put(&stamp, digest);
-        Some(digest)
+        Manifest::is_build_script_out_path(rel).then_some(target)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_output(target: &Path, path: &Path) -> Option<File> {
+        crate::target_cleanup::Target::open(target)
+            .and_then(|root| root.open_predecessor(path))
+            .ok()
     }
 
     /// Cargo started by a script may clear hundreds of compiler outputs.
@@ -8089,6 +8119,50 @@ mod tests {
         let derived = crate::stamps::rlib_by_raw_key(&[127; 32]);
         stamps.put(&derived, [4; 32]);
         assert_eq!(stamps.get(&derived), Some([4; 32]));
+        COARSE_TEST.set(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unsettled_probe_has_its_own_bounded_snapshot() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let out = target.join("debug/build/pkg/hash/out");
+        fs::create_dir_all(&out).unwrap();
+        let roots = Roots {
+            work: None,
+            target: Some(crate::roots::Root::at(target)),
+        };
+        let store = Store::at(tmp.path().join("cache")).unwrap();
+        let probes = Predecessors::new(store.stamps());
+        let object = out.join("flag_check");
+        let bytes = b"first object";
+        fs::write(&object, bytes).unwrap();
+        // Keep the file unsettled however slowly the test runs.
+        COARSE_TEST.set(true);
+        fs::File::open(&object)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        let meta = fs::metadata(&object).unwrap();
+        let stamp = Stamp::of(&meta);
+        let mode = crate::observe::file_mode(&meta);
+        assert_eq!(probes.capture(&roots, &object, stamp), None);
+        probes.outputs.store(3 * 4096, Relaxed);
+        let capture = |stamp, mode| probes.capture_probe(&roots, &object, stamp, mode);
+        assert_eq!(capture(stamp, mode), Some(*blake3::hash(bytes).as_bytes()));
+        assert_eq!(store.stamps().get(&stamp), None);
+        assert_eq!(capture(stamp, mode ^ 0o100), None);
+        fs::hard_link(&object, out.join("alias")).unwrap();
+        let linked = Stamp::of(&fs::metadata(&object).unwrap());
+        assert_eq!(capture(linked, mode), None);
+        assert_eq!(probes.outputs.load(Relaxed), 0);
+        fs::remove_file(out.join("alias")).unwrap();
+        assert_eq!(
+            capture(Stamp::of(&fs::metadata(&object).unwrap()), mode),
+            None
+        );
         COARSE_TEST.set(false);
     }
 
