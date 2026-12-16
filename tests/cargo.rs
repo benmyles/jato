@@ -1842,6 +1842,64 @@ fn script_link_names_crossing_a_page_keep_each_observation() {
 }
 
 #[test]
+fn script_link_prefixes_keep_hidden_components_and_parents() {
+    if !observes() {
+        return;
+    }
+    use std::os::unix::fs::symlink;
+    let p = Project::whole();
+    let tools = p.root.join(".tools");
+    fs::create_dir_all(tools.join("release/bin")).unwrap();
+    symlink("release/bin", tools.join("current")).unwrap();
+    symlink("decoy", tools.join("selected")).unwrap();
+    let selected = tools.join("release/selected");
+    symlink("one", &selected).unwrap();
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() { print!("{}",env!("PICK")); }"#,
+    );
+    write(
+        p.root.join("build.rs"),
+        r#"
+        fn main() {
+            let root=std::env::current_dir().unwrap();
+            let tools=root.join(".tools");
+            let name=tools.join("current/../selected");
+            for _ in 0..10 {
+                assert_eq!(tools.join("current").canonicalize().unwrap(), tools.join("release/bin"));
+                assert!(tools.join("missing").symlink_metadata().is_err());
+                assert!(tools.join("current/.").read_link().is_err());
+                assert_eq!(name.read_link().unwrap(), tools.join("current//./../selected").read_link().unwrap());
+            }
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=PICK={}",name.read_link().unwrap().display());
+        }
+    "#,
+    );
+    let verify = |kernel: bool, expected: &[u8]| {
+        let mut cmd = p.command();
+        if kernel {
+            cmd.env("JATO_NOTES", "0");
+        }
+        success(cmd.arg("build"));
+        assert_eq!(
+            success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+            expected
+        );
+        p.clean();
+    };
+    verify(true, b"one");
+    let first = p.count("build_hit");
+    verify(false, b"one");
+    assert_eq!(p.count("build_hit"), first + 1, "{}", p.stats());
+    fs::remove_file(&selected).unwrap();
+    symlink("two", &selected).unwrap();
+    verify(false, b"two");
+    verify(true, b"two");
+    assert_eq!(p.count("build_hit"), first + 2, "{}", p.stats());
+}
+
+#[test]
 fn absolute_script_link_probes_include_non_links_and_missing_names() {
     use std::os::unix::fs::symlink;
     absolute_script_case(

@@ -1919,9 +1919,19 @@ mod imp {
         }
 
         fn remote(&mut self, pid: u32, address: u64, len: usize) -> Option<usize> {
-            self.buffer.resize(len, 0);
+            self.remote_at(pid, address, len, 0)
+        }
+
+        fn remote_at(
+            &mut self,
+            pid: u32,
+            address: u64,
+            len: usize,
+            offset: usize,
+        ) -> Option<usize> {
+            self.buffer.resize(offset + len, 0);
             let local = libc::iovec {
-                iov_base: self.buffer.as_mut_ptr().cast(),
+                iov_base: self.buffer[offset..].as_mut_ptr().cast(),
                 iov_len: len,
             };
             let remote = libc::iovec {
@@ -1959,27 +1969,38 @@ mod imp {
             }
         }
 
-        /// A NUL-terminated string in the caller's memory. Each read stays
-        /// inside one page, so a string that ends just before unmapped
-        /// memory is still read in full.
         fn string(&mut self, pid: u32, address: u64) -> Option<Vec<u8>> {
+            self.with_string(pid, address, |_, name| name.to_vec())
+        }
+
+        /// Read a NUL-terminated name into the reusable buffer. Leave the
+        /// bytes in place until the caller finishes recording the path.
+        /// Each read stays on one page, including for a name that ends
+        /// immediately before unmapped memory.
+        fn with_string<T>(
+            &mut self,
+            pid: u32,
+            address: u64,
+            use_name: impl FnOnce(&mut Self, &[u8]) -> T,
+        ) -> Option<T> {
             if address == 0 {
                 return None;
             }
-            let mut out = Vec::new();
-            let mut at = address;
-            while out.len() <= libc::PATH_MAX as usize {
+            let mut used = 0;
+            while used <= libc::PATH_MAX as usize {
+                let at = address.checked_add(used as u64)?;
                 let room = 4096 - (at & 4095) as usize;
-                // Most names fit in a few hundred bytes. Avoid fetching
-                // the rest of the page for each prefix of a long path.
-                let n = self.remote(pid, at, if out.is_empty() { room.min(384) } else { room })?;
-                let chunk = &self.buffer[..n];
-                if let Some(end) = memchr::memchr(0, chunk) {
-                    out.extend_from_slice(&chunk[..end]);
-                    return Some(out);
+                // Avoid fetching the rest of the page for each prefix
+                // during canonicalization.
+                let n =
+                    self.remote_at(pid, at, if used == 0 { room.min(384) } else { room }, used)?;
+                if let Some(end) = memchr::memchr(0, &self.buffer[used..used + n]) {
+                    let bytes = std::mem::take(&mut self.buffer);
+                    let result = use_name(self, &bytes[..used + end]);
+                    self.buffer = bytes;
+                    return Some(result);
                 }
-                out.extend_from_slice(chunk);
-                at += n as u64;
+                used += n;
             }
             None
         }
@@ -2644,10 +2665,13 @@ mod imp {
             }
         }
 
-        fn readlink(&mut self, tid: u32, dirfd: i32, name: u64) {
-            let Some(name) = self.string(tid, name) else {
-                return;
-            };
+        fn readlink(&mut self, tid: u32, dirfd: i32, address: u64) {
+            self.with_string(tid, address, |tracker, name| {
+                tracker.readlink_named(tid, dirfd, name)
+            });
+        }
+
+        fn readlink_named(&mut self, tid: u32, dirfd: i32, name: &[u8]) {
             // readlink on the descriptor name itself does not follow
             // it. In particular a pipe has no filesystem path. A name
             // below the descriptor still resolves through it as usual.
@@ -2661,21 +2685,23 @@ mod imp {
             // Canonicalization issues a readlink for each successive
             // prefix. A clean absolute prefix needs neither a base
             // directory nor a new allocation to drop empty components.
+            // Hidden directories and `..` survive joined_into unchanged.
             if name.starts_with(b"/")
                 && !name.starts_with(b"/proc/")
                 && !name.ends_with(b"/")
-                && memchr::memmem::find(&name, b"//").is_none()
-                && memchr::memmem::find(&name, b"/.").is_none()
+                && !name.ends_with(b"/.")
+                && memchr::memmem::find(name, b"//").is_none()
+                && memchr::memmem::find(name, b"/./").is_none()
             {
-                let path = Path::new(OsStr::from_bytes(&name));
+                let path = Path::new(OsStr::from_bytes(name));
                 let mapped = self.recorded_path(path);
                 self.touch_named(
                     mapped.as_deref().unwrap_or(path),
                     Use::ReadLink,
-                    self.outside_mount(&name),
+                    self.outside_mount(name),
                 );
-            } else if let Some(path) = self.resolve(tid, dirfd, &name) {
-                let absolute = self.absolute_name(&name, dirfd != libc::AT_FDCWD, &path);
+            } else if let Some(path) = self.resolve(tid, dirfd, name) {
+                let absolute = self.absolute_name(name, dirfd != libc::AT_FDCWD, &path);
                 self.touch_named(&path, Use::ReadLink, absolute);
             } else {
                 self.lost(tid, "a symbolic link path could not be resolved");
@@ -2694,8 +2720,9 @@ mod imp {
             how: Use,
             cargo_link: bool,
         ) -> Option<PathBuf> {
-            let name = self.string(tid, name)?;
-            self.named_at(tid, dirfd, &name, how, cargo_link)
+            self.with_string(tid, name, |tracker, name| {
+                tracker.named_at(tid, dirfd, name, how, cargo_link)
+            })?
         }
 
         fn named_at(
@@ -2856,11 +2883,11 @@ mod imp {
                 nr::STAT | nr::LSTAT | nr::ACCESS => self.at(tid, CWD, a[0], Use::Probe),
                 nr::NEWFSTATAT | nr::STATX => {
                     let flags = if call == nr::STATX { a[2] } else { a[3] };
-                    if let Some(name) = self.string(tid, a[1])
-                        && (!name.is_empty() || flags as u32 & AT_EMPTY_PATH == 0)
-                    {
-                        self.named_at(tid, a[0] as i32, &name, Use::Probe, false);
-                    }
+                    self.with_string(tid, a[1], |tracker, name| {
+                        if !name.is_empty() || flags as u32 & AT_EMPTY_PATH == 0 {
+                            tracker.named_at(tid, a[0] as i32, name, Use::Probe, false);
+                        }
+                    });
                 }
                 nr::FACCESSAT | nr::FACCESSAT2 => self.at(tid, a[0] as i32, a[1], Use::Probe),
                 nr::EXECVE => self.at(tid, CWD, a[0], Use::Execute),

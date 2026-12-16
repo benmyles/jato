@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.196
+
+On one edited program the kernel reported 2,707 readlink calls, mostly from rustc and GCC walking each prefix of the same directories. Borrow file names from the observer’s buffer for the duration of each check. Preserve `..` through a symbolic link. Test a script that repeatedly probes a hidden directory and changes one link between builds.
+
+Alternated optimized Jato builds on x86-64 EPYC 9354, 64 logical CPUs, Linux 7.3.4, Btrfs, Rust 1.100.1, dev profile, two jobs, load 20.7–24.8. For 26 edits to the 12-library loop benchmark, median edit and run was 192.4 ms before and 191.1 ms after, with 102.3 ms for an unwatched edit. For a separate script resolving a path 720 times, 25 edits at load 22.5–23.4 took 214.1 ms before, 210.4 ms after and 54.4 ms with plain Cargo. The change saves allocations. Most of the observation cost remains.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 474 unit tests, 553 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.195
 
 Built a binary with a compiler warning and a build script warning. Switched `--quiet` on and off without changing the project. A quiet call could print both the script warning and the warning count. Going back to regular output could omit both. Reuse the verified files and let Cargo print any messages the recorded transcript cannot supply. Check direct run and test launches, including the lookup that can run while another build holds the target.

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## File names reported by the kernel in 0.22.196
+
+Jato now reads file names into a reusable buffer, including names that span memory pages. Paths through hidden directories and parent components still keep their original meaning. Existing records and targets stay usable.
+
 ## Switching diagnostic verbosity in 0.22.195
 
 Repeating a quiet build without `-q` could omit build script warnings, warning counts and executable lists. Switching to `-q` could print extra messages. Jato now lets Cargo supply the transcript when a saved one cannot represent the new selection. No cache reset is needed.

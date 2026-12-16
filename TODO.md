@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Reuse the kernel observer’s name buffer and keep link probes through hidden directories, dot components and parents across page boundaries.
+- [ ] Separate time waiting for kernel notifications from time checking each path on a large workspace link.
+
 - [x] Match Cargo across quiet and regular builds and direct launches, with compiler warnings, script warnings and executable lists.
 - [ ] Measure repeated verbosity switches in a workspace and the cost of retaining both Cargo transcripts.
 
