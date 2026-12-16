@@ -1893,7 +1893,7 @@ fn search(
     };
     let mut skipped_pins = 0;
     let mut skipped_edits = 0;
-    let mut edits = crate::manifest::WorkspaceEdits::default();
+    let mut edits = crate::manifest::InputEdits::default();
     let mut retry: Option<(usize, PathBuf)> = None;
     let mut attempts = candidates.iter().enumerate();
     loop {
@@ -1929,8 +1929,10 @@ fn search(
             continue;
         }
         // Skip decoding only on a contradiction with observed contents.
-        // Partial restores can still use every candidate.
-        if edits.rules_out(store, &candidate.key) {
+        // Partial restores can still use every candidate. A retry
+        // after waiting on metadata needs a completely fresh check,
+        // including any sources that changed while we waited.
+        if !again && edits.rules_out(store, &candidate.key) {
             skipped_edits += 1;
             continue;
         }
@@ -1981,8 +1983,10 @@ fn search(
         let asked = Instant::now();
         let matched = manifest.holds_detailed(&mut here, store);
         let held = asked.elapsed();
-        if tree && let Err((_, Some(change))) = &matched {
-            edits.learn(store, &candidate.key, &manifest, *change);
+        if (tree || (here.compiler && !job.tool))
+            && let Err((_, Some(change))) = &matched
+        {
+            edits.learn(store, &candidate.key, &manifest, *change, job.scope);
         }
         let mut live = None;
         let mut defer = false;
@@ -2139,6 +2143,15 @@ fn search(
             candidates.len() - skipped_pins - skipped_edits
         ));
     } else {
+        if skipped_edits > 0 {
+            log(
+                job.name(),
+                format_args!(
+                    "unit lookup candidates_checked={} skipped_edits={skipped_edits}",
+                    candidates.len() - skipped_edits
+                ),
+            );
+        }
         job.explain(&format!("miss: {why}"));
     }
     log(
@@ -2170,7 +2183,7 @@ pub fn verify_live_run<T>(
         job.facts.width,
         job.facts.ansi,
     );
-    let mut edits = crate::manifest::WorkspaceEdits::default();
+    let mut edits = crate::manifest::InputEdits::default();
     let mut checked = 0;
     let mut skipped_edits = 0;
     for candidate in &candidates {
@@ -2192,7 +2205,7 @@ pub fn verify_live_run<T>(
         };
         let matched = manifest.holds_detailed(&mut here, store);
         if let Err((_, Some(change))) = &matched {
-            edits.learn(store, &candidate.key, &manifest, *change);
+            edits.learn(store, &candidate.key, &manifest, *change, job.scope);
         }
         let needs_paths = matched.is_err();
         if needs_paths && !has_live_script_inputs(&manifest) {

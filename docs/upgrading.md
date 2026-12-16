@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Compiler lookups after edits in 0.22.192
+
+After finding changed contents, Jato can skip decoding older rustc results that require different bytes at the same path. It keeps up to four changed files in mind per lookup. A retry after waiting for a metadata file starts with a fresh check. Existing records remain usable.
+
 ## Checking saved build-script output in 0.22.191
 
 Some `output_change=marked_unverified` events now report `marked_contents`, `marked_format`, `marked_unreadable` or `marked_too_large`. `marked_unverified` still covers incomplete reads and files that changed during a read. The labels in this event contain no filenames, script text or environment values. Existing records remain usable.

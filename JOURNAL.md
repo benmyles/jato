@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.192
+
+Use the first verified source or dependency mismatch to avoid decoding incompatible rustc records. Stamp table misses cost another check. Positive reuse still checks the whole record. Exercise both kinds of undo and a metadata retry.
+
+Alternated optimized Jato builds before and after the change on the 12-library `bench/loop.py` fixture with 512 tracked `include_bytes!` files. Cargo dev profile, two jobs, x86-64 EPYC 9354, 64 logical CPUs, Linux 7.3.4, Btrfs, rustc 1.100.1, load 23.36–28.81. Across two runs of 24 pairs each, median program edit and run went from 348 to 342 ms, library edit and build from 366 to 361 ms. On 32 additional library-only pairs at load 30.21–32.13, adding the dependency check to the source check reduced median time to the first compiler miss from 10.4 to 2.9 ms and median build time from 371 to 363 ms.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 472 unit tests, 542 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.191
 
 A one-line edit to Cargo’s saved build-script output reproduced `other` and `marked_unverified` on the next Rust edit. Identify the four files in both Cargo layouts. Report whether path substitution gave different contents or the comparison failed. An unreadable, oversize or malformed file still rules out reuse.

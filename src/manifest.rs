@@ -509,16 +509,22 @@ pub(crate) fn root_name(root: u8) -> &'static str {
 /// Several files can take turns ruling out older builds. Keep only a
 /// few in each lookup to bound the work after a large branch switch.
 #[derive(Default)]
-pub(crate) struct WorkspaceEdits(Vec<WorkspaceEdit>);
+pub(crate) struct InputEdits(Vec<InputEdit>);
 
-impl WorkspaceEdits {
+impl InputEdits {
     pub(crate) fn learn(
         &mut self,
         store: &Store,
         key: &Digest,
         manifest: &Manifest,
         change: InputMismatch,
+        scope: crate::command::Scope,
     ) {
+        // A Cargo build can supply its own target inputs. Only the
+        // compiler's direct lookup uses a dependency to rule out a hit.
+        if change.root != WORK && scope != crate::command::Scope::Unit {
+            return;
+        }
         // Even when full, record this requirement for later lookups.
         if let Some(edit) = change.remember_edit(store, key, manifest)
             && self.0.len() < 4
@@ -535,12 +541,12 @@ impl WorkspaceEdits {
 
 /// One file that failed a full check in this lookup. The stamp table
 /// only remembers constraints from earlier manifests, never a verdict.
-struct WorkspaceEdit {
+struct InputEdit {
     path: Digest,
     current: Digest,
 }
 
-impl WorkspaceEdit {
+impl InputEdit {
     fn rules_out(&self, store: &Store, key: &Digest) -> bool {
         let stamp = crate::stamps::build_input_key(key, &self.path);
         store
@@ -551,17 +557,12 @@ impl WorkspaceEdit {
 }
 
 impl InputMismatch {
-    fn remember_edit(
-        self,
-        store: &Store,
-        key: &Digest,
-        manifest: &Manifest,
-    ) -> Option<WorkspaceEdit> {
+    fn remember_edit(self, store: &Store, key: &Digest, manifest: &Manifest) -> Option<InputEdit> {
         let Changed::Contents(current) = self.change else {
             return None;
         };
         let Input {
-            root: WORK,
+            root,
             path,
             link: None,
             state: State::File(recorded, ..),
@@ -569,11 +570,20 @@ impl InputMismatch {
         else {
             return None;
         };
-        let path = *blake3::hash(path.as_os_str().as_bytes()).as_bytes();
+        let name = path.as_os_str().as_bytes();
+        // A placed dependency can have the same relative name as a
+        // workspace file. Its digest may also be session independent.
+        let path = match *root {
+            WORK => *blake3::hash(name).as_bytes(),
+            crate::roots::TARGET if matches!(path_kind(path), "rlib" | "rmeta") => {
+                blake3::derive_key("jato compiler dependency edit hint v1", name)
+            }
+            _ => return None,
+        };
         store
             .stamps()
             .put(&crate::stamps::build_input_key(key, &path), *recorded);
-        Some(WorkspaceEdit { path, current })
+        Some(InputEdit { path, current })
     }
 
     pub(crate) fn script_probe(self, manifest: &Manifest) -> bool {
@@ -3804,16 +3814,29 @@ mod tests {
             assert_eq!(edit.current, new);
             assert!(edit.rules_out(&store, &key));
             assert!(!edit.rules_out(&store, &[7; 32]));
-            let another = WorkspaceEdit {
+            let another = InputEdit {
                 path: [5; 32],
                 current: new,
             };
             assert!(!another.rules_out(&store, &key));
-            let reverted = WorkspaceEdit {
+            let reverted = InputEdit {
                 path: edit.path,
                 current: old,
             };
             assert!(!reverted.rules_out(&store, &key));
+            for suffix in ["rmeta", "rlib"] {
+                let mut input = m.clone();
+                input.inputs[0].path = format!("libdep.{suffix}").into();
+                let local = mismatch.remember_edit(&store, &key, &input).unwrap();
+                input.inputs[0].root = crate::roots::TARGET;
+                let delta = InputMismatch::new(&input.inputs[0], Changed::Contents(new), 0);
+                let mut build = InputEdits::default();
+                build.learn(&store, &key, &input, delta, crate::command::Scope::Build);
+                assert!(!build.rules_out(&store, &key));
+                let placed = delta.remember_edit(&store, &key, &input).unwrap();
+                assert_ne!(local.path, placed.path);
+                assert!(placed.rules_out(&store, &key));
+            }
             let mut linked = m.clone();
             linked.inputs[0].link = Some(b"other".to_vec());
             assert!(mismatch.remember_edit(&store, &key, &linked).is_none());

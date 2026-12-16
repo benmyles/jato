@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Rule out older rustc results after source and dependency edits. Exercise undo with a second changed input and distinguish workspace files from dependencies of the same name.
+- [ ] Measure how much of the time from the last compiler to Cargo exit comes from resolving paths on builds with many compile-time inputs.
+
 - [x] Distinguish changed build-script output from failed reads in existing-target checks. Share the actual digest of a stable file between candidates, including after a mismatch.
 - [ ] Measure how often switching between check, build and Clippy changes each kind of recorded script output in one target.
 

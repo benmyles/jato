@@ -2814,6 +2814,89 @@ fn every_retained_compiler_keeps_an_input_shared_with_another() {
 }
 
 #[test]
+fn compiler_lookups_rule_out_changed_dependency_bytes_but_check_an_undo() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let log = p.temp.path().join("dependencies.log");
+    let build = |value: &str| {
+        write(p.root.join("leaf/src/text file"), value);
+        p.clean();
+        fs::write(&log, "").unwrap();
+        let counts = p.during(|| {
+            success(
+                p.command()
+                    .env("JATO_SEED", "0")
+                    .env("JATO_LOG", &log)
+                    .args(["build", "-q"]),
+            );
+        });
+        let out = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(out.stdout, format!("{value}:none\n").as_bytes());
+        counts
+    };
+    for value in ["one", "two", "three", "four", "five"] {
+        build(value);
+    }
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(
+        trace.contains("[app] unit lookup candidates_checked=1 skipped_edits=3"),
+        "{trace}"
+    );
+    assert_eq!(build("one"), (2, 0));
+    write(
+        p.root.join("src/main.rs"),
+        r#"fn main() {println!("{}:none",leaf::value().strip_suffix(":none").unwrap());}"#,
+    );
+    assert_eq!(build("two"), (1, 1));
+}
+
+#[test]
+fn compiler_lookups_rule_out_old_edits_and_still_check_the_rest_on_undo() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    let log = p.temp.path().join("units.log");
+    let build = |edit: u32, dependency: &str| {
+        let main = p.root.join("src/main.rs");
+        write(
+            &main,
+            &format!(r#"fn main() {{ println!("{edit}:{{}}",leaf::value()); }}"#),
+        );
+        make_old(&main);
+        // Give Cargo a new target so it always requests both units.
+        p.clean();
+        fs::write(&log, "").unwrap();
+        let counts = p.during(|| {
+            success(
+                p.command()
+                    .env("JATO_SEED", "0")
+                    .env("JATO_LOG", &log)
+                    .args(["build", "-q"]),
+            );
+        });
+        let out = success(&mut Command::new(p.root.join("target/debug/app")));
+        assert_eq!(out.stdout, format!("{edit}:{dependency}:none\n").as_bytes());
+        counts
+    };
+    for edit in 0..5 {
+        build(edit, "one");
+    }
+    let trace = fs::read_to_string(&log).unwrap();
+    assert!(
+        trace.contains("[app] unit lookup candidates_checked=1 skipped_edits=3"),
+        "{trace}"
+    );
+    assert_eq!(build(0, "one"), (2, 0));
+    write(p.root.join("leaf/src/text file"), "two");
+    assert_eq!(build(2, "two"), (0, 2));
+    write(p.root.join("leaf/src/text file"), "one");
+    assert_eq!(build(2, "one"), (2, 0));
+}
+
+#[test]
 fn repeated_edits_rule_out_only_builds_that_require_different_bytes() {
     if !observes() {
         return;

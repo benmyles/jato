@@ -108,6 +108,8 @@ After a small edit, Jato can carry a shared input into the new build record once
 
 When you alternate between files, `skipped_edits` in `jato why` counts older builds ruled out by a change in their contents. Jato uses up to four files per lookup. The same check runs before `jato run` launches an existing binary. Older builds can still supply unaffected parts of the next build. A match on the edited files still requires checking the rest of the build.
 
+With `JATO_LOG` enabled, a `unit lookup` line on a compiler miss counts older records skipped after Jato verified a change to a source file or to a dependency’s `.rmeta` or `.rlib`. Undoing the edit can bring an older record back into consideration. Jato checks every input before it reuses that record.
+
 On a build after an edit, `plans_ms` in `jato why` measures the time spent bringing diagnostic plans into the workspace. Jato skips identical copies and verifies inputs when you run diagnostics.
 
 A focused check can reuse a workspace check across a required dependency with `default-features = false` when that dependency has no default feature. Even `default = []` can change conditional compilation.
