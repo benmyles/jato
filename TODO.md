@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Keep identical rewrites by a nested Cargo as both inputs and outputs. Check a warm target with a different cache, a changed child program, a backdated source edit and configuration Cargo overwrites.
+- [ ] Measure nested build refusals in large cross builds. Count changed contents and bytes beyond the snapshot budget separately.
+
 - [x] Track Cargo launched by a build script when script caching is off. Change a configuration file Cargo itself replaces and verify the program after each edit.
 
 - [x] Preserve the complete native output argument in the recipe. Check bytes, diagnostics and failures for both forms of `-o`, as well as reuse across checkouts.

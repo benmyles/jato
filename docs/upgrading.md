@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Repeated nested builds in 0.22.167
+
+Whole builds get new records. Keep your compiler cache and existing target directories. When a build script starts another Cargo, Jato can now verify files that the inner build replaces with identical copies. The file contents, permissions and link counts remain conditions of reuse.
+
+Jato budgets up to 128 MiB for extra reads before replacements and another 128 MiB to verify them after a build. It can use verified file digests within those checks. Unverified replacements and changes after a read still prevent recording.
+
 ## Native object names in 0.22.166
 
 Earlier releases could give an assembler or compiler wrapper the wrong result if two `-o` filenames differed only in the 16 lowercase hexadecimal digits before a dash. This affected `.o`, `.obj` and `.s` files in the target directory. If a tool depends on that prefix, rebuild any affected result before relying on it.

@@ -192,6 +192,9 @@ pub struct Access {
     /// Only the command itself saw the old file, removed it and fully
     /// replaced it before handing it on to anything it started.
     pub replaced_alone: bool,
+    /// Only Cargo running below a script saw this name before replacing
+    /// it. A script can read the result after its child has finished.
+    pub nested_cargo: bool,
     /// This output was linked into the compiler's private state.
     pub linked_to_state: bool,
     /// Nothing was there at first, and later something was that the
@@ -442,8 +445,12 @@ impl Access {
         let own = whole.created && whole.made <= later.first;
         let saw_own_removal =
             whole.removed && !whole.created && later.kind == Kind::Absent && !later.appeared;
+        if later.removed || later.written {
+            whole.nested_cargo = false;
+        }
         if !own {
             whole.replaced_alone = false;
+            whole.nested_cargo = false;
             whole.read |= later.read;
             whole.tried_removal |= later.tried_removal;
             whole.exclusive_create |= later.exclusive_create;
@@ -733,6 +740,9 @@ impl Report {
             if a.absolute_link {
                 flags |= 1 << 23;
             }
+            if a.nested_cargo {
+                flags |= 1 << 24;
+            }
             if a.absolute_child {
                 flags |= 1 << 22;
             }
@@ -891,6 +901,7 @@ impl Report {
                     tried_removal: flags & (1 << 15) != 0,
                     exclusive_create: flags & (1 << 17) != 0,
                     replaced_alone: flags & (1 << 16) != 0,
+                    nested_cargo: flags & (1 << 24) != 0,
                     linked_to_state: flags & (1 << 18) != 0,
                     first,
                     made,
@@ -1962,6 +1973,34 @@ mod imp {
             how: &Use,
             others: bool,
         ) {
+            if access.nested_cargo
+                && (matches!(how, Use::Remove { by_cargo: true })
+                    || ((access.read || access.probed)
+                        && matches!(
+                            how,
+                            Use::Write {
+                                mode: WriteMode::Replace,
+                                ..
+                            }
+                        )))
+                && access.kind == Kind::File
+                && !access.written
+                && !access.removed
+                && (1..=2).contains(&access.links)
+                && access.link.is_none()
+                && !access.executed
+                && let Some(files) = &config.predecessors
+                && let Some(stamp) = access.stamp
+                // A recent change time is expected when Cargo has just
+                // unlinked one name. A read followed by removal also needs
+                // both original names and both snapshots at recording.
+                && (!access.read || matches!(how, Use::Remove { by_cargo:true })
+                    || crate::stamps::stamp_at_rest_by(stamp, files.started))
+                && let Some(before) = files.capture_rewrite(&config.roots, path, stamp)
+            {
+                saved.insert(stamp, before);
+                return;
+            }
             // Only script activity can qualify. Cargo opens its own
             // coordination files too and must not spend the read budget.
             let update = others
@@ -2111,6 +2150,9 @@ mod imp {
             let mut need_listing = false;
             if let Some(access) = self.report.paths.get_mut(path) {
                 access.repeated = true;
+                if !access.created || matches!(how, Use::Write { .. } | Use::Remove { .. }) {
+                    access.nested_cargo &= self.script_cargo;
+                }
                 access.absolute_link |= absolute && matches!(how, Use::ReadLink);
                 access.absolute_lookup |= absolute && !matches!(how, Use::ReadLink);
                 access.absolute_child |= absolute && others;
@@ -2245,6 +2287,7 @@ mod imp {
                 tried_removal: false,
                 exclusive_create: false,
                 replaced_alone: false,
+                nested_cargo: self.script_cargo,
                 linked_to_state: false,
                 first: self.now,
                 made: 0,
@@ -3472,11 +3515,10 @@ mod imp {
                 _ => 0,
             };
             let others = !matches!(scope, Some(None)) || under != 0 || !self.own_program(process);
-            let script_cargo = note[2] == abi::ASKED
-                && (under != 0
-                    || scope.flatten().is_some_and(|root| {
-                        matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
-                    }))
+            let script_cargo = (under != 0
+                || scope.flatten().is_some_and(|root| {
+                    matches!(self.scopes.get(&root), Some((ScopeKind::Script(_), _)))
+                }))
                 && self.own_program(process);
             let record = |tracker: &mut Tracker| {
                 tracker.caller = process;
@@ -4401,6 +4443,7 @@ mod tests {
             tried_removal: false,
             exclusive_create: false,
             replaced_alone: false,
+            nested_cargo: false,
             linked_to_state: false,
             absolute_lookup: false,
             absolute_link: false,
@@ -4597,6 +4640,7 @@ mod tests {
                 tried_removal: false,
                 exclusive_create: true,
                 replaced_alone: true,
+                nested_cargo: true,
                 linked_to_state: true,
                 absolute_lookup: true,
                 absolute_link: true,
@@ -4630,6 +4674,7 @@ mod tests {
         assert_eq!(a.link, b.link);
         assert_eq!(a.exclusive_create, b.exclusive_create);
         assert_eq!(a.replaced_alone, b.replaced_alone);
+        assert_eq!(a.nested_cargo, b.nested_cargo);
         assert_eq!(a.link_only, b.link_only);
         assert_eq!(a.listing, b.listing);
         assert_eq!(a.origin, b.origin);

@@ -3845,6 +3845,8 @@ pub(crate) struct Predecessors {
     stamps: StampCache,
     remaining: Arc<std::sync::atomic::AtomicUsize>,
     outputs: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(target_os = "linux")]
+    cargo: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Predecessors {
@@ -3857,6 +3859,8 @@ impl Predecessors {
             // A native library can have hundreds of object files.
             // Keep replacements separate from external index updates.
             outputs: Arc::new(std::sync::atomic::AtomicUsize::new(32 << 20)),
+            #[cfg(target_os = "linux")]
+            cargo: Arc::new(std::sync::atomic::AtomicUsize::new(128 << 20)),
         }
     }
 
@@ -3883,6 +3887,33 @@ impl Predecessors {
         })?;
         // The enclosing script and the compiler can see the very same
         // replacement. Share the verified raw bytes under the old stamp.
+        self.stamps.put(&stamp, digest);
+        Some(digest)
+    }
+
+    /// Cargo started by a script may clear hundreds of compiler outputs.
+    /// Consult the raw digest cache before stopping a process to read one.
+    /// The second check after the build has a separate, matching budget.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_rewrite(
+        &self,
+        roots: &Roots,
+        path: &Path,
+        stamp: Stamp,
+    ) -> Option<Digest> {
+        let target = roots.path(crate::roots::TARGET)?;
+        path.strip_prefix(target).ok()?;
+        if let Some(digest) = self.stamps.get(&stamp) {
+            return Some(digest);
+        }
+        if stamp.size > 128 << 20 {
+            return None;
+        }
+        let digest = self.snapshot(&self.cargo, stamp, 1, || {
+            crate::target_cleanup::Target::open(target)
+                .and_then(|root| root.open_predecessor(path))
+                .ok()
+        })?;
         self.stamps.put(&stamp, digest);
         Some(digest)
     }

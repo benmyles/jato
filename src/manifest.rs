@@ -52,8 +52,8 @@ pub enum State {
     /// An executed file needs its original bytes, even under TARGET.
     /// It must also still be executable by this account.
     Program(Digest, u16, u64),
-    /// A script's tool opened this file for reading and writing, but
-    /// left the same file untouched. It must still be writable.
+    /// A tool's update or a nested Cargo rewrite left the file's
+    /// bytes intact. Require the raw bytes and write access again.
     Update(Digest, u16, u64),
     /// A build script examined a file before replacing it. A later build
     /// can keep the rest of the record if it makes Cargo run that script.
@@ -1486,7 +1486,7 @@ impl DigestUse {
     fn for_input(input: &Input) -> Self {
         if matches!(input.state, State::Program(..)) {
             Self::Program
-        } else if input.root == crate::roots::TARGET {
+        } else if input.root == crate::roots::TARGET && !matches!(input.state, State::Update(..)) {
             Self::Placed
         } else {
             Self::Raw

@@ -16,6 +16,8 @@ If an object is missing before that restore starts, Jato checks for another usab
 
 A cached script can supply generated source to a later compiler while keeping its original check for a missing file. When the script lists a directory, adding or removing an entry can rerun that script. Jato can save the updated build for the next edit. It can also verify an existing object that an assembler checked before replacing. A change to the old object prevents reuse even if its size stays the same. Native tool commands keep the full output filename. A different generated object name can change a wrapper's output or exit status. When a build script starts Cargo, its reads still belong to the script with script caching disabled.
 
+If a build script runs Cargo in a second target directory, Jato can reuse a warm build even when the inner Cargo rewrites a fingerprint with identical contents. The old file stays an input. A change to it still requires a check. An edit to the calling application can leave the script and its embedded program in place.
+
 | Task | How Jato helps |
 | --- | --- |
 | Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. Focused checks can skip unrelated crates while verifying the full dependency chain. When Cargo has to check a package, Jato can learn missing local patches and workspace libraries with build scripts in the same pass. A bindings generator can watch Cargo’s target triple without requiring the caller to set `TARGET`. |

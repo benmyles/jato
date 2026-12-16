@@ -1,5 +1,17 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.167
+
+A script built a second executable with Cargo in a populated target. With a fresh cache every subsequent build declined the same fingerprint. Record the exact old file as a condition after verifying that the new bytes and permissions match. Account for both names when Cargo unlinks the compiler output and replaces its public hard link. Restrict this to observed Cargo operations under one script. Leave other tools and changed inputs to Cargo.
+
+The regression failed before the change and passed with the new checks. It changes a byte in the child executable, backdates it, edits the child's source and backdates that too. Separate runs with an 18 MiB payload exercised both script modes on stable and nightly. The configuration case still declined a recording when the command overwrote what it had read.
+
+In the first version of this change, a debug application in a three-package workspace carried a release binary using an 18 MiB static payload. After warming the target and switching to an empty cache, all 12 unchanged requests hit on both toolchains. Stable 1.100.1 with script caching off took a median 117 ms before and 9 ms after, versus 18 ms for Cargo. Nightly 2026-11-14 with script caching on took 120, 9 and 18 ms respectively. Eight edits to the outer application were slower. The stable medians were 252, 264 and 89 ms. Nightly took 251, 275 and 99 ms. The outer build rechecked its script at every edit. Alternating optimized builds of Jato, independent targets and stores, two jobs each, incremental off, all programs checked. Linux 7.3.4, Btrfs, AMD EPYC 9354, 64 logical CPUs, one-minute load 13 to 20.
+
+With script reuse fixed, all 16 edits continued in place with just one compilation each. The same comparison at a one-minute load of 81 to 85 gave stable medians of 223 ms before, 12 ms after and 23 ms for Cargo on unchanged requests. Nightly took 256, 12 and 21 ms. Edits still cost more than Cargo on this small application. Stable took 280, 273 and 98 ms, nightly 269, 292 and 104 ms. Both toolchains hit all 12 repeats, stored all eight edits and produced the expected program output throughout.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 435 unit tests, 496 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-15 · Jato 0.22.166
 
 A Cargo build script asked an assembler wrapper for two object files with different 16-digit prefixes. Its executable printed `first first` where Cargo printed `first second`. The wrapper tested the name without writing it into the object. No scan of that object could establish that the names were interchangeable.

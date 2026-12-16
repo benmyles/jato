@@ -6397,6 +6397,107 @@ fn main() {
 }
 
 #[test]
+fn nested_cargo_can_repeat_an_identical_rewrite_in_a_warm_target() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['inner']\n",
+        );
+        write(
+            p.root.join("inner/Cargo.toml"),
+            "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        let source = p.root.join("inner/src/main.rs");
+        write(&source, r#"fn main(){print!("first");}"#);
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){print!("{}",env!("CARRIED"));}"#,
+        );
+        write(
+            p.root.join("build.rs"),
+            r#"use std::process::Command;
+fn main() {
+    let target = std::env::var("HOST").unwrap();
+    let status = Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build","--release","--locked","-p","inner","--target",&target,
+               "--target-dir","target/nested"])
+        .env_remove("CARGO_TARGET_DIR").status().unwrap();
+    assert!(status.success());
+    let child = std::path::Path::new("target/nested").join(target).join("release/inner");
+    let output = Command::new(child).output().unwrap();
+    assert!(output.status.success());
+    println!("cargo:rustc-env=CARRIED={}", String::from_utf8(output.stdout).unwrap());
+    println!("cargo:rerun-if-changed=inner/src/main.rs");
+}"#,
+        );
+        let build = |cache: &str, value: &[u8]| {
+            let out = success(
+                p.command()
+                    .env("JATO_CACHE_SCRIPTS", scripts)
+                    .env("JATO_CACHE_DIR", p.temp.path().join(cache))
+                    .env("JATO_LOG", "debug")
+                    .args(["build", "-p", "app"]),
+            );
+            assert_eq!(
+                success(&mut Command::new(p.root.join("target/debug/app"))).stdout,
+                value,
+                "script cache {scripts}"
+            );
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        // Warm with another store. A first run in this one can change the
+        // child's dep-info. Give Cargo one more pass to settle the target.
+        build("first", b"first");
+        build("cache", b"first");
+        let recorded = build("cache", b"first");
+        let hits = p.count("build_hit");
+        let again = build("cache", b"first");
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "{scripts}\n{recorded}\n{again}"
+        );
+
+        // Changing only the consumer leaves the startup proof for its
+        // build script intact. Its nested marker cannot vouch for an
+        // outer unit, or force every outer unit to run again.
+        for label in ["red", "blue"] {
+            write(
+                p.root.join("src/main.rs"),
+                &format!(r#"fn main(){{print!("{{}}-{label}",env!("CARRIED"));}}"#),
+            );
+            let log = build("cache", format!("first-{label}").as_bytes());
+            assert!(
+                !log.contains("rechecking nested Cargo fingerprints"),
+                "{log}"
+            );
+        }
+        // Change the child under its output path without touching the source.
+        // The old fingerprint alone is no proof of the program's contents.
+        let profile = fs::read_dir(p.root.join("target/nested"))
+            .unwrap()
+            .filter_map(|d| d.ok().map(|e| e.path().join("release/inner")))
+            .find(|p| p.is_file())
+            .unwrap();
+        let mut changed = fs::read(&profile).unwrap();
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        fs::write(&profile, changed).unwrap();
+        make_old(&profile);
+        build("cache", b"first-blue");
+        assert_eq!(p.count("build_hit"), hits + 1);
+        write(&source, r#"fn main(){print!("other");}"#);
+        make_old(&source);
+        build("cache", b"other-blue");
+        build("cache", b"other-blue");
+    }
+}
+
+#[test]
 fn nested_cargo_rechecks_a_backdated_edit_in_a_populated_child_target() {
     if !observes() {
         return;

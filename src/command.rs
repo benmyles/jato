@@ -59,11 +59,11 @@ pub(crate) fn poll_until(
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// A script could receive a different native tool's output, or lose
-/// the inputs of a Cargo invocation when script caching was disabled.
+/// A nested Cargo can rewrite a target file without changing it.
+/// Check the original raw bytes as a condition of the whole build.
 macro_rules! whole_build_version {
     () => {
-        "v42"
+        "v43"
     };
 }
 
@@ -3495,10 +3495,10 @@ fn inherited_fingerprints(manifest: &Manifest) -> bool {
     inherited_marker(manifest, false).is_some()
 }
 
-/// A verified test selection can have read another unit's dep-info as
-/// ordinary script data. The manifest still checks those bytes. They are
-/// never evidence for a compiler, and do not discredit other *outputs*
-/// when we can show that Cargo itself did not read them.
+/// A verified test can read another unit's dep-info as script data.
+/// A nested Cargo can also replace its own dep-info unchanged below
+/// a separate target. Preserve those inputs, without treating them as
+/// an unobserved compiler decision by the outer Cargo.
 fn inherited_marker(manifest: &Manifest, same_test: bool) -> Option<&Path> {
     manifest.inputs.iter().enumerate().find_map(|(at, i)| {
         if i.root != roots::TARGET
@@ -3508,20 +3508,31 @@ fn inherited_marker(manifest: &Manifest, same_test: bool) -> Option<&Path> {
             return None;
         }
         let at = at as u32;
-        if same_test
-            && manifest.theirs.is_empty()
+        if manifest.theirs.is_empty()
             && i.link.is_none()
             && i.state.is_file()
             && manifest.own.binary_search(&at).is_ok()
             && manifest.cargos.binary_search(&at).is_err()
             && manifest.read.binary_search(&at).is_err()
             && manifest.strays.binary_search(&at).is_err()
-            && manifest
-                .scripts
-                .iter()
-                .any(|s| s.inputs.binary_search(&at).is_ok())
         {
-            return None;
+            let rewritten =
+                if !same_test && matches!(i.state, State::Update(..)) && !in_profile(&i.path) {
+                    manifest
+                        .outputs
+                        .binary_search_by(|o| (o.root, &o.path).cmp(&(i.root, &i.path)))
+                        .ok()
+                } else {
+                    None
+                };
+            if manifest.scripts.iter().any(|s| {
+                s.inputs.binary_search(&at).is_ok()
+                    && (same_test
+                        || rewritten
+                            .is_some_and(|out| s.outputs.binary_search(&(out as u32)).is_ok()))
+            }) {
+                return None;
+            }
         }
         Some(i.path.as_path())
     })
@@ -3555,13 +3566,14 @@ impl Start {
     }
 
     /// A verified starting build can only vouch for its actual outputs
-    /// that are in place. Use the same paths before and after selection.
+    /// that are in place. Only protect the outer Cargo's own profiles,
+    /// before and after selection. A deeper nested marker is never proof.
     fn placed_markers(&self) -> impl Iterator<Item = &Path> {
         self.manifest
             .outputs
             .iter()
             .zip(&self.placed)
-            .filter(|(o, placed)| **placed && o.root == roots::TARGET && cargo_dep_marker(&o.path))
+            .filter(|(o, placed)| **placed && o.root == roots::TARGET && in_profile(&o.path))
             .map(|(o, _)| o.path.as_path())
     }
 }
@@ -6676,6 +6688,149 @@ pub enum Recording<'a> {
     Unit(&'a mut Option<crate::ofd_lock::OfdLock>),
 }
 
+/// A Cargo run started by a script can read before replacing a file.
+/// Preserve the script's input even when both versions are identical.
+/// The leading Cargo's special treatment of its own metadata cannot
+/// apply here. Any path can be an input to another Cargo invocation.
+struct NestedRewrites<'a> {
+    report: &'a Report,
+    // A compiler output and its public hard link can have different
+    // change times. Cargo removes the former before examining the latter.
+    removed: HashMap<(u64, u64), (&'a Path, &'a observe::Access)>,
+    remaining: u64,
+}
+
+impl<'a> NestedRewrites<'a> {
+    fn new(report: &'a Report) -> Self {
+        let removed = report
+            .cargo_links
+            .iter()
+            .filter_map(|path| {
+                let a = report.paths.get(path)?;
+                let stamp = a.stamp?;
+                (a.nested_cargo && a.links == 2 && a.removed && !a.written && a.appeared)
+                    .then_some(((stamp.dev, stamp.ino), (path.as_path(), a)))
+            })
+            .collect();
+        Self {
+            report,
+            removed,
+            remaining: 128 << 20,
+        }
+    }
+
+    /// The two names must be accounted for both before and after. Do
+    /// not infer identity from a matching filename or an mtime.
+    fn paired(&self, path: &Path, a: &observe::Access, now: Stamp, digest: Digest) -> bool {
+        if !a.tried_removal || !self.report.cargo_links.contains(path) {
+            return false;
+        }
+        let Some(old) = a.stamp else { return false };
+        let Some(&(other, peer)) = self.removed.get(&(old.dev, old.ino)) else {
+            return false;
+        };
+        other != path
+            && peer.first < a.first
+            && peer.mode == a.mode
+            && peer.by == a.by
+            && peer.stamp.is_some_and(|s| {
+                s.same_contents(&old) && self.report.predecessors.get(&s) == Some(&digest)
+            })
+            && fs::symlink_metadata(other).is_ok_and(|m| Stamp::of(&m) == now)
+    }
+
+    /// Reuse a verified digest for a settled stamp, or re-read through
+    /// a descriptor without following links. Count both misses and failed
+    /// attempts against the build's verification budget.
+    fn matches(&mut self, store: &Store, path: &Path, now: Stamp, before: Digest) -> bool {
+        let stamps = store.stamps();
+        let digest = if let Some(digest) = stamps.get(&now) {
+            digest
+        } else {
+            let Some(left) = self.remaining.checked_sub(now.size.max(4096)) else {
+                return false;
+            };
+            self.remaining = left;
+            let Some(digest) = crate::cas::after_update(stamps, path, now) else {
+                return false;
+            };
+            stamps.put(&now, digest);
+            digest
+        };
+        digest == before && fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == now)
+    }
+
+    /// A replacement by Cargo, or a file it removed and a compiler
+    /// in the same build made again.
+    fn condition(
+        &mut self,
+        store: &Store,
+        path: &Path,
+        a: &observe::Access,
+        meta: &fs::Metadata,
+    ) -> Option<State> {
+        use std::os::unix::fs::MetadataExt;
+        if !a.nested_cargo
+            || a.link.is_some()
+            || a.origin.is_some()
+            || a.updated
+            || a.exclusive_create
+            || a.stray
+            || a.own_read
+            || a.own_wrote
+            || a.by.len() != 1
+            || observe::file_mode(meta) != a.mode
+        {
+            return None;
+        }
+        if a.written {
+            if a.removed || a.appeared || !a.created || a.first >= a.made || a.by[0] != a.wrote {
+                return None;
+            }
+            if a.kind == Kind::Dir
+                && meta.is_dir()
+                && a.tried_removal
+                && !a.executed
+                && a.listing.is_some()
+            {
+                return Some(State::observed_directory(a));
+            }
+        } else if !a.removed || !a.appeared || !a.tried_removal || a.read || a.executed {
+            return None;
+        }
+        if a.kind != Kind::File || !meta.is_file() {
+            return None;
+        }
+        let old = a.stamp?;
+        if old.size != meta.len() {
+            return None;
+        }
+        let &digest = self.report.predecessors.get(&old)?;
+        let now = Stamp::of(meta);
+        let state = match (a.links, meta.nlink()) {
+            (1, 1)
+                if !a.executed
+                    && !(a.read && a.tried_removal)
+                    && crate::manifest::updatable(path) =>
+            {
+                State::Update(digest, a.mode, 1)
+            }
+            (2, 2) if !a.written && self.report.cargo_links.contains(path) => {
+                State::File(digest, a.mode, 2)
+            }
+            (1, 2) if self.paired(path, a, now, digest) => {
+                if a.executed {
+                    State::Program(digest, a.mode, 2)
+                } else {
+                    State::File(digest, a.mode, 2)
+                }
+            }
+            _ => return None,
+        };
+        self.matches(store, path, now, digest).then_some(state)
+    }
+}
+
 /// Turn what was observed into a cache entry. An error says why this run
 /// cannot be reused.
 fn record(
@@ -6958,6 +7113,7 @@ fn record(
             .map(PathBuf::as_path)
             .unwrap_or(Path::new("build script"))
     };
+    let mut nested_cargo = NestedRewrites::new(report);
     let mut script_outputs = HashMap::new();
     if let Some(parts) = parts {
         for child in &parts.scripted {
@@ -7367,6 +7523,19 @@ fn record(
             None
         };
         if access.written && update.is_none() {
+            let nested = if !prior_absence
+                && job.scope == Scope::Build
+                && root == roots::TARGET
+                && tool.is_none()
+                && access.nested_cargo
+            {
+                now.as_ref()
+                    .ok()
+                    .and_then(|m| nested_cargo.condition(store, path, access, m))
+            } else {
+                None
+            };
+            let identical = nested.is_some();
             if !prior_absence
                 && !(root == roots::TARGET
                     && !access.stray
@@ -7378,14 +7547,16 @@ fn record(
                             && access.by.as_slice() == [child.under]
                             && child.window.supplied_probe(access)
                     }))
-                && (conditional
+                && (identical
+                    || conditional
                     || (access.wrote != 0
                         && access.probed
                         && access.first < access.made
                         && now.as_ref().is_ok_and(|m| m.is_file())))
             {
                 let place = (root, rel.to_owned());
-                let Some(state) = State::before_replacement(store, report, root, rel, access)
+                let Some(state) =
+                    nested.or_else(|| State::before_replacement(store, report, root, rel, access))
                 else {
                     // Keep the observations for the other units. Cargo has
                     // to run this script again, with the file it finds there.
@@ -7419,6 +7590,11 @@ fn record(
                         path.display()
                     ));
                 };
+                if matches!(state, State::Dir(..))
+                    && let Some(names) = listing
+                {
+                    listings.insert(place.clone(), names.clone());
+                }
                 conditional_outputs.insert(place.clone());
                 own.insert(place.clone());
                 if let Some(did) = scripts_did.get_mut(usize::from(access.wrote).wrapping_sub(1)) {
@@ -7456,7 +7632,7 @@ fn record(
                     path.display()
                 ));
             }
-            if access.read && !stale {
+            if access.read && !stale && !identical {
                 timing.tool_decline = crate::stamps::Counter::tool_declined_read;
                 return Err(access.read_write_decline(&writer, path, &now, report));
             }
@@ -7485,6 +7661,27 @@ fn record(
         }
         if access.removed && (access.kind != Kind::Absent || access.link.is_some()) {
             if carried.contains_key(&(root, rel.to_owned())) {
+                continue;
+            }
+            if access.nested_cargo
+                && root == roots::TARGET
+                && job.scope == Scope::Build
+                && let [script] = access.by.as_slice()
+                && let Some(did) = scripts_did.get_mut(usize::from(*script).wrapping_sub(1))
+                && let place = (root, rel.to_owned())
+                && parts.is_some_and(|p| p.outputs.contains_key(&place))
+                && let Ok(meta) = &now
+                && let Some(state) = nested_cargo.condition(store, path, access, meta)
+            {
+                did.0.push(place.clone());
+                conditional_outputs.insert(place.clone());
+                own.insert(place);
+                manifest.inputs.push(Input {
+                    root,
+                    path: rel.to_owned(),
+                    link: None,
+                    state,
+                });
                 continue;
             }
             // A script can make a private directory, ask a compiler to
@@ -12149,6 +12346,29 @@ mod tests {
             manifest.theirs.clear();
             manifest.inputs[0].link = Some(b"elsewhere".to_vec());
             assert!(inherited_marker(&manifest, true).is_some());
+
+            manifest.inputs[0].link = None;
+            manifest.inputs[0].state = State::Update([7; 32], 0o644, 1);
+            manifest.outputs.push(Output {
+                root: roots::TARGET,
+                path: PathBuf::from(path),
+                digest: [7; 32],
+                size: 30,
+                mode: 0o644,
+                encoding: Encoding::Raw,
+            });
+            manifest.scripts[0].outputs.push(0);
+            assert!(inherited_fingerprints(&manifest));
+            let nested = Path::new("nested/child").join(path);
+            manifest.inputs[0].path = nested.clone();
+            assert!(inherited_fingerprints(&manifest));
+            manifest.outputs[0].path = nested;
+            assert!(!inherited_fingerprints(&manifest));
+            manifest.cargos.push(0);
+            assert!(inherited_fingerprints(&manifest));
+            manifest.cargos.clear();
+            manifest.scripts[0].outputs.clear();
+            assert!(inherited_fingerprints(&manifest));
         }
     }
 
