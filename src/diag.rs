@@ -10553,7 +10553,15 @@ impl MetadataDependency {
 // panic strategies in one --all-targets check. A linked test's BuildPlan
 // has its own verification and remains usable in either case.
 fn compatible_profiles(work: &Path, cwd: &Path, test: bool) -> Option<()> {
-    if std::env::vars_os().any(|(key, _)| {
+    // Setting the debug level explicitly on both profiles to the
+    // same value leaves test's inherited level unchanged. Require both
+    // settings, even for zero. The dev default can come from a manifest
+    // or configuration, and a different setting may affect build scripts.
+    // Both variables also participate in the diagnostic selection.
+    if std::env::vars_os().any(|(key, value)| {
+        if test && key == "CARGO_PROFILE_TEST_DEBUG" {
+            return std::env::var_os("CARGO_PROFILE_DEV_DEBUG").as_ref() != Some(&value);
+        }
         (test && key.as_bytes().starts_with(b"CARGO_PROFILE_TEST_"))
             || key == "CARGO_PROFILE_DEV_PANIC"
     }) {

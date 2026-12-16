@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Retain unit-test diagnostic plans when the explicit test and dev debug levels match. Check unequal settings and an error confined to a unit test.
+- [ ] Measure how often other test overrides are identical to their inherited values. Verify package-specific settings before accepting any additional cases.
+
 - [x] Verify an earlier flag probe’s `readlink` on a regular output through the first compiler that replaced the file. Reject a check by a later writer alone.
 - [ ] Count repeated or overlapping flag probes in native dependencies and measure how often the first writer lacks a verified file condition.
 

@@ -26726,6 +26726,91 @@ fn linked_build_dependencies_cannot_supply_target_diagnostic_flags() {
 }
 
 #[test]
+fn matching_debug_overrides_keep_a_linked_unit_test_for_file_diagnostics() {
+    if !observes() {
+        return;
+    }
+    for (dev, test, direct) in [("0", "0", true), ("1", "1", true), ("0", "1", false)] {
+        let p = Project::whole();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['apps/*']\nresolver='2'\n",
+        );
+        for (name, path, body) in [
+            (
+                "menu-bar",
+                "main",
+                "fn main(){ other::run(); } #[test] fn works(){main();}",
+            ),
+            ("other", "lib", "pub fn run() {}"),
+        ] {
+            let dir = p.root.join("apps").join(name);
+            let deps = if path == "main" {
+                "[dependencies]\nother={path='../other'}\n"
+            } else {
+                ""
+            };
+            write(
+                dir.join("Cargo.toml"),
+                &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{deps}"),
+            );
+            write(dir.join(format!("src/{path}.rs")), body);
+        }
+        let run = || {
+            let mut cmd = p.command();
+            cmd.env("CARGO_PROFILE_DEV_DEBUG", dev)
+                .env("CARGO_PROFILE_TEST_DEBUG", test)
+                .env("CARGO_INCREMENTAL", "0")
+                .env("JATO_DIRECT_TEST", "0")
+                .env("JATO_CACHE_TESTS", "0");
+            cmd
+        };
+        success(run().args(["build", "-p", "menu-bar"]));
+        success(run().args([
+            "test",
+            "--no-run",
+            "--message-format=json",
+            "-p",
+            "menu-bar",
+            "-p",
+            "other",
+        ]));
+        let source = "apps/menu-bar/src/main.rs";
+        let diag = || {
+            output_retry_etxtbsy(run().args([
+                "diag",
+                "--json",
+                "--no-fallback",
+                "--errors-only",
+                source,
+            ]))
+        };
+        let out = diag();
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if !direct {
+            assert_eq!(out.status.code(), Some(2), "{report}");
+            assert_eq!(
+                report["fallback_reason"], "missing test-harness CheckPlan",
+                "{report}"
+            );
+            continue;
+        }
+        assert!(out.status.success(), "{dev} / {test}: {report}");
+        assert_eq!(report["source"], "rustc-direct", "{report}");
+        write(
+            p.root.join(source),
+            "fn main(){other::run();} #[test] fn works(){let _:u8=false;}",
+        );
+        let bad = diag();
+        assert_eq!(bad.status.code(), Some(1), "{bad:?}");
+        assert!(
+            String::from_utf8_lossy(&bad.stdout).contains("E0308"),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
 fn a_plain_diagnostic_does_not_use_the_test_profiles_debug_assertions() {
     if !observes() {
         return;

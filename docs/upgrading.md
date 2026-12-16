@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Matching profile settings in 0.22.189
+
+A linked unit test can provide a diagnostic plan when the only test override is `CARGO_PROFILE_TEST_DEBUG` and its value exactly matches `CARGO_PROFILE_DEV_DEBUG`. Other profile checks still apply. Existing cache entries remain usable. If the original build skipped the plan, a regular `jato diag` can learn it from Cargo.
+
 ## Native compiler flag checks in 0.22.188
 
 A build script can reuse a compiler flag check on a populated target after an earlier failed tool asked whether its output was a link. The first successful writer must have checked the original regular file. Both the script and the whole build retain that file’s digest, permissions and link count. Existing records remain eligible.

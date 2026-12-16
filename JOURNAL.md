@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.189
+
+A file check after building 28 packages could still report a missing test harness. Setting the dev and test debug levels to zero caused the test build to skip every diagnostic plan. Accept an explicit match for this one setting and retain the checks on other profile overrides, Cargo configuration and panic strategy.
+
+Two private 28-package workspaces reproduced the fallback on 0.22.182. Both checked directly after the change. The regression covers matching levels 0 and 1, unequal levels, and a type error confined to the binary’s unit test. The separate test for a different debug-assertions setting still sends the check through Cargo.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 470 unit tests, 538 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.188
 
 An unsupported C++ flag caused a failed probe to check an existing object with `readlink`. The next compiler checked the same regular file and replaced it. Both the build script and the enclosing build declined to record the result. Require one ordered probe and keep the first writer’s original file check. A second writer alone cannot establish it. Exercise script caching on and off, two replacements with the same bytes, a missing file and an edit of equal size.
