@@ -5612,6 +5612,284 @@ fn a_live_script_still_checks_each_header_beside_a_verified_one() {
 }
 
 #[test]
+fn cargo_recovers_from_a_rejected_workspace_wrapper_with_its_live_script() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("build.rs"),
+        r#"fn main(){
+        let file=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("header.h");
+        println!("cargo:rustc-env=SEEN={}",file.exists());
+        std::fs::write(file,"data").unwrap();
+        println!("cargo:rerun-if-changed=build.rs");
+    }"#,
+    );
+    let driver = p.temp.path().join("driver");
+    let replace = |body: &str| {
+        let next = driver.with_extension("next");
+        write(&next, &format!("#!/bin/sh\n{body}\n"));
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(next, &driver).unwrap();
+    };
+    let edit = |name: &str| {
+        let source = p.root.join("src/main.rs");
+        write(
+            &source,
+            &format!(r#"fn main(){{}} #[test] fn {name}(){{assert_eq!(env!("SEEN"),"false");}}"#),
+        );
+        make_old(&source);
+    };
+    let test = || {
+        let mut cmd = p.command();
+        cmd.env("CARGO_CACHE_RUSTC_INFO", "1")
+            .env("JATO_CACHE_TESTS", "0")
+            .env("RUSTC_WORKSPACE_WRAPPER", &driver)
+            .args(["test", "-p", "app", "--bin", "app"]);
+        cmd
+    };
+    replace(r#"exec "$@""#);
+    edit("original");
+    success(&mut test());
+    edit("later");
+    success(&mut test());
+    let target = p.root.join("target");
+    let marker = target.join(
+        files_of(&target)
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("dep-build-script-"))
+            })
+            .unwrap(),
+    );
+    let before = fs::read(&marker).unwrap();
+    replace("echo rejected-probe >&2;exit 42");
+    edit("rejected");
+    let out = output_retry_etxtbsy(test().env("JATO_EARLY_RECHECK", "0"));
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("rejected-probe"),
+        "{out:?}"
+    );
+    assert_eq!(
+        fs::read(&marker).ok(),
+        Some(before),
+        "workspace probe removed the build-script marker"
+    );
+    replace(r#"exec "$@""#);
+    edit("recovered");
+    let ok = success(&mut test());
+    assert!(
+        String::from_utf8_lossy(&ok.stdout).contains("test recovered ... ok"),
+        "{ok:?}"
+    );
+}
+
+#[test]
+fn a_new_runner_must_not_mask_settings_read_by_a_script() {
+    if !observes() {
+        return;
+    }
+    for input in ["config", "env"] {
+        let p = Project::whole();
+        let expression = if input == "config" {
+            r#"std::path::Path::new(".cargo/config.toml").is_file()"#
+        } else {
+            r#"std::env::var_os("APP_SETTING_ONLY_IN_CARGO").is_some()"#
+        };
+        write(
+            p.root.join("build.rs"),
+            &format!(
+                r#"fn main(){{
+            let file=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("generated.h");
+            if !file.exists() {{ std::fs::write(file,"header").unwrap(); }}
+            println!("cargo:rustc-env=APP_OBSERVED={{}}",{expression});
+            println!("cargo:rerun-if-changed=build.rs");
+        }}"#
+            ),
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){} #[test] fn setting(){println!("observed={}",env!("APP_OBSERVED"));}"#,
+        );
+        let test = || {
+            success(
+                p.command()
+                    .env_remove("APP_SETTING_ONLY_IN_CARGO")
+                    .env("JATO_CACHE_TESTS", "0")
+                    .args(["test", "-q", "--bin", "app", "--", "--nocapture"]),
+            )
+        };
+        for _ in 0..2 {
+            let out = test();
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("observed=false"),
+                "{input}: {out:?}"
+            );
+        }
+        let config = p.root.join(".cargo/config.toml");
+        let extra = if input == "config" {
+            ""
+        } else {
+            "[env]\nAPP_SETTING_ONLY_IN_CARGO='new'\n"
+        };
+        write(
+            &config,
+            &format!("[target.'cfg(unix)']\nrunner='env'\n{extra}"),
+        );
+        make_old(&config);
+        let out = test();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("observed=true"),
+            "{input}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn a_new_cargo_runner_keeps_the_live_script_and_can_refuse_the_test() {
+    use std::os::unix::fs::PermissionsExt;
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let script = p.root.join("build.rs");
+    write(
+        &script,
+        r#"fn main() {
+        let dir=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let file=dir.join("header.h");
+        let seen=file.exists();
+        std::fs::write(&file,"generated").unwrap();
+        println!("cargo:rustc-env=SEEN={seen}");
+        println!("cargo:rerun-if-changed=build.rs");
+    }"#,
+    );
+    let source = p.root.join("src/main.rs");
+    let original = r#"fn main(){println!("{}",env!("SEEN"));} #[test] fn kept(){assert_eq!(env!("SEEN"),"false");}"#;
+    write(&source, original);
+    let trace = p.temp.path().join("runner.trace");
+    let test = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_TESTS", "0")
+            .env("JATO_LOG", &trace)
+            .args(["test", "-p", "app", "--bin", "app"]);
+        cmd
+    };
+    let run = || {
+        let out = success(
+            p.command()
+                .env("JATO_LOG", &trace)
+                .args(["run", "-q", "-p", "app"]),
+        );
+        assert_eq!(out.stdout, b"false\n", "{out:?}");
+    };
+    success(&mut test());
+    run();
+    success(
+        p.command()
+            .args(["check", "--all-targets", "-q", "-p", "app"]),
+    );
+    write(&trace, "");
+    let runner = p.temp.path().join("run");
+    write(
+        &runner,
+        "#!/bin/sh\necho accepted-by-runner >&2\nexec \"$@\"\n",
+    );
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        p.root.join(".cargo/config.toml"),
+        &format!("[target.'cfg(unix)']\nrunner=[{:?}]\n", runner),
+    );
+    for _ in 0..2 {
+        let out = success(&mut test());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("accepted-by-runner"),
+            "{out:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+    }
+    run();
+    success(
+        p.command()
+            .env("JATO_EARLY_RECHECK", "0")
+            .args(["diag", "src/main.rs"]),
+    );
+    run();
+    write(&source, &original.replace("fn kept()", "fn newest()"));
+    make_old(&source);
+    success(&mut test());
+    run();
+    success(p.command().env("JATO_LOG", &trace).args([
+        "check",
+        "--all-targets",
+        "-q",
+        "-p",
+        "app",
+    ]));
+    success(&mut test());
+    write(&source, original);
+    make_old(&source);
+    run();
+    success(&mut test());
+    write(&runner, "#!/bin/sh\necho rejected-by-runner >&2\nexit 42\n");
+    let out = output_retry_etxtbsy(&mut test());
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("rejected-by-runner"),
+        "{out:?}"
+    );
+    write(&runner, "#!/bin/sh\necho ran-after-edit >&2\nexec \"$@\"\n");
+    write(
+        &source,
+        "fn main(){} #[test] fn edited(){assert_eq!(env!(\"SEEN\"),\"false\");panic!(\"edited-test\");}",
+    );
+    make_old(&source);
+    let out = output_retry_etxtbsy(&mut test());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("ran-after-edit"),
+        "{out:?}"
+    );
+    let log = fs::read_to_string(&trace).unwrap();
+    assert!(
+        !log.contains("skipped second Cargo"),
+        "a custom runner still launched through Cargo"
+    );
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stdout).contains("edited-test"),
+        "{out:?}"
+    );
+    write(
+        &source,
+        r#"fn main(){} #[test] fn altered(){assert_eq!(env!("SEEN"),"false");}"#,
+    );
+    make_old(&source);
+    success(&mut test());
+    write(&source, original);
+    make_old(&source);
+    let out = success(test().env("JATO_EARLY_RECHECK", "0"));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("test kept"),
+        "{out:?}"
+    );
+    write(
+        &script,
+        r#"fn main(){println!("cargo:rustc-env=SEEN=recompiled");}"#,
+    );
+    make_old(&script);
+    let out = output_retry_etxtbsy(&mut test());
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stdout).contains("recompiled"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn a_second_cargo_test_after_replacing_the_wrapper_retains_the_script_run() {
     if !observes() {
         return;

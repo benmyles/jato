@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Retain verified fingerprints when Cargo sees a new runner and after a workspace wrapper rejects a compiler probe. Check that a script reading the configuration still observes the change.
+- [ ] Compare fresh and changed runner settings inherited from a parent directory with runs from nested packages in the same workspace.
+
 - [x] Confirm the ordered fingerprint for a large crate and recheck original and newly included files after a link count change. Cover an unsaved buffer and a symlink.
 - [ ] Measure repeat diagnostics on a large crate with several test targets that share the same source files.
 
@@ -25,7 +28,7 @@
 - [ ] Measure the remaining time spent matching script inputs to output records on real native packages with deep include trees.
 
 - [x] Preserve the original result across an executable replacement and two test launches with both direct modes off. Cover an atomic swap and a different path.
-- [ ] Check an existing target after changing Cargo runners or replacing a custom rustc wrapper used for a test dispatch.
+- [x] Check an existing target after changing Cargo runners or replacing a custom rustc wrapper used for a test dispatch.
 
 - [x] Compare repeated test dispatch in a target with thousands of generated files. Avoid walking the full output path to identify its ordinary profile.
 - [ ] Measure reuse of a verified script marker across consecutive files in a generated directory. Exercise a symlink replacing the second file.

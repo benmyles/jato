@@ -1848,6 +1848,7 @@ impl<W: Write, D: Write> Write for ProgressOnly<W, D> {
 
 /// A Cargo command made ready to be looked up.
 struct Prepared {
+    verified_markers: Option<std::collections::HashSet<PathBuf>>,
     dirs: CargoDirs,
     job: Job,
     store: Store,
@@ -1979,6 +1980,7 @@ fn prepare_session(
     crate::scratch::maintain(&mut store, false, true);
     let recipe = job.recipe();
     Ok(Some(Prepared {
+        verified_markers: None,
         dirs,
         job,
         store,
@@ -2589,13 +2591,26 @@ fn make(
     target_lock: Option<&LockedTarget>,
 ) -> Result<Supervised> {
     let Prepared {
-        job, store, recipe, ..
+        job,
+        store,
+        recipe,
+        verified_markers,
+        ..
     } = &mut prepared;
     let start = command::start_from_cached(job, store, recipe, cache)
         .or_else(|| command::rest_on(job, store, recipe))
         .or_else(|| command::seed_from(job, store, recipe));
-    if target_lock.is_some() && job.verify_target_units() {
-        command::recheck_previous_selection(job, store, recipe, start.as_ref());
+    if target_lock.is_some() && start.is_none() && !learn_plans(target_lock) {
+        *verified_markers = command::verified_script_markers(job, store, recipe);
+    }
+    if target_lock.is_some() && (job.verify_target_units() || verified_markers.is_some()) {
+        command::recheck_previous_selection(
+            job,
+            store,
+            recipe,
+            start.as_ref(),
+            verified_markers.as_ref(),
+        );
     }
     supervise(cmd, prepared, name, begun, whole, start, target_lock)
 }
@@ -2612,6 +2627,7 @@ fn supervise(
     start: Option<command::Start>,
     target_lock: Option<&LockedTarget>,
 ) -> Result<Supervised> {
+    let verify_scripts = prepared.verified_markers.is_some();
     let mixed = prepared.job.mixed_target.is_some();
     let result = supervise_once(cmd, prepared, name, begun, whole, start, target_lock)?;
     let Supervised::Doubted(again) = result else {
@@ -2631,6 +2647,10 @@ fn supervise(
     }
     if mixed {
         prepared.require_shared_target_checks();
+    }
+    if verify_scripts {
+        prepared.verified_markers =
+            command::verified_script_markers(&prepared.job, &mut prepared.store, &prepared.recipe);
     }
     supervise_once(again, prepared, name, begun, whole, None, target_lock)
 }
@@ -2943,6 +2963,7 @@ fn supervise_once(
         mut store,
         recipe,
         dirs,
+        verified_markers,
     } = prepared;
     let terminal_out = io::stderr().is_terminal();
     let escaped = target_lock.is_some_and(|t| t.unmarked);
@@ -3040,6 +3061,8 @@ fn supervise_once(
                 clippy: matches!(crate::subcommand(&job.request.args), Some((_, "clippy"))),
                 verified: command::shared_guards(start.as_ref(), job.clippy_no_deps()),
             })
+        } else if early && let Some(paths) = &verified_markers {
+            Some(observe::Recheck::Units(paths.clone()))
         } else if can_recheck
             && (escaped
                 || job.mixed_target.is_some()
@@ -3296,6 +3319,7 @@ fn supervise_once(
             &report,
             parts.start.as_ref().filter(|_| !overlapped),
             target,
+            verified_markers.as_ref().filter(|_| !overlapped),
         )?
     {
         after.mark("verify");
@@ -3357,6 +3381,14 @@ fn supervise_once(
         let reason = "another Cargo acquired the target before this build could be recorded";
         store.note_unrecorded(reason);
         crate::why::build_event(name, reason);
+        log(name, reason);
+    } else if let Some(markers) = verified_markers {
+        let reason = format!(
+            "Cargo checked its settings with {} verified fingerprints in place",
+            markers.len()
+        );
+        store.note_unrecorded(&reason);
+        crate::why::build_event(name, &reason);
         log(name, reason);
     } else if record_build {
         let _ = command::finish(

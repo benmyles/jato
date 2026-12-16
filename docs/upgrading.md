@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Adding a runner or repairing a workspace wrapper in 0.22.211
+
+On a populated target, adding a runner or recovering from a failed compiler probe could cause a script to see its own old output on an extra run. Jato now checks the script, generated files and Cargo run records in place before leaving its fingerprints to Cargo. Cargo decides how to run the command. Jato saves no whole build from this transition. Existing targets and cache entries remain usable.
+
 ## Checking linked tests and diagnostic results in 0.22.210
 
 Jato reads source metadata in batches when constructing a fingerprint. The order of the names and digests in the fingerprint is unchanged. A later lookup checks the files again. Existing test and diagnostic records remain usable.

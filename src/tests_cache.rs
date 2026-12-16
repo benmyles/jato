@@ -1702,6 +1702,12 @@ pub(crate) fn run_single_direct(
         let Ok(st) = Store::open() else {
             return Ok(None);
         };
+        // A custom runner or an unavailable cache can still require Cargo
+        // until this point. Only report a launch we are committed to.
+        log(
+            "test",
+            format_args!("direct exec {} (skipped second Cargo)", binary.display()),
+        );
         opened = st;
         &mut opened
     };

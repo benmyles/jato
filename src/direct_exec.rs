@@ -1700,10 +1700,6 @@ pub fn try_run_test(args: &[OsString], at: usize, ready: &ReadyExec) -> Result<O
         Some(format!("     Running {label} ({shown})"))
     };
 
-    log(
-        "test",
-        format_args!("direct exec {} (skipped second Cargo)", exe_path.display()),
-    );
     crate::tests_cache::run_single_direct(
         None,
         args,

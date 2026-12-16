@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.211
+
+A test that checked whether its script had seen an earlier header changed from false to true after adding a runner. A workspace wrapper rejecting a compiler probe also removed a script fingerprint before Cargo selected any crate. Verify the live script and its run records under the profile locks. Only a runner added in a new settings file observed solely by Cargo can use this check. When a wrapper changes the compiler probe file, leave that file to Cargo and recheck the other units. The transition publishes no whole build.
+
+Covered a rejected runner, wrapper recovery, diagnostic checks between test and run, backdated edits and a script that reads the new setting. Also checked the fallback with early fingerprint checks off. The log reports direct dispatch only when the custom runner check allows it.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 484 unit tests, 569 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.210
 
 Check a linked test’s compiler inputs and depfile with the verified regular files already in its fingerprint. Keep the full ordered digest stream and separate checks for editor buffers, links and files added by the edit. A 640-file binary caught backdated changes through a second name and in an include first seen by the linked test. Ten Cargo cases passed in each configuration.

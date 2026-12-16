@@ -1746,6 +1746,17 @@ fn verify_live_outputs(
     manifest: &Manifest,
     switch: Option<&crate::target_lock::CargoLocks>,
 ) -> Option<(u64, Duration)> {
+    check_live_files(job, manifest)?;
+    match store
+        .holds_all_parallel(&manifest.outputs, &[], &job.roots)
+        .0
+    {
+        None => Some((0, Duration::ZERO)),
+        Some(failure) => switch_compiler_cache(job, store, manifest, failure, switch?),
+    }
+}
+
+fn check_live_files(job: &Job, manifest: &Manifest) -> Option<()> {
     let target = job.roots.path(roots::TARGET)?;
     crate::target_cleanup::check_parents(
         Some(target),
@@ -1759,13 +1770,7 @@ fn verify_live_outputs(
     if !manifest.removals_hold(&job.roots) {
         return None;
     }
-    match store
-        .holds_all_parallel(&manifest.outputs, &[], &job.roots)
-        .0
-    {
-        None => Some((0, Duration::ZERO)),
-        Some(failure) => switch_compiler_cache(job, store, manifest, failure, switch?),
-    }
+    Some(())
 }
 
 /// A script may have produced exactly the file a different cached run
@@ -3858,6 +3863,336 @@ fn previous_markers(store: &mut Store, recipe: &Digest, key: &Digest) -> Option<
     )
 }
 
+fn runner_file(work: &Path) -> Option<(PathBuf, toml::Table)> {
+    let dir = work.join(".cargo");
+    if !dir.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let (name, other) = match dir.join("config").symlink_metadata() {
+        Ok(meta) if meta.is_file() => ("config", "config.toml"),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => ("config.toml", "config"),
+        _ => return None,
+    };
+    if !crate::target_cleanup::link_free_metadata(&dir.join(name))?.is_file()
+        || !matches!(dir.join(other).symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    let (found, text) = crate::read_cargo_config(&dir).ok()??;
+    if name != found {
+        return None;
+    }
+    let config = text.parse::<toml::Table>().ok()?;
+    Some((Path::new(".cargo").join(name), config))
+}
+
+fn runner_only(config: &toml::Table) -> bool {
+    let Some(targets) = config.get("target").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    config.len() == 1
+        && !targets.is_empty()
+        && targets.values().all(|v| {
+            v.as_table()
+                .is_some_and(|t| t.len() == 1 && t.contains_key("runner"))
+        })
+}
+
+fn workspace_driver(job: &Job) -> bool {
+    let setup = job.roots.path(roots::WORK).and_then(runner_file);
+    uses_workspace_driver(setup.as_ref())
+}
+
+fn uses_workspace_driver(setup: Option<&(PathBuf, toml::Table)>) -> bool {
+    [
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    ]
+    .into_iter()
+    .any(|key| env::var_os(key).is_some_and(|v| !v.is_empty()))
+        || setup.is_some_and(|(_, config)| {
+            config
+                .get("build")
+                .and_then(|t| t.get("rustc-workspace-wrapper"))
+                .and_then(toml::Value::as_str)
+                .is_some_and(|p| !p.is_empty())
+        })
+}
+
+fn script_marker(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_bytes().starts_with(b"dep-build-script-"))
+}
+
+/// A runner added to an existing checkout is a setting. Cargo must see
+/// it and choose how to run the tests. In particular do not restore a
+/// build, answer for Cargo or publish a new build from that transition.
+/// A forced recompile of an unchanged script program can itself change
+/// the tests if that script looks for an output before creating it.
+/// Check all its live files under the profile locks before letting
+/// Cargo make its own freshness decisions about these exact markers.
+pub(crate) fn verified_script_markers(
+    job: &Job,
+    store: &mut Store,
+    recipe: &Digest,
+) -> Option<HashSet<PathBuf>> {
+    if env::var_os("JATO_NEAR").is_some_and(|v| v == "0")
+        || !matches!(
+            crate::subcommand(&job.request.args),
+            Some((_, "build" | "b" | "check" | "c" | "test" | "t"))
+        )
+        || job.mixed_target.is_some()
+        || job.declares_env()
+    {
+        return None;
+    }
+    let work = job.roots.path(roots::WORK)?;
+    let setup = runner_file(work);
+    let runner = setup
+        .as_ref()
+        .and_then(|(path, config)| runner_only(config).then_some(path.as_path()));
+    let wrapper = uses_workspace_driver(setup.as_ref());
+    if runner.is_none() && !wrapper {
+        return None;
+    }
+    let target = job.roots.path(roots::TARGET)?;
+    let recent = builds_here(&job.roots);
+    let (source, key) = recent
+        .iter()
+        .rev()
+        .find(|(r, _)| r == recipe)
+        .or_else(|| recent.last())?;
+    let other = source != recipe;
+    if other && runner.is_none() {
+        return None;
+    }
+    let entry = store.entry(key).ok()??;
+    let mut manifest = build_manifest(store, source, &entry, None)?;
+
+    if !has_live_script_inputs(&manifest)
+        || inherited_fingerprints(&manifest)
+        || manifest.placed(&job.roots).is_err()
+    {
+        return None;
+    }
+    let locks = crate::target_lock::Profiles::manifest(&manifest)
+        .lock_existing(target)
+        .ok()?;
+    if nested_script_locks(job, &manifest, Reuse::LiveScript)
+        .ok()?
+        .is_some()
+    {
+        return None;
+    }
+    let existing = live_script_paths(
+        job,
+        store,
+        &mut manifest,
+        None,
+        Reuse::LiveScript,
+        Some(&locks),
+    );
+
+    if existing.is_empty() {
+        return None;
+    }
+    let mut here = Here::new(
+        &job.roots,
+        &job.request.env,
+        &job.path,
+        job.facts.width,
+        job.facts.ansi,
+    );
+    let changes = manifest
+        .differences_with_seen(&mut here, store, MOST, false)
+        .ok()?;
+    let mut added = false;
+    let mut edits = Vec::new();
+    for change in changes {
+        let i = change.input;
+        let input = &manifest.inputs[i as usize];
+        if input.root != roots::WORK
+            || runner.is_none_or(|rel| input.path != rel && input.path != Path::new(".cargo"))
+        {
+            edits.push(change);
+            continue;
+        }
+        if input.state != State::Absent
+            || input.link.is_some()
+            || manifest.cargos.binary_search(&i).is_err()
+            || manifest.strays.binary_search(&i).is_ok()
+            || manifest
+                .parts
+                .iter()
+                .any(|part| part.inputs.binary_search(&i).is_ok())
+            || manifest
+                .scripts
+                .iter()
+                .any(|part| part.inputs.binary_search(&i).is_ok())
+        {
+            return None;
+        }
+        added |= runner == Some(input.path.as_path());
+    }
+
+    let probe = if !added && wrapper && !other {
+        let index = manifest.outputs.iter().position(|out| {
+            out.root == roots::TARGET && out.path == Path::new(".rustc_info.json")
+        })?;
+        let cache = compiler_cache(&manifest, index)?;
+        let path = target.join(&cache.path);
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file()
+            || std::os::unix::fs::MetadataExt::nlink(&meta) != 1
+            || store.holds(cache, &path, &job.roots)
+        {
+            return None;
+        }
+        Some(index)
+    } else if !added {
+        return None;
+    } else {
+        None
+    };
+
+    let stale = manifest.stale_for_selection(&edits, false, other).ok()?;
+    if !stale.replanned.is_empty() || stale.scripts.contains(&true) {
+        return None;
+    }
+    if other
+        || probe.is_some()
+        || stale.again.contains(&true)
+        || verify_live_outputs(job, store, &manifest, None).is_none()
+    {
+        return live_script_programs(job, store, &manifest, &stale, probe);
+    }
+    let markers: HashSet<_> = manifest
+        .outputs
+        .iter()
+        .filter(|o| o.root == roots::TARGET && in_profile(&o.path))
+        .map(|o| o.path.clone())
+        .collect();
+    (!markers.is_empty()).then_some(markers)
+}
+
+/// A test and its program can both have changed since Cargo first
+/// saw the runner. Keep only the fingerprints of unchanged build-script
+/// programs. Their scripts, the scripts' outputs and Cargo's run records
+/// must still agree. Cargo rechecks all other compilations as usual.
+fn live_script_programs(
+    job: &Job,
+    store: &mut Store,
+    manifest: &Manifest,
+    stale: &Stale,
+    probe: Option<usize>,
+) -> Option<HashSet<PathBuf>> {
+    let again = omissions(manifest, &stale.again, &stale.scripts, false);
+    if !again.compilers_only(manifest) {
+        return None;
+    }
+    let mut kept = HashSet::new();
+    let mut profiles = HashSet::new();
+    let mut dirs = HashSet::new();
+    let mut program_dirs = HashSet::new();
+    for script in &manifest.scripts {
+        let program = &manifest.outputs[script.program as usize];
+        if program.root != roots::TARGET {
+            return None;
+        }
+        // Require the directory of the actual program, with its
+        // matching recorded marker. A nested Cargo is out of scope.
+        let profile = crate::target_lock::profile(&program.path)?;
+        profiles.insert(profile);
+        let dir = if let Some(dir) = script_dir_at(&program.path, profile) {
+            dir
+        } else {
+            let parent = program.path.parent()?;
+            if parent.parent()? != profile.join("build") {
+                return None;
+            }
+            profile.join(".fingerprint").join(parent.file_name()?)
+        };
+        dirs.insert(dir);
+        program_dirs.insert(program.path.parent()?);
+        kept.insert(script.program);
+        kept.extend(script.outputs.iter().copied());
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    // Cargo keeps stdout, including rustc-env, even for a run with
+    // no generated files. Require the complete run and fingerprint
+    // directories, also when the script only created a directory.
+    let mut runs = HashSet::new();
+    for (dir, marker) in script_run_markers(&manifest.outputs) {
+        let profile = crate::target_lock::profile(&marker?.path)?;
+        if !profiles.contains(profile) {
+            return None;
+        }
+        let parent = dir.parent()?;
+        if parent == profile.join(".fingerprint") {
+            runs.insert(profile.join("build").join(dir.file_name()?));
+        } else if dir.ends_with("fingerprint")
+            && parent.parent()?.parent()? == profile.join("build")
+        {
+            runs.insert(parent.join("run"));
+        } else {
+            return None;
+        }
+        runs.insert(dir.to_owned());
+    }
+    if runs.is_empty()
+        || manifest
+            .scripts
+            .iter()
+            .flat_map(|s| &s.outputs)
+            .filter_map(|&id| script_run_dir(&manifest.outputs[id as usize].path))
+            .any(|dir| !runs.contains(&dir))
+    {
+        return None;
+    }
+    let mut leave = Vec::with_capacity(manifest.outputs.len());
+    let mut markers = HashSet::new();
+    let mut matched = HashSet::new();
+    for (i, out) in manifest.outputs.iter().enumerate() {
+        let path = &out.path;
+        let dir = path.parent()?;
+        let program = dirs.contains(dir);
+        if program && in_profile(path) {
+            if !path
+                .file_name()?
+                .as_bytes()
+                .starts_with(b"dep-build-script-build-script-")
+            {
+                return None;
+            }
+            if out.root != roots::TARGET || kept.contains(&(i as u32)) || !matched.insert(dir) {
+                return None;
+            }
+            markers.insert(path.clone());
+        }
+        let require = out.root != roots::TARGET
+            || kept.contains(&(i as u32))
+            || program
+            || program_dirs.contains(dir)
+            || runs.contains(dir)
+            || (crate::target_lock::profile(path).is_none() && !profiles.contains(dir));
+        if require && again.leave[i] {
+            return None;
+        }
+        leave.push(!require || probe == Some(i));
+    }
+    if matched.len() != dirs.len() {
+        return None;
+    }
+    check_live_files(job, manifest)?;
+    store
+        .holds_all_parallel(&manifest.outputs, &leave, &job.roots)
+        .0
+        .is_none()
+        .then_some(markers)
+}
+
 /// Request previously selected units whose markers this start cannot vouch
 /// for. Historical fingerprints tell us what to recheck, never what to trust.
 pub(crate) fn recheck_previous_selection(
@@ -3865,6 +4200,7 @@ pub(crate) fn recheck_previous_selection(
     store: &mut Store,
     recipe: &Digest,
     start: Option<&Start>,
+    verified_markers: Option<&HashSet<PathBuf>>,
 ) {
     if let Some(start) = start {
         if !start.other {
@@ -3918,10 +4254,21 @@ pub(crate) fn recheck_previous_selection(
                 .filter(|p| cargo_dep_marker(p))
         })
         .collect();
+    // Cargo may reject a workspace wrapper before it even selects
+    // a unit. Ask for script compilers when Cargo actually consults
+    // their markers, keeping the old run intact on a failed probe.
+    let defer_scripts =
+        env::var_os("JATO_EARLY_RECHECK").is_none_or(|v| v != "0") || workspace_driver(job);
     let markers: Vec<_> = previous
         .iter()
         .filter_map(|output| {
-            if output.root != roots::TARGET || protected.contains(output.path.as_path()) {
+            if output.root != roots::TARGET
+                || protected.contains(output.path.as_path())
+                || verified_markers.is_some_and(|set| set.contains(&output.path))
+            {
+                return None;
+            }
+            if defer_scripts && script_marker(&output.path) {
                 return None;
             }
             let (profile, _) = cargo_dep_unit(&output.path)?;
@@ -4169,6 +4516,7 @@ pub fn recheck_target_units(
     report: &Report,
     start: Option<&Start>,
     target: &Path,
+    verified_markers: Option<&HashSet<PathBuf>>,
 ) -> Result<bool> {
     // A build from a populated target can have inherited some of Cargo's
     // freshness decisions without observing the corresponding compilers.
@@ -4197,10 +4545,18 @@ pub fn recheck_target_units(
             && access.own_read
             && !access.own_wrote
             && !trusted.contains(rel)
+            && !verified_markers.is_some_and(|checked| checked.contains(rel))
         {
             unknown.get_or_insert((path, rel));
         }
-        markers.push(path);
+        // The next pass verifies the script and its fingerprint
+        // again. Only spare the exact file Cargo read unchanged.
+        if !verified_markers.is_some_and(|checked| checked.contains(rel))
+            || !script_marker(rel)
+            || access.own_wrote
+        {
+            markers.push(path);
+        }
     }
     let Some((unknown, rel)) = unknown else {
         return Ok(false);
