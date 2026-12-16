@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Separate the first lookup miss from the check that ruled out reusing the script’s live outputs. Record the input type without including source or environment values.
+- [ ] Compare snapshot declines across generated headers, objects and archives in repeated native builds. Separate the byte limit from files that change mid-read.
+
 - [x] Preserve plan order and byte accounting when decoding a large set in parallel. Verify both halves of the Cargo inventory, including missing paths.
 - [ ] Measure diagnostic startup across simultaneous worktrees on machines with two to eight available CPUs.
 - [x] Keep a local diagnostic success across an edit that reports an error. Test undo with the manifest path folded into the code and then change an included file.

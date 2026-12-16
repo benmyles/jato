@@ -121,6 +121,8 @@ Jato cleans up old entries automatically. If writers are waiting and there is ro
 
 When several builds share the cache, `jato stats` shows how often diagnostic updates share a write and how many entries Jato examines to free space. It counts index syncs by trigger and shows how many ran on a worker. After a compiler result or diagnostic plan commits, Cargo can start the next compilation while the worker keeps the writer lock through the scheduled sync. Set `JATO_ASYNC_RECORD=0` to finish that sync inline. Use `jato limit 20GiB` to set a cache budget or `jato remote URL` to share a cache across machines.
 
+A first miss such as `now exists` can describe a generated directory that Jato then verifies. If Jato still needs Cargo, look for `live script validation failed` in `jato why`. Its `stage` tells you which check failed. The line can include the number of differences, the input category and its recorded state. `generated output snapshots` counts reads and declines when tools replace files in a build script’s output directory. `unsettled` counts attempts on recent files. `verified_bytes` counts successful snapshots and `elapsed_us` sums time spent on all attempts.
+
 If a build takes a long time to return after Cargo finishes, check `jato why` for time waiting to retire old objects and time spent removing files after releasing the index lock. Concurrent operations can overlap, so the totals can exceed wall time.
 
 For a busy cache, compare `churn` in two readings of `jato stats --json`. `recipe_misses_1h` counts empty local lookups within an hour of a recorded eviction for that command. `reasked_1h` counts exact results recorded again within an hour. Both use bounded histories.

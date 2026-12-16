@@ -604,6 +604,9 @@ pub(crate) struct RebuildCauses {
     borrowed: usize,
     scripts: usize,
     widest: Option<(u32, usize)>,
+    /// Record the first script input at the decision. A later scan of
+    /// the output graph could select an unrelated compiler difference.
+    pub(crate) first_script_input: Option<u32>,
 }
 
 impl RebuildCauses {
@@ -2722,6 +2725,7 @@ impl Manifest {
                 for (script, again) in self.scripts.iter().zip(&mut stale.scripts) {
                     if script.inputs.binary_search(&at).is_ok() {
                         stale.causes.scripts += usize::from(!*again);
+                        stale.causes.first_script_input.get_or_insert(at);
                         *again = true;
                         scripted = true;
                         readers += 1;
@@ -4542,6 +4546,7 @@ mod tests {
                     programs: 1,
                     scripts: 1,
                     widest: Some((7, 1)),
+                    first_script_input: Some(7),
                     ..Default::default()
                 },
                 again: vec![true, false],
@@ -4556,6 +4561,7 @@ mod tests {
                     programs: 1,
                     scripts: 1,
                     widest: Some((0, 1)),
+                    first_script_input: Some(0),
                     ..Default::default()
                 },
                 again: vec![true, false],

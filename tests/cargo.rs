@@ -7675,6 +7675,22 @@ fn main() {
         fs::create_dir_all(&foreign).unwrap();
         let changed = run(b"edit:override:true");
         assert_eq!(p.count("build_hit"), hits + 1, "{changed}");
+        let detail = changed
+            .lines()
+            .find_map(|line| {
+                line.split_once("live script validation failed ")
+                    .map(|(_, fields)| fields)
+            })
+            .unwrap_or_else(|| panic!("{changed}"));
+        assert!(detail.contains("stage=script "), "{detail}");
+        assert!(
+            detail.contains("input_root=target input_kind=other recorded=absent"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("override") && !detail.contains('/'),
+            "{detail}"
+        );
         // Restoring over a preexisting directory would give the wrong
         // answer. A live continuation must retain the original probes.
         p.clean();

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Explaining script validation in 0.22.184
+
+`jato why` distinguishes a failed check of generated inputs in the current target from the first mismatch in the ordinary lookup. The new fields summarize input types without paths. The optional `JATO_LOG` can include paths. Snapshot counts are local to one build. Published results and cache settings stay compatible.
+
 ## Undoing an edit in 0.22.183
 
 A failed diagnostic check can no longer replace the last successful local result. Both use the existing checks on compiler inputs and workspace location. The additional entry counts toward the same local storage limit. Existing compiler plans and results remain usable. A wide workspace can be checked in two parts. Plan order, memory limits and the conditions for using a plan stay the same.

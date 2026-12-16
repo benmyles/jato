@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.184
+
+A parent script can create a nested target before starting Cargo. The directory then exists on the repeat even when the build can safely keep it. Report what stopped the subsequent comparison. Retain the first changed script input when selecting compilers, so explaining the failure needs no second scan of script dependencies. Check that adding a separate directory examined by the script produces an input category and keeps its name out of the summary.
+
+Count the bytes and accumulated time of bounded output snapshots on the existing per-build budget. Reuse a known digest without counting a read. Test the budget, a mode mismatch and a hard link under a simulated coarse clock.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 467 unit tests, 531 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.183
 
 Undoing a type error ran Clippy again when the prior success named its location. Keep one local verdict per outcome and apply the same checks on the compiler, inputs, location and requested files to either. A regression folds the manifest path, undoes the error, then changes only a file included by the compiler. Both rustc and Clippy reject that last edit and report the error outside the requested file.

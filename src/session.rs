@@ -2916,6 +2916,7 @@ fn supervise_once(
         verify_units && cargo_target.is_some_and(|dir| !command::target_dir_is_empty(dir));
     let can_recheck = verify_existing && target_lock.is_some();
     let early = can_recheck && std::env::var_os("JATO_EARLY_RECHECK").is_none_or(|v| v != "0");
+    let predecessors = crate::cas::Predecessors::new(store.stamps());
     let config = observe::Config {
         roots: match (cargo_target, target_lock) {
             (Some(target), Some(lock)) if escaped => {
@@ -2932,7 +2933,7 @@ fn supervise_once(
         // and everything it starts examines and writes.
         programs_in: cargo_target.map(Path::to_owned),
         mount: None,
-        predecessors: Some(crate::cas::Predecessors::new(store.stamps())),
+        predecessors: Some(predecessors.clone()),
         recheck: if learning && let Some(names) = LEARN.get() {
             crate::why::build_event(
                 name,
@@ -3083,6 +3084,10 @@ fn supervise_once(
     after.mark("join_recorders");
     let report = session.finish();
     after.mark("observer");
+    if let Some(line) = predecessors.output_metrics() {
+        crate::why::build_event(name, &line);
+        log(name, line);
+    }
     let ran = Ran {
         code: command::exit_code(status),
         success: status.success(),

@@ -5338,6 +5338,44 @@ fn output_mismatch_fields(manifest: &Manifest, failure: crate::cas::OutputMismat
     )
 }
 
+/// The ordinary lookup reports the first difference, even if the
+/// following check verified that very probe against the live target.
+/// Describe what actually stopped that check without printing names.
+fn live_script_mismatch(
+    job: &Job,
+    stage: &str,
+    probes: usize,
+    differences: Option<usize>,
+    input: Option<&Input>,
+) {
+    use std::fmt::Write;
+    let mut line = format!("live script validation failed stage={stage} candidate_paths={probes}");
+    if let Some(count) = differences {
+        let _ = write!(line, " differences={count}");
+    }
+    if let Some(input) = input {
+        let root = crate::manifest::root_name(input.root);
+        let kind = crate::manifest::path_kind(&input.path);
+        let state = match input.state {
+            State::RequiresAbsence => "required_absence",
+            State::Absent => "absent",
+            State::Dir(Some(_), _) => "listing",
+            State::Dir(None, _) => "directory",
+            State::Program(..) => "program",
+            State::Update(..) => "update",
+            State::File(..) => "file",
+            State::Failed(_) => "lookup",
+            State::Replaced => "replaced",
+        };
+        let _ = write!(
+            line,
+            " input_root={root} input_kind={kind} recorded={state}"
+        );
+    }
+    job.explain(&line);
+    log(job.name(), line);
+}
+
 fn continue_checked(
     job: &Job,
     store: &mut Store,
@@ -5364,6 +5402,13 @@ fn continue_checked(
     let differences = match manifest.differences_with_seen(here, store, MOST, false) {
         Ok(d) => d,
         Err(why) => {
+            if reuse == Reuse::LiveScript {
+                live_script_mismatch(job, "comparison", existing.len(), None, None);
+                log(
+                    job.name(),
+                    format_args!("live script input check stopped: {why}"),
+                );
+            }
             if other {
                 log(
                     job.name(),
@@ -5378,6 +5423,20 @@ fn continue_checked(
     let mut stale = match manifest.stale_for_selection(&differences, elsewhere.is_some(), other) {
         Ok(s) => s,
         Err((at, why)) => {
+            if reuse == Reuse::LiveScript {
+                let input = &manifest.inputs[at as usize];
+                live_script_mismatch(
+                    job,
+                    "selection",
+                    existing.len(),
+                    Some(differences.len()),
+                    Some(input),
+                );
+                log(
+                    job.name(),
+                    format_args!("live script input differs: {} {why}", input.path.display()),
+                );
+            }
             if other {
                 log(
                     job.name(),
@@ -5395,6 +5454,15 @@ fn continue_checked(
         scripts, replanned, ..
     } = &stale;
     if !manifest.removals_hold(&job.roots) {
+        if reuse == Reuse::LiveScript {
+            live_script_mismatch(
+                job,
+                "removals",
+                existing.len(),
+                Some(differences.len()),
+                None,
+            );
+        }
         store.end_read();
         return Err("left_to_cargo_diverged");
     }
@@ -5404,6 +5472,23 @@ fn continue_checked(
             || scripts.iter().any(|s| *s)
             || (other && differences.is_empty() && !stale.again.contains(&true)))
     {
+        if reuse == Reuse::LiveScript {
+            let (stage, at) = if elsewhere.is_some() {
+                ("placement", None)
+            } else if let Some(&at) = replanned.first() {
+                ("cargo", Some(at))
+            } else {
+                ("script", stale.causes.first_script_input)
+            };
+            let input = at.map(|i| &manifest.inputs[i as usize]);
+            live_script_mismatch(job, stage, existing.len(), Some(differences.len()), input);
+            if let Some(input) = input {
+                log(
+                    job.name(),
+                    format_args!("live script input differs: {}", input.path.display()),
+                );
+            }
+        }
         if other {
             log(
                 job.name(),
@@ -5437,6 +5522,15 @@ fn continue_checked(
     }
     let mut outputs = omissions(manifest, &stale.again, scripts, !replanned.is_empty());
     if reuse != Reuse::Same && !outputs.compilers_only(manifest) {
+        if reuse == Reuse::LiveScript {
+            live_script_mismatch(
+                job,
+                "outputs",
+                existing.len(),
+                Some(differences.len()),
+                None,
+            );
+        }
         store.end_read();
         return Err("left_to_cargo_non_compiler");
     }
@@ -5456,6 +5550,9 @@ fn continue_checked(
             .any(|(i, _)| crate::target_lock::profile(&manifest.inputs[*i].path).is_none()))
         && !manifest.target_outputs_avoid_symlinks(target)
     {
+        if reuse == Reuse::LiveScript {
+            live_script_mismatch(job, "paths", existing.len(), Some(differences.len()), None);
+        }
         store.end_read();
         return Err("left_to_cargo_diverged");
     }
