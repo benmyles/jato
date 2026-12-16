@@ -61,16 +61,10 @@ pub(crate) fn digest_and_copy(
     buffer: &mut Vec<u8>,
     mut copy: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<(Digest, u64, Vec<bool>)> {
-    let finders: Vec<_> = needles.iter().map(Finder::new).collect();
-    // Opaque outputs can contain adjacent, length-delimited strings.
-    // The next byte can belong to another literal, even when it would
-    // continue a file name in text. Match every byte of each spelling.
-    let keep = needles
-        .iter()
-        .map(|n| n.len())
-        .max()
-        .unwrap_or(0)
-        .saturating_sub(1);
+    // Match literal bytes in opaque outputs. The next byte can
+    // belong to an adjacent, length-delimited string.
+    let paths = Paths::new(needles);
+    let keep = paths.overlap;
     let mut found = vec![false; needles.len()];
     let want = keep + BLOCK;
     if buffer.len() < want {
@@ -97,11 +91,7 @@ pub(crate) fn digest_and_copy(
         }
         length += (filled - carried) as u64;
         let data = &buf[..filled];
-        for (finder, found) in finders.iter().zip(&mut found) {
-            if !*found {
-                *found = finder.find(data).is_some();
-            }
-        }
+        paths.scan(data, &mut found);
         if end {
             break;
         }
@@ -109,6 +99,67 @@ pub(crate) fn digest_and_copy(
         buf.copy_within(filled - carried..filled, 0);
     }
     Ok((*hasher.finalize().as_bytes(), length, found))
+}
+
+/// A path can start in one read and end in another. Keep at most one
+/// path length minus one byte at either end of each reader's range.
+/// Use the very bytes that went into the hash, even across a split.
+struct Paths<'a> {
+    finders: Vec<Finder<'a>>,
+    overlap: usize,
+}
+
+impl<'a> Paths<'a> {
+    fn new(needles: &[&'a [u8]]) -> Self {
+        Self {
+            finders: needles.iter().copied().map(Finder::new).collect(),
+            overlap: needles
+                .iter()
+                .map(|p| p.len())
+                .max()
+                .unwrap_or(0)
+                .saturating_sub(1),
+        }
+    }
+    fn scan(&self, data: &[u8], found: &mut [bool]) {
+        for (finder, hit) in self.finders.iter().zip(found) {
+            if !*hit {
+                *hit = finder.find(data).is_some();
+            }
+        }
+    }
+}
+
+struct Range {
+    hash: Digest,
+    found: Vec<bool>,
+    first: Vec<u8>,
+    last: Vec<u8>,
+}
+
+impl Range {
+    fn join(mut self, right: Self, paths: &Paths<'_>, hash: Digest) -> Self {
+        self.hash = hash;
+        if self.found.is_empty() {
+            return self;
+        }
+        for (left, hit) in self.found.iter_mut().zip(right.found) {
+            *left |= hit;
+        }
+        let mut middle = self.last;
+        middle.extend_from_slice(&right.first);
+        paths.scan(&middle, &mut self.found);
+        let keep = paths.overlap;
+        if self.first.len() < keep {
+            self.first = middle[..keep.min(middle.len())].to_vec();
+        }
+        self.last = if right.last.len() < keep {
+            middle[middle.len().saturating_sub(keep)..].to_vec()
+        } else {
+            right.last
+        };
+        self
+    }
 }
 
 /// Use BLAKE3's own tree boundaries for large, plain input files. Only
@@ -121,50 +172,76 @@ fn digest_range(
     len: u64,
     workers: usize,
     root: bool,
-) -> io::Result<Digest> {
+    paths: &Paths<'_>,
+) -> io::Result<Range> {
     use blake3::hazmat::{self, HasherExt, Mode};
     use std::os::unix::fs::FileExt;
     if workers > 1 && len > blake3::CHUNK_LEN as u64 {
         let left = hazmat::left_subtree_len(len);
         let half = workers / 2;
         let (a, b) = std::thread::scope(|s| -> io::Result<_> {
-            let child = std::thread::Builder::new()
-                .spawn_scoped(s, || digest_range(file, start, left, workers - half, false));
-            let b = digest_range(file, start + left, len - left, half, false);
+            let child = std::thread::Builder::new().spawn_scoped(s, || {
+                digest_range(file, start, left, workers - half, false, paths)
+            });
+            let b = digest_range(file, start + left, len - left, half, false, paths);
             let a = match child {
                 Ok(thread) => thread
                     .join()
                     .map_err(|_| io::Error::other("hash worker panicked"))??,
-                Err(_) => digest_range(file, start, left, 1, false)?,
+                Err(_) => digest_range(file, start, left, 1, false, paths)?,
             };
             Ok((a, b?))
         })?;
-        return Ok(if root {
-            *hazmat::merge_subtrees_root(&a, &b, Mode::Hash).as_bytes()
+        let hash = if root {
+            *hazmat::merge_subtrees_root(&a.hash, &b.hash, Mode::Hash).as_bytes()
         } else {
-            hazmat::merge_subtrees_non_root(&a, &b, Mode::Hash)
-        });
+            hazmat::merge_subtrees_non_root(&a.hash, &b.hash, Mode::Hash)
+        };
+        return Ok(a.join(b, paths, hash));
     }
     let mut hasher = blake3::Hasher::new();
     hasher.set_input_offset(start);
-    let mut buf = vec![0; BLOCK];
+    let mut buf = vec![0; BLOCK + paths.overlap];
     let mut pos = 0;
+    let mut carried = 0;
+    let mut first = Vec::new();
+    let mut found = vec![false; paths.finders.len()];
     while pos < len {
         let take = (len - pos).min(BLOCK as u64) as usize;
-        file.read_exact_at(&mut buf[..take], start + pos)?;
-        hasher.update(&buf[..take]);
+        let filled = carried + take;
+        let fresh = &mut buf[carried..filled];
+        file.read_exact_at(fresh, start + pos)?;
+        hasher.update(fresh);
+        if !found.is_empty() {
+            if pos == 0 {
+                first.extend_from_slice(&fresh[..paths.overlap.min(take)]);
+            }
+            paths.scan(&buf[..filled], &mut found);
+            carried = paths.overlap.min(filled);
+            buf.copy_within(filled - carried..filled, 0);
+        }
         pos += take as u64;
     }
-    Ok(if root {
+    let hash = if root {
         *hasher.finalize().as_bytes()
     } else {
         hasher.finalize_non_root()
+    };
+    Ok(Range {
+        hash,
+        found,
+        first,
+        last: buf[..carried].to_vec(),
     })
 }
 
 const PARALLEL_INPUT: u64 = 32 << 20;
 
-fn large_input(file: &File, len: u64) -> Option<io::Result<(Digest, u64, Vec<bool>)>> {
+fn large_input(
+    file: &File,
+    len: u64,
+    needles: &[&[u8]],
+) -> Option<io::Result<(Digest, u64, Vec<bool>)>> {
     use std::os::unix::fs::FileExt;
     // Parallel manifest checks already have workers. Let only one file
     // at a time enlist extra workers and join them before returning.
@@ -174,14 +251,34 @@ fn large_input(file: &File, len: u64) -> Option<io::Result<(Digest, u64, Vec<boo
     if workers == 1 {
         return None;
     }
+    let paths = Paths::new(needles);
+    if paths.overlap > BLOCK {
+        return None;
+    }
     Some(
-        digest_range(file, 0, len, workers, true).and_then(|digest| {
+        digest_range(file, 0, len, workers, true, &paths).and_then(|range| {
             if file.read_at(&mut [0], len)? != 0 {
                 return Err(io::Error::other("file changed while it was read"));
             }
-            Ok((digest, len, Vec::new()))
+            Ok((range.hash, len, range.found))
         }),
     )
+}
+
+/// Scan a whole file just opened or cloned. Unlike digest_open_with,
+/// callers never rely on the final seek position.
+pub fn digest_whole(
+    file: &mut File,
+    len: u64,
+    needles: &[&[u8]],
+    buf: &mut Vec<u8>,
+) -> io::Result<(Digest, u64, Vec<bool>)> {
+    if len >= PARALLEL_INPUT
+        && let Some(result) = large_input(file, len, needles)
+    {
+        return result;
+    }
+    digest_open_with(file, needles, buf)
 }
 
 /// The digest of a regular file, with the stamp that identifies the state
@@ -192,14 +289,8 @@ pub fn digest_file(path: &Path, needles: &[&[u8]]) -> io::Result<(Digest, Stamp,
     if !before.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
-    let (digest, length, found) = if needles.is_empty()
-        && before.len() >= PARALLEL_INPUT
-        && let Some(result) = large_input(&file, before.len())
-    {
-        result?
-    } else {
-        digest_open(&mut file, needles)?
-    };
+    let (digest, length, found) = DIGEST_BUF
+        .with(|cell| digest_whole(&mut file, before.len(), needles, &mut cell.borrow_mut()))?;
     let stamp = Stamp::of(&file.metadata()?);
     if !Stamp::of(&before).same_contents(&stamp) || length != stamp.size {
         return Err(io::Error::other("file changed while it was read"));
@@ -612,14 +703,50 @@ mod tests {
             let expected = *blake3::hash(&bytes[..length]).as_bytes();
             for workers in 2..=4 {
                 assert_eq!(
-                    digest_range(&file, 0, length as u64, workers, true).unwrap(),
+                    digest_range(&file, 0, length as u64, workers, true, &Paths::new(&[]))
+                        .unwrap()
+                        .hash,
                     expected,
                     "bytes={length} workers={workers}"
                 );
             }
         }
         assert_eq!(file.stream_position().unwrap(), bytes.len() as u64);
-        assert!(digest_range(&file, 0, bytes.len() as u64 + 1, 4, true).is_err());
+        assert!(digest_range(&file, 0, bytes.len() as u64 + 1, 4, true, &Paths::new(&[])).is_err());
+    }
+
+    #[test]
+    fn paths_cross_serial_blocks_and_parallel_subtrees_in_the_same_file() {
+        let mut bytes = vec![0; 8 * BLOCK + 2051];
+        let names: [&[u8]; 7] = [
+            b"/first dir",
+            b"/second-dir",
+            b"/middle",
+            b"/last-chunk",
+            b"q",
+            b"/missing",
+            b"/",
+        ];
+        for (i, at) in [BLOCK, 4 * BLOCK, 8 * BLOCK, 8 * BLOCK + 2048]
+            .into_iter()
+            .enumerate()
+        {
+            let start = at - (names[i].len() - 2);
+            bytes[start..start + names[i].len()].copy_from_slice(names[i]);
+        }
+        let end = bytes.len();
+        bytes[end - 1] = b'q';
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        file.rewind().unwrap();
+        let (expected, _, found) = digest_open(&mut file, &names).unwrap();
+        assert_eq!(found, [true, true, true, true, true, false, true]);
+        let paths = Paths::new(&names);
+        for workers in 2..=4 {
+            let read = digest_range(&file, 0, end as u64, workers, true, &paths).unwrap();
+            assert_eq!(read.hash, expected);
+            assert_eq!(read.found, found, "{workers} readers");
+        }
     }
 
     #[test]
@@ -633,7 +760,11 @@ mod tests {
         let (digest, stamp, found) = digest_file(&path, &[]).unwrap();
         assert!(found.is_empty());
         assert_eq!(stamp.size, PARALLEL_INPUT + 8);
-        let (serial, _, found) = digest_file(&path, &[b"/root", b"/missing"]).unwrap();
+        let mut serial_file = File::open(&path).unwrap();
+        let (serial, _, found) = digest_open(&mut serial_file, &[b"/root", b"/missing"]).unwrap();
+        let (parallel, _, hits) = digest_file(&path, &[b"/root", b"/missing"]).unwrap();
+        assert_eq!(parallel, serial);
+        assert_eq!(hits, found);
         assert_eq!(digest, serial);
         assert_eq!(found, [true, false]);
         let mut file = File::options().write(true).open(&path).unwrap();

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Large binary path checks in 0.22.208
+
+Jato can scan large outputs in parallel while verifying their contents. File digests, location requirements and cache records keep their previous meaning.
+
 ## Large compiler inputs in 0.22.207
 
 Jato can hash ordinary inputs of 32 MiB or more in parallel. It keeps the same BLAKE3 digest and file identity checks. No cache migration is needed.

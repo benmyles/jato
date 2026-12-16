@@ -44,6 +44,8 @@ On Btrfs and XFS, Jato shares large files with the cache when the filesystem sup
 
 The first check in a new cache can use up to four readers for large inputs such as the compiler’s shared libraries. They share a file descriptor. Only one file per process uses extra readers at a time.
 
+For large binary outputs, the same readers can also check for embedded workspace and target paths. They compare the bytes on both sides of each boundary before allowing reuse in another checkout.
+
 | Task | How Jato helps |
 | --- | --- |
 | Check an edit | `jato diag` can run rustc or Clippy directly in a separate directory while a build uses `target/`. Focused checks can skip unrelated crates while verifying the full dependency chain. When Cargo has to check a package, Jato can learn missing local patches, path dependencies and workspace libraries with build scripts in the same pass. A bindings generator can watch Cargo’s target triple without requiring the caller to set `TARGET`. |

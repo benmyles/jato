@@ -2397,7 +2397,7 @@ fn stage_file(
         // Whole builds often adopt outputs already stored by their units.
         // Don't even create a staging file until both representations miss.
         let (digest, length, names) =
-            scan::digest_open_with(&mut source, &needles, &mut scratch.in_buf)?;
+            scan::digest_whole(&mut source, before.size, &needles, &mut scratch.in_buf)?;
         ensure!(length == before.size, "{} changed size", file.display());
         checked = Some((digest, names));
     }
@@ -2450,7 +2450,7 @@ fn stage_file(
         }
         (expected, bytes.len() as u64, names)
     } else if cloned {
-        scan::digest_open_with(&mut out, &needles, &mut scratch.in_buf)?
+        scan::digest_whole(&mut out, before.size, &needles, &mut scratch.in_buf)?
     } else if hot {
         scan::digest_and_copy(&mut source, &needles, &mut scratch.in_buf, |bytes| {
             out.write_all(bytes)

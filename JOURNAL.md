@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.208
+
+Parallel readers carry the first and last bytes of their ranges. Join those pieces before applying the location guard, including unequal splits and partial blocks. A build script placed its checkout path across the middle of a 32 MiB binary. Verified the warm hit and the bytes at both new locations. Eight Cargo cases passed per configuration.
+
+In the one-library loop workspace a script generated a 64 MiB binary naming the checkout across the midpoint. Alternated optimized builds over 12 edits each, verifying the output bytes, program and repeat build. Rust 1.100.1, dev, two jobs, 64-thread x86-64 EPYC 9354, Linux 7.3.4, Btrfs, load 14.1. Median staging dropped from 46 to 17 ms and wall time from 108 to 80 ms. Child CPU rose from 116 to 133 ms. The repeat took 7.2 ms on both.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 481 unit tests, 564 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.207
 
 In a cold 12-library check, reading LLVM and rustc_driver took 106 ms. Divide a large input at BLAKE3 subtree boundaries and read exact ranges on the same open file. One file per process can enlist up to three extra readers. Preserve the checks for a changed file or a wrong length. Verified short reads, an edited tail, the file position and serial BLAKE3 parity across uneven subtrees. Eight focused Cargo tests passed in each configuration.

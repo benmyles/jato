@@ -16563,6 +16563,56 @@ fn unit_ok() { assert_eq!(extra(), 7); }
 }
 
 #[test]
+fn a_large_script_output_cannot_hide_a_checkout_at_a_reader_boundary() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    add_side(&p.root);
+    success(
+        Command::new("cargo")
+            .arg("generate-lockfile")
+            .current_dir(&p.root),
+    );
+    // Two markable roots can store whole builds. The final checkout
+    // exercises Cargo's escaped spelling without whole-build reuse.
+    for name in ["first", "second", "copy with space"] {
+        let root = checkout(&p, name);
+        write(
+            root.join("leaf/build.rs"),
+            r#"use std::io::{Seek,SeekFrom,Write};
+fn main(){
+    let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut f=std::fs::File::create(out.join("table.bin")).unwrap();
+    f.set_len(32<<20).unwrap();
+    f.seek(SeekFrom::Start((16<<20)-3)).unwrap();
+    f.write_all(std::env::var("CARGO_MANIFEST_DIR").unwrap().as_bytes()).unwrap();
+}"#,
+        );
+        let target = root.join("target");
+        success(p.command_in(&root).arg("build"));
+        if name == "first" {
+            success(p.command_in(&root).arg("build"));
+            assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+        }
+        let table = target.join(
+            files_of(&target)
+                .into_iter()
+                .find(|p| p.ends_with("table.bin"))
+                .unwrap(),
+        );
+        let mut file = fs::File::open(&table).unwrap();
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start((16 << 20) - 3)).unwrap();
+        let expected = root.join("leaf");
+        let mut bytes = vec![0; expected.as_os_str().len()];
+        file.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected.as_os_str().as_encoded_bytes());
+    }
+    assert_eq!(p.count("build_stored"), 2, "{}", p.stats());
+}
+
+#[test]
 fn a_build_script_writing_a_pinned_output_still_lets_another_checkout_start_from_it() {
     if !observes() {
         return;

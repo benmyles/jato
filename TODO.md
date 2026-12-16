@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Scan large outputs for embedded paths using the same bytes as the digest. Place a checkout path across a split, repeat the original build and verify two copies, including an escaped path.
+- [ ] Compare the CPU cost and time to return with several simultaneous large links. Measure when competing reads are better left serial.
+
 - [x] Measure the first rustc probe in a new cache and compare bounded parallel input reads against the serial digest at chunk and block boundaries.
 - [ ] Measure scans of large outputs for embedded paths, including a path that crosses the boundary between two readers.
 
