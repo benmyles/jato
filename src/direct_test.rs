@@ -430,6 +430,7 @@ impl BuildPlan {
         let env = std::mem::take(&mut self.env);
         let guards = std::mem::take(&mut self.guard_files);
         let deps = std::mem::take(&mut self.target_deps);
+        let sources = std::mem::take(&mut self.sources);
         let mut w = crate::wire::Writer(crate::command::TEST_PLAN_BODY_EPOCH.to_vec());
         w.bytes(&serde_json::to_vec(&self).ok()?);
         w.number(args.len() as u64);
@@ -455,11 +456,22 @@ impl BuildPlan {
             w.number(dep.size);
             w.number(dep.mode.into());
         }
+        w.number(sources.len() as u64);
+        for source in sources {
+            w.bytes(source.rel_path.to_str()?.as_bytes());
+            w.0.extend_from_slice(&source.digest);
+        }
         (w.0.len() <= 16 << 20).then_some(w.0)
     }
 
     fn from_body(raw: &[u8]) -> Option<Self> {
-        let Some(data) = raw.strip_prefix(crate::command::TEST_PLAN_BODY_EPOCH) else {
+        let (data, compact_sources) = if let Some(data) =
+            raw.strip_prefix(crate::command::TEST_PLAN_BODY_EPOCH)
+        {
+            (data, true)
+        } else if let Some(data) = raw.strip_prefix(crate::command::LEGACY_TEST_PLAN_BODY_EPOCH) {
+            (data, false)
+        } else {
             return serde_json::from_slice(raw).ok();
         };
         let mut r = crate::wire::Reader(data);
@@ -468,6 +480,7 @@ impl BuildPlan {
             || !plan.env.is_empty()
             || !plan.guard_files.is_empty()
             || !plan.target_deps.is_empty()
+            || (compact_sources && !plan.sources.is_empty())
         {
             return None;
         }
@@ -496,6 +509,14 @@ impl BuildPlan {
                 size: r.number().ok()?,
                 mode: r.number().ok()?.try_into().ok()?,
             });
+        }
+        if compact_sources {
+            for _ in 0..r.count().ok()? {
+                plan.sources.push(SourceEntry {
+                    rel_path: std::str::from_utf8(r.bytes().ok()?).ok()?.into(),
+                    digest: r.digest().ok()?,
+                });
+            }
         }
         r.0.is_empty().then_some(plan)
     }
@@ -1042,10 +1063,9 @@ fn enrich_plan_from_existing(plan: &mut BuildPlan, existing: &BuildPlan) {
 fn prepare_build_plan(
     store: &Store,
     canon_work: &Path,
-    plan: &BuildPlan,
+    mut plan: BuildPlan,
     write: &mut crate::cas::PlanWrite,
 ) {
-    let mut plan = plan.clone();
     let pkey = plan.plan_key_hash();
     let ws_key = build_ws_key(canon_work, &pkey);
     if let Some(git_dir) = crate::ra::git_common_dir(canon_work) {
@@ -1095,7 +1115,6 @@ pub fn prepare_unit_plan(
     guards: Option<&mut crate::diag::UnitGuards<'_>>,
 ) {
     let (manifest, report) = (unit.manifest, unit.report);
-    let only_if_missing_or_stale = report.is_none();
     if job.scope != Scope::Unit
         || job.tool
         || !job.facts.compiles()
@@ -1601,37 +1620,38 @@ pub fn prepare_unit_plan(
         exec_target,
     };
 
-    let pkey = plan.plan_key_hash();
-    let ws_key = build_ws_key(&canon_work, &pkey);
-    let existing_ws = store
-        .get_check_plan(&ws_key)
-        .and_then(|b| BuildPlan::decode_indexed(&b, &ws_key, &canon_work));
-    if only_if_missing_or_stale
-        && let Some(ref existing) = existing_ws
-        && plan
-            .recorded_at_secs
-            .saturating_sub(existing.recorded_at_secs)
-            < 3600
-        && existing.target_alias == plan.target_alias
-        && existing.marker == plan.marker
-        && existing.compiler_messages == plan.compiler_messages
-        && existing.script_warnings == plan.script_warnings
-        && existing.primary_artifact_digest == plan.primary_artifact_digest
-        && existing.target_deps.len() >= plan.target_deps.len()
-        && check_plan_guards(
-            existing,
-            &canon_work,
-            stamps,
-            false,
-            &mut Default::default(),
-        )
-        .is_ok()
-    {
-        return;
-    }
+    // Only a hit needs observations from a previous workspace plan.
+    // A fresh compilation already has the full report. Both still check
+    // the matching repository variant before replacing its record.
     if report.is_none() {
-        if let Some(ref existing) = existing_ws {
-            enrich_plan_from_existing(&mut plan, existing);
+        let pkey = plan.plan_key_hash();
+        let ws_key = build_ws_key(&canon_work, &pkey);
+        let existing_ws = store
+            .get_check_plan(&ws_key)
+            .and_then(|b| BuildPlan::decode_indexed(&b, &ws_key, &canon_work));
+        if let Some(existing) = existing_ws {
+            if plan
+                .recorded_at_secs
+                .saturating_sub(existing.recorded_at_secs)
+                < 3600
+                && existing.target_alias == plan.target_alias
+                && existing.marker == plan.marker
+                && existing.compiler_messages == plan.compiler_messages
+                && existing.script_warnings == plan.script_warnings
+                && existing.primary_artifact_digest == plan.primary_artifact_digest
+                && existing.target_deps.len() >= plan.target_deps.len()
+                && check_plan_guards(
+                    &existing,
+                    &canon_work,
+                    stamps,
+                    false,
+                    &mut Default::default(),
+                )
+                .is_ok()
+            {
+                return;
+            }
+            enrich_plan_from_existing(&mut plan, &existing);
         }
         if let Some(git_dir) = crate::ra::git_common_dir(&canon_work) {
             let repo_prefix = build_repo_plan_prefix(&git_dir, &plan.lock_hash(), &pkey);
@@ -1642,7 +1662,7 @@ pub fn prepare_unit_plan(
             }
         }
     }
-    prepare_build_plan(store, &canon_work, &plan, write);
+    prepare_build_plan(store, &canon_work, plan, write);
 }
 
 // ---- CLI parsing & DirectTestBinding ---------------------------------------
@@ -5988,6 +6008,40 @@ pub fn try_run_direct_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_source_digests_round_trip_in_each_plan_layout() {
+        let mut plan = sample_build_plan();
+        for n in 0..512 {
+            plan.sources.push(SourceEntry {
+                rel_path: format!("data/á b/{n}.bin").into(),
+                digest: *blake3::hash(format!("item {n}").as_bytes()).as_bytes(),
+            });
+        }
+        let json = serde_json::to_vec(&plan).unwrap();
+        let mut previous =
+            crate::wire::Writer(crate::command::LEGACY_TEST_PLAN_BODY_EPOCH.to_vec());
+        previous.bytes(&json);
+        previous.0.extend([0; 4]);
+        let current = plan.clone().into_body().unwrap();
+        assert!(current.len() * 2 < previous.0.len());
+        for data in [&json, &previous.0, &current] {
+            let decoded = BuildPlan::from_body(data).unwrap();
+            assert_eq!(serde_json::to_vec(&decoded).unwrap(), json);
+        }
+        for missing in [1, 31, 32, 33] {
+            assert!(BuildPlan::from_body(&current[..current.len() - missing]).is_none());
+        }
+        // The new layout must never accept two lists of source inputs.
+        previous.0[..4].copy_from_slice(crate::command::TEST_PLAN_BODY_EPOCH);
+        previous.0.push(0);
+        assert!(BuildPlan::from_body(&previous.0).is_none());
+        let mut bad = crate::wire::Writer(crate::command::TEST_PLAN_BODY_EPOCH.to_vec());
+        bad.bytes(&serde_json::to_vec(&sample_build_plan()).unwrap());
+        bad.0.extend([0, 0, 0, 0, 1, 1, 255]);
+        bad.0.extend([0; 32]);
+        assert!(BuildPlan::from_body(&bad.0).is_none());
+    }
 
     #[test]
     fn direct_test_compact_inputs_keep_legacy_plans_and_reject_malformed_lists() {

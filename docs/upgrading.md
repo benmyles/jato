@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Compact sources in test plans in 0.22.197
+
+Jato reads previous linked compiler plans and writes source paths with binary digests in new plans. Older versions can ask Cargo to learn an unfamiliar plan again. No target or cache reset is needed.
+
 ## File names reported by the kernel in 0.22.196
 
 Jato now reads file names into a reusable buffer, including names that span memory pages. Paths through hidden directories and parent components still keep their original meaning. Existing records and targets stay usable.

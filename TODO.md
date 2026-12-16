@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Record source paths with binary digests in linked plans. Skip the redundant workspace plan read on a fresh compilation and preserve enrichment on a hit.
+- [ ] Measure the cost of checking thousands of local source files on a clean focused test repeat.
+
 - [x] Reuse the kernel observer’s name buffer and keep link probes through hidden directories, dot components and parents across page boundaries.
 - [ ] Separate time waiting for kernel notifications from time checking each path on a large workspace link.
 

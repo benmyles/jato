@@ -28374,6 +28374,50 @@ fn direct_diagnostics_track_new_includes_inside_skipped_directories() {
 }
 
 #[test]
+fn focused_tests_recheck_the_last_included_file_after_a_cache_hit() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let data = p.root.join("assets");
+    let mut test = String::from("#[test] fn input() { let values = [\n");
+    for i in 0..256 {
+        write(data.join(format!("{i}.bin")), "a");
+        test.push_str(&format!("include_bytes!(\"../assets/{i}.bin\")[0],\n"));
+    }
+    test.push_str("]; assert!(values.iter().all(|&v| v == b'a'), \"asset changed\"); }\n");
+    write(p.root.join("tests/assets.rs"), &test);
+    let run = || {
+        let mut cmd = p.command();
+        cmd.env("JATO_CACHE_TESTS", "0")
+            .env("JATO_DIRECT_TEST", "1")
+            .args(["test", "-p", "app", "--test", "assets"]);
+        cmd
+    };
+    success(&mut run());
+    p.clean();
+    success(&mut run());
+    let before = p.count("direct_test_direct");
+    success(&mut run());
+    assert_eq!(p.count("direct_test_direct"), before + 1, "{}", p.stats());
+    let last = data.join("255.bin");
+    let original_time = fs::metadata(&last).unwrap().modified().unwrap();
+    write(&last, "b");
+    fs::File::open(&last)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+    let result = output_retry_etxtbsy(&mut run());
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("asset changed"),
+        "{result:?}"
+    );
+    write(&last, "a");
+    success(&mut run());
+}
+
+#[test]
 fn direct_test_rechecks_a_previous_binary_before_reusing_it_in_place() {
     use std::os::unix::fs::MetadataExt;
     if !observes() || !has_git() {

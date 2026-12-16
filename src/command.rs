@@ -103,9 +103,10 @@ pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 74;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
-// The summary and selection stay compatible. The compressed body can
-// contain either the original JSON or the compact input lists.
-pub(crate) const TEST_PLAN_BODY_EPOCH: &[u8; 4] = b"JTB1";
+// Only the compressed body changes. JTB1 keeps the sources in JSON,
+// JTB2 stores them alongside the other compact input lists.
+pub(crate) const TEST_PLAN_BODY_EPOCH: &[u8; 4] = b"JTB2";
+pub(crate) const LEGACY_TEST_PLAN_BODY_EPOCH: &[u8; 4] = b"JTB1";
 // Only CheckPlans requiring live caller overrides use this epoch.
 pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 75;
 // Check-only integration binaries can have non-path compiler values.

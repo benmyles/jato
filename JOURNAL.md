@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.197
+
+A fresh linked compilation decoded the old workspace plan even though it only uses that copy on a cache hit. Remove this read and the extra plan clone. Put source paths and digests in the compact body with the other input lists. Verify both older layouts, truncated inputs, conflicting lists and a backdated edit of one of 256 included files after restoring the target.
+
+Alternated optimized builds on the 12-library loop benchmark with 1,024 extra `include_bytes!` inputs, x86-64 EPYC 9354, 64 logical CPUs, Linux 7.3.4, Btrfs, Rust 1.100.1, dev, two jobs, load 13.4. Across 22 edits per build median unit recording fell from 28 to 25 ms. Edit and run took 423 and 420 ms. The new binary ran an unchanged test from the earlier plan. Both versions caught edits to the expected result.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 475 unit tests, 554 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.196
 
 On one edited program the kernel reported 2,707 readlink calls, mostly from rustc and GCC walking each prefix of the same directories. Borrow file names from the observer’s buffer for the duration of each check. Preserve `..` through a symbolic link. Test a script that repeatedly probes a hidden directory and changes one link between builds.
