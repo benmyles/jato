@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.226
+
+Let a waiting plan or script update take one small publication for the same index. Apply each request in order, reply after commit and retry separately on rollback.
+
+In six paired trials alternating which version ran first, each version queued 96 plan updates and 96 script invalidations, each ahead of a 4 KiB publication. Commits fell from 384 to 192. From releasing the writer lock to both callers returning, the pooled median went from 653.5885 to 604.789 µs. The six trial medians in µs were 1203.498, 604.149, 609.194, 669.5235, 810.882 and 417.371 on 0.22.225, and 803.637, 1479.435, 540.2495, 537.130, 589.074 and 582.879 with the change.
+
+Timing was mixed. The plan median fell from 842.401 to 569.620 µs, the script median rose from 567.039 to 711.163 µs and the 48 publication-first controls went from 641.499 to 706.743 µs with 48 commits each. No syncs ran. These measurements support no general latency claim. The host ran Linux 7.3.4 on x86_64 with 64 logical CPUs, Btrfs and one-minute load averages of 66.83 at start and 68.69 at finish. Both builds used Rust 1.100.1’s unoptimized test profile without debug info or incremental compilation.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 494 unit tests, 595 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.225
 
 When a program examines a file before replacing it, keep the first attempt to capture its old contents separate from the evidence used for reuse. Report the observed owner, operations and failed check without reading the file again.

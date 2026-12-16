@@ -616,6 +616,9 @@ impl<'env> WriteGuard<'env> {
     /// Keep the last entry's trimming and bookkeeping out of the next
     /// one's object claim time.
     pub fn begin_next_publication(&mut self) {
+        // A script or plan refresh can lead a mixed batch. Once it
+        // publishes, its removals need the usual publication handoff.
+        self.timing.operation = "publish";
         self.timing.last = Instant::now();
     }
 

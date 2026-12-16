@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Let a waiting plan or script update share its index transaction with one small publication. Check both arrival orders, size and count limits, separate indexes and independent retries after rollback.
+
 - [x] Explain why a replacement prevented recording. Distinguish an output snapshot limit, different bytes and multiple links. Check ownership for Cargo running inside a script.
 
 - [x] Name missing diagnostic targets in JSON and `jato why`. Learn plans with an explicit root manifest and check member defaults, feature selection and a direct repeat after Cargo fallback.

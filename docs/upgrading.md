@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Shared index writes in 0.22.226
+
+Keep your cache and targets. On Linux, a small publication can join a plan or script update already waiting for the same index. `jato stats` counts this combined write under `publish`. The cache format and sync schedule are unchanged.
+
 ## File replacement reports in 0.22.225
 
 Keep your targets and cache. After a build reports that a program examined a file before writing it, check `jato why` or the last unrecorded build in `jato stats`. For example, `capture=output_file_limit proof=no_predecessor` means the original file exceeded the snapshot limit and Jato had no verified digest for it. The limits and reuse rules are unchanged.
