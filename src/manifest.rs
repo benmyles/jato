@@ -245,9 +245,10 @@ impl State {
         report: &crate::observe::Report,
         access: &crate::observe::Access,
         path: &Path,
-        meta: &fs::Metadata,
+        now: &io::Result<fs::Metadata>,
         store: &Store,
-    ) -> Option<Self> {
+    ) -> Result<Self, &'static str> {
+        let meta = now.as_ref().map_err(|_| "stat")?;
         if !access.updated
             || !access.read
             || access.created
@@ -258,24 +259,36 @@ impl State {
             || access.executed
             || access.own_wrote
             || access.kind != Kind::File
-            || access.link.is_some()
-            || access.links != 1
         {
-            return None;
+            return Err("ownership_or_order");
         }
-        let stamp = access.stamp?;
-        let &before = report.predecessors.get(&stamp)?;
-        (meta.is_file()
-            && Stamp::of(meta) == stamp
-            && crate::observe::file_mode(meta) == access.mode
-            && std::os::unix::fs::MetadataExt::nlink(meta) == 1
-            && updatable(path)
-            && report
-                .update_budget
-                .as_ref()?
-                .verify(store.stamps(), path, stamp, before)
-            && fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == stamp))
-        .then_some(Self::Update(before, access.mode, access.links))
+        if access.link.is_some() || access.links != 1 {
+            return Err("links");
+        }
+        let stamp = access.stamp.ok_or("no_stamp")?;
+        let &before = report.predecessors.get(&stamp).ok_or("no_predecessor")?;
+        if !meta.is_file() || Stamp::of(meta) != stamp {
+            return Err("stamp");
+        }
+        if crate::observe::file_mode(meta) != access.mode {
+            return Err("mode");
+        }
+        if meta.nlink() != 1 {
+            return Err("links");
+        }
+        if !updatable(path) {
+            return Err("access");
+        }
+        report.update_budget.as_ref().ok_or("no_budget")?.verify(
+            store.stamps(),
+            path,
+            stamp,
+            before,
+        )?;
+        if !fs::symlink_metadata(path).is_ok_and(|m| Stamp::of(&m) == stamp) {
+            return Err("restat");
+        }
+        Ok(Self::Update(before, access.mode, access.links))
     }
 
     /// An unreadable program can still run. Without its bytes we cannot

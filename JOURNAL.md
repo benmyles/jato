@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.230
+
+An external compiler index opened for update can remain unchanged. Report the original size, recording scope and exact check that prevented verification. Distinguish a changed stamp, an exhausted comparison budget and a measured byte difference without opening the file again.
+
+A Cargo build opened 129 indexes of 128 KiB each and exhausted the final comparison budget in separate script and whole-build runs. Verified hard links, a missing initial digest and an actual edit.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 498 unit tests, 606 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.229
 
 A native link ran out of snapshot space before reaching a 2,672-byte object. Allow 128 MiB of generated output snapshots per build. Reserve bytes and attempts together across all scopes. Keep the previous ceiling of 8,192 opens and charge failed opens too. Retain the 16 MiB file limit and the separate budgets for nested Cargo, index updates and final comparisons.

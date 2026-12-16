@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## External files opened for update in 0.22.230
+
+Keep your cache and targets. When `jato why` reports that a program opened a file for update, check `proof`. With `proof=no_predecessor`, Jato lacked the original digest. With `proof=final_budget`, it ran out of room for the final read. Only `proof=changed_bytes` confirms a difference by comparing digests. The read limits and reuse rules are unchanged.
+
 ## Generated output snapshots in 0.22.229
 
 Keep your cache and targets. Native builds can now snapshot up to 128 MiB of existing files in build script output directories. The 16 MiB file limit and 8,192 open attempts per build still apply. In `jato why`, `capture=budget` indicates a byte limit and `capture=output_attempt_limit` indicates the open limit. A tool that changes bytes it read still prevents reuse.

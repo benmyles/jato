@@ -177,6 +177,8 @@ When tools replace files in a build script’s output directory, `generated outp
 
 If a build was not stored because a program examined a file before writing it, `jato why` shows who used the file (`owner`), its original size and its link counts before and after the write. The flags show whether the program probed the file, opened it for reading or tried to remove it. `capture` describes the first attempt to preserve the old digest. `proof=changed_bytes` means that Jato compared the digests and found a difference.
 
+For an external file opened for update, `old_bytes` gives its original size and `scope` identifies the recorder (`script`, `whole`, `compiler` or `tool`). `proof=final_budget` means the shared read allowance could not cover the final comparison. `proof=stamp` means the file’s identity or metadata changed before that comparison.
+
 If two commands in one build see conflicting inputs, `jato why` names the path, the first command recorded for it and the command that reported the conflict. The two states describe how Jato saw the path. For example, `file -> file` can mean that the contents changed. Commands can finish recording in a different order from when they ran.
 
 If a build takes a long time to return after Cargo finishes, check `jato why` for time waiting to retire old objects and time spent removing files after releasing the index lock. Concurrent operations can overlap, so the totals can exceed wall time.

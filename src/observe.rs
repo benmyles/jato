@@ -526,6 +526,23 @@ impl Access {
             && !self.removed
     }
 
+    /// Only external files opened for update use this proof. Never
+    /// recheck a path or spend more of the shared budget to explain it.
+    pub(crate) fn update_detail(
+        &self,
+        root: u8,
+        scope: &'static str,
+        proof: &'static str,
+    ) -> String {
+        if !self.updated || root == crate::roots::TARGET {
+            return String::new();
+        }
+        let bytes = self
+            .stamp
+            .map_or_else(|| "?".to_owned(), |s| s.size.to_string());
+        format!(" (old_bytes={bytes} scope={scope} proof={proof})")
+    }
+
     /// Opening a file read-write need not change it. If the metadata
     /// still matches, explain which evidence was missing.
     pub(crate) fn read_write_decline(
@@ -534,6 +551,7 @@ impl Access {
         path: &Path,
         now: &std::io::Result<std::fs::Metadata>,
         report: &Report,
+        detail: String,
     ) -> String {
         if self.updated
             && !self.created
@@ -549,11 +567,14 @@ impl Access {
                 "no initial digest for comparison"
             };
             return format!(
-                "{writer} read {} and opened it for update ({reason})",
+                "{writer} read {} and opened it for update ({reason}){detail}",
                 path.display()
             );
         }
-        format!("{writer} changed {}, which had been read", path.display())
+        format!(
+            "{writer} changed {}, which had been read{detail}",
+            path.display()
+        )
     }
 
     /// A script can create a file without probing it, then remove it.
@@ -5131,6 +5152,53 @@ mod tests {
         other.absorb(child);
         assert_eq!(other.capture_outcome(), "conflict");
         assert_eq!(other.probe_snapshot(), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_external_update_reports_only_the_failed_check() {
+        use crate::cas::{Predecessors, Store};
+        use crate::manifest::State;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("store")).unwrap();
+        let path = tmp.path().join("index");
+        fs::write(&path, b"abc").unwrap();
+        let now = fs::symlink_metadata(&path);
+        let meta = now.as_ref().unwrap();
+        let stamp = Stamp::of(meta);
+        let mut access = Access {
+            stamp: Some(stamp),
+            mode: file_mode(meta),
+            written: true,
+            updated: true,
+            ..read(1)
+        };
+        let mut report = Report {
+            update_budget: Some(Predecessors::new(store.stamps()).updates),
+            ..Report::default()
+        };
+        let check = |r: &Report, a: &Access| State::unchanged_update(r, a, &path, &now, &store);
+        assert_eq!(check(&report, &access), Err("no_predecessor"));
+        report.predecessors.insert(stamp, [0; 32]);
+        access.own_wrote = true;
+        assert_eq!(check(&report, &access), Err("ownership_or_order"));
+        access.own_wrote = false;
+        access.links = 2;
+        assert_eq!(check(&report, &access), Err("links"));
+        access.links = 1;
+        access.mode ^= 0o100;
+        assert_eq!(check(&report, &access), Err("mode"));
+        access.mode = file_mode(meta);
+        assert_eq!(check(&report, &access), Err("changed_bytes"));
+        let digest = *blake3::hash(b"abc").as_bytes();
+        report.predecessors.insert(stamp, digest);
+        assert_eq!(
+            check(&report, &access),
+            Ok(State::Update(digest, access.mode, 1))
+        );
+        // The name goes away between the stat and the access check.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(check(&report, &access), Err("access"));
     }
 
     #[test]

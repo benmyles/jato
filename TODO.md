@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Explain refusals for external files opened for update. Include the original size, recording scope and failed check. Exercise the shared read limit in both script and whole-build recording.
+
 - [x] Let build scripts snapshot up to 128 MiB of generated outputs while keeping the shared limit of 8,192 open attempts. Report charged bytes and distinguish both limits in refusal diagnostics.
 
 - [x] Support quiet runs after editing a package-local binary root. Verify explicit and default selections, leave sibling binaries fresh and defer ambiguous or feature-gated selections to Cargo. Report lookup, compilation, verification and publication times in `JATO_LOG`.

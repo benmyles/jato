@@ -7512,6 +7512,13 @@ fn main() {
     changed[0] = b'Z';
     assert_eq!(fs::read(&last).unwrap(), changed);
     assert_eq!(p.count("build_stored"), before);
+    let why = fs::read_to_string(&log).unwrap();
+    // A detected stamp change stops the proof before comparing bytes.
+    assert!(
+        why.lines().any(|line| line.contains("indexes/383")
+            && line.contains("(old_bytes=16384 scope=whole proof=stamp)")),
+        "{why}"
+    );
     // The bound on a single initial read stays in effect. With no
     // initial digest, report the missing evidence.
     fs::write(&last, vec![b'A'; 128 * 1024 + 1]).unwrap();
@@ -7522,9 +7529,60 @@ fn main() {
     assert!(
         why.lines().any(|line| line.contains("[cargo] not stored:")
             && line.contains("indexes/383")
-            && line.contains("no initial digest")),
+            && line.contains("no initial digest")
+            && line.contains("(old_bytes=131073 scope=whole proof=no_predecessor)")),
         "{why}"
     );
+}
+
+#[test]
+fn an_external_update_reports_the_scope_that_exhausted_the_comparison_budget() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    let indexes = p.temp.path().join("indexes");
+    fs::create_dir(&indexes).unwrap();
+    // Each initial snapshot fits. The 32 MiB allowance cannot also pay
+    // for all 129 final reads, even without a second script comparison.
+    for i in 0..129 {
+        fs::File::create(indexes.join(i.to_string()))
+            .unwrap()
+            .set_len(128 << 10)
+            .unwrap();
+    }
+    write(
+        p.root.join("build.rs"),
+        r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    let dir = PathBuf::from(env::var_os("INDEXES").unwrap());
+    for i in 0..129 {
+        fs::OpenOptions::new().read(true).write(true).open(dir.join(i.to_string())).unwrap();
+    }
+}"#,
+    );
+    for (scripts, scope) in [("0", "whole"), ("1", "script")] {
+        p.clean();
+        let output = success(
+            p.command()
+                .env("JATO_LOG", "debug")
+                .env("JATO_CACHE_SCRIPTS", scripts)
+                .env("JATO_SEED", "0")
+                .env("INDEXES", &indexes)
+                .args(["build", "-p", "app"]),
+        );
+        let why = String::from_utf8_lossy(&output.stderr);
+        let detail = format!("(old_bytes=131072 scope={scope} proof=final_budget)");
+        assert!(
+            why.lines().any(|line| line.contains("indexes/")
+                && line.contains(
+                    "and opened it for update (could not confirm the file stayed unchanged)"
+                )
+                && line.contains(&detail)),
+            "{why}"
+        );
+        assert_eq!(p.count("build_stored"), 0);
+    }
 }
 
 #[test]
@@ -7632,9 +7690,11 @@ fn main() {
     println!("cargo:rustc-env=SAW={text}");
 }"#,
         );
+        let log = p.temp.path().join("index.log");
         let run_mode = |op: &str, expected: &str, options: &[&str]| {
             success(
                 p.command()
+                    .env("JATO_LOG", &log)
                     .env("JATO_CACHE_SCRIPTS", scripts)
                     .env("JATO_SEED", "0")
                     .env("INDEX_PATH", &index)
@@ -7678,6 +7738,21 @@ fn main() {
         run("read", "later");
         assert_eq!(p.count("build_hit"), 1);
         assert_eq!(p.count("build_stored"), stored, "hard-linked index");
+        let why = fs::read_to_string(&log).unwrap();
+        assert!(
+            why.lines()
+                .any(|line| line.contains("left multiple hard links to")
+                    && line.contains("tool-index (old_bytes=5 scope=whole proof=links)")),
+            "{why}"
+        );
+        if scripts == "1" {
+            assert!(
+                why.lines()
+                    .any(|line| line.contains("tool-index and opened it for update")
+                        && line.contains("(old_bytes=5 scope=script proof=links)")),
+                "{why}"
+            );
+        }
         fs::remove_file(alias).unwrap();
         for action in ["update", "replace"] {
             p.clean();

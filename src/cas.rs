@@ -4008,8 +4008,13 @@ impl UpdateBudget {
         path: &Path,
         stamp: Stamp,
         before: Digest,
-    ) -> bool {
-        self.claim(stamp, false).is_some() && after_update(stamps, path, stamp) == Some(before)
+    ) -> Result<(), &'static str> {
+        self.claim(stamp, false).ok_or("final_budget")?;
+        let after = after_update(stamps, path, stamp).ok_or("open_or_stamp")?;
+        if after != before {
+            return Err("changed_bytes");
+        }
+        Ok(())
     }
 
     pub(crate) fn metrics(&self) -> Option<String> {
@@ -8577,10 +8582,19 @@ mod tests {
         probes.updates.remaining.store(3 * 8192, Relaxed);
         assert_eq!(worker.capture_update(&roots, &path, stamp), Some(digest));
         assert_eq!(probes.updates.remaining.load(Relaxed), 2 * 8192);
-        assert!(!worker.updates.verify(store.stamps(), &path, stamp, [0; 32]));
-        assert!(probes.updates.verify(store.stamps(), &path, stamp, digest));
+        assert_eq!(
+            worker.updates.verify(store.stamps(), &path, stamp, [0; 32]),
+            Err("changed_bytes")
+        );
+        assert_eq!(
+            probes.updates.verify(store.stamps(), &path, stamp, digest),
+            Ok(())
+        );
         assert_eq!(worker.updates.remaining.load(Relaxed), 0);
-        assert!(!worker.updates.verify(store.stamps(), &path, stamp, digest));
+        assert_eq!(
+            worker.updates.verify(store.stamps(), &path, stamp, digest),
+            Err("final_budget")
+        );
         assert_eq!(probes.capture_update(&roots, &path, stamp), None);
         assert!(
             probes
@@ -8630,10 +8644,17 @@ mod tests {
                 .contains("shared_initial=1")
         );
         assert_eq!(worker.updates.remaining.load(Relaxed), 8192);
-        assert!(worker.updates.verify(store.stamps(), &index, stamp, digest));
+        assert_eq!(
+            worker.updates.verify(store.stamps(), &index, stamp, digest),
+            Ok(())
+        );
         assert_eq!(worker.updates.remaining.load(Relaxed), 0);
         assert_eq!(worker.capture_update(&roots, &index, stamp), None);
         let fresh = Predecessors::new(store.stamps());
+        assert_eq!(
+            fresh.updates.verify(store.stamps(), &alias, stamp, digest),
+            Err("open_or_stamp")
+        );
         fresh.updates.remaining.store(4096, Relaxed);
         assert_eq!(fresh.capture_update(&roots, &index, stamp), None);
     }

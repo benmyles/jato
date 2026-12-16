@@ -931,19 +931,23 @@ pub fn record(
         if access.written {
             // Only accept an unchanged file. A script scope attributes
             // its children to the script when the parent absorbs it.
-            if root != roots::TARGET
-                && !prior_absence.contains(&place)
-                && let Ok(meta) = &now
-                && let Some(state) = State::unchanged_update(report, access, path, meta, store)
-            {
-                manifest.inputs.push(Input {
-                    root,
-                    path: rel.to_owned(),
-                    link: None,
-                    state,
-                });
-                continue;
-            }
+            let update = if root != roots::TARGET && !prior_absence.contains(&place) {
+                State::unchanged_update(report, access, path, &now, store)
+            } else {
+                Err("ownership_or_order")
+            };
+            let proof = match update {
+                Ok(state) => {
+                    manifest.inputs.push(Input {
+                        root,
+                        path: rel.to_owned(),
+                        link: None,
+                        state,
+                    });
+                    continue;
+                }
+                Err(proof) => proof,
+            };
             if root == roots::TARGET
                 && access.kind == Kind::Dir
                 && !prior_absence.contains(&place)
@@ -987,7 +991,13 @@ pub fn record(
                 });
             }
             if access.read {
-                return Err(access.read_write_decline("it", path, &now, report));
+                return Err(access.read_write_decline(
+                    "it",
+                    path,
+                    &now,
+                    report,
+                    access.update_detail(root, "script", proof),
+                ));
             }
             if access.updated && !access.created && now.as_ref().is_ok_and(|m| !m.is_dir()) {
                 return Err(format!("it modified {}", path.display()));

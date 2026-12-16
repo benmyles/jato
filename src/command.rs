@@ -9440,13 +9440,14 @@ fn record(
             && !prior_absence
             && tool.is_none()
             && !made.contains(&(root, rel.to_owned()))
-            && let Ok(meta) = &now
         {
-            State::unchanged_update(report, access, path, meta, store)
+            State::unchanged_update(report, access, path, &now, store)
         } else {
-            None
+            Err("ownership_or_order")
         };
-        if access.written && update.is_none() {
+        if access.written
+            && let Err(proof) = update
+        {
             let rewrite = if !prior_absence
                 && job.scope == Scope::Build
                 && root == roots::TARGET
@@ -9606,6 +9607,14 @@ fn record(
             let stale =
                 cargo_metadata || artifacts.contains(access.origin.as_ref().unwrap_or(path));
             let writer = named(access.writer.as_deref());
+            let update_detail = |reason| {
+                let scope = match (job.scope, job.tool) {
+                    (Scope::Build, _) => "whole",
+                    (_, true) => "tool",
+                    _ => "compiler",
+                };
+                access.update_detail(root, scope, reason)
+            };
             if access.wrote != 0
                 && !report.cargo_links.contains(path)
                 && now
@@ -9619,13 +9628,20 @@ fn record(
                         .or_else(|| program(access.wrote).to_str()),
                 );
                 return Err(format!(
-                    "{writer} left multiple hard links to {}",
-                    path.display()
+                    "{writer} left multiple hard links to {}{}",
+                    path.display(),
+                    update_detail("links")
                 ));
             }
             if access.read && !stale && !identical {
                 timing.tool_decline = crate::stamps::Counter::tool_declined_read;
-                return Err(access.read_write_decline(&writer, path, &now, report));
+                return Err(access.read_write_decline(
+                    &writer,
+                    path,
+                    &now,
+                    report,
+                    update_detail(proof),
+                ));
             }
             if access.updated && !stale && now.as_ref().is_ok_and(|m| !m.is_dir()) {
                 timing.tool_decline = crate::stamps::Counter::tool_declined_update;
@@ -9832,7 +9848,7 @@ fn record(
                 if path == Path::new("/etc/ld.so.cache") {
                     continue;
                 }
-                if let Some(checked) = update {
+                if let Ok(checked) = update {
                     checked
                 } else if let Some(ready) = prep_digest {
                     State::File(ready?, access.mode, access.links)
