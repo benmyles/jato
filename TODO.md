@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [x] Keep each file condition on a directory of generated headers, including script hits. Require the compiler to finish before an archiver reads a replacement object.
+- [ ] Measure native directories with mixed file and subdirectory entries. Keep their old listing and all file conditions until each path can be checked.
+
 - [x] Separate the first lookup miss from the check that ruled out reusing the script’s live outputs. Record the input type without including source or environment values.
 - [ ] Compare snapshot declines across generated headers, objects and archives in repeated native builds. Separate the byte limit from files that change mid-read.
 

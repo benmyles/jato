@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.185
+
+Reproduced a refusal to record a warm build of mlua 0.10.5 with mlua-sys 0.6.8 and vendored Lua 5.4. The script removed both header and object directories. The archiver read the new objects after the compilers returned. Track replacement order only for paths that need it. Require every old regular file and the same set of output names. Compare the staged object with the compiler result and the observations after unlink. Retain the original directory condition if an enclosing build starts with a script hit.
+
+Exercise a switch to Cargo JSON messages, repeated compiler writes, a real archive and a changed object of equal size. Refuse partial directories, extra names and a read of header contents before replacement.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 468 unit tests, 533 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.184
 
 A parent script can create a nested target before starting Cargo. The directory then exists on the repeat even when the build can safely keep it. Report what stopped the subsequent comparison. Retain the first changed script input when selecting compilers, so explaining the failure needs no second scan of script dependencies. Check that adding a separate directory examined by the script produces an input category and keeps its name out of the summary.

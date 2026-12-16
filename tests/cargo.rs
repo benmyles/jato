@@ -11331,6 +11331,225 @@ fn main() {
 }
 
 #[test]
+fn a_nested_compiler_can_repopulate_a_directory_the_script_just_removed() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(p.root.join("tiny.c"), "int item = MODE;");
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf,process::Command};
+fn main(){
+    let lib=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("native/lib");
+    let obj=lib.join("item.o");
+    let old=fs::metadata(&obj).map(|m|m.len()).unwrap_or(0);
+    if lib.is_dir() {fs::remove_dir_all(&lib).unwrap();}
+    fs::create_dir_all(&lib).unwrap();
+    for mode in ["-DMODE=1","-DMODE=2"]{
+        assert!(Command::new("cc").arg(mode).args(["-c","tiny.c","-o"]).arg(&obj)
+            .status().unwrap().success());
+    }
+    // The archiver reads a completed object under its original name.
+    assert!(Command::new("ar").arg("crsD").arg(lib.join("libapp.a")).arg(&obj).status().unwrap().success());
+    println!("cargo:rustc-env=BEFORE={old}");
+    println!("cargo:rerun-if-changed=tiny.c");
+}"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}|{}",env!("OUT_DIR"),env!("BEFORE"));}"#,
+        );
+        let args = ["build", "-q"];
+        let (out, empty) = probe_build(&p, "plain", &args);
+        assert_eq!(empty, "0");
+        let obj = out.join("native/lib/item.o");
+        let archive = out.join("native/lib/libapp.a");
+        let library = fs::read(&archive).unwrap();
+        let bytes = fs::read(&obj).unwrap();
+        let length = bytes.len().to_string();
+        let run = || probe_build(&p, scripts, &args).1;
+        let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+        p.clean();
+        fs::create_dir_all(obj.parent().unwrap()).unwrap();
+        fs::write(&obj, &bytes).unwrap();
+        fs::write(&archive, &library).unwrap();
+        assert_eq!(run(), length);
+        assert_eq!(fs::read(&archive).unwrap(), library);
+        assert_eq!(fs::read(&obj).unwrap(), bytes);
+        assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
+        let mut hits = p.count("build_hit");
+        assert_eq!(run(), length);
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "scripts {scripts}: {}",
+            why()
+        );
+        if scripts == "1" {
+            // A different Cargo message format can reuse only the script.
+            let used = p.count("script_hit");
+            p.clean();
+            fs::create_dir_all(obj.parent().unwrap()).unwrap();
+            fs::write(&obj, &bytes).unwrap();
+            fs::write(&archive, &library).unwrap();
+            assert_eq!(
+                probe_build(&p, scripts, &["build", "--message-format=json"]).1,
+                length
+            );
+            assert_eq!(p.count("script_hit"), used + 1, "{}", p.stats());
+            assert_eq!(p.count("build_stored"), 2, "script hit: {}", why());
+            assert_eq!(
+                probe_build(&p, scripts, &["build", "--message-format=json"]).1,
+                length
+            );
+            hits += 1;
+            assert_eq!(
+                p.count("build_hit"),
+                hits + 1,
+                "after a script hit: {}",
+                why()
+            );
+            assert_eq!(fs::read(&obj).unwrap(), bytes);
+            // The same names, modes and sizes alone are insufficient.
+            p.clean();
+            fs::create_dir_all(obj.parent().unwrap()).unwrap();
+            let mut other = bytes.clone();
+            other[0] ^= 1;
+            fs::write(&obj, other).unwrap();
+            fs::write(&archive, &library).unwrap();
+            assert_eq!(run(), length);
+            assert_eq!(p.count("script_hit"), used + 1);
+            assert_eq!(p.count("build_hit"), hits + 1);
+            assert_eq!(fs::read(&obj).unwrap(), bytes);
+        }
+        p.clean();
+        write(&obj, "old");
+        assert_eq!(run(), "3", "{}", why());
+        assert_eq!(fs::read(&obj).unwrap(), bytes);
+        p.clean();
+        assert_eq!(run(), "0", "{}", why());
+        assert_eq!(p.count("build_hit"), hits + 1);
+    }
+}
+
+#[test]
+fn a_build_script_can_recreate_its_listed_header_directory() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        let p = Project::whole();
+        write(
+            p.root.join("build.rs"),
+            r#"use std::{env,fs,path::PathBuf};
+fn main() {
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("native/include");
+    let mut before = Vec::new();
+    if dir.is_dir() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            before.push(format!("{}:{}", entry.file_name().to_str().unwrap(), entry.metadata().unwrap().len()));
+        }
+        if PathBuf::from("read-body").is_file(){
+            before.push(fs::read_to_string(dir.join("a.h")).unwrap());
+        }
+        before.sort();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.h"),"one").unwrap();
+    fs::write(dir.join("b.h"),"second").unwrap();
+    println!("cargo:rustc-env=SEEN={}",before.join(","));
+    println!("cargo:rerun-if-changed=build.rs");
+}
+"#,
+        );
+        write(
+            p.root.join("src/main.rs"),
+            r#"fn main(){println!("{}|{}",env!("OUT_DIR"),env!("SEEN"));}"#,
+        );
+        let args = ["build", "-q"];
+        let (out, first) = probe_build(&p, "plain", &args);
+        assert_eq!(first, "");
+        let dir = out.join("native/include");
+        let build = || probe_build(&p, scripts, &args).1;
+        let why = || String::from_utf8(p.run(&["why", "--target-dir", "target"]).stdout).unwrap();
+        p.clean();
+        write(dir.join("a.h"), "one");
+        write(dir.join("b.h"), "second");
+        let expected = "a.h:3,b.h:6";
+        assert_eq!(build(), expected);
+        assert_eq!(p.count("build_stored"), 1, "scripts {scripts}: {}", why());
+        let mut hits = p.count("build_hit");
+        assert_eq!(build(), expected);
+        assert_eq!(
+            p.count("build_hit"),
+            hits + 1,
+            "scripts {scripts}: {}",
+            why()
+        );
+
+        if scripts == "1" {
+            let used = p.count("script_hit");
+            p.clean();
+            write(dir.join("a.h"), "one");
+            write(dir.join("b.h"), "second");
+            assert_eq!(
+                probe_build(&p, scripts, &["build", "--message-format=json"]).1,
+                expected
+            );
+            assert_eq!(p.count("script_hit"), used + 1, "{}", p.stats());
+            assert_eq!(p.count("build_stored"), 2, "script hit: {}", why());
+            assert_eq!(
+                probe_build(&p, scripts, &["build", "--message-format=json"]).1,
+                expected
+            );
+            hits += 1;
+            assert_eq!(
+                p.count("build_hit"),
+                hits + 1,
+                "after a script hit: {}",
+                why()
+            );
+        }
+        // A new directory with all but one previous header cannot
+        // answer a question about the names present before removal.
+        p.clean();
+        write(dir.join("a.h"), "one");
+        assert_eq!(build(), "a.h:3", "{}", why());
+        p.clean();
+        write(dir.join("a.h"), "one");
+        write(dir.join("b.h"), "second");
+        write(dir.join("c.h"), "extra");
+        assert_eq!(build(), "a.h:3,b.h:6,c.h:5", "{}", why());
+        assert!(!dir.join("c.h").exists());
+        p.clean();
+        write(dir.join("a.h"), "different");
+        write(dir.join("b.h"), "second");
+        assert_eq!(build(), "a.h:9,b.h:6", "{}", why());
+        assert_eq!(fs::read(dir.join("a.h")).unwrap(), b"one");
+        p.clean();
+        assert_eq!(build(), "", "{}", why());
+        // Reading the actual header before changing it still prevents
+        // both forms of reuse, even with all the same names and sizes.
+        write(p.root.join("read-body"), "");
+        let builds = p.count("build_stored");
+        let stored = p.count("script_stored");
+        for body in ["left", "next"] {
+            p.clean();
+            write(dir.join("a.h"), body);
+            write(dir.join("b.h"), "second");
+            assert_eq!(build(), format!("a.h:4,b.h:6,{body}"), "{}", why());
+            assert_eq!(p.count("build_stored"), builds, "{}", why());
+            assert_eq!(p.count("script_stored"), stored, "{}", why());
+        }
+        assert_eq!(p.count("build_hit"), hits + 1, "{}", why());
+    }
+}
+
+#[test]
 fn a_script_can_guard_a_header_and_object_probed_before_writing() {
     if !observes() {
         return;

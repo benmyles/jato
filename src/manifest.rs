@@ -121,6 +121,33 @@ impl State {
         )
     }
 
+    /// A script can list a directory, remove it with its contents and
+    /// put the files back. The listing alone cannot guard the names that
+    /// will also be outputs. Verify each of them after merging inputs.
+    pub(crate) fn recreated_directory(
+        rel: &Path,
+        a: &crate::observe::Access,
+        now: &fs::Metadata,
+    ) -> Option<Self> {
+        (a.kind == Kind::Dir
+            && a.tried_removal
+            && a.created
+            && a.written
+            && a.first < a.made
+            && !a.removed
+            && !a.appeared
+            && !a.updated
+            && !a.executed
+            && !a.exclusive_create
+            && a.link.is_none()
+            && a.origin.is_none()
+            && a.listing.as_ref().is_some_and(|v| !v.is_empty())
+            && Manifest::is_build_script_out_path(rel)
+            && now.is_dir()
+            && crate::observe::file_mode(now) == a.mode)
+            .then(|| Self::observed_directory(a))
+    }
+
     pub fn directory_link(dir: &Path) -> Self {
         match fs::metadata(dir) {
             Ok(meta) if meta.is_dir() => Self::directory(None, crate::observe::file_mode(&meta)),
@@ -174,8 +201,8 @@ impl State {
             && root == crate::roots::TARGET
             && Manifest::is_build_script_out_path(rel)
         {
-            let digest = if let Some(snapshot) = access.probe_snapshot.as_deref() {
-                (*snapshot)?
+            let digest = if let Some(snapshot) = access.probe_snapshot() {
+                snapshot?
             } else {
                 let stamp = access.stamp?;
                 report
@@ -2433,6 +2460,123 @@ impl Manifest {
         self.outputs
             .iter()
             .find(|o| o.root == root && o.path == path)
+    }
+
+    /// The compiler must still own exactly the bytes read by an
+    /// archiver or other child after the old object was removed.
+    pub(crate) fn check_repopulated_files(
+        &self,
+        roots: &Roots,
+        report: &crate::observe::Report,
+        files: &HashMap<Place, &Output>,
+    ) -> Result<(), String> {
+        for ((root, rel), old) in files {
+            let path = roots.join(*root, rel).ok_or("missing output root")?;
+            let matches = self.output_at(*root, rel).is_some_and(|out| {
+                out.digest == old.digest
+                    && out.encoding == old.encoding
+                    && out.mode & 0o7777 == old.mode & 0o7777
+            });
+            if !matches
+                || !fs::symlink_metadata(&path).is_ok_and(|meta| {
+                    meta.is_file()
+                        && meta.nlink() == 1
+                        && report.paths.get(&path).is_some_and(|a| {
+                            !a.appeared
+                                || a.reappearance().is_some_and(|(_, stamp)| {
+                                    stamp == crate::observe::Stamp::of(&meta)
+                                })
+                        })
+                })
+            {
+                return Err(format!(
+                    "an object changed after its compiler returned at {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A prior listing excludes output names on lookup. Before excluding
+    /// any recreated files, require one guard per original entry and
+    /// refuse additional outputs. Other names must still match the listing.
+    pub(crate) fn check_recreated_directories(
+        &self,
+        roots: &Roots,
+        report: &crate::observe::Report,
+        dirs: &[PathBuf],
+        repopulated: &HashMap<Place, &Output>,
+        generated: &OutputNames<'_>,
+    ) -> Result<(), String> {
+        use crate::roots::TARGET;
+        if !repopulated.is_empty() {
+            let listed: HashSet<_> = dirs.iter().map(PathBuf::as_path).collect();
+            for (root, rel) in repopulated.keys() {
+                if *root != TARGET || rel.parent().is_none_or(|p| !listed.contains(p)) {
+                    return Err(format!(
+                        "a compiler replaced {} without a checked parent directory",
+                        rel.display()
+                    ));
+                }
+            }
+        }
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        let guarded: HashSet<_> = self
+            .inputs
+            .iter()
+            .filter(|i| {
+                i.root == TARGET && i.link.is_none() && matches!(i.state, State::File(_, _, 1))
+            })
+            .map(|i| i.path.as_path())
+            .collect();
+        for dir in dirs {
+            let path = roots.join(TARGET, dir).ok_or("missing target directory")?;
+            let valid = report.paths.get(&path).is_some_and(|parent| {
+                let Some(old) = &parent.listing else {
+                    return false;
+                };
+                let Some(names) = generated.get(&(TARGET, dir.as_path())) else {
+                    return false;
+                };
+                names.len() == old.len()
+                    && old.iter().all(|entry| {
+                        entry.kind == libc::DT_REG
+                            && names.contains(entry.name.as_os_str())
+                            && guarded.contains(dir.join(&entry.name).as_path())
+                            && report.paths.get(&path.join(&entry.name)).is_some_and(|a| {
+                                a.kind == Kind::File
+                                    && a.tried_removal
+                                    && ((a.written
+                                        && a.created
+                                        && !a.removed
+                                        && !a.appeared
+                                        && a.wrote == parent.wrote)
+                                        || repopulated
+                                            .contains_key(&(TARGET, dir.join(&entry.name))))
+                                    && !a.read
+                                    && !a.executed
+                                    && a.origin.is_none()
+                                    && a.link.is_none()
+                                    && a.by == parent.by
+                            })
+                    })
+            });
+            if !valid {
+                let writer = report
+                    .paths
+                    .get(&path)
+                    .and_then(|a| a.writer.as_deref())
+                    .unwrap_or("a script");
+                return Err(format!(
+                    "{writer} replaced {} without checking each original entry",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Whether a `TARGET`-relative path sits strictly inside a Cargo build

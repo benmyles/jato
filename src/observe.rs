@@ -149,16 +149,26 @@ pub fn kind_of(meta: &fs::Metadata) -> Kind {
     }
 }
 
+/// Evidence available only to the live supervisor. Keep this off
+/// the common path for the many probes that never replace anything.
+#[derive(Clone, Debug, Default)]
+struct Replacement {
+    /// Coarse stamps can describe more than one object. Remember even
+    /// an unsuccessful attempt to capture the old digest.
+    probe: Option<Option<Digest>>,
+    /// Last unlink before the script recreated the parent directory.
+    removed_at: u64,
+    /// The first subsequent look at a replacement, while every later
+    /// look agrees on one regular file.
+    seen: Option<(u64, Stamp)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Access {
     /// What the path led to the first time the command used it.
     pub kind: Kind,
     pub stamp: Option<Stamp>,
-    /// Only the supervisor takes this snapshot, at the first replacement
-    /// after probing a file on a coarse clock. Keep even a failed attempt
-    /// local to this observation. A later lookup by stamp could find the
-    /// replacement instead. Box this rare case to keep Access small.
-    pub(crate) probe_snapshot: Option<Box<Option<Digest>>>,
+    replacement: Option<Box<Replacement>>,
     /// How many names the file had then.
     pub links: u64,
     /// Permission bits of the referent on first observation.
@@ -287,6 +297,39 @@ impl ToolWindow {
             && !access.appeared
     }
 
+    /// A compiler can write into a directory its parent script has
+    /// emptied and made again. We still check the old file, the listing
+    /// and every sibling. A plain unlink by itself proves no ordering.
+    pub fn repopulates(self, a: &Access, parent: &Access) -> bool {
+        let (Some(file), Some(dir)) = (&a.replacement, &parent.replacement) else {
+            return false;
+        };
+        a.removed
+            && a.tried_removal
+            && a.kind == Kind::File
+            && a.links == 1
+            && a.link.is_none()
+            && a.origin.is_none()
+            && !a.written
+            && !a.read
+            && !a.executed
+            && !a.updated
+            && (!a.appeared || file.seen.is_some_and(|(when, _)| when > self.after))
+            && !a.exclusive_create
+            && !a.nested_cargo
+            && !a.own_read
+            && !a.own_wrote
+            && a.by == parent.by
+            && file.removed_at != 0
+            && file.removed_at < dir.removed_at
+            && parent.tried_removal
+            && dir.removed_at < parent.made
+            && parent.kind == Kind::Dir
+            && parent.listing.is_some()
+            && self.after_creation(parent)
+            && self.before <= self.after
+    }
+
     /// A nested tool can overwrite a name that its parent had already
     /// examined. Only a use strictly after the reply can be attributed
     /// to this output. A prior creation by the parent has its own guard.
@@ -343,6 +386,18 @@ impl ToolWindow {
 }
 
 impl Access {
+    pub(crate) fn probe_snapshot(&self) -> Option<Option<Digest>> {
+        self.replacement.as_ref()?.probe
+    }
+
+    pub(crate) fn reappearance(&self) -> Option<(u64, Stamp)> {
+        self.replacement.as_ref()?.seen
+    }
+
+    fn remember_probe(&mut self, digest: Option<Digest>) {
+        self.replacement.get_or_insert_with(Default::default).probe = Some(digest);
+    }
+
     /// Recheck the exact failure before publishing, or at compiler
     /// exit for a unit recorded asynchronously. An intermediate link
     /// cannot make a changed error equivalent to the old lookup.
@@ -460,25 +515,28 @@ impl Access {
             whole.removed && !whole.created && later.kind == Kind::Absent && !later.appeared;
         if later.removed || later.written {
             whole.nested_cargo = false;
+            if let Some(r) = whole.replacement.as_mut() {
+                r.removed_at = 0;
+            }
         }
         if !own {
             // A script can stat the file first and its child can take
             // the snapshot just before replacement. Keep that attempt,
             // including failure, with the earliest probe. A different
             // predecessor or overlapping writes give no such proof.
-            if let Some(mut snapshot) = later.probe_snapshot {
+            if let Some(mut snapshot) = later.probe_snapshot() {
                 if whole.written
                     || whole.removed
-                    || whole.probe_snapshot.is_some()
+                    || whole.probe_snapshot().is_some()
                     || whole.kind != later.kind
                     || whole.stamp != later.stamp
                     || whole.mode != later.mode
                     || whole.links != later.links
                     || whole.link != later.link
                 {
-                    *snapshot = None;
+                    snapshot = None;
                 }
-                whole.probe_snapshot = Some(snapshot);
+                whole.remember_probe(snapshot);
             }
             whole.replaced_alone = false;
             whole.nested_cargo = false;
@@ -487,6 +545,11 @@ impl Access {
             whole.exclusive_create |= later.exclusive_create;
             if !saw_own_removal {
                 whole.probed |= later.probed;
+            }
+            if later.appeared
+                && let Some(r) = whole.replacement.as_mut()
+            {
+                r.seen = None;
             }
             whole.appeared |= later.appeared;
             whole.updated |= later.updated;
@@ -902,7 +965,7 @@ impl Report {
                 path,
                 Access {
                     kind,
-                    probe_snapshot: None,
+                    replacement: None,
                     stamp,
                     links,
                     mode,
@@ -2091,12 +2154,12 @@ mod imp {
                     && !access.updated
                     && !crate::stamps::stamp_at_rest(stamp)
                 {
-                    access.probe_snapshot = Some(Box::new(files.capture_probe(
+                    access.remember_probe(files.capture_probe(
                         &config.roots,
                         path,
                         stamp,
                         access.mode,
-                    )));
+                    ));
                     return;
                 }
                 let digest = if update {
@@ -2323,7 +2386,7 @@ mod imp {
             }
             let mut access = Access {
                 kind,
-                probe_snapshot: None,
+                replacement: None,
                 stamp,
                 links,
                 mode,
@@ -2417,7 +2480,21 @@ mod imp {
                 // what was on disk before the command started — unless an
                 // external writer recreated the path in between.
                 Use::Probe | Use::ReadLink | Use::Read | Use::Execute if access.removed => {
-                    if fs::symlink_metadata(path).is_ok() {
+                    let meta = fs::symlink_metadata(path).ok();
+                    if let Some(r) = access.replacement.as_mut() {
+                        r.seen = meta.as_ref().and_then(|m| {
+                            if !m.is_file() || m.nlink() != 1 {
+                                return None;
+                            }
+                            let stamp = Stamp::of(m);
+                            if access.appeared {
+                                r.seen.filter(|(_, old)| *old == stamp)
+                            } else {
+                                Some((now, stamp))
+                            }
+                        });
+                    }
+                    if meta.is_some() {
                         access.probed = true;
                         access.appeared = true;
                     }
@@ -2493,6 +2570,18 @@ mod imp {
                         }
                     }
                     access.removed = true;
+                    if !by_cargo
+                        && others
+                        && !access.written
+                        && matches!(access.kind, Kind::File | Kind::Dir)
+                    {
+                        access
+                            .replacement
+                            .get_or_insert_with(Default::default)
+                            .removed_at = now;
+                    } else if let Some(r) = access.replacement.as_mut() {
+                        r.removed_at = 0;
+                    }
                 }
             }
         }
@@ -4600,7 +4689,7 @@ mod tests {
     pub(super) fn seen(first: u64, there: bool) -> Access {
         Access {
             kind: if there { Kind::File } else { Kind::Absent },
-            probe_snapshot: None,
+            replacement: None,
             stamp: None,
             links: 1,
             mode: 0o644,
@@ -4648,6 +4737,77 @@ mod tests {
     }
 
     #[test]
+    fn a_compiler_read_after_removal_requires_ordered_observations() {
+        let mut script = Access {
+            kind: Kind::Dir,
+            listing: Some(vec![]),
+            tried_removal: true,
+            replacement: Some(Box::new(Replacement {
+                removed_at: 4,
+                ..Default::default()
+            })),
+            ..made(1, true, 5)
+        };
+        let mut object = Access {
+            removed: true,
+            tried_removal: true,
+            replacement: Some(Box::new(Replacement {
+                removed_at: 3,
+                ..Default::default()
+            })),
+            ..seen(2, true)
+        };
+        let writer = ToolWindow {
+            before: 5,
+            after: 9,
+        };
+        assert!(writer.repopulates(&object, &script));
+        assert!(
+            !ToolWindow {
+                before: 4,
+                ..writer
+            }
+            .repopulates(&object, &script)
+        );
+        object.appeared = true;
+        assert!(!writer.repopulates(&object, &script));
+        object.replacement.as_mut().unwrap().seen = Some((9, Stamp::default()));
+        assert!(!writer.repopulates(&object, &script));
+        object.replacement.as_mut().unwrap().seen = Some((10, Stamp::default()));
+        assert!(writer.repopulates(&object, &script));
+        for denied in [
+            Access {
+                read: true,
+                ..object.clone()
+            },
+            Access {
+                updated: true,
+                ..object.clone()
+            },
+            Access {
+                links: 2,
+                ..object.clone()
+            },
+            Access {
+                by: vec![2],
+                ..object.clone()
+            },
+            Access {
+                origin: Some("other".into()),
+                ..object.clone()
+            },
+            Access {
+                replacement: None,
+                ..object.clone()
+            },
+        ] {
+            assert!(!writer.repopulates(&denied, &script));
+        }
+        script.replacement.as_mut().unwrap().removed_at = 3;
+        assert!(!writer.repopulates(&object, &script));
+    }
+
+    #[test]
     fn a_later_digest_for_the_same_stamp_cannot_answer_an_earlier_probe() {
         use crate::manifest::State;
         use crate::roots::TARGET;
@@ -4663,9 +4823,9 @@ mod tests {
         let mut probe = Access {
             stamp: Some(stamp),
             probed: true,
-            probe_snapshot: Some(Box::new(Some([1; 32]))),
             ..made(1, true, 2)
         };
+        probe.remember_probe(Some([1; 32]));
         assert_eq!(check(&probe), Some(State::File([1; 32], 0o644, 1)));
         let parent = Access {
             stamp: Some(stamp),
@@ -4693,12 +4853,12 @@ mod tests {
         assert_eq!(check(&probe), None);
         probe.read = false;
         // Even a failed capture must keep us from consulting that table.
-        probe.probe_snapshot = Some(Box::new(None));
+        probe.remember_probe(None);
         assert_eq!(check(&probe), None);
         let mut merged = parent;
         merged.absorb(probe.clone());
         assert_eq!(check(&merged), None);
-        probe.probe_snapshot = None;
+        probe.replacement = None;
         assert_eq!(check(&probe), Some(State::File([2; 32], 0o644, 1)));
     }
 
@@ -4838,7 +4998,7 @@ mod tests {
             PathBuf::from("/w/src/lib.rs"),
             Access {
                 kind: Kind::File,
-                probe_snapshot: None,
+                replacement: None,
                 stamp: Some(Stamp {
                     dev: 1,
                     ino: 2,

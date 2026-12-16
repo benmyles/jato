@@ -2730,6 +2730,9 @@ pub struct Parts {
     /// it then made. Keep the script's condition even when a later
     /// compiler reads exactly that file.
     restored_probes: HashMap<Place, observe::ToolWindow>,
+    /// Only one part may have listed this directory. Keep the exact
+    /// names it excluded and guarded as its own regular files.
+    script_listings: HashMap<Place, Option<HashSet<OsString>>>,
     /// Earliest start of a Cargo compiler that read a file in OUT_DIR.
     /// The order in which recorders finish is not the order of the reads.
     compiler_reads: HashMap<u32, u64>,
@@ -2965,6 +2968,22 @@ impl Parts {
         );
     }
 
+    fn script_listing_holds(&self, place: &Place, names: &HashSet<&OsStr>) -> bool {
+        let Some(Some(guarded)) = self.script_listings.get(place) else {
+            return false;
+        };
+        guarded.len() == names.len()
+            && !names.is_empty()
+            && !self.differing.contains(place)
+            && names.iter().all(|name| {
+                let child = (place.0, place.1.join(name));
+                guarded.contains(*name)
+                    && !self.differing.contains(&child)
+                    && !self.removed.contains(&child)
+                    && matches!(self.inputs.get(&child), Some((None, State::File(_, _, 1))))
+            })
+    }
+
     /// Take in the record of one command. Its paths are relative to the
     /// roots of that command and are restated for the build's. `cargo`
     /// says whether Cargo started the command itself.
@@ -3009,6 +3028,7 @@ impl Parts {
         let mut lost = false;
         let apart = cargo && !manifest.outputs.is_empty();
         let mut examined = Vec::with_capacity(manifest.inputs.len());
+        let mut listed = HashSet::new();
         for input in &manifest.inputs {
             if input.root == roots::ORIGINAL
                 && matches!(input.state, State::Dir(None, _))
@@ -3029,6 +3049,22 @@ impl Parts {
                 lost = true;
                 continue;
             };
+            // A restored script can have listed the directory it then
+            // rebuilt. Every old name must still have its own guard.
+            // A second listing might exclude a different set of names.
+            // Invalidate any earlier proof even if this one cannot be used.
+            if at.0 == roots::TARGET
+                && let State::Dir(Some(digest), _) = input.state
+                && Manifest::is_build_script_out_path(&at.1)
+                && self.script_listings.insert(at.clone(), None).is_none()
+                && nested_outputs.is_some()
+                && input.root == at.0
+                && input.path == at.1
+                && input.link.is_none()
+                && digest == observe::listing_digest(Vec::new())
+            {
+                listed.insert(input.path.as_path());
+            }
             if let Some(outputs) = &nested_outputs
                 && (input.state.is_file() || input.state.absent())
                 && let Some(written) = outputs.get(&(input.root, &input.path))
@@ -3145,6 +3181,29 @@ impl Parts {
                     if earlier.0 != value.0 || !earlier.1.merge(&value.1) {
                         self.differing.insert(at);
                     }
+                }
+            }
+        }
+        if !listed.is_empty()
+            && let Some(outputs) = &nested_outputs
+        {
+            for input in &manifest.inputs {
+                if input.root == roots::TARGET
+                    && input.link.is_none()
+                    && matches!(input.state, State::File(_, _, 1))
+                    && let Some(parent) = input.path.parent()
+                    && listed.contains(parent)
+                    && let Some(name) = input.path.file_name()
+                    && outputs
+                        .get(&(input.root, &input.path))
+                        .is_some_and(|out| out.needs_single_link())
+                    && let Some(names) = self
+                        .script_listings
+                        .get_mut(&(input.root, parent.to_owned()))
+                {
+                    names
+                        .get_or_insert_with(HashSet::new)
+                        .insert(name.to_owned());
                 }
             }
         }
@@ -7967,6 +8026,8 @@ fn record(
     // The names found in each listed directory. Those that turn out to be
     // this command's own outputs are taken out before they are recorded.
     let mut listings: HashMap<Place, Vec<observe::ListedEntry>> = HashMap::new();
+    let mut recreated_dirs = Vec::new();
+    let mut repopulated = HashMap::new();
     let mut watched: BTreeSet<Vec<u8>> = BTreeSet::new();
     let siblings = job.scope == Scope::Unit && job.facts.compiles() && !job.facts.links;
     let repositories = match job.scope {
@@ -8309,6 +8370,38 @@ fn record(
         } else {
             None
         };
+        if root == roots::TARGET
+            && job.scope == Scope::Build
+            && !access.stray
+            && let Some(child) = tool
+            && child.under != 0
+            && access.by.as_slice() == [child.under]
+            && let Some(parent) = path.parent().and_then(|p| report.paths.get(p))
+            && child.window.repopulates(access, parent)
+            && let Some(parts) = parts
+            && let place = (root, rel.to_owned())
+            && let Some(out) = parts.outputs.get(&place)
+            && out.encoding == Encoding::Raw
+            && !parts.differing.contains(&place)
+            && !parts.removed.contains(&place)
+            && now
+                .as_ref()
+                .is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(m) == 1)
+            && let Some(did) = scripts_did.get_mut(usize::from(child.under) - 1)
+            && let Some(state) = State::before_replacement(store, report, root, rel, access)
+        {
+            did.0.push(place.clone());
+            conditional_outputs.insert(place.clone());
+            repopulated.insert(place.clone(), out);
+            own.insert(place);
+            manifest.inputs.push(Input {
+                root,
+                path: rel.to_owned(),
+                link: None,
+                state,
+            });
+            continue;
+        }
         let mut prior_absence = match tool {
             Some(child) => child
                 .window
@@ -8366,11 +8459,25 @@ fn record(
                 && job.scope == Scope::Build
                 && root == roots::TARGET
                 && tool.is_none()
-                && (access.nested_cargo || (access.read && access.tried_removal))
+                && (access.nested_cargo || access.tried_removal)
             {
-                now.as_ref()
-                    .ok()
-                    .and_then(|m| rewrites.condition(store, path, rel, access, m))
+                now.as_ref().ok().and_then(|m| {
+                    if !access.nested_cargo
+                        && access.kind == Kind::Dir
+                        && listing.is_some()
+                        && !access.stray
+                        && !access.own_wrote
+                        && !access.own_read
+                        && access.wrote != 0
+                        && access.by.as_slice() == [access.wrote]
+                    {
+                        let state = State::recreated_directory(rel, access, m)?;
+                        recreated_dirs.push(rel.to_owned());
+                        Some(state)
+                    } else {
+                        rewrites.condition(store, path, rel, access, m)
+                    }
+                })
             } else {
                 None
             };
@@ -9089,7 +9196,44 @@ fn record(
             }
             Ok(())
         };
+        if !repopulated.is_empty() {
+            for writer in &parts.scripted {
+                for place in &writer.wrote {
+                    if repopulated.contains_key(place) {
+                        let path = roots.join(place.0, &place.1).ok_or("missing tool output")?;
+                        if !report.paths.get(&path).is_some_and(|access| {
+                            access.by.as_slice() == [writer.under]
+                                && path
+                                    .parent()
+                                    .and_then(|p| report.paths.get(p))
+                                    .is_some_and(|parent| writer.window.repopulates(access, parent))
+                        }) {
+                            return Err(format!(
+                                "a compiler rewrote {} after it was examined",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         for (place, (link, state)) in &parts.inputs {
+            if repopulated.contains_key(place) {
+                if link.is_none()
+                    && state.absent()
+                    && let Some(writer) = script_outputs.get(place)
+                    && let Some((read, script)) = parts.script_reads.get(place)
+                    && *script == writer.under
+                    && read.before == writer.window.before
+                    && read.after == writer.window.after
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "a compiler observed a different input at {}",
+                    place.1.display()
+                ));
+            }
             // A tool can search for a header that a later tool writes.
             // Do not treat that search as a read of a generated file.
             let mut prior_absence = false;
@@ -9686,6 +9830,7 @@ fn record(
             cur = parent;
         }
     }
+    manifest.check_recreated_directories(roots, report, &recreated_dirs, &repopulated, &dir_own)?;
     let target_root = roots.path(roots::TARGET);
     for input in &mut manifest.inputs {
         let place = (input.root, input.path.clone());
@@ -9716,7 +9861,12 @@ fn record(
             // With other parts writing here, nothing says what it saw.
             (State::Dir(Some(_), _), None)
                 if !listed_earlier.contains(&place)
-                    && direct_out_parents.contains(&(place.0, place.1.as_path())) =>
+                    && direct_out_parents.contains(&(place.0, place.1.as_path()))
+                    && !parts.is_some_and(|parts| {
+                        dir_own
+                            .get(&(place.0, place.1.as_path()))
+                            .is_some_and(|names| parts.script_listing_holds(&place, names))
+                    }) =>
             {
                 return Err(format!(
                     "a compiler listed {}, where the build writes",
@@ -9944,6 +10094,7 @@ fn record(
     manifest.detail = *blake3::hash(&detail).as_bytes();
     manifest.supplied_in_target(roots, &made);
     manifest.normalize();
+    manifest.check_repopulated_files(roots, report, &repopulated)?;
     if job.scope == Scope::Build
         && let Some(parts) = parts
     {

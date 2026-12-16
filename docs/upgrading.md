@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Native output directories in 0.22.185
+
+A script that rebuilds a directory of headers or objects under `OUT_DIR` can now record its work on a populated target. The original directory and files are still inputs. Jato runs the script again when the names or bytes change. A script that reads a file and changes its contents still runs without a reusable record. The existing cache format is unchanged.
+
 ## Explaining script validation in 0.22.184
 
 `jato why` distinguishes a failed check of generated inputs in the current target from the first mismatch in the ordinary lookup. The new fields summarize input types without paths. The optional `JATO_LOG` can include paths. Snapshot counts are local to one build. Published results and cache settings stay compatible.

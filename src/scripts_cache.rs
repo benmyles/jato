@@ -601,6 +601,7 @@ pub fn record(
     let mut child_which: HashSet<Vec<u8>> = HashSet::new();
     let mut child_pins: BTreeSet<Place> = BTreeSet::new();
     let mut prior_absence = HashSet::new();
+    let mut repopulated = HashMap::new();
     let mut scratch_outputs = HashSet::new();
     struct Writers<'a> {
         first: observe::ToolWindow,
@@ -662,7 +663,16 @@ pub fn record(
                 );
             }
             if let Some(access) = report.paths.get(&abs) {
-                if !supplied_link && window.prior_absence(access, &abs, &req.binary)? {
+                if r == roots::TARGET
+                    && in_out_dir(&abs)
+                    && out.root == roots::TARGET
+                    && out.encoding == Encoding::Raw
+                    && abs.is_file()
+                    && let Some(parent) = abs.parent().and_then(|p| report.paths.get(p))
+                    && window.repopulates(access, parent)
+                {
+                    repopulated.insert(place.clone(), out);
+                } else if !supplied_link && window.prior_absence(access, &abs, &req.binary)? {
                     prior_absence.insert(place.clone());
                 } else if access.removed
                     && window.after != 0
@@ -721,6 +731,15 @@ pub fn record(
                 && access.written
                 && in_out_dir(&abs)
             {
+                if let State::Dir(None, dir) = input.state
+                    && window.after_creation(access)
+                    && !access.removed
+                    && (access.kind == Kind::Absent || access.kind == Kind::Dir)
+                    && fs::symlink_metadata(&abs)
+                        .is_ok_and(|m| m.is_dir() && observe::file_mode(&m) == dir.mode)
+                {
+                    continue;
+                }
                 if matches!(input.state, State::Dir(None, _))
                     && window.in_scratch_dir(access)
                     && fs::symlink_metadata(&abs)
@@ -759,6 +778,15 @@ pub fn record(
                 && !window.after_tool(writer.first)
             {
                 if input.state.absent() && link.is_none() {
+                    if repopulated.contains_key(&place) {
+                        if writer.first_index == index {
+                            continue;
+                        }
+                        return Err(format!(
+                            "a compiler looked for {} before its replacement",
+                            abs.display()
+                        ));
+                    }
                     prior_absence.insert(place);
                     continue;
                 }
@@ -807,6 +835,7 @@ pub fn record(
     }
 
     let mut listings: HashMap<Place, Vec<observe::ListedEntry>> = HashMap::new();
+    let mut recreated_dirs = Vec::new();
     let homes: Vec<PathBuf> = [roots::WORK, roots::TARGET]
         .iter()
         .filter_map(|root| roots.path(*root).map(Path::to_owned))
@@ -862,6 +891,19 @@ pub fn record(
         }
         let place = (root, rel.to_owned());
         let now = fs::symlink_metadata(path);
+        if repopulated.contains_key(&place) {
+            let state =
+                State::before_replacement(store, report, root, rel, access).ok_or_else(|| {
+                    format!("it removed {} before a compiler wrote it", path.display())
+                })?;
+            manifest.inputs.push(Input {
+                root,
+                path: rel.to_owned(),
+                link: None,
+                state,
+            });
+            continue;
+        }
         if !access.written && prior_absence.contains(&place) {
             continue;
         }
@@ -873,6 +915,24 @@ pub fn record(
                 && let Ok(meta) = &now
                 && let Some(state) = State::unchanged_update(report, access, path, meta, store)
             {
+                manifest.inputs.push(Input {
+                    root,
+                    path: rel.to_owned(),
+                    link: None,
+                    state,
+                });
+                continue;
+            }
+            if root == roots::TARGET
+                && access.kind == Kind::Dir
+                && !prior_absence.contains(&place)
+                && in_out_dir(path)
+                && let Ok(meta) = &now
+                && let Some(state) = State::recreated_directory(rel, access, meta)
+                && let Some(names) = &access.listing
+            {
+                recreated_dirs.push(rel.to_owned());
+                listings.insert(place, names.clone());
                 manifest.inputs.push(Input {
                     root,
                     path: rel.to_owned(),
@@ -1159,6 +1219,7 @@ pub fn record(
             dir_own.entry((*root, parent)).or_default().insert(name);
         }
     }
+    manifest.check_recreated_directories(roots, report, &recreated_dirs, &repopulated, &dir_own)?;
     for input in &mut manifest.inputs {
         let place = (input.root, input.path.clone());
         if let (State::Dir(_, dir), Some(mut entries)) = (&input.state, listings.remove(&place)) {
@@ -1229,6 +1290,7 @@ pub fn record(
     manifest.detail = *blake3::hash(&detail).as_bytes();
     manifest.supplied_in_target(roots, &made);
     manifest.normalize();
+    manifest.check_repopulated_files(roots, report, &repopulated)?;
     // Publish the script and its input lookup under one writer lease.
     // The next compiler must see the lookup before it prepares a plan.
     let secondary = if req.bind_plan
