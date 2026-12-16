@@ -152,6 +152,8 @@ If an edited test fails to compile, Jato shows warnings from its dependencies be
 
 With `jato diag --clippy --no-deps`, Clippy checks the selected packages while Jato follows their dependencies through libraries compiled by rustc. In a fresh worktree Jato can use the exact metadata a compiler read to find the corresponding compilation. It verifies the sources and dependencies again before reusing the result.
 
+When Jato can identify which requested targets lack a compiler plan, `jato diag --json` and `jato why` report the exact `missing_target_count`. The `missing_targets` list shows up to eight sorted labels within 512 bytes of label text. Both fields describe the initial decision, whether Cargo runs or you specify `--no-fallback`.
+
 During a diagnostic check, Jato groups each crate’s inputs by producer. When crates share a dependency, it checks the live file once per producer and compares it with each crate’s recorded input.
 If all the diagnostic results still match, Jato can verify upstream metadata without copying it. Before running a compiler it verifies the copies the compiler will use. For a crate with hundreds of source files, diagnostics and focused tests check file attributes and cached content digests in parallel. An unsaved edit still takes precedence over the file on disk. Within a single lookup, Jato can use the same regular file's digest, mode and link count to verify a linked test or a saved diagnostic. Files first included by an edit get their own checks.
 A burst of hits on direct diagnostics and test compilations can share a last-use timestamp for up to ten seconds. That timestamp only affects cleanup.

@@ -1,5 +1,9 @@
 # Upgrading Jato
 
+## Missing diagnostic targets in 0.22.224
+
+Keep your targets and cache. If `jato diag --manifest-path Cargo.toml --no-fallback` keeps reporting a missing plan, run the same selection once from the workspace root without `--no-fallback`. Jato can now learn plans when Cargo receives the equivalent root manifest explicitly. Use `--json` or `jato why` to see which targets lacked plans before the check.
+
 ## Dependency checks in 0.22.223
 
 Keep your targets and cache. If `jato diag --clippy --no-deps --no-fallback` previously reported a missing upstream plan, retry the same command. Jato can now follow a chain of libraries compiled by rustc and recover a plan from the metadata a compiler read. If a required compilation still cannot be verified, run the command once without `--no-fallback` to let Cargo check it.

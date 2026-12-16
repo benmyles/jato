@@ -33664,6 +33664,177 @@ fn diag_all_targets_respects_benchmark_modes_absent_from_cargo_metadata() {
 }
 
 #[test]
+fn diag_learns_the_root_manifest_path_on_cargo_fallback() {
+    if !observes() {
+        return;
+    }
+    for (options, direct) in [
+        (&["--manifest-path", "./Cargo.toml"][..], "rustc-direct"),
+        (
+            &["--clippy", "--no-deps", "--manifest-path=Cargo.toml"][..],
+            "clippy-direct",
+        ),
+    ] {
+        if direct == "clippy-direct" && !has_matching_clippy() {
+            continue;
+        }
+        let p = Project::new();
+        write(
+            p.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['leaf']\nresolver='2'\n",
+        );
+        let diag = |extra: &[&str]| {
+            let out = success(
+                p.command()
+                    .env_remove("CARGO_PRIMARY_PACKAGE")
+                    .args(["diag", "--json", "-p", "leaf"])
+                    .args(options)
+                    .args(extra),
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let cold = diag(&[]);
+        assert_eq!(cold["fallback_reason"], "no recorded CheckPlan", "{cold}");
+        assert!(cold.get("missing_targets").is_none(), "{cold}");
+        let warm = diag(&["--no-fallback"]);
+        assert_eq!(warm["mode"], direct, "{warm}");
+    }
+}
+
+#[test]
+fn diag_manifest_learning_preserves_default_members_and_feature_selection() {
+    if !observes() {
+        return;
+    }
+    let p = Project::new();
+    write(
+        p.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['leaf','other']\ndefault-members=['other']\nresolver='2'\n",
+    );
+    for name in ["leaf", "other"] {
+        write(
+            p.root.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n\
+                 [[test]]\nname='gated'\nrequired-features=['extra']\n"
+            ),
+        );
+        write(p.root.join(name).join("src/lib.rs"), "pub fn value() {}");
+        write(p.root.join(name).join("tests/gated.rs"), "");
+    }
+    let refused = |args: &[&str], reason: &str| {
+        let out = output_retry_etxtbsy(
+            p.command()
+                .args([
+                    "diag",
+                    "--json",
+                    "--no-fallback",
+                    "--manifest-path=Cargo.toml",
+                ])
+                .args(args),
+        );
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["fallback_reason"], reason, "{report}");
+        assert!(report.get("missing_target_count").is_none(), "{report}");
+        assert!(report.get("missing_targets").is_none(), "{report}");
+    };
+    // These commands select leaf from the root and other from leaf, the
+    // opposite of what the current directory alone would have selected.
+    p.run(&["check", "--manifest-path", "leaf/Cargo.toml"]);
+    refused(&["--workspace"], "no recorded CheckPlan");
+    success(
+        p.command_in(&p.root.join("leaf"))
+            .args(["check", "--manifest-path"])
+            .arg(p.root.join("Cargo.toml")),
+    );
+    refused(&["--workspace"], "no recorded CheckPlan");
+    p.run(&[
+        "check",
+        "--manifest-path=Cargo.toml",
+        "-p",
+        "leaf",
+        "--features",
+        "extra",
+    ]);
+    refused(&["--workspace"], "no recorded CheckPlan");
+
+    // The inline spelling on check itself reaches the recorder unchanged.
+    // Changing the selection still requires Cargo, even with that same root.
+    write(p.root.join("leaf/src/lib.rs"), "pub fn edited() {}");
+    p.run(&["check", "--manifest-path=./Cargo.toml", "--workspace"]);
+    refused(&["-p", "leaf"], "Cargo feature selection changed");
+    refused(
+        &["--workspace", "--all-targets"],
+        "Cargo must resolve feature-gated or ambiguous targets",
+    );
+}
+
+#[test]
+fn diag_reports_the_same_bounded_missing_targets_with_and_without_fallback() {
+    if !observes() {
+        return;
+    }
+    let p = Project::whole();
+    write(
+        p.root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(p.root.join("src/lib.rs"), "");
+    write(p.root.join("src/main.rs"), "fn main() {}");
+    for i in (0..7).rev() {
+        write(
+            p.root.join(format!("tests/case{i}.rs")),
+            "#[test] fn works() {}",
+        );
+    }
+    p.run(&["check", "--lib"]);
+    let out = output_retry_etxtbsy(p.command().args([
+        "diag",
+        "--json",
+        "--no-fallback",
+        "tests/case2.rs",
+    ]));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["fallback_reason"], "missing test-harness CheckPlan",
+        "{report}"
+    );
+    assert_eq!(report["missing_target_count"], 1, "{report}");
+    assert_eq!(
+        report["missing_targets"],
+        serde_json::json!(["app (test:case2)"])
+    );
+    let sample = serde_json::json!([
+        "app (bin tests)",
+        "app (bin)",
+        "app (lib tests)",
+        "app (test:case0)",
+        "app (test:case1)",
+        "app (test:case2)",
+        "app (test:case3)",
+        "app (test:case4)"
+    ]);
+    for (extra, code) in [(&["--no-fallback"][..], 2), (&[][..], 0)] {
+        let out = output_retry_etxtbsy(
+            p.command()
+                .args(["diag", "--json", "-p", "app", "--all-targets"])
+                .args(extra),
+        );
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["missing_target_count"], 10, "{report}");
+        assert_eq!(report["missing_targets"], sample, "{report}");
+        let why = String::from_utf8(p.run(&["why"]).stdout).unwrap();
+        assert!(
+            why.contains(&format!("missing_target_count=10 missing_targets={sample}")),
+            "{why}"
+        );
+    }
+}
+
+#[test]
 fn diag_rejects_partial_package_and_workspace_plans_before_reporting_success() {
     if !observes() {
         return;

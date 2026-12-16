@@ -71,13 +71,14 @@ fn plan_version(env: &[(Vec<u8>, Vec<u8>)], overrides: &[Vec<u8>], args: &[Vec<u
 /// replace the ordinary plan, even on a compiler cache hit. Only accept
 /// options whose effect is already handled by the diagnostic selection.
 /// This gates learning plans, never what the compiler is observed to read.
-pub(crate) fn can_record_plans(args: &[OsString]) -> bool {
+fn can_record_plans(args: &[OsString], work: &Path) -> bool {
     let Some((at, sub)) = crate::subcommand(args) else {
         return false;
     };
     if !matches!(sub, "build" | "b" | "check" | "c" | "clippy" | "test" | "t") {
         return false;
     }
+    let mut manifest = false;
     let mut i = 0;
     while i < args.len() {
         if i == at {
@@ -109,7 +110,9 @@ pub(crate) fn can_record_plans(args: &[OsString]) -> bool {
         if word.len() > 2 && (word.starts_with("-j") || word.starts_with("-p")) {
             continue;
         }
-        let option = word.split_once('=').map_or(word, |(k, _)| k);
+        let (option, inline) = word
+            .split_once('=')
+            .map_or((word, None), |(k, v)| (k, Some(v)));
         if !matches!(
             option,
             "-p" | "--package"
@@ -120,17 +123,35 @@ pub(crate) fn can_record_plans(args: &[OsString]) -> bool {
                 | "--example"
                 | "--test"
                 | "--bench"
+                | "--manifest-path"
                 | "--target-dir"
                 | "--message-format"
                 | "--color"
         ) {
             return false;
         }
-        if option == word {
+        let value = if let Some(value) = inline {
+            OsStr::new(value)
+        } else {
             if i == at || i == args.len() || args[i].as_encoded_bytes().starts_with(b"-") {
                 return false;
             }
             i += 1;
+            args[i - 1].as_os_str()
+        };
+        if option == "--manifest-path" {
+            // PlanSelection asks for metadata at WORK and infers the default
+            // members from cwd. Both must still describe Cargo's invocation.
+            // A link in another package could name the same manifest bytes.
+            let root = work.join("Cargo.toml");
+            if manifest
+                || env::current_dir().ok().as_deref() != Some(work)
+                || work.join(value) != root
+                || fs::canonicalize(value).ok().as_ref() != Some(&root)
+            {
+                return false;
+            }
+            manifest = true;
         }
     }
     true
@@ -6089,6 +6110,7 @@ struct DiagFallback {
     // insufficient to cover one of the requested files.
     widen: bool,
     recovery: Option<PlanRecovery>,
+    missing_targets: Option<Box<MissingTargets>>,
     reason: &'static str,
     upstream_crate: Option<String>,
     upstream_reason: Option<&'static str>,
@@ -6096,6 +6118,31 @@ struct DiagFallback {
     guard: Option<Box<GuardMismatch>>,
     compiler: Option<Box<CompilerFailure>>,
     plan_lookup: Option<Box<PlanLookup>>,
+}
+
+// Only the inventory can name an uncovered target. Keep whole labels in
+// sorted order, with room for the rest of the diagnostic in a why event.
+struct MissingTargets {
+    count: usize,
+    sample: Vec<String>,
+}
+
+impl MissingTargets {
+    fn new(needed: &BTreeSet<&String>) -> Self {
+        let mut sample = Vec::new();
+        let mut bytes = 0;
+        for &label in needed.iter().take(8) {
+            bytes += label.len();
+            if bytes > 512 {
+                break;
+            }
+            sample.push(label.clone());
+        }
+        Self {
+            count: needed.len(),
+            sample,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -6121,6 +6168,7 @@ impl DiagFallback {
             reason,
             widen: false,
             recovery: None,
+            missing_targets: None,
             upstream_crate: None,
             upstream_reason: None,
             missing_dependency: None,
@@ -6134,6 +6182,13 @@ impl DiagFallback {
     /// compiler output, environment values or editor buffers to the report.
     fn summary(&self) -> String {
         let mut text = self.reason.to_owned();
+        if let Some(missing) = &self.missing_targets {
+            text.push_str(&format!(
+                " missing_target_count={} missing_targets={}",
+                missing.count,
+                json!(missing.sample)
+            ));
+        }
         if let Some(lookup) = &self.plan_lookup {
             text.push_str(&format!(" {lookup}"));
         }
@@ -6160,6 +6215,10 @@ impl DiagFallback {
 
     fn add_to(&self, payload: &mut serde_json::Value) {
         payload["fallback_reason"] = json!(self.reason);
+        if let Some(missing) = &self.missing_targets {
+            payload["missing_target_count"] = json!(missing.count);
+            payload["missing_targets"] = json!(missing.sample);
+        }
         if let Some(lookup) = &self.plan_lookup {
             payload["plan_lookup"] = json!(lookup);
         }
@@ -6194,10 +6253,12 @@ impl DirectOutcome {
 
     fn missing_plans(
         reason: &'static str,
+        targets: Option<&BTreeSet<&String>>,
         names: impl IntoIterator<Item = String>,
         extra: Vec<String>,
     ) -> Self {
         Self::Fallback(DiagFallback {
+            missing_targets: targets.map(|needed| Box::new(MissingTargets::new(needed))),
             recovery: Some(PlanRecovery::Primary {
                 missing: Some(names.into_iter().collect()),
                 extra,
@@ -8946,6 +9007,7 @@ fn try_direct_diag(
         }
         return Ok(DirectOutcome::missing_plans(
             reason,
+            Some(&needed),
             missing,
             declared().missing_libraries(&plans, &meta),
         ));
@@ -8967,6 +9029,7 @@ fn try_direct_diag(
         };
         return Ok(DirectOutcome::missing_plans(
             reason,
+            None,
             selected
                 .iter()
                 .filter(|&&idx| Some(plans[idx].selection) != selection)
@@ -8991,6 +9054,7 @@ fn try_direct_diag(
     if selected.iter().any(|&idx| !plans[idx].supports_primary()) {
         return Ok(DirectOutcome::missing_plans(
             "missing primary package Clippy plan",
+            None,
             selected
                 .iter()
                 .map(|&idx| plans[idx])
@@ -10717,6 +10781,8 @@ struct Selection {
 }
 
 impl Selection {
+    // Either flags generated by query or a command already checked by
+    // can_record_plans, including the manifest's equivalence to WORK.
     fn from_args(args: &[OsString]) -> Option<Self> {
         let mut result = Self::default();
         let mut args = args.iter().take_while(|arg| *arg != "--");
@@ -10735,7 +10801,7 @@ impl Selection {
                         .insert(inline.or_else(|| args.next()?.to_str())?.to_owned());
                 }
                 "--test" | "--example" | "--bench" | "--bin" | "-j" | "--jobs" | "--target-dir"
-                | "--message-format" | "--color" => {
+                | "--manifest-path" | "--message-format" | "--color" => {
                     result.dev |= matches!(flag, "--test" | "--bench" | "--example");
                     if inline.is_none() {
                         args.next()?;
@@ -11127,10 +11193,10 @@ impl PlanSelection {
     }
 
     pub(crate) fn for_command(args: &[OsString], roots: &Roots) -> Option<std::sync::Arc<Self>> {
-        if !can_record_plans(args) {
+        let work = roots.path(roots::WORK)?.canonicalize().ok()?;
+        if !can_record_plans(args, &work) {
             return None;
         }
-        let work = roots.path(roots::WORK)?.canonicalize().ok()?;
         let mut selection = Selection::from_args(args)?;
         let test = matches!(crate::subcommand(args), Some((_, "test" | "t")));
         selection.dev |= test;
@@ -15989,12 +16055,23 @@ exclude = ["crates/skipped"]
     }
 
     #[test]
+    fn missing_target_samples_keep_whole_labels_within_the_byte_limit() {
+        let first = format!("aa{}", "é".repeat(255));
+        let second = "bb".to_owned();
+        let missing = MissingTargets::new(&BTreeSet::from([&second, &first]));
+        assert_eq!(missing.count, 2);
+        assert_eq!(missing.sample, [first]);
+    }
+
+    #[test]
     fn diagnostic_learning_requires_plain_cargo_settings() {
+        let work = env::current_dir().unwrap();
         let allowed = |s: &str| {
             can_record_plans(
                 &s.split_ascii_whitespace()
                     .map(OsString::from)
                     .collect::<Vec<_>>(),
+                &work,
             )
         };
         for command in [
@@ -16003,6 +16080,8 @@ exclude = ["crates/skipped"]
             "t --lib",
             "check --workspace --exclude helper --locked -j2",
             "build --bin cli --target-dir=other -papp",
+            "check --manifest-path ./Cargo.toml -p app",
+            "clippy --manifest-path=Cargo.toml --no-deps",
             "clippy --no-deps --message-format=json -- -D warnings",
         ] {
             assert!(allowed(command), "{command}");
@@ -16027,6 +16106,14 @@ exclude = ["crates/skipped"]
             "clippy -- --cfg one",
             "check -Zunstable-options",
             "check -j --features x",
+            "check --manifest-path",
+            "check --manifest-path=",
+            "check --manifest-path Cargo.toml --manifest-path=Cargo.toml",
+            "check --manifest-path=other/Cargo.toml",
+            "check --manifest-path Cargo.toml --features x",
+            "check --manifest-path=Cargo.toml --profile release",
+            "check --manifest-path Cargo.toml --config a.toml",
+            "check --manifest-path=Cargo.toml --target=other",
             "check --unknown",
         ] {
             assert!(!allowed(command), "{command}");

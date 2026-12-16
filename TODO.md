@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [x] Name missing diagnostic targets in JSON and `jato why`. Learn plans with an explicit root manifest and check member defaults, feature selection and a direct repeat after Cargo fallback.
+
 - [x] Follow dependencies compiled by rustc during Clippy diagnostics. Recover a displaced plan from observed metadata and check mixed Clippy histories, a cold worktree, backdated edits and missing feature variants.
 
 - [x] Share the long part of an uneven BLAKE3 split among all readers. Check digests, short reads and checkout names that span the split.

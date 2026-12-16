@@ -1,5 +1,13 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.224
+
+A diagnostic could ask Cargo to check a missing target and then fail to learn the plan because it passed the root manifest explicitly. Accept either spelling of `--manifest-path` when the command runs at the root and names that same manifest. Keep member defaults and feature selections separate.
+
+Report the count and a bounded sample of known missing targets in JSON and `jato why`. Checked a named integration test, a partial package with ten missing targets, and direct rustc and Clippy repeats after Cargo fallback.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 491 unit tests, 594 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.223
 
 A Clippy check could find a library compiled by rustc and miss the next library in the chain. Follow newly discovered dependencies in bounded batches. In a cold worktree, use the exact metadata path and digest a compiler read to find a displaced plan. Check the producer’s inputs and dependencies again, including when Clippy recorded the same name with different bytes. Keep the original Clippy selection for linting.
