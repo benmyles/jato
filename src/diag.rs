@@ -258,6 +258,22 @@ pub(crate) enum GuardCheck {
     Update,
 }
 
+impl GuardCheck {
+    pub(crate) fn decode(byte: u8) -> Option<Self> {
+        Some(match byte {
+            0 => GuardCheck::Contents,
+            1 => GuardCheck::Directory,
+            2 => GuardCheck::Link,
+            3 => GuardCheck::Observed,
+            4 => GuardCheck::Program,
+            5 => GuardCheck::ObservedFile,
+            6 => GuardCheck::Attributes,
+            7 => GuardCheck::Update,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct GuardFile {
     #[serde(default)]
@@ -825,17 +841,7 @@ impl CheckPlan {
         let n_guards = u32_v(&mut cur)? as usize;
         let mut guard_files = Vec::with_capacity(n_guards.min(1024));
         for _ in 0..n_guards {
-            let check = match u8_v(&mut cur)? {
-                0 => GuardCheck::Contents,
-                1 => GuardCheck::Directory,
-                2 => GuardCheck::Link,
-                3 => GuardCheck::Observed,
-                4 => GuardCheck::Program,
-                5 => GuardCheck::ObservedFile,
-                6 => GuardCheck::Attributes,
-                7 => GuardCheck::Update,
-                _ => return None,
-            };
+            let check = GuardCheck::decode(u8_v(&mut cur)?)?;
             let rel_path = path_v(&mut cur)?;
             let digest = match u8_v(&mut cur)? {
                 0 => None,

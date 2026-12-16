@@ -1,5 +1,11 @@
 # Upgrading Jato
 
+## Native tools and focused tests in 0.22.179
+
+A compiler or assembler that checked its destination before overwriting it could get the answer from its first run again, even after the file appeared. A build script could then use the wrong answer. Repeat affected builds with this release. Jato relearns native tool results, script results, whole builds and direct plans. Keep the target and Rust compiler cache in place. Ordinary Rust compilations remain eligible for reuse.
+
+New direct test plans store arguments, environment entries, guards and dependency digests in compact binary form under the existing checksum.
+
 ## Procedural macros and package selection in 0.22.178
 
 Earlier versions could reuse a procedural macro expansion from another checkout or target when the macro derived a value from the compiler's location or Cargo's paths. A build that switched between a selected package and its dependencies could also reuse the wrong value of `CARGO_PRIMARY_PACKAGE` in a macro or an `option_env!` expansion. Repeat affected builds, tests and diagnostics with whole builds enabled. If you keep `JATO_WHOLE_BUILDS=0`, use a fresh target for the repeat. Cargo can consider previously generated files fresh and skip the compiler.

@@ -16,7 +16,9 @@ use crate::command::{
     self, Outcome, Ran, decode_detail, encode_detail, exit_code, field, harmless_socket, log,
     own_environment, tee, umask,
 };
-use crate::manifest::{Env, Here, Input, Manifest, Output, Place, State, path_dirs, which};
+use crate::manifest::{
+    Encoding, Env, Here, Input, Manifest, Output, Place, State, path_dirs, which,
+};
 use crate::observe::{self, Kind, Report, Stamp};
 use crate::roots::{self, Roots, Surroundings};
 use crate::scan::Digest;
@@ -36,9 +38,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const SCRIPT_EPOCH: &str = if cfg!(target_arch = "aarch64") {
-    "jato build script v23 arm64 open flags"
+    "jato build script v24 arm64 open flags"
 } else {
-    "jato build script v23"
+    "jato build script v24"
 };
 
 pub const REQ_SCRIPT: u8 = 1;
@@ -344,7 +346,7 @@ fn out_dir_of(req: &ScriptRequest) -> Option<PathBuf> {
 /// it. A compiler plan needs the script's original inputs even when its only
 /// output was a rustc-env directive. Eviction simply makes Cargo run again.
 fn plan_input_key(work: &Path, out: &Path) -> Option<Digest> {
-    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v9");
+    let mut hash = blake3::Hasher::new_derive_key("jato build script plan inputs v10");
     field(&mut hash, work.canonicalize().ok()?.as_os_str().as_bytes());
     field(&mut hash, out.canonicalize().ok()?.as_os_str().as_bytes());
     Some(*hash.finalize().as_bytes())
@@ -600,7 +602,14 @@ pub fn record(
     let mut child_pins: BTreeSet<Place> = BTreeSet::new();
     let mut prior_absence = HashSet::new();
     let mut scratch_outputs = HashSet::new();
-    let mut first_writes = HashMap::new();
+    struct Writers<'a> {
+        first: observe::ToolWindow,
+        first_index: usize,
+        last: observe::ToolWindow,
+        output: &'a Output,
+    }
+    let mut writers: HashMap<Place, Writers<'_>> = HashMap::new();
+    let mut previous = HashMap::new();
     let mut prior_files = HashSet::new();
     for (index, (child_manifest, child_roots, window)) in children.parts.iter().enumerate() {
         for out in &child_manifest.outputs {
@@ -609,17 +618,51 @@ pub fn record(
             };
             let (r, rel) = roots.split(&abs);
             let place = (r, rel.to_owned());
-            let first = first_writes
-                .entry(place.clone())
-                .or_insert((*window, Some(index)));
-            if first.1 != Some(index) {
-                first.1 = None;
-            }
-            if window.after < first.0.after {
-                first.0 = *window;
+            // Keep the first tool's input. A later tool can only
+            // use the output of a writer we know has already returned.
+            let mut supplied_link = false;
+            if let Some(seen) = writers.get_mut(&place) {
+                if !window.after_tool(seen.last) {
+                    return Err(format!("overlapping compiler writes to {}", abs.display()));
+                }
+                previous.insert((index, out.root, out.path.as_path()), seen.output);
+                // Looking for a link after the previous compiler finished
+                // found its ordinary file, not a prerequisite of the script.
+                supplied_link = seen.output.root == roots::TARGET
+                    && r == roots::TARGET
+                    && Manifest::is_build_script_out_path(rel)
+                    && in_out_dir(&abs)
+                    && report.paths.get(&abs).is_some_and(|a| {
+                        a.first > seen.first.after
+                            && a.kind == Kind::File
+                            && a.links == 1
+                            && a.origin.is_none()
+                            && !a.tried_removal
+                            && !a.exclusive_create
+                            && !a.updated
+                            && a.link_only
+                            && a.link.is_none()
+                            && !a.written
+                            && !a.removed
+                            && !a.read
+                            && !a.executed
+                            && !a.appeared
+                    });
+                seen.last = *window;
+                seen.output = out;
+            } else {
+                writers.insert(
+                    place.clone(),
+                    Writers {
+                        first: *window,
+                        first_index: index,
+                        last: *window,
+                        output: out,
+                    },
+                );
             }
             if let Some(access) = report.paths.get(&abs) {
-                if window.prior_absence(access, &abs, &req.binary)? {
+                if !supplied_link && window.prior_absence(access, &abs, &req.binary)? {
                     prior_absence.insert(place.clone());
                 } else if access.removed
                     && window.after != 0
@@ -694,18 +737,35 @@ pub fn record(
             }
             // Two compiler commands may be the only users of a path.
             // In that case the script's own report has no access for it.
-            if let Some((writer, only)) = first_writes.get(&place)
-                && !window.after_tool(*writer)
+            if let Some(old) = previous.get(&(index, input.root, input.path.as_path())) {
+                if input.root == roots::TARGET
+                    && old.root == roots::TARGET
+                    && place.0 == roots::TARGET
+                    && Manifest::is_build_script_out_path(&place.1)
+                    && link.is_none()
+                    && let State::File(digest, mode, 1) = &input.state
+                    && old.encoding == Encoding::Raw
+                    && old.digest == *digest
+                    && old.mode & 0o7777 == u32::from(*mode)
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "a nested compiler saw a different replacement at {}",
+                    abs.display()
+                ));
+            }
+            if let Some(writer) = writers.get(&place)
+                && !window.after_tool(writer.first)
             {
                 if input.state.absent() && link.is_none() {
                     prior_absence.insert(place);
                     continue;
                 }
                 // An assembler can probe its own destination. Preserve
-                // the exact condition of the single tool that performed
-                // this replacement. An earlier reader or another writer
+                // the first writer's exact condition. An earlier reader
                 // cannot establish this ordering.
-                if *only == Some(index)
+                if writer.first_index == index
                     && matches!(input.state, State::File(_, _, 1))
                     && link.is_none()
                     && input.root == roots::TARGET
@@ -823,9 +883,9 @@ pub fn record(
             }
             if !prior_absence.contains(&place)
                 && !(in_out_dir(path)
-                    && first_writes
+                    && writers
                         .get(&place)
-                        .is_some_and(|(window, _)| window.supplied_probe(access)))
+                        .is_some_and(|writer| writer.first.supplied_probe(access)))
                 && (access.exclusive_create
                     || access.tried_removal
                     || (access.temporary_output(&now) && in_out_dir(path))

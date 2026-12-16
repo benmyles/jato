@@ -10855,6 +10855,107 @@ fn main() {
 }
 
 #[test]
+fn a_native_tool_must_check_an_output_before_reusing_its_first_answer() {
+    if !observes() {
+        return;
+    }
+    for scripts in ["0", "1"] {
+        for inside in [false, true] {
+            let p = Project::whole();
+            let tools = p.temp.path().join("tools");
+            let assembler = tools.join("nasm");
+            write(
+                &assembler,
+                r#"#!/bin/sh
+set -eu
+if [ -f "$1" ]; then printf yes; else printf no; fi
+printf ok > "$1"
+"#,
+            );
+            fs::set_permissions(
+                &assembler,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .unwrap();
+            let search = std::env::var_os("PATH").unwrap();
+            let search =
+                std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&search)))
+                    .unwrap();
+            write(
+                p.root.join("build.rs"),
+                r#"use std::{env,path::PathBuf,process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut labels = Vec::new();
+    for attempt in 0..3 {
+        if attempt == 1 {
+            let error = std::fs::read_link(out.join("flag_check")).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        let mut cmd = Command::new("nasm");
+        if env::var_os("RUN_INSIDE").is_some() { cmd.current_dir(&out); }
+        let reply = cmd.arg(out.join("flag_check")).output().unwrap();
+        assert!(reply.status.success());
+        labels.push(String::from_utf8(reply.stdout).unwrap());
+    }
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=LABELS={}", labels.join("/"));
+}"#,
+            );
+            write(
+                p.root.join("src/main.rs"),
+                r#"fn main(){println!("{}", env!("LABELS"));}"#,
+            );
+            let target = p.temp.path().join("external-target");
+            let build = || {
+                let mut cmd = p.command();
+                cmd.env_remove("RUN_INSIDE");
+                if inside {
+                    cmd.env("RUN_INSIDE", "1");
+                }
+                success(
+                    cmd.env("JATO_CACHE_SCRIPTS", scripts)
+                        .env("CARGO_TARGET_DIR", &target)
+                        .env("PATH", &search)
+                        .args(["build", "-q"]),
+                );
+                success(&mut Command::new(target.join("debug/app"))).stdout
+            };
+            // Only the third call has the same starting state as
+            // the second. All three write exactly the same bytes.
+            assert_eq!(
+                build(),
+                b"no/yes/yes\n",
+                "inside={inside}, scripts={scripts}"
+            );
+            assert_eq!(p.count("tool_stored"), 2, "{}", p.stats());
+            assert_eq!(p.count("tool_hit"), 1, "{}", p.stats());
+            assert_eq!(p.count("build_stored"), 1, "{}", p.stats());
+            if scripts == "1" {
+                assert_eq!(p.count("script_stored"), 1, "{}", p.stats());
+            }
+            // A fresh target with just the previous output must
+            // satisfy the file-present condition on the first call.
+            let file = files_of(&target)
+                .into_iter()
+                .find(|p| p.ends_with("flag_check"))
+                .unwrap();
+            fs::rename(&target, p.temp.path().join("old-target")).unwrap();
+            write(target.join(file), "ok");
+            assert_eq!(
+                build(),
+                b"yes/yes/yes\n",
+                "inside={inside}, scripts={scripts}"
+            );
+            assert_eq!(p.count("tool_hit"), 4, "{}", p.stats());
+            assert_eq!(p.count("build_stored"), 2, "{}", p.stats());
+            assert_eq!(build(), b"yes/yes/yes\n");
+            assert_eq!(p.count("build_hit"), 1, "{}", p.stats());
+        }
+    }
+}
+
+#[test]
 fn a_warm_tool_running_in_out_dir_keeps_the_initial_probe_for_its_caller() {
     if !observes() {
         return;

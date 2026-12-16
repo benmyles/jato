@@ -82,6 +82,10 @@ A procedural macro can turn the compiler's working directory or a Cargo path int
 
 `CARGO_PRIMARY_PACKAGE` can change when a crate becomes a dependency or gets selected explicitly. On a change of command or a new package plan, Jato asks Cargo to revisit compilations that read the marker or load a local shared library. Those compilations may hit once Cargo supplies the new environment.
 
+When you repeat a focused test, Jato groups the files each crate read by the library that produced them. It checks both the Rust archive and its metadata when the compiler used both. New plans keep long argument and dependency lists in a compact binary format.
+
+A native tool can check whether its output already exists before it writes it. Jato keeps that check even if every invocation writes the same bytes. When several tools write the same file, Jato checks that each tool observed the previous result before it reuses the whole script.
+
 When a focused test goes through Cargo, `JATO_LOG=debug` can explain which check failed. A `dt_fb_guard` line with `reason=input` reports the plan’s origin, the file category and the check that failed. Other lines in the log can contain paths. A missing library can require Cargo after `cargo clean` if the compiler previously accessed the archive by its absolute name.
 
 If successive edits still need Cargo, look for `skipped diagnostic plans` in `jato why`. Jato groups skipped compiler units by reason and names one example crate per group. For example, `script_inputs` means Jato could not verify the script’s observed inputs.

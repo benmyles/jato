@@ -1,5 +1,15 @@
 # Work journal
 
+## 2026-12-16 · Jato 0.22.179
+
+Reproduced a build script calling the same native tool three times. It checked for a file and wrote identical bytes on every call. Cargo reported no, yes, yes. The old cache reported no three times. After the fix, both working directories and both settings for script caching agreed with Cargo. Reused a target and cache from 0.22.176, then tested a fresh target with just that output present. The tool reported yes three times in each case. A separate aws-lc-sys 0.47.0 build recorded the script even when the assemblers replaced the same output.
+
+Repeated a library test in a Git workspace with 138 chained libraries and one client. Two passes over the dependency lists took 74 ms of 138 ms on a typical unchanged run. Group each consumer’s files once, keep its own archive and metadata digests, and release the index before starting a compiler or test. The original plans unpacked to 9.45 MB of JSON, with medians of 9.8 ms to decompress and 25.0 ms to parse over eight runs. Store the largest lists in binary form. Retain the checksummed selection summary and check the body against it. With the format change isolated, an older plan handled a passing test edit, two failures after an upstream change and both reversions.
+
+On Linux 7.3.4, Btrfs, EPYC 9354, 64 logical CPUs, stable Rust 1.100.1, load 35–37, dev profile without debuginfo or incremental compilation, ran the optimized binaries in rotating order with private caches, warm targets, four jobs and a fixed log path per checkout. Each of 40 measured runs per variant checked the exact command and a passing test. Medians were 153 ms before, 84 ms with lookup changes and 56 ms with compact plans too. The respective 90th percentiles were 176, 96 and 64 ms. A separate run during cache cleanup had a 1.34 s outlier, so keep the host load and cleanup state with these numbers.
+
+Formatting and Clippy passed. Local default, kernel-only and packed runs with the pinned nightly and mold each passed 457 unit tests, 528 Cargo tests and 40 fresh mount checks. The Rust 1.89 default suite and all four skill installer checks passed.
+
 ## 2026-12-16 · Jato 0.22.178
 
 A macro emitted the lengths of its working directory and manifest directory. With the old cache a copied checkout printed 77 twice where Cargo printed 79 twice. Moving the target exposed the same issue with its environment variable. The compiler had read the macro library but the expansion contained no path. Keep both locations when that read occurs and check the target variables including their absence. Direct plans now compare expanded paths with the caller's environment.

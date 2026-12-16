@@ -64,11 +64,11 @@ pub(crate) fn shared_library(path: &Path) -> bool {
 
 /// An earlier command can supply the starting build by its own recipe
 /// in the target list. Retire that list whenever whole records change.
-/// Earlier records could relocate the result of a macro that derived
-/// a value from the workspace or target.
+/// Earlier records could include a native tool that inspected an
+/// output before overwriting it but replayed its first answer.
 macro_rules! whole_build_version {
     () => {
-        "v46"
+        "v47"
     };
 }
 
@@ -88,25 +88,28 @@ const CLIPPY_EPOCH: &[u8] = b"jato clippy primary package v1";
 // output with no corresponding source observations.
 const MIXED_TARGET_EPOCH: &[u8] = b"jato verified shared target v1";
 // Direct compiler caches also depend on the distinction between raw and placed inputs.
-pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v14";
+pub(crate) const DIRECT_PACKAGE_EPOCH: &[u8] = b"direct compiler package role v15";
 // Cargo options such as --profile dev and --profile test can share a
 // directory without selecting the same executable.
 // Bind the selected package layout, upstream manifests and observed workspace discovery.
-pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v18";
+pub(crate) const DIRECT_TEST_BINDING_EPOCH: &str = "jato direct_test binding v19";
 // The compiler's private environment is not the runtime environment.
 // Bind each launch to its verified build and its loader environment.
-pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v9";
+pub(crate) const EXEC_ENV_EPOCH: &str = "jato ready exec v10";
 // Relearn the compiler's location checks in every kind of direct plan.
-pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 68;
+pub(crate) const SUPPLIED_ENV_EPOCH: u32 = 74;
 // A checksummed selection summary precedes the same compressed plan.
 // Existing plans remain readable with a full decode.
 pub(crate) const BUILD_PLAN_EPOCH: &[u8; 4] = b"JBP2";
+// The summary and selection stay compatible. The compressed body can
+// contain either the original JSON or the compact input lists.
+pub(crate) const TEST_PLAN_BODY_EPOCH: &[u8; 4] = b"JTB1";
 // Only CheckPlans requiring live caller overrides use this epoch.
-pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 69;
+pub(crate) const DIAG_OVERRIDE_EPOCH: u32 = 75;
 // Check-only integration binaries can have non-path compiler values.
-pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 70;
+pub(crate) const DIAG_INTEGRATION_EPOCH: u32 = 76;
 // Keep Cargo’s unused dependency reporting mode with the compiler arguments.
-pub(crate) const DIAG_EXTERN_EPOCH: u32 = 71;
+pub(crate) const DIAG_EXTERN_EPOCH: u32 = 77;
 // Direct compiler plans include the manifest at each declared path
 // even when the dependency has changed its library name.
 pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
@@ -114,19 +117,19 @@ pub(crate) const DISCOVERY_EPOCH: &str = "jato workspace discovery v5";
 pub(crate) const DIAG_ENV_EPOCH: &str = "jato diagnostic Cargo environment v4";
 /// Retire results made before linked externs were verified against the
 /// producer's archive as well as its separate metadata.
-pub(crate) const DIAG_RESULT_EPOCH: u32 = 16;
+pub(crate) const DIAG_RESULT_EPOCH: u32 = 17;
 /// Raw and session-independent archive digests identify the same bytes.
-pub(crate) const DIRECT_UNIT_EPOCH: u32 = 16;
+pub(crate) const DIRECT_UNIT_EPOCH: u32 = 17;
 /// Observed Cargo membership and targets for direct diagnostics.
 pub(crate) const DIAG_INVENTORY_EPOCH: &str = "jato diagnostic inventory v9";
 /// A plan can only answer diagnostics in the same Cargo feature context.
 pub(crate) const DIAG_SELECTION_EPOCH: &str = "jato diagnostic selection v2";
 pub(crate) const DIAG_PLAN_MAGIC: &[u8; 4] = b"JCP3";
 // Both kinds of linked plan verify each archive against its raw digest.
-pub(crate) const TEST_PLAN_EPOCH: u32 = 72;
-pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 73;
+pub(crate) const TEST_PLAN_EPOCH: u32 = 78;
+pub(crate) const TEST_OVERRIDE_EPOCH: u32 = 79;
 // Only bindings requiring live overrides use this format.
-pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 8;
+pub(crate) const BINDING_OVERRIDE_EPOCH: u32 = 9;
 // Execution records include the observed toolchain library directory
 // and distinguish a rustup launch from a standalone Cargo.
 pub(crate) const EXEC_OVERRIDE_EPOCH: &[u8; 4] = b"JEX3";
@@ -813,12 +816,25 @@ impl Job {
             None => program.clone(),
         };
         let named = |variable: &str| request.env.get(OsStr::new(variable)).map(PathBuf::from);
-        let roots = Roots::of_script(
+        let out = named("OUT_DIR");
+        let mut roots = Roots::of_script(
             &request.cwd,
             named("CARGO_MANIFEST_DIR").as_deref(),
-            named("OUT_DIR").as_deref(),
+            out.as_deref(),
             target,
         );
+        // A tool can run inside its script's output directory. The
+        // fallback working root would hide that this is a target file
+        // when merging the tool's observations with its caller's.
+        if roots.path(roots::WORK) == Some(request.cwd.as_path())
+            && let Some(out) = out
+            && request.cwd.starts_with(&out)
+            && roots
+                .path(roots::TARGET)
+                .is_some_and(|dir| out.starts_with(dir))
+        {
+            roots.work = None;
+        }
         // The compiler proper, started by name, takes other options.
         let front_end = request
             .args
@@ -1020,11 +1036,10 @@ impl Job {
                 said.push(b'\n');
             }
         };
-        // An assembler or wrapper may branch on any part of an argument.
-        // Keep the full output name, including cc's generated hash. Separate
-        // old wildcard records even from a literal wildcard on the command line.
+        // A native tool can branch on the full output name and on whether
+        // it already exists. Earlier tool records could omit that probe.
         if self.tool {
-            field(&mut hash, b"complete native output names v1");
+            field(&mut hash, b"native output probes v2");
         }
         if let Some(identity) = roots.link_identity() {
             field(&mut hash, &identity);
@@ -8073,7 +8088,11 @@ fn record(
         let conditional = (access.tried_removal
             || access.exclusive_create
             || temporary
-            || (access.probed_before_creation() && now.is_err()))
+            || (access.probed_before_creation() && now.is_err())
+            // A tool records its own calls outside the enclosing script's
+            // scope, so it can have no script id even when it probed a
+            // surviving output before replacing it.
+            || (job.tool && access.probed && access.first < access.made))
             && !own_metadata
             && !artifacts.contains(access.origin.as_ref().unwrap_or(path));
         let tool = if !access.by.is_empty() && !script_outputs.is_empty() {
@@ -8166,9 +8185,12 @@ fn record(
                         && now.as_ref().is_ok_and(|m| m.is_file())))
             {
                 let place = (root, rel.to_owned());
-                let Some(state) =
-                    rewrite.or_else(|| State::before_replacement(store, report, root, rel, access))
-                else {
+                let Some(state) = rewrite.or_else(|| {
+                    if job.tool && access.probed_before_creation() && access.link.is_none() {
+                        return Some(State::RequiresAbsence);
+                    }
+                    State::before_replacement(store, report, root, rel, access)
+                }) else {
                     // Keep the observations for the other units. Cargo has
                     // to run this script again, with the file it finds there.
                     if job.test_build()

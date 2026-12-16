@@ -417,12 +417,95 @@ impl BuildPlan {
         h.finalize().as_bytes()[..4].try_into().unwrap()
     }
 
+    // Rustc arguments and environment strings, observed files and compiler
+    // digests dominate a linked plan. Keep these as bytes rather than
+    // expanding each one to hundreds of decimal numbers in JSON.
+    fn into_body(mut self) -> Option<Vec<u8>> {
+        let args = std::mem::take(&mut self.args);
+        let env = std::mem::take(&mut self.env);
+        let guards = std::mem::take(&mut self.guard_files);
+        let deps = std::mem::take(&mut self.target_deps);
+        let mut w = crate::wire::Writer(crate::command::TEST_PLAN_BODY_EPOCH.to_vec());
+        w.bytes(&serde_json::to_vec(&self).ok()?);
+        w.number(args.len() as u64);
+        for arg in args {
+            w.bytes(&arg);
+        }
+        w.number(env.len() as u64);
+        for (name, value) in env {
+            w.bytes(&name);
+            w.bytes(&value);
+        }
+        w.number(guards.len() as u64);
+        for guard in guards {
+            w.0.push(guard.check as u8);
+            w.bytes(guard.rel_path.to_str()?.as_bytes());
+            w.optional(guard.digest.as_ref().map(Digest::as_slice));
+        }
+        w.number(deps.len() as u64);
+        for dep in deps {
+            w.bytes(dep.rel_path.to_str()?.as_bytes());
+            w.0.extend_from_slice(&dep.digest);
+            w.optional(dep.rlib_digest.as_ref().map(Digest::as_slice));
+            w.number(dep.size);
+            w.number(dep.mode.into());
+        }
+        (w.0.len() <= 16 << 20).then_some(w.0)
+    }
+
+    fn from_body(raw: &[u8]) -> Option<Self> {
+        let Some(data) = raw.strip_prefix(crate::command::TEST_PLAN_BODY_EPOCH) else {
+            return serde_json::from_slice(raw).ok();
+        };
+        let mut r = crate::wire::Reader(data);
+        let mut plan: Self = serde_json::from_slice(r.bytes().ok()?).ok()?;
+        if !plan.args.is_empty()
+            || !plan.env.is_empty()
+            || !plan.guard_files.is_empty()
+            || !plan.target_deps.is_empty()
+        {
+            return None;
+        }
+        for _ in 0..r.count().ok()? {
+            plan.args.push(r.bytes().ok()?.to_vec());
+        }
+        for _ in 0..r.count().ok()? {
+            plan.env
+                .push((r.bytes().ok()?.to_vec(), r.bytes().ok()?.to_vec()));
+        }
+        let digest = |r: &mut crate::wire::Reader<'_>| -> Option<Option<Digest>> {
+            r.optional().ok()?.map(Digest::try_from).transpose().ok()
+        };
+        for _ in 0..r.count().ok()? {
+            plan.guard_files.push(GuardFile {
+                check: GuardCheck::decode(r.byte().ok()?)?,
+                rel_path: std::str::from_utf8(r.bytes().ok()?).ok()?.into(),
+                digest: digest(&mut r)?,
+            });
+        }
+        for _ in 0..r.count().ok()? {
+            plan.target_deps.push(TargetDep {
+                rel_path: std::str::from_utf8(r.bytes().ok()?).ok()?.into(),
+                digest: r.digest().ok()?,
+                rlib_digest: digest(&mut r)?,
+                size: r.number().ok()?,
+                mode: r.number().ok()?.try_into().ok()?,
+            });
+        }
+        r.0.is_empty().then_some(plan)
+    }
+
+    #[cfg(test)]
     fn encode(&self) -> Option<Vec<u8>> {
-        let json = serde_json::to_vec(self).ok()?;
+        self.clone().into_record()
+    }
+
+    fn into_record(self) -> Option<Vec<u8>> {
+        let info = serde_json::to_vec(&self.summary()).ok()?;
+        let body = self.into_body()?;
         let mut comp = zstd::bulk::Compressor::new(1).ok()?;
         comp.include_checksum(true).ok()?;
-        let compressed = comp.compress(&json).ok()?;
-        let info = serde_json::to_vec(&self.summary()).ok()?;
+        let compressed = comp.compress(&body).ok()?;
         if info.len() > SUMMARY_LIMIT {
             return None;
         }
@@ -443,7 +526,7 @@ impl BuildPlan {
 
     fn decode_body(rest: &[u8]) -> Option<Self> {
         let raw = crate::wire::decompress_record(rest, 16 << 20).ok()?;
-        let plan: Self = serde_json::from_slice(&raw).ok()?;
+        let plan = Self::from_body(&raw)?;
         let expected = if plan.required_overrides.is_empty() {
             BUILD_PLAN_VERSION
         } else {
@@ -966,7 +1049,7 @@ fn prepare_build_plan(
                 PlanRecord::indexed(&v, &k, &git_dir).map_or(0, |p| p.summary.recorded_at_secs);
             keep_others.push((ts, k));
         }
-        let Some(encoded) = plan.encode() else {
+        let Some(encoded) = plan.into_record() else {
             return;
         };
         if keep_others.len() >= REPO_BUILD_VARIANTS {
@@ -978,7 +1061,7 @@ fn prepare_build_plan(
         write.keys = vec![ws_key.to_vec(), repo_key.to_vec()];
         write.deletes = deletes;
         write.encoded = encoded;
-    } else if let Some(encoded) = plan.encode() {
+    } else if let Some(encoded) = plan.into_record() {
         write.keys.push(ws_key.to_vec());
         write.encoded = encoded;
     }
@@ -3699,6 +3782,66 @@ fn fallback_log(store: &mut Store, counter: &str, reason: &str) {
     );
 }
 
+// Group each consumer's inputs once. Checking every producer against the
+// entire dependency list for every consumer is cubic on a chain of crates.
+// Preserve duplicate observations, even if their digests disagree.
+#[derive(Default)]
+struct ProducerInputs<'a> {
+    reads: Vec<&'a TargetDep>,
+    externs: Vec<&'a Path>,
+}
+
+fn producer_inputs<'a>(
+    externs: &'a [PlanExtern],
+    deps: &'a [TargetDep],
+) -> HashMap<&'a str, ProducerInputs<'a>> {
+    let mut inputs: HashMap<_, ProducerInputs<'a>> = HashMap::with_capacity(deps.len());
+    for dep in deps {
+        if let Some(stem) = dep.rel_path.file_stem().and_then(OsStr::to_str) {
+            inputs.entry(stem).or_default().reads.push(dep);
+        }
+    }
+    for ext in externs {
+        inputs
+            .entry(ext.stem.as_str())
+            .or_default()
+            .externs
+            .push(&ext.target_rel);
+    }
+    inputs
+}
+
+impl ProducerInputs<'_> {
+    fn covered_by(&self, primary: &Path, metadata: Option<&Path>) -> bool {
+        self.reads
+            .iter()
+            .map(|td| td.rel_path.as_path())
+            .chain(self.externs.iter().copied())
+            .all(|path| path == primary || Some(path) == metadata)
+    }
+
+    fn agrees_with(&self, clean: &HashMap<PathBuf, Digest>) -> bool {
+        self.reads.iter().all(|td| {
+            let recorded = if td.rel_path.extension() == Some(OsStr::new("rlib")) {
+                td.rlib_digest.unwrap_or(td.digest)
+            } else {
+                td.digest
+            };
+            clean.get(&td.rel_path) == Some(&recorded)
+        })
+    }
+
+    fn all_externs_observed(&self, stem: &str, deps: &[TargetDep]) -> bool {
+        self.externs.iter().all(|&path| {
+            if path.file_stem().and_then(OsStr::to_str) == Some(stem) {
+                self.reads.iter().any(|td| td.rel_path == path)
+            } else {
+                deps.iter().any(|td| td.rel_path == path)
+            }
+        })
+    }
+}
+
 // ---- main entry point ------------------------------------------------------
 
 /// Attempt direct Cargo-free single-target `jato test` using recorded
@@ -4177,13 +4320,22 @@ pub fn try_run_direct_test(
         let p = &mut plans[idx];
         let primary = p.package_manifest == primary_manifest;
         let role_changed = p.marker.select(&mut p.env, primary);
-        let p = &plans[idx];
-        let sources_dirty =
-            plan_sources_changed_cached(p, &workspace_root, &stamps, &mut live_src_cache);
-        if role_changed || sources_dirty {
+        if role_changed
+            || plan_sources_changed_cached(p, &workspace_root, &stamps, &mut live_src_cache)
+        {
             dirty.insert(idx);
+        }
+    }
+    let mut references = HashMap::new();
+    let inputs_for = |idx: usize| {
+        let plan = &plans[idx];
+        producer_inputs(&plan.externs, &plan.target_deps)
+    };
+    for &idx in &closure {
+        if dirty.contains(&idx) {
             continue;
         }
+        let p = &plans[idx];
         // A relocated plan whose outputs embed `WORK`/`TARGET` (e.g.
         // `env!("CARGO_MANIFEST_DIR")`) can never satisfy this checkout from
         // CAS or foreign artifacts — always recompile it locally.
@@ -4251,37 +4403,20 @@ pub fn try_run_direct_test(
             // Ensure every rel_path any downstream plan expects for this stem
             // (`.rlib` or `.rmeta`) is explicitly backed above; never let an
             // uncovered `.rmeta` fall through to a downstream plan's `dep.digest`.
-            let mut missing_expected_rel = false;
-            if let Some(deps) = rev_deps.get(&idx) {
-                for &dep_idx in deps {
-                    for ext in &plans[dep_idx].externs {
-                        if ext.stem == p.produced_stem
-                            && ext.target_rel != p.primary_artifact_rel
-                            && p.produced_rmeta_rel.as_ref() != Some(&ext.target_rel)
-                        {
-                            missing_expected_rel = true;
-                            break;
-                        }
-                    }
-                    if missing_expected_rel {
-                        break;
-                    }
-                    for td in &plans[dep_idx].target_deps {
-                        if td.rel_path.file_stem().and_then(OsStr::to_str)
-                            == Some(p.produced_stem.as_str())
-                            && td.rel_path != p.primary_artifact_rel
-                            && p.produced_rmeta_rel.as_ref() != Some(&td.rel_path)
-                        {
-                            missing_expected_rel = true;
-                            break;
-                        }
-                    }
-                    if missing_expected_rel {
-                        break;
-                    }
-                }
-            }
-            if missing_expected_rel {
+            if rev_deps.get(&idx).is_some_and(|deps| {
+                deps.iter().any(|&dep_idx| {
+                    references
+                        .entry(dep_idx)
+                        .or_insert_with(|| inputs_for(dep_idx))
+                        .get(p.produced_stem.as_str())
+                        .is_some_and(|files| {
+                            !files.covered_by(
+                                &p.primary_artifact_rel,
+                                p.produced_rmeta_rel.as_deref(),
+                            )
+                        })
+                })
+            }) {
                 dirty.insert(idx);
                 continue;
             }
@@ -4342,39 +4477,27 @@ pub fn try_run_direct_test(
                 if dirty.contains(&dep_idx) {
                     continue;
                 }
-                let dep_mismatch = plans[dep_idx].target_deps.iter().any(|td| {
-                    if td.rel_path.file_stem().and_then(OsStr::to_str)
-                        != Some(up.produced_stem.as_str())
-                    {
-                        return false;
-                    }
-                    let Some(&want) = clean_resolved_digests.get(&td.rel_path) else {
-                        return true;
-                    };
-                    let recorded = if td.rel_path.extension() == Some(OsStr::new("rlib")) {
-                        td.rlib_digest.unwrap_or(td.digest)
-                    } else {
-                        td.digest
-                    };
-                    recorded != want
-                });
-                let missing_relocated_extern = relocated[dep_idx]
-                    && plans[dep_idx].externs.iter().any(|ext| {
-                        ext.stem == up.produced_stem
-                            && !plans[dep_idx]
-                                .target_deps
-                                .iter()
-                                .any(|td| td.rel_path == ext.target_rel)
-                    });
-                if dep_mismatch || missing_relocated_extern {
+                let stem = up.produced_stem.as_str();
+                let Some(files) = references
+                    .entry(dep_idx)
+                    .or_insert_with(|| inputs_for(dep_idx))
+                    .get(stem)
+                else {
+                    continue;
+                };
+                if !files.agrees_with(&clean_resolved_digests)
+                    || (relocated[dep_idx]
+                        && !files.all_externs_observed(stem, &plans[dep_idx].target_deps))
+                {
                     stale_down.push(dep_idx);
                 }
             }
         }
     }
-    for d in stale_down {
-        dirty.insert(d);
-    }
+    // The index can cover a large dependency graph. Release it before
+    // compiling or waiting for a long-running test.
+    drop(references);
+    dirty.extend(stale_down);
 
     // Propagate dirtiness downstream to dependents first so `target_live_ok`
     // and `bins_live_ok` reflect transitive upstream invalidations.
@@ -5742,6 +5865,125 @@ pub fn try_run_direct_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_test_compact_inputs_keep_legacy_plans_and_reject_malformed_lists() {
+        let mut p = sample_build_plan();
+        p.args = vec![vec![0xff, 0x00], vec![], b"--edition=2024".to_vec()];
+        p.env = vec![(b"FLAG".to_vec(), vec![]), (b"X".to_vec(), vec![0x81])];
+        for check in [
+            GuardCheck::Contents,
+            GuardCheck::Directory,
+            GuardCheck::Link,
+            GuardCheck::Observed,
+            GuardCheck::Program,
+            GuardCheck::ObservedFile,
+            GuardCheck::Attributes,
+            GuardCheck::Update,
+        ] {
+            p.guard_files.push(GuardFile {
+                check,
+                rel_path: "some path/é".into(),
+                digest: (check != GuardCheck::Observed).then_some([5; 32]),
+            });
+        }
+        for rlib_digest in [None, Some([7; 32])] {
+            p.target_deps.push(TargetDep {
+                rel_path: "deps/libexample.rlib".into(),
+                digest: [9; 32],
+                rlib_digest,
+                size: u64::MAX,
+                mode: u32::MAX,
+            });
+        }
+        let json = serde_json::to_vec(&p).unwrap();
+        let compact = p.clone().into_body().unwrap();
+        assert!(compact.len() < json.len());
+        for raw in [&json, &compact] {
+            let restored = BuildPlan::from_body(raw).unwrap();
+            assert_eq!(serde_json::to_vec(&restored).unwrap(), json);
+        }
+        let record = p.encode().unwrap();
+        let mut legacy = record.clone();
+        let (_, _, body) = checked_parts(&record).unwrap();
+        legacy.truncate(record.len() - body.len());
+        legacy.extend(zstd::bulk::compress(&json, 1).unwrap());
+        let h = blake3::hash(&legacy[36..]);
+        legacy[4..36].copy_from_slice(h.as_bytes());
+        for bytes in [record, legacy] {
+            let restored = BuildPlan::decode(&bytes).unwrap();
+            assert_eq!(serde_json::to_vec(&restored).unwrap(), json);
+        }
+        assert!(BuildPlan::from_body(&compact[..compact.len() - 1]).is_none());
+        let mut extra = compact.clone();
+        extra.push(0);
+        assert!(BuildPlan::from_body(&extra).is_none());
+        let mut bad = crate::wire::Writer(crate::command::TEST_PLAN_BODY_EPOCH.to_vec());
+        bad.bytes(&json);
+        bad.0.extend([0; 4]);
+        assert!(BuildPlan::from_body(&bad.0).is_none());
+        let mut bad = crate::wire::Writer(crate::command::TEST_PLAN_BODY_EPOCH.to_vec());
+        bad.bytes(&serde_json::to_vec(&sample_build_plan()).unwrap());
+        bad.0.extend([0, 0, 1, 255, 0, 0, 0]);
+        assert!(BuildPlan::from_body(&bad.0).is_none());
+        let mut count = crate::wire::Writer(crate::command::TEST_PLAN_BODY_EPOCH.to_vec());
+        count.bytes(&serde_json::to_vec(&sample_build_plan()).unwrap());
+        count.number(u64::MAX);
+        assert!(BuildPlan::from_body(&count.0).is_none());
+    }
+
+    #[test]
+    fn test_edges_preserve_every_artifact_and_consumer_observation() {
+        let read = |path: &str, digest| TargetDep {
+            rel_path: path.into(),
+            digest: [digest; 32],
+            rlib_digest: path.ends_with(".rlib").then_some([9; 32]),
+            size: 1,
+            mode: 0o644,
+        };
+        let external = |stem: &str, path: &str| PlanExtern {
+            name: "alias".into(),
+            target_rel: path.into(),
+            stem: stem.into(),
+        };
+        let archive = Path::new("deps/liba.rlib");
+        let metadata = Path::new("deps/liba.rmeta");
+        let mut clean = HashMap::from([
+            (archive.to_owned(), [9; 32]),
+            (metadata.to_owned(), [2; 32]),
+        ]);
+        let mut deps = vec![
+            read("deps/liba.rlib", 1),
+            read("deps/liba.rmeta", 2),
+            read("other/libb.rmeta", 3),
+        ];
+        let args = [
+            external("liba", "deps/liba.rlib"),
+            external("liba", "deps/liba.rmeta"),
+            external("libb", "deps/libb.rmeta"),
+            external("alias", "deps/liba.rmeta"),
+        ];
+        {
+            let inputs = producer_inputs(&args, &deps);
+            let a = &inputs["liba"];
+            assert!(a.covered_by(archive, Some(metadata)));
+            assert!(!a.covered_by(archive, None));
+            assert!(a.agrees_with(&clean));
+            assert!(a.all_externs_observed("liba", &deps));
+            assert!(inputs["alias"].all_externs_observed("alias", &deps));
+            let b = &inputs["libb"];
+            assert!(!b.all_externs_observed("libb", &deps));
+            assert!(!b.covered_by(Path::new("deps/libb.rmeta"), None));
+            clean.insert(archive.to_owned(), [1; 32]);
+            assert!(!a.agrees_with(&clean));
+            clean.insert(archive.to_owned(), [9; 32]);
+            clean.remove(metadata);
+            assert!(!a.agrees_with(&clean));
+        }
+        clean.insert(metadata.to_owned(), [2; 32]);
+        deps.push(read("deps/liba.rmeta", 4));
+        assert!(!producer_inputs(&args, &deps)["liba"].agrees_with(&clean));
+    }
 
     #[test]
     fn test_plans_never_pair_an_rlib_with_its_replacement() {
